@@ -113,6 +113,18 @@ pub struct Volume {
     pub size: u64,
     pub chain: Chain,
     pub open: Option<NodeName>,
+    /// Where the live layer was left when the volume was last handed to
+    /// another worker at a switch.
+    pub left: Option<LiveLeft>,
+}
+
+/// A live layer as the worker that had it left it at a switch: the end of
+/// its log, and the sequence of the batch after that end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveLeft {
+    pub layer: LayerName,
+    pub end: u64,
+    pub sequence: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +152,11 @@ impl Segment {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told {
-    Warm(VolumeName),
+    /// The volume is warm here, and the layer its writes go to.
+    Warm {
+        volume: VolumeName,
+        live: Option<LayerName>,
+    },
     Frozen {
         volume: VolumeName,
         live: LayerName,
@@ -148,6 +164,18 @@ pub enum Told {
     Pushed {
         layer: LayerName,
         through: u64,
+        /// The end of the layer's log here when it was pushed through
+        /// `through`.
+        end: u64,
+    },
+    /// A volume let go for a switch, its live layer still live.
+    Released(super::engine::Released),
+    /// A released volume taken back: it goes on here.
+    Resumed(VolumeName),
+    /// How far a volume open on another worker is followed here.
+    Followed {
+        volume: VolumeName,
+        followed: super::engine::Followed,
     },
     Whole(AnyLayer),
     Here(MemoryLayerName),

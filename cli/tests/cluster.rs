@@ -167,7 +167,7 @@ async fn version_says_the_build_and_the_nodes_of_another() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(
         text(&output.stdout),
-        "The cluster runs build b-1.\nThese nodes run another build: w-2, i-1.\n"
+        "The cluster runs build b-1.\nThese nodes run another build: w-2, i-1.\nIt applies changes by rules 1.\nA raise to rules 2 waits for: w-2, which applies up to 1; i-1, which has not said what it applies.\n"
     );
 }
 

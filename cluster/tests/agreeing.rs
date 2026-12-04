@@ -93,7 +93,8 @@ async fn propose(cluster: &Cluster, change: Change) -> Position {
 async fn reached(cluster: &Cluster, at: Position) {
     tokio::time::timeout(PATIENCE, cluster.repository().reached(at))
         .await
-        .expect("the change reaches the node in time");
+        .expect("the change reaches the node in time")
+        .expect("the node is not held up");
 }
 
 #[tokio::test(flavor = "multi_thread")]

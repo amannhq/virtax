@@ -108,6 +108,31 @@ pub async fn serve_tcp_within(
         })
 }
 
+/// As [`serve_tcp`], each connection taken given a watched server's socket
+/// options: a large receive buffer, prompt acknowledgements and the kernel's
+/// keepalive for a caller whose host is gone, nothing that could end or
+/// disturb a live connection.
+pub async fn serve_tcp_watched(
+    router: Router,
+    at: SocketAddr,
+    stop: CancellationToken,
+) -> Result<(), Error> {
+    let listener = watched_listener(at).map_err(|source| Error::Listen {
+        at: at.to_string(),
+        source,
+    })?;
+    tracing::info!(%at, "listening");
+    let accepted = TcpListenerStream::new(listener)
+        .map(|stream| stream.inspect(|stream| watch_socket(stream, End::Taken)));
+    let served = router.serve_with_incoming_shutdown(accepted, stop.clone().cancelled_owned());
+    within_grace(served, &stop, GRACE)
+        .await
+        .map_err(|source| Error::Serve {
+            at: at.to_string(),
+            source,
+        })
+}
+
 pub async fn serve_unix(router: Router, at: &Path, stop: CancellationToken) -> Result<(), Error> {
     let listener = bind_unix(at).map_err(|source| Error::Listen {
         at: at.display().to_string(),
@@ -182,6 +207,262 @@ pub fn tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
         .map_err(|_| Error::Address(uri))
 }
 
+/// How often a watched channel pings its connection while calls are open,
+/// how long a ping may go unanswered, and how long the connection may leave
+/// bytes unacknowledged, before it is closed and its calls fail.
+pub const WATCH_PING: Duration = Duration::from_secs(2);
+pub const WATCH_PING_ANSWER: Duration = Duration::from_secs(5);
+pub const WATCH_UNACKNOWLEDGED: Duration = Duration::from_secs(10);
+/// The least retransmission timeout of a watched connection's socket, where
+/// the kernel takes one per socket: a segment lost between two hosts a tenth
+/// of a millisecond apart is sent again after about this long, not after the
+/// kernel's 200 ms floor, which a moving machine held still would wait out.
+pub const WATCH_RTO_MIN: Duration = Duration::from_millis(5);
+
+/// How long a watched connection's peer may hold back an acknowledgement,
+/// where the kernel takes it per socket: under [`WATCH_RTO_MIN`], so that a
+/// lone request is acknowledged before its sender would send it again.
+pub const WATCH_DELACK_MAX: Duration = Duration::from_millis(2);
+/// The receive buffer of a socket a watched server takes: room for a whole
+/// HTTP/2 connection window several times over at the kernel's accounting of
+/// 1500-byte segments, so that a burst while the reader is late is queued,
+/// not pruned or held back by a window of a few kilobytes. Memory is charged
+/// only for what waits in it.
+pub const WATCH_RECEIVE_BUFFER: usize = 64 << 20;
+
+/// `TCP_RTO_MIN_US` (Linux 6.15 on): the least retransmission timeout of
+/// one socket, in microseconds.
+const TCP_RTO_MIN_US: libc::c_int = 45;
+/// `TCP_DELACK_MAX_US` (Linux 6.15 on): the longest one socket holds back an
+/// acknowledgement, in microseconds.
+const TCP_DELACK_MAX_US: libc::c_int = 46;
+
+/// Sets an integer socket option, answering the kernel's refusal.
+fn set_int(
+    stream: &impl std::os::fd::AsRawFd,
+    level: libc::c_int,
+    option: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
+    // SAFETY: the descriptor is the stream's own open socket, and the value is a c_int that lives through the call.
+    let set = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            level,
+            option,
+            std::ptr::from_ref(&value).cast(),
+            libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap_or(4),
+        )
+    };
+    match set {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Reads an integer socket option back; none when the kernel refuses.
+fn get_int(
+    stream: &impl std::os::fd::AsRawFd,
+    level: libc::c_int,
+    option: libc::c_int,
+) -> Option<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap_or(4);
+    // SAFETY: the descriptor is the stream's own open socket, and the value and its length live through the call.
+    let got = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            level,
+            option,
+            std::ptr::from_mut(&mut value).cast(),
+            &raw mut len,
+        )
+    };
+    (got == 0).then_some(value)
+}
+
+/// Which end of a watched connection a socket is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// The caller, which sends a move's bytes: options that may end a
+    /// connection that stops are set here only.
+    Calling,
+    /// A socket the server took: nothing that could end or disturb a
+    /// connection, as callers of every kind share the listener.
+    Taken,
+}
+
+/// Each option a watched socket is given is said once in the log: what the
+/// kernel took, or that it refused it.
+static SAID: std::sync::Mutex<std::collections::BTreeSet<(&'static str, bool, bool)>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Says something of `option` at `end` once per outcome: its first success
+/// and its first refusal are each said, whichever comes when.
+fn say_once(option: &'static str, end: End, took: bool, said: impl FnOnce()) {
+    let first = SAID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((option, end == End::Calling, took));
+    if first {
+        said();
+    }
+}
+
+/// Sets one option best-effort: a refusal is said once, at WARN, and the
+/// socket kept; what the kernel took is read back and said once, at INFO.
+fn try_option(
+    stream: &impl std::os::fd::AsRawFd,
+    end: End,
+    option: &'static str,
+    (level, name, value): (libc::c_int, libc::c_int, libc::c_int),
+) {
+    match set_int(stream, level, name, value) {
+        Ok(()) => {
+            let took = get_int(stream, level, name);
+            say_once(option, end, true, || {
+                tracing::info!(option, ?end, asked = value, took = ?took, "a watched socket's option is set");
+            });
+        }
+        Err(error) => say_once(option, end, false, || {
+            tracing::warn!(option, ?end, asked = value, %error, "the kernel refuses a watched socket's option; its sockets go on without it");
+        }),
+    }
+}
+
+/// Makes `stream` a watched connection's socket, best-effort: no Nagle and
+/// acknowledgements held back at most [`WATCH_DELACK_MAX`] at both ends; at
+/// the calling end a TCP user timeout of [`WATCH_UNACKNOWLEDGED`] and a least
+/// retransmission timeout of [`WATCH_RTO_MIN`]; at the taken end a receive
+/// buffer of [`WATCH_RECEIVE_BUFFER`]. An option the kernel refuses is left
+/// out; the socket is kept.
+fn watch_socket(stream: &tokio::net::TcpStream, end: End) {
+    if let Err(error) = stream.set_nodelay(true) {
+        say_once("TCP_NODELAY", end, false, || {
+            tracing::warn!(?end, %error, "a watched socket keeps Nagle's algorithm");
+        });
+    }
+    let micros = |duration: Duration| {
+        libc::c_int::try_from(duration.as_micros()).unwrap_or(libc::c_int::MAX)
+    };
+    try_option(
+        stream,
+        end,
+        "TCP_DELACK_MAX_US",
+        (
+            libc::IPPROTO_TCP,
+            TCP_DELACK_MAX_US,
+            micros(WATCH_DELACK_MAX),
+        ),
+    );
+    match end {
+        End::Calling => {
+            try_option(
+                stream,
+                end,
+                "TCP_USER_TIMEOUT",
+                (
+                    libc::IPPROTO_TCP,
+                    libc::TCP_USER_TIMEOUT,
+                    libc::c_int::try_from(WATCH_UNACKNOWLEDGED.as_millis())
+                        .unwrap_or(libc::c_int::MAX),
+                ),
+            );
+            try_option(
+                stream,
+                end,
+                "TCP_RTO_MIN_US",
+                (libc::IPPROTO_TCP, TCP_RTO_MIN_US, micros(WATCH_RTO_MIN)),
+            );
+        }
+        End::Taken => {
+            keep_alive(stream, end);
+            let took = get_int(stream, libc::SOL_SOCKET, libc::SO_RCVBUF);
+            say_once("SO_RCVBUF", end, true, || {
+                tracing::info!(option = "SO_RCVBUF", ?end, wanted = WATCH_RECEIVE_BUFFER, took = ?took, "a watched socket's receive buffer, as its listener gave it");
+            });
+        }
+    }
+}
+
+/// How long a taken connection may be idle before the kernel asks whether
+/// its caller's host is still there, how often it asks then, and how many
+/// unanswered asks end it: a host gone without a word is let go in about two
+/// minutes; a caller whose process is only paused answers from its kernel and
+/// is never cut.
+const KEEPALIVE_IDLE: libc::c_int = 60;
+const KEEPALIVE_INTERVAL: libc::c_int = 10;
+const KEEPALIVE_COUNT: libc::c_int = 6;
+
+/// Has the kernel ask after an idle connection's other host, best-effort.
+fn keep_alive(socket: &impl std::os::fd::AsRawFd, end: End) {
+    try_option(
+        socket,
+        end,
+        "SO_KEEPALIVE",
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+    );
+    try_option(
+        socket,
+        end,
+        "TCP_KEEPIDLE",
+        (libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, KEEPALIVE_IDLE),
+    );
+    try_option(
+        socket,
+        end,
+        "TCP_KEEPINTVL",
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, KEEPALIVE_INTERVAL),
+    );
+    try_option(
+        socket,
+        end,
+        "TCP_KEEPCNT",
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, KEEPALIVE_COUNT),
+    );
+}
+
+/// A listener whose connections are taken with a receive buffer of
+/// [`WATCH_RECEIVE_BUFFER`], set before it listens so that the window scale
+/// each connection agrees at its start covers the whole buffer. When the
+/// kernel refuses the forced size nothing is set, so that the connections
+/// keep the kernel's own autotuning, and that is said.
+fn watched_listener(at: SocketAddr) -> io::Result<TcpListener> {
+    let socket = match at {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    socket.set_reuseaddr(true)?;
+    let half = libc::c_int::try_from(WATCH_RECEIVE_BUFFER / 2).unwrap_or(libc::c_int::MAX);
+    if let Err(error) = set_int(&socket, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, half) {
+        say_once("SO_RCVBUFFORCE", End::Taken, false, || {
+            tracing::warn!(%error, wanted = WATCH_RECEIVE_BUFFER, "the kernel refuses a watched listener's receive buffer; its connections keep the kernel's own");
+        });
+    }
+    socket.bind(at)?;
+    socket.listen(1024)
+}
+
+/// A channel like [`tcp_channel`] whose connection is seen to stop within
+/// seconds: HTTP/2 pings while calls are open, and a TCP user timeout.
+pub fn watched_tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {
+    let uri = format!("http://{}:{port}", bracketed(host));
+    let endpoint = Endpoint::from_shared(uri.clone()).map_err(|_| Error::Address(uri))?;
+    let host = host.to_owned();
+    Ok(wide(endpoint)
+        .http2_keep_alive_interval(WATCH_PING)
+        .keep_alive_timeout(WATCH_PING_ANSWER)
+        .keep_alive_while_idle(false)
+        .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+            let host = host.clone();
+            async move {
+                let stream = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+                watch_socket(&stream, End::Calling);
+                Ok::<_, io::Error>(TokioIo::new(stream))
+            }
+        })))
+}
+
 fn bracketed(host: &str) -> String {
     match host.parse::<std::net::Ipv6Addr>() {
         Ok(_) => format!("[{host}]"),
@@ -248,8 +529,84 @@ pub fn failure_detail<T: prost::Message + Default>(
         .and_then(|detail| T::decode(detail.value.as_slice()).ok())
 }
 
+pub mod checked;
 #[cfg(any(feature = "config", feature = "otel-vmm"))]
 pub mod telemetry;
 
 #[cfg(feature = "testing")]
 pub mod testing;
+
+#[cfg(test)]
+mod watched {
+
+    /// A calling socket has the least retransmission timeout, a user timeout
+    /// and the delayed-acknowledgement cap; a taken one has no user timeout,
+    /// the kernel's keepalive, the cap, and, where the worker may force it,
+    /// the large receive buffer its listener was given.
+    #[tokio::test]
+    async fn a_calling_socket_is_watched_and_a_taken_one_is_never_cut() {
+        let listener = super::watched_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (taken, _) = listener.accept().await.unwrap();
+        super::watch_socket(&stream, super::End::Calling);
+        super::watch_socket(&taken, super::End::Taken);
+        if let Some(least) = super::get_int(&stream, libc::IPPROTO_TCP, super::TCP_RTO_MIN_US) {
+            let least = u128::try_from(least).unwrap();
+            assert!(
+                least >= super::WATCH_RTO_MIN.as_micros() && least < 200_000,
+                "the kernel keeps it to its clock's tick, far under its 200 ms floor: {least} µs"
+            );
+        }
+        let wanted = libc::c_int::try_from(super::WATCH_DELACK_MAX.as_micros()).unwrap();
+        let taken_here =
+            super::set_int(&stream, libc::IPPROTO_TCP, super::TCP_DELACK_MAX_US, wanted).is_ok();
+        for socket in [&stream, &taken] {
+            if taken_here
+                && let Some(cap) =
+                    super::get_int(socket, libc::IPPROTO_TCP, super::TCP_DELACK_MAX_US)
+            {
+                let cap = u128::try_from(cap).unwrap();
+                assert!(
+                    cap >= super::WATCH_DELACK_MAX.as_micros()
+                        && cap < super::WATCH_RTO_MIN.as_micros(),
+                    "acknowledgements are held back less than the least retransmission timeout: {cap} µs"
+                );
+            }
+        }
+        assert_eq!(
+            super::get_int(&taken, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT),
+            Some(0),
+            "a taken socket has no user timeout"
+        );
+        assert!(
+            matches!(
+                super::get_int(&stream, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT),
+                Some(timeout) if timeout > 0
+            ),
+            "a calling socket has one"
+        );
+        assert_eq!(
+            super::get_int(&taken, libc::SOL_SOCKET, libc::SO_KEEPALIVE),
+            Some(1),
+            "the kernel asks after a taken connection's caller"
+        );
+        let buffer = super::get_int(&taken, libc::SOL_SOCKET, libc::SO_RCVBUF)
+            .and_then(|buffer| usize::try_from(buffer).ok())
+            .unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let root = unsafe { libc::geteuid() } == 0;
+        if root {
+            assert!(
+                buffer >= super::WATCH_RECEIVE_BUFFER,
+                "the taken socket has its listener's forced buffer: {buffer}"
+            );
+        } else {
+            assert!(
+                buffer < super::WATCH_RECEIVE_BUFFER,
+                "without the capability nothing is forced: {buffer}"
+            );
+        }
+    }
+}

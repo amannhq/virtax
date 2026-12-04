@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use virtax_cluster::configuration::{MoveReader, MoveWay};
+use virtax_cluster::configuration::{MoveConnections, MoveReader, MoveWay};
 use virtax_cluster::{Configuration, Overcommit};
 
 use crate::spec::{
@@ -312,6 +312,16 @@ fn own_for_worker(node: &WorkerNode) -> Result<toml::map::Map<String, toml::Valu
         own.insert(
             "move_self_check".to_owned(),
             toml::Value::Boolean(move_self_check),
+        );
+    }
+    if let Some(move_connections) = node.move_connections {
+        let connections = match move_connections {
+            MoveConnections::Each => "each",
+            MoveConnections::Shared => "shared",
+        };
+        own.insert(
+            "move_connections".to_owned(),
+            toml::Value::String(connections.to_owned()),
         );
     }
     own.insert(

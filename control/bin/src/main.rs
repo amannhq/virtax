@@ -87,6 +87,16 @@ enum Command {
     Compact,
     /// Mark a frozen disk layer that nothing was ever written to as empty and whole
     Empty { layer: String },
+    /// Show a disk's layers as this control node's state has them: each frozen or live, whole or not, its segments, and which worker has the disk open or still holds it; with no disk, every disk's
+    Layers {
+        /// The disk; every disk when left out
+        disk: Option<String>,
+        /// Only the frozen layers that are not whole and have nothing in the pool, one line each with its disk: those an operator may record empty once no worker holds their disk
+        #[arg(long)]
+        not_whole: bool,
+    },
+    /// Read the node's configuration as a start does, and say "ok" or why it cannot be used, with none of its values
+    CheckConfig,
 }
 
 /// How long a stopping control node gives calls still open: its streams end
@@ -109,6 +119,14 @@ async fn main() -> ExitCode {
                 Command::Revoke { key } => operator::revoke(&config, key).await,
                 Command::Compact => operator::compact(&config).await,
                 Command::Empty { layer } => operator::empty(&config, layer).await,
+                Command::Layers { disk, not_whole } => {
+                    operator::layers(&config, disk, not_whole).await
+                }
+                Command::CheckConfig => {
+                    return virtax_program::checked::config_checked(
+                        Configuration::load(&config).map(drop),
+                    );
+                }
             }
         }
         None => match Configuration::load(&config) {
@@ -187,6 +205,21 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     tokio::spawn(world::watch(api.clone(), stop.clone()));
     tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::spawn(build::tell(api.clone(), stop.clone()));
+    tokio::spawn(build::raise(api.clone(), stop.clone()));
+    let held: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    if let Some(mut watching) = api.cluster.repository().watch_held() {
+        let (held, stop) = (Arc::clone(&held), stop.clone());
+        tokio::spawn(async move {
+            if let Ok(why) = watching.wait_for(Option::is_some).await {
+                let why = why.clone().unwrap_or_default();
+                tracing::error!("this control node takes no part in the cluster any more: {why}");
+                if let Ok(mut held) = held.lock() {
+                    *held = Some(why);
+                }
+                stop.cancel();
+            }
+        });
+    }
     let cluster = Arc::clone(&api.cluster);
     let served = tokio::try_join!(
         virtax_program::serve_tcp_within(
@@ -231,5 +264,8 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     );
     cluster.stop().await;
     served?;
+    if let Some(why) = held.lock().ok().and_then(|held| held.clone()) {
+        anyhow::bail!("this control node takes no part in the cluster: {why}");
+    }
     Ok(())
 }

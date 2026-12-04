@@ -63,6 +63,32 @@ pub enum Order {
         seen: bool,
     },
     Drop(VolumeName),
+    /// Lets a volume go as it is, for a moving machine's switch.
+    Release(VolumeName),
+    /// Takes a released volume back, as its switch did not happen.
+    Resume(VolumeName),
+    /// Gives up a released volume another worker has now.
+    GiveUp(VolumeName),
+    /// Gets a volume open on another worker ready to be opened here, read as
+    /// far as the pool has it, or up to `through`; with `held`, the places
+    /// the worker that writes it said its log holds, read before this
+    /// worker's view has their grants.
+    Follow {
+        volume: VolumeName,
+        through: Option<u64>,
+        held: Vec<(PoolVolumeName, u64)>,
+    },
+    /// Opens a followed volume here from where the worker it leaves let it
+    /// go.
+    TakeOver {
+        volume: VolumeName,
+        live: LayerName,
+        end: u64,
+        sequence: u64,
+        newest: Option<(u32, u64)>,
+    },
+    /// Stops following a volume.
+    Unfollow(VolumeName),
     Grow {
         volume: VolumeName,
         size: u64,
@@ -110,6 +136,45 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
                 seen,
             }),
             Order::Drop(volume) => O::Drop(wire::OrderDrop { volume: volume.0 }),
+            Order::Release(volume) => O::Release(wire::OrderRelease { volume: volume.0 }),
+            Order::Resume(volume) => O::Resume(wire::OrderResume { volume: volume.0 }),
+            Order::GiveUp(volume) => O::GiveUp(wire::OrderGiveUp { volume: volume.0 }),
+            Order::Follow {
+                volume,
+                through: None,
+                ..
+            } => O::Follow(wire::OrderFollow { volume: volume.0 }),
+            Order::Follow {
+                volume,
+                through: Some(through),
+                held,
+            } => O::FollowTo(wire::OrderFollowTo {
+                volume: volume.0,
+                through,
+                held: held
+                    .into_iter()
+                    .map(|(on, at)| wire::Segment {
+                        on: on.0,
+                        at,
+                        r#use: None,
+                    })
+                    .collect(),
+            }),
+            Order::TakeOver {
+                volume,
+                live,
+                end,
+                sequence,
+                newest,
+            } => O::TakeOver(wire::OrderTakeOver {
+                volume: volume.0,
+                live: live.0,
+                end,
+                sequence,
+                newest_slot: newest.map(|(slot, _)| slot),
+                newest_at: newest.map(|(_, at)| at),
+            }),
+            Order::Unfollow(volume) => O::Unfollow(wire::OrderUnfollow { volume: volume.0 }),
             Order::Grow { volume, size } => O::Grow(wire::OrderGrow {
                 volume: volume.0,
                 size,
@@ -146,6 +211,31 @@ impl TryFrom<wire::Ordered> for Order {
                 seen: fetch.seen,
             },
             O::Drop(drop) => Order::Drop(drop.volume.into()),
+            O::Release(release) => Order::Release(release.volume.into()),
+            O::Resume(resume) => Order::Resume(resume.volume.into()),
+            O::GiveUp(give_up) => Order::GiveUp(give_up.volume.into()),
+            O::Follow(follow) => Order::Follow {
+                volume: follow.volume.into(),
+                through: None,
+                held: Vec::new(),
+            },
+            O::FollowTo(follow) => Order::Follow {
+                volume: follow.volume.into(),
+                through: Some(follow.through),
+                held: follow
+                    .held
+                    .into_iter()
+                    .map(|segment| (segment.on.into(), segment.at))
+                    .collect(),
+            },
+            O::TakeOver(take) => Order::TakeOver {
+                volume: take.volume.into(),
+                live: take.live.into(),
+                end: take.end,
+                sequence: take.sequence,
+                newest: take.newest_slot.zip(take.newest_at),
+            },
+            O::Unfollow(unfollow) => Order::Unfollow(unfollow.volume.into()),
             O::Forget(forget) => Order::Forget(
                 forget
                     .layers
@@ -191,12 +281,28 @@ pub struct Heard {
     pub failed: Vec<(Order, String)>,
     pub warm: BTreeSet<VolumeName>,
     pub dropped: BTreeSet<VolumeName>,
+    /// The volumes let go as they are, each as the storage server left it.
+    pub released: BTreeMap<VolumeName, crate::state::Released>,
+    /// The storage server does not know the order to let a volume go as it
+    /// is: it is older than this worker.
+    pub release_unknown: bool,
+    /// The released volumes taken back since they were last ordered.
+    pub resumed: BTreeSet<VolumeName>,
+    /// How far each volume open on another worker is followed here.
+    pub followed: BTreeMap<VolumeName, crate::state::Followed>,
+    /// How far each disk layer of this worker is in the pool, and the end of
+    /// its log then.
+    pub pushed: BTreeMap<LayerName, (u64, u64)>,
     pub fetched: BTreeMap<PointId, Saved>,
     /// How far each save of a layer of memory this worker's storage server
     /// is making has come, until the layer is whole.
     pub saving: BTreeMap<MemoryLayerName, Saving>,
     pub seen: BTreeMap<PointId, SeenFile>,
     pub frozen: BTreeMap<VolumeName, LayerName>,
+    /// The layer each warm volume's writes went to when its storage server
+    /// last said it was warm; a freeze since is in `frozen`, which a warm
+    /// that names its layer clears, so the storage server's last word wins.
+    pub lives: BTreeMap<VolumeName, LayerName>,
     pub local: Option<Vec<LocalLayer>>,
     pub kept: BTreeSet<PointId>,
     pub saved: BTreeSet<MemoryLayerName>,
@@ -242,8 +348,13 @@ impl Order {
             | Order::Bring(_)
             | Order::Keep { .. }
             | Order::Fetch { .. }
-            | Order::Drop(_) => true,
-            Order::Grow { .. } | Order::Forget(_) | Order::Local => false,
+            | Order::Drop(_)
+            | Order::Release(_)
+            | Order::Resume(_)
+            | Order::GiveUp(_)
+            | Order::Follow { .. }
+            | Order::TakeOver { .. } => true,
+            Order::Grow { .. } | Order::Forget(_) | Order::Local | Order::Unfollow(_) => false,
         }
     }
 
@@ -253,7 +364,16 @@ impl Order {
     /// another layer, so those are given once only.
     pub fn is_repeatable(&self) -> bool {
         match self {
-            Order::Warm(_) | Order::Keep { .. } | Order::Fetch { .. } | Order::Drop(_) => true,
+            Order::Warm(_)
+            | Order::Keep { .. }
+            | Order::Fetch { .. }
+            | Order::Drop(_)
+            | Order::Release(_)
+            | Order::Resume(_)
+            | Order::GiveUp(_)
+            | Order::Follow { .. }
+            | Order::TakeOver { .. }
+            | Order::Unfollow(_) => true,
             Order::Freeze { .. }
             | Order::Save(_)
             | Order::Bring(_)
@@ -391,9 +511,26 @@ impl Link {
 
     pub fn order(&self, order: Order) {
         match &order {
-            Order::Warm(volume) | Order::Drop(volume) => self.heard.change(|heard| {
-                heard.warm.remove(volume);
-                heard.dropped.remove(volume);
+            Order::Warm(volume)
+            | Order::Drop(volume)
+            | Order::Release(volume)
+            | Order::GiveUp(volume)
+            | Order::TakeOver { volume, .. } => {
+                self.heard.change(|heard| {
+                    heard.warm.remove(volume);
+                    heard.dropped.remove(volume);
+                    heard.released.remove(volume);
+                    heard.resumed.remove(volume);
+                });
+            }
+            Order::Resume(volume) => self.heard.change(|heard| {
+                heard.resumed.remove(volume);
+            }),
+            Order::Unfollow(volume) => self.heard.change(|heard| {
+                heard.followed.remove(volume);
+            }),
+            Order::Follow { volume, .. } => self.heard.change(|heard| {
+                heard.followed.remove(volume);
             }),
             Order::Fetch { point, .. } => self.heard.change(|heard| {
                 heard.fetched.remove(point);
@@ -544,12 +681,11 @@ async fn hear<C: Cluster>(
         wire::talk_answer::Said::Told(wire::Told {
             told: Some(wire::told::Told::Failed(failed)),
         }) => {
+            let unknown = matches!(&failed.order, Some(wire::Ordered { order: None, .. }));
             let failed_order = failed.order.map(Order::try_from);
-            if let Some(Ok(order)) = &failed_order {
-                heard.answered(|waiting| waiting.same(order));
-            }
             match failed_order {
                 Some(Ok(order @ (Order::Forget(_) | Order::Local))) => {
+                    heard.answered(|waiting| waiting.same(&order));
                     tracing::warn!(?order, why = failed.why, "the storage server kept layers");
                 }
                 Some(Ok(order)) => {
@@ -558,7 +694,30 @@ async fn hear<C: Cluster>(
                         why = failed.why,
                         "the storage server says an order failed"
                     );
+                    let answered = order.clone();
                     heard.change(|heard| heard.failed.push((order, failed.why)));
+                    heard.answered(|waiting| waiting.same(&answered));
+                }
+                _ if unknown => {
+                    let releases = heard.unanswered(&|order| matches!(order, Order::Release(_)));
+                    heard.answered(|order| matches!(order, Order::Release(_)));
+                    tracing::error!(
+                        why = failed.why,
+                        releases = releases.len(),
+                        "the storage server does not know an order this worker sent: a disk let go as it is is the only one it may not know yet"
+                    );
+                    heard.change(|heard| {
+                        heard.release_unknown = true;
+                        for order in releases {
+                            heard.failed.push((
+                                order,
+                                format!(
+                                    "the storage server does not know the order: {}",
+                                    failed.why
+                                ),
+                            ));
+                        }
+                    });
                 }
                 _ => tracing::error!(
                     why = failed.why,
@@ -569,29 +728,76 @@ async fn hear<C: Cluster>(
         }
         wire::talk_answer::Said::Told(wire::Told { told: Some(told) }) => {
             use wire::told::Told as T;
+            let told_end = match &told {
+                T::Pushed(pushed) if pushed.end > 0 => Some(pushed.end),
+                _ => None,
+            };
             match told {
                 T::Warm(warm) => {
-                    tracing::info!(volume = warm.volume, "told warm");
-                    heard.answered(
-                        |order| matches!(order, Order::Warm(volume) if volume.0 == warm.volume),
-                    );
+                    tracing::info!(volume = warm.volume, live = warm.live, "told warm");
+                    heard.answered(|order| {
+                        matches!(order, Order::Warm(volume) | Order::TakeOver { volume, .. } if volume.0 == warm.volume)
+                    });
                     heard.change(|heard| {
-                        heard.warm.insert(warm.volume.into());
+                        let volume = VolumeName::from(warm.volume);
+                        match warm.live.is_empty() {
+                            true => {
+                                heard.lives.remove(&volume);
+                            }
+                            false => {
+                                heard.frozen.remove(&volume);
+                                heard
+                                    .lives
+                                    .insert(volume.clone(), LayerName::from(warm.live));
+                            }
+                        }
+                        heard.warm.insert(volume);
                     });
                 }
                 T::Dropped(dropped) => {
                     tracing::info!(volume = dropped.volume, "told dropped");
-                    heard.answered(
-                        |order| matches!(order, Order::Drop(volume) if volume.0 == dropped.volume),
-                    );
+                    heard.answered(|order| {
+                        matches!(order, Order::Drop(volume) | Order::GiveUp(volume) if volume.0 == dropped.volume)
+                    });
                     heard.change(|heard| {
                         let volume = VolumeName::from(dropped.volume.clone());
                         heard.frozen.remove(&volume);
+                        heard.lives.remove(&volume);
                         heard.dropped.insert(volume);
                     });
                     cluster.register(Change::Dropped {
                         volumes: vec![dropped.volume.into()],
                         by: cluster.node().clone(),
+                    });
+                }
+                T::Released(released) => {
+                    tracing::info!(
+                        volume = released.volume,
+                        live = released.live,
+                        end = released.end,
+                        sequence = released.sequence,
+                        "told released"
+                    );
+                    heard.answered(
+                        |order| matches!(order, Order::Release(volume) if volume.0 == released.volume),
+                    );
+                    heard.change(|heard| {
+                        let volume = VolumeName::from(released.volume.clone());
+                        heard.released.insert(
+                            volume.clone(),
+                            crate::state::Released {
+                                volume,
+                                live: released.live.into(),
+                                end: released.end,
+                                sequence: released.sequence,
+                                held: released
+                                    .held
+                                    .into_iter()
+                                    .map(|segment| (segment.on.into(), segment.at))
+                                    .collect(),
+                                newest: released.newest_slot.zip(released.newest_at),
+                            },
+                        );
                     });
                 }
                 T::Fetched(fetched) => {
@@ -684,23 +890,69 @@ async fn hear<C: Cluster>(
                     heard.answered(|order| {
                         matches!(order, Order::Freeze { volume: ordered, live: made } if *ordered == volume && *made == live)
                     });
-                    cluster.register(Change::Frozen {
-                        volume: volume.clone(),
-                        live: live.clone(),
-                    });
+                    register_unless_known(
+                        cluster,
+                        Change::Frozen {
+                            volume: volume.clone(),
+                            live: live.clone(),
+                        },
+                    );
                     heard.change(|heard| {
                         heard.frozen.insert(volume, live);
+                    });
+                }
+                T::Resumed(resumed) => {
+                    tracing::info!(volume = resumed.volume, "told resumed");
+                    heard.answered(
+                        |order| matches!(order, Order::Resume(volume) if volume.0 == resumed.volume),
+                    );
+                    heard.change(|heard| {
+                        let volume = VolumeName::from(resumed.volume);
+                        heard.released.remove(&volume);
+                        heard.resumed.insert(volume);
+                    });
+                }
+                T::Followed(followed) => {
+                    tracing::debug!(
+                        volume = followed.volume,
+                        at = followed.at,
+                        sequence = followed.sequence,
+                        ready = followed.ready,
+                        "told followed"
+                    );
+                    heard.answered(
+                        |order| matches!(order, Order::Follow { volume, .. } if volume.0 == followed.volume),
+                    );
+                    heard.change(|heard| {
+                        heard.followed.insert(
+                            VolumeName::from(followed.volume),
+                            crate::state::Followed {
+                                at: followed.at,
+                                sequence: followed.sequence,
+                                ready: followed.ready,
+                            },
+                        );
                     });
                 }
                 T::Kept(kept) => {
                     let point = PointId::from(kept.point);
                     heard.answered(|order| matches!(order, Order::Keep { point: ordered, .. } if *ordered == point));
-                    cluster.register(Change::Kept(point.clone()));
+                    register_unless_known(cluster, Change::Kept(point.clone()));
                     heard.change(|heard| {
                         heard.kept.insert(point);
                     });
                 }
                 told => match change(told, cluster.node()) {
+                    Some(Change::Pushed { layer, through }) => {
+                        let end = match &told_end {
+                            Some(end) => *end,
+                            None => through,
+                        };
+                        heard.change(|heard| {
+                            heard.pushed.insert(layer.clone(), (through, end));
+                        });
+                        cluster.register(Change::Pushed { layer, through });
+                    }
                     Some(change) => {
                         match &change {
                             Change::Whole(AnyLayer::Memory(whole)) => {
@@ -723,7 +975,7 @@ async fn hear<C: Cluster>(
                             }
                             _ => {}
                         }
-                        cluster.register(change);
+                        register_unless_known(cluster, change);
                     }
                     None => tracing::warn!("the storage server told something unreadable"),
                 },
@@ -734,6 +986,50 @@ async fn hear<C: Cluster>(
             tracing::warn!("the storage server told nothing");
             None
         }
+    }
+}
+
+/// Reports `change` to the cluster unless the cluster's state shows it
+/// already: what a storage server tells again on a new link is mostly what
+/// the cluster has, and reporting it again would pile reports up behind
+/// which a disk's writes wait. A change the state does not show is reported
+/// as it is, for the cluster to apply or refuse.
+fn register_unless_known<C: Cluster>(cluster: &C, change: Change) {
+    if known(&cluster.state(), &change) {
+        tracing::debug!(
+            ?change,
+            "told what the cluster has already: not reported again"
+        );
+        return;
+    }
+    cluster.register(change);
+}
+
+/// Whether the cluster's state shows `change` already. A change about a
+/// point or a layer the state does not have yet is reported: this worker's
+/// own report of it may not be applied here yet.
+fn known(state: &crate::state::State, change: &Change) -> bool {
+    match change {
+        Change::Kept(point) | Change::Whole(AnyLayer::State(point)) => state
+            .points
+            .get(point)
+            .is_some_and(|known| known.kept_in_pool),
+        Change::Whole(AnyLayer::Memory(layer)) => {
+            state.memory.get(layer).is_some_and(|known| known.whole)
+        }
+        Change::Whole(AnyLayer::Disk(layer)) => state
+            .layers
+            .get(layer)
+            .is_some_and(|known| matches!(known.is, crate::state::LayerIs::Frozen { whole: true })),
+        Change::Here { layer, on } => state
+            .memory
+            .get(layer)
+            .is_some_and(|known| known.here.contains(on)),
+        Change::Frozen { volume, live } => state
+            .volumes
+            .get(volume)
+            .is_some_and(|known| known.live.as_ref() == Some(live)),
+        _ => false,
     }
 }
 
@@ -779,7 +1075,10 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         | T::Sizes(_)
         | T::Disk(_)
         | T::Waiting(_)
-        | T::Saving(_) => {
+        | T::Saving(_)
+        | T::Released(_)
+        | T::Resumed(_)
+        | T::Followed(_) => {
             return None;
         }
     })
@@ -945,6 +1244,8 @@ mod answer_tests;
 mod dropped_tests;
 #[cfg(test)]
 mod given_back_tests;
+#[cfg(test)]
+mod known_tests;
 
 #[cfg(test)]
 mod tests {

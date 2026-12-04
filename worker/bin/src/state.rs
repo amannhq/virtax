@@ -54,6 +54,19 @@ pub struct Volume {
     /// The worker that still has the volume, until it says it let it go.
     #[serde(default)]
     pub held: Option<NodeName>,
+    /// Where the live layer was left when the volume was last handed to
+    /// another worker at a switch.
+    #[serde(default)]
+    pub left: Option<LiveLeft>,
+}
+
+/// A live layer as the worker that had it left it at a switch: the end of
+/// its log and the sequence of the batch after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveLeft {
+    pub layer: LayerName,
+    pub end: u64,
+    pub sequence: u64,
 }
 
 impl Volume {
@@ -384,6 +397,41 @@ pub enum Doing {
     Hibernation,
 }
 
+/// One disk of a moving machine as the worker it leaves let it go at the
+/// switch: its live layer still live, everything of it up to `sequence` in
+/// the pool, at the places `held`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Released {
+    pub volume: VolumeName,
+    pub live: LayerName,
+    pub end: u64,
+    pub sequence: u64,
+    pub held: Vec<(PoolVolumeName, u64)>,
+    /// The slot and log position of the checkpoint last written whole, which
+    /// the worker that writes the layer next leaves as it is.
+    pub newest: Option<(u32, u64)>,
+}
+
+/// How far a volume open on another worker is followed here, as the storage
+/// server last told it: its live layer's log read up to `at`, whose next
+/// batch is `sequence`, and whether every frozen layer of it is open here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Followed {
+    pub at: u64,
+    pub sequence: u64,
+    pub ready: bool,
+}
+
+/// The switch of a moving machine: from this change on it is on `to`, each
+/// of its volumes open there with its live layer carried on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Switch {
+    pub machine: MachineId,
+    pub from: NodeName,
+    pub to: NodeName,
+    pub volumes: Vec<Released>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Transition {
@@ -478,6 +526,50 @@ pub enum Change {
 }
 
 impl State {
+    /// Applies `switch` as the cluster does: the machine is on the worker
+    /// it moves to, as it was there, and each of its volumes is open there.
+    pub fn switch(&mut self, switch: &Switch) -> Result<(), Refused> {
+        let found = self
+            .machines
+            .get(&switch.machine)
+            .ok_or_else(|| Refused::NoSuchMachine(switch.machine.clone()))?;
+        if found.on.as_ref() != Some(&switch.from) || found.moving.as_ref() != Some(&switch.to) {
+            return Err(Refused::Wrong(String::from(
+                "the machine is not moving from that worker to that one",
+            )));
+        }
+        if !matches!(found.phase, Phase::Running | Phase::Paused) {
+            return Err(Refused::Wrong(String::from(
+                "the machine neither runs nor is paused",
+            )));
+        }
+        for released in &switch.volumes {
+            let volume = self
+                .volumes
+                .get(&released.volume)
+                .ok_or_else(|| Refused::NoSuchVolume(released.volume.clone()))?;
+            if volume.live.as_ref() != Some(&released.live)
+                || volume.open.as_ref() != Some(&switch.from)
+            {
+                return Err(Refused::Wrong(String::from(
+                    "a volume is not as the switch names it",
+                )));
+            }
+        }
+        for released in &switch.volumes {
+            if let Some(volume) = self.volumes.get_mut(&released.volume) {
+                volume.open = Some(switch.to.clone());
+                volume.held = Some(switch.to.clone());
+            }
+        }
+        if let Some(found) = self.machines.get_mut(&switch.machine) {
+            found.on = Some(switch.to.clone());
+            found.moving = None;
+            found.from = None;
+        }
+        Ok(())
+    }
+
     pub fn new(segment: u64, pools: Vec<Stretch>) -> Self {
         Self {
             segment,
@@ -561,6 +653,7 @@ impl State {
                 live: Some(live.clone()),
                 open: None,
                 held: None,
+                left: None,
             },
         );
         Ok(live)
@@ -591,6 +684,7 @@ impl State {
             live: None,
             open: None,
             held: None,
+            left: None,
         };
         match self.volumes.contains_key(&as_) {
             true => Err(Refused::Exists(format!("volume {as_}"))),
@@ -968,6 +1062,10 @@ impl State {
         Ok(placed)
     }
 
+    /// The volume as its storage server reads it: its chain, with a frozen
+    /// layer the cluster knows whole and empty, nothing of it in the pool,
+    /// left out, since reads go through it to the layers below and the
+    /// storage server opens a frozen layer only from what is in the pool.
     pub fn volume(&self, name: &VolumeName) -> Result<(wire::Volume, Vec<wire::Segment>), Refused> {
         let volume = self
             .volumes
@@ -976,6 +1074,12 @@ impl State {
         let chain = volume
             .frozen
             .iter()
+            .filter(|layer| {
+                !self
+                    .layers
+                    .get(*layer)
+                    .is_some_and(|found| found.is_whole() && found.segments.is_empty())
+            })
             .map(|layer| wire::Layer {
                 layer: layer.0.clone(),
                 is: wire::layer::Is::Frozen.into(),
@@ -1008,6 +1112,11 @@ impl State {
                     .as_ref()
                     .or(volume.open.as_ref())
                     .map(|node| node.0.clone()),
+                left: volume.left.as_ref().map(|left| wire::LiveLeft {
+                    layer: left.layer.0.clone(),
+                    end: left.end,
+                    sequence: left.sequence,
+                }),
             },
             segments,
         ))
@@ -1543,6 +1652,7 @@ mod tests {
                 live: Some(live.clone()),
                 open: None,
                 held: None,
+                left: None,
             },
         );
         state.layers.insert(
@@ -1800,6 +1910,53 @@ mod tests {
                 is: LayerIs::Frozen { whole: false },
                 segments: Vec::new(),
             },
+        );
+    }
+
+    /// A frozen layer the cluster knows whole with nothing of it in the
+    /// pool (one an operator recorded empty) is left out of the volume as its
+    /// storage server reads it; a whole layer with segments, and one not
+    /// whole yet, stay.
+    #[test]
+    fn a_whole_frozen_layer_with_nothing_in_the_pool_is_left_out_of_the_volume_a_storage_server_reads()
+     {
+        let mut state = state();
+        let layer = |whole: bool, segments: Vec<Placed>| Layer {
+            is: LayerIs::Frozen { whole },
+            segments,
+        };
+        let placed = Placed {
+            on: "storage-1".into(),
+            at: 0,
+            by: "worker-0".into(),
+        };
+        state
+            .layers
+            .insert("written".into(), layer(true, vec![placed]));
+        state.layers.insert("empty".into(), layer(true, Vec::new()));
+        state
+            .layers
+            .insert("pushing".into(), layer(false, Vec::new()));
+        let name = VolumeName::from("m.root");
+        let live = state
+            .add_volume(
+                name.clone(),
+                MIB,
+                &["written".into(), "empty".into(), "pushing".into()],
+            )
+            .unwrap();
+        let chain: Vec<String> = state
+            .volume(&name)
+            .unwrap()
+            .0
+            .chain
+            .into_iter()
+            .map(|layer| layer.layer)
+            .collect();
+        assert_eq!(
+            chain,
+            vec!["written".to_owned(), "pushing".to_owned(), live.0],
+            "only the whole layer with nothing in the pool is left out"
         );
     }
 

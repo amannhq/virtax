@@ -23,6 +23,8 @@ use crate::state::{AnyLayer, PIECE, Stretch};
 
 mod held_back;
 mod pile;
+mod questions;
+mod switch_barrier;
 
 const PATIENCE: Duration = Duration::from_secs(120);
 const P0: u64 = 4 * PIECE;
@@ -233,7 +235,7 @@ impl Pool {
             .await
             .unwrap();
             serve_cluster(real.cluster(), at, false, &stop);
-            control.learns(&worker).await.unwrap();
+            super::hibernation::learns(&control, &worker).await;
             workers.push(real);
         }
         let mut pool = Self {
@@ -368,7 +370,11 @@ impl Pool {
             loop {
                 match self.control.proposer().propose(proposed.clone()).await {
                     Ok((at, Some(virtax_cluster::apply::Outcome::Done(_)))) => {
-                        self.control.repository().reached(at).await;
+                        self.control
+                            .repository()
+                            .reached(at)
+                            .await
+                            .expect("control is not held up");
                         return;
                     }
                     Ok((_, other)) => panic!("{proposed:?} was not taken: {other:?}"),

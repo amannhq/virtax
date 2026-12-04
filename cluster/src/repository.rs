@@ -11,6 +11,12 @@ use crate::proto::{Change, State};
 use crate::raft::Shared;
 use crate::{Agreed, Position, apply};
 
+/// This node is held up: its build cannot apply what the cluster agreed, so
+/// its copy of the state goes no further.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("this node is held up: {0}")]
+pub struct Held(pub String);
+
 pub struct Repository {
     shared: Option<Arc<Shared>>,
     overrides: Mutex<Overrides>,
@@ -102,6 +108,18 @@ impl Repository {
             Some(shared) => shared.stopped(patience).await,
             None => true,
         }
+    }
+
+    /// What holds this node up while its build cannot apply what the
+    /// cluster agreed, in plain words; none while nothing does.
+    pub fn held(&self) -> Option<String> {
+        self.shared.as_ref().and_then(|shared| shared.held())
+    }
+
+    /// Follows what holds this node up; none for a repository without a
+    /// state machine.
+    pub fn watch_held(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        self.shared.as_ref().map(|shared| shared.watch_held())
     }
 
     pub fn agreed(&self) -> (Position, Arc<State>) {
@@ -197,10 +215,34 @@ impl Repository {
         state
     }
 
-    pub async fn reached(&self, at: Position) {
-        if let Some(shared) = &self.shared {
-            let mut watch = shared.watch();
-            let _ = watch.wait_for(|current| current.at >= at).await;
+    /// Waits until this node's copy of the state holds the change at `at`;
+    /// it never will once the node is held up, and the wait then ends with
+    /// what holds it up.
+    pub async fn reached(&self, at: Position) -> Result<(), Held> {
+        let Some(shared) = &self.shared else {
+            return Ok(());
+        };
+        let mut current = shared.watch();
+        let mut held = shared.watch_held();
+        loop {
+            if current.borrow_and_update().at >= at {
+                return Ok(());
+            }
+            if let Some(why) = held.borrow_and_update().clone() {
+                return Err(Held(why));
+            }
+            tokio::select! {
+                changed = current.changed() => {
+                    if changed.is_err() {
+                        return Err(Held(String::from("this node's state machine has stopped")));
+                    }
+                }
+                changed = held.changed() => {
+                    if changed.is_err() {
+                        return Err(Held(String::from("this node's state machine has stopped")));
+                    }
+                }
+            }
         }
     }
 

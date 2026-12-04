@@ -9,6 +9,21 @@ service StorageLink {
 service Storage {
   rpc Attach(AttachRequest) returns (AttachAnswer);
   rpc Detach(DetachRequest) returns (DetachAnswer);
+  // What this storage server serves and follows now: read only, for a
+  // worker that is being emptied before a rollout.
+  rpc Serving(ServingRequest) returns (ServingAnswer);
+}
+
+message ServingRequest {}
+
+message ServingAnswer {
+  // The volumes warm here: served to this worker's machines, or let go for a
+  // switch and not given up yet.
+  repeated string warm = 1;
+  // The volumes open on another worker that this one follows.
+  repeated string followed = 2;
+  // The volumes a vmm has attached.
+  repeated string attached = 3;
 }
 
 message AnyLayer {
@@ -33,6 +48,15 @@ message Volume {
   uint64 size = 4;
   repeated Layer chain = 2;
   optional string open = 3;
+  // Where the live layer was left when the volume was last handed to
+  // another worker at a switch.
+  optional LiveLeft left = 5;
+}
+
+message LiveLeft {
+  string layer = 1;
+  uint64 end = 2;
+  uint64 sequence = 3;
 }
 
 message Free {}
@@ -97,6 +121,9 @@ message Asked {
 message TellPushed {
   string layer = 1;
   uint64 through = 2;
+  // The end of the layer's log on this worker when it was pushed through
+  // `through`: what is not in the pool yet is the difference.
+  uint64 end = 3;
 }
 
 message TellWhole {
@@ -114,6 +141,9 @@ message TellFrozen {
 
 message TellWarm {
   string volume = 1;
+  // The layer this storage server writes the volume's writes to; empty from
+  // a storage server of a build before, which does not say.
+  string live = 2;
 }
 
 message TellKept {
@@ -162,6 +192,8 @@ message TellSizes {
 
 message Told {
   oneof told {
+    TellResumed resumed = 17;
+    TellFollowed followed = 18;
     TellPushed pushed = 1;
     TellWhole whole = 2;
     TellHere here = 3;
@@ -177,7 +209,26 @@ message Told {
     TellDisk disk = 13;
     TellWaiting waiting = 14;
     TellSaving saving = 15;
+    TellReleased released = 16;
   }
+}
+
+// A volume let go as it is, for the switch of the machine that has it: its
+// live layer stays live, everything written to it is in the pool, and the
+// volume is no longer served here. The worker the machine moves to carries
+// the live layer on from here.
+message TellReleased {
+  string volume = 1;
+  string live = 2;
+  // The end of the live layer's log, and the last sequence written to it.
+  uint64 end = 3;
+  uint64 sequence = 4;
+  // Every place of the pool the live layer's log holds.
+  repeated Segment held = 5;
+  // The slot and the log position of the checkpoint this worker last wrote
+  // whole: whoever writes the layer next never writes over that slot.
+  optional uint32 newest_slot = 6;
+  optional uint64 newest_at = 7;
 }
 
 // The volumes a machine's write has waited more than a second on, for their
@@ -278,6 +329,15 @@ message OrderDrop {
   string volume = 1;
 }
 
+// Let a volume go as it is, for a moving machine's switch: put what its live
+// layer holds into the pool and stop serving it, with nothing frozen and no
+// new live layer. Answered with TellReleased. A Warm of the same volume on
+// this worker afterwards serves the same live layer again, from where it
+// was let go.
+message OrderRelease {
+  string volume = 1;
+}
+
 message OrderForget {
   repeated AnyLayer layers = 1;
 }
@@ -296,6 +356,12 @@ message TraceContext {
 
 message Ordered {
   oneof order {
+    OrderResume resume = 13;
+    OrderGiveUp give_up = 14;
+    OrderFollow follow = 15;
+    OrderFollowTo follow_to = 16;
+    OrderTakeOver take_over = 17;
+    OrderUnfollow unfollow = 18;
     OrderWarm warm = 1;
     OrderFreeze freeze = 2;
     OrderSave save = 3;
@@ -306,6 +372,7 @@ message Ordered {
     OrderForget forget = 8;
     OrderLocal local = 9;
     OrderGrow grow = 10;
+    OrderRelease release = 12;
   }
   optional TraceContext trace = 11;
 }
@@ -331,12 +398,92 @@ message AttachRequest {
 
 message AttachAnswer {
   string attached = 1;
+  // This attachment's number, never 0 and greater than any number answered
+  // before for the volume, also by this storage server before it was started
+  // again: a Detach names it to let go of this attachment and of no later
+  // one. A vmm that attaches a volume it has already keeps its link and is
+  // answered a new number, which supersedes the one it had.
+  uint64 attachment = 2;
 }
 
 message DetachRequest {
   string volume = 1;
+  // The attachment to let go of, as its AttachAnswer numbered it; 0 lets go
+  // of the volume's current attachment, as a vmm of a build before asks.
+  uint64 attachment = 2;
 }
 
 message DetachAnswer {
   string detached = 1;
+  // The attachment named is not the volume's current one: nothing was let
+  // go, as a later attachment has the volume.
+  bool superseded = 2;
+}
+
+// A released volume was taken back: it is served here again, its live layer
+// going on from where it was let go.
+message TellResumed {
+  string volume = 1;
+}
+
+// How far a volume open on another worker is followed here: its live layer's
+// log read from the pool up to `at`, whose next batch is `sequence`, and
+// whether every frozen layer of it is open here.
+message TellFollowed {
+  string volume = 1;
+  uint64 at = 2;
+  uint64 sequence = 3;
+  bool ready = 4;
+}
+
+// Take a released volume back, as its switch did not happen: it is served
+// here again. Answered with TellResumed.
+message OrderResume {
+  string volume = 1;
+}
+
+// Give up a released volume that another worker has now: nothing of its live
+// layer is pushed, cleaned or given back from here any more. Answered with
+// TellDropped.
+message OrderGiveUp {
+  string volume = 1;
+}
+
+// Get a volume open on another worker ready to be opened here: its frozen
+// layers opened and its live layer's log read from the pool as far as the
+// pool has it. Answered with TellFollowed.
+message OrderFollow {
+  string volume = 1;
+}
+
+// Read a followed volume's live layer on, up to `through` and never past it.
+// Answered with TellFollowed.
+message OrderFollowTo {
+  string volume = 1;
+  uint64 through = 2;
+  // Places of the pool the worker that writes the live layer said its log
+  // holds, as it let the layer go: read for the layer's segments before this
+  // worker's view of the cluster has their grants. Only a segment whose own
+  // header names the layer is taken from them; the cluster's view decides
+  // the rest, as without them.
+  repeated Segment held = 3;
+}
+
+// Open a followed volume here, its live layer still live, from where the
+// worker it leaves let it go: read on to `end`, which must be the end of the
+// log the pool has and `sequence` the next batch there, and written on from
+// the next segment, the next checkpoint going into the slot other than
+// `newest_slot`. Answered with TellWarm.
+message OrderTakeOver {
+  string volume = 1;
+  string live = 2;
+  uint64 end = 3;
+  uint64 sequence = 4;
+  optional uint32 newest_slot = 5;
+  optional uint64 newest_at = 6;
+}
+
+// Stop following a volume. Not answered.
+message OrderUnfollow {
+  string volume = 1;
 }

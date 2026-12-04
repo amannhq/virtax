@@ -222,6 +222,7 @@ impl Netlink {
                 link.header.change_mask = LinkFlags::Up;
             }
             Change::Mtu(mtu) => link.attributes.push(LinkAttribute::Mtu(u32::from(mtu))),
+            Change::QueueLength(frames) => link.attributes.push(LinkAttribute::TxQueueLen(frames)),
             Change::Hardware(hardware) => link
                 .attributes
                 .push(LinkAttribute::Address(hardware.to_vec())),
@@ -378,6 +379,8 @@ impl Netlink {
 pub(crate) enum Change {
     Up,
     Mtu(u16),
+    /// How many frames each of the device's queues holds before it drops.
+    QueueLength(u32),
     Hardware(virtax_network_maps::Hardware),
     NoIpv6,
 }

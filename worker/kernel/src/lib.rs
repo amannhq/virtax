@@ -11,13 +11,13 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-pub use control::{Control, Held, Keeping, Told};
+pub use control::{Control, Held, Keeping, Listed, Told};
 pub use failures::{
     CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, LayerExists, LayerInUse,
-    LayerIncomplete, MergeFailure, NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared, NotTogether,
-    OutgoingFailure, RegionInUse, RemoveFailure, Unencodable, WriteFailure,
+    LayerIncomplete, MergeFailure, NoRoom, NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared,
+    NotTogether, OutgoingFailure, RegionInUse, RemoveFailure, Unencodable, WriteFailure,
 };
-pub use memory::Memory;
+pub use memory::{Memory, Sealed};
 pub use names::{BadName, MemoryLayerName, MemoryName, RegionName};
 pub use pages::Pages;
 pub use region::{Chain, Region, Under};
@@ -28,6 +28,71 @@ pub const MEMORY: &str = "/dev/virtax-memory";
 pub const STORAGE: &str = "/dev/virtax-storage";
 pub const PAGE: u64 = 4096;
 
+const COPIES_OUTSIDE_LOCKS: &str = "/sys/module/virtax_host/parameters/copies_outside_locks";
+/// Where the loaded host module says the number of the ABI it speaks.
+pub const ABI_PARAMETER: &str = "/sys/module/virtax_host/parameters/abi";
+const MODULE: &str = "/sys/module/virtax_host";
+
+/// The numbers of the module's ABI this build can use: 2, and 1, which has
+/// no regions listing ([`Control::regions`] says None) and lays past keep
+/// with no bound (no [`NoRoom`]).
+pub const KNOWN_ABIS: &[u32] = &[1, abi::VERSION];
+
+/// The number of the ABI the loaded host module speaks, from its parameter
+/// `abi`; None when no host module is loaded. A module from before it said
+/// its number speaks ABI 1.
+pub fn module_abi() -> io::Result<Option<u32>> {
+    module_abi_at(Path::new(MODULE))
+}
+
+fn module_abi_at(module: &Path) -> io::Result<Option<u32>> {
+    if !module.is_dir() {
+        return Ok(None);
+    }
+    match std::fs::read_to_string(module.join("parameters/abi")) {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|_| io::Error::other(format!("the host module's ABI reads as {value:?}"))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(1)),
+        Err(error) => Err(error),
+    }
+}
+
+/// The loaded host module's ABI number when this build knows it, None when
+/// no host module is loaded (a program may start without one, and fails on
+/// its device when it uses it); an error that names both numbers when the
+/// module speaks one this build does not know, for a program to refuse to
+/// start with.
+pub fn known_abi() -> io::Result<Option<u32>> {
+    known_abi_at(Path::new(MODULE))
+}
+
+fn known_abi_at(module: &Path) -> io::Result<Option<u32>> {
+    match module_abi_at(module)? {
+        None => Ok(None),
+        Some(speaks) if KNOWN_ABIS.contains(&speaks) => Ok(Some(speaks)),
+        Some(speaks) => Err(io::Error::other(format!(
+            "the host module speaks ABI {speaks}; this build knows {KNOWN_ABIS:?}: load the module built with it"
+        ))),
+    }
+}
+
+/// Whether the loaded host module copies to and from its callers only with
+/// none of its locks held, so that a process may read a region through
+/// [`Control::read`] and ask [`Control::written`] while its own threads
+/// fault on a mapping of that region. A module from before that held a
+/// region's lock through the copy, and such a process could deadlock; it
+/// says nothing here, as does a host with no module loaded.
+pub fn copies_outside_locks() -> io::Result<bool> {
+    match std::fs::read_to_string(COPIES_OUTSIDE_LOCKS) {
+        Ok(value) => Ok(value.trim() == "Y"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn open_device(device: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).write(true).open(device)
 }
@@ -35,6 +100,36 @@ fn open_device(device: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_abi_is_none_with_no_module_one_with_a_module_that_does_not_say_and_its_number_otherwise()
+    {
+        let dir = std::env::temp_dir().join(format!("virtax-abi-{}", std::process::id()));
+        let module = dir.join("virtax_host");
+        assert_eq!(module_abi_at(&module).unwrap(), None, "no module loaded");
+        assert_eq!(
+            known_abi_at(&module).unwrap(),
+            None,
+            "no module is not refused"
+        );
+        std::fs::create_dir_all(module.join("parameters")).unwrap();
+        assert_eq!(
+            module_abi_at(&module).unwrap(),
+            Some(1),
+            "a module that says no number"
+        );
+        std::fs::write(module.join("parameters/abi"), format!("{}\n", abi::VERSION)).unwrap();
+        assert_eq!(known_abi_at(&module).unwrap(), Some(abi::VERSION));
+        std::fs::write(module.join("parameters/abi"), "99\n").unwrap();
+        let refused = known_abi_at(&module).unwrap_err().to_string();
+        assert!(refused.contains("speaks ABI 99"), "{refused}");
+        std::fs::write(module.join("parameters/abi"), "x\n").unwrap();
+        assert!(
+            module_abi_at(&module).is_err(),
+            "a number that does not read"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_module_is_built_from_the_c_and_the_zig() {

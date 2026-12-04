@@ -104,7 +104,14 @@ pub struct Vm {
     given: Arc<virtio::balloon::Given>,
     kernel: bool,
     reporting: bool,
+    /// How long the last pause took, from the order until every processor
+    /// was out of the machine, in microseconds.
+    paused_us: std::sync::atomic::AtomicU64,
 }
+
+/// What each step of taking a machine's state took, in microseconds, in
+/// order.
+pub type Taken = Vec<(String, u128)>;
 
 const BAR: u64 = 0x8000;
 pub const EJECT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -507,6 +514,7 @@ struct Built {
     endings: UnboundedSender<Ending>,
     vcpus: Vec<kvm_ioctls::VcpuFd>,
     room: Room,
+    giver: Arc<memory::Giver>,
     steps: Steps,
 }
 
@@ -723,6 +731,7 @@ impl Built {
             endings,
             vcpus,
             room,
+            giver,
             steps,
         })
     }
@@ -808,8 +817,10 @@ impl Built {
             endings,
             vcpus,
             room,
+            giver,
             mut steps,
         } = self;
+        giver.seal()?;
         let size = shape.size;
         let reporting = shape.reporting;
         let kernel = matches!(fittings.boot, crate::fitting::Boot::Kernel { .. });
@@ -876,6 +887,7 @@ impl Built {
         steps.mark("told");
         steps.log(how.said());
         Ok(Vm {
+            paused_us: std::sync::atomic::AtomicU64::new(0),
             processors,
             root,
             serial,
@@ -925,6 +937,7 @@ impl Prepared {
             return Err(NotRestored::NotAsBuilt(self.0.shape.clone()));
         }
         fits_here(state, self.0.shape.room.cpus).map_err(NotRestored::Failed)?;
+        self.0.giver.seal().map_err(NotRestored::Failed)?;
         let joined = lock(&self.0.root).join();
         if let Err(error) = joined {
             return Err(
@@ -1118,7 +1131,12 @@ impl Vm {
     }
 
     pub fn pause(&self) {
+        let started = std::time::Instant::now();
         self.processors.pause();
+        self.paused_us.store(
+            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Lets the machine's processors run only `share` of the time; 1 lets
@@ -1162,26 +1180,43 @@ impl Vm {
     }
 
     pub fn save(&self) -> anyhow::Result<saved::State> {
-        let started = std::time::Instant::now();
+        self.save_timed().map(|(state, _)| state)
+    }
+
+    /// Takes the machine's state as [`Vm::save`] does, and says what each
+    /// step took: the pause before it, each device, each processor, the
+    /// interrupt controllers.
+    pub fn save_timed(&self) -> anyhow::Result<(saved::State, Taken)> {
+        let mut steps: Taken = vec![(
+            String::from("pause"),
+            u128::from(self.paused_us.load(std::sync::atomic::Ordering::Relaxed)),
+        )];
         let (devices, pci_address) = {
             let mut root = lock(&self.root);
-            (root.save()?, root.address())
+            (root.save_timed(&mut steps)?, root.address())
         };
-        tracing::debug!(took = ?started.elapsed(), "the devices are quiet and saved");
         let present = self.processors.present();
-        let processors = self
+        let started = std::time::Instant::now();
+        let mut processors = Vec::new();
+        for (id, vcpu) in self
             .processors
             .vcpus()
             .iter()
             .enumerate()
             .filter(|(id, _)| present.get(*id).copied().unwrap_or(false))
-            .map(|(id, vcpu)| {
+        {
+            let reading = std::time::Instant::now();
+            processors.push(
                 arch::save_processor(&lock(vcpu), &self.host)
-                    .with_context(|| format!("cannot save processor {id}"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        tracing::debug!(took = ?started.elapsed(), "the processors are saved");
-        Ok(saved::State {
+                    .with_context(|| format!("cannot save processor {id}"))?,
+            );
+            steps.push((format!("cpu{id}"), reading.elapsed().as_micros()));
+        }
+        steps.push((String::from("processors"), started.elapsed().as_micros()));
+        let started = std::time::Instant::now();
+        let chips = arch::save_chips(&self.vm)?;
+        steps.push((String::from("chips"), started.elapsed().as_micros()));
+        let state = saved::State {
             architecture: arch::ARCHITECTURE.into(),
             cpus: u32::try_from(processors.len())?,
             memory: self.size,
@@ -1195,7 +1230,7 @@ impl Vm {
             possible: u32::from(self.room.cpus),
             growth: self.room.memory,
             processors,
-            chips: Some(arch::save_chips(&self.vm)?),
+            chips: Some(chips),
             legacy: Some(saved::Legacy {
                 serial: Some(lock(&self.serial).save()),
                 clock_index: u32::from(lock(&self.clock).index()),
@@ -1203,7 +1238,8 @@ impl Vm {
             }),
             devices,
             assets: String::new(),
-        })
+        };
+        Ok((state, steps))
     }
 
     pub fn connector(&self) -> virtio::vsock::Connector {
@@ -1252,3 +1288,6 @@ mod reached {
         );
     }
 }
+
+#[cfg(test)]
+mod untouched_tests;

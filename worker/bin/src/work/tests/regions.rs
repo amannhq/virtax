@@ -5,9 +5,12 @@ fn chunk(at: u64, data: Vec<u8>, zeros: u64) -> crate::proto::PageChunk {
         machine: "m".into(),
         round: 0,
         at,
-        data,
+        data: data.into(),
         zeros,
         over: String::new(),
+        runs: Vec::new(),
+        attempt: String::new(),
+        again: 0,
     }
 }
 
@@ -153,6 +156,7 @@ async fn each_regions_pages_stand_in_place_of_its_own_round_0_layer_on_a_machine
     );
     client
         .expect(crate::proto::ExpectRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
             built: None,

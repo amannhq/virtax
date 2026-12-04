@@ -29,6 +29,15 @@ pub enum Source {
     /// A disk's writes wait for what the disk holds in the pool to come
     /// within its bound.
     PoolRoom,
+    /// The machine's processors were slowed for a move and its vmm has not
+    /// yet let them run freely again, though the worker keeps asking.
+    Slowed,
+    /// A disk of the machine is not open on this worker in the cluster's
+    /// state: the machine cannot move until it is.
+    Open,
+    /// The machine moved and the worker it moved to has not run it yet: this
+    /// worker keeps it held still, with all of it, until it does.
+    Moved,
 }
 
 const BETWEEN: &str = "; ";

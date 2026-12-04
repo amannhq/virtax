@@ -208,3 +208,64 @@ fn faults_by_depth() {
     removed(&control, vec![(region, written)]);
     crate::common::forgotten(&control, &shared);
 }
+
+/// A process with a region mapped forks (as the worker does to start a vmm,
+/// with a pre_exec step) without the fork copying the region's mapping: the
+/// child does not have it, and the fork takes about as long as with nothing
+/// mapped.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_process_with_a_region_mapped_forks_without_copying_the_mapping() {
+    const PAGES: u64 = 1 << 18;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let forked = || {
+        let started = std::time::Instant::now();
+        // SAFETY: the child only calls madvise and _exit, which are async-signal-safe.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "{}", std::io::Error::last_os_error());
+        (child, started)
+    };
+    let (child, started) = forked();
+    if child == 0 {
+        // SAFETY: ends the child at once.
+        unsafe { libc::_exit(0) };
+    }
+    let bare = started.elapsed();
+    let mut status = 0;
+    // SAFETY: waits for the child just made.
+    unsafe { libc::waitpid(child, &mut status, 0) };
+    let (region, mapping) = mapped(&control, PAGES, &[], &format!("forked-{run}"));
+    let address = mapping.address();
+    for index in 0..PAGES {
+        address.write(index, 1);
+    }
+    let at = address.0 as usize;
+    let size = mapping.size;
+    let (child, started) = forked();
+    if child == 0 {
+        // SAFETY: asks about the parent's mapping's range, in the child; madvise fails with ENOMEM where nothing is mapped.
+        let mapped_here =
+            unsafe { libc::madvise(at as *mut libc::c_void, size, libc::MADV_NORMAL) } == 0;
+        // SAFETY: ends the child at once.
+        unsafe { libc::_exit(i32::from(mapped_here)) };
+    }
+    let with_region = started.elapsed();
+    // SAFETY: waits for the child just made.
+    unsafe { libc::waitpid(child, &mut status, 0) };
+    println!(
+        "virtax-try: fork with nothing mapped took {:.3} ms, with a 1 GiB region mapped and written {:.3} ms; the child {} the mapping",
+        bare.as_secs_f64() * 1000.0,
+        with_region.as_secs_f64() * 1000.0,
+        if libc::WEXITSTATUS(status) == 0 {
+            "did not have"
+        } else {
+            "had"
+        }
+    );
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "the child does not have the region's mapping"
+    );
+    removed(&control, vec![(region, mapping)]);
+}

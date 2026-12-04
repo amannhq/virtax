@@ -123,6 +123,7 @@ impl FakeCluster {
                     is: layer::Is::Live.into(),
                 }],
                 open: Some("worker-test".to_owned()),
+                left: None,
             }),
             segments: self.holding(&AnyLayer {
                 kind: Some(any_layer::Kind::Disk(live)),
@@ -487,6 +488,7 @@ async fn a_warm_order_asks_for_the_volume_and_a_vmm_then_attaches_without_asking
         .storage()
         .detach(DetachRequest {
             volume: "disk-a".to_owned(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -529,6 +531,7 @@ async fn attaching_a_volume_the_worker_does_not_know_is_no_such_volume() {
         .storage()
         .detach(DetachRequest {
             volume: "nowhere".to_owned(),
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -585,10 +588,17 @@ async fn a_freeze_is_told_frozen_and_what_was_told_is_told_again_on_a_new_link()
         volume: "disk-c".to_owned(),
     }));
     worker.answer_volume("disk-c", 1 << 20).await;
-    let warm = told::Told::Warm(virtax_storage::TellWarm {
-        volume: "disk-c".to_owned(),
-    });
-    assert_eq!(worker.told().await, warm);
+    let warm = |live: &str| {
+        told::Told::Warm(virtax_storage::TellWarm {
+            volume: "disk-c".to_owned(),
+            live: live.to_owned(),
+        })
+    };
+    assert_eq!(
+        worker.told().await,
+        warm("disk-c-live"),
+        "warm, with the layer its writes go to"
+    );
     worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
         volume: "disk-c".to_owned(),
         live: "disk-c-live-2".to_owned(),
@@ -601,7 +611,11 @@ async fn a_freeze_is_told_frozen_and_what_was_told_is_told_again_on_a_new_link()
     drop(worker);
 
     let mut again = server.talk().await;
-    assert_eq!(again.told().await, warm);
+    assert_eq!(
+        again.told().await,
+        warm("disk-c-live-2"),
+        "warm again, with the layer of its last freeze"
+    );
     assert_eq!(again.told().await, frozen);
     drop(again);
     server.stop().await;
@@ -670,7 +684,8 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
 }
 
 #[tokio::test]
-async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool() {
+async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool_and_again_after_a_restart()
+ {
     let server = Server::start().await;
     let saved: Vec<u8> = (0..50_000).map(|byte| (byte % 253) as u8).collect();
     let mut worker = server.talk().await;
@@ -746,7 +761,29 @@ async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool()
     ));
     drop(elsewhere);
     let mut again = other.talk().await;
-    assert_eq!(again.told().await, fetched);
+    again.cluster = worker.cluster.clone();
+    while let Ok(replayed) = tokio::time::timeout(Duration::from_millis(300), again.told()).await {
+        assert!(
+            !matches!(replayed, told::Told::Fetched(_)),
+            "a state a worker heard is not told again to the next one"
+        );
+    }
+    again.order(ordered::Order::Fetch(virtax_storage::OrderFetch {
+        point: "p1".to_owned(),
+        seen: true,
+    }));
+    let answer = again.told().await;
+    let told::Told::Fetched(refetched) = answer else {
+        panic!("a worker restarted since fetches the state again: {answer:?}");
+    };
+    let told::Told::Fetched(fetched) = fetched else {
+        unreachable!("fetched above");
+    };
+    assert_eq!(refetched.state, fetched.state);
+    assert_eq!(
+        refetched.seen.map(|seen| seen.assets),
+        fetched.seen.map(|seen| seen.assets)
+    );
     drop(again);
     other.stop().await;
     drop(worker);
@@ -785,6 +822,7 @@ async fn a_dropped_volume_is_no_longer_served_and_is_told_dropped() {
         .storage()
         .detach(DetachRequest {
             volume: "disk-d".to_owned(),
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -1531,7 +1569,10 @@ async fn a_volume_of_any_name_is_served_on_a_socket_named_after_a_hash_of_the_na
     assert!(socket.exists());
     server
         .storage()
-        .detach(DetachRequest { volume: name })
+        .detach(DetachRequest {
+            volume: name,
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert!(!socket.exists());

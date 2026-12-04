@@ -24,7 +24,7 @@ use virtax_storage::{AttachAnswer, AttachRequest, DetachAnswer, DetachRequest};
 use virtax_vmm::fitting::{self, Fittings};
 use virtax_vmm::proto::saved;
 use virtax_vmm::storage::Storage;
-use virtax_vmm::vm::{Backing, Beginning, Ending, Setup, Vm, memory};
+use virtax_vmm::vm::{Backing, Beginning, Ending, Prepared, Setup, Shape, Vm, memory};
 
 const BOOT: Duration = Duration::from_secs(60);
 const UP: &str = "virtax-guest: up";
@@ -256,7 +256,10 @@ impl storage_server::Storage for StandIn {
         .await
         .expect("the try is set up");
         *self.attached.lock().expect("the lock is not poisoned") += 1;
-        Ok(Response::new(AttachAnswer { attached: volume }))
+        Ok(Response::new(AttachAnswer {
+            attached: volume,
+            ..Default::default()
+        }))
     }
 
     async fn detach(
@@ -265,6 +268,7 @@ impl storage_server::Storage for StandIn {
     ) -> Result<Response<DetachAnswer>, Status> {
         Ok(Response::new(DetachAnswer {
             detached: request.into_inner().volume,
+            ..Default::default()
         }))
     }
 }
@@ -849,3 +853,88 @@ async fn a_block_that_cannot_be_had_back_is_named_and_its_machine_does_not_run_o
 
 #[path = "rejoin/untold.rs"]
 mod untold;
+
+impl Try {
+    /// Builds the machine ahead as `shape`, over the same memory and disk,
+    /// with all but its state, and says how long that took.
+    async fn prepare(&self, shape: Shape) -> (Prepared, Console, Duration) {
+        let (console, out) = Console::open();
+        let (machine, fittings, backing, storage) = (
+            self.machine.clone(),
+            self.fittings.clone(),
+            self.backing.clone(),
+            self.storage.clone(),
+        );
+        let (prepared, took) = tokio::task::spawn_blocking(move || {
+            let (endings, _ended) = mpsc::unbounded_channel::<Ending>();
+            let started = Instant::now();
+            let prepared = Vm::prepare(
+                Setup {
+                    machine: &machine,
+                    fittings: &fittings,
+                    memory: &backing,
+                    storage: &storage,
+                    assets: None,
+                    out,
+                    endings,
+                },
+                shape,
+            );
+            (prepared, started.elapsed())
+        })
+        .await
+        .expect("the try is set up");
+        (prepared.expect("the machine is built ahead"), console, took)
+    }
+}
+
+/// What a move's switch adds on the worker the machine arrives in: a machine
+/// carried on the old way is taken and started from its state, and one built
+/// ahead is only restored, with its disk joined to the storage server then.
+/// Both go on writing their disk; the vmm's "the machine is made" lines say
+/// each step, and this test says the whole of each.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "boots a machine from a vhost-user-blk disk: needs root, KVM and VIRTAX_TRY_KERNEL and VIRTAX_TRY_ROOT"]
+async fn a_machine_built_ahead_is_restored_with_its_disk_joined_in_milliseconds() {
+    virtax_program::logs();
+    let machine = Try::new().await;
+    let (vm, mut console) = machine.booted_and_writing().await;
+    let before = written(&vm, &mut console, "before").await;
+    vm.pause();
+    machine.stand_in.let_go();
+    let state = saved(&vm);
+    let shape = vm.shape();
+    drop_vm(vm).await;
+    let started = Instant::now();
+    let (vm, mut console) = machine
+        .start(Some(state))
+        .await
+        .expect("the machine carries on");
+    let carried = started.elapsed();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let between = written(&vm, &mut console, "between").await;
+    assert!(
+        between > before,
+        "the writes did not go on after the carry-on"
+    );
+    vm.pause();
+    machine.stand_in.let_go();
+    let state = saved(&vm);
+    drop_vm(vm).await;
+    let (prepared, mut console, built) = machine.prepare(shape).await;
+    let started = Instant::now();
+    let vm = tokio::task::spawn_blocking(move || prepared.restore(&state, false).ok())
+        .await
+        .expect("the try is set up")
+        .expect("the machine built ahead is restored");
+    let restored = started.elapsed();
+    println!(
+        "\nvirtax-try: taken and started from the state in {} us; built ahead in {} us, then restored in {} us",
+        carried.as_micros(),
+        built.as_micros(),
+        restored.as_micros()
+    );
+    goes_on(&vm, &mut console, between).await;
+    drop_vm(vm).await;
+    machine.stop.cancel();
+}

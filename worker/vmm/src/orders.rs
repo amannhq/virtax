@@ -37,6 +37,9 @@ struct Held {
     assets: Option<Shown>,
     channel: Option<(u64, tonic::transport::Channel)>,
     prepared: Option<(Prepared, mpsc::UnboundedReceiver<Ending>)>,
+    /// The machine ended itself and its disks are being let go: it is not
+    /// yet stopped, and nothing more may be done with it until it is.
+    ending: bool,
 }
 
 enum Holding {
@@ -48,6 +51,9 @@ struct Shared {
     storage: Storage,
     assets: PathBuf,
     holding: Mutex<Holding>,
+    /// Told whenever a machine that ended itself is stopped, for what waits
+    /// for that without holding `holding`.
+    ended: std::sync::Condvar,
     changes: watch::Sender<proto::HoldingAnswer>,
     out: mpsc::UnboundedSender<Vec<u8>>,
     runs: std::sync::atomic::AtomicU64,
@@ -71,11 +77,17 @@ fn answer(holding: &Holding) -> proto::HoldingAnswer {
 }
 
 fn busy(held: &Held) -> proto::Busy {
-    let built = match (&held.vm, &held.prepared) {
-        (Some(vm), _) => Some(Box::new(as_built(&vm.shape()))),
-        (None, Some((prepared, _))) => Some(Box::new(as_built(prepared.shape()))),
+    let shape = match (&held.vm, &held.prepared) {
+        (Some(vm), _) => Some(vm.shape()),
+        (None, Some((prepared, _))) => Some(prepared.shape().clone()),
         (None, None) => None,
     };
+    let built = shape.map(|shape| {
+        Box::new(proto::AsBuilt {
+            assets: held.assets.as_ref().map(|shown| shown.name().to_string()),
+            ..as_built(&shape)
+        })
+    });
     proto::Busy {
         holding: Some(held.machine.clone().into()),
         phase: virtax_machine::proto::Phase::from(held.phase).into(),
@@ -108,6 +120,7 @@ fn as_built(shape: &Shape) -> proto::AsBuilt {
                 queues: u32::from(*queues),
             })
             .collect(),
+        assets: None,
     }
 }
 
@@ -168,6 +181,12 @@ fn unoccupied() -> Status {
         "this vmm has no machine",
         "virtax.vmm.Unoccupied",
         &proto::Unoccupied {},
+    )
+}
+
+fn ending() -> Status {
+    Status::failed_precondition(
+        "the machine is ending: it ended itself, and its disks are being let go",
     )
 }
 
@@ -432,6 +451,7 @@ impl Orders {
                 storage,
                 assets,
                 holding: Mutex::new(holding),
+                ended: std::sync::Condvar::new(),
                 changes,
                 out,
                 runs: std::sync::atomic::AtomicU64::new(0),
@@ -455,7 +475,7 @@ impl Orders {
     async fn politely(&self, grace: Duration) -> Result<Option<Response<proto::Busy>>, Status> {
         let run = self
             .blocking(move |shared| {
-                let holding = lock(&shared.holding);
+                let holding = shared.settled("a stop asked gently");
                 let Holding::Busy(held) = &*holding else {
                     return Err(unoccupied());
                 };
@@ -477,14 +497,16 @@ impl Orders {
         let deadline = tokio::time::Instant::now() + grace;
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let off = {
-                let holding = lock(&self.shared.holding);
-                match &*holding {
-                    Holding::Busy(held) if held.run == run && held.phase == Phase::Running => None,
-                    Holding::Busy(held) => Some(busy(held)),
-                    Holding::Spare => return Err(unoccupied()),
-                }
-            };
+            let off = self
+                .blocking(move |shared| match &*lock(&shared.holding) {
+                    Holding::Busy(held) if held.ending => Ok(None),
+                    Holding::Busy(held) if held.run == run && held.phase == Phase::Running => {
+                        Ok(None)
+                    }
+                    Holding::Busy(held) => Ok(Some(busy(held))),
+                    Holding::Spare => Err(unoccupied()),
+                })
+                .await?;
             if let Some(answer) = off {
                 tracing::info!("the machine powered itself off when asked");
                 return Ok(Some(Response::new(answer)));
@@ -625,6 +647,17 @@ impl Shared {
             bytes = saved.len(),
             "the machine's state is read"
         );
+        if let Some(taken) = (!state.assets.is_empty())
+            .then(|| state.assets.parse::<SeenName>().ok())
+            .flatten()
+        {
+            let prepared_on = held.assets.as_ref().map(Shown::name);
+            if prepared_on != Some(&taken) {
+                let refused = other_assets(&taken, prepared_on);
+                held.prepared = Some((prepared, ended));
+                return Err(refused);
+            }
+        }
         match prepared.restore(&state, paused) {
             Ok(vm) => {
                 self.install(held, vm, ended);
@@ -681,17 +714,42 @@ impl Shared {
         self.publish(&holding);
     }
 
+    /// Takes back the machine of `run`, which ended itself. Its disks are let
+    /// go, which waits on the storage server, without holding what this vmm
+    /// holds: an order that looks at it meanwhile waits for nothing else.
     fn end(self: &Arc<Self>, run: u64, ending: Ending) {
         tracing::debug!(run, ?ending, "the machine ended");
-        let mut holding = lock(&self.holding);
-        let Holding::Busy(held) = &mut *holding else {
+        let vm = {
+            let mut holding = lock(&self.holding);
+            let Holding::Busy(held) = &mut *holding else {
+                return;
+            };
+            if held.run != run {
+                return;
+            }
+            let vm = held.vm.take();
+            held.ending = vm.is_some();
+            vm
+        };
+        let Some(vm) = vm else {
             return;
         };
-        if held.run != run || held.vm.is_none() {
+        self.let_go(run, vm);
+        let mut holding = lock(&self.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            self.ended.notify_all();
+            return;
+        };
+        held.ending = false;
+        if held.run != run || held.vm.is_some() {
+            self.ended.notify_all();
             return;
         }
-        held.vm = None;
         match ending {
+            Ending::Reset if held.phase != Phase::Running => {
+                tracing::info!(machine = %held.machine.id, "the machine restarted itself as it was being stopped; it stays stopped");
+                held.phase = Phase::Stopped;
+            }
             Ending::Reset => {
                 tracing::info!(machine = %held.machine.id, "the machine restarts itself");
                 if let Err(error) = self.boot(held, None, false) {
@@ -712,6 +770,71 @@ impl Shared {
             }
         }
         self.publish(&holding);
+        self.ended.notify_all();
+    }
+
+    /// Drops what `end` took of the machine of `run` (its devices, which let
+    /// its disks go). Should that panic, the machine is said stopped and what
+    /// waits for its end is woken all the same, never left waiting.
+    fn let_go<T>(&self, run: u64, taken: T) {
+        let mut guard = Ended {
+            shared: self,
+            run,
+            armed: true,
+        };
+        drop(taken);
+        guard.armed = false;
+    }
+
+    /// What this vmm holds, once a machine that ended itself is stopped:
+    /// while its disks are let go this waits, and lets go of `holding`
+    /// meanwhile. `who` is said in the log when it waited.
+    fn settled(&self, who: &str) -> std::sync::MutexGuard<'_, Holding> {
+        let began = std::time::Instant::now();
+        let mut holding = lock(&self.holding);
+        let mut waited = false;
+        while matches!(&*holding, Holding::Busy(held) if held.ending) {
+            waited = true;
+            holding = self
+                .ended
+                .wait(holding)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if waited {
+            tracing::info!(
+                waited_ms = began.elapsed().as_millis(),
+                "{who} waited for the disks of a machine that ended itself to be let go"
+            );
+        }
+        holding
+    }
+}
+
+/// The window of `end` for the machine of `run`, closed however it is left:
+/// armed, it says the machine stopped and wakes what waits for it.
+struct Ended<'a> {
+    shared: &'a Shared,
+    run: u64,
+    armed: bool,
+}
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut holding = lock(&self.shared.holding);
+        if let Holding::Busy(held) = &mut *holding
+            && held.run == self.run
+            && held.ending
+        {
+            held.ending = false;
+            held.phase = Phase::Stopped;
+            tracing::error!(machine = %held.machine.id, "letting go of the machine that ended itself failed; it is stopped as it is");
+            self.shared.publish(&holding);
+        }
+        drop(holding);
+        self.shared.ended.notify_all();
     }
 }
 
@@ -746,7 +869,8 @@ impl vmm_server::Vmm for Orders {
         &self,
         _request: Request<proto::HoldingRequest>,
     ) -> Result<Response<proto::HoldingAnswer>, Status> {
-        Ok(Response::new(answer(&lock(&self.shared.holding))))
+        self.blocking(|shared| Ok(Response::new(answer(&lock(&shared.holding)))))
+            .await
     }
 
     async fn hold(
@@ -800,74 +924,78 @@ impl vmm_server::Vmm for Orders {
             }
             None => None,
         };
-        let mut holding = lock(&self.shared.holding);
-        if matches!(*holding, Holding::Busy(_)) {
-            return Err(failure(
-                Code::FailedPrecondition,
-                "this vmm already has a machine",
-                "virtax.vmm.Occupied",
-                &proto::Occupied {},
-            ));
-        }
-        if !machine
-            .blocks
-            .iter()
-            .any(|block| block.name == machine.boot.block)
-        {
-            let block = machine.boot.block.clone();
-            return Err(failure(
-                Code::InvalidArgument,
-                NoBootBlock {
-                    block: block.clone(),
-                },
-                "virtax.machine.NoBootBlock",
-                &virtax_machine::proto::NoBootBlock {
-                    block: block.into(),
-                },
-            ));
-        }
-        match fittings.suit(&machine) {
-            Ok(()) => {}
-            Err(Mismatch::NoTap(missing)) => {
-                let net = missing.net.to_string();
+        self.blocking(move |shared| {
+            let mut holding = lock(&shared.holding);
+            if matches!(*holding, Holding::Busy(_)) {
                 return Err(failure(
-                    Code::InvalidArgument,
-                    missing,
-                    "virtax.machine.NoTap",
-                    &virtax_machine::proto::NoTap { net },
+                    Code::FailedPrecondition,
+                    "this vmm already has a machine",
+                    "virtax.vmm.Occupied",
+                    &proto::Occupied {},
                 ));
             }
-            Err(Mismatch::WrongFittings(wrong)) => {
+            if !machine
+                .blocks
+                .iter()
+                .any(|block| block.name == machine.boot.block)
+            {
+                let block = machine.boot.block.clone();
                 return Err(failure(
                     Code::InvalidArgument,
-                    wrong,
-                    "virtax.machine.WrongFittings",
-                    &virtax_machine::proto::WrongFittings {},
+                    NoBootBlock {
+                        block: block.clone(),
+                    },
+                    "virtax.machine.NoBootBlock",
+                    &virtax_machine::proto::NoBootBlock {
+                        block: block.into(),
+                    },
                 ));
             }
-        }
-        let held = Held {
-            machine,
-            fittings,
-            phase: Phase::Stopped,
-            run: 0,
-            boots: 0,
-            vm: None,
-            assets,
-            channel: None,
-            prepared: None,
-        };
-        if let Some(sink) = &self.shared.telemetry {
-            sink.set_machine(Some(held.machine.id.as_str().to_owned()));
-        }
-        let reply = busy(&held);
-        *holding = Holding::Busy(Box::new(held));
-        self.shared.publish(&holding);
-        tracing::info!(
-            took_us = began.elapsed().as_micros(),
-            "the machine is taken"
-        );
-        Ok(Response::new(reply))
+            match fittings.suit(&machine) {
+                Ok(()) => {}
+                Err(Mismatch::NoTap(missing)) => {
+                    let net = missing.net.to_string();
+                    return Err(failure(
+                        Code::InvalidArgument,
+                        missing,
+                        "virtax.machine.NoTap",
+                        &virtax_machine::proto::NoTap { net },
+                    ));
+                }
+                Err(Mismatch::WrongFittings(wrong)) => {
+                    return Err(failure(
+                        Code::InvalidArgument,
+                        wrong,
+                        "virtax.machine.WrongFittings",
+                        &virtax_machine::proto::WrongFittings {},
+                    ));
+                }
+            }
+            let held = Held {
+                machine,
+                fittings,
+                phase: Phase::Stopped,
+                run: 0,
+                boots: 0,
+                vm: None,
+                assets,
+                channel: None,
+                prepared: None,
+                ending: false,
+            };
+            if let Some(sink) = &shared.telemetry {
+                sink.set_machine(Some(held.machine.id.as_str().to_owned()));
+            }
+            let reply = busy(&held);
+            *holding = Holding::Busy(Box::new(held));
+            shared.publish(&holding);
+            tracing::info!(
+                took_us = began.elapsed().as_micros(),
+                "the machine is taken"
+            );
+            Ok(Response::new(reply))
+        })
+        .await
     }
 
     async fn start(
@@ -879,7 +1007,7 @@ impl vmm_server::Vmm for Orders {
         let runtime = tokio::runtime::Handle::current();
         self.blocking(move |shared| {
             let _entered = runtime.enter();
-            let mut holding = lock(&shared.holding);
+            let mut holding = shared.settled("a start");
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
@@ -914,7 +1042,23 @@ impl vmm_server::Vmm for Orders {
     ) -> Result<Response<proto::Busy>, Status> {
         let began = std::time::Instant::now();
         let request = request.into_inner();
-        let shape = shape_of(&request.built.unwrap_or_default())?;
+        let built = request.built.unwrap_or_default();
+        let shape = shape_of(&built)?;
+        let assets = match &built.assets {
+            Some(named) => {
+                let taken: SeenName = named.parse().map_err(|error| {
+                    Status::invalid_argument(format!("the assets are named wrongly: {error}"))
+                })?;
+                let fittings = Fittings::try_from(request.fittings.clone().unwrap_or_default())
+                    .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                let cache = self.shared.assets.clone();
+                let shown = tokio::task::spawn_blocking(move || carried(&fittings, &taken, &cache))
+                    .await
+                    .map_err(|error| Status::internal(format!("an order failed: {error}")))??;
+                Some(shown)
+            }
+            None => None,
+        };
         self.take(Request::new(proto::TakeRequest {
             machine: request.machine,
             fittings: request.fittings,
@@ -927,6 +1071,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if assets.is_some() {
+                held.assets = assets;
+            }
             if let Err(error) = shared.prepare(held, shape) {
                 *holding = Holding::Spare;
                 shared.publish(&holding);
@@ -997,6 +1144,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &*holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let (Phase::Running | Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
@@ -1022,7 +1172,7 @@ impl vmm_server::Vmm for Orders {
             return Ok(answer);
         }
         self.blocking(|shared| {
-            let mut holding = lock(&shared.holding);
+            let mut holding = shared.settled("a stop");
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
@@ -1053,6 +1203,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
@@ -1074,6 +1227,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let (Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
@@ -1098,19 +1254,36 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let (Phase::Paused, Some(vm)) = (held.phase, &held.vm) else {
                 return Err(wrong_phase(held.phase));
             };
             let started = std::time::Instant::now();
-            let mut state = vm
-                .save()
+            let (mut state, mut steps) = vm
+                .save_timed()
                 .map_err(|error| cannot_save(format!("{error:#}")))?;
+            let mut last = std::time::Instant::now();
             if let Some(shown) = held.shown(&shared.assets).map_err(unshown)? {
                 let (name, _) = shown.seen(&shared.assets).map_err(unseen)?;
                 state.assets = name.to_string();
             }
+            steps.push((String::from("assets"), last.elapsed().as_micros()));
+            last = std::time::Instant::now();
             let bytes = crate::saved::encode(&state);
-            tracing::info!(machine = %held.machine.id, bytes = bytes.len(), took = ?started.elapsed(), "saved the machine's state");
+            steps.push((String::from("encode"), last.elapsed().as_micros()));
+            let steps: Vec<String> = steps
+                .iter()
+                .map(|(step, us)| format!("{step}={us}"))
+                .collect();
+            tracing::info!(
+                machine = %held.machine.id,
+                bytes = bytes.len(),
+                total_us = started.elapsed().as_micros(),
+                steps_us = steps.join(" "),
+                "the machine's state is taken"
+            );
             Ok(Response::new(proto::Saved { bytes }))
         })
         .await
@@ -1172,16 +1345,20 @@ impl vmm_server::Vmm for Orders {
                 let Some(characters) = request.typed else {
                     continue;
                 };
-                let mut rest: &[u8] = &characters.bytes;
+                let mut rest: Vec<u8> = characters.bytes;
                 while !rest.is_empty() {
-                    let taken = match &*lock(&shared.holding) {
-                        Holding::Busy(held) => match &held.vm {
-                            Some(vm) => vm.type_in(rest),
-                            None => rest.len(),
-                        },
-                        Holding::Spare => rest.len(),
-                    };
-                    rest = &rest[taken..];
+                    let (shared, typed_in) = (shared.clone(), rest.clone());
+                    let taken =
+                        tokio::task::spawn_blocking(move || match &*lock(&shared.holding) {
+                            Holding::Busy(held) => match &held.vm {
+                                Some(vm) => vm.type_in(&typed_in),
+                                None => typed_in.len(),
+                            },
+                            Holding::Spare => typed_in.len(),
+                        })
+                        .await
+                        .unwrap_or(rest.len());
+                    rest.drain(..taken);
                     if !rest.is_empty() {
                         tokio::time::sleep(TYPING_PAUSE).await;
                     }
@@ -1197,24 +1374,29 @@ impl vmm_server::Vmm for Orders {
         &self,
         request: Request<Streaming<proto::CallRequest>>,
     ) -> Result<Response<Answers<proto::Characters>>, Status> {
-        let (run, channel) = {
-            let mut holding = lock(&self.shared.holding);
-            let Holding::Busy(held) = &mut *holding else {
-                return Err(unoccupied());
-            };
-            let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
-                return Err(wrong_phase(held.phase));
-            };
-            let channel = match &held.channel {
-                Some((run, channel)) if *run == held.run => channel.clone(),
-                _ => {
-                    let channel = crate::call::channel(vm.connector());
-                    held.channel = Some((held.run, channel.clone()));
-                    channel
+        let (run, channel) = self
+            .blocking(|shared| {
+                let mut holding = lock(&shared.holding);
+                let Holding::Busy(held) = &mut *holding else {
+                    return Err(unoccupied());
+                };
+                if held.ending {
+                    return Err(ending());
                 }
-            };
-            (held.run, channel)
-        };
+                let (Phase::Running, Some(vm)) = (held.phase, &held.vm) else {
+                    return Err(wrong_phase(held.phase));
+                };
+                let channel = match &held.channel {
+                    Some((run, channel)) if *run == held.run => channel.clone(),
+                    _ => {
+                        let channel = crate::call::channel(vm.connector());
+                        held.channel = Some((held.run, channel.clone()));
+                        channel
+                    }
+                };
+                Ok((held.run, channel))
+            })
+            .await?;
         let parent = request
             .extensions()
             .get::<virtax_program::telemetry::grpc::ExtractedContext>()
@@ -1223,13 +1405,19 @@ impl vmm_server::Vmm for Orders {
         if let Err(status) = &called
             && broken(status)
         {
-            let mut holding = lock(&self.shared.holding);
-            if let Holding::Busy(held) = &mut *holding
-                && held.channel.as_ref().is_some_and(|(of, _)| *of == run)
-            {
-                tracing::info!(%status, "the connection to init failed; the next call opens a new one");
-                held.channel = None;
-            }
+            let status = status.clone();
+            let _ = self
+                .blocking(move |shared| {
+                    let mut holding = lock(&shared.holding);
+                    if let Holding::Busy(held) = &mut *holding
+                        && held.channel.as_ref().is_some_and(|(of, _)| *of == run)
+                    {
+                        tracing::info!(%status, "the connection to init failed; the next call opens a new one");
+                        held.channel = None;
+                    }
+                    Ok(())
+                })
+                .await;
         }
         called
     }
@@ -1272,6 +1460,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             match held.phase {
                 Phase::Stopped | Phase::Running | Phase::Paused => {}
                 Phase::Hibernated => return Err(wrong_phase(held.phase)),
@@ -1283,6 +1474,7 @@ impl vmm_server::Vmm for Orders {
             shown
                 .gain(std::path::Path::new(&file), &within)
                 .map_err(|error| ungained(&at, error))?;
+            shown.seen(&shared.assets).map_err(unseen)?;
             Ok(Response::new(busy(held)))
         })
         .await
@@ -1298,6 +1490,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let most = held.machine.most;
             if cpus.is_some_and(|cpus| cpus > most.cpus)
                 || memory.is_some_and(|memory| memory > most.memory.0)
@@ -1364,6 +1559,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let running = match (held.phase, &held.vm) {
                 (Phase::Running, Some(vm)) => Some(vm),
                 (Phase::Stopped, _) => None,
@@ -1441,6 +1639,9 @@ impl vmm_server::Vmm for Orders {
             let Holding::Busy(held) = &mut *holding else {
                 return Err(unoccupied());
             };
+            if held.ending {
+                return Err(ending());
+            }
             let running = match (held.phase, &held.vm) {
                 (Phase::Running, Some(vm)) => Some(vm),
                 (Phase::Stopped, _) => None,

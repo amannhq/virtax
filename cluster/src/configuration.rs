@@ -81,6 +81,13 @@ impl SecretKey {
 #[serde(transparent)]
 pub struct Seconds(pub u64);
 
+/// A span in seconds that may be a fraction, such as 0.05.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct Span(pub f64);
+
+impl Eq for Span {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RangeUse {
@@ -395,6 +402,14 @@ pub struct Common {
     pub dead_after: Seconds,
     #[serde(default = "an_hour")]
     pub left_behind: Seconds,
+    /// How long a moving machine is held still for the switch, in seconds
+    /// (a fraction, such as 0.05): what the rounds aim at. 50 milliseconds
+    /// when not given.
+    pub move_still: Option<Span>,
+    /// The longest a machine may be held still for a move before the switch
+    /// is called off and tried again, in seconds, when the move asks for no
+    /// span of its own. One second when not given.
+    pub move_still_at_most: Option<Span>,
     pub telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
 }
 
@@ -518,14 +533,13 @@ pub struct Own {
     pub longest: Option<u32>,
     /// How a moving machine's memory is read on this worker: "mapping",
     /// through a mapping of it, or "module", region by region through the
-    /// host module, which the worker refuses for now; "mapping" unless given.
-    /// Read at start.
-    #[serde(default)]
-    pub move_reader: MoveReader,
+    /// host module; "module" unless given when `put_away` is set, "mapping"
+    /// unless given otherwise. Read at start; see [`Own::move_reader`].
+    pub move_reader: Option<MoveReader>,
     /// Whether reads through the host module are checked against a mapping
     /// of the same memory, a sample of pages each read, counted and logged
-    /// without ever holding a move up; off unless given, and refused by the
-    /// worker for now.
+    /// without ever holding a move up; off unless given, and refused with
+    /// `put_away`.
     #[serde(default)]
     pub move_self_check: bool,
     /// How a machine moves away from this worker: "straight", its memory sent
@@ -534,6 +548,21 @@ pub struct Own {
     /// Read at start.
     #[serde(default)]
     pub move_way: MoveWay,
+    /// How a move's calls reach the worker the machine moves to: "each", a
+    /// connection of its own for each call of a round and of the last, or
+    /// "shared", every call on one connection; "each" unless given. Read at
+    /// start.
+    #[serde(default)]
+    pub move_connections: MoveConnections,
+}
+
+/// How a move's calls reach the worker the machine moves to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MoveConnections {
+    Shared,
+    #[default]
+    Each,
 }
 
 /// How a machine moves away from a worker.
@@ -633,7 +662,49 @@ impl Own {
     pub fn longest(&self) -> u32 {
         self.longest.unwrap_or(8)
     }
+
+    /// How a moving machine's memory is read. With memory put away, a move,
+    /// a capture and a hibernation take a machine's memory whole, what is
+    /// put away included, without bringing it back into memory: only the
+    /// host module reads it so, and a mapping would bring every page put
+    /// away back in.
+    pub fn move_reader(&self) -> Result<MoveReader, MappingPutAway> {
+        match (self.move_reader, &self.put_away) {
+            (Some(MoveReader::Mapping), Some(_)) => Err(MappingPutAway),
+            (Some(reader), _) => Ok(reader),
+            (None, Some(_)) => Ok(MoveReader::Module),
+            (None, None) => Ok(MoveReader::Mapping),
+        }
+    }
+
+    /// Whether the host module's reads of a moving machine's memory are
+    /// checked against a mapping of it. With memory put away they are not:
+    /// the check reads its samples through a mapping, which would bring every
+    /// sampled page that is put away back into memory, under the hold for the
+    /// move's last.
+    pub fn move_self_check(&self) -> Result<bool, SelfCheckPutAway> {
+        match (self.move_self_check, &self.put_away) {
+            (true, Some(_)) => Err(SelfCheckPutAway),
+            (checked, _) => Ok(checked),
+        }
+    }
 }
+
+/// A worker told to put memory away and to check the module's reads of a
+/// moving machine's memory against a mapping of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "[own] put_away is set and move_self_check is on: the check reads its samples through a mapping of the machine's memory, which would bring every sampled page that is put away back into memory, under the hold for a move's last. Leave move_self_check out or set it to false"
+)]
+pub struct SelfCheckPutAway;
+
+/// A worker told to put memory away and to read a moving machine's memory
+/// through a mapping of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "[own] put_away is set and move_reader is \"mapping\": with memory put away, a move, a capture and a hibernation read a machine's memory through the host module, which takes what is put away as it is; a mapping would bring every page put away back into memory. Leave move_reader out or set it to \"module\""
+)]
+pub struct MappingPutAway;
 
 fn everywhere() -> IpAddr {
     IpAddr::V6(Ipv6Addr::UNSPECIFIED)
@@ -907,16 +978,16 @@ mod tests {
         const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
         let plain: Configuration = toml::from_str(BASE).unwrap();
         assert_eq!(
-            (plain.own.move_reader, plain.own.move_self_check),
-            (MoveReader::Mapping, false)
+            (plain.own.move_reader(), plain.own.move_self_check),
+            (Ok(MoveReader::Mapping), false)
         );
         let told: Configuration = toml::from_str(&format!(
             "{BASE}move_reader = \"module\"\nmove_self_check = true\n"
         ))
         .unwrap();
         assert_eq!(
-            (told.own.move_reader, told.own.move_self_check),
-            (MoveReader::Module, true)
+            (told.own.move_reader(), told.own.move_self_check),
+            (Ok(MoveReader::Module), true)
         );
         assert!(
             toml::from_str::<Configuration>(&format!("{BASE}move_reader = \"vmm\"\n")).is_err(),
@@ -925,10 +996,64 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_that_puts_memory_away_reads_it_through_the_module_and_refuses_a_mapping() {
+        const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
+        const AWAY: &str = "[own.put_away]\nfile = \"/var/lib/virtax/away\"\nsize = 1073741824\n";
+        let read = |reader: &str| {
+            toml::from_str::<Configuration>(&format!("{BASE}{reader}{AWAY}"))
+                .unwrap()
+                .own
+                .move_reader()
+        };
+        assert_eq!(read(""), Ok(MoveReader::Module), "the module unless told");
+        assert_eq!(read("move_reader = \"module\"\n"), Ok(MoveReader::Module));
+        let refused = read("move_reader = \"mapping\"\n");
+        assert_eq!(refused, Err(MappingPutAway));
+        let said = refused.unwrap_err().to_string();
+        assert!(
+            said.contains("put_away") && said.contains("move_reader"),
+            "the reason names both settings: {said}"
+        );
+    }
+
+    #[test]
+    fn a_worker_that_puts_memory_away_does_not_check_the_modules_reads_against_a_mapping() {
+        const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
+        const AWAY: &str = "[own.put_away]\nfile = \"/var/lib/virtax/away\"\nsize = 1073741824\n";
+        let checked = |check: &str, away: &str| {
+            toml::from_str::<Configuration>(&format!("{BASE}{check}{away}"))
+                .unwrap()
+                .own
+                .move_self_check()
+        };
+        assert_eq!(checked("move_self_check = true\n", ""), Ok(true));
+        assert_eq!(checked("", AWAY), Ok(false));
+        let refused = checked("move_self_check = true\n", AWAY);
+        assert_eq!(refused, Err(SelfCheckPutAway));
+        let said = refused.unwrap_err().to_string();
+        assert!(
+            said.contains("put_away") && said.contains("move_self_check"),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn a_worker_moves_machines_straight_unless_told_to_move_them_through_the_pool() {
         const BASE: &str = "[common]\ncontrols = [{ name = \"ctl-0\", at = \"10.0.0.1\" }]\n\n[own]\nname = \"worker-0\"\nat = \"10.0.0.2\"\n";
         let plain: Configuration = toml::from_str(BASE).unwrap();
         assert_eq!(plain.own.move_way, MoveWay::Straight);
+        assert_eq!(
+            plain.own.move_connections,
+            MoveConnections::Each,
+            "a connection for each call unless told otherwise"
+        );
+        let shared: Configuration =
+            toml::from_str(&format!("{BASE}move_connections = \"shared\"\n")).unwrap();
+        assert_eq!(shared.own.move_connections, MoveConnections::Shared);
+        assert!(
+            toml::from_str::<Configuration>(&format!("{BASE}move_connections = \"many\"\n"))
+                .is_err()
+        );
         let pool: Configuration = toml::from_str(&format!("{BASE}move_way = \"pool\"\n")).unwrap();
         assert_eq!(pool.own.move_way, MoveWay::Pool);
         let straight: Configuration =

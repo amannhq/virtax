@@ -35,6 +35,18 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
+/// The worker lets the machine's disk go after its hibernation, as it does
+/// once it dropped the volume.
+fn lets_go(state: &mut proto::State, disk: &str) {
+    done::<proto::Noted>(report(
+        state,
+        Reported::Dropped(proto::reported::Dropped {
+            node: String::from("w1"),
+            volumes: vec![String::from(disk)],
+        }),
+    ));
+}
+
 fn cluster() -> proto::State {
     let mut state = proto::State::default();
     done::<proto::Member>(apply(
@@ -250,6 +262,7 @@ fn a_point_of_a_hibernated_machine_has_its_own_id_carries_what_the_hibernation_k
         Reported::Kept(String::from("m1.hibernate.1")),
     ));
     transition(&mut state, "m1", Phase::Hibernated);
+    lets_go(&mut state, "d1");
     let point = capture(&mut state, "p9");
     assert_eq!(point.id, "p9", "a caller's point has an id of its own");
     assert!(point.ready, "and is ready at once");

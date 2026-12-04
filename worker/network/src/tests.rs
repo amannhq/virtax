@@ -1,4 +1,6 @@
 mod edge;
+mod flows_cost;
+mod geneve;
 
 use std::ffi::CString;
 use std::io;
@@ -244,6 +246,117 @@ fn open_makes_the_devices_pins_the_maps_and_links_and_writes_the_configuration()
 
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_tap_set_up_as_asked_is_left_as_it_is_and_anything_else_is_set_up_again() {
+    isolated("tap-again", |settings| {
+        let again = settings.clone();
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-again-1");
+        let entry =
+            |network: &mut Network| -> Vec<(u32, maps::Tap)> { ordered(network, names::TAPS) };
+        let first = network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        assert_eq!(
+            network
+                .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+                .expect("asked again as it was set up"),
+            first
+        );
+        assert_eq!(
+            attached(first, TcAttachType::Ingress),
+            [kernel_name("at_the_machine")],
+            "attached once"
+        );
+        network
+            .netlink
+            .set(first, Change::Mtu(1400))
+            .expect("the MTU changed from outside");
+        network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("asked again");
+        assert!(
+            network
+                .netlink
+                .link(first)
+                .expect("the tap's link")
+                .attributes
+                .contains(&LinkAttribute::Mtu(1400)),
+            "nothing is set again on a tap set up as asked"
+        );
+
+        network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 9))
+            .expect("asked for another address");
+        assert_eq!(
+            entry(&mut network),
+            [(
+                first,
+                maps::Tap {
+                    address: [10, 1, 2, 9]
+                }
+            )],
+            "another address is set up again"
+        );
+
+        network.netlink.remove(first).expect("the device goes");
+        let replaced = network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 9))
+            .expect("the device made again");
+        assert_ne!(replaced, first, "a device made anew has another index");
+        assert_eq!(system::index("vx-again-1"), Some(replaced));
+        assert_eq!(
+            attached(replaced, TcAttachType::Ingress),
+            [kernel_name("at_the_machine")],
+            "set up again in full on the new device"
+        );
+        assert!(
+            entry(&mut network).contains(&(
+                replaced,
+                maps::Tap {
+                    address: [10, 1, 2, 9]
+                }
+            )),
+            "the new device carries the net"
+        );
+
+        network
+            .untap(&name)
+            .expect("untap, as a move called off does");
+        let after = network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 9))
+            .expect("expected again");
+        assert_eq!(system::index("vx-again-1"), Some(after));
+        assert_eq!(
+            attached(after, TcAttachType::Ingress),
+            [kernel_name("at_the_machine")]
+        );
+
+        drop(network);
+        let mut started_again = Network::open(again).expect("the network opens again");
+        let kept = started_again
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 9))
+            .expect("set up in full after a restart");
+        assert_eq!(kept, after, "the device that is there is kept");
+        assert_eq!(
+            attached(kept, TcAttachType::Ingress),
+            [kernel_name("at_the_machine")],
+            "nothing attached twice"
+        );
+        assert_eq!(
+            entry(&mut started_again),
+            [(
+                kept,
+                maps::Tap {
+                    address: [10, 1, 2, 9]
+                }
+            )]
+        );
+        started_again.untap(&name).expect("untap");
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn a_tap_carries_its_net_and_untap_takes_it_all_away() {
     isolated("tap", |settings| {
         let pins = settings.pins.clone();
@@ -333,6 +446,7 @@ fn routes(first: &TapName) -> Routes {
     Routes {
         nets: vec![
             NetRoute {
+                owner: String::new(),
                 address: Ipv4Addr::new(10, 1, 2, 3),
                 network: NetworkId::new("network-a"),
                 place: Place::Here { tap: first.clone() },
@@ -348,6 +462,7 @@ fn routes(first: &TapName) -> Routes {
                 at: Position(5),
             },
             NetRoute {
+                owner: String::new(),
                 address: Ipv4Addr::new(10, 1, 2, 4),
                 network: NetworkId::new("network-a"),
                 place: Place::On { worker: OTHER },
@@ -506,6 +621,7 @@ fn apply_brings_every_map_the_routes_and_the_addresses_to_the_routes_given() {
 
         let older = Routes {
             nets: vec![NetRoute {
+                owner: String::new(),
                 at: Position(4),
                 place: Place::On { worker: OTHER },
                 ..given.nets[0].clone()
@@ -519,6 +635,7 @@ fn apply_brings_every_map_the_routes_and_the_addresses_to_the_routes_given() {
         let missing = Routes {
             nets: vec![
                 NetRoute {
+                    owner: String::new(),
                     address: Ipv4Addr::new(10, 1, 2, 9),
                     place: Place::Here {
                         tap: tap("vx-none"),
@@ -1226,6 +1343,153 @@ fn the_connections_of_a_machine_are_carried_to_the_worker_it_moves_to() {
             .connections(Ipv4Addr::new(10, 1, 2, 4))
             .expect("the connections of another machine");
         assert_eq!(elsewhere, Connections::default());
+    });
+}
+
+/// A machine that left this worker keeps its outside connections leaving
+/// through it; when it moves back and that move is called off, undoing the
+/// move's carry removes only what the carry added and what its waiting
+/// packets entered, never what the machine left here before.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn undoing_a_carry_keeps_what_the_machine_left_here_from_an_earlier_stay() {
+    use crate::{Connections, Flow, OutsideFlow, PublicFlow};
+    isolated("uncarried", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let machine = Ipv4Addr::new(10, 1, 2, 3);
+        let other = Ipv4Addr::new(10, 1, 2, 4);
+        let flow = |at: Ipv4Addr, port: u16| Flow {
+            machine: at,
+            machine_port: port,
+            other: Ipv4Addr::new(203, 0, 113, 7),
+            other_port: 443,
+            transport: Transport::Tcp,
+        };
+        let hour = Duration::from_secs(3600);
+        let left = |at, port| OutsideFlow {
+            flow: flow(at, port),
+            card_of: OTHER,
+            idle: Duration::from_secs(1),
+            left: None,
+        };
+        network
+            .carry(
+                &Connections {
+                    public: vec![PublicFlow {
+                        flow: flow(machine, 80),
+                        ingress: INGRESS,
+                    }],
+                    outside: vec![left(machine, 41000)],
+                },
+                hour,
+            )
+            .expect("what the machine left here from its earlier stay");
+        network
+            .carry(
+                &Connections {
+                    public: vec![PublicFlow {
+                        flow: flow(other, 81),
+                        ingress: INGRESS,
+                    }],
+                    outside: Vec::new(),
+                },
+                hour,
+            )
+            .expect("another machine's");
+        let carried = network
+            .carry_for(
+                &[machine],
+                &Connections {
+                    public: vec![PublicFlow {
+                        flow: flow(machine, 8080),
+                        ingress: INGRESS,
+                    }],
+                    outside: vec![
+                        left(machine, 41000),
+                        left(machine, 42000),
+                        OutsideFlow {
+                            flow: flow(machine, 43000),
+                            card_of: THIS,
+                            idle: Duration::from_secs(1),
+                            left: None,
+                        },
+                    ],
+                },
+                hour,
+            )
+            .expect("this move's carry");
+        network
+            .carry(
+                &Connections {
+                    public: vec![PublicFlow {
+                        flow: flow(machine, 9090),
+                        ingress: INGRESS,
+                    }],
+                    outside: Vec::new(),
+                },
+                hour,
+            )
+            .expect("a public flow entered by a packet that waited here");
+
+        let removed = network.uncarry(&carried).expect("the carry is undone");
+        assert_eq!(
+            removed, 4,
+            "two public flows, the new left-behind flow and the one opened here"
+        );
+        let kept = network.connections(machine).expect("the connections");
+        let ports = |flows: Vec<u16>| {
+            let mut flows = flows;
+            flows.sort_unstable();
+            flows
+        };
+        assert_eq!(
+            ports(
+                kept.public
+                    .iter()
+                    .map(|public| public.flow.machine_port)
+                    .collect()
+            ),
+            [80],
+            "the public flow from the earlier stay stays"
+        );
+        assert_eq!(
+            ports(
+                kept.outside
+                    .iter()
+                    .map(|outside| outside.flow.machine_port)
+                    .collect()
+            ),
+            [41000],
+            "the flow it left here from its earlier stay still leaves through here"
+        );
+        assert_eq!(
+            network
+                .connections(other)
+                .expect("the other's")
+                .public
+                .len(),
+            1,
+            "another machine's connections stay"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_tap_of_a_machine_on_its_way_holds_more_frames_a_queue() {
+    isolated("lengthen", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-lengthen");
+        network
+            .tap(&name, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        network.lengthen(&name, 10_000).expect("lengthened");
+        let shown = std::process::Command::new("ip")
+            .args(["-o", "link", "show", name.as_str()])
+            .output()
+            .expect("ip runs");
+        let shown = String::from_utf8_lossy(&shown.stdout);
+        assert!(shown.contains("qlen 10000"), "{shown}");
     });
 }
 

@@ -67,6 +67,9 @@ async fn a_hand_over_the_other_worker_does_not_take_in_time_is_called_off_and_th
     let answering = tokio::spawn(async move {
         let mut never = Vec::new();
         while let Some(asking) = asked.recv().await {
+            let Some(asking) = super::took_packets(asking) else {
+                continue;
+            };
             if matches!(asking.asked, crate::peers::Asked::Forget { .. }) {
                 told.store(true, Ordering::SeqCst);
             }
@@ -272,6 +275,7 @@ async fn a_hand_over_taken_up_after_the_move_was_forgotten_takes_nothing() {
     use crate::proto::workers_server::Workers;
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
             built: None,
@@ -311,6 +315,7 @@ async fn a_hand_over_taken_up_after_the_move_was_forgotten_takes_nothing() {
     };
     let forget = || {
         tonic::Request::new(crate::proto::ForgetRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
         })
@@ -418,6 +423,7 @@ async fn a_hand_over_taken_up_before_the_move_is_forgotten_leaves_nothing_once_i
     use crate::proto::workers_server::Workers;
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
             built: None,
@@ -457,6 +463,7 @@ async fn a_hand_over_taken_up_before_the_move_is_forgotten_leaves_nothing_once_i
     };
     let forget = || {
         tonic::Request::new(crate::proto::ForgetRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
         })
@@ -551,6 +558,9 @@ async fn a_move_that_asks_for_a_shorter_stillness_is_called_off_beyond_it_and_no
     let answering = tokio::spawn(async move {
         let mut never = Vec::new();
         while let Some(asking) = asked.recv().await {
+            let Some(asking) = super::took_packets(asking) else {
+                continue;
+            };
             if matches!(asking.asked, crate::peers::Asked::Forget { .. }) {
                 told.store(true, Ordering::SeqCst);
             }

@@ -383,6 +383,7 @@ mod made {
                     live: None,
                 },
                 open: Some(NodeName::from(NODE)),
+                left: None,
             };
             Ok((volume, segments))
         }

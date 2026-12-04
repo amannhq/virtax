@@ -81,6 +81,7 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
             let worker = at(view.worker(machine.on.as_ref()?)?)?;
             Some(machine.nets.iter().filter_map(move |net| {
                 Some(NetRoute {
+                    owner: String::new(),
                     address: v4(net.address?)?,
                     network: NetworkId::new(net.network.clone()),
                     place: Place::On { worker },
@@ -171,6 +172,9 @@ pub fn routes(view: &View, node: &NodeName, dns: Option<IpAddr>) -> Routes {
     }
 }
 
+/// How often the node says what its packet programs dropped, when they did.
+const DROPS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub fn serve(
     settings: Settings,
     node: NodeName,
@@ -193,12 +197,26 @@ pub fn serve(
                 ),
                 Err(error) => tracing::warn!(%error, "the packet programs keep what they had"),
             }
-            let next = runtime.block_on(async {
-                tokio::select! {
-                    () = stop.cancelled() => false,
-                    changed = learned.changed() => changed.is_ok(),
+            let next = loop {
+                let woken = runtime.block_on(async {
+                    tokio::select! {
+                        () = stop.cancelled() => Some(false),
+                        changed = learned.changed() => Some(changed.is_ok()),
+                        () = tokio::time::sleep(DROPS_EVERY) => None,
+                    }
+                });
+                let drops = network.drops_since();
+                if !drops.is_empty() {
+                    let said: Vec<String> = drops
+                        .iter()
+                        .map(|(reason, count)| format!("{reason}={count}"))
+                        .collect();
+                    tracing::info!(drops = %said.join(" "), "the packet programs dropped packets since the last look");
                 }
-            });
+                if let Some(next) = woken {
+                    break next;
+                }
+            };
             if !next {
                 return;
             }
@@ -272,6 +290,7 @@ mod tests {
         assert_eq!(
             routes.nets,
             vec![NetRoute {
+                owner: String::new(),
                 address: Ipv4Addr::new(10, 0, 0, 2),
                 network: NetworkId::new("net_1"),
                 place: Place::On {

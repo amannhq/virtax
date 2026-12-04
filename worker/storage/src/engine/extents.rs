@@ -92,7 +92,41 @@ impl Live {
 }
 
 impl ExtentMap {
+    /// The map of `extents`, each kept by its first sector; of two that start
+    /// at one sector the later is kept. Built in bulk: a layer's or a
+    /// checkpoint's extents come in the order of their sectors, and the tree
+    /// is then made in one pass instead of one insert each.
     pub fn from_extents(extents: &[Extent]) -> Self {
+        let runs: BTreeMap<u64, Run> = extents
+            .iter()
+            .map(|extent| {
+                (
+                    extent.sector,
+                    Run {
+                        sectors: extent.sectors,
+                        place: extent.place.map_or(Place::Zero, Place::Data),
+                    },
+                )
+            })
+            .collect();
+        let by_place = runs
+            .iter()
+            .filter_map(|(&start, run)| match run.place {
+                Place::Data(at) => Some(((at, start), run.sectors)),
+                Place::Zero => None,
+            })
+            .collect();
+        Self {
+            runs,
+            by_place,
+            live: Live::default(),
+        }
+    }
+
+    /// The map of `extents` built one insert at a time: what the bulk build
+    /// must match.
+    #[cfg(test)]
+    fn from_extents_one_by_one(extents: &[Extent]) -> Self {
         let mut map = Self::default();
         for extent in extents {
             map.put(
@@ -338,6 +372,10 @@ fn joins(before: Place, start: u64, sector: u64, place: Place) -> bool {
 #[cfg(test)]
 #[path = "extents_placed_tests.rs"]
 mod placed_tests;
+
+#[cfg(test)]
+#[path = "extents_bulk_tests.rs"]
+mod bulk_tests;
 
 #[cfg(test)]
 mod tests {

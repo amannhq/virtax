@@ -1,5 +1,14 @@
 pub const BUILD: &str = env!("VIRTAX_CLUSTER_BUILD");
 
+/// The rules this build can apply changes by, oldest to newest.
+pub const APPLIES: proto::Applies = proto::Applies { from: 1, to: 1 };
+
+/// The rules `state` names; a state from before there were numbered rules
+/// names none, and is at the first.
+pub fn rules_of(state: &proto::State) -> u32 {
+    state.rules.max(1)
+}
+
 pub mod apply;
 pub mod configuration;
 pub mod heard;
@@ -10,6 +19,7 @@ pub mod proposer;
 pub mod raft;
 pub mod replica;
 pub mod repository;
+pub mod rules;
 mod sizes;
 mod traced;
 
@@ -21,8 +31,8 @@ pub use configuration::{Common, Configuration, IngressConfig, Overcommit, Own, W
 pub use node::{Control, Ingress, Learner, Member, Node, NodeAddress, NodeName, Worker};
 use openraft::BasicNode;
 use openraft::async_runtime::watch::WatchReceiver;
-pub use proposer::{NotProposed, Proposer, Seen, Usage, Usages, never_proposed};
-pub use repository::{Moves, Repository};
+pub use proposer::{Helds, NotProposed, Proposer, Seen, Usage, Usages, never_proposed};
+pub use repository::{Held, Moves, Repository};
 pub use sizes::{LARGEST_CHANGE, LARGEST_MESSAGE};
 
 use crate::proof::NodeProof;
@@ -52,6 +62,8 @@ pub enum Unstarted {
     Channel(#[from] virtax_program::Error),
     #[error(transparent)]
     Raft(#[from] raft::Unstarted),
+    #[error("this control node takes no part in the cluster: {0}")]
+    Held(String),
 }
 
 /// How long a stopping node waits for its state to be kept.
@@ -66,6 +78,7 @@ pub struct Cluster {
     proposer: Arc<Proposer>,
     usage: Usages,
     seen: Seen,
+    helds: Helds,
     heard: Arc<heard::Heard>,
     _raft_metrics: Option<raft::metrics::MetricsGuard>,
 }
@@ -99,6 +112,7 @@ impl Cluster {
             proposer: Arc::new(proposer),
             usage: Usages::default(),
             seen: Seen::default(),
+            helds: Helds::default(),
             heard: Arc::default(),
             _raft_metrics: None,
         })
@@ -108,6 +122,12 @@ impl Cluster {
         let proof = NodeProof::new(common.node_key.as_ref());
         let (raft, shared) =
             raft::start(node.name(), keep, raft::Network::new(proof.clone())).await?;
+        if let Node::Control(_) = node
+            && let Some(why) = shared.held()
+        {
+            let _ = raft.shutdown().await;
+            return Err(Unstarted::Held(why));
+        }
         if let Node::Control(_) = node {
             let voters: BTreeMap<u64, BasicNode> = common
                 .controls
@@ -130,6 +150,7 @@ impl Cluster {
             proposer: Arc::new(proposer),
             usage: Usages::default(),
             seen: Seen::default(),
+            helds: Helds::default(),
             heard: Arc::default(),
             _raft_metrics: Some(raft_metrics),
         })
@@ -157,6 +178,11 @@ impl Cluster {
 
     pub fn usage(&self) -> &Usages {
         &self.usage
+    }
+
+    /// What holds `node` up, as it last said; none while nothing does.
+    pub fn held_by(&self, node: &str) -> Option<String> {
+        self.helds.lock().ok()?.get(node).cloned()
     }
 
     pub fn seen(&self) -> &Seen {
@@ -282,6 +308,7 @@ impl Cluster {
                 Arc::clone(&self.proposer),
                 Arc::clone(&self.usage),
                 Arc::clone(&self.seen),
+                Arc::clone(&self.helds),
                 self.common.ranges.clone(),
                 Arc::clone(&self.repository),
             ))

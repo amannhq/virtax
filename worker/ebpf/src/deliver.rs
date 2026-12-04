@@ -46,6 +46,14 @@ pub fn to_the_host(frame: Frame, config: &Config) -> Decision {
     Decision::Host
 }
 
+/// The worker a net is on, when it is not here.
+pub fn there(net: &Net) -> Option<Address> {
+    match Place::of(net) {
+        Some(Place::There { worker }) => Some(worker),
+        Some(Place::Here { .. }) | None => None,
+    }
+}
+
 pub fn here(net: &Net) -> Option<u32> {
     match Place::of(net) {
         Some(Place::Here { ifindex }) => Some(ifindex),

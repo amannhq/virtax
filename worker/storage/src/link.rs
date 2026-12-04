@@ -28,7 +28,9 @@ struct Waiting {
 /// listened is told once more, to the next worker that opens the link.
 #[derive(Default)]
 struct Said {
-    warm: BTreeSet<VolumeName>,
+    /// The volumes warm here, each with the layer its writes went to when it
+    /// was warmed; a freeze since is in `frozen`.
+    warm: BTreeMap<VolumeName, Option<LayerName>>,
     unheard_drops: BTreeSet<VolumeName>,
     kept: BTreeSet<PointId>,
     fetched: BTreeMap<PointId, (Vec<u8>, Option<SeenFile>)>,
@@ -38,6 +40,7 @@ struct Said {
     here: HashSet<MemoryLayerName>,
     saving: HashMap<MemoryLayerName, (u64, u64)>,
     given_back: HashMap<AnyLayer, BTreeSet<(PoolName, u64)>>,
+    released: BTreeMap<VolumeName, crate::engine::Released>,
     failed: Vec<crate::TellFailed>,
     sizes: Option<crate::TellSizes>,
 }
@@ -46,19 +49,38 @@ impl Said {
     /// Keeps what a worker opening the link again must hear of `told`. Of
     /// what only the cluster is told (how far a layer is pushed, a disk
     /// layer whole, segments given back), only what no worker `heard` is
-    /// kept: what was heard is in the cluster already.
+    /// kept: what was heard is in the cluster already. A point's state
+    /// fetched, and a layer of memory brought into the host module, are kept
+    /// only while no worker heard them too: a worker restarted since fetches
+    /// a state again, and brings again what the module lacks, which the
+    /// module and not this record knows. What a worker cannot ask for again
+    /// (a point kept, a layer of memory whole) is told again on every link;
+    /// the worker reports only what the cluster does not show already.
     fn remember(&mut self, told: &Told, heard: bool) {
         match told {
-            Told::Warm(volume) => {
-                self.warm.insert(volume.clone());
+            Told::Warm { volume, live } => {
+                self.warm.insert(volume.clone(), live.clone());
                 self.unheard_drops.remove(volume);
+                self.released.remove(volume);
             }
             Told::Dropped(volume) => {
                 self.warm.remove(volume);
                 self.frozen.remove(volume);
+                self.released.remove(volume);
             }
+            Told::Released(released) => {
+                self.released
+                    .insert(released.volume.clone(), released.clone());
+            }
+            Told::Resumed(volume) => {
+                self.released.remove(volume);
+            }
+            Told::Followed { .. } => {}
             Told::Kept(point) => {
                 self.kept.insert(point.clone());
+            }
+            Told::Fetched { point, .. } if heard => {
+                self.fetched.remove(point);
             }
             Told::Fetched { point, state, seen } => {
                 self.fetched
@@ -70,7 +92,7 @@ impl Said {
             Told::Pushed { layer, .. } if heard => {
                 self.pushed.remove(layer);
             }
-            Told::Pushed { layer, through } => {
+            Told::Pushed { layer, through, .. } => {
                 let kept = self.pushed.entry(layer.clone()).or_insert(*through);
                 *kept = (*kept).max(*through);
             }
@@ -86,6 +108,9 @@ impl Said {
             }
             Told::Whole(layer) => {
                 self.whole.insert(layer.clone());
+            }
+            Told::Here(layer) if heard => {
+                self.here.remove(layer);
             }
             Told::Here(layer) => {
                 self.here.insert(layer.clone());
@@ -109,7 +134,9 @@ impl Said {
         let pushed = self.pushed.iter().map(|(layer, through)| Told::Pushed {
             layer: layer.clone(),
             through: *through,
+            end: *through,
         });
+        let released = self.released.values().cloned().map(Told::Released);
         let whole = self.whole.iter().cloned().map(Told::Whole);
         let here = self.here.iter().cloned().map(Told::Here);
         let saving = self.saving.iter().map(|(layer, (saved, of))| Told::Saving {
@@ -120,8 +147,10 @@ impl Said {
         let served = self
             .warm
             .iter()
-            .cloned()
-            .map(Told::Warm)
+            .map(|(volume, live)| Told::Warm {
+                volume: volume.clone(),
+                live: self.frozen.get(volume).cloned().or_else(|| live.clone()),
+            })
             .chain(self.unheard_drops.iter().cloned().map(Told::Dropped));
         let kept = self.kept.iter().cloned().map(Told::Kept);
         let fetched = self
@@ -154,6 +183,7 @@ impl Said {
             .chain(kept)
             .chain(fetched)
             .chain(given_back)
+            .chain(released)
             .map(|told| wire::told(&told))
             .chain(failed)
             .chain(sizes)

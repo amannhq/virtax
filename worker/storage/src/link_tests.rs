@@ -31,26 +31,69 @@ fn volume(name: &str) -> VolumeName {
     VolumeName::from(name)
 }
 
+fn warm(name: &str) -> Told {
+    Told::Warm {
+        volume: volume(name),
+        live: Some(LayerName::from(format!("{name}.1").as_str())),
+    }
+}
+
+/// What a worker opening the link hears of each warm volume's live layer.
+fn lives_on_open(link: &Link) -> Vec<(String, String)> {
+    let (out, mut listening) = unbounded_channel();
+    link.open(out);
+    let mut lives = Vec::new();
+    while let Ok(Ok(answer)) = listening.try_recv() {
+        let Some(crate::talk_answer::Said::Told(crate::Told { told: Some(told) })) = answer.said
+        else {
+            continue;
+        };
+        if let crate::told::Told::Warm(warm) = told {
+            lives.push((warm.volume, warm.live));
+        }
+    }
+    lives
+}
+
+#[test]
+fn a_worker_opening_the_link_hears_each_warm_volumes_live_layer_as_it_is_now() {
+    let link = Link::new();
+    link.tell(warm("frozen"));
+    link.tell(Told::Frozen {
+        volume: volume("frozen"),
+        live: LayerName::from("frozen.2"),
+    });
+    link.tell(warm("plain"));
+    assert_eq!(
+        lives_on_open(&link),
+        vec![
+            (String::from("frozen"), String::from("frozen.2")),
+            (String::from("plain"), String::from("plain.1")),
+        ],
+        "the layer of its last freeze, else the one it was warmed with"
+    );
+}
+
 #[test]
 fn a_worker_opening_the_link_again_hears_nothing_of_a_volume_dropped_here_and_only_the_present_holding_of_one_that_came_back()
  {
     let link = Link::new();
     let (out, _listening) = unbounded_channel();
     link.open(out);
-    link.tell(Told::Warm(volume("gone")));
+    link.tell(warm("gone"));
     link.tell(Told::Frozen {
         volume: volume("gone"),
         live: LayerName::from("gone.2"),
     });
     link.tell(Told::Dropped(volume("gone")));
-    link.tell(Told::Warm(volume("back")));
+    link.tell(warm("back"));
     link.tell(Told::Frozen {
         volume: volume("back"),
         live: LayerName::from("back.2"),
     });
     link.tell(Told::Dropped(volume("back")));
-    link.tell(Told::Warm(volume("back")));
-    link.tell(Told::Warm(volume("here")));
+    link.tell(warm("back"));
+    link.tell(warm("here"));
     link.tell(Told::Frozen {
         volume: volume("here"),
         live: LayerName::from("here.2"),
@@ -77,7 +120,7 @@ fn a_worker_opening_the_link_again_hears_nothing_of_a_volume_dropped_here_and_on
 #[test]
 fn a_drop_told_while_no_worker_listened_is_told_to_the_next_worker_once() {
     let link = Link::new();
-    link.tell(Told::Warm(volume("left")));
+    link.tell(warm("left"));
     link.tell(Told::Dropped(volume("left")));
     let first = heard_on_open(&link);
     assert_eq!(
@@ -104,6 +147,7 @@ fn kinds_on_open(link: &Link) -> Vec<&'static str> {
                 crate::told::Told::Pushed(_) => "pushed",
                 crate::told::Told::GivenBack(_) => "given back",
                 crate::told::Told::Here(_) => "here",
+                crate::told::Told::Fetched(_) => "fetched",
                 _ => "other",
             });
         }
@@ -119,6 +163,7 @@ fn what_only_the_cluster_needed_and_heard_and_layers_forgotten_here_are_not_told
     link.tell(Told::Pushed {
         layer: LayerName::from("heard.1"),
         through: 4096,
+        end: 4096,
     });
     link.tell(Told::GivenBack {
         layer: crate::engine::AnyLayer::Disk(LayerName::from("heard.1")),
@@ -140,6 +185,46 @@ fn what_only_the_cluster_needed_and_nobody_heard_is_told_to_the_next_worker_once
     link.tell(Told::Pushed {
         layer: LayerName::from("unheard.1"),
         through: 8192,
+        end: 8192,
     });
     assert_eq!(kinds_on_open(&link), vec!["pushed"]);
+}
+
+#[test]
+fn a_fetched_state_a_worker_heard_is_not_told_again_and_one_nobody_heard_is() {
+    let link = Link::new();
+    let (out, listening) = unbounded_channel();
+    link.open(out);
+    link.tell(Told::Fetched {
+        point: crate::engine::PointId::from("heard"),
+        state: vec![1; 4096],
+        seen: None,
+    });
+    drop(listening);
+    link.tell(Told::Fetched {
+        point: crate::engine::PointId::from("unheard"),
+        state: vec![2; 4096],
+        seen: None,
+    });
+    assert_eq!(
+        kinds_on_open(&link),
+        vec!["fetched"],
+        "only the state nobody heard is told on the next link"
+    );
+}
+
+#[test]
+fn a_layer_of_memory_brought_that_a_worker_heard_is_not_told_again() {
+    let link = Link::new();
+    let (out, listening) = unbounded_channel();
+    link.open(out);
+    let layer = |name: &str| virtax_host_module::MemoryLayerName::try_from(name).expect("a name");
+    link.tell(Told::Here(layer("heard-1")));
+    drop(listening);
+    link.tell(Told::Here(layer("unheard-1")));
+    assert_eq!(
+        kinds_on_open(&link),
+        vec!["here"],
+        "only the layer nobody heard is told on the next link: the host module knows what it holds"
+    );
 }

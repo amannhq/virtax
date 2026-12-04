@@ -87,6 +87,19 @@ pub trait Memory: Send + Sync + 'static {
         self.reader(memory)
     }
 
+    /// The memory of a machine held still, to read what it wrote since the
+    /// last round out of: as [`Memory::reader`] does, unless the worker puts
+    /// memory away, where it is read as [`Memory::reading`] does, so that
+    /// nothing put away since is brought back while the machine waits.
+    fn reading_last(
+        &self,
+        memory: &str,
+        regions: &[(RegionName, u64, u64)],
+    ) -> anyhow::Result<std::sync::Arc<dyn PagesOut>> {
+        let _ = regions;
+        self.reader(memory)
+    }
+
     /// Writes `data` into the memory named `memory` at `at`, through this
     /// worker's own mapping of it: what is written becomes the own layer of
     /// the region that lies there.
@@ -406,6 +419,45 @@ impl PagesOut for Zeros {
     }
 }
 
+/// The most of a mapping unmapped at once: this process's lock on its
+/// mappings is let go between pieces, so that letting go of a big machine's
+/// memory does not hold up the worker's other mappings (its allocations
+/// among them) for the whole of it.
+const UNMAP_PIECE: usize = 64 << 20;
+
+/// The pieces a mapping of `size` bytes is unmapped in, in order: where each
+/// starts and how long it is.
+fn pieces(size: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..size)
+        .step_by(UNMAP_PIECE)
+        .map(move |at| (at, (size - at).min(UNMAP_PIECE)))
+}
+
+/// Lets go of the mapping of `size` bytes at `address`, [`UNMAP_PIECE`] at
+/// a time, and says so: the memory's name, what it was mapped for, its size,
+/// the bytes laid or read through it (an upper bound of the pages it had
+/// mapped) and how long unmapping took.
+///
+/// # Safety
+///
+/// `address` and `size` are a mapping's, unmapped once, and nothing reads or
+/// writes through it after.
+unsafe fn unmap(memory: &str, mapped_for: &str, address: *mut u8, size: usize, through: u64) {
+    let started = std::time::Instant::now();
+    for (at, len) in pieces(size) {
+        // SAFETY: a piece of the mapping the caller hands over, each unmapped once.
+        unsafe { libc::munmap(address.add(at).cast(), len) };
+    }
+    tracing::info!(
+        memory,
+        mapped_for,
+        bytes = size,
+        through_bytes = through,
+        took_us = started.elapsed().as_micros(),
+        "a machine's memory is no longer mapped here"
+    );
+}
+
 /// A machine's memory taken from the module and mapped to be read only: a
 /// read fault is served without anything being written.
 pub struct Mapped {
@@ -415,6 +467,8 @@ pub struct Mapped {
     took: Took,
     memory: String,
     bytes: std::sync::atomic::AtomicU64,
+    /// Every byte read through it.
+    through: std::sync::atomic::AtomicU64,
 }
 
 // SAFETY: the mapping is read only and lives as long as the struct; reading
@@ -426,6 +480,7 @@ unsafe impl Sync for Mapped {}
 impl Mapped {
     fn take(memory: &str) -> anyhow::Result<Self> {
         use std::os::fd::AsRawFd;
+        let started = std::time::Instant::now();
         let name = module::MemoryName::try_from(memory)?;
         let taken = module::Memory::take(&name)?
             .map_err(|_| anyhow::anyhow!("the host module has no memory named {memory}"))?;
@@ -447,6 +502,13 @@ impl Mapped {
         }
         let base = std::ptr::NonNull::new(base.cast::<u8>())
             .ok_or_else(|| anyhow::anyhow!("the memory {memory} is mapped at nothing"))?;
+        tracing::info!(
+            memory,
+            mapped_for = "reading",
+            bytes = size,
+            took_us = started.elapsed().as_micros(),
+            "a machine's memory is mapped here"
+        );
         Ok(Self {
             _taken: taken,
             base,
@@ -454,14 +516,24 @@ impl Mapped {
             took: Took::default(),
             memory: memory.to_owned(),
             bytes: std::sync::atomic::AtomicU64::new(0),
+            through: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
 
 impl Drop for Mapped {
     fn drop(&mut self) {
-        // SAFETY: the mapping made in take, of this size, unmapped once.
-        unsafe { libc::munmap(self.base.as_ptr().cast(), self.size) };
+        let through = self.through.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the mapping made in take, of this size, unmapped once, with nothing reading it after.
+        unsafe {
+            unmap(
+                &self.memory,
+                "reading",
+                self.base.as_ptr(),
+                self.size,
+                through,
+            )
+        };
     }
 }
 
@@ -479,6 +551,8 @@ impl PagesOut for Mapped {
         let from = unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(at), into.len()) };
         self.took.timed(|| into.copy_from_slice(from));
         self.bytes
+            .fetch_add(into.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.through
             .fetch_add(into.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
@@ -503,7 +577,17 @@ pub struct Module {
     mapped: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Writable>>>,
     reader: MoveReader,
     check: bool,
+    put_away: bool,
+    /// Where each region is mapped, by the memory it is mapped into: what
+    /// laying through the module goes by.
+    placed: std::sync::Mutex<std::collections::HashMap<String, Vec<(u64, RegionName)>>>,
 }
+
+/// The put-away file of this worker had no room for the pages a machine's
+/// memory was laid with: they are not laid here.
+#[derive(Debug, thiserror::Error)]
+#[error("the put-away file of this worker is full: the machine's memory is not laid here")]
+pub struct PutAwayFull;
 
 pub use virtax_cluster::configuration::MoveReader;
 
@@ -512,11 +596,15 @@ struct Writable {
     _memory: module::Memory,
     address: usize,
     size: usize,
+    name: String,
+    /// Every byte laid through it.
+    through: std::sync::atomic::AtomicU64,
 }
 
 impl Writable {
-    fn of(memory: module::Memory) -> anyhow::Result<Self> {
+    fn of(name: &str, memory: module::Memory) -> anyhow::Result<Self> {
         use std::os::fd::AsRawFd;
+        let started = std::time::Instant::now();
         let size = usize::try_from(memory.size().0)?;
         // SAFETY: a shared mapping of the memory's descriptor, which the mapping keeps open as long as it lives.
         let address = unsafe {
@@ -535,11 +623,28 @@ impl Writable {
                 std::io::Error::last_os_error()
             );
         }
+        tracing::info!(
+            memory = name,
+            mapped_for = "laying",
+            bytes = size,
+            took_us = started.elapsed().as_micros(),
+            "a machine's memory is mapped here"
+        );
         Ok(Self {
             _memory: memory,
             address: address as usize,
             size,
+            name: name.to_owned(),
+            through: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Where `len` bytes at `at` lie in the mapping, to be laid there.
+    fn laying(&self, at: u64, len: usize) -> anyhow::Result<*mut u8> {
+        let to = self.range(at, len)?;
+        self.through
+            .fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(to)
     }
 
     fn range(&self, at: u64, len: usize) -> anyhow::Result<*mut u8> {
@@ -556,31 +661,83 @@ impl Writable {
 
 impl Drop for Writable {
     fn drop(&mut self) {
-        // SAFETY: the address and size are those mmap gave.
-        unsafe { libc::munmap(self.address as *mut libc::c_void, self.size) };
+        let through = self.through.load(std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the address and size are those mmap gave, unmapped once, with nothing laid through it after.
+        unsafe {
+            unmap(
+                &self.name,
+                "laying",
+                self.address as *mut u8,
+                self.size,
+                through,
+            )
+        };
     }
 }
 
-/// Refuses what is not for use yet: reading a moving machine's memory
-/// through the host module, whose read copies to the worker while it holds a
-/// lock that the worker's own faults on the same memory wait for.
-pub fn usable(reader: MoveReader, check: bool) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        reader == MoveReader::Mapping && !check,
-        "a moving machine's memory read through the host module is not for use yet: leave out move_reader (it reads through a mapping) and move_self_check"
-    );
-    Ok(())
+/// The reader a move uses: the host module only where the worker is told to
+/// read through it and the loaded module copies to its callers with none of
+/// its locks held. A module from before held a region's lock through the
+/// copy, and its read beside this worker's own faults on the same memory, a
+/// self-check's among them, could deadlock the worker.
+fn effective(reader: MoveReader, copies_outside_locks: bool) -> MoveReader {
+    match reader {
+        MoveReader::Module if !copies_outside_locks => MoveReader::Mapping,
+        reader => reader,
+    }
 }
 
 impl Module {
     /// The host module, a moving machine's memory read as `reader` says and,
-    /// with `check`, the module's reads checked against a mapping.
-    pub fn new(reader: MoveReader, check: bool) -> Self {
+    /// with `check`, the module's reads checked against a mapping. With
+    /// `put_away`, a move reads through the module or not at all: a mapping
+    /// would bring every page put away back into memory.
+    pub fn new(reader: MoveReader, check: bool, put_away: bool) -> Self {
         Self {
             reader,
             check,
+            put_away,
             ..Self::default()
         }
+    }
+
+    /// Lays `len` bytes at `at` of the memory named `memory`, `data` or
+    /// zeros, through the host module's write, region by region, with no
+    /// mapping of the memory: a mapping takes the memory, which a vmm built
+    /// ahead has taken open, and a plain take seals it. A worker that puts
+    /// memory away lays this way, so that a lack of room in its file is
+    /// answered ([`PutAwayFull`]) instead of a fault that waits for it.
+    fn lay(&self, memory: &str, at: u64, len: u64, data: Option<&[u8]>) -> anyhow::Result<()> {
+        let regions = lock_placed(&self.placed)
+            .get(memory)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no region is mapped into the memory {memory} here"))?;
+        let control = control()?;
+        for (region, from, piece, done) in laid_pieces(&regions, memory, at, len)? {
+            let name = region_name(&region)?;
+            let laid = match data {
+                Some(data) => {
+                    let start = usize::try_from(done)?;
+                    let bytes = &data[start..start + usize::try_from(piece)?];
+                    control.write(&name, Bytes(from), bytes)?
+                }
+                None => control.write_zeros(
+                    &name,
+                    module::Pages {
+                        from: Bytes(from),
+                        size: Bytes(piece),
+                    },
+                )?,
+            };
+            match laid {
+                Ok(_) => {}
+                Err(module::WriteFailure::NoRoom(_)) => return Err(PutAwayFull.into()),
+                Err(failure) => {
+                    anyhow::bail!("the host module did not lay the memory {memory}: {failure}")
+                }
+            }
+        }
+        Ok(())
     }
 
     fn with_mapped<T>(
@@ -594,7 +751,10 @@ impl Module {
                 let name = module::MemoryName::try_from(memory)?;
                 let taken = module::Memory::take(&name)?
                     .map_err(|_| anyhow::anyhow!("no memory named {memory}"))?;
-                mapped.insert(memory.to_owned(), std::sync::Arc::new(Writable::of(taken)?));
+                mapped.insert(
+                    memory.to_owned(),
+                    std::sync::Arc::new(Writable::of(memory, taken)?),
+                );
             }
             std::sync::Arc::clone(&mapped[memory])
         };
@@ -612,6 +772,44 @@ fn layer(name: &MemoryLayerName) -> anyhow::Result<module::MemoryLayerName> {
 
 fn region_name(name: &RegionName) -> anyhow::Result<module::RegionName> {
     Ok(module::RegionName::try_from(name.0.as_str())?)
+}
+
+/// The pieces `len` bytes at `at` of the memory named `memory` are laid in,
+/// its regions starting where `regions` says, in order: each piece's region,
+/// where in the region it starts, its length, and how far into the bytes it
+/// begins. Every piece is whole pages, as the host module lays.
+fn laid_pieces(
+    regions: &[(u64, RegionName)],
+    memory: &str,
+    at: u64,
+    len: u64,
+) -> anyhow::Result<Vec<(RegionName, u64, u64, u64)>> {
+    let mut pieces = Vec::new();
+    let mut done = 0;
+    while done < len {
+        let here = at + done;
+        let found = regions
+            .iter()
+            .rposition(|(start, _)| *start <= here)
+            .ok_or_else(|| anyhow::anyhow!("no region of the memory {memory} lies at {here}"))?;
+        let (start, region) = &regions[found];
+        let end = regions.get(found + 1).map_or(u64::MAX, |(next, _)| *next);
+        let piece = (len - done).min(end - here);
+        let from = here - start;
+        anyhow::ensure!(
+            from.is_multiple_of(PAGE) && piece.is_multiple_of(PAGE),
+            "{piece} bytes at {here} of the memory {memory} are not whole pages, and the host module lays whole pages only"
+        );
+        pieces.push((region.clone(), from, piece, done));
+        done += piece;
+    }
+    Ok(pieces)
+}
+
+fn lock_placed<T>(placed: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    placed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl From<module::Region> for Made {
@@ -645,8 +843,13 @@ impl Memory for Module {
     }
 
     fn map(&self, region: &RegionName, into: &str, at: u64) -> anyhow::Result<()> {
-        let into = module::MemoryName::try_from(into)?;
-        control()?.map(&region_name(region)?, &into, Bytes(at))??;
+        let memory = module::MemoryName::try_from(into)?;
+        control()?.map(&region_name(region)?, &memory, Bytes(at))??;
+        let mut placed = lock_placed(&self.placed);
+        let regions = placed.entry(into.to_owned()).or_default();
+        regions.retain(|(_, known)| known != region);
+        regions.push((at, region.clone()));
+        regions.sort_by_key(|(at, _)| *at);
         Ok(())
     }
 
@@ -679,6 +882,9 @@ impl Memory for Module {
     }
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
+        for regions in lock_placed(&self.placed).values_mut() {
+            regions.retain(|(_, known)| known != region);
+        }
         Ok(match control()?.remove(&region_name(region)?)? {
             Ok(_) => Outcome::Done,
             Err(module::RemoveFailure::NoSuchRegion(_)) => Outcome::Missing,
@@ -695,8 +901,11 @@ impl Memory for Module {
     }
 
     fn write(&self, memory: &str, at: u64, data: &[u8]) -> anyhow::Result<()> {
+        if self.put_away {
+            return self.lay(memory, at, data.len() as u64, Some(data));
+        }
         self.with_mapped(memory, |mapped| {
-            let to = mapped.range(at, data.len())?;
+            let to = mapped.laying(at, data.len())?;
             // SAFETY: the range lies inside the live, writable mapping, and the source is a whole slice.
             unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len()) };
             Ok(())
@@ -704,9 +913,12 @@ impl Memory for Module {
     }
 
     fn zero(&self, memory: &str, at: u64, len: u64) -> anyhow::Result<()> {
+        if self.put_away {
+            return self.lay(memory, at, len, None);
+        }
         let len = usize::try_from(len)?;
         self.with_mapped(memory, |mapped| {
-            let to = mapped.range(at, len)?;
+            let to = mapped.laying(at, len)?;
             // SAFETY: the range lies inside the live, writable mapping.
             unsafe { std::ptr::write_bytes(to, 0, len) };
             Ok(())
@@ -727,6 +939,9 @@ impl Memory for Module {
         Ok(runs.iter().map(|run| run.size.0).sum())
     }
 
+    /// The pages written since last asked. An error here is fatal to a move
+    /// that reads in rounds: the module may have taken marks it could not
+    /// tell (EFAULT), and those pages are never told again.
     fn written(&self, region: &RegionName, size: u64) -> anyhow::Result<Vec<(u64, u64)>> {
         let asked = std::time::Instant::now();
         let runs = control()?
@@ -753,6 +968,18 @@ impl Memory for Module {
         Ok(std::sync::Arc::new(Mapped::take(memory)?))
     }
 
+    fn reading_last(
+        &self,
+        memory: &str,
+        regions: &[(RegionName, u64, u64)],
+    ) -> anyhow::Result<std::sync::Arc<dyn PagesOut>> {
+        if self.put_away {
+            self.reading(memory, regions)
+        } else {
+            self.reader(memory)
+        }
+    }
+
     fn reading(
         &self,
         memory: &str,
@@ -763,6 +990,22 @@ impl Memory for Module {
                 memory,
                 reader = "mapping",
                 "a moving machine's memory is read through a mapping of it, as this worker's configuration says"
+            );
+            return self.reader(memory);
+        }
+        let copies_outside_locks = module::copies_outside_locks().unwrap_or_else(|error| {
+            tracing::warn!("the host module's parameters do not read: {error}");
+            false
+        });
+        if effective(self.reader, copies_outside_locks) == MoveReader::Mapping {
+            anyhow::ensure!(
+                !self.put_away,
+                "the loaded host module holds its locks while it copies to the worker, and this worker puts memory away: a moving machine's memory is read through the module or not at all"
+            );
+            tracing::warn!(
+                memory,
+                reader = "mapping",
+                "the loaded host module holds its locks while it copies to the worker: a moving machine's memory is read through a mapping of it, not through the module"
             );
             return self.reader(memory);
         }
@@ -788,6 +1031,10 @@ impl Memory for Module {
                 Ok(std::sync::Arc::new(by_region))
             }
             None => {
+                anyhow::ensure!(
+                    !self.put_away,
+                    "the host module does not read a region, and this worker puts memory away: a moving machine's memory is read through the module or not at all"
+                );
                 tracing::info!(
                     memory,
                     reader = "mapping",
@@ -871,12 +1118,58 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_refuses_the_modules_read_and_its_check_for_now() {
-        assert!(usable(MoveReader::Mapping, false).is_ok());
-        assert!(usable(MoveReader::default(), false).is_ok());
-        assert!(usable(MoveReader::Module, false).is_err());
-        assert!(usable(MoveReader::Mapping, true).is_err());
-        assert!(usable(MoveReader::Module, true).is_err());
+    fn a_move_reads_through_the_module_only_where_the_module_copies_outside_its_locks() {
+        assert_eq!(effective(MoveReader::Module, true), MoveReader::Module);
+        assert_eq!(effective(MoveReader::Module, false), MoveReader::Mapping);
+        assert_eq!(effective(MoveReader::Mapping, true), MoveReader::Mapping);
+        assert_eq!(effective(MoveReader::Mapping, false), MoveReader::Mapping);
+        assert_eq!(effective(MoveReader::default(), true), MoveReader::Mapping);
+    }
+
+    #[test]
+    fn a_worker_that_puts_memory_away_never_reads_a_moving_machine_through_a_mapping() {
+        if module::copies_outside_locks().unwrap_or(false) {
+            return;
+        }
+        let regions = [(RegionName::from("region-1"), 0, 8 * PAGE)];
+        let module = Module::new(MoveReader::Module, false, true);
+        let refused = module
+            .reading("no-such-memory", &regions)
+            .err()
+            .expect("no mapping is taken instead of the module");
+        assert!(
+            format!("{refused:#}").contains("through the module or not at all"),
+            "{refused:#}"
+        );
+        assert!(module.reading_last("no-such-memory", &regions).is_err());
+    }
+
+    #[test]
+    fn a_machines_memory_is_laid_region_by_region_in_whole_pages() {
+        let regions = [
+            (0, RegionName::from("low")),
+            (8 * PAGE, RegionName::from("high")),
+        ];
+        assert_eq!(
+            laid_pieces(&regions, "m", 6 * PAGE, 4 * PAGE).unwrap(),
+            vec![
+                (RegionName::from("low"), 6 * PAGE, 2 * PAGE, 0),
+                (RegionName::from("high"), 0, 2 * PAGE, 2 * PAGE),
+            ],
+            "a run across two regions is laid in two pieces"
+        );
+        assert_eq!(
+            laid_pieces(&regions, "m", 9 * PAGE, PAGE).unwrap(),
+            vec![(RegionName::from("high"), PAGE, PAGE, 0)]
+        );
+        assert!(
+            laid_pieces(&regions, "m", 100, PAGE).is_err(),
+            "the host module lays whole pages only"
+        );
+        assert!(
+            laid_pieces(&[], "m", 0, PAGE).is_err(),
+            "no region, nothing laid"
+        );
     }
 
     #[test]
@@ -1098,5 +1391,228 @@ mod tests {
             std::time::Duration::ZERO,
             "asking how long reading took starts the count again"
         );
+    }
+
+    /// On a host with the module loaded: the worker reads a region through
+    /// the module with its self-check on, on several threads, while its own
+    /// threads write the same memory through its writable mapping and others
+    /// mprotect, and pages are put away so that faults take the module's lock
+    /// too. Every read comes back, every page stamped as written, the check
+    /// finds no page read wrong, and no thread is left stuck.
+    #[test]
+    #[ignore = "needs root and the host module loaded"]
+    fn the_modules_read_and_its_self_check_beside_the_machine_writing_leave_no_thread_stuck() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        const SIZE: u64 = 64 << 20;
+        const PIECE: usize = 4 << 20;
+        const STALLED: Duration = Duration::from_secs(20);
+        let seconds = std::env::var("VIRTAX_TRY_LOCKING_SECONDS")
+            .ok()
+            .and_then(|seconds| seconds.parse().ok())
+            .unwrap_or(60);
+        assert!(
+            module::copies_outside_locks().expect("the module's parameters read"),
+            "the loaded module holds its locks while it copies"
+        );
+        let run = std::process::id();
+        let memory = format!("selfcheck-{run}");
+        let own: MemoryLayerName = format!("selfcheck-own-{run}").into();
+        let module = std::sync::Arc::new(Module::new(MoveReader::Module, true, false));
+        let made = module.create(SIZE, &[], &own).expect("the region is made");
+        module
+            .map(&made.name, &memory, 0)
+            .expect("the region is mapped");
+        for page in 0..SIZE / PAGE {
+            module
+                .write(&memory, page * PAGE, &page.to_le_bytes())
+                .expect("the worker writes through its mapping");
+        }
+        let away = std::env::temp_dir().join(format!("virtax-selfcheck-away-{run}"));
+        std::fs::File::create(&away)
+            .and_then(|file| file.set_len(2 * SIZE))
+            .expect("the put-away file is made");
+        let putting_away = control().expect("the module is loaded");
+        putting_away
+            .put_away(
+                Some(&virtax_machine::HostFile::from(away.clone())),
+                Some(Bytes(SIZE / 3)),
+            )
+            .expect("pages are put away");
+        let mut by_region = ByRegion::try_new(putting_away, &[(made.name.clone(), 0, SIZE)])
+            .expect("the module reads")
+            .expect("the module reads a region");
+        by_region.memory.clone_from(&memory);
+        by_region.check = Some(Check::new(Box::new(
+            Mapped::take(&memory).expect("the memory is mapped to be read"),
+        )));
+        let reader = std::sync::Arc::new(by_region);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let reads = std::sync::Arc::new(AtomicU64::new(0));
+        let writes = std::sync::Arc::new(AtomicU64::new(0));
+        let protects = std::sync::Arc::new(AtomicU64::new(0));
+        let mut threads = Vec::new();
+        for thread in 0..4u64 {
+            let (reader, stop, reads) = (reader.clone(), stop.clone(), reads.clone());
+            threads.push(std::thread::spawn(move || {
+                let mut into = vec![0u8; PIECE];
+                let mut at = thread * PIECE as u64;
+                while !stop.load(Ordering::Acquire) {
+                    at = (at + 7 * PIECE as u64) % SIZE;
+                    reader.read(at, &mut into).expect("the module reads");
+                    for (index, page) in into.chunks(PAGE as usize).enumerate() {
+                        let stamp = u64::from_le_bytes(page[..8].try_into().expect("8 bytes"));
+                        assert_eq!(
+                            stamp,
+                            at / PAGE + index as u64,
+                            "a page read through the module"
+                        );
+                    }
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+        for thread in 0..2u64 {
+            let (module, memory, stop, writes) =
+                (module.clone(), memory.clone(), stop.clone(), writes.clone());
+            threads.push(std::thread::spawn(move || {
+                let mut page = thread;
+                while !stop.load(Ordering::Acquire) {
+                    page = (page + 4099) % (SIZE / PAGE);
+                    module
+                        .write(&memory, page * PAGE + 100, &[page as u8])
+                        .expect("the worker writes through its mapping");
+                    writes.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }));
+        }
+        {
+            let (stop, protects) = (stop.clone(), protects.clone());
+            threads.push(std::thread::spawn(move || {
+                const SCRATCH: usize = 64 * 4096;
+                // SAFETY: a fresh private anonymous mapping that only this thread uses.
+                let scratch = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        SCRATCH,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(scratch, libc::MAP_FAILED);
+                let mut writable = false;
+                while !stop.load(Ordering::Acquire) {
+                    let protection = if writable {
+                        libc::PROT_READ | libc::PROT_WRITE
+                    } else {
+                        libc::PROT_READ
+                    };
+                    // SAFETY: the second half of the scratch mapping made above.
+                    let answer = unsafe {
+                        libc::mprotect(
+                            scratch.cast::<u8>().add(SCRATCH / 2).cast(),
+                            SCRATCH / 2,
+                            protection,
+                        )
+                    };
+                    assert_eq!(answer, 0);
+                    writable = !writable;
+                    protects.fetch_add(1, Ordering::Relaxed);
+                }
+                // SAFETY: the mapping made above, unmapped once.
+                unsafe { libc::munmap(scratch, SCRATCH) };
+            }));
+        }
+        let counters = [
+            ("reads", &reads),
+            ("writes", &writes),
+            ("mprotects", &protects),
+        ];
+        let mut seen =
+            counters.map(|(_, counter)| (counter.load(Ordering::Relaxed), Instant::now()));
+        let until = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < until {
+            std::thread::sleep(Duration::from_secs(1));
+            if threads.iter().any(std::thread::JoinHandle::is_finished) {
+                break;
+            }
+            for ((what, counter), (last, since)) in counters.iter().zip(seen.iter_mut()) {
+                let now = counter.load(Ordering::Relaxed);
+                if now != *last {
+                    (*last, *since) = (now, Instant::now());
+                } else if since.elapsed() >= STALLED {
+                    let stuck: Vec<String> = std::fs::read_dir("/proc/self/task")
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter(|task| {
+                            std::fs::read_to_string(task.path().join("stat")).is_ok_and(|stat| {
+                                stat.rsplit_once(')')
+                                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                                    == Some("D")
+                            })
+                        })
+                        .map(|task| {
+                            std::fs::read_to_string(task.path().join("stack")).unwrap_or_default()
+                        })
+                        .collect();
+                    stop.store(true, Ordering::Release);
+                    panic!(
+                        "no {what} for {} s; threads in D:\n{}",
+                        STALLED.as_secs(),
+                        stuck.join("\n")
+                    );
+                }
+            }
+        }
+        stop.store(true, Ordering::Release);
+        for thread in threads {
+            thread.join().expect("no thread failed");
+        }
+        let checked = reader
+            .check
+            .as_ref()
+            .expect("the reads are checked")
+            .taken();
+        println!(
+            "virtax-try: the worker's module reads with the self-check for {seconds} s beside its own writes and mprotects: {} reads, {} writes, {} mprotects; {checked:?}; no thread stuck",
+            reads.load(Ordering::Relaxed),
+            writes.load(Ordering::Relaxed),
+            protects.load(Ordering::Relaxed),
+        );
+        assert!(checked.compared > 0, "the check compared pages");
+        assert_eq!(checked.differed, 0, "the check found no page read wrong");
+        drop(reader);
+        module.unmap(&memory);
+        assert_eq!(
+            module.remove(&made.name).expect("the region is removed"),
+            Outcome::Done
+        );
+        let stopping = control().expect("the module is loaded");
+        let _ = stopping.put_away(Some(&virtax_machine::HostFile::from(away.clone())), None);
+        let _ = stopping.put_away(None, None);
+        let _ = std::fs::remove_file(&away);
+    }
+}
+
+#[cfg(test)]
+mod unmapping {
+    use super::*;
+
+    #[test]
+    fn a_mapping_is_let_go_whole_in_pieces_no_larger_than_one_at_a_time() {
+        for size in [4096, UNMAP_PIECE, 3 * UNMAP_PIECE + 3 * 4096, 16 << 30] {
+            let mut end = 0;
+            for (at, len) in pieces(size) {
+                assert_eq!(at, end, "each piece follows the one before");
+                assert!(len > 0 && len <= UNMAP_PIECE, "{len} bytes at {at}");
+                end = at + len;
+            }
+            assert_eq!(end, size, "the whole mapping of {size} bytes");
+        }
     }
 }

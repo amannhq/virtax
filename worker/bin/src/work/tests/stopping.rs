@@ -1,0 +1,757 @@
+use super::handover::Peered;
+use super::overtaken::{Step, eventually, holders};
+use super::*;
+use crate::work::stopping::Gate;
+
+/// A worker whose program can be stopped and started again over the same
+/// storage server, vmms, memory and cluster, as `systemctl restart` does with
+/// a worker's program alone. Worker-1 answers at `worker-1.sock` only while a
+/// test serves it there.
+struct Restartable {
+    directory: tempfile::TempDir,
+    local: Arc<Local>,
+    processes: Arc<FakeProcesses>,
+    memory: FakeMemory,
+    here: Arc<Mutex<Here>>,
+    serving: CancellationToken,
+    stop: CancellationToken,
+    working: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Restartable {
+    async fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let local = Arc::new(
+            Local::open(
+                "worker-0".into(),
+                directory.path().join("record.json"),
+                || State::new(64 * MIB, Vec::new()),
+            )
+            .unwrap(),
+        );
+        let serving = CancellationToken::new();
+        let here: Arc<Mutex<Here>> = Arc::default();
+        let storage = FakeStorage {
+            cluster: local.clone(),
+            kept: Arc::default(),
+            here: here.clone(),
+            lives: Arc::default(),
+        };
+        let (at, stop) = (directory.path().join("link.sock"), serving.clone());
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        });
+        let mut restartable = Self {
+            directory,
+            local,
+            processes: Arc::new(FakeProcesses::default()),
+            memory: FakeMemory::default(),
+            here,
+            serving,
+            stop: CancellationToken::new(),
+            working: None,
+        };
+        restartable.start();
+        restartable
+    }
+
+    fn start(&mut self) {
+        let path = self.directory.path();
+        let worker = Worker::new(Parts {
+            cluster: Arc::new(Peered {
+                local: self.local.clone(),
+                peer: path.join("worker-1.sock"),
+            }),
+            link: Link::open(path.join("link.sock"), self.local.clone()),
+            memory: Arc::new(self.memory.clone()),
+            processes: self.processes.clone(),
+            paths: Paths {
+                vmm: "virtax-vmm".into(),
+                vmms: path.join("vmm"),
+                blocks: path.join("blocks.sock"),
+                held: path.join("held.json"),
+                taps: "vx".into(),
+            },
+            spare: 1,
+            sockets: Sockets::default(),
+            maker: None,
+            network: None,
+            nets: nets(),
+        })
+        .unwrap();
+        self.stop = CancellationToken::new();
+        self.working = Some(tokio::spawn(worker.work(self.stop.clone())));
+    }
+
+    /// Stops the worker's program; its vmms and storage server run on.
+    async fn stop(&mut self) {
+        self.stop.cancel();
+        if let Some(working) = self.working.take() {
+            tokio::time::timeout(Duration::from_secs(30), working)
+                .await
+                .expect("the worker's program stops")
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    /// Serves a worker-1 that says it runs every machine it is told to run.
+    fn serve_worker_1(&self) -> CancellationToken {
+        let (peers, _) = crate::peers::peers();
+        let stop = CancellationToken::new();
+        let (at, serving) = (self.directory.path().join("worker-1.sock"), stop.clone());
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(
+                    crate::proto::workers_server::WorkersServer::new(TakesPages(
+                        peers,
+                        Arc::default(),
+                    )),
+                ),
+                &at,
+                serving,
+            )
+            .await
+        });
+        stop
+    }
+
+    async fn create(&self, machine: &str) {
+        self.create_on(machine, Vec::new()).await;
+    }
+
+    async fn create_on(&self, machine: &str, nets: Vec<Net>) {
+        let volume = format!("{machine}.root");
+        want(
+            &self.local,
+            Want::Volume {
+                volume: volume.as_str().into(),
+                size: 64 * MIB,
+                over: Vec::new(),
+            },
+        )
+        .await;
+        want(
+            &self.local,
+            Want::Create {
+                machine: machine.into(),
+                shape: Shape {
+                    cpus: 1,
+                    memory: 64 * MIB,
+                    boot: "root".into(),
+                    nets,
+                },
+                boot: Boot::Kernel {
+                    kernel: "/kernel".into(),
+                    command_line: String::new(),
+                    assets: None,
+                },
+                disks: vec![Disk {
+                    name: "root".into(),
+                    volume: volume.as_str().into(),
+                }],
+            },
+        )
+        .await;
+        want(&self.local, phase_of(machine, Phase::Running)).await;
+        eventually("the machine runs in a vmm", || {
+            holders(&self.processes, machine) == 1
+        })
+        .await;
+    }
+
+    /// A change of the cluster that the work of every machine here looks at.
+    async fn nudge(&self, name: &str) {
+        want(
+            &self.local,
+            Want::Volume {
+                volume: name.into(),
+                size: 64 * MIB,
+                over: Vec::new(),
+            },
+        )
+        .await;
+    }
+
+    /// The phase `machine` is in as its vmm says.
+    fn in_vmm(&self, machine: &str) -> Option<i32> {
+        self.processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .find_map(|(_, vmm)| {
+                vmm.0
+                    .lock()
+                    .unwrap()
+                    .holding
+                    .as_ref()
+                    .filter(|(held, _)| held.id == machine)
+                    .map(|(_, phase)| *phase)
+            })
+    }
+
+    async fn end(mut self) {
+        self.stop().await;
+        self.serving.cancel();
+    }
+}
+
+/// The program of a worker is stopped while the work of a running machine
+/// waits on its vmm's answer, and the answer then comes as a broken channel
+/// would give it: the stopping worker ends no vmm, the machine runs on in its
+/// vmm, and the worker started again finds it there.
+#[tokio::test]
+async fn a_worker_stopped_while_a_machines_work_waits_on_its_vmm_ends_no_vmm() {
+    let mut worker = Restartable::new().await;
+    worker.create("stop-look").await;
+    let processes = Arc::clone(&worker.processes);
+    let gate = &processes.starts.gate;
+    *gate.at.lock().unwrap() = Some(Step::Holding);
+    worker.nudge("stop-look-nudge").await;
+    tokio::time::timeout(Duration::from_secs(20), gate.reached.cancelled())
+        .await
+        .expect("the machine's work asks its vmm what it holds");
+    worker.stop().await;
+    worker
+        .processes
+        .starts
+        .holding_fails
+        .store(1, Ordering::SeqCst);
+    gate.released.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        holders(&worker.processes, "stop-look"),
+        1,
+        "the stopping worker ends no vmm"
+    );
+    worker
+        .processes
+        .starts
+        .holding_fails
+        .store(0, Ordering::SeqCst);
+    worker.start();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(holders(&worker.processes, "stop-look"), 1);
+    assert_eq!(
+        worker.in_vmm("stop-look"),
+        Some(i32::from(machine::Phase::Running)),
+        "the machine runs on in its vmm"
+    );
+    assert_eq!(
+        worker.local.state().machines[&MachineId::from("stop-look")].phase,
+        Phase::Running
+    );
+    worker.end().await;
+}
+
+/// A vmm that is there but answers a look as a broken channel would is not
+/// taken for gone: the machine keeps its vmm and its phase, and is looked at
+/// again.
+#[tokio::test]
+async fn a_look_that_fails_while_the_vmm_lives_leaves_the_machine_running_and_is_tried_again() {
+    let worker = Restartable::new().await;
+    worker.create("look-fails").await;
+    let starts = &worker.processes.starts;
+    let before = starts.holdings.load(Ordering::SeqCst);
+    starts.holding_fails.store(1, Ordering::SeqCst);
+    worker.nudge("look-fails-nudge").await;
+    eventually("the look fails, and the machine is looked at again", || {
+        starts.holding_fails.load(Ordering::SeqCst) == 0
+            && starts.holdings.load(Ordering::SeqCst) >= before + 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        holders(&worker.processes, "look-fails"),
+        1,
+        "the vmm is not ended"
+    );
+    assert_eq!(
+        worker.in_vmm("look-fails"),
+        Some(i32::from(machine::Phase::Running))
+    );
+    assert_eq!(
+        worker.local.state().machines[&MachineId::from("look-fails")].phase,
+        Phase::Running
+    );
+    worker.end().await;
+}
+
+/// A vmm that does not answer the inventory of a worker started again keeps
+/// its socket and is looked at again; the machine it holds is not started a
+/// second time meanwhile.
+#[tokio::test]
+async fn a_vmm_that_does_not_answer_the_inventory_keeps_its_socket_and_its_machine() {
+    let mut worker = Restartable::new().await;
+    worker.create("unanswered").await;
+    worker.stop().await;
+    worker
+        .processes
+        .starts
+        .holding_fails
+        .store(1, Ordering::SeqCst);
+    worker.start();
+    eventually("the inventory asked the vmm", || {
+        worker.processes.starts.holding_fails.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    worker.nudge("unanswered-nudge").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        holders(&worker.processes, "unanswered"),
+        1,
+        "the machine is not started in a second vmm"
+    );
+    let sockets = worker
+        .processes
+        .running
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|socket| socket.exists())
+        .count();
+    assert_eq!(
+        sockets,
+        worker.processes.count(),
+        "every vmm keeps its socket"
+    );
+    assert_eq!(
+        worker.in_vmm("unanswered"),
+        Some(i32::from(machine::Phase::Running))
+    );
+    worker.end().await;
+}
+
+/// Leaves `machine` paused in its vmm on worker-0 while the cluster has it
+/// running on worker-1, as a move whose switch was agreed does when the
+/// program of worker-0 is stopped before the move's last step; then starts
+/// worker-0's program again.
+async fn a_still_copy(worker: &mut Restartable, machine: &str) {
+    worker.create(machine).await;
+    want(
+        &worker.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    want(&worker.local, phase_of(machine, Phase::Paused)).await;
+    eventually("the machine is paused in its vmm", || {
+        worker.in_vmm(machine) == Some(i32::from(machine::Phase::Paused))
+    })
+    .await;
+    worker.stop().await;
+    worker
+        .local
+        .change(|state| {
+            let moved = state.machines.get_mut(&MachineId::from(machine)).unwrap();
+            moved.on = Some("worker-1".into());
+            moved.wanted = Phase::Running;
+            moved.phase = Phase::Running;
+        })
+        .unwrap();
+    worker.start();
+}
+
+/// The still copy a move left is kept paused, and nothing resumes it, while
+/// the worker the machine moved to does not say the machine runs there.
+#[tokio::test]
+async fn a_still_copy_is_never_resumed_while_the_worker_it_moved_to_does_not_say_it_runs() {
+    let mut worker = Restartable::new().await;
+    a_still_copy(&mut worker, "copy-kept").await;
+    for n in 0..3 {
+        worker.nudge(&format!("copy-kept-nudge-{n}")).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(
+        holders(&worker.processes, "copy-kept"),
+        1,
+        "the copy is kept"
+    );
+    assert_eq!(
+        worker.in_vmm("copy-kept"),
+        Some(i32::from(machine::Phase::Paused)),
+        "the copy is never resumed"
+    );
+    worker.end().await;
+}
+
+/// The still copy a move left is ended once the worker the machine moved to
+/// says the machine runs there; it is never resumed before.
+#[tokio::test]
+async fn a_still_copy_is_ended_once_the_worker_it_moved_to_says_it_runs() {
+    let mut worker = Restartable::new().await;
+    let worker_1 = worker.serve_worker_1();
+    a_still_copy(&mut worker, "copy-ended").await;
+    for n in 0..20 {
+        if holders(&worker.processes, "copy-ended") == 0 {
+            break;
+        }
+        assert_eq!(
+            worker.in_vmm("copy-ended"),
+            Some(i32::from(machine::Phase::Paused)),
+            "the copy is never resumed"
+        );
+        worker.nudge(&format!("copy-ended-nudge-{n}")).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        holders(&worker.processes, "copy-ended"),
+        0,
+        "the copy is ended once worker-1 says the machine runs there"
+    );
+    worker_1.cancel();
+    worker.end().await;
+}
+
+/// The still copy a move left, found after this worker started again, is
+/// sent again, whole, when the worker the machine moved to says it lost what
+/// was sent of it, and is ended once that worker runs it; it is never
+/// resumed meanwhile.
+#[tokio::test]
+async fn a_still_copy_whose_machine_the_other_worker_lost_is_sent_again_and_then_ended() {
+    let mut worker = Restartable::new().await;
+    let worker_1 = worker.serve_worker_1();
+    a_still_copy(&mut worker, "copy-forgot-once").await;
+    for n in 0..40 {
+        if holders(&worker.processes, "copy-forgot-once") == 0 {
+            break;
+        }
+        assert_eq!(
+            worker.in_vmm("copy-forgot-once"),
+            Some(i32::from(machine::Phase::Paused)),
+            "the copy is never resumed"
+        );
+        worker.nudge(&format!("copy-forgot-once-nudge-{n}")).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let sent = super::LASTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(machine, part, _)| machine == "copy-forgot-once" && *part == 0)
+        .count();
+    assert_eq!(sent, 1, "its state was sent again once");
+    assert_eq!(
+        holders(&worker.processes, "copy-forgot-once"),
+        0,
+        "the copy is ended once worker-1 runs the machine"
+    );
+    worker_1.cancel();
+    worker.end().await;
+}
+
+/// A still copy ended because its machine was stopped tells the worker it
+/// moved to that it is gone, so that a start there later is a cold one and
+/// not refused for a memory that never comes.
+#[tokio::test]
+async fn a_still_copy_ended_by_a_stop_tells_the_worker_it_moved_to_that_it_is_gone() {
+    let mut worker = Restartable::new().await;
+    let worker_1 = worker.serve_worker_1();
+    a_still_copy(&mut worker, "copy-never-runs-stopped").await;
+    for n in 0..4 {
+        worker
+            .nudge(&format!("copy-never-runs-stopped-nudge-{n}"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(holders(&worker.processes, "copy-never-runs-stopped"), 1);
+    assert!(
+        !super::FORGOTTEN
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|machine| machine == "copy-never-runs-stopped"),
+        "nothing is forgotten while the copy is kept"
+    );
+    worker
+        .local
+        .change(|state| {
+            state
+                .machines
+                .get_mut(&MachineId::from("copy-never-runs-stopped"))
+                .unwrap()
+                .wanted = Phase::Stopped;
+        })
+        .unwrap();
+    for n in 0..20 {
+        if super::FORGOTTEN
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|machine| machine == "copy-never-runs-stopped")
+        {
+            break;
+        }
+        worker
+            .nudge(&format!("copy-never-runs-stopped-stop-{n}"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        holders(&worker.processes, "copy-never-runs-stopped"),
+        0,
+        "the copy is ended by the stop"
+    );
+    assert_eq!(
+        super::FORGOTTEN
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|machine| *machine == "copy-never-runs-stopped")
+            .count(),
+        1,
+        "worker-1 is told once that the copy is gone"
+    );
+    worker_1.cancel();
+    worker.end().await;
+}
+
+/// A still copy whose machine the worker it moved to loses every time it is
+/// sent is sent again twice in all, then kept held still: the count of its
+/// sendings outlives the passes that skip it while it is being sent.
+#[tokio::test]
+async fn a_still_copy_lost_every_time_it_is_sent_is_sent_again_twice_then_kept_held() {
+    let mut worker = Restartable::new().await;
+    let worker_1 = worker.serve_worker_1();
+    a_still_copy(&mut worker, "copy-lost-each-time").await;
+    let sent = || {
+        super::LASTS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(machine, part, _)| machine == "copy-lost-each-time" && *part == 0)
+            .count()
+    };
+    for n in 0..40 {
+        assert_eq!(
+            worker.in_vmm("copy-lost-each-time"),
+            Some(i32::from(machine::Phase::Paused)),
+            "the copy is never resumed"
+        );
+        worker
+            .nudge(&format!("copy-lost-each-time-nudge-{n}"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(sent(), 2, "its state was sent again twice, and no more");
+    assert_eq!(
+        holders(&worker.processes, "copy-lost-each-time"),
+        1,
+        "the copy is kept held still"
+    );
+    worker_1.cancel();
+    worker.end().await;
+}
+
+/// The stop's gate: once it is closed nothing is held still anew and no vmm
+/// is ended, but by the work of a move whose machine runs where it moved;
+/// the stop waits for the work that holds a machine still, and only for it.
+#[tokio::test]
+async fn a_closed_gate_holds_nothing_still_anew_and_lets_only_a_move_that_ran_there_end_its_vmm() {
+    let gate = Arc::new(Gate::default());
+    let mut moving = gate.hold(&MachineId::from("moving")).unwrap();
+    let hibernating = gate.hold(&MachineId::from("hibernating")).unwrap();
+    assert!(gate.may_end().is_ok() && moving.may_end().is_ok());
+    let mut still = gate.close();
+    still.sort();
+    assert_eq!(
+        still,
+        vec![MachineId::from("hibernating"), MachineId::from("moving")]
+    );
+    assert!(gate.hold(&MachineId::from("other")).is_err());
+    assert!(
+        gate.may_end().is_err(),
+        "no vmm is ended once the stop began"
+    );
+    assert!(moving.may_end().is_err() && hibernating.may_end().is_err());
+    moving.ran_there();
+    assert!(
+        moving.may_end().is_ok(),
+        "a move that runs where it moved ends its vmm here as its last step"
+    );
+    assert!(
+        !gate
+            .released_by(tokio::time::Instant::now() + Duration::from_millis(100))
+            .await
+    );
+    let waiting = tokio::spawn({
+        let gate = Arc::clone(&gate);
+        async move {
+            gate.released_by(tokio::time::Instant::now() + Duration::from_secs(10))
+                .await
+        }
+    });
+    drop(moving);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the stop waits for every held machine"
+    );
+    drop(hibernating);
+    assert!(waiting.await.unwrap());
+}
+
+/// A machine of this worker's left paused by a switch its program was stopped
+/// in: the cluster still has it moving to worker-1, on `on`; when `released`,
+/// the storage server says its disk is let go as it is.
+async fn a_half_switch(worker: &mut Restartable, machine: &str, on: &str, released: bool) {
+    worker.create_on(machine, eth0("10.64.0.9")).await;
+    want(
+        &worker.local,
+        Want::Want {
+            machine: machine.into(),
+            phase: Phase::Paused,
+        },
+    )
+    .await;
+    want(&worker.local, phase_of(machine, Phase::Paused)).await;
+    eventually("the machine is paused in its vmm", || {
+        worker.in_vmm(machine) == Some(i32::from(machine::Phase::Paused))
+    })
+    .await;
+    worker.stop().await;
+    worker
+        .local
+        .change(|state| {
+            let moving = state.machines.get_mut(&MachineId::from(machine)).unwrap();
+            moving.on = Some(on.into());
+            moving.moving = (on == "worker-0").then(|| "worker-1".into());
+            moving.wanted = Phase::Running;
+            moving.phase = Phase::Running;
+        })
+        .unwrap();
+    if released {
+        worker
+            .here
+            .lock()
+            .unwrap()
+            .released_on_connect
+            .push(format!("{machine}.root"));
+    }
+    worker.start();
+}
+
+fn resumed_disks(worker: &Restartable, machine: &str) -> usize {
+    let volume = format!("{machine}.root");
+    worker
+        .here
+        .lock()
+        .unwrap()
+        .disks
+        .iter()
+        .filter(|(what, of)| *what == "resume" && *of == volume)
+        .count()
+}
+
+/// Stopped after its packets went to the other worker and before its disk
+/// was let go: the next worker points its net here again and resumes it.
+#[tokio::test]
+async fn a_switch_cut_short_after_the_redirect_is_undone_and_the_machine_runs_on_here() {
+    let mut worker = Restartable::new().await;
+    a_half_switch(&mut worker, "half-redirected", "worker-0", false).await;
+    eventually("the machine runs on here", || {
+        worker.in_vmm("half-redirected") == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    let flips = crate::work::redirect::flips::of("half-redirected");
+    assert!(
+        flips
+            .iter()
+            .any(|flip| flip == "worker-0: half-redirected 10.64.0.9 here"),
+        "its net's packets come here again: {flips:?}"
+    );
+    assert_eq!(
+        resumed_disks(&worker, "half-redirected"),
+        1,
+        "every disk of the machine is taken back, let go or not, since a Release still under way may be told only later"
+    );
+    worker.end().await;
+}
+
+/// Stopped after its disk was let go and before the switch was proposed: the
+/// next worker takes the disk back as it was let go before the machine runs.
+#[tokio::test]
+async fn a_switch_cut_short_after_the_release_takes_the_disk_back_before_the_machine_runs() {
+    let mut worker = Restartable::new().await;
+    a_half_switch(&mut worker, "half-released", "worker-0", true).await;
+    eventually("the machine runs on here", || {
+        worker.in_vmm("half-released") == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    assert_eq!(
+        resumed_disks(&worker, "half-released"),
+        1,
+        "its disk is taken back as it was let go, once"
+    );
+    worker.end().await;
+}
+
+/// Stopped after the switch was proposed and agreed: the next worker learns
+/// it from the cluster, keeps the copy as it is, and takes nothing back.
+#[tokio::test]
+async fn a_switch_cut_short_after_it_was_agreed_is_the_still_copy_and_nothing_is_taken_back() {
+    let mut worker = Restartable::new().await;
+    a_half_switch(&mut worker, "half-agreed", "worker-1", true).await;
+    for n in 0..3 {
+        worker.nudge(&format!("half-agreed-nudge-{n}")).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(
+        worker.in_vmm("half-agreed"),
+        Some(i32::from(machine::Phase::Paused)),
+        "the copy is never resumed"
+    );
+    assert_eq!(
+        resumed_disks(&worker, "half-agreed"),
+        0,
+        "its disk is not taken back"
+    );
+    worker.end().await;
+}
+
+/// The undo has the cluster agree that the move is called off before it takes
+/// anything back, so a switch the stopped program had handed to the leader
+/// and that comes after it is refused: the machine is moving nowhere.
+#[tokio::test]
+async fn a_late_switch_after_the_undo_is_refused_and_the_machine_stays_here() {
+    let mut worker = Restartable::new().await;
+    a_half_switch(&mut worker, "half-late", "worker-0", true).await;
+    eventually("the machine runs on here", || {
+        worker.in_vmm("half-late") == Some(i32::from(machine::Phase::Running))
+    })
+    .await;
+    assert_eq!(
+        worker.local.state().machines[&MachineId::from("half-late")].moving,
+        None,
+        "the cluster has the move called off"
+    );
+    let late = worker
+        .local
+        .switch(
+            crate::state::Switch {
+                machine: MachineId::from("half-late"),
+                from: "worker-0".into(),
+                to: "worker-1".into(),
+                volumes: Vec::new(),
+            },
+            std::time::Instant::now(),
+        )
+        .await;
+    assert!(
+        matches!(late, Err(crate::cluster::Unswitched::Refused(_))),
+        "a switch after the call-off is refused: {late:?}"
+    );
+    assert_eq!(
+        worker.local.state().machines[&MachineId::from("half-late")].on,
+        Some("worker-0".into())
+    );
+    worker.end().await;
+}

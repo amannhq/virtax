@@ -30,6 +30,7 @@ const THIS_HOST: Address = [192, 168, 0, 10];
 const OTHER_WORKER: Address = [192, 168, 0, 11];
 const NEW_WORKER: Address = [192, 168, 0, 12];
 const INGRESS: Address = [192, 168, 0, 20];
+const OTHER_INGRESS: Address = [192, 168, 0, 21];
 const STRANGER: Address = [192, 168, 0, 99];
 
 const SENDER: Address = [10, 0, 0, 2];
@@ -53,6 +54,7 @@ const UNTOUCHED: Trace = Trace {
     remote: [0xff; 4],
     wrapped: u32::MAX,
     reason: u32::MAX,
+    ingress: [0xff; 4],
 };
 
 #[derive(Clone, Copy)]
@@ -216,6 +218,7 @@ impl Kernel {
             (OTHER_WORKER, host::WORKER),
             (NEW_WORKER, host::WORKER),
             (INGRESS, host::INGRESS),
+            (OTHER_INGRESS, host::INGRESS),
         ];
         for map in [names::HOSTS, names::UNDERLAYS] {
             let mut known = self.hash::<Address, Host>(map);
@@ -266,6 +269,16 @@ impl Kernel {
         let mut context = SkBuff::default();
         context.cb[0] = u32::from_be_bytes(wrapper);
         context.cb[1] = wrapping;
+        self.run(Program::FromOtherHosts, packet, &context)
+    }
+
+    /// A packet another worker sent on, naming the ingress node it came
+    /// through, as a worker a machine left does.
+    fn sent_on_naming(&mut self, packet: &[u8], wrapper: Address, ingress: Address) -> Run {
+        let mut context = SkBuff::default();
+        context.cb[0] = u32::from_be_bytes(wrapper);
+        context.cb[1] = wrapped::SENT_ON;
+        context.cb[2] = u32::from_be_bytes(ingress);
         self.run(Program::FromOtherHosts, packet, &context)
     }
 
@@ -492,6 +505,12 @@ fn redirected(run: &Run, ifindex: u32) {
 }
 
 fn wrapped_to(run: &Run, remote: Address, wrapping: u32) {
+    wrapped_naming(run, remote, wrapping, UNSPECIFIED);
+}
+
+/// As [`wrapped_to`], the wrap naming `ingress` as the ingress node the
+/// packet came through.
+fn wrapped_naming(run: &Run, remote: Address, wrapping: u32, ingress: Address) {
     assert_eq!(run.action, REDIRECTED);
     assert_eq!(
         run.trace,
@@ -501,6 +520,7 @@ fn wrapped_to(run: &Run, remote: Address, wrapping: u32) {
             remote,
             wrapped: wrapping,
             reason: reason::NONE,
+            ingress,
         }
     );
 }
@@ -782,7 +802,7 @@ fn only_the_flow_that_came_through_a_public_port_goes_back_that_way() {
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn a_flow_goes_back_through_the_ingress_node_it_last_came_through() {
     let mut kernel = Kernel::new();
-    for through in [INGRESS, OTHER_WORKER] {
+    for through in [INGRESS, OTHER_INGRESS] {
         let run = kernel.sent_by_another_host(
             &call(OUTSIDE, 51000, protocol::TCP),
             through,
@@ -808,7 +828,40 @@ fn a_public_call_for_a_moved_machine_is_sent_on_and_marked_as_sent_on() {
         &ipv4(OUTSIDE, MOVED, protocol::TCP, &tcp(51000, PUBLISHED_PORT)),
     );
     let run = kernel.sent_by_another_host(&packet, INGRESS, wrapped::PUBLIC);
-    wrapped_to(&run, NEW_WORKER, wrapped::SENT_ON);
+    wrapped_naming(&run, NEW_WORKER, wrapped::SENT_ON, INGRESS);
+}
+
+/// A public call that a worker a machine left sent on, naming the ingress
+/// node it came through, is answered back through that ingress node, as if
+/// it had come from there: the flow is entered for it, so the answer of a
+/// connection opened while the machine moved goes back the way it came.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_public_call_sent_on_naming_its_ingress_is_answered_through_that_ingress() {
+    let mut kernel = Kernel::new();
+    let run = kernel.sent_on_naming(&call(OUTSIDE, 51000, protocol::TCP), OTHER_WORKER, INGRESS);
+    redirected(&run, LOOPBACK);
+    wrapped_to(
+        &kernel.sent_by_the_machine(&answer(OUTSIDE, 51000, protocol::TCP)),
+        INGRESS,
+        wrapped::PUBLIC,
+    );
+}
+
+/// A call sent on by a worker of an older build names no ingress node: it
+/// is delivered, and its answer leaves as it did before, through this
+/// worker's own card.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_call_sent_on_naming_no_ingress_is_delivered_and_answered_as_before() {
+    let mut kernel = Kernel::new();
+    let run = kernel.sent_by_another_host(
+        &call(OUTSIDE, 51000, protocol::TCP),
+        OTHER_WORKER,
+        wrapped::SENT_ON,
+    );
+    redirected(&run, LOOPBACK);
+    into_the_host(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51000, protocol::TCP)));
 }
 
 #[test]
@@ -1231,4 +1284,58 @@ fn a_left_behind_packet_is_refused_unless_its_machine_moved_to_the_sender_and_it
         &kernel.sent_by_another_host(&left_from(MOVED, OUTSIDE), NEW_WORKER, wrapped::LEFT),
         reason::EGRESS,
     );
+}
+
+/// A public call of `length` bytes of IP for the moved machine.
+fn moved_call_of(length: usize) -> Vec<u8> {
+    let mut segment = tcp(51000, PUBLISHED_PORT);
+    segment.resize(length - 20, 0);
+    frame(
+        [0x02, 0, 0, 0, 0, 0x99],
+        [0x02, 0, 0, 0, 0, 0x98],
+        ETHERNET_IPV4,
+        &ipv4(OUTSIDE, MOVED, protocol::TCP, &segment),
+    )
+}
+
+/// A public packet that would not fit the underlay with the ingress named
+/// goes on without it; one that fits names it. A flow is entered by its
+/// first, small packet.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_full_size_public_packet_for_a_moved_machine_is_sent_on_naming_no_ingress() {
+    let mut kernel = Kernel::new();
+    let run = kernel.sent_by_another_host(&moved_call_of(1450), INGRESS, wrapped::PUBLIC);
+    wrapped_to(&run, NEW_WORKER, wrapped::SENT_ON);
+    let run = kernel.sent_by_another_host(&moved_call_of(1442), INGRESS, wrapped::PUBLIC);
+    wrapped_naming(&run, NEW_WORKER, wrapped::SENT_ON, INGRESS);
+}
+
+/// A packet sent on that names an address no ingress node has, or that comes
+/// from a host that is no worker, enters no flow: its answer leaves as it
+/// would without the name.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_named_ingress_counts_only_from_a_worker_and_only_for_an_ingress_node() {
+    let mut kernel = Kernel::new();
+    let run = kernel.sent_on_naming(&call(OUTSIDE, 51000, protocol::TCP), OTHER_WORKER, OUTSIDE);
+    redirected(&run, LOOPBACK);
+    into_the_host(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51000, protocol::TCP)));
+    let run = kernel.sent_on_naming(&call(OUTSIDE, 51001, protocol::TCP), INGRESS, INGRESS);
+    redirected(&run, LOOPBACK);
+    into_the_host(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51001, protocol::TCP)));
+}
+
+/// A public packet wrapped by a host that is no ingress node enters no flow.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_public_packet_counts_only_from_an_ingress_node() {
+    let mut kernel = Kernel::new();
+    let run = kernel.sent_by_another_host(
+        &call(OUTSIDE, 51000, protocol::TCP),
+        OTHER_WORKER,
+        wrapped::PUBLIC,
+    );
+    redirected(&run, LOOPBACK);
+    into_the_host(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51000, protocol::TCP)));
 }

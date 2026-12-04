@@ -1,64 +1,132 @@
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Config, place, wrapped};
+use virtax_network_maps::{Address, Config, Net, host, place, wrapped};
 
-use crate::decision::{Decision, Reason};
+use crate::decision::{self, Decision, Reason};
 use crate::egress::{self, Leaving};
 use crate::packet::{self, End, Frame, IPV4, Packet, same};
-use crate::wrap;
+use crate::wrap::{self, NO_INGRESS};
 use crate::{deliver, maps};
+
+/// What this program does with a packet: what any program decides, or send
+/// it on naming the ingress node it came through.
+enum Outcome {
+    Decided(Decision),
+    SentOnNaming { remote: Address, ingress: Address },
+}
+
+impl From<Decision> for Outcome {
+    fn from(decision: Decision) -> Self {
+        Self::Decided(decision)
+    }
+}
 
 pub fn from_other_hosts(ctx: &TcContext, config: &Config) -> i32 {
     let traced = packet::fields(ctx).traced;
-    decide(ctx, config, traced).conclude(ctx, config)
+    match decide(ctx, config, traced) {
+        Outcome::Decided(decision) => decision.conclude(ctx, config),
+        Outcome::SentOnNaming { remote, ingress } => {
+            decision::wrapped_naming(ctx, config, remote, wrapped::SENT_ON, ingress)
+        }
+    }
 }
 
-fn decide(ctx: &TcContext, config: &Config, traced: [u32; 2]) -> Decision {
+fn decide(ctx: &TcContext, config: &Config, traced: [u32; 3]) -> Outcome {
     let Some(wrapping) = wrap::unwrapped(ctx, config, traced) else {
-        return Decision::Drop(Reason::NotWrapped);
+        return Decision::Drop(Reason::NotWrapped).into();
     };
     if !maps::is_underlay(wrapping.source) {
-        return Decision::Drop(Reason::UnknownSource);
+        return Decision::Drop(Reason::UnknownSource).into();
     }
     let Some(frame) = Frame::headers(ctx) else {
-        return Decision::Drop(Reason::Short);
+        return Decision::Drop(Reason::Short).into();
     };
     let Some(ethernet) = frame.ethernet() else {
-        return Decision::Drop(Reason::Short);
+        return Decision::Drop(Reason::Short).into();
     };
     if !same(&ethernet.kind, &IPV4) {
-        return Decision::Drop(Reason::NotIpv4);
+        return Decision::Drop(Reason::NotIpv4).into();
     }
     let Some(packet) = frame.ipv4() else {
-        return Decision::Drop(Reason::Short);
+        return Decision::Drop(Reason::Short).into();
     };
     let destination = packet.ip.destination;
     if wrapping.wrapped == wrapped::LEFT {
-        return left_here(frame, &packet, config, wrapping.source);
+        return left_here(frame, &packet, config, wrapping.source).into();
     }
     let Some(net) = maps::net(destination) else {
         return if maps::is_this_host(destination) {
             deliver::to_the_host(frame, config)
         } else {
             Decision::Drop(Reason::NoRoute)
-        };
+        }
+        .into();
     };
     let here = deliver::here(&net).is_some();
+    let through = match wrapping.wrapped {
+        wrapped::PUBLIC if maps::underlay_is(wrapping.source, host::INGRESS) => wrapping.source,
+        wrapped::SENT_ON
+            if maps::underlay_is(wrapping.source, host::WORKER)
+                && maps::underlay_is(wrapping.ingress, host::INGRESS) =>
+        {
+            wrapping.ingress
+        }
+        _ => NO_INGRESS,
+    };
     if here
-        && wrapping.wrapped == wrapped::PUBLIC
+        && through != NO_INGRESS
         && let Some(flow) = packet.flow(End::Destination)
     {
-        maps::entered(&flow, wrapping.source);
+        maps::entered(&flow, through);
     }
     if !here {
         return if wrapping.wrapped == wrapped::SENT_ON {
-            Decision::Drop(Reason::SentOnTwice)
+            Decision::Drop(Reason::SentOnTwice).into()
         } else {
-            deliver::to_net(frame, config, &net, destination, wrapped::SENT_ON)
+            sent_on(
+                frame,
+                config,
+                &net,
+                destination,
+                named(&packet, config, through),
+            )
         };
     }
     match maps::net(packet.ip.source) {
         Some(sender) if sender.network != net.network => Decision::Drop(Reason::OtherNetwork),
         _ => deliver::to_net(frame, config, &net, destination, wrapped::NORMAL),
+    }
+    .into()
+}
+
+/// The ingress node to name on a packet sent on: none when the option would
+/// make it larger than the underlay carries. A flow is entered by its first,
+/// small packet, so a full-size one goes on without it.
+fn named(packet: &Packet, config: &Config, through: Address) -> Address {
+    let length = u16::from_be_bytes(packet.ip.length);
+    match length.saturating_add(wrap::OPTION_BYTES) <= config.mtu {
+        true => through,
+        false => NO_INGRESS,
+    }
+}
+
+/// A packet for a machine that moved, sent on once to the worker it is on;
+/// naming the ingress node it came through when it came through one.
+fn sent_on(
+    frame: Frame,
+    config: &Config,
+    net: &Net,
+    destination: Address,
+    through: Address,
+) -> Outcome {
+    if through == NO_INGRESS {
+        return deliver::to_net(frame, config, net, destination, wrapped::SENT_ON).into();
+    }
+    match deliver::there(net) {
+        Some(remote) => Outcome::SentOnNaming {
+            remote,
+            ingress: through,
+        },
+        None => Decision::Drop(Reason::NoRoute).into(),
     }
 }
 

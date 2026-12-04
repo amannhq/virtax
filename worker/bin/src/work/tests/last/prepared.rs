@@ -55,6 +55,7 @@ impl Coming {
             .run(crate::proto::RunRequest {
                 machine: "m".into(),
                 at: 1,
+                ..Default::default()
             })
             .await
             .expect("it runs");
@@ -228,6 +229,7 @@ async fn a_move_called_off_after_its_vmm_was_built_ahead_ends_that_vmm() {
     coming
         .client
         .forget(crate::proto::ForgetRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
         })
@@ -235,5 +237,209 @@ async fn a_move_called_off_after_its_vmm_was_built_ahead_ends_that_vmm() {
         .expect("a move called off is forgotten");
     assert!(vmms(&coming.processes).is_empty(), "the vmm is ended");
     assert!(coming.memory.0.lock().unwrap().regions.is_empty());
+    coming.end().await;
+}
+
+impl Coming {
+    /// The switch is agreed: the machine is on this worker as it was where it
+    /// ran, `wanted`, its volume open here, and carried on from no point.
+    fn switched(&self, wanted: Phase) {
+        self.local
+            .change(|state| {
+                if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                    m.on = Some("worker-1".into());
+                    m.moving = None;
+                    m.from = None;
+                    m.phase = wanted;
+                    m.wanted = wanted;
+                }
+                if let Some(volume) = state.volumes.get_mut(&VolumeName::from("m.root")) {
+                    volume.open = Some("worker-1".into());
+                    volume.held = Some("worker-1".into());
+                }
+            })
+            .unwrap();
+    }
+}
+
+/// A machine switched here with no point, whose state came with its last, is
+/// restored into the vmm built ahead for it; the run is answered only once
+/// it runs there, although the cluster has it running from the switch on.
+#[tokio::test]
+async fn a_machine_switched_here_with_no_point_is_restored_from_its_last_and_its_run_waits_for_it()
+{
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming.switched(Phase::Running);
+    coming.told_to_run().await;
+    let tap = crate::vmm::tap_name("vx", "m", "eth0");
+    assert_eq!(
+        vmms(&coming.processes),
+        vec![(
+            Some((built(), Some("virtax-m".to_owned()))),
+            Some(vec![9, 9]),
+            vec![tap]
+        )],
+        "by the time the run is answered, the vmm built ahead runs it from the state its last carried"
+    );
+    assert!(coming.processes.taken_states().is_empty(), "no vmm took it");
+    coming.memory_as_sent();
+    coming.end().await;
+}
+
+/// A machine switched here whose disk the worker it left handed over is
+/// opened from where it was let go: taken over, not warmed.
+#[tokio::test]
+async fn a_switched_machine_s_disk_handed_over_is_taken_over_and_not_warmed() {
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming
+        .client
+        .pushed(crate::proto::PushedRequest {
+            machine: "m".into(),
+            volume: "m.root".into(),
+            through: 0,
+            at: 0,
+            left: Some(crate::proto::DiskLeft {
+                live: "m.root.live".into(),
+                sequence: 0,
+                newest_slot: None,
+                newest_at: None,
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("the disk is read up to where it was let go");
+    let warmed_before = coming.here.lock().unwrap().warmed.len();
+    coming.switched(Phase::Running);
+    coming.told_to_run().await;
+    {
+        let here = coming.here.lock().unwrap();
+        assert!(
+            here.disks.contains(&("take over", String::from("m.root"))),
+            "{:?}",
+            here.disks
+        );
+        assert_eq!(
+            here.warmed.len(),
+            warmed_before,
+            "the disk is not warmed: {:?}",
+            here.warmed
+        );
+    }
+    coming.end().await;
+}
+
+/// A machine expected here has its disks followed from then on, before any
+/// of its memory comes.
+#[tokio::test]
+async fn a_machine_expected_here_has_its_disk_followed_at_once() {
+    let coming = coming_built(Some(built())).await;
+    let followed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if coming
+                .here
+                .lock()
+                .unwrap()
+                .disks
+                .contains(&("follow", String::from("m.root")))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(followed.is_ok(), "{:?}", coming.here.lock().unwrap().disks);
+    coming.end().await;
+}
+
+/// A disk handed over whose live layer this worker cannot read up to where
+/// it was let go is refused, and the machine switched here then opens it
+/// whole from the pool rather than from where it was followed.
+#[tokio::test]
+async fn a_disk_not_read_up_to_where_it_was_let_go_is_refused_and_warmed_whole_at_the_run() {
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    let refused = coming
+        .client
+        .pushed(crate::proto::PushedRequest {
+            machine: "m".into(),
+            volume: "m.root".into(),
+            through: 4096,
+            at: 0,
+            left: Some(crate::proto::DiskLeft {
+                live: "m.root.live".into(),
+                sequence: 3,
+                newest_slot: None,
+                newest_at: None,
+                ..Default::default()
+            }),
+        })
+        .await;
+    assert!(
+        refused.is_err(),
+        "the storage server read up to batch 0, not 3: {refused:?}"
+    );
+    let warmed_before = coming.here.lock().unwrap().warmed.len();
+    coming.switched(Phase::Running);
+    coming.told_to_run().await;
+    {
+        let here = coming.here.lock().unwrap();
+        assert!(
+            !here.disks.contains(&("take over", String::from("m.root"))),
+            "{:?}",
+            here.disks
+        );
+        assert!(here.warmed.len() > warmed_before, "{:?}", here.warmed);
+    }
+    coming.end().await;
+}
+
+/// Where the worker a machine moves from let a disk go comes with the places
+/// its log holds there, and the disk is read up to there with them: the
+/// storage server here reads them before this worker's view has the grants.
+#[tokio::test]
+async fn a_disk_let_go_is_read_on_with_the_places_its_writer_named() {
+    let mut coming = coming_built(Some(built())).await;
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming
+        .client
+        .pushed(crate::proto::PushedRequest {
+            machine: "m".into(),
+            volume: "m.root".into(),
+            through: 4096,
+            at: 0,
+            left: Some(crate::proto::DiskLeft {
+                live: "m.root.live".into(),
+                sequence: 0,
+                held: vec![
+                    crate::proto::HeldPlace {
+                        pool: "storage-1".into(),
+                        at: 64 << 20,
+                    },
+                    crate::proto::HeldPlace {
+                        pool: "storage-2".into(),
+                        at: 128 << 20,
+                    },
+                ],
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("the disk is read up to where it was let go");
+    let followed_with = coming.here.lock().unwrap().followed_with.clone();
+    assert_eq!(
+        followed_with.last(),
+        Some(&vec![
+            ("storage-1".to_owned(), 64 << 20),
+            ("storage-2".to_owned(), 128 << 20)
+        ]),
+        "read on with the places named: {followed_with:?}"
+    );
     coming.end().await;
 }

@@ -19,11 +19,16 @@ pub enum Asked {
         /// How the machine is built where it runs now, as its vmm there
         /// says: what the vmm kept for it here is built ahead as.
         built: Option<virtax_vmm::AsBuilt>,
+        /// Which attempt of the move this is; empty when the other worker
+        /// does not say.
+        attempt: String,
     },
     Bring(wire::Coming),
     Forget {
         machine: MachineId,
         from: NodeName,
+        /// The attempt called off; none for whatever attempt is expected.
+        attempt: Option<String>,
     },
     /// A round's pages from one sender: written by a task of their own, so
     /// that several senders write at once, and answered with what they held.
@@ -35,7 +40,29 @@ pub enum Asked {
     /// does.
     Run {
         machine: MachineId,
-        ran: oneshot::Sender<Result<u64, String>>,
+        /// The worker it moved from sends it again when told it was lost
+        /// here: only then is it told so.
+        sends_again: bool,
+        ran: oneshot::Sender<Result<Ran, NotRun>>,
+    },
+    /// How far a disk of a machine moving here is in the pool: answered once
+    /// this worker has followed it there.
+    /// A moving machine is held still where it runs: its packets come here
+    /// from now on. Answered by a task of its own, never behind the machine's
+    /// other jobs.
+    Redirect {
+        request: wire::RedirectRequest,
+        redirected: oneshot::Sender<Result<u64, String>>,
+    },
+    /// The connections of a machine moving here, carried with nothing
+    /// pointed. Answered by a task of its own.
+    Carry {
+        request: wire::CarryRequest,
+        carried: oneshot::Sender<Result<u64, String>>,
+    },
+    Pushed {
+        request: wire::PushedRequest,
+        followed: oneshot::Sender<Result<wire::PushedAnswer, String>>,
     },
 }
 
@@ -46,11 +73,48 @@ pub struct Last {
     pub ready: oneshot::Sender<Result<u64, String>>,
 }
 
+/// Why a machine does not run here as asked: refused for now, or what was
+/// sent of it is no longer here, so that the worker it moved from must send
+/// it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotRun {
+    Refused(String),
+    Lost(String),
+}
+
+/// What one call of a round's pages came to here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Held {
+    pub bytes: u64,
+    /// Whether a vmm is built ahead here for the machine.
+    pub prepared: bool,
+    /// How long the call waited for chunks, and laid them, in microseconds.
+    pub waited_us: u64,
+    pub laid_us: u64,
+}
+
 #[derive(Debug)]
 pub struct Pages {
     pub first: wire::PageChunk,
     pub rest: tonic::Streaming<wire::PageChunk>,
-    pub held: oneshot::Sender<Result<u64, String>>,
+    pub held: oneshot::Sender<Result<Held, NotHeld>>,
+}
+
+/// Why a call of a round's pages was not held here: refused, which the
+/// worker it comes from takes as it is, or stalled at one of this worker's
+/// own bounds, which a fresh connection may cure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotHeld {
+    Refused(String),
+    Stalled(String),
+}
+
+/// A moved machine runs here: microseconds from the call to it running, and
+/// how long it had been running when that was answered, when known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ran {
+    pub ran_us: u64,
+    pub ran_ago_us: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -97,14 +161,20 @@ impl Workers for Peers {
             machine,
             from,
             built,
+            attempt,
         } = request.into_inner();
         self.ask(Asked::Expect {
             machine: machine.as_str().into(),
             from: from.as_str().into(),
             built,
+            attempt,
         })
         .await?;
-        Ok(Response::new(wire::ExpectAnswer { expecting: machine }))
+        Ok(Response::new(wire::ExpectAnswer {
+            expecting: machine,
+            runs: true,
+            parts: true,
+        }))
     }
 
     async fn bring(
@@ -121,10 +191,15 @@ impl Workers for Peers {
         &self,
         request: Request<wire::ForgetRequest>,
     ) -> Result<Response<wire::ForgetAnswer>, Status> {
-        let wire::ForgetRequest { machine, from } = request.into_inner();
+        let wire::ForgetRequest {
+            machine,
+            from,
+            attempt,
+        } = request.into_inner();
         self.ask(Asked::Forget {
             machine: machine.as_str().into(),
             from: from.as_str().into(),
+            attempt: (!attempt.is_empty()).then_some(attempt),
         })
         .await?;
         Ok(Response::new(wire::ForgetAnswer { forgotten: machine }))
@@ -142,14 +217,20 @@ impl Workers for Peers {
         let (held, written) = oneshot::channel();
         self.ask(Asked::Pages(Box::new(Pages { first, rest, held })))
             .await?;
-        let bytes = written
+        let held = written
             .await
             .map_err(|_| Status::unavailable("this worker stopped before it held the pages"))?
-            .map_err(Status::failed_precondition)?;
+            .map_err(|not| match not {
+                NotHeld::Refused(why) => Status::failed_precondition(why),
+                NotHeld::Stalled(why) => Status::unavailable(why),
+            })?;
         Ok(Response::new(wire::PagesHeld {
             machine,
             round,
-            bytes,
+            bytes: held.bytes,
+            prepared: held.prepared,
+            waited_us: held.waited_us,
+            laid_us: held.laid_us,
         }))
     }
 
@@ -177,27 +258,91 @@ impl Workers for Peers {
         &self,
         request: Request<wire::RunRequest>,
     ) -> Result<Response<wire::RunAnswer>, Status> {
-        let wire::RunRequest { machine, .. } = request.into_inner();
+        let wire::RunRequest {
+            machine,
+            sends_again,
+            ..
+        } = request.into_inner();
         let (ran, done) = oneshot::channel();
         self.ask(Asked::Run {
             machine: machine.as_str().into(),
+            sends_again,
             ran,
         })
         .await?;
-        let ran_us = done
+        let Ran { ran_us, ran_ago_us } = done
             .await
             .map_err(|_| Status::unavailable("this worker stopped before the machine ran"))?
+            .map_err(|not| match not {
+                NotRun::Refused(why) => Status::failed_precondition(why),
+                NotRun::Lost(why) => Status::not_found(why),
+            })?;
+        Ok(Response::new(wire::RunAnswer {
+            machine,
+            ran_us,
+            ran_ago_us,
+        }))
+    }
+
+    async fn redirect(
+        &self,
+        request: Request<wire::RedirectRequest>,
+    ) -> Result<Response<wire::RedirectAnswer>, Status> {
+        let request = request.into_inner();
+        let machine = request.machine.clone();
+        let (redirected, answered) = oneshot::channel();
+        self.ask(Asked::Redirect {
+            request,
+            redirected,
+        })
+        .await?;
+        let redirected_us = answered
+            .await
+            .map_err(|_| {
+                Status::unavailable("this worker stopped before it took the machine's packets")
+            })?
             .map_err(Status::failed_precondition)?;
-        Ok(Response::new(wire::RunAnswer { machine, ran_us }))
+        Ok(Response::new(wire::RedirectAnswer {
+            machine,
+            redirected_us,
+        }))
+    }
+
+    async fn carry(
+        &self,
+        request: Request<wire::CarryRequest>,
+    ) -> Result<Response<wire::CarryAnswer>, Status> {
+        let request = request.into_inner();
+        let machine = request.machine.clone();
+        let (carried, answered) = oneshot::channel();
+        self.ask(Asked::Carry { request, carried }).await?;
+        let carried_us = answered
+            .await
+            .map_err(|_| {
+                Status::unavailable("this worker stopped before it carried the connections")
+            })?
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(wire::CarryAnswer {
+            machine,
+            carried_us,
+        }))
     }
 
     async fn pushed(
         &self,
-        _request: Request<wire::PushedRequest>,
+        request: Request<wire::PushedRequest>,
     ) -> Result<Response<wire::PushedAnswer>, Status> {
-        Err(Status::unimplemented(
-            "this worker does not follow a moving machine's disks yet",
-        ))
+        let (followed, answered) = oneshot::channel();
+        self.ask(Asked::Pushed {
+            request: request.into_inner(),
+            followed,
+        })
+        .await?;
+        let answer = answered
+            .await
+            .map_err(|_| Status::unavailable("this worker stopped before it followed the disk"))?
+            .map_err(Status::failed_precondition)?;
+        Ok(Response::new(answer))
     }
 }
 

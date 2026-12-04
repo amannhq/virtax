@@ -333,3 +333,253 @@ fn a_move_called_off_leaves_nothing_in_the_module_on_either_worker() {
         "virtax-try: a move called off after 4 rounds on the source and {PAGES} pages laid on the destination leaves the module as it was on both"
     );
 }
+
+/// The page faults the calling thread has taken so far, minor and major.
+fn faults_of_this_thread() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: getrusage fills the rusage it is given.
+    let done = unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) };
+    assert_eq!(done, 0, "getrusage answers");
+    // SAFETY: getrusage succeeded and filled it.
+    let usage = unsafe { usage.assume_init() };
+    u64::try_from(usage.ru_minflt + usage.ru_majflt).expect("faults are counted up from zero")
+}
+
+/// Lays `page` through the mapping at `address` as a move does: `bytes`, or
+/// zeros written over it.
+fn lay_page(address: &crate::mapping::Address, page: u64, bytes: Option<&[u8]>) {
+    let offset = usize::try_from(page * PAGE).expect("a page of the mapping");
+    // SAFETY: the page lies inside the live mapping, which outlives the call.
+    let start = unsafe { address.0.add(offset) };
+    match bytes {
+        // SAFETY: as above, a whole page of the mapping.
+        None => unsafe { std::ptr::write_bytes(start, 0, PAGE as usize) },
+        // SAFETY: as above, and `bytes` is a whole page.
+        Some(bytes) => unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), start, PAGE as usize)
+        },
+    }
+}
+
+/// What the worker a machine moves to lays in round 0, as bytes or as zeros
+/// through its mapping, is laid again by the last with no page fault: the
+/// pages are its own and mapped writable already, so the last touches none
+/// for the first time while the machine is held still. A page round 0 did not
+/// lay, which the layer brought below holds, faults once when the last lays
+/// it: the one copy of it into the machine's own layer.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn the_last_lays_again_what_round_0_laid_without_a_page_fault() {
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let base = below(&control, run);
+    let name = format!("last-faults-{run}");
+    let (region, worker) = mapped(&control, PAGES, std::slice::from_ref(&base), &name);
+    let address = worker.address();
+    for page in 0..PAGES {
+        match laid(page) {
+            Laid::Bytes => lay_page(&address, page, Some(&page_of(page))),
+            Laid::Zeros => lay_page(&address, page, None),
+            Laid::Below => {}
+        }
+    }
+    let laid_before: Vec<u64> = (0..PAGES)
+        .filter(|page| laid(*page) != Laid::Below)
+        .collect();
+    let below_only: Vec<u64> = (0..PAGES)
+        .filter(|page| laid(*page) == Laid::Below)
+        .collect();
+    let (again, first) = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let last = page_of(0);
+                faults_of_this_thread();
+                let before = faults_of_this_thread();
+                for &page in &laid_before {
+                    lay_page(&address, page, Some(&last));
+                }
+                let again = faults_of_this_thread() - before;
+                let before = faults_of_this_thread();
+                for &page in &below_only {
+                    lay_page(&address, page, Some(&last));
+                }
+                (again, faults_of_this_thread() - before)
+            })
+            .join()
+            .unwrap()
+    });
+    println!(
+        "virtax-try: the last laid {} pages round 0 had laid with {again} faults, and {} pages only the layer below held with {first} faults",
+        laid_before.len(),
+        below_only.len()
+    );
+    assert_eq!(
+        again, 0,
+        "a page round 0 laid, as bytes or as zeros, takes no fault when the last lays it again"
+    );
+    assert!(
+        first <= below_only.len() as u64,
+        "a page only the layer below held faults at most once when the last lays it"
+    );
+    drop(worker);
+    let vmm = Mapping::of(Memory::take(&memory(&name)).unwrap().unwrap());
+    for page in 0..PAGES {
+        assert_eq!(vmm.page(page), page_of(0).as_slice(), "page {page}");
+    }
+    removed(&control, vec![(region, vmm)]);
+    forgotten(&control, [&base]);
+}
+
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn the_module_says_the_abi_number_this_build_knows() {
+    assert_eq!(
+        virtax_host_module::module_abi().expect("the module's parameters read"),
+        Some(crate::abi::VERSION),
+        "the loaded module says the number abi.h, abi.zig and src/abi.rs say"
+    );
+    assert_eq!(
+        virtax_host_module::known_abi().expect("this build knows the module's ABI"),
+        Some(crate::abi::VERSION)
+    );
+    println!(
+        "virtax-try: the module says ABI {}, which this build knows",
+        crate::abi::VERSION
+    );
+}
+
+/// A memory taken open, as a vmm built ahead of a move's last takes it, is
+/// laid into with write() while taken; the taker's mapping sees each page
+/// laid; once the taker seals it, write() is refused, and the seal returns
+/// only after every write() begun before it has ended.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_memory_taken_open_is_laid_into_until_its_taker_seals_it_and_the_seal_waits_for_writes_in_flight()
+ {
+    const SIZE: u64 = 64 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let region = control
+        .create(Bytes(SIZE * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let name = memory(&format!("open-{run}"));
+    control.map(&region.name, &name, Bytes(0)).unwrap().unwrap();
+    let taken = Memory::take_open(&name).unwrap().unwrap();
+    let vmm = Mapping::of(Memory::take_open(&name).unwrap().unwrap());
+    let first = vec![0x31u8; PAGE as usize];
+    assert_eq!(
+        control.write(&region.name, Bytes(0), &first).unwrap(),
+        Ok(Bytes(PAGE)),
+        "a memory taken open is laid into"
+    );
+    assert_eq!(
+        vmm.page(0)[100],
+        0x31,
+        "the taker's mapping sees the page laid"
+    );
+    let second = vec![0x32u8; PAGE as usize];
+    control
+        .write(&region.name, Bytes(0), &second)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        vmm.page(0)[100],
+        0x32,
+        "and the page laid again in its place, mapped before"
+    );
+    let whole = vec![0x33u8; (SIZE * PAGE) as usize];
+    let started = std::time::Instant::now();
+    let writes = std::sync::Mutex::new(Vec::new());
+    let sealed_at = std::thread::scope(|scope| {
+        let (control, region, whole, writes) = (&control, &region, &whole, &writes);
+        let writer = scope.spawn(move || {
+            loop {
+                let began = started.elapsed();
+                let answer = control.write(&region.name, Bytes(0), whole).unwrap();
+                let ended = started.elapsed();
+                let refused = matches!(answer, Err(WriteFailure::RegionInUse(_)));
+                writes.lock().unwrap().push((began, ended, refused));
+                if refused {
+                    break;
+                }
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(vmm.memory.seal().unwrap(), virtax_host_module::Sealed::Now);
+        let sealed_at = started.elapsed();
+        writer.join().unwrap();
+        sealed_at
+    });
+    let writes = writes.into_inner().unwrap();
+    let laid: Vec<_> = writes.iter().filter(|(_, _, refused)| !refused).collect();
+    assert!(
+        !laid.is_empty(),
+        "writes were laid before the seal: {writes:?}"
+    );
+    assert!(
+        laid.iter().all(|(_, ended, _)| *ended <= sealed_at),
+        "the seal returned only after every write laid had ended: sealed at {sealed_at:?}, {writes:?}"
+    );
+    assert!(
+        writes.last().is_some_and(|(_, _, refused)| *refused),
+        "after the seal write() is refused"
+    );
+    assert!(
+        matches!(
+            control.write(&region.name, Bytes(0), &first).unwrap(),
+            Err(WriteFailure::RegionInUse(_))
+        ),
+        "a sealed memory is refused"
+    );
+    assert_eq!(
+        vmm.page(SIZE - 1)[100],
+        0x33,
+        "the taker sees what was laid before the seal"
+    );
+    assert_eq!(
+        vmm.memory.seal().unwrap(),
+        virtax_host_module::Sealed::Already,
+        "sealing again changes nothing and says so"
+    );
+    println!(
+        "virtax-try: {} writes of 64 MiB laid into a memory taken open; the seal at {:.0} ms returned after the last of them ended, and write() was refused after it",
+        laid.len(),
+        sealed_at.as_secs_f64() * 1000.0
+    );
+    drop(vmm);
+    drop(taken);
+    assert_eq!(
+        control.remove(&region.name).unwrap(),
+        Ok(region.name.clone())
+    );
+    let region = control
+        .create(Bytes(64 * PAGE), &[], &own())
+        .unwrap()
+        .unwrap();
+    let name = memory(&format!("open-gone-{run}"));
+    control.map(&region.name, &name, Bytes(0)).unwrap().unwrap();
+    let plain = Memory::take(&name).unwrap().unwrap();
+    assert_eq!(
+        plain.seal().unwrap(),
+        virtax_host_module::Sealed::Already,
+        "a plain take is sealed"
+    );
+    drop(plain);
+    let gone = Memory::take_open(&name).unwrap().unwrap();
+    control
+        .write(&region.name, Bytes(0), &first)
+        .unwrap()
+        .unwrap();
+    drop(gone);
+    assert_eq!(
+        control.write(&region.name, Bytes(PAGE), &first).unwrap(),
+        Ok(Bytes(PAGE)),
+        "a memory taken open and let go unsealed is no one's"
+    );
+    assert_eq!(
+        control.remove(&region.name).unwrap(),
+        Ok(region.name.clone()),
+        "and its region is removed like any other"
+    );
+}

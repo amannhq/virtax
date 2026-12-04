@@ -156,6 +156,7 @@ impl Destination {
         self.client
             .clone()
             .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                attempt: String::new(),
                 machine: "m".into(),
                 from: "worker-0".into(),
                 built: None,
@@ -215,6 +216,7 @@ async fn a_layer_the_pool_is_slow_to_give_is_waited_for_and_the_machine_is_expec
         tokio::spawn(async move {
             client
                 .expect(tonic::Request::new(crate::proto::ExpectRequest {
+                    attempt: String::new(),
                     machine: "m".into(),
                     from: "worker-0".into(),
                     built: None,
@@ -298,7 +300,7 @@ async fn round_0s_own_frozen_layer_is_not_waited_for_even_when_the_view_already_
                 round: 0,
                 over: frozen.0.clone(),
                 at: 0,
-                data: vec![0xab; 4096],
+                data: vec![0xab; 4096].into(),
                 ..Default::default()
             }])),
     )
@@ -380,7 +382,7 @@ async fn a_machine_of_two_regions_as_after_a_resize_is_held_with_each_regions_ow
                 round: 0,
                 over: format!("{},{}", first.0, second.0),
                 at: 64 * MIB,
-                data: vec![0xcd; 4096],
+                data: vec![0xcd; 4096].into(),
                 ..Default::default()
             }])),
     )
@@ -448,7 +450,7 @@ async fn a_machine_moved_here_again_soon_after_a_move_was_forgotten_has_its_laye
                     round: 0,
                     over,
                     at: 0,
-                    data: vec![0xab; 4096],
+                    data: vec![0xab; 4096].into(),
                     ..Default::default()
                 }])),
             )
@@ -482,6 +484,7 @@ async fn a_machine_moved_here_again_soon_after_a_move_was_forgotten_has_its_laye
         .client
         .clone()
         .forget(crate::proto::ForgetRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
         })
@@ -522,7 +525,7 @@ async fn a_sender_whose_pages_are_slow_to_lay_holds_up_no_other_sender_of_the_ro
         machine: "m".into(),
         round: 0,
         at,
-        data: vec![0xab; 4096],
+        data: vec![0xab; 4096].into(),
         ..Default::default()
     };
     let slow = {

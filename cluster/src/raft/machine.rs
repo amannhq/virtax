@@ -27,6 +27,9 @@ pub struct Current {
 
 pub struct Shared {
     current: watch::Sender<Current>,
+    /// What holds this node up, when its build cannot apply what the cluster
+    /// agreed: it applies nothing from there on.
+    held: watch::Sender<Option<String>>,
     agreed: broadcast::Sender<Agreed>,
     /// Whether the state machine has stopped, its state kept.
     stopped: watch::Sender<bool>,
@@ -43,6 +46,7 @@ impl Shared {
             }),
             agreed: broadcast::Sender::new(16),
             stopped: watch::Sender::new(false),
+            held: watch::Sender::new(None),
         }
     }
 
@@ -56,6 +60,17 @@ impl Shared {
 
     pub fn agreed(&self) -> broadcast::Receiver<Agreed> {
         self.agreed.subscribe()
+    }
+
+    /// What holds this node up, in plain words, while its build cannot apply
+    /// what the cluster agreed; none while nothing does.
+    pub fn held(&self) -> Option<String> {
+        self.held.borrow().clone()
+    }
+
+    /// Follows what holds this node up.
+    pub fn watch_held(&self) -> watch::Receiver<Option<String>> {
+        self.held.subscribe()
     }
 
     /// Waits until the state machine has stopped and kept its state, for at
@@ -122,6 +137,48 @@ pub struct Machine {
     /// How far the log is on disk: an entry is applied only once it is.
     flushed: watch::Receiver<u64>,
     dropper: Dropper,
+    /// The rules this node's build can apply.
+    applies: crate::proto::Applies,
+    /// Why this node applies nothing more, from the entry its build could
+    /// not apply on.
+    held: Option<String>,
+    /// A snapshot of the leader's state this node's build could not follow,
+    /// kept on disk as it came and told as applied, so that the log purged up
+    /// to it is never missed: a build that can installs it when it opens.
+    set_aside: Option<(SnapshotMetaOf<Types>, Vec<u8>)>,
+}
+
+/// Whether a build that applies `applies` can work on a state at `rules`.
+fn can_follow(applies: crate::proto::Applies, rules: u32) -> Result<(), String> {
+    if applies.from <= rules && rules <= applies.to {
+        return Ok(());
+    }
+    Err(format!(
+        "the cluster applies changes by rules {rules}, and this node's build applies rules {} to {}: it applies nothing more until it is given a build that can",
+        applies.from, applies.to
+    ))
+}
+
+/// Why this node's build cannot apply `entry`: it is of a kind the build does
+/// not know, or it raises the rules past what the build applies. A part of a
+/// change the build does not know cannot be seen; it is never proposed
+/// before the rules that know it are agreed.
+fn unappliable(applies: crate::proto::Applies, entry: &EntryOf<Types>) -> Option<String> {
+    let EntryPayload::Normal(proposal) = &entry.payload else {
+        return None;
+    };
+    let Ok(change) = Change::decode(proposal.change.as_slice()) else {
+        return None;
+    };
+    match change.change {
+        None if !proposal.change.is_empty() => Some(String::from(
+            "the cluster sent this node a change of a kind its build does not know: it applies nothing more until it is given a build that can",
+        )),
+        Some(crate::proto::change::Change::RaiseRules(raise)) => {
+            can_follow(applies, raise.to).err()
+        }
+        _ => None,
+    }
 }
 
 /// Applies one entry to `kept`: what it came to and, for a change, how it
@@ -159,6 +216,16 @@ impl Machine {
     /// entry of `log` after it, before anything follows the state: the state
     /// a node starts with is what it had applied, never an older one.
     pub async fn open(at: &Path, log: &mut Log) -> io::Result<Self> {
+        Self::open_applying(at, log, crate::APPLIES).await
+    }
+
+    /// `open`, for a build that applies `applies`: it applies nothing from an
+    /// entry it cannot apply on, and says why.
+    pub(crate) async fn open_applying(
+        at: &Path,
+        log: &mut Log,
+        applies: crate::proto::Applies,
+    ) -> io::Result<Self> {
         let connection = Connection::open(at).map_err(io)?;
         connection
             .execute_batch(
@@ -169,6 +236,11 @@ impl Machine {
                      applied TEXT NOT NULL,
                      membership TEXT NOT NULL,
                      state BLOB NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS set_aside (
+                     one INTEGER PRIMARY KEY CHECK (one = 1),
+                     meta TEXT NOT NULL,
+                     snapshot BLOB NOT NULL
                  );",
             )
             .map_err(io)?;
@@ -194,10 +266,40 @@ impl Machine {
                 state: State::default(),
             },
         };
+        let aside = connection
+            .query_row("SELECT meta, snapshot FROM set_aside", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .optional()
+            .map_err(io)?;
+        let mut set_aside = None;
+        let mut installed_aside = false;
+        if let Some((meta, snapshot)) = aside {
+            let meta: SnapshotMetaOf<Types> = serde_json::from_str(&meta).map_err(io)?;
+            let state = State::decode(snapshot.as_slice()).map_err(io)?;
+            if can_follow(applies, crate::rules_of(&state)).is_ok() {
+                kept = Kept {
+                    applied: meta.last_log_id,
+                    membership: meta.last_membership.clone(),
+                    state,
+                };
+                installed_aside = true;
+            } else {
+                set_aside = Some((meta, snapshot));
+            }
+        }
         let on_disk = kept.applied;
         let committed = log.read_committed().await?;
         let mut replayed = 0;
-        if let Some(committed) = committed
+        let mut held = match &set_aside {
+            Some((_, snapshot)) => State::decode(snapshot.as_slice())
+                .ok()
+                .and_then(|state| can_follow(applies, crate::rules_of(&state)).err()),
+            None => None,
+        }
+        .or_else(|| can_follow(applies, crate::rules_of(&kept.state)).err());
+        if held.is_none()
+            && let Some(committed) = committed
             && kept
                 .applied
                 .as_ref()
@@ -205,6 +307,10 @@ impl Machine {
         {
             let from = kept.applied.as_ref().map_or(0, |applied| applied.index + 1);
             for entry in log.try_get_log_entries(from..=committed.index).await? {
+                if let Some(why) = unappliable(applies, &entry) {
+                    held = Some(why);
+                    break;
+                }
                 applied_one(&mut kept, entry)?;
                 replayed += 1;
             }
@@ -232,6 +338,7 @@ impl Machine {
                 current,
                 agreed,
                 stopped: watch::Sender::new(false),
+                held: watch::Sender::new(held.clone()),
             }),
             on_disk,
             since_kept: 0,
@@ -240,9 +347,19 @@ impl Machine {
             kept_at,
             flushed: log.flushed(),
             dropper: Dropper::start(),
+            applies,
+            held,
+            set_aside,
         };
-        if replayed > 0 {
+        if let Some(why) = &machine.held {
+            tracing::error!(at = ?machine.kept.applied, "this node is held up: {why}");
+        }
+        if replayed > 0 || installed_aside {
             machine.keep()?;
+        }
+        if installed_aside {
+            machine.forget_aside()?;
+            tracing::info!(at = ?machine.kept.applied, "the snapshot this node had set aside is installed: its build can follow it");
         }
         Ok(machine)
     }
@@ -279,6 +396,43 @@ impl Machine {
         Ok(())
     }
 
+    /// Keeps `snapshot` aside on disk, as it came, for a build that can
+    /// follow it.
+    fn set_snapshot_aside(
+        &mut self,
+        meta: &SnapshotMetaOf<Types>,
+        snapshot: Vec<u8>,
+    ) -> io::Result<()> {
+        let told = serde_json::to_string(meta).map_err(io)?;
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| io::Error::other("the state's connection was poisoned"))?;
+        connection
+            .execute(
+                "INSERT INTO set_aside (one, meta, snapshot) VALUES (1, ?1, ?2)
+                 ON CONFLICT (one) DO UPDATE SET meta = ?1, snapshot = ?2",
+                params![told, snapshot],
+            )
+            .map_err(io)?;
+        drop(connection);
+        self.set_aside = Some((meta.clone(), snapshot));
+        Ok(())
+    }
+
+    fn forget_aside(&mut self) -> io::Result<()> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| io::Error::other("the state's connection was poisoned"))?;
+        connection
+            .execute("DELETE FROM set_aside", [])
+            .map_err(io)?;
+        drop(connection);
+        self.set_aside = None;
+        Ok(())
+    }
+
     fn unkept(&self) -> bool {
         self.on_disk != self.kept.applied
     }
@@ -292,6 +446,12 @@ impl Machine {
     }
 
     fn snapshot(&self) -> SnapshotOf<Types, Vec<u8>> {
+        if let Some((meta, snapshot)) = &self.set_aside {
+            return SnapshotOf::<Types, Vec<u8>> {
+                meta: meta.clone(),
+                snapshot: snapshot.clone(),
+            };
+        }
         SnapshotOf::<Types, Vec<u8>> {
             meta: SnapshotMetaOf::<Types> {
                 last_log_id: self.kept.applied,
@@ -319,6 +479,9 @@ impl RaftStateMachine<Types> for Machine {
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogIdOf<Types>>, StoredMembershipOf<Types>), io::Error> {
+        if let Some((meta, _)) = &self.set_aside {
+            return Ok((meta.last_log_id, meta.last_membership.clone()));
+        }
         Ok((self.kept.applied, self.kept.membership.clone()))
     }
 
@@ -337,6 +500,19 @@ impl RaftStateMachine<Types> for Machine {
                 .wait_for(|flushed| *flushed > at)
                 .await
                 .map_err(|_| io::Error::other("the log is closed"))?;
+            if self.held.is_none()
+                && let Some(why) = unappliable(self.applies, &entry)
+            {
+                tracing::error!(at, "this node is held up: {why}");
+                self.shared.held.send_replace(Some(why.clone()));
+                self.held = Some(why);
+            }
+            if self.held.is_some() {
+                if let Some(responder) = responder {
+                    answers.push((responder, Applied { at, outcome: None }));
+                }
+                continue;
+            }
             let (outcome, told) = applied_one(&mut self.kept, entry)?;
             agreed.extend(told);
             self.since_kept += 1;
@@ -344,15 +520,15 @@ impl RaftStateMachine<Types> for Machine {
                 answers.push((responder, Applied { at, outcome }));
             }
         }
-        if self.since_kept >= self.keep_after_entries || self.kept_when.elapsed() >= KEEP_AFTER {
-            self.keep()?;
-        }
         self.publish();
         for agreed in agreed {
             let _ = self.shared.agreed.send(agreed);
         }
         for (responder, applied) in answers {
             responder.send(applied);
+        }
+        if self.since_kept >= self.keep_after_entries || self.kept_when.elapsed() >= KEEP_AFTER {
+            self.keep()?;
         }
         Ok(())
     }
@@ -371,10 +547,21 @@ impl RaftStateMachine<Types> for Machine {
         meta: &SnapshotMetaOf<Types>,
         snapshot: Vec<u8>,
     ) -> Result<(), io::Error> {
+        let state = State::decode(snapshot.as_slice()).map_err(io)?;
+        if let Err(why) = can_follow(self.applies, crate::rules_of(&state)) {
+            tracing::error!(at = ?meta.last_log_id, "this node is held up: the snapshot it was sent is set aside for a build that can follow it: {why}");
+            self.set_snapshot_aside(meta, snapshot)?;
+            self.shared.held.send_replace(Some(why.clone()));
+            self.held = Some(why);
+            return Ok(());
+        }
+        if self.set_aside.is_some() {
+            self.forget_aside()?;
+        }
         self.kept = Kept {
             applied: meta.last_log_id,
             membership: meta.last_membership.clone(),
-            state: State::decode(snapshot.as_slice()).map_err(io)?,
+            state,
         };
         self.keep()?;
         self.publish();
@@ -401,6 +588,12 @@ impl Drop for Machine {
         self.shared.stopped.send_replace(true);
     }
 }
+
+#[cfg(test)]
+mod answered_tests;
+
+#[cfg(test)]
+mod held_tests;
 
 #[cfg(test)]
 mod replay_tests;

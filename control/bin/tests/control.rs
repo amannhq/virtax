@@ -169,9 +169,28 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
                         at: "127.0.0.1".to_owned(),
                     })),
                 }),
+                applies: None,
             })
             .await
             .unwrap();
+
+        let refused = cluster
+            .join(cluster::JoinRequest {
+                node: Some(Learner {
+                    kind: Some(learner::Kind::Worker(Worker {
+                        name: "worker-9".to_owned(),
+                        at: "127.0.0.9".to_owned(),
+                    })),
+                }),
+                applies: Some(virtax_cluster::proto::Applies { from: 2, to: 3 }),
+            })
+            .await
+            .expect_err("a node whose build cannot apply the agreed rules is not let in");
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused:?}");
+        assert!(
+            refused.message().contains("cannot apply the rules"),
+            "{refused:?}"
+        );
 
         let node = |health: Health| {
             let mut cluster = cluster.clone();
@@ -207,6 +226,79 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
         .await
         .unwrap();
         node(Health::Alive).await;
+
+        let newer = virtax_cluster::proto::Applies { from: 1, to: 2 };
+        let raise = tokio::time::timeout(PATIENCE, async {
+            loop {
+                up.usage(UsageRequest {
+                    from: "worker-0".to_owned(),
+                    usage: None,
+                    build: virtax_cluster::BUILD.to_owned(),
+                    applies: Some(newer),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+                let version = cluster
+                    .clone()
+                    .version(cluster::VersionRequest {})
+                    .await
+                    .unwrap()
+                    .into_inner();
+                if let Some(raise) = version.raise {
+                    assert_eq!(version.rules, 1, "the cluster is at the first rules");
+                    return raise;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("a raise to the worker's newer rules is shown in time");
+        assert_eq!(raise.to, 2, "the newest rules some node applies");
+        assert_eq!(
+            raise
+                .waits_for
+                .iter()
+                .map(|one| one.node.as_str())
+                .collect::<Vec<_>>(),
+            ["ctl-0"],
+            "the control node, whose build applies only the first rules, holds it back"
+        );
+        assert!(
+            raise.waits_for[0]
+                .applies
+                .is_none_or(|applies| applies.to == 1),
+            "{raise:?}"
+        );
+
+        for held in [Some("its build cannot apply rules 3"), None] {
+            up.usage(UsageRequest {
+                from: "worker-0".to_owned(),
+                build: virtax_cluster::BUILD.to_owned(),
+                held: held.map(String::from),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let shown = match cluster
+                .clone()
+                .node(cluster::NodeRequest {
+                    node: "worker-0".to_owned(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .node
+            {
+                Some(cluster::node_answer::Node::Member(member)) => member.held,
+                other => panic!("worker-0 is a member: {other:?}"),
+            };
+            assert_eq!(
+                shown.as_deref(),
+                held,
+                "a member shows what holds it up as it last said"
+            );
+        }
 
         up.here(HereRequest {
             from: "ingress-0".to_owned(),

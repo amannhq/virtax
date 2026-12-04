@@ -22,6 +22,7 @@ pub fn here(from: &NodeName, config: &IngressConfig) -> HereRequest {
         }),
         build: virtax_cluster::BUILD.to_owned(),
         held: None,
+        applies: Some(virtax_cluster::APPLIES),
     }
 }
 
@@ -30,9 +31,10 @@ pub async fn report(
     config: IngressConfig,
     controls: Vec<Control>,
     proof: NodeProof,
+    held: impl Fn() -> Option<String>,
     stop: CancellationToken,
 ) {
-    let request = here(&from, &config);
+    let mut request = here(&from, &config);
     let clients: Vec<_> = controls
         .into_iter()
         .filter_map(|control| {
@@ -54,6 +56,7 @@ pub async fn report(
             () = stop.cancelled() => return,
             _ = ticks.tick() => {}
         }
+        request.held = held();
         for (control, client) in &clients {
             if let Err(status) = client.clone().here(request.clone()).await {
                 tracing::debug!(control = %control.name, %status, "the control node did not take the report");

@@ -68,6 +68,31 @@ enum Started {
     Storage(StorageFlags),
     Want(WantFlags),
     Type(TypeFlags),
+    /// Read a configuration as a start does, and say "ok" or why it cannot be used, with none of its values
+    CheckConfig(CheckConfigFlags),
+    /// Ask the storage server what it serves and follows now, as one line of JSON: {"warm":[...],"followed":[...],"attached":[...]}; it exits 0 when it serves and follows nothing, 3 when it does, 1 when the storage server does not answer
+    Serving(ServingFlags),
+}
+
+#[derive(Args)]
+struct ServingFlags {
+    #[arg(long, default_value = virtax_storage::BLOCKS)]
+    blocks: PathBuf,
+}
+
+#[derive(Args)]
+struct CheckConfigFlags {
+    #[arg(long)]
+    config: PathBuf,
+    /// Which program's configuration the file is: the worker's (--config) or the storage server's (storage --config, and the worker's --pools)
+    #[arg(long = "as", value_enum, default_value_t = ReadAs::Worker)]
+    read_as: ReadAs,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ReadAs {
+    Worker,
+    Storage,
 }
 
 #[derive(Args)]
@@ -350,11 +375,56 @@ impl From<Want> for Request {
     }
 }
 
+/// What the storage server serves and follows, printed as one line of
+/// JSON; 0 when nothing, 3 when something, 1 when it does not answer.
+async fn serving(flags: &ServingFlags) -> ExitCode {
+    let answered = async {
+        let mut storage = virtax_storage::storage_client::StorageClient::new(
+            virtax_program::unix_channel(&flags.blocks),
+        );
+        anyhow::Ok(
+            storage
+                .serving(virtax_storage::ServingRequest {})
+                .await?
+                .into_inner(),
+        )
+    }
+    .await;
+    match answered {
+        Ok(serving) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "warm": serving.warm,
+                    "followed": serving.followed,
+                    "attached": serving.attached,
+                })
+            );
+            match serving.warm.is_empty()
+                && serving.followed.is_empty()
+                && serving.attached.is_empty()
+            {
+                true => ExitCode::SUCCESS,
+                false => ExitCode::from(3),
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "the storage server at {} does not answer: {error:#}",
+                flags.blocks.display()
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let flags = Flags::parse();
     let ran = match (flags.started, flags.node) {
         (Some(Started::Storage(storage)), _) => return storage_server(storage).await,
+        (Some(Started::CheckConfig(flags)), _) => return check_config(&flags),
+        (Some(Started::Serving(flags)), _) => return serving(&flags).await,
         (Some(Started::Want(want)), _) => {
             virtax_program::logs();
             if let Err(error) = ending::within(ending::STOPPING_AT_MOST) {
@@ -379,6 +449,17 @@ async fn main() -> ExitCode {
             tracing::error!("{error:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn check_config(flags: &CheckConfigFlags) -> ExitCode {
+    match flags.read_as {
+        ReadAs::Worker => {
+            virtax_program::checked::config_checked(Configuration::load(&flags.config).map(drop))
+        }
+        ReadAs::Storage => virtax_program::checked::config_checked(
+            virtax_storage::Config::load(&flags.config).map(drop),
+        ),
     }
 }
 
@@ -411,6 +492,9 @@ async fn storage_server(flags: StorageFlags) -> ExitCode {
         Ok(config) => config,
         Err(error) => return refused(anyhow::Error::from(error)),
     };
+    if let Err(error) = virtax_host_module::known_abi() {
+        return refused(error);
+    }
     let telemetry = match virtax_program::telemetry::init(
         virtax_program::telemetry::Service::Storage,
         Some(config.node.as_str()),
@@ -517,7 +601,7 @@ async fn run(flags: NodeFlags) -> ExitCode {
         Ok(loaded) => loaded,
         Err(error) => return refused(error),
     };
-    if let Err(error) = memory::usable(own.move_reader, own.move_self_check) {
+    if let Err(error) = virtax_host_module::known_abi() {
         return refused(error);
     }
     let telemetry = match virtax_program::telemetry::init(
@@ -538,6 +622,26 @@ async fn run(flags: NodeFlags) -> ExitCode {
     }
     .await;
     telemetry.ended(ran)
+}
+
+/// A span of the common configuration in seconds, which must be a positive
+/// number of seconds when given.
+fn seconds(
+    given: Option<virtax_cluster::configuration::Span>,
+    name: &str,
+) -> anyhow::Result<Option<std::time::Duration>> {
+    given
+        .map(|virtax_cluster::configuration::Span(seconds)| {
+            std::time::Duration::try_from_secs_f64(seconds)
+                .ok()
+                .filter(|span| !span.is_zero())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "[common] {name} = {seconds} is not a positive number of seconds"
+                    )
+                })
+        })
+        .transpose()
 }
 
 async fn run_loaded(
@@ -626,6 +730,7 @@ async fn serve<C: cluster::Cluster>(
     use tower::Layer;
     let proof = virtax_cluster::proof::NodeProof::new(nodes.common().node_key.as_ref());
     let sockets = work::Sockets::default();
+    let landing = work::Landing::default();
     let (peers, asked) = peers::peers();
     let workers = {
         let peers_layer = virtax_program::telemetry::grpc::GrpcServerLayer::new(
@@ -638,12 +743,16 @@ async fn serve<C: cluster::Cluster>(
             proto::METHODS,
             virtax_program::telemetry::grpc::metrics_only,
         );
-        tokio::spawn(virtax_program::serve_tcp(
+        tokio::spawn(virtax_program::serve_tcp_watched(
             virtax_program::server()
                 .add_service(
                     peers_layer.layer(WorkersServer::with_interceptor(peers, proof.check())),
                 )
-                .add_service(reach_layer.layer(reach::reach(sockets.clone(), proof.check()))),
+                .add_service(reach_layer.layer(reach::reach(
+                    sockets.clone(),
+                    landing.clone(),
+                    proof.check(),
+                ))),
             SocketAddr::new(own.listen, ports::WORKERS),
             stop.clone(),
         ))
@@ -724,17 +833,41 @@ async fn serve<C: cluster::Cluster>(
             .collect();
         dns::serve(gateway, upstream, cluster.clone(), stop.clone())
     });
+    let move_reader = own.move_reader()?;
+    let move_self_check = own.move_self_check()?;
     let putting_away = match &own.put_away {
         Some(put_away) => {
+            anyhow::ensure!(
+                virtax_host_module::copies_outside_locks()
+                    .context("the host module's parameters do not read")?,
+                "[own] put_away is set and the loaded host module holds its locks while it copies to the worker: a move, a capture and a hibernation read memory put away only through a module that copies outside its locks"
+            );
             away::settle(put_away, measure::host_memory())?;
             true
         }
-        None => false,
+        None => {
+            away::stop_if_unused();
+            false
+        }
     };
+    let move_still = seconds(nodes.common().move_still, "move_still")?;
+    let move_still_at_most = seconds(nodes.common().move_still_at_most, "move_still_at_most")?;
+    if let (Some(still), Some(at_most)) = (move_still, move_still_at_most) {
+        anyhow::ensure!(
+            still <= at_most,
+            "[common] move_still ({} s) is longer than move_still_at_most ({} s)",
+            still.as_secs_f64(),
+            at_most.as_secs_f64()
+        );
+    }
     let worker = work::Worker::new(work::Parts {
         cluster: cluster.clone(),
         link,
-        memory: Arc::new(memory::Module::new(own.move_reader, own.move_self_check)),
+        memory: Arc::new(memory::Module::new(
+            move_reader,
+            move_self_check,
+            putting_away,
+        )),
         processes,
         paths,
         spare: usize::try_from(own.worker().spare)?,
@@ -749,6 +882,9 @@ async fn serve<C: cluster::Cluster>(
     .with_guests(guests)
     .with_longest(usize::try_from(own.longest())?)
     .with_move_way(own.move_way)
+    .with_stills(move_still, move_still_at_most)
+    .with_landing(landing)
+    .with_move_connections(own.move_connections)
     .with_library(
         flags
             .assets

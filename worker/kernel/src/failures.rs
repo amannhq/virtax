@@ -1,6 +1,6 @@
 use std::io;
 
-use virtax_machine::HostFile;
+use virtax_machine::{Bytes, HostFile};
 
 use crate::names::{BadName, MemoryLayerName, MemoryName, RegionName};
 
@@ -45,6 +45,15 @@ pub struct LayerInUse {
 #[error("a vmm still has the memory the region is part of")]
 pub struct RegionInUse {
     pub region: RegionName,
+}
+
+/// The module waited its bound for room to put pages away and found none:
+/// its file is full. What was laid before it is kept.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("no room to put pages away: the host module's file is full ({} bytes laid)", laid.0)]
+pub struct NoRoom {
+    pub region: RegionName,
+    pub laid: Bytes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -117,6 +126,8 @@ pub enum WriteFailure {
     NoSuchRegion(NoSuchRegion),
     #[error(transparent)]
     RegionInUse(RegionInUse),
+    #[error(transparent)]
+    NoRoom(NoRoom),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

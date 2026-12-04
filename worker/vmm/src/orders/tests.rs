@@ -269,6 +269,15 @@ async fn what_a_machine_gained_is_seen_under_a_new_name_and_carries_on() {
     let after = seen_now(&orders).await;
     assert_ne!(before, after);
     assert_eq!(seen_now(&orders).await, after);
+    let held_as = match &*lock(&orders.shared.holding) {
+        Holding::Busy(held) => held.assets.as_ref().map(|shown| shown.name().to_string()),
+        Holding::Spare => None,
+    };
+    assert_eq!(
+        held_as.as_deref(),
+        Some(after.as_str()),
+        "how the vmm says its machine is built names the assets with what it gained, from the gain on"
+    );
 
     let next = tempfile::tempdir().expect("a directory");
     let file = seen::kept(cache.path(), &after.parse().expect("a name"));
@@ -365,4 +374,282 @@ async fn a_machine_taken_but_not_prepared_is_not_restored_nor_throttled() {
             .expect_err("a share out of range is refused");
         assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{share}");
     }
+}
+
+fn preparing(from: &Path, assets: Option<&SeenName>) -> proto::PrepareRequest {
+    let taken = taking(from, None, None);
+    proto::PrepareRequest {
+        machine: taken.machine,
+        fittings: taken.fittings,
+        built: Some(proto::AsBuilt {
+            assets: assets.map(ToString::to_string),
+            ..as_built(&Shape {
+                blocks: vec![("boot".into(), 1)],
+                ..shape()
+            })
+        }),
+    }
+}
+
+async fn spare(orders: &Orders) -> bool {
+    matches!(
+        orders
+            .holding(Request::new(proto::HoldingRequest {}))
+            .await
+            .expect("the vmm says what it holds")
+            .into_inner()
+            .holding,
+        Some(proto::holding_answer::Holding::Spare(_))
+    )
+}
+
+#[tokio::test]
+async fn a_machine_is_not_prepared_over_other_assets_than_it_sees_where_it_runs() {
+    let two = two();
+    let elsewhere = tempfile::tempdir().expect("a directory");
+    let (sees, _) = made(&two.first, elsewhere.path());
+    let cache = tempfile::tempdir().expect("a directory");
+    let (handed, _) = made(&two.second, cache.path());
+    let orders = orders_in(cache.path());
+    let status = orders
+        .prepare(Request::new(preparing(&two.second, Some(&sees))))
+        .await
+        .expect_err("a machine is not built ahead over assets it does not see");
+    let other = refusal(&status);
+    assert_eq!(other.taken, sees.as_str());
+    assert_eq!(other.handed.as_deref(), Some(handed.as_str()));
+    assert!(spare(&orders).await, "nothing is held after the refusal");
+}
+
+#[tokio::test]
+async fn a_machine_is_prepared_over_the_assets_this_worker_kept_under_the_name_it_sees() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let (sees, _) = made(&two.first, cache.path());
+    let orders = orders_in(cache.path());
+    let status = orders
+        .prepare(Request::new(preparing(&two.second, Some(&sees))))
+        .await
+        .expect_err("plain memory cannot be prepared");
+    assert!(
+        virtax_program::failure_detail::<proto::OtherAssets>(&status, "virtax.vmm.OtherAssets")
+            .is_none(),
+        "the assets kept under the name it sees are the ones it is prepared over: {status:?}"
+    );
+    assert!(
+        spare(&orders).await,
+        "nothing is held after the machine is not prepared"
+    );
+}
+
+/// What `end` does while it lets go of a machine's disks: it holds what the
+/// vmm holds and waits, from a thread of its own, for an answer that only the
+/// runtime's I/O brings. An order that looks at the vmm meanwhile must not
+/// block the runtime's one worker, or that answer is never read.
+#[test]
+fn an_order_never_blocks_a_runtime_worker_while_what_the_vmm_holds_waits_on_the_runtime() {
+    let (done, said) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let outcome = runtime.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let cache = tempfile::tempdir().expect("a directory");
+            let orders = Arc::new(orders_in(cache.path()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a listener");
+            let at = listener.local_addr().expect("an address");
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("a caller");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                stream.write_all(b"x").await.expect("an answer");
+            });
+            let (shared, runtime) = (orders.shared.clone(), tokio::runtime::Handle::current());
+            let waiting = tokio::task::spawn_blocking(move || {
+                let _held = lock(&shared.holding);
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            runtime.block_on(async {
+                                let mut stream =
+                                    tokio::net::TcpStream::connect(at).await.expect("connected");
+                                let mut answer = [0u8; 1];
+                                stream.read_exact(&mut answer).await.expect("the answer");
+                            });
+                        })
+                        .join()
+                        .expect("the waiting thread");
+                });
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let looking = orders.clone();
+            let looked = tokio::spawn(async move {
+                looking
+                    .holding(Request::new(crate::proto::HoldingRequest {}))
+                    .await
+                    .map(|_| ())
+            });
+            waiting.await.expect("the holder let go");
+            looked.await.expect("the look ended")
+        });
+        let _ = done.send(outcome.is_ok());
+    });
+    let answered = said
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the vmm deadlocked: an order blocked the runtime's worker while what it holds waited on the runtime");
+    assert!(answered, "the look at the vmm failed");
+}
+
+/// The window of `end`: the machine ended itself and its disks are being let
+/// go. A stop or a start in it waits until `end` has said the machine is
+/// stopped, never says so before; a pause, a save or a call says the machine
+/// is ending.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_or_start_in_the_instant_a_machine_ends_itself_waits_until_its_disks_are_let_go() {
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = Arc::new(orders_in(cache.path()));
+    orders
+        .take(Request::new(taking(&two.first, None, None)))
+        .await
+        .expect("taken");
+    {
+        let mut holding = lock(&orders.shared.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            panic!("the machine is taken");
+        };
+        held.phase = Phase::Running;
+        held.run = 1;
+        held.ending = true;
+    }
+    let stopping = orders.clone();
+    let stopped = tokio::spawn(async move {
+        stopping
+            .stop(Request::new(crate::proto::StopRequest { grace: None }))
+            .await
+    });
+    let starting = orders.clone();
+    let started = tokio::spawn(async move {
+        starting
+            .start(Request::new(crate::proto::StartRequest { paused: None }))
+            .await
+    });
+    let paused = orders
+        .pause(Request::new(crate::proto::PauseRequest {}))
+        .await
+        .expect_err("a machine that is ending is not paused");
+    assert!(
+        paused.message().contains("is ending"),
+        "{}",
+        paused.message()
+    );
+    let saved = orders
+        .save(Request::new(crate::proto::SaveRequest {}))
+        .await
+        .expect_err("a machine that is ending is not saved");
+    assert!(saved.message().contains("is ending"), "{}", saved.message());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !stopped.is_finished(),
+        "a stop said the machine is stopped while its disks were still being let go"
+    );
+    assert!(
+        !started.is_finished(),
+        "a start went on while the machine's disks were still being let go"
+    );
+    {
+        let shared = orders.shared.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut holding = lock(&shared.holding);
+            if let Holding::Busy(held) = &mut *holding {
+                held.ending = false;
+                held.phase = Phase::Stopped;
+            }
+            shared.publish(&holding);
+            shared.ended.notify_all();
+        })
+        .await
+        .expect("the end is done");
+    }
+    let stopped = tokio::time::timeout(Duration::from_secs(5), stopped)
+        .await
+        .expect("the stop answers once the machine is stopped")
+        .expect("the stop ended");
+    tokio::time::timeout(Duration::from_secs(5), started)
+        .await
+        .expect("the start answers once the machine is stopped")
+        .expect("the start ended")
+        .expect_err("this machine's kernel is nowhere, so it does not start");
+    let stopped = stopped.expect_err("the machine was stopped already, by its own end");
+    assert!(
+        stopped.message().contains("phase it is in"),
+        "{}",
+        stopped.message()
+    );
+}
+
+/// What `end` takes of a machine and drops, here one whose drop panics, as a
+/// device's or a Lease's may.
+struct PanicsOnDrop;
+
+impl Drop for PanicsOnDrop {
+    fn drop(&mut self) {
+        panic!("a device of the machine panics as it is let go");
+    }
+}
+
+/// A panic while `end` lets go of a machine leaves it stopped, and a stop
+/// that waited for the end answers instead of waiting for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_while_a_machine_that_ended_itself_is_let_go_leaves_it_stopped_and_nothing_waiting()
+{
+    let two = two();
+    let cache = tempfile::tempdir().expect("a directory");
+    let orders = Arc::new(orders_in(cache.path()));
+    orders
+        .take(Request::new(taking(&two.first, None, None)))
+        .await
+        .expect("taken");
+    {
+        let mut holding = lock(&orders.shared.holding);
+        let Holding::Busy(held) = &mut *holding else {
+            panic!("the machine is taken");
+        };
+        held.phase = Phase::Running;
+        held.run = 1;
+        held.ending = true;
+    }
+    let stopping = orders.clone();
+    let stopped = tokio::spawn(async move {
+        stopping
+            .stop(Request::new(crate::proto::StopRequest { grace: None }))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!stopped.is_finished(), "the stop waits for the end");
+    let shared = orders.shared.clone();
+    let panicked = tokio::task::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.let_go(1, PanicsOnDrop);
+        }))
+        .is_err()
+    })
+    .await
+    .expect("the end ran");
+    assert!(panicked, "the drop panicked");
+    tokio::time::timeout(Duration::from_secs(5), stopped)
+        .await
+        .expect("the stop answers after the end panicked")
+        .expect("the stop ended")
+        .expect_err("the machine is stopped already");
+    let holding = lock(&orders.shared.holding);
+    let Holding::Busy(held) = &*holding else {
+        panic!("the machine is still held");
+    };
+    assert!(!held.ending, "the machine is no longer ending");
+    assert_eq!(held.phase, Phase::Stopped);
 }

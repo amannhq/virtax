@@ -1,0 +1,23 @@
+[package]
+name = "virtax-poolread"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Reads places of the shared NVMe over TCP pool into local files, and nothing else: Identify and Read are the only commands it sends to a namespace; it has no write path."
+
+[[bin]]
+name = "virtax-poolread"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+crc32c.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

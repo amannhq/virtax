@@ -20,11 +20,12 @@ mod wrap;
 use aya_ebpf::bindings::TC_ACT_SHOT;
 use aya_ebpf::macros::classifier;
 use aya_ebpf::programs::TcContext;
+use virtax_network_maps::reason;
 
 #[classifier]
 pub fn at_the_machine(ctx: TcContext) -> i32 {
     match maps::config() {
-        Some(config) => machine::at_the_machine(ctx, config),
+        Some(config) => counted(machine::at_the_machine(ctx, config), reason::AT_THE_MACHINE),
         None => TC_ACT_SHOT,
     }
 }
@@ -32,7 +33,10 @@ pub fn at_the_machine(ctx: TcContext) -> i32 {
 #[classifier]
 pub fn from_other_hosts(ctx: TcContext) -> i32 {
     match maps::config() {
-        Some(config) => from_other_hosts::from_other_hosts(&ctx, config),
+        Some(config) => counted(
+            from_other_hosts::from_other_hosts(&ctx, config),
+            reason::FROM_OTHER_HOSTS,
+        ),
         None => TC_ACT_SHOT,
     }
 }
@@ -40,9 +44,21 @@ pub fn from_other_hosts(ctx: TcContext) -> i32 {
 #[classifier]
 pub fn from_this_host(ctx: TcContext) -> i32 {
     match maps::config() {
-        Some(config) => from_this_host::from_this_host(&ctx, config),
+        Some(config) => counted(
+            from_this_host::from_this_host(&ctx, config),
+            reason::FROM_THIS_HOST,
+        ),
         None => TC_ACT_SHOT,
     }
+}
+
+/// `action`, with the packet counted under the program's `slot` when it is
+/// dropped.
+fn counted(action: i32, slot: u32) -> i32 {
+    if action == TC_ACT_SHOT {
+        maps::dropped(slot);
+    }
+    action
 }
 
 #[panic_handler]

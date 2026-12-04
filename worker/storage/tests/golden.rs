@@ -158,6 +158,7 @@ impl Record {
                 live: Some(LayerName::from(live)),
             },
             open: Some(NodeName::from(open)),
+            left: None,
         };
         self.kept
             .lock()

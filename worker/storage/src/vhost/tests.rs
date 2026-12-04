@@ -139,9 +139,11 @@ fn check_ring(file: &File, before_kick: impl FnOnce()) {
             .unwrap();
 
     let block = Arc::new(Gated::default());
+    let mapped: Arc<super::Mapped> = Arc::default();
     let (ours, theirs) = UnixStream::pair().unwrap();
     let serving = std::thread::spawn({
         let block = block.clone();
+        let mapped = mapped.clone();
         move || {
             serve(
                 theirs,
@@ -152,7 +154,7 @@ fn check_ring(file: &File, before_kick: impl FnOnce()) {
                     channel: &super::Channel::default(),
                     watcher: &watcher(),
                     volume: "gated",
-                    mapped: &Arc::default(),
+                    mapped: &mapped,
                 },
             )
         }
@@ -211,6 +213,7 @@ fn check_ring(file: &File, before_kick: impl FnOnce()) {
     while block.started.load(Ordering::SeqCst) < 2 {
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(mapped.rings(), 1, "a queue that serves is counted");
 
     let (based, base) = channel();
     let stopping = std::thread::spawn(move || {
@@ -222,11 +225,17 @@ fn check_ring(file: &File, before_kick: impl FnOnce()) {
         "the base is given while requests are in flight"
     );
     assert_eq!(memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 0);
+    assert_eq!(
+        mapped.rings(),
+        1,
+        "a queue whose requests are still in flight is counted as running"
+    );
     block.open();
     assert_eq!(
         base.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(),
         2
     );
+    assert_eq!(mapped.rings(), 0, "a stopped queue is no longer counted");
     assert_eq!(memory.read_obj::<u16>(GuestAddress(USED + 2)).unwrap(), 2);
     for request in 0..2u64 {
         let header = BUFFERS + request * 0x2000;

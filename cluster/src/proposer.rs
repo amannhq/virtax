@@ -307,11 +307,14 @@ impl Proposer {
 
 pub type Usages = Arc<Mutex<BTreeMap<String, Usage>>>;
 pub type Seen = Arc<Mutex<BTreeMap<String, std::time::Instant>>>;
+/// What holds each node up, as it last said, by name.
+pub type Helds = Arc<Mutex<BTreeMap<String, String>>>;
 
 pub struct Nodes {
     proposer: Arc<Proposer>,
     usage: Usages,
     seen: Seen,
+    helds: Helds,
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
     builds: Mutex<std::collections::HashSet<(String, String)>>,
@@ -565,7 +568,7 @@ pub(crate) fn capacity_told(
 mod capacity_tests;
 
 impl Nodes {
-    async fn record_build(&self, from: &str, build: &str) {
+    async fn record_build(&self, from: &str, build: &str, applies: Option<crate::proto::Applies>) {
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let state = self.repository.agreed().1;
         let recorded = state
@@ -579,17 +582,20 @@ impl Nodes {
                 };
                 name == from
             })
-            .map(|member| member.build.as_deref());
-        let Some(recorded) = recorded else {
+            .map(|member| (member.build.as_deref(), member.applies));
+        let Some((recorded, recorded_applies)) = recorded else {
             return;
         };
-        if !leading || recorded == Some(build) {
+        let applies = applies.filter(|_| crate::rules::all_run(&state, crate::BUILD));
+        let applies_known = applies.is_none() || recorded_applies == applies;
+        if !leading || (recorded == Some(build) && applies_known) {
             return;
         }
         let change = Change {
             change: Some(crate::proto::change::Change::Built(crate::proto::Built {
                 node: from.to_owned(),
                 build: build.to_owned(),
+                applies,
             })),
         };
         if let Err(error) = self.proposer.propose(change).await {
@@ -622,6 +628,15 @@ impl Nodes {
     fn saw(&self, from: &str) {
         if let Ok(mut seen) = self.seen.lock() {
             seen.insert(from.to_owned(), std::time::Instant::now());
+        }
+    }
+
+    fn told_held(&self, from: &str, held: Option<String>) {
+        if let Ok(mut helds) = self.helds.lock() {
+            match held.filter(|held| !held.is_empty()) {
+                Some(held) => helds.insert(from.to_owned(), held),
+                None => helds.remove(from),
+            };
         }
     }
 }
@@ -702,8 +717,10 @@ impl nodes_server::Nodes for Nodes {
     async fn usage(&self, request: Request<UsageRequest>) -> Result<Response<UsageAnswer>, Status> {
         let request = request.into_inner();
         self.saw(&request.from);
+        self.told_held(&request.from, request.held.clone());
         self.built(&request.from, &request.build);
-        self.record_build(&request.from, &request.build).await;
+        self.record_build(&request.from, &request.build, request.applies)
+            .await;
         let usage = request.usage.unwrap_or_default();
         if let Ok(mut known) = self.usage.lock() {
             known.insert(
@@ -816,11 +833,22 @@ impl nodes_server::Nodes for Nodes {
         Ok(Response::new(crate::proto::KeysAnswer { keys }))
     }
 
+    async fn volumes(
+        &self,
+        request: Request<crate::proto::VolumesRequest>,
+    ) -> Result<Response<crate::proto::VolumesAnswer>, Status> {
+        let of = request.into_inner().of;
+        let volumes = crate::apply::volumes_looked(&self.repository.agreed().1, of.as_ref());
+        Ok(Response::new(crate::proto::VolumesAnswer { volumes }))
+    }
+
     async fn here(&self, request: Request<HereRequest>) -> Result<Response<HereAnswer>, Status> {
         let request = request.into_inner();
         self.saw(&request.from);
+        self.told_held(&request.from, request.held.clone());
         self.built(&request.from, &request.build);
-        self.record_build(&request.from, &request.build).await;
+        self.record_build(&request.from, &request.build, request.applies)
+            .await;
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let config = request.config.unwrap_or_default();
         let held = self.held(&config.addresses);
@@ -854,6 +882,7 @@ pub(crate) fn nodes(
     proposer: Arc<Proposer>,
     usage: Usages,
     seen: Seen,
+    helds: Helds,
     ranges: Vec<crate::configuration::RangeConfig>,
     repository: Arc<crate::Repository>,
 ) -> Nodes {
@@ -861,6 +890,7 @@ pub(crate) fn nodes(
         proposer,
         usage,
         seen,
+        helds,
         ranges,
         repository,
         builds: Mutex::default(),

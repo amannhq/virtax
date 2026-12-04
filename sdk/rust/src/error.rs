@@ -672,6 +672,13 @@ pub enum Conflict {
         /// The point that has it.
         point: PointId,
     },
+    /// Another worker has not let the disk go yet: ask again once it has.
+    DiskNotLetGo {
+        /// The disk.
+        disk: DiskId,
+        /// The worker that still has it open.
+        worker: NodeName,
+    },
     /// It is still being made: wait with `ready()` on it, then ask again.
     NotReady {
         /// The disk or the point that is not ready yet.
@@ -805,6 +812,7 @@ impl Conflict {
                 "a frozen disk can be copied, and no machine can have it as a block"
             }
             Self::DiskHeld { .. } => "a point still has the disk",
+            Self::DiskNotLetGo { .. } => "another worker has not let the disk go yet",
             Self::NotReady { .. } => "it is still being made",
             Self::NeverReady { .. } => "the disk could not be made, and never becomes ready",
             Self::PointFailed { .. } => "the point could not be kept, and never becomes ready",
@@ -848,6 +856,9 @@ impl fmt::Display for Conflict {
             Self::DiskHeld { disk, point } => Said::new(self.reason())
                 .field("disk", disk)
                 .field("point", point),
+            Self::DiskNotLetGo { disk, worker } => Said::new(self.reason())
+                .field("disk", disk)
+                .field("worker", worker),
             Self::NotReady { what } => match what {
                 Unready::Disk(disk) => Said::new(self.reason()).field("disk", disk),
                 Unready::Point(point) => Said::new(self.reason()).field("point", point),
@@ -1299,6 +1310,13 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             Error::Conflict(Conflict::DiskHeld {
                 disk: it.disk.into(),
                 point: it.point.into(),
+            })
+        }
+        "virtax.machine.DiskNotLetGo" => {
+            let it: model::DiskNotLetGo = decoded(bytes)?;
+            Error::Conflict(Conflict::DiskNotLetGo {
+                disk: it.disk.into(),
+                worker: it.worker.into(),
             })
         }
         "virtax.machine.NotReady" => {

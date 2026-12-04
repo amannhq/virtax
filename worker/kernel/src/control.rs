@@ -8,8 +8,8 @@ use virtax_machine::{Bytes, HostFile};
 use crate::abi::{self, Plain};
 use crate::failures::{
     CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, LayerExists, LayerInUse,
-    LayerIncomplete, MergeFailure, NoSuchLayer, NoSuchRegion, NotShared, NotTogether, RegionInUse,
-    RemoveFailure, Unencodable, WriteFailure, unknown,
+    LayerIncomplete, MergeFailure, NoRoom, NoSuchLayer, NoSuchRegion, NotShared, NotTogether,
+    RegionInUse, RemoveFailure, Unencodable, WriteFailure, unknown,
 };
 use crate::names::{MemoryLayerName, MemoryName, RegionName, decoded};
 use crate::pages::{Pages, counted, listed};
@@ -206,6 +206,11 @@ impl Control {
     /// Every page of the region written since this was last asked, as runs;
     /// asking marks them unwritten again. The pages are told in pieces of
     /// at most [`Control::written_at_most`]'s runs and gathered here.
+    ///
+    /// An error is fatal to whatever reads the region in rounds: the module
+    /// may have taken the marks of pages it could not tell (EFAULT when the
+    /// runs could not be copied out), and nothing tells those pages again,
+    /// so a move must start over from a freeze rather than ask again.
     pub fn written(
         &self,
         region: &RegionName,
@@ -232,17 +237,23 @@ impl Control {
     /// At most `most` runs of the pages written since this was last asked,
     /// from page `from` on, and the page to go on from when more may follow:
     /// the rest is left for the next call, so a round can be cut in pieces.
+    /// When `next` is given, the marks not told were put back, and the round
+    /// goes on by asking again from it. Every page told is write-protected
+    /// and its mapping cleaned before this answers, so a write after the
+    /// answer is told by a later call. An error is fatal to the round, as
+    /// for [`Control::written`].
     pub fn written_at_most(
         &self,
         region: &RegionName,
         from: u64,
         most: usize,
     ) -> io::Result<Result<Told, NoSuchRegion>> {
-        let mut runs = vec![abi::Pages::default(); most.max(1)];
+        let capacity = most.max(1);
+        let mut runs: Vec<abi::Pages> = Vec::with_capacity(capacity);
         let mut argument = abi::Written::zeroed();
         argument.region = region.encode();
         argument.runs = runs.as_mut_ptr().addr() as u64;
-        argument.capacity = runs.len() as u64;
+        argument.capacity = capacity as u64;
         argument.from = from;
         // SAFETY: the argument is the struct this ioctl takes and points at runs, which has room for capacity runs; both live through the call.
         unsafe { abi::written(self.0.as_raw_fd(), &mut *argument) }?;
@@ -256,7 +267,11 @@ impl Control {
             other => return Err(unknown(other)),
         }
         let count = usize::try_from(argument.count).map_err(|_| io::ErrorKind::InvalidData)?;
-        runs.truncate(count);
+        if count > capacity {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: the module wrote the first count runs, which fit in the capacity, and any bytes make a run.
+        unsafe { runs.set_len(count) };
         let next = (argument.next != u64::MAX).then_some(argument.next);
         Ok(Ok(Told {
             runs: runs.iter().map(Pages::decode).collect(),
@@ -363,8 +378,52 @@ impl Control {
             abi::NONE => Ok(Bytes(argument.written)),
             abi::NO_SUCH_REGION => Err(WriteFailure::NoSuchRegion(NoSuchRegion { region })),
             abi::REGION_IN_USE => Err(WriteFailure::RegionInUse(RegionInUse { region })),
+            abi::NO_ROOM => Err(WriteFailure::NoRoom(NoRoom {
+                region,
+                laid: Bytes(argument.written),
+            })),
             other => return Err(unknown(other)),
         })
+    }
+
+    /// Every region the module has, as it tells them (see [`Listed`]); None
+    /// from a module that cannot list them (ABI 1 answers ENOTTY). Each call
+    /// tells up to 4096 of them under the module's lock; a region made or
+    /// removed between two calls may be missed or told twice.
+    pub fn regions(&self) -> io::Result<Option<Vec<Listed>>> {
+        const AT_ONCE: usize = 4096;
+        let mut entries: Vec<abi::Listed> = std::iter::repeat_with(|| *abi::Listed::zeroed())
+            .take(AT_ONCE)
+            .collect();
+        let mut all = Vec::new();
+        loop {
+            let mut argument = abi::Regions::zeroed();
+            argument.entries = entries.as_mut_ptr().addr() as u64;
+            argument.capacity = AT_ONCE as u64;
+            argument.from = all.len() as u64;
+            // SAFETY: the argument is the struct this ioctl takes and points at entries, which has room for capacity entries; both live through the call.
+            match unsafe { abi::regions(self.0.as_raw_fd(), &mut *argument) } {
+                Err(nix::errno::Errno::ENOTTY) => return Ok(None),
+                answer => answer?,
+            };
+            let count = usize::try_from(argument.count).map_err(|_| io::ErrorKind::InvalidData)?;
+            for entry in entries.iter().take(count.min(AT_ONCE)) {
+                let memory = decoded(&entry.memory);
+                all.push(Listed {
+                    region: RegionName(decoded(&entry.region)),
+                    own: MemoryLayerName(decoded(&entry.own)),
+                    memory: (!memory.is_empty()).then_some(MemoryName(memory)),
+                    size: Bytes(entry.size),
+                    held: Bytes(entry.held * PAGE),
+                    away: Bytes(entry.away * PAGE),
+                    taken: entry.taken != 0,
+                    mapped: entry.mapped != 0,
+                });
+            }
+            if count == 0 || all.len() as u64 >= argument.total {
+                return Ok(Some(all));
+            }
+        }
     }
 
     pub fn receive(
@@ -481,4 +540,20 @@ pub struct Held {
     pub room: Bytes,
     pub layers: u64,
     pub regions: u64,
+}
+
+/// One region the module has: its name, its own layer, the memory it lies
+/// in, if any, its size, its own layer's pages in memory and put away, and
+/// whether its memory is taken (by a vmm or a worker, which remove refuses)
+/// and whether any mapping of that memory exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub region: RegionName,
+    pub own: MemoryLayerName,
+    pub memory: Option<MemoryName>,
+    pub size: Bytes,
+    pub held: Bytes,
+    pub away: Bytes,
+    pub taken: bool,
+    pub mapped: bool,
 }

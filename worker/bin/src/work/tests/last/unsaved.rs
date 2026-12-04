@@ -38,9 +38,12 @@ fn round_0(over: &str) -> crate::proto::PageChunk {
         machine: "m".into(),
         round: 0,
         at: 0,
-        data: vec![0xab; 4096],
+        data: vec![0xab; 4096].into(),
         zeros: 0,
         over: over.to_owned(),
+        runs: Vec::new(),
+        attempt: String::new(),
+        again: 0,
     }
 }
 
@@ -70,6 +73,7 @@ impl Coming {
             .run(crate::proto::RunRequest {
                 machine: "m".into(),
                 at: 1,
+                ..Default::default()
             })
             .await
             .expect("it runs");
@@ -209,6 +213,7 @@ async fn an_expect_asked_again_keeps_one_vmm_for_the_machine() {
     coming
         .client
         .expect(crate::proto::ExpectRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
             built: Some(built()),

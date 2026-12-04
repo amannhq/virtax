@@ -55,6 +55,9 @@ impl Ending {
 struct Attachment {
     pid: Pid,
     generation: u64,
+    /// The number the last Attach of this vmm was answered, which a Detach
+    /// names: a new one at every Attach, also by a vmm that has the volume.
+    number: u64,
     ending: Arc<Ending>,
     thread: Option<JoinHandle<()>>,
     watcher: Option<tokio::task::AbortHandle>,
@@ -235,7 +238,7 @@ impl Blocks {
                 vhost,
                 queues,
                 attached: Mutex::new(HashMap::new()),
-                generations: AtomicU64::new(0),
+                generations: AtomicU64::new(started_numbering()),
                 changing: tokio::sync::Mutex::new(()),
             }),
         }
@@ -249,6 +252,14 @@ impl Blocks {
         for attachment in all {
             attachment.end();
         }
+    }
+
+    /// How many queues of `volume`'s vmm run now, taking requests: none
+    /// when no vmm has it.
+    pub fn rings(&self, volume: &VolumeName) -> usize {
+        locked(&self.inner.attached)
+            .get(volume)
+            .map_or(0, |attachment| attachment.ending.mapped.rings())
     }
 
     pub fn let_go(&self, volume: &VolumeName) {
@@ -277,7 +288,12 @@ impl Blocks {
         }
     }
 
-    async fn attach(&self, pid: Pid, volume: VolumeName, block: BlockName) -> Result<(), Refused> {
+    /// Serves `volume` to the vmm `pid` and answers the attachment's number:
+    /// never 0, and greater than any answered before, also by this storage
+    /// server before it was started again. A vmm that has the volume already
+    /// keeps its link and gets a new number, so that a Detach of the number it
+    /// had, still on its way, lets go of nothing.
+    async fn attach(&self, pid: Pid, volume: VolumeName, block: BlockName) -> Result<u64, Refused> {
         let engine = self.inner.engine.clone();
         let warming = volume.clone();
         let disk = tokio::task::spawn_blocking(move || engine.warm(&warming))
@@ -291,8 +307,12 @@ impl Blocks {
         let _changing = self.inner.changing.lock().await;
         let earlier = {
             let mut attached = locked(&self.inner.attached);
-            match attached.get(&volume) {
-                Some(attachment) if attachment.pid == pid => return Ok(()),
+            match attached.get_mut(&volume) {
+                Some(attachment) if attachment.pid == pid => {
+                    attachment.number = self.inner.generations.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::info!(%volume, %pid, attachment = attachment.number, "the vmm attaches again: the same link is served under a new number");
+                    return Ok(attachment.number);
+                }
                 Some(_) => attached.remove(&volume),
                 None => None,
             }
@@ -346,19 +366,28 @@ impl Blocks {
             Attachment {
                 pid,
                 generation,
+                number: generation + 1,
                 ending,
                 thread: Some(thread),
                 watcher: Some(watcher),
             },
         );
-        tracing::info!(%volume, %pid, "attached");
-        Ok(())
+        tracing::info!(%volume, %pid, attachment = generation + 1, "attached");
+        Ok(generation + 1)
     }
 
-    async fn detach(&self, pid: Pid, volume: VolumeName) -> Result<(), Refused> {
+    /// Lets go of the attachment numbered `named` of `volume` (its current
+    /// one for 0), and answers whether a later attachment had superseded the
+    /// one named, which is then left as it is.
+    async fn detach(&self, pid: Pid, volume: VolumeName, named: u64) -> Result<bool, Refused> {
         let _changing = self.inner.changing.lock().await;
         let attachment = {
             let mut attached = locked(&self.inner.attached);
+            let current = attached.get(&volume).map(|attachment| attachment.number);
+            if named != 0 && current != Some(named) {
+                tracing::info!(%volume, %pid, named, ?current, "a detach of an attachment a later one superseded lets nothing go");
+                return Ok(true);
+            }
             match attached.get(&volume) {
                 Some(attachment) if attachment.pid == pid => attached.remove(&volume),
                 _ => None,
@@ -372,8 +401,18 @@ impl Blocks {
         if let Some(disk) = self.inner.engine.disk(&volume) {
             disk.log_chunks();
         }
-        Ok(())
+        Ok(false)
     }
+}
+
+/// Where this storage server's attachment numbers begin: the time in
+/// nanoseconds since the epoch, so that they go on growing across a restart.
+fn started_numbering() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |since| {
+            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX / 2)
+        })
 }
 
 fn watch(
@@ -527,6 +566,30 @@ fn block_name(volume: &VolumeName, given: &str) -> BlockName {
 
 #[tonic::async_trait]
 impl crate::storage_server::Storage for Blocks {
+    async fn serving(
+        &self,
+        _: Request<crate::ServingRequest>,
+    ) -> Result<Response<crate::ServingAnswer>, Status> {
+        let names = |volumes: Vec<VolumeName>| -> Vec<String> {
+            volumes.into_iter().map(String::from).collect()
+        };
+        let poisoned = |poisoned: crate::engine::Poisoned| Status::internal(poisoned.to_string());
+        let mut attached: Vec<VolumeName> = self
+            .inner
+            .attached
+            .lock()
+            .map_err(|_| poisoned(crate::engine::Poisoned("attached volumes")))?
+            .keys()
+            .cloned()
+            .collect();
+        attached.sort();
+        Ok(Response::new(crate::ServingAnswer {
+            warm: names(self.inner.engine.warm_volumes().map_err(poisoned)?),
+            followed: names(self.inner.engine.followed_volumes().map_err(poisoned)?),
+            attached: names(attached),
+        }))
+    }
+
     async fn attach(
         &self,
         request: Request<crate::AttachRequest>,
@@ -538,9 +601,10 @@ impl crate::storage_server::Storage for Blocks {
             Blocks::attach(self, pid, volume.clone(), block).await
         }
         .await;
-        attached.map_err(|refused| refused.status(&volume))?;
+        let attachment = attached.map_err(|refused| refused.status(&volume))?;
         Ok(Response::new(crate::AttachAnswer {
             attached: volume.into(),
+            attachment,
         }))
     }
 
@@ -549,14 +613,16 @@ impl crate::storage_server::Storage for Blocks {
         request: Request<crate::DetachRequest>,
     ) -> Result<Response<crate::DetachAnswer>, Status> {
         let volume = VolumeName::from(request.get_ref().volume.clone());
+        let named = request.get_ref().attachment;
         let detached = async {
             let pid = peer(&request)?;
-            Blocks::detach(self, pid, volume.clone()).await
+            Blocks::detach(self, pid, volume.clone(), named).await
         }
         .await;
-        detached.map_err(|refused| refused.status(&volume))?;
+        let superseded = detached.map_err(|refused| refused.status(&volume))?;
         Ok(Response::new(crate::DetachAnswer {
             detached: volume.into(),
+            superseded,
         }))
     }
 }
@@ -564,6 +630,68 @@ impl crate::storage_server::Storage for Blocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage_server::Storage as _;
+
+    struct Plenty;
+
+    impl vhost::Room for Plenty {
+        fn free(&self) -> std::io::Result<vhost::Free> {
+            Ok(vhost::Free {
+                free: 1 << 40,
+                total: 1 << 40,
+            })
+        }
+    }
+
+    fn poisoned<T: Send>(mutex: &Mutex<T>) {
+        std::thread::scope(|scope| {
+            let _ = scope
+                .spawn(|| {
+                    let _held = mutex.lock();
+                    panic!("a panic while the lock is held");
+                })
+                .join();
+        });
+        assert!(mutex.is_poisoned());
+    }
+
+    /// A storage server whose engine or attachments a panic left half
+    /// changed answers no list of what it serves, never an empty one: an
+    /// empty answer is the one that lets a rollout go on.
+    #[tokio::test]
+    async fn a_storage_server_with_a_poisoned_lock_does_not_say_it_serves_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let link = crate::link::Link::new();
+        let engine = crate::engine::Engine::new(crate::engine::EngineConfig {
+            node: crate::engine::NodeName::from("worker-test"),
+            local: directory.path().to_path_buf(),
+            pools: std::collections::HashMap::new(),
+            chunk: crate::engine::CHUNK,
+            segment: crate::engine::SEGMENT,
+            cluster: link,
+            pieces: 4,
+        })
+        .unwrap();
+        let blocks = Blocks::new(
+            engine.clone(),
+            vhost::Watcher::start(Arc::new(Plenty), vhost::BUDGET).unwrap(),
+            directory.path().join("vhost"),
+            1,
+        );
+        let answer = blocks
+            .serving(Request::new(crate::ServingRequest {}))
+            .await
+            .expect("answered")
+            .into_inner();
+        assert!(answer.warm.is_empty() && answer.followed.is_empty() && answer.attached.is_empty());
+        poisoned(&blocks.inner.attached);
+        let refused = blocks
+            .serving(Request::new(crate::ServingRequest {}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Internal, "{refused:?}");
+        assert!(engine.warm_volumes().is_ok() && engine.followed_volumes().is_ok());
+    }
 
     #[test]
     fn the_serial_number_is_the_block_name_the_vmm_gives() {

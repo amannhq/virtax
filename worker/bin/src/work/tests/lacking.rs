@@ -72,6 +72,12 @@ async fn a_layer_the_cluster_lists_here_but_the_host_module_let_go_is_brought_ag
         stopping: CancellationToken::new(),
         at: 0,
         triggered: None,
+        still: None,
+        attempt: String::new(),
+        again: 0,
+        slowed: None,
+        stalls: 0,
+        fresh: 0,
     };
     hand.bring(None, std::slice::from_ref(&layer))
         .await

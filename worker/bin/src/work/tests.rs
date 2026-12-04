@@ -26,6 +26,53 @@ mod alter;
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
 /// round of pages taken and counted, since the worker a machine moves to is
 /// not the one under test.
+/// Every Pushed a fake worker-1 was asked, by every test: each test reads
+/// those of its own machine.
+static PUSHED: Mutex<Vec<crate::proto::PushedRequest>> = Mutex::new(Vec::new());
+
+/// The machines whose run worker-1 holds until the test lets it go: said
+/// when worker-1 is told to run the machine, and the test's release.
+static RUN_HELD: Mutex<BTreeMap<String, (CancellationToken, CancellationToken)>> =
+    Mutex::new(BTreeMap::new());
+
+/// The machines whose move still keeps a client of the worker they move to,
+/// by every test.
+pub(super) static MOVE_PEERS_KEPT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// The first chunk of every call of a last a fake worker-1 took, by every
+/// test: the machine, and the part and parts it named.
+static LASTS: Mutex<Vec<(String, u32, u32)>> = Mutex::new(Vec::new());
+
+/// Every chunk of a round a fake worker-1 took, by every test: the machine
+/// and how many runs the chunk carried.
+static CHUNKS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+/// Machines a fake worker-1 expected once, and refuses to expect again.
+static EXPECTED_ONCE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Machines a fake worker-1 said it lost what was sent of, once.
+static LOST: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// The still copies the fake worker-1 was told are gone, as forgets.
+static FORGOTTEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Machines a fake worker-1 that would never run them runs from now on.
+pub(super) static RUNS_NOW: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// The machine and the times sent again each call of a round named, as a
+/// fake worker-1 took the call's first chunk, by every test.
+static AGAINS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+
+/// What a fake worker-1 was told of machine `machine`'s disks.
+fn pushed_of(machine: &str) -> Vec<crate::proto::PushedRequest> {
+    PUSHED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|pushed| pushed.machine == machine)
+        .cloned()
+        .collect()
+}
+
 struct TakesPages(
     crate::peers::Peers,
     Arc<Mutex<Vec<crate::proto::PageChunk>>>,
@@ -37,7 +84,30 @@ impl crate::proto::workers_server::Workers for TakesPages {
         &self,
         request: Request<crate::proto::ExpectRequest>,
     ) -> Result<Response<crate::proto::ExpectAnswer>, Status> {
-        self.0.expect(request).await
+        let older = request.get_ref().machine.starts_with("older");
+        let machine = request.get_ref().machine.clone();
+        if machine.contains("forgot-always")
+            && !EXPECTED_ONCE.lock().unwrap().insert(machine.clone())
+        {
+            return Err(Status::failed_precondition(format!(
+                "regions made for an earlier attempt's pages of machine {machine} are still in use (region-1): this attempt's are not made over them"
+            )));
+        }
+        if request.get_ref().machine.starts_with("copy-forgot-once")
+            || request.get_ref().machine.starts_with("copy-lost-each-time")
+        {
+            return Ok(Response::new(crate::proto::ExpectAnswer {
+                expecting: request.into_inner().machine,
+                runs: true,
+                parts: true,
+            }));
+        }
+        let mut answer = self.0.expect(request).await?;
+        if older {
+            answer.get_mut().runs = false;
+            answer.get_mut().parts = false;
+        }
+        Ok(answer)
     }
 
     async fn bring(
@@ -51,7 +121,28 @@ impl crate::proto::workers_server::Workers for TakesPages {
         &self,
         request: Request<crate::proto::ForgetRequest>,
     ) -> Result<Response<crate::proto::ForgetAnswer>, Status> {
+        if request.get_ref().machine.starts_with("copy-") {
+            FORGOTTEN
+                .lock()
+                .unwrap()
+                .push(request.get_ref().machine.clone());
+            return Ok(Response::new(crate::proto::ForgetAnswer::default()));
+        }
         self.0.forget(request).await
+    }
+
+    async fn redirect(
+        &self,
+        request: Request<crate::proto::RedirectRequest>,
+    ) -> Result<Response<crate::proto::RedirectAnswer>, Status> {
+        carried::said(
+            &request.get_ref().machine,
+            match request.get_ref().connections {
+                Some(_) => "redirected with its connections",
+                None => "redirected",
+            },
+        );
+        self.0.redirect(request).await
     }
 
     async fn pages(
@@ -64,18 +155,31 @@ impl crate::proto::workers_server::Workers for TakesPages {
             if !chunk.machine.is_empty() {
                 machine.clone_from(&chunk.machine);
                 round = chunk.round;
+                AGAINS.lock().unwrap().push((machine.clone(), chunk.again));
+                if (machine.contains("stalls-once") && chunk.again == 0)
+                    || (machine.contains("stalls-twice") && chunk.again < 2)
+                {
+                    std::future::pending::<()>().await;
+                }
             }
             if machine.starts_with("unheld") {
                 std::future::pending::<()>().await;
             }
             chunk.round = round;
+            CHUNKS
+                .lock()
+                .unwrap()
+                .push((machine.clone(), chunk.runs.len()));
             bytes += chunk.data.len() as u64 + chunk.zeros;
             self.1.lock().unwrap().push(chunk);
         }
         Ok(Response::new(crate::proto::PagesHeld {
+            prepared: machine.starts_with("prepared")
+                || (machine.starts_with("late-prepared") && round >= 3),
             machine,
             round,
             bytes,
+            ..Default::default()
         }))
     }
 
@@ -87,6 +191,12 @@ impl crate::proto::workers_server::Workers for TakesPages {
         let mut machine = String::new();
         while let Some(chunk) = chunks.message().await? {
             if !chunk.machine.is_empty() {
+                LASTS
+                    .lock()
+                    .unwrap()
+                    .push((chunk.machine.clone(), chunk.part, chunk.parts));
+            }
+            if !chunk.machine.is_empty() {
                 machine.clone_from(&chunk.machine);
             }
             self.1.lock().unwrap().push(crate::proto::PageChunk {
@@ -96,7 +206,13 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 data: chunk.data,
                 zeros: chunk.zeros,
                 over: String::new(),
+                runs: chunk.runs,
+                attempt: chunk.attempt,
+                again: chunk.again,
             });
+        }
+        if machine.contains("lost-each-time") {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
         }
         Ok(Response::new(crate::proto::LastReady {
             machine,
@@ -108,9 +224,55 @@ impl crate::proto::workers_server::Workers for TakesPages {
         &self,
         request: Request<crate::proto::RunRequest>,
     ) -> Result<Response<crate::proto::RunAnswer>, Status> {
+        let crate::proto::RunRequest {
+            machine,
+            sends_again,
+            ..
+        } = request.into_inner();
+        if (machine.contains("forgot-once") || machine.contains("lost-each-time")) && !sends_again {
+            return Err(Status::failed_precondition(
+                "the worker it moved from did not say it sends it again: it is not told it was lost",
+            ));
+        }
+        if machine.contains("forgot-always") && !RUNS_NOW.lock().unwrap().contains(&machine) {
+            return Err(Status::not_found(
+                "what was sent of it is not here any more: this worker started again",
+            ));
+        }
+        if machine.contains("never-runs") && !RUNS_NOW.lock().unwrap().contains(&machine) {
+            return Err(Status::unavailable("this worker cannot run the machine"));
+        }
+        if machine.contains("lost-each-time") {
+            return Err(Status::not_found(
+                "what was sent of it is not here any more: this worker started again",
+            ));
+        }
+        if machine.contains("forgot-once") && LOST.lock().unwrap().insert(machine.clone()) {
+            return Err(Status::not_found(
+                "what was sent of it is not here any more: this worker started again",
+            ));
+        }
+        let held = RUN_HELD.lock().unwrap().get(&machine).cloned();
+        if let Some((told, released)) = held {
+            told.cancel();
+            released.cancelled().await;
+        }
         Ok(Response::new(crate::proto::RunAnswer {
-            machine: request.into_inner().machine,
+            machine,
             ran_us: 1,
+            ..Default::default()
+        }))
+    }
+
+    async fn carry(
+        &self,
+        request: Request<crate::proto::CarryRequest>,
+    ) -> Result<Response<crate::proto::CarryAnswer>, Status> {
+        let request = request.into_inner();
+        carried::said(&request.machine, "carried");
+        Ok(Response::new(crate::proto::CarryAnswer {
+            machine: request.machine,
+            carried_us: 1,
         }))
     }
 
@@ -118,15 +280,51 @@ impl crate::proto::workers_server::Workers for TakesPages {
         &self,
         request: Request<crate::proto::PushedRequest>,
     ) -> Result<Response<crate::proto::PushedAnswer>, Status> {
-        self.0.pushed(request).await
+        let request = request.into_inner();
+        PUSHED.lock().unwrap().push(request.clone());
+        if request.machine.starts_with("prepared-unhanded") && request.left.is_some() {
+            return Err(Status::failed_precondition(
+                "the disk is not read up to where it was let go",
+            ));
+        }
+        Ok(Response::new(crate::proto::PushedAnswer {
+            sequence: request.left.as_ref().map_or(0, |left| left.sequence),
+            volume: request.volume,
+            followed: request.through,
+            ready: true,
+        }))
     }
 }
+/// What the fake worker a machine moves to was asked of its connections and
+/// its packets, per machine, in order.
+mod carried {
+    use std::sync::Mutex;
+
+    static SAID: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
+
+    pub fn said(machine: &str, what: &'static str) {
+        SAID.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((machine.to_owned(), what));
+    }
+
+    pub fn of(machine: &str) -> Vec<&'static str> {
+        SAID.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(of, _)| of == machine)
+            .map(|(_, what)| *what)
+            .collect()
+    }
+}
+
 mod bounded;
 mod brought;
 mod calledoff;
 mod disks;
 mod forgotten;
 mod handover;
+mod held;
 mod hibernation;
 mod lacking;
 mod last;
@@ -135,13 +333,18 @@ mod overtaken;
 mod pages;
 mod pool;
 mod reaching;
+mod redirect;
 mod refused;
 mod regions;
 mod services;
 mod signed;
+mod slowed;
 mod stocking;
 mod stood_in;
+mod stopping;
 mod straight;
+mod switch;
+mod waits;
 mod way;
 
 const MIB: u64 = 1 << 20;
@@ -153,7 +356,13 @@ struct Module {
     counter: u64,
     written: Vec<u64>,
     pages: BTreeMap<(String, u64), Vec<u8>>,
+    /// The memory each region is mapped into; removing the region takes the
+    /// pages written there with it.
+    mapped: BTreeMap<RegionName, String>,
     unmapped: Vec<String>,
+    /// How long letting go of a machine's mapping takes, as unmapping many
+    /// pages does.
+    unmap_takes: Option<Duration>,
     in_use: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// A write at this place in the machine's memory waits until its gate is
     /// opened, as a write that faults its pages in slowly does.
@@ -168,6 +377,23 @@ struct Module {
     /// A run written while a round reads the machine's memory: the first read
     /// writes it, once.
     during_read: Vec<(u64, u64)>,
+    /// What each region's own layer holds, as runs.
+    own_holds: Vec<(u64, u64)>,
+    /// What the module was asked and what was read, in order.
+    seen: Vec<Seen>,
+    /// The ask for what was written, counted from 0, that fails as one whose
+    /// copy to the caller fails: the marks it took are lost.
+    failing_ask: Option<usize>,
+    asked: usize,
+}
+
+/// One thing the module was asked, or one read of the machine's memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    Written(Vec<(u64, u64)>),
+    WrittenFailed,
+    Holds(Vec<(u64, u64)>),
+    Read { at: u64, len: u64 },
 }
 
 /// A gate a test opens: whether it is open, and its waiters' wake-up.
@@ -181,9 +407,13 @@ struct FakeMemory(Arc<Mutex<Module>>);
 struct WritesWhileRead(Arc<Mutex<Module>>);
 
 impl crate::memory::PagesOut for WritesWhileRead {
-    fn read(&self, _: u64, into: &mut [u8]) -> anyhow::Result<()> {
+    fn read(&self, at: u64, into: &mut [u8]) -> anyhow::Result<()> {
         into.fill(0);
         let mut module = self.0.lock().unwrap();
+        module.seen.push(Seen::Read {
+            at,
+            len: into.len() as u64,
+        });
         let written = std::mem::take(&mut module.during_read);
         module.pending.extend(written);
         Ok(())
@@ -213,9 +443,13 @@ impl Memory for FakeMemory {
         })
     }
 
-    fn map(&self, region: &RegionName, _: &str, _: u64) -> anyhow::Result<()> {
-        match self.0.lock().unwrap().regions.contains_key(region) {
-            true => Ok(()),
+    fn map(&self, region: &RegionName, memory: &str, _: u64) -> anyhow::Result<()> {
+        let mut module = self.0.lock().unwrap();
+        match module.regions.contains_key(region) {
+            true => {
+                module.mapped.insert(region.clone(), memory.to_owned());
+                Ok(())
+            }
             false => bail!("no such region {region}"),
         }
     }
@@ -310,6 +544,10 @@ impl Memory for FakeMemory {
     }
 
     fn unmap(&self, memory: &str) {
+        let takes = self.0.lock().unwrap().unmap_takes;
+        if let Some(takes) = takes {
+            std::thread::sleep(takes);
+        }
         self.0.lock().unwrap().unmapped.push(memory.to_owned());
     }
 
@@ -328,7 +566,12 @@ impl Memory for FakeMemory {
             return Ok(Outcome::InUse);
         }
         Ok(match module.regions.remove(region) {
-            Some(_) => Outcome::Done,
+            Some(_) => {
+                if let Some(memory) = module.mapped.remove(region) {
+                    module.pages.retain(|(of, _), _| *of != memory);
+                }
+                Outcome::Done
+            }
             None => Outcome::Missing,
         })
     }
@@ -339,9 +582,29 @@ impl Memory for FakeMemory {
 
     fn written(&self, _: &RegionName, _: u64) -> anyhow::Result<Vec<(u64, u64)>> {
         let mut module = self.0.lock().unwrap();
+        let ask = module.asked;
+        module.asked += 1;
         let written = module.asks.pop_front().unwrap_or_default();
         module.pending.extend(written);
-        Ok(std::mem::take(&mut module.pending))
+        if module.failing_ask == Some(ask) {
+            module.pending.clear();
+            module.seen.push(Seen::WrittenFailed);
+            return Err(std::io::Error::from_raw_os_error(libc::EFAULT).into());
+        }
+        let told = std::mem::take(&mut module.pending);
+        module.seen.push(Seen::Written(told.clone()));
+        Ok(told)
+    }
+
+    fn holds(&self, layer: &MemoryLayerName) -> anyhow::Result<Vec<(u64, u64)>> {
+        let module = self.0.lock().unwrap();
+        let mut module = module;
+        let holds = match module.regions.values().any(|(_, own)| own == layer) {
+            true => module.own_holds.clone(),
+            false => Vec::new(),
+        };
+        module.seen.push(Seen::Holds(holds.clone()));
+        Ok(holds)
     }
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
@@ -389,6 +652,14 @@ struct Held {
     restored: Option<Vec<u8>>,
     /// The blocks the vmm says it cannot get back.
     lost: Vec<String>,
+    /// How the vmm says its machine is built, when it says.
+    built: Option<vmm::AsBuilt>,
+    /// How many times its machine's state was saved.
+    saves: usize,
+    /// The shares its machine's processors were told to run, in order.
+    throttles: Vec<f64>,
+    /// Whether it refuses to let its machine's processors run freely again.
+    refuses_freeing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,6 +820,11 @@ struct StartsOf {
     /// built otherwise.
     unfit: std::sync::atomic::AtomicBool,
     gate: overtaken::Gate,
+    /// How many of the next calls asking a vmm that holds a machine what it
+    /// holds fail as a broken channel would, while the vmm lives on.
+    holding_fails: std::sync::atomic::AtomicUsize,
+    /// How many times any vmm was asked what it holds.
+    holdings: std::sync::atomic::AtomicUsize,
 }
 
 type Starts = Arc<StartsOf>;
@@ -573,6 +849,11 @@ impl FakeVmm {
             phase,
             boots: held.boots,
             lost: held.lost.clone(),
+            built: held
+                .built
+                .clone()
+                .or_else(|| held.prepared.as_ref().map(|(built, _)| built.clone()))
+                .map(Box::new),
             ..Default::default()
         }))
     }
@@ -600,6 +881,20 @@ impl FakeVmm {
 
 #[tonic::async_trait]
 impl Vmm for FakeVmm {
+    async fn throttle(
+        &self,
+        request: Request<vmm::ThrottleRequest>,
+    ) -> Result<Response<vmm::Busy>, Status> {
+        let share = request.into_inner().share;
+        let mut held = self.0.lock().unwrap();
+        held.throttles.push(share);
+        if share >= 1.0 && held.refuses_freeing {
+            return Err(Status::unavailable("this vmm does not answer"));
+        }
+        drop(held);
+        self.busy()
+    }
+
     async fn hold(
         &self,
         request: Request<vmm::HoldRequest>,
@@ -613,6 +908,22 @@ impl Vmm for FakeVmm {
         _: Request<vmm::HoldingRequest>,
     ) -> Result<Response<vmm::HoldingAnswer>, Status> {
         self.6.gate.pass(overtaken::Step::Holding).await;
+        self.6
+            .holdings
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.0.lock().unwrap().holding.is_some()
+            && self
+                .6
+                .holding_fails
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+        {
+            return Err(Status::unavailable("transport error"));
+        }
         let holding = match self.busy() {
             Ok(busy) => vmm::holding_answer::Holding::Busy(busy.into_inner()),
             Err(_) => vmm::holding_answer::Holding::Spare(vmm::Spare {}),
@@ -858,6 +1169,17 @@ impl Vmm for FakeVmm {
     }
 
     async fn save(&self, _: Request<vmm::SaveRequest>) -> Result<Response<vmm::Saved>, Status> {
+        {
+            let mut held = self.0.lock().unwrap();
+            held.saves += 1;
+            if held
+                .holding
+                .as_ref()
+                .is_some_and(|(machine, _)| machine.id.starts_with("prepared-lost"))
+            {
+                held.lost = vec![String::from("root")];
+            }
+        }
         if let Some((machine, _)) = &self.0.lock().unwrap().holding
             && let Some(shown) = self.8.shown.lock().unwrap().get(&machine.id)
         {
@@ -1094,6 +1416,22 @@ impl FakeProcesses {
         self.running.lock().unwrap().len()
     }
 
+    /// The shares the vmm of `machine` was told its processors run, in order.
+    fn throttles(&self, machine: &str) -> Vec<f64> {
+        self.running
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, vmm)| vmm.0.lock().unwrap())
+            .filter(|held| {
+                held.holding
+                    .as_ref()
+                    .is_some_and(|(holding, _)| holding.id == machine)
+            })
+            .flat_map(|held| held.throttles.clone())
+            .collect()
+    }
+
     fn ran(&self) -> usize {
         self.running
             .lock()
@@ -1192,6 +1530,21 @@ struct Here {
     local: Vec<wire::AnyLayer>,
     forgotten: Vec<wire::AnyLayer>,
     dropped: Vec<String>,
+    released: Vec<String>,
+    /// Volumes the storage server says are let go as they are, told to every
+    /// worker that talks to it, as a storage server tells a worker started
+    /// again what it holds.
+    released_on_connect: Vec<String>,
+    /// Volumes warmed, in order: those warmed more often than dropped are
+    /// told warm to every worker that talks to it, as a storage server tells
+    /// a worker started again.
+    warmed: Vec<String>,
+    /// The disk orders of a move, in the order given: what, and of which
+    /// volume.
+    disks: Vec<(&'static str, String)>,
+    /// The places each read on up to a point was given, as the worker that
+    /// writes the disk named them.
+    followed_with: Vec<Vec<(String, u64)>>,
     grown: Vec<(String, u64)>,
     warming_slowly: BTreeSet<String>,
     bringing_slowly: bool,
@@ -1238,6 +1591,10 @@ impl FakeStorage {
             O::Save(_) => here.saving_slowly,
             O::Drop(_) => here.dropping_slowly,
             O::Bring(_) => here.bringing_slowly,
+            O::Release(release) if release.volume.starts_with("prepared-late") => !here
+                .disks
+                .iter()
+                .any(|(what, volume)| *what == "resume" && *volume == release.volume),
             _ => false,
         }
     }
@@ -1246,6 +1603,7 @@ impl FakeStorage {
         use wire::ordered::Order as O;
         match order {
             O::Warm(warm) => {
+                self.here.lock().unwrap().warmed.push(warm.volume.clone());
                 if let Some(live) = self
                     .cluster
                     .state()
@@ -1258,9 +1616,150 @@ impl FakeStorage {
                         .unwrap()
                         .insert(warm.volume.clone(), live.0);
                 }
+                let live = self
+                    .lives
+                    .lock()
+                    .unwrap()
+                    .get(&warm.volume)
+                    .cloned()
+                    .unwrap_or_default();
                 vec![told(wire::told::Told::Warm(wire::TellWarm {
                     volume: warm.volume,
+                    live,
                 }))]
+            }
+            O::Release(release) if release.volume.starts_with("prepared-unknown") => {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: None,
+                        trace: None,
+                    }),
+                    why: String::from("an order of no kind"),
+                }))]
+            }
+            O::Release(release) if release.volume.starts_with("prepared-serving") => {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Release(release.clone())),
+                        trace: None,
+                    }),
+                    why: format!(
+                        "volume {} still takes requests: 1 of its queues run, and it is let go only once its vmm has stopped them",
+                        release.volume
+                    ),
+                }))]
+            }
+            O::Release(release) if release.volume.starts_with("prepared-unreleased") => {
+                vec![told(wire::told::Told::Failed(wire::TellFailed {
+                    order: Some(wire::Ordered {
+                        order: Some(O::Release(release.clone())),
+                        trace: None,
+                    }),
+                    why: String::from("this storage server cannot let a volume go as it is"),
+                }))]
+            }
+            O::Release(release) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .released
+                    .push(release.volume.clone());
+                let live = self
+                    .cluster
+                    .state()
+                    .volumes
+                    .get(&VolumeName::from(release.volume.as_str()))
+                    .and_then(|volume| volume.live.clone())
+                    .map(|live| live.0)
+                    .unwrap_or_default();
+                let told_where = release.volume.starts_with("prepared-told");
+                vec![told(wire::told::Told::Released(wire::TellReleased {
+                    volume: release.volume,
+                    live,
+                    end: if told_where { 9 * 4096 } else { 0 },
+                    sequence: if told_where { 7 } else { 0 },
+                    held: Vec::new(),
+                    newest_slot: told_where.then_some(1),
+                    newest_at: told_where.then_some(4096),
+                }))]
+            }
+            O::Resume(resume) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .push(("resume", resume.volume.clone()));
+                vec![told(wire::told::Told::Resumed(wire::TellResumed {
+                    volume: resume.volume,
+                }))]
+            }
+            O::GiveUp(give_up) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .push(("give up", give_up.volume.clone()));
+                vec![told(wire::told::Told::Dropped(wire::TellDropped {
+                    volume: give_up.volume,
+                }))]
+            }
+            O::Follow(follow) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .push(("follow", follow.volume.clone()));
+                vec![told(wire::told::Told::Followed(wire::TellFollowed {
+                    volume: follow.volume,
+                    at: 0,
+                    sequence: 0,
+                    ready: true,
+                }))]
+            }
+            O::FollowTo(follow) => {
+                let mut here = self.here.lock().unwrap();
+                here.disks.push(("follow to", follow.volume.clone()));
+                here.followed_with.push(
+                    follow
+                        .held
+                        .iter()
+                        .map(|segment| (segment.on.clone(), segment.at))
+                        .collect(),
+                );
+                drop(here);
+                vec![told(wire::told::Told::Followed(wire::TellFollowed {
+                    volume: follow.volume,
+                    at: follow.through,
+                    sequence: 0,
+                    ready: true,
+                }))]
+            }
+            O::TakeOver(take) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .push(("take over", take.volume.clone()));
+                let live = self
+                    .cluster
+                    .state()
+                    .volumes
+                    .get(&VolumeName::from(take.volume.as_str()))
+                    .and_then(|volume| volume.live.clone())
+                    .map(|live| live.0)
+                    .unwrap_or_default();
+                vec![told(wire::told::Told::Warm(wire::TellWarm {
+                    volume: take.volume,
+                    live,
+                }))]
+            }
+            O::Unfollow(unfollow) => {
+                self.here
+                    .lock()
+                    .unwrap()
+                    .disks
+                    .push(("unfollow", unfollow.volume));
+                Vec::new()
             }
             O::Drop(drop) => {
                 self.here.lock().unwrap().dropped.push(drop.volume.clone());
@@ -1429,6 +1928,57 @@ impl StorageLink for FakeStorage {
             .send(storage.local())
             .await
             .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        let released = storage.here.lock().unwrap().released_on_connect.clone();
+        for volume in released {
+            let live = storage
+                .cluster
+                .state()
+                .volumes
+                .get(&VolumeName::from(volume.as_str()))
+                .and_then(|found| found.live.clone())
+                .map(|live| live.0)
+                .unwrap_or_default();
+            saying
+                .send(told(wire::told::Told::Released(wire::TellReleased {
+                    volume,
+                    live,
+                    ..Default::default()
+                })))
+                .await
+                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
+        let warm: Vec<String> = {
+            let here = storage.here.lock().unwrap();
+            let mut warm: Vec<String> = here
+                .warmed
+                .iter()
+                .filter(|volume| {
+                    let warmed = here.warmed.iter().filter(|each| each == volume).count();
+                    let dropped = here.dropped.iter().filter(|each| each == volume).count();
+                    warmed > dropped
+                })
+                .cloned()
+                .collect();
+            warm.sort();
+            warm.dedup();
+            warm
+        };
+        for volume in warm {
+            let live = storage
+                .lives
+                .lock()
+                .unwrap()
+                .get(&volume)
+                .cloned()
+                .unwrap_or_default();
+            saying
+                .send(told(wire::told::Told::Warm(wire::TellWarm {
+                    volume,
+                    live,
+                })))
+                .await
+                .map_err(|_| Status::internal("the fake storage server cannot talk"))?;
+        }
         tokio::spawn(async move {
             while let Ok(Some(message)) = from_worker.message().await {
                 if let Some(wire::talk_request::FromWorker::Ordered(wire::Ordered {
@@ -1856,6 +2406,11 @@ async fn a_restarted_worker_finds_its_machines_and_spare_vmms_again() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(processes.count(), 3);
     assert_eq!(memory.0.lock().unwrap().regions.len(), 1);
+    assert_eq!(
+        processes.throttles("m"),
+        vec![1.0],
+        "a machine found again is let run freely, as a worker that stopped mid-move may have left it slowed"
+    );
 
     want(
         &local,
@@ -1976,6 +2531,14 @@ impl Cluster for Recorded {
     async fn decide(&self, change: Change) -> Result<(), String> {
         self.registered.lock().unwrap().push(change.clone());
         self.local.decide(change).await
+    }
+
+    async fn switch(
+        &self,
+        switch: crate::state::Switch,
+        by: std::time::Instant,
+    ) -> Result<u64, crate::cluster::Unswitched> {
+        self.local.switch(switch, by).await
     }
 
     async fn grant(
@@ -2685,11 +3248,18 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         &id("moved"),
         Phase::Running
     ));
-    assert!(runs_elsewhere_by_mistake(
-        &state,
-        &id("moved"),
-        Phase::Paused
-    ));
+    assert!(
+        !runs_elsewhere_by_mistake(&state, &id("moved"), Phase::Paused),
+        "a machine found paused that the state has on another worker is the still copy of a move, not a mistake"
+    );
+    assert_eq!(
+        still_elsewhere(&state, &id("moved"), &NodeName::from("worker-0")),
+        Some(NodeName::from("worker-1"))
+    );
+    assert_eq!(
+        still_elsewhere(&state, &id("stopping"), &NodeName::from("worker-0")),
+        None
+    );
     assert!(!runs_elsewhere_by_mistake(
         &state,
         &id("moved"),
@@ -2949,8 +3519,8 @@ async fn a_machine_moving_away_is_held_put_in_the_pool_handed_over_and_let_go_on
     );
     assert_eq!(
         state.volumes[&VolumeName::from("m.root")].frozen.len(),
-        2,
-        "one round froze the disk while the machine ran, and the switch froze it once more"
+        1,
+        "the rounds freeze no disk: only the switch through a point freezes it, once"
     );
     assert!(
         sockets.read().unwrap().contains_key(&MachineId::from("m")),
@@ -3742,6 +4312,231 @@ async fn a_later_stop_with_a_shorter_grace_shortens_the_wait_for_init() {
 }
 
 #[tokio::test]
+async fn every_call_of_another_worker_waiting_is_taken_up_before_the_next_pass() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-1".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let (asking, asked) = tokio::sync::mpsc::channel(16);
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(directory.path().join("link.sock"), local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: Arc::new(FakeProcesses::default()),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 0,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap()
+    .answering(asked);
+    let passes = worker.passes();
+    let mut answers = Vec::new();
+    for _ in 0..8 {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let (redirected, _) = tokio::sync::oneshot::channel();
+        asking
+            .send(crate::peers::Asking {
+                asked: crate::peers::Asked::Redirect {
+                    request: crate::proto::RedirectRequest {
+                        machine: "m".into(),
+                        ..Default::default()
+                    },
+                    redirected,
+                },
+                answer,
+                since: Instant::now(),
+            })
+            .await
+            .unwrap();
+        answers.push(answered);
+    }
+    let stop = CancellationToken::new();
+    let working = tokio::spawn(worker.work(stop.clone()));
+    for answered in answers {
+        tokio::time::timeout(Duration::from_secs(5), answered)
+            .await
+            .expect("every call is taken up")
+            .unwrap()
+            .expect("taken up by a task of its own");
+    }
+    let made = passes.load(Ordering::SeqCst);
+    assert!(
+        made <= 2,
+        "eight calls waiting are taken up together, not one a pass: {made} passes"
+    );
+    stop.cancel();
+    working.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_moving_machine_s_calls_are_taken_up_while_the_work_loop_is_busy() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-1".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(directory.path().join("link.sock"), local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: Arc::new(FakeProcesses::default()),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 0,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let (asking, asked) = tokio::sync::mpsc::channel(16);
+    let stop = CancellationToken::new();
+    let mut forwarded = worker.answer_calls(asked, stop.clone());
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let (redirected, redirect_done) = tokio::sync::oneshot::channel();
+    asking
+        .send(crate::peers::Asking {
+            asked: crate::peers::Asked::Redirect {
+                request: crate::proto::RedirectRequest {
+                    machine: "m".into(),
+                    ..Default::default()
+                },
+                redirected,
+            },
+            answer,
+            since: Instant::now(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), answered)
+        .await
+        .expect("taken up with no turn of the work loop")
+        .unwrap()
+        .expect("taken up by a task of its own");
+    tokio::time::timeout(Duration::from_secs(5), redirect_done)
+        .await
+        .expect("its task answers with no turn of the work loop")
+        .unwrap()
+        .expect_err("no machine m is coming here");
+    let (answer, _) = tokio::sync::oneshot::channel();
+    asking
+        .send(crate::peers::Asking {
+            asked: crate::peers::Asked::Forget {
+                machine: "m".into(),
+                from: "worker-0".into(),
+                attempt: None,
+            },
+            answer,
+            since: Instant::now(),
+        })
+        .await
+        .unwrap();
+    let forget = tokio::time::timeout(Duration::from_secs(5), forwarded.recv())
+        .await
+        .expect("a machine's own call goes on to the work loop")
+        .expect("forwarded");
+    assert!(matches!(forget.asked, crate::peers::Asked::Forget { .. }));
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn a_moving_machine_s_call_is_refused_once_the_worker_stops() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-1".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let (asking, asked) = tokio::sync::mpsc::channel(16);
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(directory.path().join("link.sock"), local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: Arc::new(FakeProcesses::default()),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 0,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap()
+    .answering(asked);
+    let stop = CancellationToken::new();
+    let working = tokio::spawn(worker.work(stop.clone()));
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let (ran, done) = tokio::sync::oneshot::channel();
+    let sent = asking
+        .send(crate::peers::Asking {
+            asked: crate::peers::Asked::Run {
+                machine: "m".into(),
+                sends_again: false,
+                ran,
+            },
+            answer,
+            since: Instant::now(),
+        })
+        .await
+        .is_ok();
+    if sent {
+        let answer = tokio::time::timeout(Duration::from_secs(5), answered)
+            .await
+            .expect("a call to a stopping worker is answered or dropped");
+        assert!(
+            !matches!(answer, Ok(Ok(()))),
+            "a stopping worker takes up no moving machine's run"
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), done)
+            .await
+            .is_ok_and(|ran| ran.is_err()),
+        "a run told after the stop is never served"
+    );
+}
+
+#[test]
+fn a_moved_machine_s_stillness_ends_where_it_ran_there_not_at_the_answer() {
+    assert_eq!(still_for(Duration::from_millis(162), 100_000), 62_000);
+    assert_eq!(still_for(Duration::from_millis(50), 0), 50_000);
+    assert_eq!(still_for(Duration::from_millis(5), 9_000), 0);
+}
+
+#[tokio::test]
 async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_move_is_called_off() {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
@@ -3819,6 +4614,7 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
     use crate::proto::workers_server::Workers;
     let expect = || {
         tonic::Request::new(crate::proto::ExpectRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
             built: None,
@@ -3854,14 +4650,81 @@ async fn a_worker_expects_only_a_machine_moving_to_it_and_forgets_it_when_the_mo
         "a vmm holds the machine's taps from the moment it is expected"
     );
 
+    let redirect = || {
+        tonic::Request::new(crate::proto::RedirectRequest {
+            machine: "m".into(),
+            from: "worker-0".into(),
+            connections: None,
+            left_behind_ms: 1000,
+        })
+    };
+    let told_since = |before: usize| -> Vec<String> {
+        crate::work::redirect::flips::of("m")
+            .into_iter()
+            .skip(before)
+            .filter(|said| said.starts_with("worker-1:"))
+            .collect()
+    };
+    let before = crate::work::redirect::flips::of("m").len();
+    peers
+        .redirect(redirect())
+        .await
+        .expect("its packets are taken here when it is held still");
     peers
         .forget(tonic::Request::new(crate::proto::ForgetRequest {
+            attempt: String::new(),
             machine: "m".into(),
             from: "worker-0".into(),
         }))
         .await
         .expect("a move called off is forgotten");
     assert!(processes.taps.lock().unwrap().is_empty());
+    let told = told_since(before);
+    let here = told
+        .iter()
+        .position(|said| said == "worker-1: m 10.64.0.3 here")
+        .unwrap_or_else(|| panic!("its packets come here: {told:?}"));
+    assert!(
+        told.iter()
+            .skip(here)
+            .any(|said| said == "worker-1: m 10.64.0.3 to worker-0"),
+        "the forget sends its packets back to worker-0: {told:?}"
+    );
+
+    peers
+        .expect(expect())
+        .await
+        .expect("a machine moving here again is expected again");
+    let before = crate::work::redirect::flips::of("m").len();
+    peers
+        .redirect(redirect())
+        .await
+        .expect("its packets are taken here again");
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.moving = None;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !processes.taps.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a move called off whose forget never came is forgotten once the view shows it");
+    let told = told_since(before);
+    let here = told
+        .iter()
+        .position(|said| said == "worker-1: m 10.64.0.3 here")
+        .unwrap_or_else(|| panic!("its packets came here: {told:?}"));
+    assert!(
+        told.iter()
+            .skip(here)
+            .any(|said| said == "worker-1: m 10.64.0.3 to worker-0"),
+        "forgotten by itself, the worker sends its packets back to worker-0: {told:?}"
+    );
 
     stop.cancel();
     working.await.unwrap().unwrap();
@@ -4013,8 +4876,8 @@ async fn a_paused_machine_moves_and_is_let_go_once_it_is_paused_there() {
     );
     assert_eq!(
         state.volumes[&VolumeName::from("m.root")].frozen.len(),
-        2,
-        "one round froze the disk while the machine ran, and the switch froze it once more"
+        1,
+        "the rounds freeze no disk: only the switch through a point freezes it, once"
     );
     assert!(
         sockets.read().unwrap().contains_key(&MachineId::from("m")),
@@ -4287,8 +5150,8 @@ async fn a_machine_that_writes_much_is_moved_in_rounds_until_one_leaves_little()
     );
     assert_eq!(
         state.volumes[&VolumeName::from("m.root")].frozen.len(),
-        2,
-        "a moving machine is frozen once before its rounds, which send its memory straight, and once at the switch"
+        1,
+        "the rounds freeze no disk: only the switch through a point freezes it, once"
     );
     assert!(
         sockets.read().unwrap().contains_key(&MachineId::from("m")),
@@ -4578,6 +5441,101 @@ impl Bench {
     }
 }
 
+/// A machine running here whose disk the cluster's state does not have open
+/// here is put right by this worker itself: its phase is reported again, and
+/// the disk is open here, with the machine neither stopped nor paused.
+#[tokio::test]
+async fn a_disk_of_a_machine_running_here_not_open_here_is_put_right_without_touching_the_machine()
+{
+    let bench = Bench::new().await;
+    bench.create("heal-open", "10.64.0.3").await;
+    want(&bench.local, phase_of("heal-open", Phase::Running)).await;
+    bench
+        .local
+        .change(|state| {
+            if let Some(volume) = state.volumes.get_mut(&VolumeName::from("heal-open.root")) {
+                volume.open = None;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let open = bench.local.state().volumes[&VolumeName::from("heal-open.root")]
+                .open
+                .clone();
+            if open == Some("worker-0".into()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the disk is open here again");
+    assert_eq!(
+        bench.phase("heal-open"),
+        Phase::Running,
+        "the machine runs on"
+    );
+    assert!(
+        bench
+            .processes
+            .running
+            .lock()
+            .unwrap()
+            .values()
+            .all(|(_, vmm)| vmm
+                .0
+                .lock()
+                .unwrap()
+                .holding
+                .as_ref()
+                .is_none_or(|(_, phase)| *phase == machine::Phase::Running as i32)),
+        "never paused"
+    );
+    assert_eq!(
+        waiting::reason(&MachineId::from("heal-open"), waiting::Source::Open),
+        None,
+        "nothing waits once the disk is open here"
+    );
+    bench.end().await;
+}
+
+/// A disk of a machine running here that another worker still holds is not
+/// taken from it by reporting the machine's phase again: the machine's
+/// waiting reason says which worker has it, and the disk stays as it is.
+#[tokio::test]
+async fn a_disk_another_worker_still_holds_is_not_taken_from_it_and_the_machine_says_so() {
+    let bench = Bench::new().await;
+    bench.create("heal-held", "10.64.0.5").await;
+    want(&bench.local, phase_of("heal-held", Phase::Running)).await;
+    bench
+        .local
+        .change(|state| {
+            if let Some(volume) = state.volumes.get_mut(&VolumeName::from("heal-held.root")) {
+                volume.open = None;
+                volume.held = Some("worker-9".into());
+            }
+        })
+        .unwrap();
+    let id = MachineId::from("heal-held");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !waiting::reason(&id, waiting::Source::Open)
+            .is_some_and(|why| why.contains("worker-9"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the machine says which worker still has its disk");
+    let volume = bench.local.state().volumes[&VolumeName::from("heal-held.root")].clone();
+    assert_eq!(
+        (volume.open, volume.held),
+        (None, Some("worker-9".into())),
+        "the disk is not taken from the worker that has it"
+    );
+    bench.end().await;
+}
+
 #[tokio::test]
 async fn a_start_waiting_for_its_disk_holds_up_no_other_machine_and_what_is_wanted_meanwhile_follows()
  {
@@ -4799,6 +5757,12 @@ async fn a_layer_of_memory_held_already_from_an_earlier_try_is_brought_again_who
         stopping: CancellationToken::new(),
         at: 0,
         triggered: None,
+        still: None,
+        attempt: String::new(),
+        again: 0,
+        slowed: None,
+        stalls: 0,
+        fresh: 0,
     };
     hand.bring(None, std::slice::from_ref(&layer))
         .await
@@ -5042,4 +6006,18 @@ async fn a_machine_carried_on_from_its_point_is_running_once_its_vmm_runs_it_tho
 
     bench.stop.cancel();
     bench.working.await.unwrap().unwrap();
+}
+
+/// Answers a stand-in worker's request to take a moving machine's packets as
+/// taken, and gives back every other request: for the tests of a move that
+/// look at something else.
+fn took_packets(asking: crate::peers::Asking) -> Option<crate::peers::Asking> {
+    match asking.asked {
+        crate::peers::Asked::Redirect { redirected, .. } => {
+            let _ = redirected.send(Ok(0));
+            let _ = asking.answer.send(Ok(()));
+            None
+        }
+        asked => Some(crate::peers::Asking { asked, ..asking }),
+    }
 }

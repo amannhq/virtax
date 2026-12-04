@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tokio::runtime::Handle;
 use tonic::Code;
@@ -10,11 +11,16 @@ use virtax_program::telemetry::grpc::{GrpcClientService, always_traced, traced_c
 use virtax_storage::storage_client::StorageClient;
 use virtax_storage::{AttachRequest, DetachRequest};
 
+/// The longest a vmm waits for the storage server to answer that it let a
+/// volume go: past it the vmm goes on, and its end closes the volume's link.
+pub const DETACH_BOUND: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 pub struct Storage {
     client: StorageClient<GrpcClientService<Channel>>,
     vhost: PathBuf,
     runtime: Handle,
+    detach_bound: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +42,9 @@ pub struct Lease {
     storage: Storage,
     volume: VolumeName,
     socket: PathBuf,
+    /// The number the storage server answered this attachment with, which its
+    /// detach names; 0 from a storage server of the build before.
+    attachment: u64,
 }
 
 impl Lease {
@@ -84,7 +93,15 @@ impl Storage {
             client,
             vhost,
             runtime,
+            detach_bound: DETACH_BOUND,
         }
+    }
+
+    /// The same storage server, waited on at most `bound` for a detach.
+    #[must_use]
+    pub fn with_detach_bound(mut self, bound: Duration) -> Self {
+        self.detach_bound = bound;
+        self
     }
 
     pub fn attach(&self, volume: &VolumeName, block: &BlockName) -> Result<Lease, Refused> {
@@ -94,12 +111,14 @@ impl Storage {
             r#as: block.to_string(),
         };
         match wait(&self.runtime, client.attach(request)) {
-            Ok(_) => {
-                tracing::debug!(%volume, "attached");
+            Ok(answer) => {
+                let attachment = answer.into_inner().attachment;
+                tracing::debug!(%volume, attachment, "attached");
                 Ok(Lease {
                     storage: self.clone(),
                     volume: volume.clone(),
                     socket: socket(&self.vhost, volume),
+                    attachment,
                 })
             }
             Err(status) => Err(match status.code() {
@@ -127,11 +146,24 @@ impl Drop for Lease {
         let mut client = self.storage.client.clone();
         let request = DetachRequest {
             volume: self.volume.to_string(),
+            attachment: self.attachment,
         };
-        match wait(&self.storage.runtime, client.detach(request)) {
-            Ok(_) => tracing::debug!(volume = %self.volume, "detached"),
-            Err(status) => {
+        let bound = self.storage.detach_bound;
+        let answered = wait(&self.storage.runtime, async move {
+            tokio::time::timeout(bound, client.detach(request)).await
+        });
+        match answered {
+            Ok(Ok(answer)) if answer.get_ref().superseded => {
+                tracing::info!(volume = %self.volume, attachment = self.attachment, "the storage server had given the volume a later attachment: this one let nothing go");
+            }
+            Ok(Ok(_)) => {
+                tracing::debug!(volume = %self.volume, attachment = self.attachment, "detached")
+            }
+            Ok(Err(status)) => {
                 tracing::warn!(volume = %self.volume, %status, "cannot detach");
+            }
+            Err(_) => {
+                tracing::warn!(volume = %self.volume, bound_ms = bound.as_millis(), "the storage server did not answer the detach in time; the vmm goes on, and its end closes the volume's link");
             }
         }
     }
@@ -140,6 +172,134 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A storage server that takes the attach and then a detach it never answers.
+    struct Hung;
+
+    #[tonic::async_trait]
+    impl virtax_storage::storage_server::Storage for Hung {
+        async fn attach(
+            &self,
+            request: tonic::Request<AttachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::AttachAnswer>, tonic::Status> {
+            Ok(tonic::Response::new(virtax_storage::AttachAnswer {
+                attached: request.into_inner().volume,
+                attachment: 1,
+            }))
+        }
+
+        async fn detach(
+            &self,
+            _request: tonic::Request<DetachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::DetachAnswer>, tonic::Status> {
+            std::future::pending().await
+        }
+    }
+
+    /// A storage server that numbers the attachment 42 and keeps what each
+    /// detach named, answering it superseded.
+    #[derive(Default, Clone)]
+    struct Numbering {
+        named: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+
+    #[tonic::async_trait]
+    impl virtax_storage::storage_server::Storage for Numbering {
+        async fn attach(
+            &self,
+            request: tonic::Request<AttachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::AttachAnswer>, tonic::Status> {
+            Ok(tonic::Response::new(virtax_storage::AttachAnswer {
+                attached: request.into_inner().volume,
+                attachment: 42,
+            }))
+        }
+
+        async fn detach(
+            &self,
+            request: tonic::Request<DetachRequest>,
+        ) -> Result<tonic::Response<virtax_storage::DetachAnswer>, tonic::Status> {
+            let request = request.into_inner();
+            self.named
+                .lock()
+                .expect("not poisoned")
+                .push(request.attachment);
+            Ok(tonic::Response::new(virtax_storage::DetachAnswer {
+                detached: request.volume,
+                superseded: true,
+            }))
+        }
+    }
+
+    #[test]
+    fn a_lease_lets_go_of_the_attachment_it_was_answered_and_takes_superseded_as_done() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let directory = tempfile::tempdir().expect("a directory");
+        let blocks = directory.path().join("blocks.sock");
+        let stop = tokio_util::sync::CancellationToken::new();
+        let server = Numbering::default();
+        runtime.block_on(async {
+            let router = tonic::transport::Server::builder().add_service(
+                virtax_storage::storage_server::StorageServer::new(server.clone()),
+            );
+            let (at, stopping) = (blocks.clone(), stop.clone());
+            tokio::spawn(async move { virtax_program::serve_unix(router, &at, stopping).await });
+            while !blocks.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let storage = Storage::new(&blocks, runtime.handle().clone());
+        let lease = storage
+            .attach(&VolumeName::from("v"), &BlockName::from("b"))
+            .expect("attached");
+        drop(lease);
+        assert_eq!(*server.named.lock().expect("not poisoned"), vec![42]);
+        stop.cancel();
+    }
+
+    #[test]
+    fn a_lease_whose_detach_the_storage_server_never_answers_is_let_go_within_the_bound() {
+        let (done, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let directory = tempfile::tempdir().expect("a directory");
+            let blocks = directory.path().join("blocks.sock");
+            let stop = tokio_util::sync::CancellationToken::new();
+            runtime.block_on(async {
+                let router = tonic::transport::Server::builder()
+                    .add_service(virtax_storage::storage_server::StorageServer::new(Hung));
+                let (at, stopping) = (blocks.clone(), stop.clone());
+                tokio::spawn(
+                    async move { virtax_program::serve_unix(router, &at, stopping).await },
+                );
+                while !blocks.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            let storage = Storage::new(&blocks, runtime.handle().clone())
+                .with_detach_bound(Duration::from_millis(500));
+            let lease = storage
+                .attach(&VolumeName::from("v"), &BlockName::from("b"))
+                .expect("attached");
+            let began = std::time::Instant::now();
+            drop(lease);
+            let _ = done.send(began.elapsed());
+            stop.cancel();
+        });
+        let took = said
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the lease was let go: the vmm waited for good on a detach never answered");
+        assert!(
+            took < Duration::from_secs(3),
+            "letting the lease go took {took:?}"
+        );
+    }
 
     #[test]
     fn a_volume_is_served_on_a_socket_named_after_the_hash_of_its_name() {

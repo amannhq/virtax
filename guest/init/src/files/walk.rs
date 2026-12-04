@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 
+use nix::NixPath;
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2, readlinkat};
 use nix::sys::stat::{FileStat, fstat};
@@ -101,13 +102,32 @@ pub(crate) fn joined<T: AsRef<[u8]>>(parts: &[T]) -> Vec<u8> {
 }
 
 pub(crate) fn open(root: BorrowedFd<'_>, absolute: &[u8], flags: OFlag) -> nix::Result<OwnedFd> {
-    openat2(
-        root,
-        absolute,
-        OpenHow::new()
+    in_root(root, absolute, flags)
+}
+
+/// How many times a lookup the kernel gave up is asked again. Inside a root,
+/// openat2 gives up with EAGAIN when a rename or a mount happens anywhere on
+/// the system while it walks a `..`, and the caller is to ask again.
+const LOOKUPS: usize = 1000;
+
+/// Opens `path` with `flags` as if `root` were `/`: no `..` and no symlink
+/// leads out of it. A lookup given up because the system renamed something
+/// meanwhile is asked again, so it never reads as a failed disk.
+pub(crate) fn in_root<P: ?Sized + NixPath>(
+    root: impl AsFd,
+    path: &P,
+    flags: OFlag,
+) -> nix::Result<OwnedFd> {
+    let mut asked = 0;
+    loop {
+        let how = OpenHow::new()
             .flags(flags | OFlag::O_CLOEXEC)
-            .resolve(ResolveFlag::RESOLVE_IN_ROOT | ResolveFlag::RESOLVE_NO_MAGICLINKS),
-    )
+            .resolve(ResolveFlag::RESOLVE_IN_ROOT | ResolveFlag::RESOLVE_NO_MAGICLINKS);
+        match openat2(root.as_fd(), path, how) {
+            Err(Errno::EAGAIN) if asked < LOOKUPS => asked += 1,
+            opened => return opened,
+        }
+    }
 }
 
 pub(crate) fn resolve(root: BorrowedFd<'_>, absolute: &[u8]) -> nix::Result<Vec<Vec<u8>>> {

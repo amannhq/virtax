@@ -22,13 +22,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use cluster::{
-    AnyLayer, Asking, Chain, Cluster, DiskUsage, LayerName, LocalLayer, MemoryLayerName,
+    AnyLayer, Asking, Chain, Cluster, DiskUsage, LayerName, LiveLeft, LocalLayer, MemoryLayerName,
     NoSuchLayer, NoSuchPoint, NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile,
     Segment, Told, Use, Volume, VolumeName,
 };
 pub use disk::{Chunks, Disk};
-pub use engine::{Engine, InUse, Refused};
+pub use engine::{Engine, Followed, InUse, Refused, Released, Tail};
 pub use import::Imported;
+pub use layer::NewestCheckpoint;
 pub use layer::{LOG_BOUND_PERCENT, LogStats};
 pub use place::{Readability, readability};
 pub use pool::{FilePool, PoolFailure, PoolIo, ReadDone, WriteDone};
@@ -52,6 +53,12 @@ pub struct EngineConfig {
     /// out at once; [`PIECES`] on a worker.
     pub pieces: usize,
 }
+
+/// A lock of this storage server that a panic left poisoned: what it holds
+/// may be half changed, and is not answered from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the {0} of this storage server were left half changed by a panic")]
+pub struct Poisoned(pub &'static str);
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {

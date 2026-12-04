@@ -5,11 +5,57 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use virtax_cluster::Usage;
 
-#[cfg(test)]
-use crate::names::MachineId;
-use crate::names::NodeName;
+use crate::names::{MachineId, NodeName};
 use crate::reported::{self, Reporting};
-use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch};
+use crate::state::{AnyLayer, Change, Placed, Refused, State, Stretch, Switch};
+
+/// What a wait needs to know of a layer of memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryFacts {
+    pub whole: bool,
+    pub here: std::collections::BTreeSet<NodeName>,
+}
+
+/// What a wait needs to know of a point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointFacts {
+    pub taken: bool,
+    pub kept_in_pool: bool,
+}
+
+/// Why a switch did not happen: the machine is still the worker's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unswitched {
+    /// It was never proposed.
+    NotProposed(String),
+    /// The cluster refused it, or refused it when it was proposed again.
+    Refused(String),
+}
+
+/// Where the cluster has a machine, as a change about it was answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Placement {
+    /// In the cluster: the worker it is on, and the one it moves to.
+    On {
+        on: Option<NodeName>,
+        moving: Option<NodeName>,
+    },
+    /// No longer in the cluster.
+    Gone,
+}
+
+impl Placement {
+    /// Where `state` has `machine`.
+    pub fn in_state(state: &State, machine: &MachineId) -> Self {
+        match state.machines.get(machine) {
+            Some(found) => Self::On {
+                on: found.on.clone(),
+                moving: found.moving.clone(),
+            },
+            None => Self::Gone,
+        }
+    }
+}
 
 pub trait Cluster: Send + Sync + 'static {
     fn node(&self) -> &NodeName;
@@ -42,6 +88,36 @@ pub trait Cluster: Send + Sync + 'static {
         (0, 0)
     }
 
+    /// What this node's view says of the layer of memory `layer`, when it
+    /// knows it: answered without making a view where it can be.
+    fn memory_layer(&self, layer: &crate::names::MemoryLayerName) -> Option<MemoryFacts> {
+        self.state().memory.get(layer).map(|found| MemoryFacts {
+            whole: found.whole,
+            here: found.here.clone(),
+        })
+    }
+
+    /// What this node's view says of the point `point`, when it knows it:
+    /// answered without making a view where it can be.
+    fn point_facts(&self, point: &crate::names::PointId) -> Option<PointFacts> {
+        self.state().points.get(point).map(|found| PointFacts {
+            taken: found.taken.is_some(),
+            kept_in_pool: found.kept_in_pool,
+        })
+    }
+
+    /// Where this node's view has the machine `id`, and in what phase:
+    /// answered without making a view where it can be.
+    fn placed_where(
+        &self,
+        id: &crate::names::MachineId,
+    ) -> Option<(Option<NodeName>, crate::state::Phase)> {
+        self.state()
+            .machines
+            .get(id)
+            .map(|machine| (machine.on.clone(), machine.phase))
+    }
+
     fn changes(&self) -> watch::Receiver<u64>;
 
     fn position(&self) -> u64;
@@ -56,6 +132,53 @@ pub trait Cluster: Send + Sync + 'static {
     fn register(&self, change: Change);
 
     fn decide(&self, change: Change) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Why this worker is held up: its build cannot apply what the cluster
+    /// agreed, so its view stays where it was and nothing may be decided
+    /// from it. None while it follows the cluster.
+    fn held(&self) -> Option<String> {
+        None
+    }
+
+    /// Decides `change`, which is about `machine`, and says where the cluster
+    /// has the machine once it is decided: from the change's own answer
+    /// where the cluster gave one, else from this worker's view, and not at
+    /// all while this worker is held and the cluster gave none. A change the
+    /// cluster agreed while this worker is held is decided.
+    fn decide_placing(
+        &self,
+        change: Change,
+        machine: &MachineId,
+    ) -> impl Future<Output = (Result<(), String>, Option<Placement>)> + Send {
+        let machine = machine.clone();
+        async move {
+            let decided = self.decide(change).await;
+            let placement = match self.held() {
+                Some(_) => None,
+                None => Some(Placement::in_state(&self.state(), &machine)),
+            };
+            (decided, placement)
+        }
+    }
+
+    /// Proposes the switch of a moving machine, as one change on its own
+    /// lane, once every report this worker made before it is decided; no
+    /// later report is proposed until it is decided. When those reports are
+    /// not decided by `by`, the switch is not proposed. Once proposed, it is
+    /// answered only with the cluster's outcome. Answers the position of the
+    /// agreed change.
+    fn switch(
+        &self,
+        switch: Switch,
+        _by: std::time::Instant,
+    ) -> impl Future<Output = Result<u64, Unswitched>> + Send {
+        async move {
+            Err(Unswitched::NotProposed(format!(
+                "machine {} cannot be switched to {} here",
+                switch.machine, switch.to
+            )))
+        }
+    }
 
     fn grant(&self, layer: &AnyLayer) -> impl Future<Output = Result<Placed, Refused>> + Send;
 
@@ -139,6 +262,10 @@ pub struct Local {
     usage: Mutex<Option<Usage>>,
     #[cfg(test)]
     stayed: Mutex<Vec<(MachineId, String)>>,
+    #[cfg(test)]
+    registered: Mutex<Vec<Change>>,
+    #[cfg(test)]
+    held: Mutex<Option<String>>,
 }
 
 impl Local {
@@ -160,7 +287,27 @@ impl Local {
             usage: Mutex::new(None),
             #[cfg(test)]
             stayed: Mutex::default(),
+            #[cfg(test)]
+            registered: Mutex::default(),
+            #[cfg(test)]
+            held: Mutex::default(),
         })
+    }
+
+    /// Holds this worker up for `why`, or lets it follow again.
+    #[cfg(test)]
+    pub fn hold(&self, why: Option<&str>) {
+        *self.held.lock().expect("the hold is not poisoned") = why.map(str::to_owned);
+        self.changed.send_modify(|generation| *generation += 1);
+    }
+
+    /// Every change registered here, in order.
+    #[cfg(test)]
+    pub fn registered(&self) -> Vec<Change> {
+        self.registered
+            .lock()
+            .expect("the changes are not poisoned")
+            .clone()
     }
 
     /// Why each move or hibernation reported called off was, in order.
@@ -188,6 +335,8 @@ impl Local {
             changed: Arc::clone(&self.changed),
             usage: Mutex::new(None),
             stayed: Mutex::default(),
+            registered: Mutex::default(),
+            held: Mutex::default(),
         }
     }
 
@@ -246,6 +395,11 @@ impl Cluster for Local {
         )
     }
 
+    #[cfg(test)]
+    fn held(&self) -> Option<String> {
+        self.held.lock().expect("the hold is not poisoned").clone()
+    }
+
     fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }
@@ -256,6 +410,11 @@ impl Cluster for Local {
 
     fn register(&self, change: Change) {
         proposing(&reported::reporting(&change));
+        #[cfg(test)]
+        self.registered
+            .lock()
+            .expect("the changes are not poisoned")
+            .push(change.clone());
         #[cfg(test)]
         if let Change::Stayed { machine, why, .. } = &change {
             self.stayed
@@ -278,6 +437,31 @@ impl Cluster for Local {
             Ok(Ok(())) => Ok(()),
             Ok(Err(refused)) => Err(refused.to_string()),
             Err(error) => Err(format!("cannot keep the state: {error:#}")),
+        }
+    }
+
+    async fn decide_placing(
+        &self,
+        change: Change,
+        machine: &MachineId,
+    ) -> (Result<(), String>, Option<Placement>) {
+        proposing(&reported::reporting(&change));
+        let decided = match self.change(|state| state.apply(&change)) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(refused)) => Err(refused.to_string()),
+            Err(error) => Err(format!("cannot keep the state: {error:#}")),
+        };
+        let state = self.state.lock().expect("the state is not poisoned");
+        (decided, Some(Placement::in_state(&state, machine)))
+    }
+
+    async fn switch(&self, switch: Switch, _by: std::time::Instant) -> Result<u64, Unswitched> {
+        match self.change(|state| state.switch(&switch)) {
+            Ok(Ok(())) => Ok(self.position()),
+            Ok(Err(refused)) => Err(Unswitched::Refused(refused.to_string())),
+            Err(error) => Err(Unswitched::NotProposed(format!(
+                "cannot keep the state: {error:#}"
+            ))),
         }
     }
 

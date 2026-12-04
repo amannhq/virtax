@@ -13,6 +13,39 @@ service Nodes {
   rpc Here(HereRequest) returns (HereAnswer);
   rpc Keys(KeysRequest) returns (KeysAnswer);
   rpc Compact(CompactRequest) returns (CompactAnswer);
+  // The volumes of one disk, those whose chain has one layer, or every
+  // volume when neither is given, as this node's agreed state has them:
+  // read only, for the operator.
+  rpc Volumes(VolumesRequest) returns (VolumesAnswer);
+}
+
+message VolumesRequest {
+  oneof of {
+    string disk = 1;
+    string layer = 2;
+  }
+}
+
+message VolumesAnswer {
+  repeated VolumeLook volumes = 1;
+}
+
+message VolumeLook {
+  string name = 1;
+  // The worker that has the volume open, and the one that still has it
+  // until it says it let it go.
+  optional string open = 2;
+  optional string held = 3;
+  // Its chain from the bottom up, the live layer last.
+  repeated LayerLook chain = 4;
+}
+
+message LayerLook {
+  string layer = 1;
+  bool live = 2;
+  bool whole = 3;
+  // Segments of the pool granted to the layer.
+  uint32 segments = 4;
 }
 
 message ProposeRequest {
@@ -58,6 +91,7 @@ message UsageRequest {
   Usage usage = 2;
   string build = 3;
   optional string held = 4;
+  Applies applies = 5;
 }
 
 message UsageAnswer {}
@@ -67,6 +101,7 @@ message HereRequest {
   IngressConfig config = 2;
   string build = 3;
   optional string held = 4;
+  Applies applies = 5;
 }
 
 message HereAnswer {}

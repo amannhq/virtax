@@ -88,6 +88,7 @@ async fn tells_the_control_nodes_what_its_configuration_says() {
                 }),
             }),
             build: virtax_cluster::BUILD.to_owned(),
+            applies: Some(virtax_cluster::APPLIES),
             ..Default::default()
         }
     );

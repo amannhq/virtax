@@ -18,8 +18,10 @@ fi
 
 cd "$repository"
 export VIRTAX_KERNEL_HEADERS=$tree/linux
-test=$(cargo test --package virtax-host-module --test memory --no-run --message-format=json |
-    grep -o '"executable":"[^"]*/memory-[^"]*"' | cut -d'"' -f4)
+# VIRTAX_TRY_TEST runs another test binary in place of the module's suite,
+# such as the worker's, for its tests that need the module loaded.
+test=${VIRTAX_TRY_TEST:-$(cargo test --package virtax-host-module --test memory --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/memory-[^"]*"' | cut -d'"' -f4)}
 release=$(cat "$tree/linux/include/config/kernel.release")
 module=${VIRTAX_TRY_MODULE:-}
 for built in $(test -n "$module" || ls -t target/debug/build/virtax-host-module/*/out/module/virtax_host.ko); do
@@ -37,6 +39,8 @@ tar -xzf "$cache/alpine.tar.gz" -C "$initramfs"
 cp "$module" "$initramfs/virtax_host.ko"
 cp "$test" "$initramfs/memory-test"
 echo "${VIRTAX_TRY_FILTER:-}" >"$initramfs/filter"
+echo "${VIRTAX_TRY_ROUNDS:-1}" >"$initramfs/rounds"
+echo "${VIRTAX_TRY_STALL_SECONDS:-600}" >"$initramfs/stall"
 echo "VIRTAX_TRY_PAGES=${VIRTAX_TRY_PAGES:-} VIRTAX_TRY_THREADS=${VIRTAX_TRY_THREADS:-} VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-} VIRTAX_TRY_FREEZE_SECONDS=${VIRTAX_TRY_FREEZE_SECONDS:-}" >"$initramfs/environment"
 for library in $(ldd "$test" | grep -o '/[^ ]*'); do
     mkdir -p "$initramfs$(dirname "$library")"
@@ -49,10 +53,48 @@ mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 mount -t tmpfs tmp /tmp
 mount -t debugfs debug /sys/kernel/debug 2>/dev/null
+echo 20 >/proc/sys/kernel/hung_task_timeout_secs 2>/dev/null
+mkdir -p /disk && mount -t ext4 /dev/vda /disk && echo "virtax-try: a disk for put-away files at /disk"
 echo "virtax-try: running $(uname -r)"
 insmod /virtax_host.ko && echo "virtax-try: loaded: $(grep virtax /proc/modules)"
 ls -l /dev/virtax-*
-env $(cat /environment) VIRTAX_TRY_QUIET=1 VIRTAX_TRY_DIR=/tmp /memory-test --ignored --nocapture --test-threads 1 $(cat /filter) && echo "virtax-try: the test passed"
+stalled() {
+    echo "virtax-try: round $1 has run for $2 s: the kernel stack of every thread of the test, of virtax-away and of every task in D state follows"
+    for process in /proc/[0-9]*; do
+        case "$(cat "$process/comm" 2>/dev/null)" in memory-test|virtax*) every=1 ;; *) every="" ;; esac
+        for task in "$process"/task/[0-9]*; do
+            [ -n "$every" ] || [ "$(cut -d' ' -f3 "$task/stat" 2>/dev/null)" = D ] || continue
+            echo "--- $task $(cat "$task/comm" 2>/dev/null) $(cut -d' ' -f3 "$task/stat" 2>/dev/null) $(cat "$task/wchan" 2>/dev/null) syscall: $(cat "$task/syscall" 2>/dev/null)"
+            cat "$task/stack" 2>/dev/null
+        done
+    done
+    echo 7 >/proc/sys/kernel/printk
+    echo l >/proc/sysrq-trigger
+    echo w >/proc/sysrq-trigger
+}
+rounds=$(cat /rounds)
+round=1
+passed=0
+while [ "$round" -le "$rounds" ]; do
+    env $(cat /environment) VIRTAX_TRY_QUIET=1 VIRTAX_TRY_DIR=/tmp VIRTAX_TRY_AWAY_DIR=/disk /memory-test --ignored --nocapture --test-threads 1 $(cat /filter) &
+    test=$!
+    waited=0
+    while kill -0 "$test" 2>/dev/null; do
+        sleep 1
+        waited=$((waited + 1))
+        if [ "$waited" -ge "$(cat /stall)" ] && [ $(((waited - $(cat /stall)) % 60)) -eq 0 ] && [ "$waited" -le $(($(cat /stall) + 120)) ]; then
+            stalled "$round" "$waited"
+        fi
+    done
+    if wait "$test"; then
+        passed=$((passed + 1))
+        echo "virtax-try: round $round of $rounds passed in $waited s"
+    else
+        echo "virtax-try: round $round of $rounds failed after $waited s"
+    fi
+    round=$((round + 1))
+done
+[ "$passed" -eq "$rounds" ] && echo "virtax-try: the test passed"
 rmmod virtax_host && echo "virtax-try: unloaded"
 if [ -e /sys/kernel/debug/kmemleak ]; then
     echo scan >/sys/kernel/debug/kmemleak
@@ -67,10 +109,16 @@ INIT
 chmod 755 "$initramfs/init"
 (cd "$initramfs" && find . | cpio --quiet -o -H newc | gzip -1) >"$cache/module-initramfs.gz"
 
+disk=$cache/away-disk.img
+rm -f "$disk"
+truncate -s "${VIRTAX_TRY_DISK_MIB:-4096}M" "$disk"
+/sbin/mkfs.ext4 -q -F "$disk"
+
 as_root=""
 [ -w /dev/kvm ] || as_root=sudo
 $as_root qemu-system-x86_64 -enable-kvm -cpu host -smp "${VIRTAX_TRY_CPUS:-4}" -m "${VIRTAX_TRY_MEMORY:-3072}" -nographic -no-reboot \
     -kernel "$tree/vmlinuz" -initrd "$cache/module-initramfs.gz" \
+    -drive "file=$disk,if=virtio,format=raw,cache=none,aio=native" \
     -append "console=ttyS0 rdinit=/init panic=-1 quiet" | tee "$cache/module-vm.log"
 grep -q "virtax-try: the test passed" "$cache/module-vm.log"
 grep -q "virtax-try: unloaded" "$cache/module-vm.log"

@@ -21,6 +21,40 @@ service Workers {
   // How far a moving machine's disk is in the pool, as the worker it runs on
   // pushed it, so that this worker follows the disk's live layer ahead.
   rpc Pushed(PushedRequest) returns (PushedAnswer);
+  // A moving machine is held still on the worker it runs on: its packets come
+  // to this worker from now on and wait on the taps held for it, and its
+  // connections are carried here.
+  rpc Redirect(RedirectRequest) returns (RedirectAnswer);
+  // The connections of a machine moving here, carried while it still runs
+  // where it is, ahead of its hold, and once more after it runs here: what
+  // this worker's packet programs need to know of them, with nothing pointed.
+  rpc Carry(CarryRequest) returns (CarryAnswer);
+}
+
+message RedirectRequest {
+  string machine = 1;
+  string from = 2;
+  optional Connections connections = 3;
+  uint64 left_behind_ms = 4;
+}
+
+message CarryRequest {
+  string machine = 1;
+  string from = 2;
+  Connections connections = 3;
+  uint64 left_behind_ms = 4;
+  // The machine's net addresses.
+  repeated string addresses = 5;
+}
+
+message CarryAnswer {
+  string machine = 1;
+  uint64 carried_us = 2;
+}
+
+message RedirectAnswer {
+  string machine = 1;
+  uint64 redirected_us = 2;
 }
 
 message ExpectRequest {
@@ -30,10 +64,30 @@ message ExpectRequest {
   // the vmm kept for it here is prepared as. Without it the machine is taken
   // and started at the carry-on, as before.
   virtax.vmm.AsBuilt built = 3;
+  // Which attempt of the move this is: a worker expecting the machine from
+  // the same worker under another attempt gives up what it made for that one
+  // and starts over. Empty from a worker that does not say.
+  string attempt = 4;
 }
 
 message ExpectAnswer {
   string expecting = 1;
+  // This worker takes chunks that carry several runs of pages (`runs` in
+  // PageChunk and LastChunk). A worker that does not say so is sent one run
+  // a chunk, as before.
+  bool runs = 2;
+  // This worker takes the last of a machine over several calls at once
+  // (`part` and `parts` in LastChunk). A worker that does not say so is sent
+  // it on one call, as before.
+  bool parts = 3;
+}
+
+// One run of a chunk that carries several: `len` bytes from `at`, which are
+// all zeros and only named, or the next `len` bytes of the chunk's data.
+message Run {
+  uint64 at = 1;
+  uint64 len = 2;
+  bool zeros = 3;
 }
 
 enum Transport {
@@ -86,6 +140,9 @@ message BringAnswer {
 message ForgetRequest {
   string machine = 1;
   string from = 2;
+  // The attempt called off: a worker expecting the machine under another
+  // attempt keeps it. Empty: whatever attempt it expects it under.
+  string attempt = 3;
 }
 
 message ForgetAnswer {
@@ -111,6 +168,19 @@ message PageChunk {
   // round 0 sends, one per region of the machine's memory, joined by commas,
   // which the pages kept on the worker the machine moves to stand for.
   string over = 6;
+  // Instead of `at` and `zeros`, several runs, to a worker that said it
+  // takes them: `data` holds the bytes of each run that is not zeros, one
+  // after the other.
+  repeated Run runs = 7;
+  // In the first chunk of a call: the attempt of the move it belongs to, as
+  // the expect named it. The worker the machine moves to lays a call's
+  // chunks only while that attempt is the one it expects.
+  string attempt = 8;
+  // In the first chunk of a call: how many times the move's rounds were sent
+  // again on a fresh connection after one stalled. The worker the machine
+  // moves to lays no chunk of a call that names fewer once one naming more
+  // has begun.
+  uint32 again = 9;
 }
 
 message PagesHeld {
@@ -118,6 +188,15 @@ message PagesHeld {
   uint32 round = 2;
   // The bytes this call carried, zeros named included.
   uint64 bytes = 3;
+  // Whether a vmm is built ahead for the machine here, as the worker it
+  // moves from said it is built: then its state is all it still lacks, and
+  // the move may switch without a point.
+  bool prepared = 4;
+  // How long this call waited for its next chunk, and how long it spent
+  // laying chunks into the machine's memory, in microseconds: one after the
+  // other, so their sum is about the call's time here.
+  uint64 waited_us = 5;
+  uint64 laid_us = 6;
 }
 
 // The last of a moving machine: its state in the first chunk, then the pages
@@ -128,6 +207,17 @@ message LastChunk {
   uint64 at = 3;
   bytes data = 4;
   uint64 zeros = 5;
+  // As in PageChunk.
+  repeated Run runs = 6;
+  // In the first chunk of each call, to a worker that takes parts: which of
+  // the `parts` calls carrying the last this one is. Part 0 carries the
+  // state; the last is ready once every part is laid.
+  uint32 part = 7;
+  uint32 parts = 8;
+  // As in PageChunk.
+  string attempt = 9;
+  // As in a PageChunk: the times the rounds were sent again before it.
+  uint32 again = 10;
 }
 
 message LastReady {
@@ -141,12 +231,19 @@ message RunRequest {
   string machine = 1;
   // The position of the agreed change in the cluster's log.
   uint64 at = 2;
+  // The worker the machine moved from sends it again when told that what was
+  // sent of it is no longer here. Only to such a worker is that told (as
+  // NOT_FOUND); any other is refused as not run yet, as before.
+  bool sends_again = 3;
 }
 
 message RunAnswer {
   string machine = 1;
   // From the call to the machine running, in microseconds.
   uint64 ran_us = 2;
+  // How long the machine had been running when this was answered, in
+  // microseconds: none when this worker does not know when it began.
+  optional uint64 ran_ago_us = 3;
 }
 
 message PushedRequest {
@@ -154,8 +251,43 @@ message PushedRequest {
   string volume = 2;
   // The end of the disk's live layer log that is in the pool.
   uint64 through = 3;
+  // The position in the cluster's log the worker telling it had reached:
+  // every place of the layer up to `through` was granted by then, and this
+  // worker reads on once its own view has come that far.
+  uint64 at = 4;
+  // Only once the volume is released for the switch: where the live layer
+  // was let go, `through` being its end. This worker reads up to there, and
+  // answers only once it has exactly that, then opens the volume from there
+  // when told to run the machine.
+  optional DiskLeft left = 5;
+}
+
+message DiskLeft {
+  string live = 1;
+  // The sequence of the next batch of the log after its end.
+  uint64 sequence = 2;
+  // The slot and log position of the checkpoint the worker it leaves last
+  // wrote whole.
+  optional uint32 newest_slot = 3;
+  optional uint64 newest_at = 4;
+  // Every place of the pool the live layer's log holds, as the worker it
+  // leaves let it go: the follower here reads them before its view of the
+  // cluster has their grants. A worker that does not know this field
+  // follows as before, from its view alone.
+  repeated HeldPlace held = 5;
+}
+
+message HeldPlace {
+  string pool = 1;
+  uint64 at = 2;
 }
 
 message PushedAnswer {
   string volume = 1;
+  // Where this worker has read the live layer's log up to.
+  uint64 followed = 2;
+  // Every frozen layer of the volume is open here.
+  bool ready = 3;
+  // The sequence of the next batch after `followed`.
+  uint64 sequence = 4;
 }

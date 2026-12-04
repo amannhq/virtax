@@ -54,6 +54,7 @@ type Device = Vhost<Arc<GuestMemoryMmap>>;
 pub struct Net {
     mac: Mac,
     largest: u16,
+    tap: String,
     taps: Queues,
     pairs: Vec<Pair>,
     idle: Vec<Device>,
@@ -65,6 +66,7 @@ impl Net {
         Ok(Self {
             mac,
             largest,
+            tap: tap.to_owned(),
             taps: Queues::open(tap, pairs.max(1))?,
             pairs: Vec::new(),
             idle: Vec::new(),
@@ -279,6 +281,12 @@ impl Backend for Net {
 impl Drop for Net {
     fn drop(&mut self) {
         self.reset();
+        let unread = self.taps.unread();
+        let dropped =
+            std::fs::read_to_string(format!("/sys/class/net/{}/statistics/tx_dropped", self.tap))
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok());
+        tracing::info!(tap = %self.tap, unread, ?dropped, "the frames left unread on the tap as the vmm lets it go, and those it dropped");
     }
 }
 

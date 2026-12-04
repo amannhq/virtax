@@ -315,18 +315,63 @@ impl Root {
     }
 
     pub fn save(&mut self) -> anyhow::Result<Vec<saved::Device>> {
-        self.functions
+        self.save_timed(&mut Vec::new())
+    }
+
+    /// Saves every device, quieting it first, and adds what each took to
+    /// `steps`, under the device's name.
+    pub fn save_timed(
+        &mut self,
+        steps: &mut Vec<(String, u128)>,
+    ) -> anyhow::Result<Vec<saved::Device>> {
+        let started = std::time::Instant::now();
+        let quiesced: Vec<(String, anyhow::Result<()>, u128)> = std::thread::scope(|scope| {
+            let quiescing: Vec<_> = self
+                .functions()
+                .map(|function| {
+                    scope.spawn(move || {
+                        let started = std::time::Instant::now();
+                        let quiet = function.quiesce();
+                        (
+                            function.label().name.clone(),
+                            quiet,
+                            started.elapsed().as_micros(),
+                        )
+                    })
+                })
+                .collect();
+            quiescing
+                .into_iter()
+                .map(|quiescing| {
+                    quiescing.join().unwrap_or_else(|_| {
+                        (
+                            String::from("device"),
+                            Err(anyhow::anyhow!("quieting a device panicked")),
+                            0,
+                        )
+                    })
+                })
+                .collect()
+        });
+        for (name, quiet, us) in quiesced {
+            quiet.map_err(|error| error.context(format!("device {name} cannot be quieted")))?;
+            steps.push((name, us));
+        }
+        steps.push((String::from("quiesce"), started.elapsed().as_micros()));
+        let started = std::time::Instant::now();
+        let saved = self
+            .functions
             .iter_mut()
             .enumerate()
             .filter_map(|(slot, function)| Some((slot, function.as_mut()?)))
             .map(|(slot, function)| {
-                let started = std::time::Instant::now();
                 let mut saved = function.save()?;
                 saved.slot = u32::try_from(slot)?;
-                tracing::debug!(took = ?started.elapsed(), "saved a device");
                 Ok(saved)
             })
-            .collect()
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        steps.push((String::from("save"), started.elapsed().as_micros()));
+        Ok(saved)
     }
 
     pub fn restore(&mut self, devices: &[saved::Device]) -> anyhow::Result<()> {

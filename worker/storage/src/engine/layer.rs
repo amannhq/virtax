@@ -36,6 +36,12 @@ pub struct Log {
     pub pushed: u64,
     pub failure: Option<String>,
     pub dropped: bool,
+    /// Let go for a switch: the log takes no write, the cleaner moves nothing
+    /// and no checkpoint is begun, until it is resumed or given up.
+    pub released: bool,
+    /// The push thread has nothing left to do and waits: no push, checkpoint
+    /// or give-back of it is under way.
+    pub quiet: bool,
 }
 
 pub struct Layer {
@@ -148,6 +154,25 @@ pub struct Checkpoint {
     pub at: u64,
     pub seq: u64,
     pub slot: u8,
+}
+
+/// The checkpoint a layer's writer last wrote whole: the slot it is in and
+/// where its log begins. The next checkpoint goes into the other slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewestCheckpoint {
+    pub slot: u8,
+    pub at: u64,
+}
+
+/// A released live layer as it is left for another worker: the end of its log
+/// and the next batch's sequence, all of it in the pool, its newest
+/// checkpoint, and every place of the pool it holds.
+#[derive(Debug, Clone)]
+pub struct ReleasedLog {
+    pub end: u64,
+    pub seq: u64,
+    pub newest: Option<NewestCheckpoint>,
+    pub held: Vec<PoolPlace>,
 }
 
 #[derive(Debug, Default)]
@@ -382,7 +407,7 @@ impl Layer {
 
     fn relocate_step(&self, runs: &[Moving], data: &[u8]) -> Result<u64, AppendError> {
         let mut log = self.log();
-        if log.phase != Phase::Live {
+        if log.phase != Phase::Live || log.released {
             return Err(AppendError::Sealed);
         }
         let mut pieces = Vec::new();
@@ -447,6 +472,24 @@ impl Layer {
         &self,
         pooled: &BTreeMap<u32, PoolPlace>,
         newest: Option<&Checkpoint>,
+        replayed_from: u64,
+    ) {
+        self.set_newest_checkpoint(
+            pooled,
+            newest.map(|checkpoint| NewestCheckpoint {
+                slot: checkpoint.slot,
+                at: checkpoint.at,
+            }),
+            replayed_from,
+        );
+    }
+
+    /// As [`Self::set_checkpoints`], for a newest checkpoint known by where
+    /// it is rather than read back.
+    pub fn set_newest_checkpoint(
+        &self,
+        pooled: &BTreeMap<u32, PoolPlace>,
+        newest: Option<NewestCheckpoint>,
         replayed_from: u64,
     ) {
         let mut held = self.checkpoints();
@@ -725,7 +768,7 @@ impl Layer {
         for queued in &drained {
             all.extend(queued.writes.iter().map(Owned::write));
         }
-        let appended = if log.phase == Phase::Live {
+        let appended = if log.phase == Phase::Live && !log.released {
             let before = log.end;
             let appended = self.append_locked(&mut log, &all);
             self.written.fetch_add(
@@ -897,6 +940,72 @@ impl Layer {
         self.changed.notify_all();
     }
 
+    /// Lets the live layer go for a switch, still live, and waits until the
+    /// pool has its log through its end and its push thread is quiet: from
+    /// then on nothing of it changes here until it is resumed. A layer not
+    /// let go by `until` is resumed, and answers none.
+    pub fn release(&self, until: Instant) -> Option<ReleasedLog> {
+        {
+            let mut log = self.log();
+            if log.phase != Phase::Live || log.dropped {
+                return None;
+            }
+            log.released = true;
+            log.quiet = false;
+        }
+        self.changed.notify_all();
+        let mut log = self.log();
+        loop {
+            if log.dropped {
+                return None;
+            }
+            if log.pushed >= log.end && log.quiet {
+                break;
+            }
+            let now = Instant::now();
+            if now >= until {
+                log.released = false;
+                drop(log);
+                self.changed.notify_all();
+                return None;
+            }
+            log = match self.changed.wait_timeout(log, until - now) {
+                Ok((log, _)) => log,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        let (end, seq) = (log.end, log.seq);
+        drop(log);
+        let checkpoints = self.checkpoints();
+        let newest = (checkpoints.at > 0).then(|| NewestCheckpoint {
+            slot: 1 - checkpoints.next_slot,
+            at: checkpoints.at,
+        });
+        let mut held: Vec<PoolPlace> = self.store.places();
+        held.extend(
+            checkpoints
+                .places
+                .iter()
+                .flat_map(|slot| slot.values().cloned()),
+        );
+        Some(ReleasedLog {
+            end,
+            seq,
+            newest,
+            held,
+        })
+    }
+
+    /// Lets a released layer take writes again, clean and checkpoint.
+    pub fn resume(&self) {
+        self.log().released = false;
+        self.changed.notify_all();
+    }
+
+    pub fn is_released(&self) -> bool {
+        self.log().released
+    }
+
     pub fn settled(&self, until: Instant) -> bool {
         let mut log = self.log();
         loop {
@@ -924,6 +1033,11 @@ impl Layer {
         log.end.saturating_sub(log.pushed)
     }
 
+    /// The sequence of the next batch of the log.
+    pub fn next_seq(&self) -> u64 {
+        self.log().seq
+    }
+
     pub fn written(&self) -> bool {
         self.log().end > BLOCK_U64
     }
@@ -942,95 +1056,208 @@ impl Layer {
     }
 }
 
+/// Where a replay reads a layer's log: this worker's store, or the pool's
+/// places of a layer another worker writes.
+pub trait LogBytes {
+    fn has(&self, ordinal: u32) -> bool;
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError>;
+}
+
+impl LogBytes for Arc<LayerStore> {
+    fn has(&self, ordinal: u32) -> bool {
+        self.has_ordinal(ordinal)
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        LayerStore::read(self, at, into)
+    }
+}
+
+/// Why a replay bounded by what the pool has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// It read every batch up to the bound.
+    Caught,
+    /// It needs segment `ordinal` of the log, which it has no place for.
+    Lacks(u32),
+    /// Before the bound, at `at`, the log holds no batch of this layer that
+    /// reads back whole: what it read is not the layer's log any more.
+    Broken(u64),
+}
+
+enum Batch {
+    Whole(Descriptor),
+    Unpushed,
+    Torn,
+    Absent,
+}
+
+/// A replay of a layer's log that can be taken further as the log grows.
+pub struct Replay {
+    pub map: ExtentMap,
+    pub at: u64,
+    pub seq: u64,
+    pub ends: BTreeMap<u32, u64>,
+    pub from: u64,
+    tag: u64,
+    segment: u64,
+}
+
+impl Replay {
+    pub fn starting(layer_tag: u64, segment: u64, from: Option<&Checkpoint>) -> Self {
+        let (map, at, seq) = match from {
+            Some(checkpoint) => (
+                ExtentMap::from_extents(&checkpoint.extents),
+                checkpoint.at,
+                checkpoint.seq,
+            ),
+            None => (ExtentMap::default(), BLOCK_U64, 0),
+        };
+        Self {
+            map,
+            at,
+            seq,
+            ends: BTreeMap::new(),
+            from: at,
+            tag: layer_tag,
+            segment,
+        }
+    }
+
+    fn ordinal(&self, at: u64) -> u32 {
+        u32::try_from(at / self.segment).unwrap_or(u32::MAX)
+    }
+
+    fn batch(&self, log: &dyn LogBytes, through: Option<u64>) -> Result<Batch, StoreError> {
+        if !log.has(self.ordinal(self.at)) {
+            return Ok(Batch::Absent);
+        }
+        let mut block = vec![0; BLOCK];
+        log.read(self.at, &mut block)?;
+        let descriptor = match Descriptor::decode(&block) {
+            Ok(descriptor)
+                if descriptor.tag == self.tag
+                    && descriptor.seq == self.seq
+                    && self.at % self.segment + descriptor.bytes() <= self.segment =>
+            {
+                descriptor
+            }
+            _ => return Ok(Batch::Absent),
+        };
+        if through.is_some_and(|through| self.at + descriptor.bytes() > through) {
+            return Ok(Batch::Unpushed);
+        }
+        let mut payload = vec![0; descriptor.payload_blocks as usize * BLOCK];
+        log.read(self.at + BLOCK_U64, &mut payload)?;
+        let mut offset = 0usize;
+        let sound = descriptor.entries.iter().all(|entry| match entry.kind {
+            EntryKind::Data { crc } => {
+                let len = entry.sectors as usize * 512;
+                let fits = offset + len <= payload.len();
+                let good = fits && data_crc(&payload[offset..offset + len]) == crc;
+                offset += len;
+                good
+            }
+            EntryKind::Zero => true,
+        });
+        Ok(match sound {
+            true => Batch::Whole(descriptor),
+            false => Batch::Torn,
+        })
+    }
+
+    fn apply(&mut self, descriptor: &Descriptor) {
+        let mut offset = self.at + BLOCK_U64;
+        for entry in &descriptor.entries {
+            let sectors = u64::from(entry.sectors);
+            match entry.kind {
+                EntryKind::Data { .. } => {
+                    self.map.set(entry.sector, sectors, Place::Data(offset));
+                    offset += sectors * 512;
+                }
+                EntryKind::Zero => self.map.set(entry.sector, sectors, Place::Zero),
+            }
+        }
+        self.at += descriptor.bytes();
+        self.seq += 1;
+        if self.at.is_multiple_of(self.segment) {
+            self.ends.insert(self.ordinal(self.at - 1), self.at);
+            self.at += BLOCK_U64;
+        }
+    }
+
+    /// Reads on while the log holds batches that read back whole: up to where
+    /// its writer stopped, which it finds by a batch missing in a segment and
+    /// in the next.
+    pub fn through_end(&mut self, log: &dyn LogBytes) -> Result<(), StoreError> {
+        let mut turned = false;
+        loop {
+            match self.batch(log, None)? {
+                Batch::Whole(descriptor) => {
+                    self.apply(&descriptor);
+                    turned = false;
+                }
+                Batch::Unpushed | Batch::Torn | Batch::Absent if turned => {
+                    let ordinal = self.ordinal(self.at) - 1;
+                    self.at = self.ends.remove(&ordinal).unwrap_or(self.at);
+                    return Ok(());
+                }
+                Batch::Unpushed | Batch::Torn | Batch::Absent => {
+                    let ordinal = self.ordinal(self.at);
+                    self.ends.insert(ordinal, self.at);
+                    self.at = (u64::from(ordinal) + 1) * self.segment + BLOCK_U64;
+                    turned = true;
+                }
+            }
+        }
+    }
+
+    /// Reads on up to `through`, the end of what the pool has of a log another
+    /// worker writes, and never past it.
+    pub fn up_to(&mut self, log: &dyn LogBytes, through: u64) -> Result<Stopped, StoreError> {
+        loop {
+            if self.at >= through || self.at + BLOCK_U64 > through {
+                return Ok(Stopped::Caught);
+            }
+            let ordinal = self.ordinal(self.at);
+            if !log.has(ordinal) {
+                return Ok(Stopped::Lacks(ordinal));
+            }
+            match self.batch(log, Some(through))? {
+                Batch::Whole(descriptor) => self.apply(&descriptor),
+                Batch::Unpushed => return Ok(Stopped::Caught),
+                Batch::Torn => return Ok(Stopped::Broken(self.at)),
+                Batch::Absent => {
+                    let next = (u64::from(ordinal) + 1) * self.segment + BLOCK_U64;
+                    if through < next {
+                        return Ok(Stopped::Broken(self.at));
+                    }
+                    self.ends.insert(ordinal, self.at);
+                    self.at = next;
+                }
+            }
+        }
+    }
+
+    pub fn replayed(self) -> Replayed {
+        Replayed {
+            map: self.map,
+            end: self.at,
+            seq: self.seq,
+            ends: self.ends,
+            from: self.from,
+        }
+    }
+}
+
 pub fn replay(
     store: &Arc<LayerStore>,
     layer_tag: u64,
     from: Option<&Checkpoint>,
 ) -> Result<Replayed, StoreError> {
-    let segment = store.segment_size();
-    let (mut map, mut at, mut seq) = match from {
-        Some(checkpoint) => (
-            ExtentMap::from_extents(&checkpoint.extents),
-            checkpoint.at,
-            checkpoint.seq,
-        ),
-        None => (ExtentMap::default(), BLOCK_U64, 0),
-    };
-    let started = at;
-    let mut ends = BTreeMap::new();
-    let mut turned = false;
-    let mut block = vec![0; BLOCK];
-    loop {
-        let ordinal = store.ordinal(at);
-        let batch = if store.has_ordinal(ordinal) {
-            store.read(at, &mut block)?;
-            match Descriptor::decode(&block) {
-                Ok(descriptor)
-                    if descriptor.tag == layer_tag
-                        && descriptor.seq == seq
-                        && at % segment + descriptor.bytes() <= segment =>
-                {
-                    let mut payload = vec![0; descriptor.payload_blocks as usize * BLOCK];
-                    store.read(at + BLOCK_U64, &mut payload)?;
-                    let mut offset = 0usize;
-                    let sound = descriptor.entries.iter().all(|entry| match entry.kind {
-                        EntryKind::Data { crc } => {
-                            let len = entry.sectors as usize * 512;
-                            let fits = offset + len <= payload.len();
-                            let good = fits && data_crc(&payload[offset..offset + len]) == crc;
-                            offset += len;
-                            good
-                        }
-                        EntryKind::Zero => true,
-                    });
-                    sound.then_some(descriptor)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        match batch {
-            Some(descriptor) => {
-                let mut offset = at + BLOCK_U64;
-                for entry in &descriptor.entries {
-                    let sectors = u64::from(entry.sectors);
-                    match entry.kind {
-                        EntryKind::Data { .. } => {
-                            map.set(entry.sector, sectors, Place::Data(offset));
-                            offset += sectors * 512;
-                        }
-                        EntryKind::Zero => map.set(entry.sector, sectors, Place::Zero),
-                    }
-                }
-                at += descriptor.bytes();
-                seq += 1;
-                turned = false;
-                if at.is_multiple_of(segment) {
-                    ends.insert(store.ordinal(at - 1), at);
-                    at += BLOCK_U64;
-                }
-            }
-            None if turned => {
-                let ordinal = store.ordinal(at) - 1;
-                at = ends.remove(&ordinal).unwrap_or(at);
-                break;
-            }
-            None => {
-                let ordinal = store.ordinal(at);
-                ends.insert(ordinal, at);
-                at = (u64::from(ordinal) + 1) * segment + BLOCK_U64;
-                turned = true;
-            }
-        }
-    }
-    Ok(Replayed {
-        map,
-        end: at,
-        seq,
-        ends,
-        from: started,
-    })
+    let mut replay = Replay::starting(layer_tag, store.segment_size(), from);
+    replay.through_end(store)?;
+    Ok(replay.replayed())
 }
 
 fn slots(pooled: &BTreeMap<u32, PoolPlace>) -> [BTreeMap<u32, PoolPlace>; 2] {
@@ -1111,7 +1338,7 @@ pub fn newest_checkpoint(
 fn checkpoint(shared: &Arc<Shared>, layer: &Arc<Layer>, pushed: u64) {
     let begun = {
         let log = layer.log();
-        if log.phase != Phase::Live || log.dropped {
+        if log.phase != Phase::Live || log.dropped || log.released {
             return;
         }
         let mut held = layer.checkpoints();
@@ -1258,6 +1485,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 }
                 if log.pushed < log.end {
                     let until = log.ends.get(&ordinal).copied().unwrap_or(log.end);
+                    log.quiet = false;
                     break Some((log.pushed, until.min(log.pushed + segment)));
                 }
                 if log.phase == Phase::Sealed {
@@ -1267,7 +1495,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     return;
                 }
                 let throttled = layer.throttled.load(std::sync::atomic::Ordering::Acquire);
-                if throttled {
+                if throttled && !log.released {
                     let pushed = log.pushed;
                     drop(log);
                     checkpoint(shared, layer, pushed);
@@ -1279,6 +1507,10 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     true => Duration::from_millis(20),
                     false => Duration::from_secs(1),
                 };
+                if !log.quiet {
+                    log.quiet = true;
+                    layer.changed.notify_all();
+                }
                 log = match layer.changed.wait_timeout(log, idle) {
                     Ok((log, _)) => log,
                     Err(poisoned) => poisoned.into_inner().0,
@@ -1315,9 +1547,11 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 {
                     tracing::warn!(layer = %layer.name, %error, "the push marker was not written");
                 }
+                let end = layer.log().end;
                 shared.tell(Told::Pushed {
                     layer: layer.name.clone(),
                     through: to,
+                    end,
                 });
                 {
                     let mut log = layer.log();
@@ -1518,6 +1752,10 @@ pub fn keep_clean(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             if shared.is_stopped() || log.dropped || log.phase != Phase::Live {
                 return;
             }
+            if log.released {
+                drop(layer.changed.wait_timeout(log, Duration::from_millis(100)));
+                continue;
+            }
             if layer.written.load(std::sync::atomic::Ordering::Relaxed) == 0
                 && !layer.throttled.load(std::sync::atomic::Ordering::Acquire)
             {
@@ -1678,7 +1916,7 @@ fn give_back(shared: &Arc<Shared>, layer: &Arc<Layer>) {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     {
         let log = layer.log();
-        if log.phase != Phase::Live || log.dropped {
+        if log.phase != Phase::Live || log.dropped || log.released {
             return;
         }
     }

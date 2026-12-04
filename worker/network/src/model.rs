@@ -128,6 +128,11 @@ pub struct NetRoute {
     pub place: Place,
     pub egress: Egress,
     pub at: Position,
+    /// The machine whose net it is; empty when the routes do not say. An
+    /// address whose owner changes, or that leaves the routes, has every
+    /// connection this worker keeps for it forgotten: a machine never
+    /// inherits the connections of one that had its address before.
+    pub owner: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,0 +1,656 @@
+//! A disk that is getting ready to be opened on this worker while another
+//! worker still writes it: its frozen layers opened here, and its live
+//! layer's log replayed read-only from the pool, as far as the pool has it,
+//! so that at the switch only the little written since is left to read.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::super::EngineError;
+use super::super::cluster::{AnyLayer, LayerName, NodeName, PoolName, Segment, Use, VolumeName};
+use super::super::disk::{Chain, Disk};
+use super::super::format::{BLOCK_U64, tag};
+use super::super::layer::{
+    Layer, Log, LogBytes, NewestCheckpoint, Phase, ReleasedLog, Replay, Stopped, newest_checkpoint,
+};
+use super::super::place::PoolPlace;
+use super::super::store::{LayerStore, Opening, StoreError};
+use super::Engine;
+
+/// How far a disk followed ahead of a switch stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Followed {
+    /// Where its live layer's log is read up to.
+    pub at: u64,
+    /// The sequence of the next batch of the log.
+    pub seq: u64,
+    /// Every frozen layer of the disk is open here.
+    pub ready: bool,
+}
+
+/// A disk's live layer as the worker it leaves left it at the switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tail {
+    pub live: LayerName,
+    pub end: u64,
+    pub seq: u64,
+    pub newest: Option<NewestCheckpoint>,
+}
+
+/// A disk's live layer let go for a switch on the worker it leaves: its
+/// tail, and every place of the pool the layer holds there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Released {
+    pub volume: VolumeName,
+    pub tail: Tail,
+    pub held: Vec<(PoolName, u64)>,
+}
+
+pub(in super::super) struct Follower {
+    live: LayerName,
+    frozen: Vec<LayerName>,
+    state: Mutex<Following>,
+}
+
+struct Following {
+    size: u64,
+    frozen: Vec<Option<Arc<Layer>>>,
+    replay: Replay,
+    log: BTreeMap<u32, PoolPlace>,
+    checkpoint: BTreeMap<u32, PoolPlace>,
+    known: BTreeSet<(PoolName, u64)>,
+    /// Places the worker that writes the live layer said its log holds as it
+    /// let the layer go, that this worker's view of the cluster does not
+    /// name yet: read as the layer's until the view names them, and then as
+    /// the view says. Only what a place's own header says is taken from it.
+    carried: BTreeSet<(PoolName, u64)>,
+}
+
+impl Follower {
+    fn state(&self) -> MutexGuard<'_, Following> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn frozen_layers(&self) -> Vec<Arc<Layer>> {
+        self.state().frozen.iter().flatten().cloned().collect()
+    }
+}
+
+impl Following {
+    /// Takes up `places` the writer named, and lets go of every carried place
+    /// the view now names, for this layer or another: the view decides those.
+    fn carry(&mut self, places: &[(PoolName, u64)], segments: &[Segment]) {
+        let named: BTreeSet<(&PoolName, u64)> = segments
+            .iter()
+            .filter(|segment| segment.layer().is_some())
+            .map(|segment| (&segment.on, segment.at))
+            .collect();
+        self.carried.extend(places.iter().cloned());
+        self.carried.retain(|(on, at)| !named.contains(&(on, *at)));
+    }
+
+    /// The view's segments, with each carried place as a segment of `live`
+    /// held by `writer`.
+    fn with_carried(
+        &self,
+        live: &LayerName,
+        writer: &NodeName,
+        segments: &[Segment],
+    ) -> Vec<Segment> {
+        let mut all = segments.to_vec();
+        all.extend(self.carried.iter().map(|(on, at)| Segment {
+            on: on.clone(),
+            at: *at,
+            usage: Use::Held {
+                by: writer.clone(),
+                layer: AnyLayer::Disk(live.clone()),
+            },
+        }));
+        all
+    }
+
+    fn followed(&self) -> Followed {
+        Followed {
+            at: self.replay.at,
+            seq: self.replay.seq,
+            ready: self.frozen.iter().all(Option::is_some),
+        }
+    }
+}
+
+/// The places of the pool a live layer's log is in, read straight from the
+/// pool and never kept: another worker is still writing them.
+struct Pooled<'a> {
+    places: &'a BTreeMap<u32, PoolPlace>,
+    segment: u64,
+}
+
+impl LogBytes for Pooled<'_> {
+    fn has(&self, ordinal: u32) -> bool {
+        self.places.contains_key(&ordinal)
+    }
+
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), StoreError> {
+        let ordinal = u32::try_from(at / self.segment).unwrap_or(u32::MAX);
+        let place = self.places.get(&ordinal).ok_or(StoreError::NoSegment(at))?;
+        Ok(place.pool.read(place.at + at % self.segment, into)?)
+    }
+}
+
+fn of_layer<'a>(layer: &'a AnyLayer, segments: &'a [Segment]) -> impl Iterator<Item = &'a Segment> {
+    segments
+        .iter()
+        .filter(move |segment| segment.layer() == Some(layer))
+}
+
+impl Engine {
+    fn followers(&self) -> MutexGuard<'_, std::collections::HashMap<VolumeName, Arc<Follower>>> {
+        self.followers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The volumes open on another worker that this one follows, in order;
+    /// none answered from a poisoned lock.
+    pub fn followed_volumes(&self) -> Result<Vec<VolumeName>, crate::engine::Poisoned> {
+        let mut followed: Vec<VolumeName> = self
+            .followers
+            .lock()
+            .map_err(|_| crate::engine::Poisoned("followed volumes"))?
+            .keys()
+            .cloned()
+            .collect();
+        followed.sort();
+        Ok(followed)
+    }
+
+    pub(super) fn followed_layers(&self) -> BTreeSet<LayerName> {
+        self.followers()
+            .values()
+            .flat_map(|follower| follower.frozen_layers())
+            .map(|layer| layer.name.clone())
+            .collect()
+    }
+
+    /// Gets `volume`, open on another worker, ready to be opened here: its
+    /// frozen layers opened, and its live layer's log read from the pool as
+    /// far as the pool has it, or up to `through` and never past it.
+    pub fn follow(
+        &self,
+        volume: &VolumeName,
+        through: Option<u64>,
+    ) -> Result<Followed, EngineError> {
+        self.follow_carrying(volume, through, &[])
+    }
+
+    /// As [`Engine::follow`], with `carried`: the places the worker that
+    /// writes the live layer said its log holds as it let the layer go, read
+    /// for the layer's segments before this worker's view has their grants.
+    /// A carried place is read only for what its own header says (a segment
+    /// of another layer or place is passed over), and each batch is taken
+    /// only when its tag, sequence and checksum are the layer's, as always.
+    pub fn follow_carrying(
+        &self,
+        volume: &VolumeName,
+        through: Option<u64>,
+        carried: &[(PoolName, u64)],
+    ) -> Result<Followed, EngineError> {
+        if self.shared.is_stopped() {
+            return Err(EngineError::Stopped);
+        }
+        let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
+        let started = Instant::now();
+        let (record, segments) = self.shared.cluster.volume(volume)?;
+        if record.open.as_ref() == Some(&self.shared.pools.node) {
+            return Err(EngineError::Invalid(format!(
+                "volume {volume} is open here already, and is not followed"
+            )));
+        }
+        let live = record
+            .chain
+            .live
+            .clone()
+            .ok_or_else(|| EngineError::NoLiveLayer(volume.clone()))?;
+        let known = self.followers().get(volume).cloned();
+        let follower = match known {
+            Some(follower) if follower.live == live && follower.frozen == record.chain.frozen => {
+                follower
+            }
+            _ => {
+                let (replay, log, checkpoint, known) = self.read_from_newest(&live, &segments)?;
+                let follower = Arc::new(Follower {
+                    live: live.clone(),
+                    frozen: record.chain.frozen.clone(),
+                    state: Mutex::new(Following {
+                        size: record.size,
+                        frozen: vec![None; record.chain.frozen.len()],
+                        replay,
+                        log,
+                        checkpoint,
+                        known,
+                        carried: BTreeSet::new(),
+                    }),
+                });
+                tracing::info!(%volume, %live, frozen = record.chain.frozen.len(), "a volume open on another worker is followed here");
+                self.followers()
+                    .insert(volume.clone(), Arc::clone(&follower));
+                follower
+            }
+        };
+        let mut guard = follower.state();
+        let following: &mut Following = &mut guard;
+        following.size = record.size;
+        for (at, name) in follower.frozen.iter().enumerate() {
+            if following.frozen[at].is_some() {
+                continue;
+            }
+            match self.frozen_layer(name, &segments) {
+                Ok(layer) => following.frozen[at] = Some(layer),
+                Err(EngineError::NotWhole(layer)) => {
+                    tracing::info!(%volume, %layer, "a frozen layer of a followed volume is not whole in the pool yet");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        following.carry(carried, &segments);
+        let segments = match &record.open {
+            Some(writer) if writer != &self.shared.pools.node => {
+                following.with_carried(&live, writer, &segments)
+            }
+            _ => segments,
+        };
+        self.learn(&live, following, &segments)?;
+        self.catch_up(&live, following, through, &segments)?;
+        let followed = following.followed();
+        tracing::debug!(%volume, %live, at = followed.at, seq = followed.seq, ready = followed.ready, ?through, took = ?started.elapsed(), "a followed volume read on");
+        Ok(followed)
+    }
+
+    /// Stops following `volume`: nothing of it is kept but what a volume open
+    /// here uses.
+    pub fn unfollow(&self, volume: &VolumeName) {
+        let Some(follower) = self.followers().remove(volume) else {
+            return;
+        };
+        if let Err(error) = self.give_up_unused(&follower.frozen_layers()) {
+            tracing::warn!(%volume, %error, "the frozen layers of a volume no longer followed were not given up");
+        }
+        tracing::info!(%volume, "a volume is no longer followed here");
+    }
+
+    /// Opens `volume` here from where it was followed, its live layer still
+    /// live: the log read on to the end the worker it left left it at, and
+    /// written on from the next segment of the pool. Answered only when that
+    /// end and its batches are exactly what the pool has.
+    pub fn take_over(&self, volume: &VolumeName, tail: &Tail) -> Result<Arc<Disk>, EngineError> {
+        if self.shared.is_stopped() {
+            return Err(EngineError::Stopped);
+        }
+        let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
+        let started = Instant::now();
+        let slot = self.slot(volume)?;
+        let mut slot = slot.lock().map_err(|_| EngineError::Stopped)?;
+        if let Some(disk) = slot.as_ref() {
+            if disk
+                .chain()
+                .live
+                .as_ref()
+                .is_some_and(|live| live.name == tail.live)
+            {
+                return Ok(Arc::clone(disk));
+            }
+            return Err(EngineError::Invalid(format!(
+                "volume {volume} is open here already"
+            )));
+        }
+        let follower =
+            self.followers().get(volume).cloned().ok_or_else(|| {
+                EngineError::Invalid(format!("volume {volume} is not followed here"))
+            })?;
+        if follower.live != tail.live {
+            return Err(EngineError::Invalid(format!(
+                "volume {volume} is followed with live layer {}, and was left with {}",
+                follower.live, tail.live
+            )));
+        }
+        let mut guard = follower.state();
+        let following: &mut Following = &mut guard;
+        let (record, segments) = self.shared.cluster.volume(volume)?;
+        following.carry(&[], &segments);
+        let segments = match &record.open {
+            Some(writer) if writer != &self.shared.pools.node => {
+                following.with_carried(&tail.live, writer, &segments)
+            }
+            _ => segments,
+        };
+        for (at, name) in follower.frozen.iter().enumerate() {
+            if following.frozen[at].is_none() {
+                following.frozen[at] = Some(self.frozen_layer(name, &segments)?);
+            }
+        }
+        self.learn(&tail.live, following, &segments)?;
+        self.catch_up(&tail.live, following, Some(tail.end), &segments)?;
+        if following.replay.seq != tail.seq || following.replay.at < tail.end {
+            return Err(EngineError::Invalid(format!(
+                "the pool has live layer {} of volume {volume} up to batch {} at {}, and the worker it left wrote up to batch {} at {}",
+                tail.live, following.replay.seq, following.replay.at, tail.seq, tail.end
+            )));
+        }
+        let frozen: Vec<Arc<Layer>> = following.frozen.iter().flatten().cloned().collect();
+        let live = self.carried_on(&tail.live, following, tail.newest)?;
+        let extents: usize = frozen
+            .iter()
+            .chain(std::iter::once(&live))
+            .map(|layer| layer.extents())
+            .sum();
+        let disk = Arc::new(Disk::new(
+            volume.clone(),
+            following.size,
+            Chain::new(Some(live), frozen),
+        ));
+        drop(guard);
+        self.followers().remove(volume);
+        *slot = Some(Arc::clone(&disk));
+        tracing::info!(
+            %volume,
+            live = %tail.live,
+            end = tail.end,
+            seq = tail.seq,
+            layers = disk.layers().len(),
+            extents,
+            took = ?started.elapsed(),
+            "a volume is taken over live from where it was followed"
+        );
+        Ok(disk)
+    }
+
+    /// Lets `volume`'s live layer go for a switch, still live: once the pool
+    /// has its log through its end and nothing of it changes here any more,
+    /// answers where it was left. A layer not let go within `within` is
+    /// resumed.
+    pub fn release(&self, volume: &VolumeName, within: Duration) -> Result<Released, EngineError> {
+        let disk = self
+            .disk(volume)
+            .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
+        let live = disk
+            .chain()
+            .live
+            .clone()
+            .ok_or_else(|| EngineError::NoLiveLayer(volume.clone()))?;
+        let started = Instant::now();
+        let unpushed = live.unpushed();
+        let ReleasedLog {
+            end,
+            seq,
+            newest,
+            held,
+        } = live.release(started + within).ok_or_else(|| {
+            EngineError::Invalid(format!(
+                "the live layer {} of volume {volume} did not reach the pool within {} ms",
+                live.name,
+                within.as_millis()
+            ))
+        })?;
+        tracing::info!(%volume, live = %live.name, end, seq, unpushed, ?newest, took = ?started.elapsed(), "a volume's live layer is let go for a switch, still live and all of it in the pool");
+        Ok(Released {
+            volume: volume.clone(),
+            tail: Tail {
+                live: live.name.clone(),
+                end,
+                seq,
+                newest,
+            },
+            held: held
+                .into_iter()
+                .map(|place| (place.name, place.at))
+                .collect(),
+        })
+    }
+
+    /// Takes a released volume back: its live layer goes on here, as the
+    /// switch did not happen.
+    /// A volume not open here was never let go here: nothing to take back.
+    pub fn resume(&self, volume: &VolumeName) -> Result<(), EngineError> {
+        let Some(disk) = self.disk(volume) else {
+            tracing::info!(%volume, "a volume not open here is taken back: nothing of it was let go here");
+            return Ok(());
+        };
+        if let Some(live) = disk.chain().live.clone() {
+            live.resume();
+            tracing::info!(%volume, live = %live.name, "a released volume is taken back and goes on here");
+        }
+        Ok(())
+    }
+
+    /// Gives up a released volume once another worker has it: nothing of its
+    /// live layer is pushed or given back from here any more, as the places
+    /// it holds are that worker's now.
+    pub fn give_up_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
+        let opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
+        let disk = self
+            .disk(volume)
+            .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
+        let chain = disk.chain();
+        if let Some(live) = &chain.live
+            && !live.is_released()
+        {
+            return Err(EngineError::Invalid(format!(
+                "volume {volume} is not released, and its live layer is not given up"
+            )));
+        }
+        let slot = self
+            .volumes
+            .lock()
+            .map_err(|_| EngineError::Stopped)?
+            .remove(volume);
+        drop(slot.and_then(|slot| slot.lock().ok()?.take()));
+        if let Some(live) = &chain.live {
+            live.dropped();
+            live.store.fetches_ended();
+            if let Ok(mut layers) = self.layers.lock() {
+                layers.remove(&live.name);
+            }
+            if let Ok(mut pushing) = self.pushing.lock() {
+                pushing.retain(|held| !Arc::ptr_eq(held, live));
+            }
+            super::remove_layer_dir(live)?;
+        }
+        drop(opening);
+        let frozen: Vec<Arc<Layer>> = chain.frozen.iter().rev().cloned().collect();
+        self.give_up_unused(&frozen)?;
+        tracing::info!(%volume, "a volume another worker has now is let go here, its live layer still live");
+        self.shared
+            .tell(super::super::cluster::Told::Dropped(volume.clone()));
+        Ok(())
+    }
+
+    /// The live layer's log read from its newest checkpoint in the pool:
+    /// the replay, the places of its log and of its checkpoints, and every
+    /// place the cluster has for it.
+    #[allow(clippy::type_complexity)]
+    fn read_from_newest(
+        &self,
+        live: &LayerName,
+        segments: &[Segment],
+    ) -> Result<
+        (
+            Replay,
+            BTreeMap<u32, PoolPlace>,
+            BTreeMap<u32, PoolPlace>,
+            BTreeSet<(PoolName, u64)>,
+        ),
+        EngineError,
+    > {
+        let any = AnyLayer::Disk(live.clone());
+        let mine: Vec<Segment> = of_layer(&any, segments).cloned().collect();
+        let found = self.shared.pools.find(&any, &mine)?;
+        if let Some(by) = found.map_writers.values().next() {
+            return Err(EngineError::FrozenInPool {
+                layer: live.clone(),
+                by: by.clone(),
+            });
+        }
+        let layer_tag = tag(live.as_str());
+        let newest = newest_checkpoint(None, &found.checkpoint, self.shared.segment, layer_tag);
+        let replay = Replay::starting(layer_tag, self.shared.segment, newest.as_ref());
+        let known = mine
+            .iter()
+            .map(|segment| (segment.on.clone(), segment.at))
+            .collect();
+        Ok((replay, found.log, found.checkpoint, known))
+    }
+
+    /// Takes up what the cluster has of the live layer that it did not have
+    /// when last asked: places granted since are read for which segment of
+    /// the layer they are, and places given back are forgotten.
+    fn learn(
+        &self,
+        live: &LayerName,
+        following: &mut Following,
+        segments: &[Segment],
+    ) -> Result<(), EngineError> {
+        let any = AnyLayer::Disk(live.clone());
+        let now: BTreeSet<(PoolName, u64)> = of_layer(&any, segments)
+            .map(|segment| (segment.on.clone(), segment.at))
+            .collect();
+        let gone: Vec<(PoolName, u64)> = following.known.difference(&now).cloned().collect();
+        if !gone.is_empty() {
+            let gone_set: BTreeSet<&(PoolName, u64)> = gone.iter().collect();
+            let kept = |place: &PoolPlace| !gone_set.contains(&(place.name.clone(), place.at));
+            following.log.retain(|_, place| kept(place));
+            following.checkpoint.retain(|_, place| kept(place));
+            for place in &gone {
+                following.known.remove(place);
+            }
+        }
+        let new: Vec<Segment> = of_layer(&any, segments)
+            .filter(|segment| !following.known.contains(&(segment.on.clone(), segment.at)))
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let found = self.shared.pools.find(&any, &new)?;
+        if let Some(by) = found.map_writers.values().next() {
+            return Err(EngineError::FrozenInPool {
+                layer: live.clone(),
+                by: by.clone(),
+            });
+        }
+        following.log.extend(found.log);
+        following.checkpoint.extend(found.checkpoint);
+        following
+            .known
+            .extend(new.iter().map(|segment| (segment.on.clone(), segment.at)));
+        Ok(())
+    }
+
+    /// Reads the live layer's log on, from its newest checkpoint again once
+    /// what it reads is not the layer's log any more: the worker writing it
+    /// gave back segments a newer checkpoint no longer needs.
+    fn catch_up(
+        &self,
+        live: &LayerName,
+        following: &mut Following,
+        through: Option<u64>,
+        segments: &[Segment],
+    ) -> Result<(), EngineError> {
+        let mut again = true;
+        loop {
+            let stopped = {
+                let pooled = Pooled {
+                    places: &following.log,
+                    segment: self.shared.segment,
+                };
+                match through {
+                    Some(through) => following.replay.up_to(&pooled, through)?,
+                    None => {
+                        following.replay.through_end(&pooled)?;
+                        Stopped::Caught
+                    }
+                }
+            };
+            match stopped {
+                Stopped::Caught => return Ok(()),
+                Stopped::Lacks(ordinal) if !again => {
+                    tracing::info!(layer = %live, ordinal, at = following.replay.at, ?through, "a followed live layer waits for its next segment's place");
+                    return Ok(());
+                }
+                Stopped::Broken(at) if !again => {
+                    return Err(EngineError::Invalid(format!(
+                        "live layer {live} read from its newest checkpoint holds no whole batch at {at}, before {through:?}"
+                    )));
+                }
+                Stopped::Lacks(_) | Stopped::Broken(_) => {
+                    tracing::info!(layer = %live, at = following.replay.at, ?stopped, "a followed live layer is read again from its newest checkpoint");
+                    let (replay, log, checkpoint, known) = self.read_from_newest(live, segments)?;
+                    following.replay = replay;
+                    following.log = log;
+                    following.checkpoint = checkpoint;
+                    following.known = known;
+                    again = false;
+                }
+            }
+        }
+    }
+
+    /// The live layer as this worker writes it on: read up to where it was
+    /// left, its next write in the segment after the last the pool has.
+    fn carried_on(
+        &self,
+        live: &LayerName,
+        following: &mut Following,
+        newest: Option<NewestCheckpoint>,
+    ) -> Result<Arc<Layer>, EngineError> {
+        let segment = self.shared.segment;
+        let layer_tag = tag(live.as_str());
+        let replay = std::mem::replace(
+            &mut following.replay,
+            Replay::starting(layer_tag, segment, None),
+        )
+        .replayed();
+        let layer = if following.log.is_empty() {
+            self.fresh(live)?
+        } else {
+            let end = following
+                .log
+                .keys()
+                .next_back()
+                .map_or(0, |last| (u64::from(*last) + 1) * segment);
+            let store = LayerStore::open(
+                &self.shared.layers_root,
+                live.as_str(),
+                segment,
+                self.shared.chunk,
+                Opening::Fresh { local_from: end },
+                self.shared.writer()?,
+            )?
+            .ok_or(EngineError::Stopped)?;
+            for (ordinal, place) in &following.log {
+                store.set_place(*ordinal, place.clone());
+            }
+            let mut ends = replay.ends;
+            let last = u32::try_from(end / segment - 1).unwrap_or(u32::MAX);
+            ends.insert(last, replay.end.min(end));
+            let log = Log {
+                end: end + BLOCK_U64,
+                seq: replay.seq,
+                phase: Phase::Live,
+                ends,
+                dirty: BTreeSet::new(),
+                pushed: end + BLOCK_U64,
+                failure: None,
+                dropped: false,
+                released: false,
+                quiet: false,
+            };
+            let layer = Layer::new(live.clone(), store, replay.map, log);
+            layer.set_newest_checkpoint(&following.checkpoint, newest, replay.from);
+            layer
+        };
+        self.remember(&layer);
+        self.start_pushing(&layer);
+        Ok(layer)
+    }
+}

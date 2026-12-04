@@ -1,5 +1,7 @@
 use tempfile::TempDir;
-use virtax_cluster::configuration::{Account, Issuer, MoveReader, MoveWay, PutAway, Seconds, Size};
+use virtax_cluster::configuration::{
+    Account, Issuer, MoveConnections, MoveReader, MoveWay, PutAway, Seconds, Size,
+};
 use virtax_cluster::{Configuration, Overcommit};
 
 use crate::render::render_all;
@@ -466,7 +468,7 @@ overcommit = 3.5
 put_away = { file = "/var/lib/virtax/put-away", size = "64GiB", keep = "96GiB" }
 longest = 12
 move_way = "pool"
-move_reader = "mapping"
+move_reader = "module"
 move_self_check = false
 scratch = "/mnt/nvme/scratch"
 vmm_assets = "/mnt/nvme/vmm-assets"
@@ -495,6 +497,7 @@ at = "10.0.0.3"
 outside = "ens3"
 overcommit = "disabled"
 move_way = "straight"
+move_connections = "shared"
 
 [worker.storage.pools.local-file]
 file = "/var/lib/virtax/pool.img"
@@ -518,7 +521,8 @@ size = "32GiB"
     );
     assert_eq!(w0_cfg.own.longest, Some(12));
     assert_eq!(w0_cfg.own.move_way, MoveWay::Pool);
-    assert_eq!(w0_cfg.own.move_reader, MoveReader::Mapping);
+    assert_eq!(w0_cfg.own.move_connections, MoveConnections::Each);
+    assert_eq!(w0_cfg.own.move_reader, Some(MoveReader::Module));
     assert!(!w0_cfg.own.move_self_check);
 
     assert!(!rendered.workers[0].worker_env.contains("--outside"));
@@ -552,6 +556,7 @@ size = "32GiB"
         toml::from_str(&rendered.workers[1].worker_toml).expect("valid worker-1.toml");
     assert_eq!(w1_cfg.own.overcommit, Overcommit::Disabled);
     assert_eq!(w1_cfg.own.move_way, MoveWay::Straight);
+    assert_eq!(w1_cfg.own.move_connections, MoveConnections::Shared);
     assert!(rendered.workers[1].worker_env.contains("--outside ens3"));
     assert!(!rendered.workers[1].storage_toml.contains("[target]"));
     assert!(
@@ -651,6 +656,33 @@ size = "32GiB"
     let err = ClusterSpec::parse(zero_put_away).expect_err("put_away.size = 0 must fail");
     assert!(err.to_string().contains("put_away.size"));
 
+    let mapping_put_away = r#"
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+
+[[worker]]
+name = "worker-0"
+ssh = "ubuntu@10.0.0.2"
+at = "10.0.0.2"
+put_away = { file = "/var/lib/virtax/put-away", size = "64GiB" }
+move_reader = "mapping"
+
+[worker.storage.pools.local-file]
+file = "/var/lib/virtax/pool.img"
+size = "32GiB"
+"#;
+    let err = ClusterSpec::parse(mapping_put_away)
+        .expect_err("put_away with move_reader = \"mapping\" must fail");
+    assert!(err.to_string().contains("move_reader"), "{err}");
+
+    let checked_put_away =
+        mapping_put_away.replace("move_reader = \"mapping\"", "move_self_check = true");
+    let err = ClusterSpec::parse(&checked_put_away)
+        .expect_err("put_away with move_self_check = true must fail");
+    assert!(err.to_string().contains("move_self_check"), "{err}");
+
     let bad_header_name = r#"
 [cluster.telemetry]
 endpoint = "https://otel.example.com:4317"
@@ -743,5 +775,98 @@ at = "10.0.0.1"
     assert!(
         err.to_string().contains("cluster.api.issuer"),
         "unexpected error: {err:#}"
+    );
+}
+
+/// A worker given nothing optional in the cluster spec has none of the
+/// move, memory or swap settings rendered into its configuration, and so
+/// runs the build's defaults: moves straight, a connection for each of a
+/// move's calls, read through a mapping, no self-check, nothing put away.
+#[test]
+fn a_plain_worker_renders_no_optional_setting_and_runs_the_defaults() {
+    let input = r#"
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+
+[[worker]]
+name = "worker-0"
+ssh = "ubuntu@10.0.0.2"
+at = "10.0.0.2"
+
+[worker.storage.pools.local-file]
+file = "/var/lib/virtax/pool.img"
+size = "32GiB"
+"#;
+    let spec = ClusterSpec::parse(input).expect("a plain spec");
+    let temp = TempDir::new().expect("temp dir");
+    let state = ClusterState::load_or_init(temp.path(), true).expect("init state");
+    let rendered = render_all(&spec, &state).expect("render cluster");
+    let text = &rendered.workers[0].worker_toml;
+    for key in [
+        "move_connections",
+        "move_way",
+        "move_reader",
+        "move_self_check",
+        "put_away",
+        "overcommit",
+        "spare",
+        "longest",
+    ] {
+        assert!(!text.contains(key), "{key} is rendered: {text}");
+    }
+    let config: Configuration = toml::from_str(text).expect("valid worker-0.toml");
+    assert_eq!(config.own.move_connections, MoveConnections::Each);
+    assert_eq!(config.own.move_way, MoveWay::Straight);
+    assert_eq!(config.own.move_reader(), Ok(MoveReader::Mapping));
+    assert_eq!(config.own.move_self_check(), Ok(false));
+    assert_eq!(config.own.put_away, None);
+    assert_eq!(config.own.overcommit, Overcommit::default());
+    assert_eq!(config.own.worker().spare, 2);
+    assert_eq!(config.own.longest(), 8);
+}
+
+/// A worker given `move_connections` has it rendered into its own section
+/// as given; a word it does not know is refused, naming the setting and the
+/// word.
+#[test]
+fn move_connections_is_rendered_as_given_and_a_wrong_word_is_refused() {
+    let spec = |connections: &str| {
+        format!(
+            r#"
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+
+[[worker]]
+name = "worker-0"
+ssh = "ubuntu@10.0.0.2"
+at = "10.0.0.2"
+move_connections = "{connections}"
+
+[worker.storage.pools.local-file]
+file = "/var/lib/virtax/pool.img"
+size = "32GiB"
+"#
+        )
+    };
+    let parsed = ClusterSpec::parse(&spec("shared")).expect("a spec with shared");
+    let temp = TempDir::new().expect("temp dir");
+    let state = ClusterState::load_or_init(temp.path(), true).expect("init state");
+    let rendered = render_all(&parsed, &state).expect("render cluster");
+    let text = &rendered.workers[0].worker_toml;
+    let own = text.split("[own]").nth(1).expect("an own section");
+    assert!(own.contains("move_connections = \"shared\""), "{text}");
+    let config: Configuration = toml::from_str(text).expect("valid worker-0.toml");
+    assert_eq!(config.own.move_connections, MoveConnections::Shared);
+
+    let refused =
+        ClusterSpec::parse(&spec("many")).expect_err("a word move_connections does not know");
+    let said = format!("{refused:#}");
+    assert!(
+        said.contains("move_connections") && said.contains("many"),
+        "{said}"
     );
 }

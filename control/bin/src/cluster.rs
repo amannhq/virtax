@@ -13,10 +13,10 @@ use virtax_cluster::proto::{
 use virtax_cluster::{Ingress, NodeAddress, NodeName, Worker};
 use virtax_control_api::cluster::cluster_server::Cluster as Service;
 use virtax_control_api::cluster::{
-    DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
+    CannotFollow, DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
     LeadershipAnswer, LeadershipRequest, LeaveAnswer, LeaveRequest, NoSuchNode, NodeAnswer,
-    NodeRequest, NodesAnswer, NodesRequest, PoolAnswer, PoolRequest, Totals, TotalsRequest,
-    UndrainRequest, VersionAnswer, VersionRequest, changed, event, node_answer,
+    NodeRequest, NodesAnswer, NodesRequest, PoolAnswer, PoolRequest, Raise, RaiseWaitsFor, Totals,
+    TotalsRequest, UndrainRequest, VersionAnswer, VersionRequest, changed, event, node_answer,
 };
 
 use crate::api::Api;
@@ -63,17 +63,31 @@ fn given(state: &State) -> Vec<Member> {
 }
 
 fn controls(api: &Api) -> Vec<Control> {
-    let builds = api.state().control_builds.clone();
+    let state = api.state();
     api.cluster
         .controls()
         .iter()
         .map(|control| Control {
             name: control.name.to_string(),
             at: control.at.to_string(),
-            build: builds.get(control.name.as_str()).cloned(),
+            build: state.control_builds.get(control.name.as_str()).cloned(),
             held: None,
+            applies: state.control_applies.get(control.name.as_str()).copied(),
         })
         .collect()
+}
+
+impl Api {
+    /// The members, each with what holds it up as it last said.
+    fn with_held(&self, members: Vec<Member>) -> Vec<Member> {
+        members
+            .into_iter()
+            .map(|mut member| {
+                member.held = self.cluster.held_by(member_name(&member));
+                member
+            })
+            .collect()
+    }
 }
 
 type Stream_<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
@@ -81,13 +95,25 @@ type Stream_<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 #[tonic::async_trait]
 impl Service for Api {
     async fn join(&self, request: Request<JoinRequest>) -> Result<Response<Member>, Status> {
-        let node = request
-            .into_inner()
-            .node
-            .and_then(|node| node.kind)
-            .ok_or_else(|| {
-                Status::invalid_argument("a node that joins is an ingress node or a worker")
-            })?;
+        let request = request.into_inner();
+        let applies = request
+            .applies
+            .unwrap_or(virtax_cluster::proto::Applies { from: 1, to: 1 });
+        let agreed = virtax_cluster::rules_of(&self.state());
+        if !(applies.from <= agreed && agreed <= applies.to) {
+            return Err(failure::failure(
+                Code::FailedPrecondition,
+                "the node's build cannot apply the rules the cluster has agreed to",
+                "virtax.control.cluster.CannotFollow",
+                &CannotFollow {
+                    applies: Some(applies),
+                    agreed,
+                },
+            ));
+        }
+        let node = request.node.and_then(|node| node.kind).ok_or_else(|| {
+            Status::invalid_argument("a node that joins is an ingress node or a worker")
+        })?;
         let (kind, name, at) = match &node {
             learner::Kind::Ingress(ingress) => (NodeKind::Ingress, &ingress.name, &ingress.at),
             learner::Kind::Worker(worker) => (NodeKind::Worker, &worker.name, &worker.at),
@@ -178,9 +204,28 @@ impl Service for Api {
             .map(|member| member_name(member).to_owned());
         let mut differing: Vec<String> = controls.chain(members).collect();
         differing.sort();
+        let names: Vec<String> = self
+            .cluster
+            .controls()
+            .iter()
+            .map(|control| control.name.to_string())
+            .collect();
+        let raise = virtax_cluster::rules::raise(&state, &names).map(|raise| Raise {
+            to: raise.to,
+            waits_for: raise
+                .waits_for
+                .into_iter()
+                .map(|waiting| RaiseWaitsFor {
+                    node: waiting.node,
+                    applies: waiting.applies,
+                })
+                .collect(),
+        });
         Ok(Response::new(VersionAnswer {
             build: String::from(build),
             differing,
+            rules: virtax_cluster::rules_of(&state),
+            raise,
         }))
     }
 
@@ -190,7 +235,7 @@ impl Service for Api {
     ) -> Result<Response<NodesAnswer>, Status> {
         Ok(Response::new(NodesAnswer {
             controls: controls(self),
-            members: given(&self.state()),
+            members: self.with_held(given(&self.state())),
             leader: self.cluster.leader().map(|leader| leader.name.to_string()),
         }))
     }
@@ -205,7 +250,7 @@ impl Service for Api {
                 node: Some(node_answer::Node::Control(control)),
             }));
         }
-        given(&self.state())
+        self.with_held(given(&self.state()))
             .into_iter()
             .find(|member| member_name(member) == name)
             .map(|member| {

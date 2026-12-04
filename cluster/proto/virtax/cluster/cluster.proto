@@ -15,6 +15,8 @@ message Control {
   string at = 2;
   optional string build = 3;
   optional string held = 4;
+  // The rules this control node's build can apply, once it has said.
+  Applies applies = 5;
 }
 
 message Ingress {
@@ -79,6 +81,8 @@ message Member {
   optional uint64 disk_used = 18;
   optional uint64 disk_unpushed = 19;
   optional uint64 disk_cached = 20;
+  // The rules the member's build can apply, as it last said.
+  Applies applies = 21;
 }
 
 message WorkerPool {
@@ -193,6 +197,7 @@ message Change {
     AcmeAccount acme_account = 93;
     Prove prove = 94;
     Proved proved = 95;
+    RaiseRules raise_rules = 116;
   }
 }
 
@@ -313,6 +318,12 @@ message State {
   // The worker a start or wake named, by machine id, while the machine waits
   // for its disk to be let go by another worker.
   map<string, string> asked_on = 38;
+  // The rules every node applies changes by, from the change that raised
+  // them on; 0, in a state from before there were numbered rules, is the
+  // first rules, 1.
+  uint32 rules = 39;
+  // What each control node's build applies, by name, as it said.
+  map<string, Applies> control_applies = 40;
 }
 
 message Listener {

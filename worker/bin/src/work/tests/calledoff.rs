@@ -83,6 +83,9 @@ impl CalledOff {
         let answering = tokio::spawn(async move {
             let mut never = Vec::new();
             while let Some(asking) = asked.recv().await {
+                let Some(asking) = super::took_packets(asking) else {
+                    continue;
+                };
                 match &asking.asked {
                     crate::peers::Asked::Bring(coming) if coming.handed_over => {
                         never.push(asking);
@@ -411,8 +414,8 @@ async fn a_round_the_other_worker_never_holds_is_called_off_within_its_bound_and
         });
     let said = said.expect("the call-off is reported");
     assert!(
-        said.contains("round 0 of the machine's memory did not reach worker-1 within"),
-        "{said}"
+        said.contains("round 0 of the machine's memory did not reach worker-1"),
+        "the round stalled on every connection it was sent on, or ran out its bound, and says so: {said}"
     );
     bench.end().await;
 }

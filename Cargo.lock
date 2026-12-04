@@ -5217,6 +5217,8 @@ dependencies = [
  "prost-reflect",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -5495,6 +5497,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtax-poolread"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "crc32c",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "virtax-program"
 version = "0.0.0"
 dependencies = [
@@ -5502,6 +5515,7 @@ dependencies = [
  "http",
  "http-body",
  "hyper-util",
+ "libc",
  "nix 0.32.0",
  "opentelemetry",
  "opentelemetry-appender-tracing",
@@ -5678,6 +5692,7 @@ name = "virtax-worker"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "hickory-proto",
  "libc",
