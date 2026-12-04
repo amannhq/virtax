@@ -174,6 +174,29 @@ class Stage:
                                       "sh", "-c", command, timeout=timeout + 60)
         return ok, out, err
 
+    def vx_at(self, *args, timeout=300, as_json=True):
+        """vx ARGS as vx() does, with the times it began and ended on the control host's clock, in seconds:
+        (ok, answer, began, ended). A figure taken from them is what a caller on the control host sees, without
+        the ssh from here in between. began and ended are None when the control host did not answer."""
+        words = " ".join(shlex.quote(str(arg)) for arg in args)
+        command = (f"source ~/virtax-env && b=$(date +%s.%N) && {shlex.quote(self.vx_path)} "
+                   f"{'--json ' if as_json else ''}{words}; s=$?; echo \"nightly-clock $b $(date +%s.%N)\" >&2; "
+                   f"exit $s")
+        status, out, err = ssh(CONTROL, command, timeout=timeout)
+        began = ended = None
+        lines = err.splitlines()
+        if lines and lines[-1].startswith("nightly-clock "):
+            _, first, last = lines.pop().split()
+            began, ended = float(first), float(last)
+            err = "\n".join(lines)
+        if status == 0 and as_json:
+            try:
+                return True, json.loads(out) if out.strip() else {}, began, ended
+            except ValueError:
+                pass
+        said = " ".join((out + " " + err).split())[:600]
+        return status == 0, said, began, ended
+
     def listed(self, kind, *filters):
         ok, answer, _ = self.vx(kind, "list", *filters, timeout=120)
         if not ok or not isinstance(answer, dict):
@@ -334,11 +357,19 @@ def away_by_machine(worker):
     return {machine: (held or {}).get("away", 0) for machine, held in (regions.get("machines") or {}).items()}
 
 
-def main(stage_name, cleanup_reserve, body):
-    """Runs BODY(stage) as the stage NAME, or its cleanup; exits 0 when it ran to its end, 2 when it could not."""
+def main(stage_name, cleanup_reserve, body, cleanup=None):
+    """Runs BODY(stage) as the stage NAME, or its cleanup; exits 0 when it ran to its end, 2 when it could not.
+    CLEANUP(stage), when given, removes in --cleanup what a stopped run made outside the API (it returns the
+    names it could not remove)."""
     stage = Stage(stage_name, cleanup_reserve)
     if stage.cleaning:
-        sys.exit(cleanup_main(stage))
+        status = cleanup_main(stage)
+        if cleanup:
+            left = cleanup(stage)
+            if left:
+                print(f"left behind: {' '.join(left)}")
+                status = 1
+        sys.exit(status)
     extra = None
     try:
         extra = body(stage)
