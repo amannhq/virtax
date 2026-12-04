@@ -113,6 +113,6 @@ describe("the machine of a point", () => {
 
 describe("a host's target", () => {
   test("a host that points at nothing says so", () => {
-    expect(pointsAt({ id: "hst_1", hostname: "a.example.com" } as Host)).toMatch(/^Nothing/);
+    expect(pointsAt({ id: "hst_1", hostname: "a.example.com" } as Host)).toBe("Nothing: it answers as for a machine that does not answer");
   });
 });
