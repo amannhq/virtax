@@ -36,7 +36,8 @@ pub struct Room {
 const OPTION: u32 = 8;
 
 /// The public option's length, the ingress option's and the port.
-const PUBLIC_OPTION: u32 = size_of::<Room>() as u32;
+const PUBLIC_OPTION: u32 = option::PUBLIC_BYTES as u32;
+const _: () = assert!(size_of::<Room>() == option::PUBLIC_BYTES as usize);
 
 /// The bytes the option adds to a wrapped packet.
 pub const OPTION_BYTES: u16 = OPTION as u16;

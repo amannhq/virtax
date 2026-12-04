@@ -1,5 +1,5 @@
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Config, FlowKey, Net, host, place, reason, wrapped};
+use virtax_network_maps::{Address, Config, FlowKey, Net, host, option, place, reason, wrapped};
 
 use crate::decision::{self, Decision, Reason};
 use crate::egress::{self, Leaving};
@@ -78,7 +78,12 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
     {
         maps::entered(&flow, through);
         if wrapping.wrapped == wrapped::PUBLIC {
-            answers(&wrapping, &flow);
+            answers(
+                &wrapping,
+                &flow,
+                u16::from_be_bytes(packet.ip.length),
+                config,
+            );
         }
     }
     if wrapping.public.address != NO_PUBLIC.address
@@ -110,12 +115,16 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
 /// from this worker under the public port the ingress node named, when its
 /// address lies in one of this worker's own ranges whose answers leave from
 /// the worker; otherwise back through the ingress node, and an option this
-/// worker does not honour is counted. A packet that names none leaves what
-/// was learned for its flow as it is: the ingress node leaves the option off
-/// a packet too big to carry it.
-fn answers(wrapping: &Wrapping, flow: &FlowKey) {
+/// worker does not honour is counted. A packet of `length` bytes that names
+/// none though it could have carried the option came through a port whose
+/// answers go back through the ingress node, and so does its flow; one too
+/// big to carry it leaves what was learned for its flow as it is.
+fn answers(wrapping: &Wrapping, flow: &FlowKey, length: u16, config: &Config) {
     let public = &wrapping.public;
     if public.address == NO_PUBLIC.address {
+        if option::public_fits(length, config.mtu) && maps::answers_leave_here() {
+            maps::answer_through_ingress(flow);
+        }
         return;
     }
     if maps::answered_from_here(public.address) {

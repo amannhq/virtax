@@ -22,13 +22,14 @@ pub struct PublicOption {
     _pad: [u8; 2],
 }
 
-const OPTION: u32 = size_of::<PublicOption>() as u32;
+const OPTION: u32 = option::PUBLIC_BYTES as u32;
+const _: () = assert!(size_of::<PublicOption>() == option::PUBLIC_BYTES as usize);
 
 /// Whether an IP packet of `length` bytes still fits the underlay wrapped
 /// with the public option: the worker keeps what it learned for a flow, so a
 /// packet too big for it goes without, whole.
 pub fn fits(length: u16, config: &Config) -> bool {
-    u32::from(length) + OPTION <= u32::from(config.mtu)
+    option::public_fits(length, config.mtu)
 }
 
 const TTL: u8 = 64;

@@ -329,21 +329,121 @@ fn what_the_machine_opens_itself_leaves_as_before() {
     }
 }
 
-/// A packet of the flow that comes without the option, as the ingress node
-/// sends one too big to carry it, leaves what the worker learned as it is:
-/// the flow's answers go on leaving from the worker.
+/// A packet of the flow too big to carry the option, which the ingress
+/// node sends without it, leaves what the worker learned as it is: the
+/// flow's answers go on leaving from the worker.
 #[test]
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
-fn a_packet_without_the_option_leaves_what_the_worker_learned_for_its_flow() {
+fn a_packet_too_big_for_the_option_leaves_what_the_worker_learned_for_its_flow() {
     outside_network();
     let mut bench = Bench::new();
     bench.answered_from(&[block(PUBLIC, 32)]);
     let caller = (CALLER, CALLER_PORT);
     bench.wrapped_naming(Transport::Tcp, caller, (PUBLIC, GUARDED_PORT));
-    assert_delivered(&bench.wrapped_naming(Transport::Tcp, caller, ([0; 4], 0)));
-    assert!(bench.answer_kept(&flow(Transport::Tcp, caller)).is_some());
+    for length in [1439, 1450] {
+        let run = bench.sent_to_the_worker(
+            &wrapped_of_length(caller, length),
+            INGRESS,
+            wrapped::PUBLIC,
+            [0; 4],
+            ([0; 4], 0),
+        );
+        assert_delivered(&run);
+        assert!(
+            bench.answer_kept(&flow(Transport::Tcp, caller)).is_some(),
+            "{length} bytes"
+        );
+    }
     let run = bench.sent_by_the_machine(&answer(Transport::Tcp, MACHINE_PORT, caller));
     assert_left_from_the_worker(&run, Transport::Tcp, GUARDED_PORT, caller);
+}
+
+/// A caller that reuses its address and port to call, through a public port
+/// whose answers go back through the ingress node, the same machine port it
+/// once called through a port whose answers left from the worker: the packet
+/// could have carried the option and did not, so its answers go back through
+/// the ingress node, never under the old public port.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_caller_reusing_its_port_through_a_port_answered_through_the_ingress_node_is_answered_there() {
+    outside_network();
+    let mut bench = Bench::new();
+    bench.answered_from(&[block(PUBLIC, 32)]);
+    let caller = (CALLER, CALLER_PORT);
+    bench.wrapped_naming(Transport::Tcp, caller, (PUBLIC, GUARDED_PORT));
+    for length in [54, 1438] {
+        bench.wrapped_naming(Transport::Tcp, caller, (PUBLIC, GUARDED_PORT));
+        let run = bench.sent_to_the_worker(
+            &wrapped_of_length(caller, length),
+            INGRESS,
+            wrapped::PUBLIC,
+            [0; 4],
+            ([0; 4], 0),
+        );
+        assert_delivered(&run);
+        assert_eq!(
+            bench.answer_kept(&flow(Transport::Tcp, caller)),
+            None,
+            "{length} bytes could have carried the option"
+        );
+        let sent = answer(Transport::Tcp, MACHINE_PORT, caller);
+        assert_through_the_ingress_node(&bench.sent_by_the_machine(&sent), &sent);
+    }
+}
+
+/// A range switched back to through-ingress on the ingress node alone: its
+/// next call that fits the option comes without it, and from then on the
+/// flow's answers go back through the ingress node. What the ingress node
+/// wraps is what the worker is given, option and all.
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_port_switched_back_on_the_ingress_node_has_its_flows_answered_through_it_again() {
+    outside_network();
+    let mut bench = Bench::new();
+    bench.answered_from(&[block(PUBLIC, 32)]);
+    bench.answers_leave_from_the_worker(GUARDED_PORT, protocol::TCP);
+    let caller = (CALLER, CALLER_PORT);
+    let through = |bench: &mut Bench| {
+        bench.clear_option();
+        let run = bench.at_the_edge(&call(Transport::Tcp, caller, (PUBLIC, GUARDED_PORT)));
+        assert_eq!(run.action, REDIRECTED);
+        let public = bench.option().map_or(([0; 4], 0), |option| {
+            (option.address, u16::from_be_bytes(option.port))
+        });
+        assert_delivered(&bench.sent_to_the_worker(
+            &run.packet,
+            INGRESS,
+            wrapped::PUBLIC,
+            [0; 4],
+            public,
+        ));
+    };
+    through(&mut bench);
+    let run = bench.sent_by_the_machine(&answer(Transport::Tcp, MACHINE_PORT, caller));
+    assert_left_from_the_worker(&run, Transport::Tcp, GUARDED_PORT, caller);
+
+    hash::<PortKey, u8>(&mut bench.edge, names::FROM_WORKER)
+        .remove(&port_key(PUBLIC, GUARDED_PORT, protocol::TCP))
+        .expect("switched back");
+    through(&mut bench);
+    assert_eq!(bench.answer_kept(&flow(Transport::Tcp, caller)), None);
+    let sent = answer(Transport::Tcp, MACHINE_PORT, caller);
+    assert_through_the_ingress_node(&bench.sent_by_the_machine(&sent), &sent);
+}
+
+/// What the ingress node wraps to the worker for a call from `caller` whose
+/// IP packet is `length` bytes.
+fn wrapped_of_length(caller: (Address, u16), length: usize) -> Vec<u8> {
+    bench::packet(
+        (
+            virtax_network_maps::hardware(WORKER),
+            virtax_network_maps::hardware(MACHINE),
+        ),
+        Transport::Tcp,
+        caller,
+        (MACHINE, MACHINE_PORT),
+        &vec![0x5a; length - 40],
+    )
 }
 
 /// An answer the worker has no route out for goes back through the ingress

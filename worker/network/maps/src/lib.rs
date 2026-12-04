@@ -36,6 +36,17 @@ pub mod option {
     /// The public option's data, in four-byte words: address, port, two
     /// bytes of padding.
     pub const PUBLIC_WORDS: u8 = 2;
+    /// The bytes the public option adds to a wrapped packet: its header and
+    /// its data.
+    pub const PUBLIC_BYTES: u16 = 4 + 4 * PUBLIC_WORDS as u16;
+
+    /// Whether an IP packet of `length` bytes fits a network of `mtu`
+    /// wrapped with the public option. The ingress node adds the option only
+    /// to a packet that fits; a worker takes a packet that fits and comes
+    /// without it as from a port whose answers do not leave from the worker.
+    pub const fn public_fits(length: u16, mtu: u16) -> bool {
+        length as u32 + PUBLIC_BYTES as u32 <= mtu as u32
+    }
 }
 
 pub mod place {
