@@ -102,41 +102,72 @@ static long virtax_storage_unlocked_ioctl(struct file *file, unsigned int comman
 	}
 }
 
+/*
+ * Reads the layer's pages a run (64 pages) at a time, so that pages put
+ * away in consecutive slots are read from the file in one read each run
+ * (virtax_storage_pages), not one page at a time.
+ */
 static ssize_t virtax_storage_read(struct file *file, char __user *to, size_t count, loff_t *position)
 {
 	struct virtax_handle *handle = READ_ONCE(file->private_data);
-	struct page *bounce;
+	struct {
+		struct page *bounces[VIRTAX_RUN_PAGES];
+		struct page *pages[VIRTAX_RUN_PAGES];
+	} *run;
+	struct page **bounces;
+	struct page **pages;
 	size_t done = 0;
 	ssize_t failed = 0;
+	u32 made = 0;
+	u32 at;
 
 	if (!handle || handle->incoming || *position < 0)
 		return -EINVAL;
-	bounce = alloc_page(GFP_KERNEL);
-	if (!bounce)
+	run = kzalloc(sizeof(*run), GFP_KERNEL);
+	if (!run)
 		return -ENOMEM;
-	while (done < count) {
-		u64 at = *position + done;
-		size_t offset = at & (PAGE_SIZE - 1);
-		size_t length = min_t(size_t, PAGE_SIZE - offset, count - done);
-		struct page *page = virtax_storage_page(handle->layer, at >> PAGE_SHIFT, bounce);
-		void *address;
-		unsigned long left;
+	bounces = run->bounces;
+	pages = run->pages;
+	while (done < count && !failed) {
+		u64 first = (*position + done) >> PAGE_SHIFT;
+		u64 last = (*position + count - 1) >> PAGE_SHIFT;
+		u32 many = min_t(u64, last - first + 1, VIRTAX_RUN_PAGES);
 
-		if (!page) {
-			failed = -ENODATA;
-			break;
+		for (; made < many; made++) {
+			bounces[made] = alloc_page(GFP_KERNEL);
+			if (!bounces[made]) {
+				failed = -ENOMEM;
+				break;
+			}
 		}
-		address = kmap_local_page(page);
-		left = copy_to_user(to + done, address + offset, length);
-		kunmap_local(address);
-		if (left) {
-			failed = -EFAULT;
+		if (failed)
 			break;
+		virtax_storage_pages(handle->layer, first, many, bounces, pages);
+		for (at = 0; at < many && done < count; at++) {
+			u64 here = *position + done;
+			size_t offset = here & (PAGE_SIZE - 1);
+			size_t length = min_t(size_t, PAGE_SIZE - offset, count - done);
+			void *address;
+			unsigned long left;
+
+			if (!pages[at]) {
+				failed = -ENODATA;
+				break;
+			}
+			address = kmap_local_page(pages[at]);
+			left = copy_to_user(to + done, address + offset, length);
+			kunmap_local(address);
+			if (left) {
+				failed = -EFAULT;
+				break;
+			}
+			done += length;
 		}
-		done += length;
 		cond_resched();
 	}
-	__free_page(bounce);
+	for (at = 0; at < made; at++)
+		__free_page(bounces[at]);
+	kfree(run);
 	*position += done;
 	return done ? done : failed;
 }

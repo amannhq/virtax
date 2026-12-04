@@ -20,6 +20,7 @@ void virtax_memory_sealed(void *memory);
 void virtax_memory_laid(void *memory);
 void virtax_nap(void);
 void *virtax_taken_memory(struct file *file);
+void virtax_storage_pages(void *layer, u64 first, u64 count, struct page **bounces, struct page **pages);
 int virtax_fault(void *memory, u64 offset, struct vm_fault *vmf, bool write, struct page *current_page);
 u64 virtax_release(void *memory, u64 first, u64 count);
 int virtax_storage_open(const char *name, bool incoming, void **layer, u64 *size);
