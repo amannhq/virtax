@@ -85,6 +85,7 @@ fn isolated<T: Send>(name: &str, test: impl FnOnce(Settings) -> T + Send) -> T {
         pins: pins.0.clone(),
         outside: None,
         edges: Vec::new(),
+        answered_from: Vec::new(),
     };
     std::thread::scope(|scope| {
         scope
@@ -180,6 +181,7 @@ fn the_network_opens_only_with_a_gateway_among_the_hosts_of_the_range() {
             pins: PathBuf::from("/nowhere"),
             outside: None,
             edges: Vec::new(),
+            answered_from: Vec::new(),
         });
         assert!(
             matches!(opened, Err(Error::Gateway { .. })),
@@ -1269,6 +1271,82 @@ fn what_a_machine_sends_to_the_outside_is_forwarded_under_a_strict_check() {
     });
 }
 
+/// A public flow whose answers left from the worker the machine comes from
+/// leaves from this one under the same public port, from the first packet,
+/// when the port's address lies in this worker's own ranges whose answers
+/// leave from it; otherwise its answers go back through the ingress node. A
+/// carry undone takes the answers away with the flow, and forgetting the
+/// machine's connections forgets them.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_public_flow_carried_keeps_its_answers_leaving_from_the_worker_when_they_are_this_workers() {
+    use std::net::SocketAddrV4;
+
+    use crate::{Connections, Flow, PublicFlow};
+    isolated("carried-answers", |mut settings| {
+        settings.answered_from = vec!["198.51.100.0/24".parse().expect("a block")];
+        let mut network = Network::open(settings).expect("the network opens");
+        let machine = Ipv4Addr::new(10, 1, 2, 3);
+        let public = |port: u16, answers: Option<SocketAddrV4>| PublicFlow {
+            flow: Flow {
+                machine,
+                machine_port: 80,
+                other: Ipv4Addr::new(203, 0, 113, 7),
+                other_port: port,
+                transport: Transport::Tcp,
+            },
+            ingress: INGRESS,
+            answers,
+        };
+        let ours = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 443);
+        let theirs = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 443);
+        let given = Connections {
+            public: vec![
+                public(40000, Some(ours)),
+                public(40001, Some(theirs)),
+                public(40002, None),
+            ],
+            outside: Vec::new(),
+        };
+        let carried = network
+            .carry_for(&[machine], &given, Duration::from_secs(3600))
+            .expect("carried");
+        let mut kept = network
+            .connections(machine)
+            .expect("the connections")
+            .public;
+        kept.sort_by_key(|public| public.flow.other_port);
+        assert_eq!(
+            kept,
+            [
+                public(40000, Some(ours)),
+                public(40001, None),
+                public(40002, None)
+            ],
+            "only the answers under this worker's own range leave from it"
+        );
+
+        network.uncarry(&carried).expect("the carry is undone");
+        let answers = table::<maps::FlowKey, maps::Back>(&mut network.ebpf, names::ANSWERS)
+            .expect("the answers")
+            .keys()
+            .count();
+        assert_eq!(answers, 0, "the answers go with the carry undone");
+
+        network
+            .carry(&given, Duration::from_secs(3600))
+            .expect("carried again");
+        network
+            .forget_connections_of(&[machine])
+            .expect("forgotten");
+        let answers = table::<maps::FlowKey, maps::Back>(&mut network.ebpf, names::ANSWERS)
+            .expect("the answers")
+            .keys()
+            .count();
+        assert_eq!(answers, 0, "forgetting the machine forgets its answers");
+    });
+}
+
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn the_connections_of_a_machine_are_carried_to_the_worker_it_moves_to() {
@@ -1288,6 +1366,7 @@ fn the_connections_of_a_machine_are_carried_to_the_worker_it_moves_to() {
             public: vec![PublicFlow {
                 flow: flow(80, Transport::Tcp),
                 ingress: INGRESS,
+                answers: None,
             }],
             outside: vec![
                 OutsideFlow {
@@ -1378,6 +1457,7 @@ fn undoing_a_carry_keeps_what_the_machine_left_here_from_an_earlier_stay() {
                     public: vec![PublicFlow {
                         flow: flow(machine, 80),
                         ingress: INGRESS,
+                        answers: None,
                     }],
                     outside: vec![left(machine, 41000)],
                 },
@@ -1390,6 +1470,7 @@ fn undoing_a_carry_keeps_what_the_machine_left_here_from_an_earlier_stay() {
                     public: vec![PublicFlow {
                         flow: flow(other, 81),
                         ingress: INGRESS,
+                        answers: None,
                     }],
                     outside: Vec::new(),
                 },
@@ -1403,6 +1484,7 @@ fn undoing_a_carry_keeps_what_the_machine_left_here_from_an_earlier_stay() {
                     public: vec![PublicFlow {
                         flow: flow(machine, 8080),
                         ingress: INGRESS,
+                        answers: None,
                     }],
                     outside: vec![
                         left(machine, 41000),
@@ -1424,6 +1506,7 @@ fn undoing_a_carry_keeps_what_the_machine_left_here_from_an_earlier_stay() {
                     public: vec![PublicFlow {
                         flow: flow(machine, 9090),
                         ingress: INGRESS,
+                        answers: None,
                     }],
                     outside: Vec::new(),
                 },

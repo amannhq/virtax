@@ -28,9 +28,20 @@ pub(crate) struct ReleaseManifest {
     kernel_releases: Vec<String>,
     #[allow(dead_code)]
     guest_library: String,
+    /// The keys of the cluster's configuration the release's nodes know that
+    /// a node of an older release refuses.
+    #[serde(default)]
+    knows: Vec<String>,
 }
 
+/// The key of a range that says how the answers to its public ports leave.
+pub(crate) const ANSWERS: &str = "ranges.answers";
+
 impl ReleaseManifest {
+    pub(crate) fn knows(&self, key: &str) -> bool {
+        self.knows.iter().any(|known| known == key)
+    }
+
     /// The kernels this release carries the host module for.
     pub(crate) fn kernels(&self) -> Vec<String> {
         if self.kernel_releases.is_empty() {
@@ -273,29 +284,75 @@ async fn fetch_manifest(base_url: &str, requested_version: &str) -> Result<Relea
     Ok(manifest)
 }
 
+/// Whether the cluster file has a range say how the answers to its public
+/// ports leave.
+pub(crate) fn sets_answers(spec: &ClusterSpec) -> bool {
+    spec.cluster
+        .ranges
+        .iter()
+        .any(|range| range.get("answers").is_some())
+}
+
+/// Why a release that does not say it knows a range's answers is refused
+/// while the cluster file sets them.
+pub(crate) fn answers_unknown_to(version: &str) -> String {
+    format!(
+        "cluster.ranges sets answers, and release {version} does not say it knows the key: a node \
+         reads its configuration strictly and does not start with a key it does not know; install \
+         a release that knows it, or leave answers out"
+    )
+}
+
+/// The node's check that the release it runs, if it can tell, is `version`
+/// itself, while the cluster file sets answers.
+pub(crate) fn answers_check(role: &str, version: &str) -> String {
+    let refusal = shell_quote(&format!(
+        "and cluster.ranges sets answers, which a node of an older release refuses: it reads its \
+         configuration strictly and does not start with a key it does not know. Install release \
+         {version} on every node without answers first, then set answers"
+    ));
+    format!(
+        r#"installed=$(cat /var/lib/virtax/installed-server-version-{role} 2>/dev/null || echo none)
+case "$installed" in none|{wanted}) ;; *) echo "this node runs release $installed, "{refusal} >&2; exit 1 ;; esac
+"#,
+        wanted = shell_quote(version),
+    )
+}
+
 async fn preflight(spec: &ClusterSpec, manifest: &ReleaseManifest) -> Result<()> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
+    let answers = sets_answers(spec);
+    let mut failed = Vec::new();
+    if answers && !manifest.knows(ANSWERS) {
+        failed.push(answers_unknown_to(&manifest.version));
+    }
+    let answers_check = |role: &str| match answers {
+        true => answers_check(role, &manifest.version),
+        false => String::new(),
+    };
 
     for node in &spec.control {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        checks.spawn(async move { preflight_host(&name, &target, None).await });
+        let check = answers_check("control");
+        checks.spawn(async move { preflight_host(&name, &target, None, &check).await });
     }
     for node in &spec.worker {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = kernel_check(&manifest.version, &manifest.kernels());
-        checks.spawn(async move { preflight_host(&name, &target, Some(&check)).await });
+        let kernel = kernel_check(&manifest.version, &manifest.kernels());
+        let check = answers_check("worker");
+        checks.spawn(async move { preflight_host(&name, &target, Some(&kernel), &check).await });
     }
     for node in &spec.ingress {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        checks.spawn(async move { preflight_host(&name, &target, None).await });
+        let check = answers_check("ingress");
+        checks.spawn(async move { preflight_host(&name, &target, None, &check).await });
     }
 
     // Every node is checked before any is changed, and every failure is named, not only the first.
-    let mut failed = Vec::new();
     while let Some(joined) = checks.join_next().await {
         if let Err(error) = joined.context("preflight task panicked")? {
             failed.push(format!("{error:#}"));
@@ -316,7 +373,12 @@ pub(crate) fn preflight_refusal(mut failed: Vec<String>) -> Result<()> {
     )
 }
 
-async fn preflight_host(name: &str, target: &str, worker_kernel: Option<&str>) -> Result<()> {
+async fn preflight_host(
+    name: &str,
+    target: &str,
+    worker_kernel: Option<&str>,
+    answers_check: &str,
+) -> Result<()> {
     let mut script = String::from(
         r#"set -eu
 sudo -n true >/dev/null 2>&1 || { echo "passwordless sudo is required" >&2; exit 1; }
@@ -335,6 +397,7 @@ command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required"
         );
         script.push_str(kernel_check);
     }
+    script.push_str(answers_check);
 
     ssh::run_stdin(target, "sh -s", script.as_bytes())
         .await

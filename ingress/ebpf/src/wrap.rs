@@ -2,15 +2,41 @@ use core::mem::offset_of;
 
 use aya_ebpf::EbpfContext;
 use aya_ebpf::bindings::{__sk_buff, BPF_F_ZERO_CSUM_TX, bpf_tunnel_key};
-use aya_ebpf::helpers::{bpf_skb_get_tunnel_key, bpf_skb_set_tunnel_key};
+use aya_ebpf::helpers::{bpf_skb_get_tunnel_key, bpf_skb_set_tunnel_key, bpf_skb_set_tunnel_opt};
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Config, flags};
+use virtax_network_maps::{Address, Back, Config, flags, option};
+
+use crate::maps;
+
+/// The public option as it is on the wire: its class, its type (the top bit,
+/// critical, clear), its length in four-byte words, and the public port's
+/// address and port.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PublicOption {
+    class: [u8; 2],
+    kind: u8,
+    words: u8,
+    address: Address,
+    port: [u8; 2],
+    _pad: [u8; 2],
+}
+
+const OPTION: u32 = size_of::<PublicOption>() as u32;
 
 const TTL: u8 = 64;
 const KEY: u32 = offset_of!(bpf_tunnel_key, __bindgen_anon_3) as u32;
 const WHOLE_KEY: u32 = size_of::<bpf_tunnel_key>() as u32;
 
-pub fn wrap(ctx: &TcContext, config: &Config, remote: Address, wrapped: u32) -> Result<(), ()> {
+/// Wraps the packet to `remote`; with `public`, adds the public option that
+/// has the worker send the answers out under that address and port.
+pub fn wrap(
+    ctx: &TcContext,
+    config: &Config,
+    remote: Address,
+    wrapped: u32,
+    public: Option<Back>,
+) -> Result<(), ()> {
     // SAFETY: bpf_tunnel_key is plain integers, for which zero is a valid value.
     let mut key: bpf_tunnel_key = unsafe { core::mem::zeroed() };
     key.tunnel_id = wrapped;
@@ -25,6 +51,25 @@ pub fn wrap(ctx: &TcContext, config: &Config, remote: Address, wrapped: u32) -> 
             WHOLE_KEY,
             u64::from(BPF_F_ZERO_CSUM_TX),
         )
+    };
+    if set < 0 {
+        return Err(());
+    }
+    let Some(public) = public else {
+        return Ok(());
+    };
+    let room = maps::option().ok_or(())?;
+    // SAFETY: the pointer is this CPU's slot of the option map, valid for the program's run and used by nothing else meanwhile.
+    let set = unsafe {
+        *room = PublicOption {
+            class: option::CLASS.to_be_bytes(),
+            kind: option::PUBLIC,
+            words: option::PUBLIC_WORDS,
+            address: public.address,
+            port: public.port,
+            _pad: [0; 2],
+        };
+        bpf_skb_set_tunnel_opt(ctx.as_ptr().cast::<__sk_buff>(), room.cast(), OPTION)
     };
     if set < 0 { Err(()) } else { Ok(()) }
 }

@@ -3,8 +3,8 @@ use aya_ebpf::helpers::bpf_ktime_get_ns;
 use aya_ebpf::macros::map;
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray};
 use virtax_network_maps::{
-    Address, Config, Egress, FlowKey, Host, Left, Net, Tap, Through, Trace, flags, host, most,
-    reason,
+    Address, Back, Block, Blocks, Config, Egress, FlowKey, Host, Left, MOST_BLOCKS, Net, Tap,
+    Through, Trace, flags, host, most, reason,
 };
 
 use crate::packet::tcp;
@@ -26,6 +26,16 @@ static SERVICES: HashMap<Address, u8> = HashMap::pinned(most::SERVICES, 0);
 
 #[map(name = "VIRTAX_FLOWS")]
 static FLOWS: LruHashMap<FlowKey, Through> = LruHashMap::pinned(most::FLOWS, 0);
+
+/// The public port each call came to, for the flows whose answers leave
+/// from this worker rather than back through the ingress node.
+#[map(name = "VIRTAX_ANSWERS")]
+static ANSWERS: LruHashMap<FlowKey, Back> = LruHashMap::pinned(most::FLOWS, 0);
+
+/// The blocks of this worker's own ranges whose answers leave from the
+/// worker: the only public addresses it sends answers out under.
+#[map(name = "VIRTAX_ANSWERED_FROM")]
+static ANSWERED_FROM: Array<Blocks> = Array::pinned(1, 0);
 
 #[map(name = "VIRTAX_OPENED")]
 static OPENED: LruHashMap<FlowKey, u64> = LruHashMap::pinned(most::FLOWS, 0);
@@ -53,10 +63,75 @@ static DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(reason::MOST, 0);
 /// Room for a Geneve option off the stack, which the programs that wrap
 /// have little of.
 #[map(name = "VIRTAX_OPTION")]
-static OPTION: PerCpuArray<crate::wrap::IngressOption> = PerCpuArray::with_max_entries(1, 0);
+static OPTION: PerCpuArray<crate::wrap::Room> = PerCpuArray::with_max_entries(1, 0);
 
-pub fn option() -> Option<*mut crate::wrap::IngressOption> {
+/// Room for a route lookup off the stack, which the machine's program has
+/// little of.
+#[map(name = "VIRTAX_FIB")]
+static FIB: PerCpuArray<aya_ebpf::bindings::bpf_fib_lookup> = PerCpuArray::with_max_entries(1, 0);
+
+pub fn option() -> Option<*mut crate::wrap::Room> {
     OPTION.get_ptr_mut(0)
+}
+
+pub fn fib() -> Option<*mut aya_ebpf::bindings::bpf_fib_lookup> {
+    FIB.get_ptr_mut(0)
+}
+
+/// Whether any of this worker's ranges has its answers leave from it.
+pub fn answers_leave_here() -> bool {
+    // SAFETY: the pointer is the array's only value, valid for the program's run; a one-byte read cannot tear.
+    ANSWERED_FROM
+        .get_ptr(0)
+        .is_some_and(|blocks| unsafe { (*blocks).count } != 0)
+}
+
+/// Whether `address` lies in one of this worker's ranges whose answers leave
+/// from it.
+pub fn answered_from_here(address: Address) -> bool {
+    let Some(blocks) = ANSWERED_FROM.get_ptr(0) else {
+        return false;
+    };
+    // SAFETY: as in answers_leave_here; the worker writes the value whole.
+    let count = usize::from(unsafe { (*blocks).count });
+    let mut at = 0;
+    while at < MOST_BLOCKS && at < count {
+        // SAFETY: as above, and at is below the array's length.
+        let block: Block = unsafe { (*blocks).blocks[at] };
+        let mask = u32::from_ne_bytes(block.mask);
+        if u32::from_ne_bytes(address) & mask == u32::from_ne_bytes(block.address) & mask {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+pub fn answer_here(key: &FlowKey, public: &Back) {
+    let known = match ANSWERS.get_ptr(key) {
+        // SAFETY: the pointer is the map's value for this key, valid for the program's run.
+        Some(at) => unsafe { (*at).address == public.address && (*at).port == public.port },
+        None => false,
+    };
+    if !known {
+        let _ = ANSWERS.insert(key, public, u64::from(BPF_ANY));
+    }
+}
+
+pub fn answer_through_ingress(key: &FlowKey) {
+    if ANSWERS.get_ptr(key).is_some() {
+        let _ = ANSWERS.remove(key);
+    }
+}
+
+/// The public port the answers of flow `key` leave under from this worker;
+/// [`crate::wrap::NO_PUBLIC`] when they go back through the ingress node.
+pub fn answer(key: &FlowKey) -> Back {
+    match ANSWERS.get_ptr(key) {
+        // SAFETY: the pointer is the map's value for this key, valid for the program's run; the worker and the programs write it whole.
+        Some(at) => unsafe { *at },
+        None => crate::wrap::NO_PUBLIC,
+    }
 }
 
 pub fn config() -> Option<&'static Config> {

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::iter;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,7 +10,9 @@ use aya::programs::links::{FdLink, LinkOrder, PinnedLink};
 use aya::programs::tc::{SchedClassifier, SchedClassifierLink, TcAttach, TcAttachType};
 use aya::{Ebpf, EbpfError, EbpfLoader, Pod};
 use tracing::{debug, info, warn};
-use virtax_network_maps::{self as maps, Address, GENEVE_PORT, MOST_NAME_SERVERS, names};
+use virtax_network_maps::{
+    self as maps, Address, GENEVE_PORT, MOST_BLOCKS, MOST_NAME_SERVERS, names,
+};
 
 use crate::entries::{self, Located};
 use crate::netlink::{Change, Kind, Netlink};
@@ -24,7 +26,7 @@ use crate::{
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 
-const MAPS: [&str; 14] = [
+const MAPS: [&str; 17] = [
     names::NETS,
     names::TAPS,
     names::HOSTS,
@@ -39,6 +41,9 @@ const MAPS: [&str; 14] = [
     names::SEEN,
     names::CONFIG,
     names::TRACE,
+    names::ANSWERS,
+    names::ANSWERED_FROM,
+    names::FROM_WORKER,
 ];
 const GONE: [&str; 2] = ["VIRTAX_REPLIES", "VIRTAX_BACK"];
 pub(crate) const TAPS: &str = "taps";
@@ -113,6 +118,17 @@ pub struct Network {
     dropped: Vec<u64>,
 }
 
+/// What the packet programs counted over a while.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Counted {
+    /// The packets dropped, by the reason's name.
+    pub dropped: Vec<(&'static str, u64)>,
+    /// The answers carried back through the ingress node because the public
+    /// port a call named was not this worker's to send from: delivered, not
+    /// dropped.
+    pub carried_back: u64,
+}
+
 /// What a tap was set up as: the device's index, its program attached to
 /// that device's ingress and its entry in the taps' map, for `address`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +165,9 @@ impl Network {
     pub fn open(settings: Settings) -> Result<Self, Error> {
         if settings.name_servers.len() > MOST_NAME_SERVERS {
             return Err(Error::NameServers(settings.name_servers.len()));
+        }
+        if settings.answered_from.len() > MOST_BLOCKS {
+            return Err(Error::AnsweredFrom(settings.answered_from.len()));
         }
         if !settings.addresses.holds_host(settings.gateway) {
             return Err(Error::Gateway {
@@ -245,7 +264,19 @@ impl Network {
             .map_mut(names::CONFIG)
             .ok_or(Error::NoMap(names::CONFIG))?;
         let mut array: Array<&mut MapData, maps::Config> = Array::try_from(map).map_err(failed)?;
-        array.set(0, &config, 0).map_err(failed)
+        array.set(0, &config, 0).map_err(failed)?;
+        let answered_from = entries::blocks(&self.settings.answered_from)
+            .ok_or(Error::AnsweredFrom(self.settings.answered_from.len()))?;
+        let failed = |source| Error::Map {
+            name: names::ANSWERED_FROM,
+            source,
+        };
+        let map = self
+            .ebpf
+            .map_mut(names::ANSWERED_FROM)
+            .ok_or(Error::NoMap(names::ANSWERED_FROM))?;
+        let mut array: Array<&mut MapData, maps::Blocks> = Array::try_from(map).map_err(failed)?;
+        array.set(0, &answered_from, 0).map_err(failed)
     }
 
     /// Has tap `name` carry the net of `address`: the device made when it is
@@ -434,6 +465,8 @@ impl Network {
         )?;
         bring(&mut self.ebpf, names::SERVICES, &services, entries::always)?;
         if let Some(edge) = &mut self.edge {
+            let from_worker = entries::from_worker(&routes.public, &self.settings.answered_from);
+            bring(edge, names::FROM_WORKER, &from_worker, entries::always)?;
             bring(edge, names::PUBLIC, &public, entries::always)?;
         }
 
@@ -515,15 +548,19 @@ impl Network {
         let machines: Vec<Address> = addresses.iter().map(Ipv4Addr::octets).collect();
         Ok(
             forget_in::<maps::Through>(&mut self.ebpf, names::FLOWS, &machines)?
+                + forget_in::<maps::Back>(&mut self.ebpf, names::ANSWERS, &machines)?
                 + forget_in::<u64>(&mut self.ebpf, names::OPENED, &machines)?
                 + forget_in::<maps::Left>(&mut self.ebpf, names::LEFT, &machines)?,
         )
     }
 
-    /// What the packet programs dropped since this was last asked, by the
-    /// reason's name, only the reasons that dropped any; the first answer is
-    /// everything since the programs were loaded.
-    pub fn drops_since(&mut self) -> Vec<(&'static str, u64)> {
+    /// What the packet programs counted since this was last asked: what
+    /// they dropped, by the reason's name, only the reasons that dropped
+    /// any, and apart from it the answers they carried back through the
+    /// ingress node though it named a public port, which are delivered and
+    /// not dropped. The first answer is everything since the programs were
+    /// loaded.
+    pub fn drops_since(&mut self) -> Counted {
         let most = virtax_network_maps::reason::MOST;
         let mut now = vec![0_u64; most as usize];
         for ebpf in std::iter::once(&self.ebpf).chain(self.edge.as_ref()) {
@@ -540,26 +577,39 @@ impl Network {
             }
         }
         let before = std::mem::replace(&mut self.dropped, now);
-        self.dropped
-            .iter()
-            .enumerate()
-            .filter_map(|(reason, total)| {
-                let since = total.saturating_sub(before.get(reason).copied().unwrap_or(0));
-                let reason = u32::try_from(reason).ok()?;
-                (since > 0).then(|| (virtax_network_maps::reason::name(reason), since))
-            })
-            .collect()
+        let mut counted = Counted::default();
+        for (reason, total) in self.dropped.iter().enumerate() {
+            let since = total.saturating_sub(before.get(reason).copied().unwrap_or(0));
+            let Ok(reason) = u32::try_from(reason) else {
+                continue;
+            };
+            match reason {
+                _ if since == 0 => {}
+                maps::reason::ANSWER_NOT_OURS => counted.carried_back = since,
+                _ => counted
+                    .dropped
+                    .push((virtax_network_maps::reason::name(reason), since)),
+            }
+        }
+        counted
     }
 
     pub fn connections(&mut self, address: Ipv4Addr) -> Result<Connections, Error> {
         let machine = address.octets();
         let now = system::monotonic();
+        let answers: HashMap<maps::FlowKey, maps::Back> =
+            entries_of::<maps::Back>(&mut self.ebpf, names::ANSWERS, machine)?
+                .into_iter()
+                .collect();
         let public = entries_of::<maps::Through>(&mut self.ebpf, names::FLOWS, machine)?
             .into_iter()
             .filter_map(|(key, through)| {
                 Some(PublicFlow {
                     flow: entries::flow(&key)?,
                     ingress: Ipv4Addr::from(through.ingress),
+                    answers: answers.get(&key).map(|public| {
+                        SocketAddrV4::new(public.address.into(), u16::from_be_bytes(public.port))
+                    }),
                 })
             })
             .collect();
@@ -632,6 +682,7 @@ impl Network {
                     })?;
             }
         }
+        let refused = self.carry_answers(&connections.public)?;
         let this = self.settings.underlay;
         for outside in &connections.outside {
             let key = entries::flow_key(&outside.flow);
@@ -670,11 +721,52 @@ impl Network {
         info!(
             public = connections.public.len(),
             outside = connections.outside.len(),
+            refused,
             added = carried.added.len(),
             left_behind = left_behind.as_secs(),
             "connections carried"
         );
         Ok(carried)
+    }
+
+    /// Has the carried public flows whose answers left from the worker they
+    /// come from leave from this one, under the same public port, where that
+    /// port's address lies in this worker's own ranges whose answers leave
+    /// from the worker; the others' answers go back through the ingress
+    /// node. Says how many that refused.
+    fn carry_answers(&mut self, public: &[PublicFlow]) -> Result<usize, Error> {
+        let mut answers = table::<maps::FlowKey, maps::Back>(&mut self.ebpf, names::ANSWERS)?;
+        let mut refused = 0;
+        for flow in public {
+            let key = entries::flow_key(&flow.flow);
+            let ours = flow.answers.filter(|under| {
+                self.settings
+                    .answered_from
+                    .iter()
+                    .any(|block| block.contains(*under.ip()))
+            });
+            let done = match ours {
+                Some(under) => answers.insert(&key, &entries::back(under), 0),
+                None => {
+                    refused += usize::from(flow.answers.is_some());
+                    match answers.get(&key, 0) {
+                        Ok(_) => answers.remove(&key),
+                        Err(_) => Ok(()),
+                    }
+                }
+            };
+            done.map_err(|source| Error::Map {
+                name: names::ANSWERS,
+                source,
+            })?;
+        }
+        if refused > 0 {
+            warn!(
+                refused,
+                "carried answers under public addresses in none of this worker's ranges whose answers leave from it go back through the ingress node"
+            );
+        }
+        Ok(refused)
     }
 
     /// Undoes what `carried` says a carry added, for a machine that does not
@@ -697,6 +789,12 @@ impl Network {
             let mut flows = table::<maps::FlowKey, maps::Through>(&mut self.ebpf, names::FLOWS)?;
             for key in &public {
                 removed += usize::from(flows.remove(key).is_ok());
+            }
+        }
+        {
+            let mut answers = table::<maps::FlowKey, maps::Back>(&mut self.ebpf, names::ANSWERS)?;
+            for key in &public {
+                let _ = answers.remove(key);
             }
         }
         for (name, key) in &carried.added {

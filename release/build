@@ -202,7 +202,8 @@ cat >"$out/manifest.json" <<MANIFEST
   "version": "$version",
   "kernel_release": "${kernel_releases[0]}",
   "kernel_releases": [${kernel_list%, }],
-  "guest_library": "$guest_library"
+  "guest_library": "$guest_library",
+  "knows": ["ranges.answers"]
 }
 MANIFEST
 

@@ -106,6 +106,9 @@ message Flow {
 message PublicFlow {
   Flow flow = 1;
   string ingress = 2;
+  // The public port, address:port, the flow's answers leave under from the
+  // worker; absent when they go back through the ingress node.
+  optional string answers = 3;
 }
 
 message OutsideFlow {

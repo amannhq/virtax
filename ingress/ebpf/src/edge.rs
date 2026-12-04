@@ -30,7 +30,8 @@ fn decide(ctx: &TcContext, config: &Config) -> Outcome {
     let Some(flow) = Flow::read(ctx) else {
         return Outcome::pass();
     };
-    let Some(public) = maps::public(&flow.key(End::Destination)) else {
+    let port = flow.key(End::Destination);
+    let Some(public) = maps::public(&port) else {
         return Outcome::pass();
     };
     if !allowed(public, flow.source.address) {
@@ -61,7 +62,10 @@ fn decide(ctx: &TcContext, config: &Config) -> Outcome {
             maps::seen(machine.address);
             Outcome::redirect(ifindex, machine.address)
         }
-        Place::There { worker } => Outcome::wrap(ctx, config, worker, wrapped::PUBLIC),
+        Place::There { worker } => {
+            let answers = maps::from_worker(&port).then(|| back(flow.destination));
+            Outcome::wrap(ctx, config, worker, wrapped::PUBLIC, answers)
+        }
     }
 }
 

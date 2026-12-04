@@ -3,6 +3,8 @@
 //! another underlay address to this host's tunnel port, and what the worker
 //! the machine is on enters for them.
 
+use std::net::SocketAddrV4;
+
 use super::*;
 
 const CALLER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
@@ -220,6 +222,86 @@ fn an_option_from_a_host_that_is_no_worker_or_naming_no_ingress_enters_nothing()
             entered(&mut network, 40003),
             None,
             "an option naming an address that is no ingress node is ignored"
+        );
+    });
+}
+
+/// A Geneve packet of kind `wrapped` whose one option names the public port
+/// `public` in `words` four-byte words, around the Ethernet frame `inner`.
+fn geneve_public(wrapped: u32, public: SocketAddrV4, words: u8, inner: &[u8]) -> Vec<u8> {
+    let vni = wrapped.to_be_bytes();
+    let mut packet = vec![words + 1, 0, 0x65, 0x58, vni[1], vni[2], vni[3], 0];
+    let class = maps::option::CLASS.to_be_bytes();
+    packet.extend([class[0], class[1], maps::option::PUBLIC, words]);
+    packet.extend(public.ip().octets());
+    packet.extend(public.port().to_be_bytes());
+    packet.extend(std::iter::repeat_n(0, usize::from(words) * 4 - 6));
+    packet.extend(inner);
+    packet
+}
+
+/// The public port the answers of the flow from the caller's port `port`
+/// leave under from this worker, waiting up to a second for its flow.
+fn answers_within(network: &mut Network, port: u16) -> Option<Option<SocketAddrV4>> {
+    entered_within(network, port)?;
+    network
+        .connections(MACHINE)
+        .expect("the connections")
+        .public
+        .iter()
+        .find(|public| public.flow.other_port == port)
+        .map(|public| public.answers)
+}
+
+/// The public option over the real tunnel: an ingress node naming a public
+/// port in this worker's own ranges whose answers leave from it has the
+/// flow's answers leave under it; one outside them, or an option of another
+/// length, leaves the answers going back through the ingress node.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_public_port_named_over_the_real_tunnel_is_kept_for_the_flow_when_it_is_the_workers() {
+    isolated("geneve-public", |mut settings| {
+        settings.answered_from = vec!["198.51.100.0/24".parse().expect("a block")];
+        let mut network = with_the_machine_here(settings, &[INGRESS]);
+        let ours = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 443);
+        let call = inner_of(&tcp_frame((CALLER, 40010), (MACHINE, 80), 0x02));
+        send(
+            INGRESS,
+            &geneve_public(maps::wrapped::PUBLIC, ours, 2, &call),
+        );
+        assert_eq!(answers_within(&mut network, 40010), Some(Some(ours)));
+
+        let theirs = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 443);
+        let call = inner_of(&tcp_frame((CALLER, 40011), (MACHINE, 80), 0x02));
+        send(
+            INGRESS,
+            &geneve_public(maps::wrapped::PUBLIC, theirs, 2, &call),
+        );
+        assert_eq!(
+            answers_within(&mut network, 40011),
+            Some(None),
+            "an address outside the worker's ranges is not sent from"
+        );
+        let counted = network.drops_since();
+        assert_eq!(
+            counted.carried_back, 1,
+            "the refused option is counted as carried back"
+        );
+        assert!(
+            counted.dropped.is_empty(),
+            "and not as a drop: {:?}",
+            counted.dropped
+        );
+
+        let call = inner_of(&tcp_frame((CALLER, 40012), (MACHINE, 80), 0x02));
+        send(
+            INGRESS,
+            &geneve_public(maps::wrapped::PUBLIC, ours, 3, &call),
+        );
+        assert_eq!(
+            answers_within(&mut network, 40012),
+            Some(None),
+            "an option of another length is not read"
         );
     });
 }

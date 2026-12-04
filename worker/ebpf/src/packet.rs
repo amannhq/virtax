@@ -204,7 +204,7 @@ pub fn same<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
 
 pub struct Fields {
     pub ifindex: u32,
-    pub traced: [u32; 3],
+    pub traced: [u32; 5],
 }
 
 pub fn fields(ctx: &TcContext) -> Fields {
@@ -213,7 +213,7 @@ pub fn fields(ctx: &TcContext) -> Fields {
     unsafe {
         Fields {
             ifindex: (*skb).ifindex,
-            traced: [(*skb).cb[0], (*skb).cb[1], (*skb).cb[2]],
+            traced: (*skb).cb,
         }
     }
 }

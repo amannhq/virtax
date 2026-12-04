@@ -2266,12 +2266,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self.shared
             .prune_arriving(&self.shared.parts.cluster.state());
         if ticked && let Some(network) = &self.shared.parts.network {
-            let drops = network
+            let counted = network
                 .lock()
                 .expect("the network is not poisoned")
                 .drops_since();
-            if !drops.is_empty() {
-                tracing::info!(drops = %said_drops(&drops), "the packet programs dropped packets since the last look");
+            if !counted.dropped.is_empty() {
+                tracing::info!(drops = %said_drops(&counted.dropped), "the packet programs dropped packets since the last look");
+            }
+            if counted.carried_back > 0 {
+                tracing::info!(
+                    answers = counted.carried_back,
+                    "calls named a public port this worker does not send from: their answers are carried back through the ingress node, none dropped"
+                );
             }
         }
         self.shared.sweep_left_over();

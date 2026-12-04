@@ -29,6 +29,8 @@ Address: 198.51.100.3:20000/tcp
 
 The machine sees the caller's own address. `vx port route` points the port at another machine, or at nothing, and `vx port release` gives it back to its range. A port whose machine is not running drops what arrives.
 
+A machine's answers go back through the ingress node the call came through, and leave from it. A range for ports can instead say, in the cluster's configuration, that its answers leave from the worker (`answers = "from-worker"`): the worker the machine runs on sends them out of its own card under the public port's address and port, and the ingress node carries only what arrives. The workers' network has to accept packets from the range's addresses. Either way the machine sees the caller's own address, `--from` is enforced at the ingress node, and a connection goes on when its machine moves. What a machine opens itself always leaves under its worker's address.
+
 ## SSH gateways
 
 An SSH gateway lets a person or a program into an oci machine with any SSH client. The ingress node answers as the SSH server and passes each session to init inside the machine. The machine needs no SSH server and no net.

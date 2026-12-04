@@ -57,8 +57,17 @@ fn at(node: &Worker) -> Option<Ipv4Addr> {
     node.at.as_str().parse().ok().and_then(v4)
 }
 
-pub fn settings(this: &str, addresses: &str, cards: Vec<CardName>) -> Result<Settings, Unopened> {
+pub fn settings(
+    this: &str,
+    addresses: &str,
+    cards: Vec<CardName>,
+    answered_from: &[String],
+) -> Result<Settings, Unopened> {
     let this: Ipv4Addr = this.parse().map_err(|_| Unopened::NotV4(this.to_owned()))?;
+    let mut v4 = Vec::with_capacity(answered_from.len());
+    for block in answered_from {
+        v4.extend(virtax_network::Block::v4(block)?);
+    }
     Ok(Settings {
         addresses: addresses.parse()?,
         gateway: GATEWAY,
@@ -69,6 +78,7 @@ pub fn settings(this: &str, addresses: &str, cards: Vec<CardName>) -> Result<Set
         pins: PathBuf::from(virtax_network::PIN_DIRECTORY),
         outside: None,
         edges: cards.into_iter().map(|card| Edge { card }).collect(),
+        answered_from: v4,
     })
 }
 
@@ -205,7 +215,7 @@ pub fn serve(
                         () = tokio::time::sleep(DROPS_EVERY) => None,
                     }
                 });
-                let drops = network.drops_since();
+                let drops = network.drops_since().dropped;
                 if !drops.is_empty() {
                     let said: Vec<String> = drops
                         .iter()
@@ -420,7 +430,7 @@ mod tests {
             .iter()
             .map(|card| card.parse().unwrap())
             .collect();
-        let settings = settings("10.20.63.11", "10.64.0.0/10", cards.clone()).unwrap();
+        let settings = settings("10.20.63.11", "10.64.0.0/10", cards.clone(), &[]).unwrap();
         assert_eq!(
             settings
                 .edges
