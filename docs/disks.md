@@ -40,7 +40,7 @@ Variables: GOSU_VERSION
 An image from a private registry needs a sign-in. Save it once as registry credentials, with the password read from standard input or kept in a secret, and name the credentials when you make a disk. The password is never shown again. An image named without a registry is Docker Hub's, written `docker.io`.
 
 ```text
-$ vx registry-credential create ghcr.io --username robot --password sto_3f9a1c/ghcr --name builds
+$ vx registry-credential create ghcr.io --username robot --password sto_3f9a1c27b04d4e6a9c15/ghcr --name builds
 $ vx disk from-image ghcr.io/team/app:1.4 --credentials rgc_7b21e0c94d3f4a68b2e5
 ```
 

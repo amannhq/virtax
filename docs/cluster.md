@@ -1,21 +1,23 @@
 # The cluster
 
-A cluster is control nodes, workers and ingress nodes. Each runs one program: `virtax-control`, `virtax-worker` or `virtax-ingress`. Each is given a configuration file when it starts. One part of the configuration is common and the same on every node: the control nodes, the ranges of outside addresses, the issuers of certificates, the pool. The rest is the node's own.
+A cluster is control nodes, workers and ingress nodes. Each runs one program: `virtax-control`, `virtax-worker` or `virtax-ingress`. Each is given a configuration file when it starts. One part of it, `[common]`, is the same on every node: the control nodes, the block machines' addresses come from, the ranges of outside addresses, the issuers of certificates, the services. The rest, `[own]`, is the node's own. `virtax-install` writes these files from `cluster.toml`: see [Installing](installing.md).
 
 ```text
 $ vx node list
-NAME       KIND     ADDRESS    MEMBERSHIP  PLACEMENT  HEALTH  BUILD
-control-1  control  10.0.0.1                                  4c1d07e9a2b35f86
-control-2  control  10.0.0.2                                  4c1d07e9a2b35f86
-control-3  control  10.0.0.3                                  4c1d07e9a2b35f86
-ingress-1  ingress  10.0.0.21  serving                alive   4c1d07e9a2b35f86
-worker-1   worker   10.0.0.11  serving     included   alive   4c1d07e9a2b35f86
-worker-2   worker   10.0.0.12  serving     included   alive   4c1d07e9a2b35f86
+NAME       KIND     ADDRESS     MEMBERSHIP  PLACEMENT  HEALTH  BUILD             RULES
+control-1  control  192.0.2.10                                 4c1d07e9a2b35f86  2
+control-2  control  192.0.2.12                                 4c1d07e9a2b35f86  2
+control-3  control  192.0.2.13                                 4c1d07e9a2b35f86  2
+ingress-1  ingress  192.0.2.11  serving                alive   4c1d07e9a2b35f86  2
+worker-1   worker   192.0.2.20  serving     included   alive   4c1d07e9a2b35f86  2
+worker-2   worker   192.0.2.21  serving     included   alive   4c1d07e9a2b35f86  2
 ```
+
+`vx node get` shows one node in full: for a worker, its processors, its memory and how much of it is in use and given to machines, its share of the pool, its own disk and what on it has not reached the pool yet, and the memory it has put away. `vx cluster totals` adds up the workers, machines, processors, memory and pool of the whole cluster, and `vx cluster pool` shows each volume of the pool, how much of it is used, and how much is handed to which worker.
 
 ## Control nodes
 
-The control nodes are listed in the common configuration and do not change while the cluster runs. They elect a leader, which puts every change in order, and a change counts once more than half of them have agreed to it. With three control nodes the cluster keeps working while one is down. With five, while two are.
+The control nodes are listed in the common configuration and do not change while the cluster runs. They elect a leader, which puts every change in order, and a change counts once more than half of them have agreed to it. With three control nodes the cluster keeps working while one is down. With five, while two are. `virtax-install` sets up one or three.
 
 While a new leader is being elected, which takes a few seconds, changes are refused with `no control node is leading right now` and can be tried again. Reads go on: every node answers from its own copy of the state.
 
@@ -26,12 +28,26 @@ Every control node serves the API, and a console runs beside each one. `vx clust
 A worker or an ingress node becomes a member when the cluster is told where to reach it:
 
 ```text
-$ vx node join worker-3 worker 10.0.0.13
+$ vx node join worker-3 worker 192.0.2.22
 ```
 
 From then on the leader sends it every change, and it reports back what happens on it. A member that sends nothing for 30 seconds, or what its configuration says, is marked `dead`, and `alive` again as soon as it sends. Nothing is moved off a dead node: its machines are where it last said they were until it comes back.
 
-Every node works out its copy of the state from the changes with the program it runs, so all of them must run the same build. `vx cluster version` says which build the cluster runs and names any node that runs another.
+## Builds and rules
+
+Every node works out its copy of the state from the changes, with the program it runs. A cluster is upgraded one node at a time, so for a while its nodes run different builds. What keeps their copies the same is the cluster's rules: a number that says how changes are applied. Each build says which rules it can apply, oldest to newest (the `RULES` column), and the cluster applies changes by one of them.
+
+When every node runs a build that can apply newer rules, the leader raises the cluster's rules to the newest they all can, and from that change on every node applies by them. Rules are never lowered. A node whose build cannot apply the cluster's rules is not let in. A member whose build cannot follow what the cluster has agreed is held up: it says why, which `vx node get` shows as `Held up by`, until it runs a build that can.
+
+```text
+$ vx cluster version
+The cluster runs build 4c1d07e9a2b35f86.
+These nodes run another build: worker-2.
+It applies changes by rules 2.
+A raise to rules 3 waits for: worker-2, which applies up to 2.
+```
+
+So an upgrade goes node by node, workers drained before they are updated, and the cluster raises its rules by itself once every node runs a build that can apply the newer ones. `virtax-install up` does it in that order.
 
 ## Placement
 
@@ -49,7 +65,7 @@ A stopped or hibernated machine is on no worker and uses nothing of any.
 
 ## A worker's settings
 
-Each `[[worker]]` in `cluster.toml` may set these; left out, a worker runs the default. `virtax-install` writes only what is set into the worker's configuration.
+A worker's own configuration may set these; left out, a worker runs the default. In `cluster.toml` they are set on each `[[worker]]`, and `virtax-install` writes only what is set into the worker's configuration.
 
 | Setting | Default | What it is |
 | --- | --- | --- |
@@ -58,7 +74,7 @@ Each `[[worker]]` in `cluster.toml` may set these; left out, a worker runs the d
 | `longest` | `8` | how many layers a region of a machine's memory may have before the worker merges some |
 | `move_way` | `"straight"` | `"straight"`: a moving machine's memory goes to the other worker in rounds while it runs; `"pool"`: it is held still and handed over through the pool |
 | `move_connections` | `"each"` | `"each"`: every call of a move has a connection of its own; `"shared"`: all of them go over one |
-| `move_reader` | `"mapping"` | `"mapping"`: a moving machine's memory is read through a mapping of it; `"module"`: region by region through the host module. `"module"` is the default, and the only choice, with `put_away` |
+| `move_reader` | `"mapping"` | `"mapping"`: a moving machine's memory is read through a mapping of it; `"module"`: region by region through the host module. With `put_away`, `"module"` is the default and the only choice |
 | `move_self_check` | `false` | whether the host module's reads are checked against a mapping; refused with `put_away` |
 | `put_away` | none | the swap file, below |
 
@@ -74,18 +90,22 @@ put_away = { file = "/var/lib/virtax/away/memory", size = "512G", keep = "32G" }
 ```
 
 - `file` is the path of the file on the worker host.
-- `size` is how large it is: how much memory can be put away. Sizes are bytes, or a number followed by `K`, `M`, `G`, `T` (or `KiB` ... `TiB`), powers of 1024.
+- `size` is how large it is: how much memory can be put away. Sizes are bytes, or a number followed by `K`, `M`, `G`, `T` (or `KiB` to `TiB`), powers of 1024.
 - `keep` is how much memory the worker's machines may hold before their pages are put away. Left out, it is the host's memory less 2 GiB or a sixteenth of it, whichever is more.
 
-The worker makes the file when it starts: it creates the directory, makes the file `size` long with all its room taken on the disk at once, so the disk must have that much free, and then writes every byte of it once with zeros, so that putting memory away later never waits on the file system to set out its room. Writing a large file takes minutes the first time (512 GiB at about 1 GB/s is about nine minutes); the worker says how far it is every 10 seconds and starts putting memory away when it is done. A file of the same size that is at the path already, with every byte of it written, is kept as it is and not written again, so a restart is quick; one of another size, or one whose room was only taken and never written (as earlier builds made it), is made anew and written once. If the room is not there, the worker does not start and says `room for … cannot be kept in …`. When the worker is started again while the host module still has pages put away, the file is left as it is. Its log at the start says which: `kept as it was`, or `made and written once with zeros` with why (no file, another size, extents not written yet, or a file system that does not say) and the time it took.
+The worker makes the file when it starts: it creates the directory, makes the file `size` long with all its room taken on the disk at once, so the disk must have that much free, and then writes every byte of it once with zeros, so that putting memory away later never waits on the file system. Writing a large file takes minutes the first time (512 GiB at about 1 GB/s is about nine minutes). The worker says how far it is every 10 seconds, and starts putting memory away when it is done. A file of the same size that is at the path already, with every byte of it written, is kept as it is, so a restart is quick. One of another size, or one whose room was taken but never written, is made anew and written once. If the room is not there, the worker does not start and says `room for … cannot be kept in …`. When the worker is started again while the host module still has pages put away, the file is left as it is. Its log at the start says which: `kept as it was`, or `made and written once with zeros` with why and the time it took.
 
-It needs the host module of this release: a worker with `put_away` refuses to start on an older module (`… speaks ABI 1 … needs ABI 2 or later`) or with none loaded. It also refuses `move_reader = "mapping"` and `move_self_check = true`, as both would bring every page put away back into memory; `virtax-install` refuses the same in `cluster.toml`.
+It needs a host module that can put memory away (ABI 2 or later): a worker with `put_away` refuses to start on an older module (`… speaks ABI 1 … needs ABI 2 or later`) or with none loaded. It also refuses `move_reader = "mapping"` and `move_self_check = true`, as both would bring every page put away back into memory. `virtax-install` refuses the same in `cluster.toml`.
 
 When the file is full, a machine that must bring a page back waits for room, and a machine moving to the worker is refused there (`the put-away file of this worker is full`).
 
-To turn it off, remove `put_away` and run `virtax-install up` again (the worker is restarted). Once no page is put away any more, the worker turns the host module's putting away off at that start; while some still are, it says so in its log and the module goes on until they are all back.
+To turn it off, remove `put_away` and run `virtax-install up` again: the worker is drained and restarted. Once no page is put away any more, the worker turns the host module's putting away off at that start. While some still are, it says so in its log, and the module goes on until they are all back.
 
 To see it working, `vx node get worker-1` shows `Memory put away` and `Room to put away` as the worker reports them, and the worker logs `machines' memory beyond what they may hold is put away`, with the file, `keep` and the room, when it starts.
+
+## Moving machines
+
+Two settings of the common configuration say how long a moving machine is held still: `move_still`, what a move aims at, 0.05 seconds (50 ms) unless given; and `move_still_at_most`, the longest a machine may be held still before the move's switch is called off, 1 second unless given. Both are in seconds, and `move_still` may not be longer than `move_still_at_most`. `cluster.toml` has no place for them, so a cluster set up with `virtax-install` runs the defaults. `vx machine move --held-still-at-most` sets the second for one move. [Moving a running machine](points.md#moving-a-running-machine) says what a move does.
 
 ## Taking a worker out of service
 
@@ -97,7 +117,7 @@ Worker worker-2 is draining.
 
 `exclude` stops new machines from being placed on the worker. The ones it has stay and keep running. `include` undoes it.
 
-`drain` does that and also moves every running or paused machine off the worker, a few at a time, without stopping them. The worker is `drained` once no machine is on it. `undrain` lets it serve again. A drained worker can leave the cluster with `vx node leave`, and so can an ingress node at any time. An ingress node that leaves cuts the connections through it.
+`drain` does that and also moves every running or paused machine off the worker, two at a time, without stopping them. The worker is `drained` once no machine is on it. `undrain` lets it serve again. A drained worker can leave the cluster with `vx node leave`, and so can an ingress node at any time. An ingress node that leaves cuts the connections through it.
 
 ## Following what happens
 
@@ -110,4 +130,4 @@ $ vx cluster events --machine mch_4e2d81f6a09c4b37d512
 2026-12-01 16:14:41Z  1102  point-captured  pnt_6f2b9c0e4a7d4183b5e9
 ```
 
-It runs until you interrupt it. `--after` starts from an earlier place, to catch up on what you missed.
+It runs until you interrupt it. `--after` starts from an earlier place, to catch up on what you missed, and `--node` shows only what is about one node. Moves, hibernations and starts that are called off show as `machine-called-off`, with why.
