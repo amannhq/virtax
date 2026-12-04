@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""The nightly's swap stage: the put-away judge's cells a, b, c and e (worker/try/put-away), sized to a night.
+
+On the worker whose host module has a put-away file (room + put_away above 0, as the read-only virtax-module-look
+says; skipped with a note when no worker has one), MACHINES machines of python:3.12-alpine run put-away-inside.py:
+each fills its memory with a pattern, one record per page, keeps rewriting a share of its pages, and reads every page
+back when asked. Together they write past the worker's keep (its [own] put_away.keep, read as that one value) by
+about AWAY_GIB, beside what the worker held before.
+  a  past keep: in_memory <= keep + OVER and put_away > 0; each machine holds what it wrote (held + away); then every
+     page is read back as written (read_back_mib_s: their memory read back, pages put away included, a second).
+  b  one machine moved to the other worker and back while the worker is at keep: in_memory sampled during the move
+     back stays <= keep + OVER; the move back is a switch; the other worker's log (read in bounded pieces from where
+     it was) gives the rounds' MB/s (laying_at_keep_mib_s: its first round) and the hold (held_ms_at_keep); its
+     memory read back as written after.
+  c  a machine with pages away hibernated: its region gone, put_away down and room up by its pages away (within
+     MARGIN); woken, its memory read back as written.
+  e  at a quiet moment (writers paused, two reads 2 s apart agree): put_away + room = the file; and once its machines
+     are removed, put_away is back to what it was before (within MARGIN) and none of them is in the regions.
+
+Figures: pages_read_back_wrong, put_away_gb, read_back_mib_s, laying_at_keep_mib_s, held_ms_at_keep; and
+fill_s, in_memory_most_gb.
+
+    swap --out DIR --budget SECONDS --run RUN
+    swap --cleanup --run RUN
+"""
+
+import shlex
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly  # noqa: E402
+
+IMAGE = "docker.io/library/python:3.12-alpine"
+INSIDE = (Path(__file__).resolve().parent.parent / "put-away-inside.py").read_text()
+MACHINES = 3
+AWAY_GIB = 6
+GIB = 1 << 30
+MIB = 1 << 20
+OVER = 8 * MIB
+MARGIN = 512 * MIB
+WAIT = 300
+
+
+def look(worker, what="held"):
+    return nightly.module_look(worker, what)
+
+
+def keep_of(worker):
+    """[own] put_away.keep of WORKER's configuration, read as that one value (the file holds secrets: nothing else
+    of it is read or printed); None when it sets none."""
+    read = ("import sys, tomllib; c = tomllib.load(open(sys.argv[1], 'rb')); "
+            "print(((c.get('own') or {}).get('put_away') or {}).get('keep', ''))")
+    status, out, _ = nightly.ssh(worker, f"config=$(systemctl show -p ExecStart --value virtax-worker-{worker}.service "
+                                         "| grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); "
+                                         f"sudo -n python3 -c {shlex.quote(read)} \"$config\"", timeout=30)
+    value = out.strip()
+    if status != 0 or not value:
+        return None
+    units = {"K": 10, "M": 20, "G": 30, "T": 40}
+    digits = value.rstrip("BiKMGT")
+    unit = value[len(digits):].replace("iB", "").replace("B", "")
+    try:
+        return int(digits) << units.get(unit, 0)
+    except ValueError:
+        return None
+
+
+class Swap:
+    def __init__(self, stage, worker, other, keep, file):
+        self.stage, self.worker, self.other, self.keep, self.file = stage, worker, other, keep, file
+        self.wrong = 0
+        self.machines = []
+
+    def state(self, machine):
+        ok, out, _ = self.stage.inside(machine, "tail -n 1 /putaway.state 2>/dev/null", timeout=30)
+        said = {}
+        for pair in out.split() if ok else []:
+            key, _, value = pair.partition("=")
+            if value.isdigit():
+                said[key] = int(value)
+        return said
+
+    def tell(self, machine, what):
+        self.stage.inside(machine, f"echo {what} > /putaway.cmd", timeout=30)
+
+    def pause(self, machines):
+        for machine in machines:
+            self.tell(machine, "pause")
+        until = time.monotonic() + 60
+        for machine in machines:
+            while self.state(machine).get("paused") != 1 and time.monotonic() < until:
+                time.sleep(0.5)
+
+    def resume(self, machines):
+        for machine in machines:
+            self.tell(machine, "resume")
+
+    def read_back(self, machines, cell):
+        """Reads every page of MACHINES (their writers paused) back: (bytes read, seconds), and counts pages not as
+        written; leaves the writers paused."""
+        for machine in machines:
+            self.tell(machine, "verify")
+        began = time.monotonic()
+        read = 0
+        for machine in machines:
+            until = time.monotonic() + 900
+            while True:
+                said = self.state(machine)
+                if said.get("pages") and said.get("verified") == said["pages"]:
+                    read += said["pages"] * 4096
+                    if said.get("bad"):
+                        self.wrong += said["bad"]
+                        self.stage.check(f"cell {cell}: memory read back as written", False,
+                                         f"{machine}: {said['bad']} of {said['pages']} pages not as written")
+                    break
+                if time.monotonic() > until:
+                    self.stage.check(f"cell {cell}: memory read back as written", False,
+                                     f"{machine}: its read-back did not end within 900 s")
+                    break
+                time.sleep(2)
+        return read, time.monotonic() - began
+
+    def quiet_held(self):
+        before = look(self.worker)
+        until = time.monotonic() + 60
+        while time.monotonic() < until:
+            time.sleep(2)
+            now = look(self.worker)
+            if now == before:
+                return now
+            before = now
+        return before
+
+    def where(self, machine):
+        ok, answer, _ = self.stage.vx("machine", "get", machine, timeout=60)
+        return (answer.get("on"), answer.get("phase")) if ok and isinstance(answer, dict) else (None, None)
+
+    # Making the machines and filling them.
+    def fill(self, held_before):
+        s = self.stage
+        others = held_before.get("in_memory", 0)
+        written = max(self.keep - others, 0) + AWAY_GIB * GIB
+        mem_mb = -(-written // MACHINES // MIB)
+        memory_gib = -(-(mem_mb * MIB + GIB) // GIB)
+        s.say(f"{self.worker}: keep {self.keep / GIB:.1f} GiB, others hold {others / GIB:.1f} GiB, file "
+              f"{self.file / GIB:.0f} GiB; {MACHINES} machines of {memory_gib} GiB writing {mem_mb} MiB each")
+        network = s.make("network", "network", "create", "--name", "nightly-swap")
+        base = s.make("disk", "disk", "from-image", IMAGE, "--name", "nightly-swap-image")
+        ok, said, _ = s.vx("disk", "wait", base, timeout=WAIT, as_json=False)
+        if not ok:
+            raise nightly.Failed(f"the image disk is not ready: {said}")
+        for n in range(1, MACHINES + 1):
+            disk = s.make("disk", "disk", "copy", base, "--name", f"nightly-swap-{n}")
+            ok, said, _ = s.vx("disk", "wait", disk, timeout=WAIT, as_json=False)
+            if not ok:
+                raise nightly.Failed(f"the disk {disk} is not ready: {said}")
+            self.machines.append(s.make(
+                "machine", "machine", "create", disk, "--name", f"nightly-swap-{n}", "--on", self.worker,
+                "--memory", f"{memory_gib}G", "--net", f"eth0={network}", "--env", f"SEED={900 + n}",
+                "--env", f"MEM_MB={mem_mb}", "--env", "DIRTY_PCT=2",
+                "--command", "python3", "--command=-c", "--command", INSIDE, "--wait", timeout=WAIT))
+        began = time.monotonic()
+        waiting = list(self.machines)
+        while waiting:
+            if s.left() < min(420, s.budget // 4):
+                raise nightly.Failed(f"the writers did not fill their memory within the budget "
+                                     f"({len(waiting)} of {MACHINES} still filling after {time.monotonic() - began:.0f} s)")
+            waiting = [m for m in waiting if self.state(m).get("filled") != 1]
+            time.sleep(10)
+        s.figure("fill_s", time.monotonic() - began, "s", "lower")
+
+    def cell_a(self):
+        s = self.stage
+        self.pause(self.machines)
+        held = look(self.worker) or {}
+        regions = look(self.worker, "regions") or {}
+        bad, per = [], []
+        for machine in self.machines:
+            mine = (regions.get("machines") or {}).get(machine, {})
+            wrote = self.state(machine).get("since_mark_bytes", 0)
+            per.append(f"{machine} held {mine.get('held', 0) / GIB:.1f} away {mine.get('away', 0) / GIB:.1f} GiB")
+            if mine.get("held", 0) + mine.get("away", 0) < wrote:
+                bad.append(f"{machine} holds {mine.get('held', 0) + mine.get('away', 0)} of the {wrote} it wrote")
+        if held.get("in_memory", 0) > self.keep + OVER:
+            bad.append(f"in_memory {held.get('in_memory')} over keep {self.keep}")
+        if held.get("put_away", 0) <= 0:
+            bad.append("nothing put away")
+        s.check("cell a: past keep, memory put away", not bad,
+                f"in_memory {held.get('in_memory', 0) / GIB:.2f} GiB, put_away {held.get('put_away', 0) / GIB:.2f} GiB; "
+                f"{'; '.join(per)}{'; ' if bad else ''}{'; '.join(bad)}")
+        s.figure("put_away_gb", held.get("put_away", 0) / GIB, "GiB", "higher")
+        read, seconds = self.read_back(self.machines, "a")
+        s.figure("read_back_mib_s", read / MIB / seconds if seconds > 0 else None, "MiB/s", "higher")
+        s.say(f"cell a: {read / GIB:.1f} GiB read back in {seconds:.0f} s")
+        self.resume(self.machines)
+
+    def cell_b(self):
+        s = self.stage
+        moving = self.machines[0]
+        ok, answer, _ = s.vx("machine", "move", moving, "--to", self.other, "--wait", timeout=WAIT)
+        if self.where(moving)[0] != self.other:
+            s.check("cell b: a move back onto the worker at keep", False, f"the move out did not happen: {answer}")
+            return
+        log = nightly.worker_log(self.other)
+        since = nightly.log_size(self.other, log) if log else None
+        samples, stop = [], threading.Event()
+
+        def sample():
+            while not stop.is_set():
+                held = look(self.worker)
+                if held:
+                    samples.append(held.get("in_memory", 0))
+                time.sleep(0.2)
+
+        sampler = threading.Thread(target=sample)
+        sampler.start()
+        ok, answer, seconds = s.vx("machine", "move", moving, "--to", self.worker, "--wait", timeout=WAIT)
+        stop.set()
+        sampler.join()
+        on, phase = self.where(moving)
+        lines = nightly.log_lines(self.other, log, since, moving) if log and since is not None else []
+        rates = [float(nightly_field(line, "mb_per_s")) for line in lines
+                 if "a round of the move went straight to the other worker" in line
+                 and (nightly_field(line, "mb_per_s") or "").replace(".", "").isdigit()]
+        switched = [line for line in lines if "the move's switch, step by step" in line]
+        held_us = nightly_field(switched[-1], "held_us") if switched else None
+        stalled = any("a round of the move stalled" in line for line in lines)
+        over = [n for n in samples if n > self.keep + OVER]
+        bad = []
+        if on != self.worker or phase != "running":
+            bad.append(f"the move back did not happen: on {on}, {phase}: {answer}")
+        if not switched:
+            bad.append("the source's log has no switch for the move back (a point, or the log unread)")
+        if not samples:
+            bad.append(f"no sample of {self.worker}'s held")
+        if over:
+            bad.append(f"{len(over)} samples over keep + 8 MiB (most {max(over)})")
+        if stalled:
+            bad.append("a round stalled")
+        s.check("cell b: a move back onto the worker at keep", not bad,
+                f"moved back in {seconds:.1f} s, rounds {' '.join(f'{r:.0f}' for r in rates) or '-'} MB/s, held "
+                f"{int(held_us) / 1000 if held_us and held_us.isdigit() else '?'} ms; {len(samples)} samples, most "
+                f"in_memory {max(samples) / GIB if samples else 0:.2f} GiB{'; ' if bad else ''}{'; '.join(bad)}")
+        if rates:
+            s.figure("laying_at_keep_mib_s", rates[0] * 1e6 / MIB, "MiB/s", "higher")
+        if held_us and held_us.isdigit():
+            s.figure("held_ms_at_keep", int(held_us) / 1000, "ms", "lower")
+        if samples:
+            s.figure("in_memory_most_gb", max(samples) / GIB, "GiB", "lower")
+        self.pause([moving])
+        self.read_back([moving], "b")
+        self.tell(moving, "mark")
+        self.resume([moving])
+
+    def cell_c(self):
+        s = self.stage
+        regions = look(self.worker, "regions") or {}
+        away = {m: ((regions.get("machines") or {}).get(m) or {}).get("away", 0) for m in self.machines[1:]}
+        sleeping = next((m for m, a in away.items() if a > 0), None)
+        if not sleeping:
+            s.check("cell c: a machine with pages away hibernated", False,
+                    "no machine but the moved one has pages away to hibernate")
+            return
+        self.pause(self.machines)
+        put = ((look(self.worker, "regions") or {}).get("machines") or {}).get(sleeping, {}).get("away", 0)
+        held0 = look(self.worker) or {}
+        ok, answer, slept = s.vx("machine", "hibernate", sleeping, "--wait", timeout=WAIT)
+        held1 = look(self.worker) or {}
+        regions = look(self.worker, "regions") or {}
+        _, phase = self.where(sleeping)
+        down = held0.get("put_away", 0) - held1.get("put_away", 0)
+        up = held1.get("room", 0) - held0.get("room", 0)
+        bad = []
+        if sleeping in (regions.get("machines") or {}):
+            bad.append("it is still in the regions")
+        if abs(down - put) > MARGIN:
+            bad.append(f"put_away went down by {down}, not about {put}")
+        if abs(up - put) > MARGIN:
+            bad.append(f"room went up by {up}, not about {put}")
+        if phase != "hibernated":
+            bad.append(f"it is {phase}, not hibernated")
+        ok, answer, woke = s.vx("machine", "wake", sleeping, "--wait", timeout=WAIT)
+        if self.where(sleeping)[1] != "running":
+            bad.append(f"it does not wake: {answer}")
+        s.check("cell c: a machine with pages away hibernated", not bad,
+                f"{put / GIB:.2f} GiB away; hibernated in {slept:.1f} s, put_away down {down / GIB:.2f}, room up "
+                f"{up / GIB:.2f} GiB; woken in {woke:.1f} s{'; ' if bad else ''}{'; '.join(bad)}")
+        if not bad:
+            self.read_back([sleeping], "c")
+            self.tell(sleeping, "mark")
+        self.resume(self.machines)
+
+    def cell_e(self, held_before):
+        s = self.stage
+        self.pause(self.machines)
+        held = self.quiet_held() or {}
+        total = held.get("put_away", 0) + held.get("room", 0)
+        s.check("cell e: put_away + room is the file", total == self.file,
+                f"put_away + room = {total}, the file {self.file}")
+        for machine in self.machines:
+            s.remove("machine", machine)
+        time.sleep(5)
+        held = self.quiet_held() or {}
+        regions = look(self.worker, "regions") or {}
+        machines = regions.get("machines") or {}
+        left = [m for m in self.machines if m in machines]
+        others = sum((value or {}).get("away", 0) for key, value in machines.items() if key not in self.machines)
+        mine = held.get("put_away", 0) - others
+        s.check("cell e: put away given back once its machines are removed", mine <= MARGIN and not left,
+                f"put_away {held.get('put_away', 0) / GIB:.2f} GiB, of which other machines' {others / GIB:.2f}"
+                f"{'; still in the regions: ' + ', '.join(left) if left else ''}")
+
+
+def beside_the_run(stage, worker, mine, before):
+    """Checks that no machine on WORKER the run did not make has more of its memory put away than before the run."""
+    after = nightly.away_by_machine(worker)
+    if after is None:
+        stage.check("nothing of a machine beside the run was put away", False,
+                    f"{worker}'s module does not answer after the run")
+        return
+    others = sorted((set(before) | set(after)) - set(mine))
+    grew = [m for m in others if after.get(m, 0) > before.get(m, 0)]
+    stage.check("nothing of a machine beside the run was put away", not grew,
+                "; ".join(f"{m}: away {before.get(m, 0) / GIB:.2f} GiB before, {after.get(m, 0) / GIB:.2f} after"
+                          for m in others) or f"no other machine on {worker}")
+
+
+def nightly_field(line, name):
+    marker = f" {name}="
+    if marker not in line:
+        return None
+    rest = line.split(marker, 1)[1]
+    return rest[1:].split('"', 1)[0] if rest.startswith('"') else rest.split(" ", 1)[0]
+
+
+def body(stage):
+    found = {worker: look(worker) for worker in nightly.WORKERS}
+    unread = [worker for worker, held in found.items() if held is None]
+    if unread:
+        raise nightly.Failed(f"virtax-module-look does not answer on {', '.join(unread)}")
+    worker = next((w for w, held in found.items() if held.get("room", 0) + held.get("put_away", 0) > 0), None)
+    if not worker:
+        stage.notes.append("Skipped: no worker's host module has a put-away file.")
+        stage.check("a worker puts memory away", True, "none does: nothing to judge")
+        return {"skipped": True}
+    beside = [m.get("name") or m.get("id") for m in stage.listed("machine")
+              if (m.get("labels") or {}).get("virtax.beside") == "yes" and m.get("on") == worker]
+    if beside:
+        stage.notes.append(f"Skipped: {', '.join(beside)} (virtax.beside=yes) runs on {worker}, and filling past its "
+                           "keep would put that machine's memory away.")
+        stage.check("nothing beside on the put-away worker", True, f"{', '.join(beside)} on {worker}: skipped")
+        return {"skipped": True}
+    other = next(w for w in nightly.WORKERS if w != worker)
+    held_before = found[worker]
+    if held_before.get("abi") != 2:
+        raise nightly.Failed(f"{worker}'s host module answers ABI {held_before.get('abi')}, not 2")
+    keep = keep_of(worker)
+    if not keep:
+        raise nightly.Failed(f"{worker} has a put-away file, but its keep cannot be read from its configuration")
+    swap = Swap(stage, worker, other, keep, held_before.get("room", 0) + held_before.get("put_away", 0))
+    away_before = nightly.away_by_machine(worker) or {}
+    try:
+        swap.fill(held_before)
+        swap.cell_a()
+        for cell in (swap.cell_b, swap.cell_c):
+            if stage.left() < min(300, stage.budget // 5):
+                stage.notes.append(f"Its budget ended the cells before {cell.__name__}.")
+                break
+            cell()
+        swap.cell_e(held_before)
+    finally:
+        beside_the_run(stage, worker, swap.machines, away_before)
+    stage.figure("pages_read_back_wrong", swap.wrong, "pages", "lower")
+    put = stage.figures.get("put_away_gb", {}).get("value", "?")
+    stage.notes.insert(0, f"On {worker} (keep {keep / GIB:.0f} GiB): {put} GiB put away, "
+                          f"{swap.wrong} pages read back wrong.")
+    return None
+
+
+if __name__ == "__main__":
+    nightly.main("swap", 240, body)

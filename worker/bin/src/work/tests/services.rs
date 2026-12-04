@@ -117,6 +117,36 @@ impl Vmm for ServicesVmm {
         self.to(machine::Phase::Running)
     }
 
+    /// As the real vmm: NoAssets for a machine given no assets, else a file
+    /// of the assets it sees.
+    async fn seen(&self, _: Request<vmm::SeenRequest>) -> Result<Response<vmm::Seen>, Status> {
+        let assets = {
+            let seen = self.0.lock().unwrap();
+            if seen.holding.is_none() {
+                return Err(Status::failed_precondition("this vmm has no machine"));
+            }
+            seen.assets.clone()
+        };
+        if assets.is_empty() {
+            return Err(virtax_program::failure(
+                tonic::Code::FailedPrecondition,
+                "the machine was given no assets",
+                "virtax.vmm.NoAssets",
+                &vmm::NoAssets {},
+            ));
+        }
+        let directory = std::env::temp_dir().join("virtax-services-seen");
+        let name = assets.join("+").replace('/', "_");
+        let file = directory.join(format!("{name}.assets"));
+        std::fs::create_dir_all(&directory).map_err(|error| Status::internal(error.to_string()))?;
+        std::fs::write(&file, format!("the assets {}\n", assets.join(" ")))
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok(Response::new(vmm::Seen {
+            file: file.display().to_string(),
+            assets: name,
+        }))
+    }
+
     async fn save(&self, _: Request<vmm::SaveRequest>) -> Result<Response<vmm::Saved>, Status> {
         Ok(Response::new(vmm::Saved {
             bytes: vec![7, 7, 7],

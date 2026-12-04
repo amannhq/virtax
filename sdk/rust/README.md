@@ -68,13 +68,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## What is where
 
-- [`Client`] connects, with an API key or a person's session token ([`Proof`]).
+- [`Client`] connects, with an API key or a person's session token ([`Proof`]). An [`Api`] is `https://` and a name, the
+  API as the outside reaches it on port 443, or a name in DNS or a control node's IP address, the cluster's own API on
+  port 7400.
 - One accessor per service, in the plural, makes and finds things: [`Client::machines`], [`Client::disks`],
   [`Client::networks`], [`Client::points`], [`Client::ranges`], [`Client::ports`], [`Client::hosts`],
   [`Client::zones`], [`Client::issuers`], [`Client::certificates`], [`Client::secrets`] and
   [`Client::registry_credentials`]. One thing is a handle, in the singular, with a method for each operation on it:
   [`Client::machine`], [`Client::disk`], [`Client::network`], [`Client::point`], [`Client::port`], [`Client::host`],
   [`Client::zone`], [`Client::certificate`], [`Client::store`] and [`Client::registry_credential`].
+  [`Client::version`] says which build the cluster runs and which rules it applies changes by.
 - Ids are their own types ([`MachineId`], [`DiskId`], …) that parse from and print as the cluster's own ids. Every
   choice of the API is an enum ([`Phase`], [`Kind`], [`WhenItEnds`], …), written in kebab-case by `Display` and
   `FromStr`.
@@ -113,8 +116,10 @@ These are beyond the control API's own operations. Each says what it calls:
 
 ## Examples
 
-`examples/` has programs that run against a cluster with only `VIRTAX_API` and `VIRTAX_API_KEY` set:
+The crate's `examples/` has programs that run against a cluster with only `VIRTAX_API` and `VIRTAX_API_KEY` set:
+`fresh_machine`, `fork`, `hibernate`, `operate` (grow a machine, plug a disk in and out, and move it), `ingress` (a
+public port and a host) and `ids`. From a checkout of the virtax repository:
 
 ```sh
-VIRTAX_API=https://api.virtax.example VIRTAX_API_KEY=… cargo run -p virtax-sdk --example fresh_machine
+VIRTAX_API=https://api.example.com VIRTAX_API_KEY=… cargo run -p virtax-sdk --example fresh_machine
 ```

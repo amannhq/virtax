@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""The nightly's soak stage: machines under load moved back and forth between the two workers for the whole
+budget, as worker/try/move-soak does, each move judged as it goes.
+
+soak-idle (a pattern writer alone), soak-disk (the writer and a pattern file read and written through O_DIRECT)
+and soak-net (the writer and a receiver of the UDP pattern soak-send sends it from the other worker), each running
+worker/try/move-judge-inside.py, which writes every page, block or packet that is not what it wrote as a DIFFERS
+line to the machine's kernel log. The three are moved in turn, each to the worker it is not on, until the budget
+is spent. After every move: where the machine is (moved, called off, or lost), how long it was held still (the
+source worker's log, read from where it was before the move), and its kernel log (no DIFFERS line, its writer went
+on, read again for up to 12 s as it says its pass every 5 s). A machine lost in a move is not moved again. Everything it made is removed at the end, whatever it found.
+
+Each move is one line of DIR/moves.tsv: time, machine, move, way, outcome, path, still_ms, held_ms, why.
+
+Figures: moves, moves_called_off, differing_pages, held_ms_soak (median), and more (largest held, still median,
+moves through a point, moves lost, writer stalls).
+
+    soak --out DIR --budget SECONDS --run RUN
+    soak --cleanup --run RUN
+NIGHTLY_SOAK_IMAGE (docker.io/library/python:3.12-alpine), NIGHTLY_SOAK_PAGES (16384), NIGHTLY_SOAK_WAIT (300).
+"""
+
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly  # noqa: E402
+
+IMAGE = os.environ.get("NIGHTLY_SOAK_IMAGE", "docker.io/library/python:3.12-alpine")
+PAGES = os.environ.get("NIGHTLY_SOAK_PAGES", "16384")
+WAIT = int(os.environ.get("NIGHTLY_SOAK_WAIT", "300"))
+INSIDE = (Path(__file__).resolve().parent.parent / "move-judge-inside.py").read_text()
+SAYS = ('echo "$(dmesg | grep -c "vxpat: DIFFERS") '
+        '$(dmesg | grep "vxpat: alive who=w0" | tail -n 1 | sed "s/.*vxpat: //")"')
+
+
+class Soak:
+    def __init__(self, stage):
+        self.stage = stage
+        self.ids = {}
+        self.network = None
+        self.base = None
+        self.logs = {}
+        self.differs = {}
+        self.stalls = []
+        self.differing = []
+        stage.write("moves.tsv", "time\tmachine\tmove\tway\toutcome\tpath\tstill_ms\theld_ms\twhy\n")
+
+    def make(self, name, on, *pairs):
+        stage = self.stage
+        ok, disk, _ = stage.vx("disk", "copy", self.base, "--name", f"{name}-disk", "--label", stage.label)
+        if not ok or not isinstance(disk, dict) or not disk.get("id"):
+            raise nightly.Failed(f"{name}: no copy of the image disk: {disk}")
+        stage.keep("disk", disk["id"])
+        ok, said, _ = stage.vx("disk", "wait", disk["id"], timeout=300, as_json=False)
+        if not ok:
+            raise nightly.Failed(f"{name}: its disk is not ready: {said}")
+        envs = [word for pair in pairs for word in ("--env", pair)]
+        ok, made, _ = stage.vx("machine", "create", "--name", name, "--label", stage.label, "--on", on,
+                               "--memory", "1G", "--net", f"eth0={self.network}", *envs, "--command", "python3",
+                               "--command=-c", "--command", INSIDE, disk["id"], timeout=300)
+        if not ok or not isinstance(made, dict) or not made.get("id"):
+            raise nightly.Failed(f"{name}: not made: {made}")
+        stage.keep("machine", made["id"])
+        self.ids[name] = made["id"]
+
+    def on(self, name):
+        ok, got, _ = self.stage.vx("machine", "get", self.ids[name], timeout=60)
+        return got.get("on", "-") if ok and isinstance(got, dict) else "-"
+
+    def address(self, name):
+        ok, got, _ = self.stage.vx("machine", "get", self.ids[name], timeout=60)
+        if not ok or not isinstance(got, dict):
+            return None
+        return next((d.get("address") for d in (got.get("shape") or {}).get("devices") or []
+                     if d.get("kind") == "net" and d.get("address")), None)
+
+    def says(self, name):
+        """(DIFFERS lines in its kernel log, its writer's pass) or (None, None) when it cannot be read."""
+        for _ in range(3):
+            ok, out, _, _ = self.stage.vx_out("machine", "exec", "--no-terminal", "--timeout", "30s",
+                                              self.ids[name], "--", "sh", "-c", SAYS, timeout=90)
+            words = out.split()
+            if ok and words and words[0].isdigit():
+                passed = next((int(w[4:]) for w in words if w.startswith("cpu=") and w[4:].isdigit()), None)
+                return int(words[0]), passed
+            time.sleep(2)
+        return None, None
+
+    def alive(self, name, patience):
+        until = time.monotonic() + patience
+        while time.monotonic() < until:
+            _, passed = self.says(name)
+            if passed is not None:
+                return True
+            time.sleep(5)
+        return False
+
+    def judge(self, name, before, what):
+        differs, passed = self.says(name)
+        until = time.monotonic() + 12
+        while before is not None and (passed is None or passed <= before) and time.monotonic() < until:
+            time.sleep(3)
+            differs, passed = self.says(name)
+        if differs is None:
+            self.stalls.append(f"{name} after {what}: its kernel log cannot be read")
+        elif differs > self.differs.get(name, 0):
+            self.differs[name] = differs
+            self.differing.append(f"{name} after {what}: {differs} DIFFERS lines")
+            self.stage.say(f"FAILURE {name} after {what}: {differs} DIFFERS lines in its kernel log")
+        elif before is not None and (passed is None or passed <= before):
+            self.stalls.append(f"{name} after {what}: its writer does not go on (pass {before}, then {passed})")
+            self.stage.say(f"FAILURE {name} after {what}: its writer does not go on")
+
+    def move(self, name, n):
+        ident = self.ids[name]
+        source = self.on(name)
+        if source not in nightly.WORKERS:
+            return "lost", None, None, "-", f"it is on {source}"
+        to = next(w for w in nightly.WORKERS if w != source)
+        path = self.logs.get(source)
+        since = nightly.log_size(source, path) if path else None
+        bound = min(WAIT, max(60, int(self.stage.left() + self.stage.reserve - 60)))
+        ok, answer, seconds = self.stage.vx("machine", "move", ident, "--to", to, "--wait", timeout=bound,
+                                            as_json=False)
+        now_on = self.on(name)
+        outcome = "moved" if now_on == to else "called-off" if now_on == source else "lost"
+        lines = nightly.log_lines(source, path, since, ident) if since is not None else []
+        switch = next((l for l in reversed(lines) if nightly.SWITCH in l), "")
+        point = next((l for l in reversed(lines) if "the move switches through a point" in l), "")
+        off = next((l for l in reversed(lines) if "the move is called off" in l), "")
+        way = "switch" if "paused_saved_us=" in switch else "point" if point else "-"
+        why = "-"
+        if off:
+            why = re.sub(r" id=mch_.*", "", off.split("the move is called off", 1)[1]).strip(": ") or "-"
+        elif outcome != "moved":
+            why = " ".join(answer.split())[:300] if isinstance(answer, str) else str(answer)[:300]
+        still, held = nightly.micro("still_us", switch), nightly.micro("held_us", switch)
+        row = [nightly.now(), name, str(n), f"{source}>{to}", outcome, way,
+               f"{still:.1f}" if still is not None else "-", f"{held:.1f}" if held is not None else "-", why]
+        if self.stage.out:
+            with open(self.stage.out / "moves.tsv", "a") as moves:
+                moves.write("\t".join(row) + "\n")
+        if outcome != "moved":
+            self.stage.say(f"{name} move {n} {source}>{to}: {outcome}: {why}")
+        return outcome, held, still, way, why
+
+
+def body(stage):
+    soak = Soak(stage)
+    a, b = nightly.WORKERS[0], nightly.WORKERS[1]
+    for worker in (a, b):
+        soak.logs[worker] = nightly.worker_log(worker)
+        if not soak.logs[worker]:
+            stage.say(f"{worker}'s worker.log is not found: its moves' held times are not read")
+    ok, network, _ = stage.vx("network", "create", "--name", f"nightly-{stage.run}-soak", "--label", stage.label)
+    if not ok or not isinstance(network, dict) or not network.get("id"):
+        raise nightly.Failed(f"its network is not made: {network}")
+    stage.keep("network", network["id"])
+    soak.network = network["id"]
+    ok, base, _ = stage.vx("disk", "from-image", IMAGE, "--name", f"nightly-{stage.run}-soak-image",
+                           "--label", stage.label)
+    if not ok or not isinstance(base, dict) or not base.get("id"):
+        raise nightly.Failed(f"the image disk is not made: {base}")
+    stage.keep("disk", base["id"])
+    soak.base = base["id"]
+    ok, said, _ = stage.vx("disk", "wait", soak.base, timeout=600, as_json=False)
+    if not ok:
+        raise nightly.Failed(f"the image disk is not ready: {said}")
+
+    soak.make("soak-idle", a, "SEED=111", f"CPU_PAGES={PAGES}")
+    soak.make("soak-disk", a, "SEED=121", f"CPU_PAGES={PAGES}", "DISK=1")
+    soak.make("soak-net", a, "SEED=131", f"CPU_PAGES={PAGES}", "NET=1")
+    names = ["soak-idle", "soak-disk", "soak-net"]
+    patience = max(60, min(600, stage.left() / 3))
+    dead = [name for name in names if not soak.alive(name, patience)]
+    stage.check("the machines' writers began", not dead,
+                f"no alive line within {patience:.0f} s: {', '.join(dead)}" if dead else "all three alive")
+    if dead:
+        raise nightly.Failed(f"the writers of {', '.join(dead)} never said they were alive")
+    target = soak.address("soak-net")
+    if not target:
+        raise nightly.Failed("soak-net has no address to send to")
+    soak.make("soak-send", b, "SEED=131", f"SEND={target}")
+
+    moved = {name: 0 for name in names}
+    outcomes = {"moved": 0, "called-off": 0, "lost": 0}
+    held, still, through_point, reasons = [], [], 0, []
+    lost = set()
+    n = 0
+    stage.say(f"soak: moves for {stage.left():.0f} s")
+    while stage.left() > WAIT / 10:
+        n += 1
+        for name in names:
+            if name in lost or stage.left() <= 0:
+                continue
+            _, before = soak.says(name)
+            outcome, held_ms, still_ms, way, why = soak.move(name, n)
+            outcomes[outcome] += 1
+            moved[name] += 1
+            if held_ms is not None:
+                held.append(held_ms)
+            if still_ms is not None:
+                still.append(still_ms)
+            if way == "point":
+                through_point += 1
+            if outcome == "called-off":
+                reasons.append(f"{name} move {n}: {why}")
+            if outcome == "lost":
+                lost.add(name)
+                continue
+            soak.judge(name, before, f"move {n}")
+        if len(lost) == len(names):
+            break
+        if n % 25 == 0:
+            stage.say(f"progress: {sum(outcomes.values())} moves, {outcomes['called-off']} called off, "
+                      f"held median {nightly.median(held) or 0:.1f} ms")
+    for name in names:
+        if name not in lost:
+            soak.judge(name, None, "the last move")
+    differing = sum(soak.differs.values())
+
+    total = sum(outcomes.values())
+    stage.figure("moves", total, "moves", "higher")
+    stage.figure("moves_called_off", outcomes["called-off"], "moves", "lower")
+    stage.figure("differing_pages", differing, "pages", "lower")
+    stage.figure("held_ms_soak", nightly.median(held), "ms", "lower")
+    stage.figure("held_ms_soak_max", max(held) if held else None, "ms", "lower")
+    stage.figure("still_ms_soak", nightly.median(still), "ms", "lower")
+    stage.figure("moves_lost", outcomes["lost"], "moves", "lower")
+    stage.figure("moves_through_a_point_soak", through_point, "moves", "lower")
+    stage.figure("writer_stalls", len(soak.stalls), "times", "lower")
+    stage.check("no page, block or packet differs", differing == 0, "; ".join(soak.differing[:5]) or "none")
+    stage.check("every move ended on one of the workers", not lost,
+                f"lost: {', '.join(sorted(lost))}" if lost else f"{total} moves")
+    stage.check("every writer went on", not soak.stalls, "; ".join(soak.stalls[:5]) or "after every move")
+    stage.check("held still was read", bool(held) or total == 0,
+                f"{len(held)} of {total} moves" if held else "no switch line was found in the workers' logs")
+    stage.write("called-off.txt", "\n".join(reasons) + ("\n" if reasons else ""))
+    stage.notes.append(f"{total} moves ({', '.join(f'{k} {v}' for k, v in moved.items())}), "
+                       f"{outcomes['called-off']} called off, {differing} differing; held still median "
+                       f"{nightly.median(held) or 0:.1f} ms, largest {max(held) if held else 0:.1f} ms.")
+    return {"called_off": reasons[:20]}
+
+
+if __name__ == "__main__":
+    nightly.main("soak", 180, body)

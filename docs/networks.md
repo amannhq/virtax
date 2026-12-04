@@ -8,12 +8,21 @@ $ vx network create --name backend
 Name: backend
 ```
 
-A network has no address range of its own. Every net gets an address that no other net in the cluster has, picked when the machine is made, or the one you give. So a machine can have nets on several networks without its addresses ever clashing:
+Every net gets an address that no other net in the cluster has, picked when the machine is made, or the one you give. It comes from the block the cluster gives machines, `10.64.0.0/10` unless whoever runs the cluster set another. So a machine can have nets on several networks without its addresses ever clashing:
 
 ```text
 $ vx machine create dsk_0b9f37c2e15a4d6b9e70 --name api-1 \
     --net eth0=net_7c1e5a90b2d44f0e8a31 \
-    --net eth1=net_9d3f1b6e0a2c4e7a81c5:10.232.4.10
+    --net eth1=net_9d3f1b6e0a2c4e7a81c5:10.64.4.10
+```
+
+A network can also have a range of its own, a block within the cluster's that no other network's range shares. Its nets then get their addresses from that range, and an address you give must be in it:
+
+```text
+$ vx network create --name db --range 10.70.4.0/24
+   ID: net_2a6c8e1f4b9d4c07a3e5
+ Name: db
+Range: 10.70.4.0/24
 ```
 
 A net keeps its address for as long as the machine has it, through stops, hibernation and moves. A machine started from a point gets new addresses unless you give the old ones. Inside an oci machine init sets each net's address, its gateway and its name servers. An efi machine asks for them over DHCP.
