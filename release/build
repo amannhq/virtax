@@ -260,7 +260,7 @@ manifest = {
     "guest_source": source,
     "guest_files": files,
     "guest_change": change,
-    "knows": ["ranges.answers", "common.raise_after"],
+    "knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after"],
 }
 with open(path, "w") as f:
     json.dump(manifest, f, indent=2)

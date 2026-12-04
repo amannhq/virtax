@@ -21,11 +21,16 @@ use bench::{
     Bench, CALLER, CALLER_HARDWARE, CALLER_PORT, CARD_HARDWARE, FOREIGN, GATEWAY, GUARDED_PORT,
     INGRESS, LOCAL_PORT, MACHINE, MACHINE_PORT, MOVED, NEW_WORKER, OPEN_PORT, OTHER_CALLER,
     OTHER_WORKER, PUBLIC, REMOTE, Run, SAME_TARGET_PORT, STRANGER, Shape, Transport, UNREACHABLE,
-    WORKER, answer, call, echo, hash, outside_network, packet, shaped, wrapped_call,
+    WORKER, answer, call, echo, hash, largest_segment, opening, outside_network, packet, shaped,
+    wrapped_call,
 };
 use virtax_network_maps::{Address, FlowKey, Left, hardware, names, protocol, wrapped};
 
 const BEFORE: &str = include_str!("golden/before.txt");
+
+/// The lines this build changes on purpose, as it now writes them: a caller
+/// offering a segment larger than its port's cap.
+const CHANGED: &str = include_str!("golden/changed.txt");
 
 const NONE: ([u8; 4], u16) = ([0; 4], 0);
 const UDP: Transport = Transport::Udp { checksummed: true };
@@ -424,6 +429,21 @@ fn more_cases(bench: &mut Bench, record: &mut impl FnMut(&str, Run)) {
             &[0x5a; 1410],
         )),
     );
+    for (name, options) in [
+        ("offering a larger segment", largest_segment(1460).to_vec()),
+        ("offering a smaller segment", largest_segment(1200).to_vec()),
+        ("offering no segment", Vec::new()),
+    ] {
+        record(
+            &format!("edge: a caller opens a connection {name}"),
+            bench.at_the_edge(&opening(
+                (CALLER, 40013),
+                (PUBLIC, OPEN_PORT),
+                0x02,
+                &options,
+            )),
+        );
+    }
     record(
         "edge: the machine's answer with IP options",
         bench.back_out(
@@ -451,8 +471,25 @@ fn public_ports_that_say_nothing_are_handled_as_by_the_build_before() {
         return;
     }
     let before: Vec<&str> = BEFORE.lines().collect();
+    let changed: Vec<&str> = CHANGED.lines().collect();
     assert_eq!(now.len(), before.len(), "as many cases as recorded");
+    let name = |line: &str| line.split(" action=").next().unwrap_or(line).to_owned();
     for (now, before) in now.iter().zip(before) {
-        assert_eq!(now, before, "as the build before");
+        match changed.iter().find(|line| name(line) == name(before)) {
+            Some(changed) => {
+                assert_ne!(
+                    *changed, before,
+                    "a changed line differs from the build before"
+                );
+                assert_eq!(now, changed, "as this build changes it on purpose");
+            }
+            None => assert_eq!(now, before, "as the build before"),
+        }
+    }
+    for line in changed {
+        assert!(
+            BEFORE.lines().any(|before| name(before) == name(line)),
+            "{line}: a case of the record"
+        );
     }
 }

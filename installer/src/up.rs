@@ -37,6 +37,9 @@ pub(crate) struct ReleaseManifest {
 /// The key of a range that says how the answers to its public ports leave.
 pub(crate) const ANSWERS: &str = "ranges.answers";
 
+/// The key of a range that caps the largest TCP segment callers offer.
+pub(crate) const LARGEST_SEGMENT: &str = "ranges.largest_segment";
+
 /// The key that says how long the leader waits before it raises the rules.
 pub(crate) const RAISE_AFTER: &str = "common.raise_after";
 
@@ -58,6 +61,18 @@ pub(crate) fn strict_keys(spec: &ClusterSpec) -> Vec<Strict> {
             knows: ANSWERS,
             sets: "cluster.ranges sets answers",
             key: "answers",
+        });
+    }
+    if spec
+        .cluster
+        .ranges
+        .iter()
+        .any(|range| range.get("largest_segment").is_some())
+    {
+        keys.push(Strict {
+            knows: LARGEST_SEGMENT,
+            sets: "cluster.ranges sets largest_segment",
+            key: "largest_segment",
         });
     }
     if spec.cluster.raise_after.is_some() {

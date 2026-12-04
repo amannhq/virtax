@@ -44,6 +44,11 @@ fn decide(ctx: &TcContext, config: &Config) -> Outcome {
     let Some(place) = maps::net(machine.address).as_ref().and_then(Place::of) else {
         return Outcome::drop(Reason::NoRoute);
     };
+    if let Some(cap) = maps::segment(&port)
+        && flow.cap_segment(ctx, cap).is_err()
+    {
+        return Outcome::drop(Reason::Rewriting);
+    }
     if flow.rewrite(ctx, End::Destination, machine).is_err() {
         return Outcome::drop(Reason::Rewriting);
     }

@@ -168,7 +168,20 @@ pub struct RangeConfig {
     /// a configuration that has it, so it is written only once every node
     /// runs a build that does.
     pub answers: AnswersLeave,
+    /// The largest TCP segment, in bytes, a caller may offer a machine as it
+    /// opens a connection through one of its public ports: in a range for
+    /// ports only. Written only once every node runs a build that knows the
+    /// key, as answers.
+    pub largest_segment: u16,
 }
+
+/// The largest TCP segment a caller may offer through a range for ports
+/// that does not say.
+pub const DEFAULT_LARGEST_SEGMENT: u16 = 1360;
+
+/// The smallest largest segment a range may set: what every IPv4 host must
+/// take (RFC 1122).
+pub const SMALLEST_LARGEST_SEGMENT: u16 = 536;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,6 +193,8 @@ struct WrittenRange {
     only: Option<Vec<Ports>>,
     #[serde(default)]
     answers: Option<AnswersLeave>,
+    #[serde(default)]
+    largest_segment: Option<u16>,
 }
 
 impl TryFrom<WrittenRange> for RangeConfig {
@@ -192,12 +207,27 @@ impl TryFrom<WrittenRange> for RangeConfig {
                 written.name.as_str()
             ));
         }
+        if written.r#use == RangeUse::Hosts && written.largest_segment.is_some() {
+            return Err(format!(
+                "range {} is for hosts: largest_segment is only for a range for ports",
+                written.name.as_str()
+            ));
+        }
+        if let Some(bytes) = written.largest_segment
+            && bytes < SMALLEST_LARGEST_SEGMENT
+        {
+            return Err(format!(
+                "range {} sets largest_segment {bytes}, below {SMALLEST_LARGEST_SEGMENT}, the least every IPv4 host takes",
+                written.name.as_str()
+            ));
+        }
         Ok(Self {
             name: written.name,
             r#use: written.r#use,
             blocks: written.blocks,
             only: written.only,
             answers: written.answers.unwrap_or_default(),
+            largest_segment: written.largest_segment.unwrap_or(DEFAULT_LARGEST_SEGMENT),
         })
     }
 }
@@ -468,6 +498,20 @@ pub struct Common {
 }
 
 impl Common {
+    /// Each block of a range for ports with the largest TCP segment a caller
+    /// may offer through its public ports.
+    pub fn largest_segments(&self) -> impl Iterator<Item = (&AddressBlock, u16)> {
+        self.ranges
+            .iter()
+            .filter(|range| range.r#use == RangeUse::Ports)
+            .flat_map(|range| {
+                range
+                    .blocks
+                    .iter()
+                    .map(|block| (block, range.largest_segment))
+            })
+    }
+
     /// The blocks of the ranges for ports whose answers leave from the worker.
     pub fn answered_from_worker(&self) -> impl Iterator<Item = &AddressBlock> {
         self.ranges
@@ -977,6 +1021,9 @@ mod only_tests;
 
 #[cfg(test)]
 mod answers_tests;
+
+#[cfg(test)]
+mod segment_tests;
 
 #[cfg(test)]
 mod challenges_tests;

@@ -2,8 +2,8 @@ use std::process::Command;
 
 use crate::spec::ClusterSpec;
 use crate::up::{
-    ANSWERS, RAISE_AFTER, ReleaseManifest, answers_check, answers_unknown_to, sets_answers,
-    strict_keys, unknown_to,
+    ANSWERS, LARGEST_SEGMENT, RAISE_AFTER, ReleaseManifest, answers_check, answers_unknown_to,
+    sets_answers, strict_check, strict_keys, unknown_to,
 };
 
 const EXAMPLE: &str = include_str!("../cluster.example.toml");
@@ -78,7 +78,9 @@ fn only_a_cluster_file_with_a_range_that_says_answers_sets_them() {
 #[test]
 fn the_release_build_says_its_nodes_know_answers() {
     let build = include_str!("../../release/build");
-    assert!(build.contains(r#""knows": ["ranges.answers", "common.raise_after"]"#));
+    assert!(build.contains(
+        r#""knows": ["ranges.answers", "ranges.largest_segment", "common.raise_after"]"#
+    ));
 }
 
 #[test]
@@ -103,5 +105,42 @@ fn a_release_that_does_not_say_it_knows_raise_after_is_refused_while_the_cluster
     assert_eq!(
         unknown_to(&keys[0], "r1"),
         "cluster sets raise_after, and release r1 does not say it knows the key: a node reads its configuration strictly and does not start with a key it does not know; install a release that knows it, or leave raise_after out"
+    );
+}
+
+#[test]
+fn a_cluster_file_that_caps_segments_needs_a_release_that_knows_the_key() {
+    let with = EXAMPLE.replacen(
+        "name = \"ports\"\nuse = \"ports\"\n",
+        "name = \"ports\"\nuse = \"ports\"\nlargest_segment = 1300\nanswers = \"from-worker\"\n",
+        1,
+    );
+    let spec = ClusterSpec::parse(&with).expect("a range may cap its segments");
+    let keys = strict_keys(&spec);
+    assert_eq!(
+        keys.iter().map(|key| key.knows).collect::<Vec<_>>(),
+        [ANSWERS, LARGEST_SEGMENT]
+    );
+    let knows_answers: ReleaseManifest = serde_json::from_str(
+        r#"{"version":"r2","kernel_releases":["k"],"guest_library":"g","knows":["ranges.answers"]}"#,
+    )
+    .expect("a manifest that knows answers only");
+    assert!(!knows_answers.knows(LARGEST_SEGMENT));
+    assert_eq!(
+        unknown_to(&keys[1], "r2"),
+        "cluster.ranges sets largest_segment, and release r2 does not say it knows the key: a node reads its configuration strictly and does not start with a key it does not know; install a release that knows it, or leave largest_segment out"
+    );
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "cat() {{ echo r1; }}\n{}",
+            strict_check(&keys[1], "ingress", "r3")
+        ))
+        .output()
+        .expect("sh runs");
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "this node runs release r1, and cluster.ranges sets largest_segment, which a node of an older release refuses: it reads its configuration strictly and does not start with a key it does not know. Install release r3 on every node without largest_segment first, then set largest_segment"
     );
 }

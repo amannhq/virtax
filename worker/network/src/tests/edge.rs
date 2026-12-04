@@ -382,6 +382,44 @@ fn apply_has_the_answers_of_ports_in_ranges_whose_answers_leave_from_the_worker_
     });
 }
 
+/// Apply caps the largest segment of every TCP public port at its range's
+/// cap, and sets none where the cap changes nothing a machine sends (1410
+/// or more) nor on a UDP port.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn apply_caps_the_largest_segment_of_each_tcp_public_port_where_it_changes_something() {
+    isolated("edge-segments", |mut settings| {
+        let roomy = Ipv4Addr::new(203, 0, 113, 20);
+        settings.largest_segments = vec![
+            (Block::new(PUBLIC, 32).expect("a block"), 1360),
+            (Block::new(roomy, 32).expect("a block"), 1410),
+        ];
+        let card = card("vx-edge-s");
+        let mut network = Network::open(with_edge(settings, card)).expect("the network opens");
+        let machine = tap("vx-segment");
+        network.tap(&machine, MACHINE).expect("the tap");
+        let mut given = routes(&machine);
+        given.public = vec![
+            public(443, Transport::Tcp, target(MACHINE, 8443), None),
+            public(53, Transport::Udp, target(MACHINE, 53), None),
+            PublicRoute {
+                address: roomy,
+                ..public(443, Transport::Tcp, target(MACHINE, 8443), None)
+            },
+            PublicRoute {
+                address: STRANGER,
+                ..public(443, Transport::Tcp, target(MACHINE, 8443), None)
+            },
+        ];
+        network.apply(&given).expect("apply");
+        assert_eq!(
+            sorted::<u16>(&mut network, names::SEGMENTS),
+            [(key(PUBLIC, 443, maps::protocol::TCP), 1360)],
+            "the TCP port at the capped range's address, and no other"
+        );
+    });
+}
+
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
 fn public_ports_without_an_edge_are_an_error_and_change_nothing() {

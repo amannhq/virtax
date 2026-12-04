@@ -31,6 +31,8 @@ Address: 198.51.100.3:20000/tcp
 
 A machine's answers go back through the ingress node the call came through, and leave from it. A range for ports can instead say, in the cluster's configuration, that its answers leave from the worker (`answers = "from-worker"`): the worker the machine runs on sends them out of its own card under the public port's address and port, and the ingress node carries only what arrives. The workers' network has to accept packets from the range's addresses. A worker learns a caller's public port from the packets the ingress node sends it, and only a packet that still fits the network with that note carries it: a connection whose every packet is full size never teaches the worker, and its answers go back through the ingress node, slower but whole. Either way the machine sees the caller's own address, `--from` is enforced at the ingress node, and a connection goes on when its machine moves. What a machine opens itself always leaves under its worker's address.
 
+As a caller opens a TCP connection through a public port, the ingress node lowers the largest segment it offers to the range's `largest_segment` (1360 bytes unless the configuration says otherwise), so the machine never sends that caller a segment bigger than paths narrower than its own net carry. The outside's word that a packet was too big comes back to the public address and does not reach the machine, so this cap is what keeps such connections from stalling; UDP gets no such help.
+
 ## SSH gateways
 
 An SSH gateway lets a person or a program into an oci machine with any SSH client. The ingress node answers as the SSH server and passes each session to init inside the machine. The machine needs no SSH server and no net.
