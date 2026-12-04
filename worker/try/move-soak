@@ -1,0 +1,136 @@
+#!/bin/bash
+# A soak of live migration against a running cluster, as a caller (vx and the control API; ssh to the two workers
+# only to read their logs, with sudo -n there): the small machines moved back and forth many times, each move judged
+# as it goes, stopping at the first failure with everything kept and the machines paused.
+#
+# soak-idle (its pattern writer alone), soak-disk (the writer and a reader of a pattern file through O_DIRECT) and
+# soak-net (the writer and a receiver of the UDP pattern soak-send sends it from WORKER_B), each running
+# move-judge-inside.py, which writes every page, block or packet that is not what it wrote as a DIFFERS line to the
+# kernel's log. Each is moved SOAK_MOVES (500) times, the three in turn, each move to the worker it is not on.
+#
+# Per move one line: machine, move, way, outcome, path (switch, point(why)), still and held in ms, and why a move
+# was called off (also $state/moves.tsv). After every move the machine's kernel log is read: any DIFFERS line, or a
+# writer that did not go on, is a failure; so is a move not over in WAIT (300 s). Every SOAK_EVERY (50) moves of a
+# machine, one line of progress. At the first failure the soak stops, removes nothing and pauses its machines.
+# A called-off move is not a failure (SOAK_CALLED_OFF=fail makes it one). At the end the summary, PASS or FAIL.
+#
+# usage: move-soak [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
+# needs: vx (or VX=...), jq, ssh to both workers. It refuses to start beside machines it did not make (alone.sh).
+# SOAK_MOVES (500), SOAK_EVERY (50), SOAK_ONLY (idle disk net), SOAK_CALLED_OFF=fail, SOAK_PAGES (16384), WAIT (300),
+# IMAGE (docker.io/library/python:3.12-alpine), KEEP=1, JUDGE_SSH.
+# SOAK_FOR (seconds): the soak ends once that long has passed, whatever SOAK_MOVES says.
+# SOAK_BIG ("MEMORY:MEM_MB", such as 40G:36864): one more machine, soak-big, running put-away-inside.py (MEM_MB of its
+# memory filled with a pattern and partly rewritten all the time: enough for a worker that puts memory away to put
+# some of it away). After each of its moves its writer must go on; every SOAK_BIG_VERIFY (5) of its moves, and at the
+# end, its writer pauses and every page is read back: a page not as written last is a failure.
+# SOAK_BIG_DIRTY_PCT (2): the share of soak-big's pages rewritten each pass, how fast it writes.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+a=${1:-worker-0}
+b=${2:-worker-1}
+vx=${VX:-vx}
+moves=${SOAK_MOVES:-500}
+every=${SOAK_EVERY:-50}
+only=" ${SOAK_ONLY:-idle disk net} "
+pages=${SOAK_PAGES:-16384}
+prefix=soak
+state=$(mktemp -d /tmp/soak.XXXXXX)
+network=""
+base=""
+. "$here/move-common.sh"
+trap cleanup EXIT
+
+make_ground
+say "the soak's machines go on network $network, between $a and $b; notes in $state"
+names=()
+big=""
+if [ -n "${SOAK_BIG:-}" ]; then
+    inside_was=$inside
+    inside=$(cat "$here/put-away-inside.py")
+    make_machine soak-big "$a" "${SOAK_BIG%%:*}" SEED=141 "MEM_MB=${SOAK_BIG##*:}" "DIRTY_PCT=${SOAK_BIG_DIRTY_PCT:-2}" && big=soak-big
+    inside=$inside_was
+fi
+for kind in idle disk net; do
+    [[ "$only" == *" $kind "* ]] || continue
+    case $kind in
+    idle) make_machine soak-idle "$a" 1G SEED=111 "CPU_PAGES=$pages" ;;
+    disk) make_machine soak-disk "$a" 1G SEED=121 "CPU_PAGES=$pages" DISK=1 ;;
+    net) make_machine soak-net "$a" 1G SEED=131 "CPU_PAGES=$pages" NET=1 ;;
+    esac && names+=("soak-$kind")
+done
+echo "machines the soak makes: ${names[*]}$([[ "$only" == *" net "* ]] && echo " soak-send")"
+for name in "${names[@]}"; do
+    alive "$name" || failed "$name: its pattern writer does not say it is alive within 15 minutes"
+done
+big_state() { exec_in --timeout 30s "$(id_of soak-big)" -- cat /putaway.state 2>/dev/null | tail -n 1; }
+big_kv() { grep -o "$1=[0-9]*" <<<"$2" | cut -d= -f2; }
+# Pauses soak-big's writer, reads every page back, and goes on: a page not as written is a failure of WHAT.
+big_verified() {
+    local said until=$((SECONDS + 900))
+    exec_in --timeout 30s "$(id_of soak-big)" -- sh -c 'echo verify > /putaway.cmd' >/dev/null 2>&1
+    while [ $SECONDS -lt $until ]; do
+        said=$(big_state)
+        if [ -n "$(big_kv pages "$said")" ] && [ "$(big_kv verified "$said")" = "$(big_kv pages "$said")" ]; then
+            [ "$(big_kv bad "$said")" = 0 ] || failed "soak-big after $1: $(big_kv bad "$said") of its pages are not as written"
+            exec_in --timeout 30s "$(id_of soak-big)" -- sh -c 'echo resume > /putaway.cmd' >/dev/null 2>&1
+            return
+        fi
+        sleep 2
+    done
+    failed "soak-big after $1: its memory was not read back within 15 minutes"
+}
+if [ -n "$big" ]; then
+    until=$((SECONDS + 1800))
+    until [ "$(big_kv filled "$(big_state)")" = 1 ]; do
+        [ $SECONDS -lt $until ] || { failed "soak-big: its writer has not filled its memory within 30 minutes"; break; }
+        sleep 10
+    done
+    names+=(soak-big)
+fi
+if [[ " ${names[*]} " == *" soak-net "* ]]; then
+    target=$(address_of "$(id_of soak-net)")
+    [ -n "$target" ] && make_machine soak-send "$b" 1G SEED=131 "SEND=$target" || failed "soak-net: nothing is sent to it"
+fi
+[ -s "$state/failures" ] && { say "the machines are not ready; nothing is moved"; cat "$state/failures"; exit 1; }
+
+printf 'machine\tmove\tway\toutcome\tpath\tstill_ms\theld_ms\twhy\n'
+began=$SECONDS
+for n in $(seq 1 "$moves"); do
+    [ -n "${SOAK_FOR:-}" ] && [ $((SECONDS - began)) -ge "$SOAK_FOR" ] && { say "the soak ends after ${SOAK_FOR} s, at move $n"; break; }
+    for name in "${names[@]}"; do
+        if [ "$name" = soak-big ]; then
+            gen_before=$(big_kv gen "$(big_state)")
+            line=$(move_once "$name" "$(other_of "$(on_of "$(id_of "$name")")")" "$n")
+            sleep 1
+            gen_after=$(big_kv gen "$(big_state)")
+            [ -n "$gen_after" ] && [ "$gen_after" -gt "${gen_before:-0}" ] || failed "soak-big move $n: its writer does not go on (gen ${gen_before:-?} before, ${gen_after:-?} after)"
+            [ $((n % ${SOAK_BIG_VERIFY:-5})) -eq 0 ] && big_verified "move $n"
+        else
+            before=$(pattern_of "$name")
+            line=$(move_once "$name" "$(other_of "$(on_of "$(id_of "$name")")")" "$n")
+            judge_inside "$name" "$before" "move $n"
+        fi
+        [ "${SOAK_CALLED_OFF:-shown}" = fail ] && [ "$(cut -f4 <<<"$line")" = called-off ] &&
+            failed "$name move $n called off: $(cut -f8 <<<"$line")"
+        if [ -s "$state/failures" ]; then
+            say "the soak stops at its first failure"
+            break 2
+        fi
+        if [ $((n % every)) -eq 0 ]; then
+            awk -F'\t' -v m="$name" -v n="$n" -v t="$moves" '$1 == m { c++; o[$4]++; if ($7 ~ /^[0-9.]+$/) { s[++k] = $7 } }
+                END { asort(s); printf "progress %s %d/%d: %d moved, %d called off, %d lost; still median %s ms, largest %s ms\n",
+                    m, n, t, o["moved"], o["called-off"], o["lost"], (k ? s[int((k + 1) / 2)] : "-"), (k ? s[k] : "-") }' "$state/moves.tsv" >&2
+        fi
+    done
+done
+[ -n "$big" ] && [ ! -s "$state/failures" ] && big_verified "the last move"
+echo
+summary
+echo "notes in $state (moves.tsv, failures)"
+if [ -s "$state/failures" ]; then
+    echo "FAIL"
+    cat "$state/failures"
+    exit 1
+fi
+echo "PASS"

@@ -37,6 +37,24 @@
 #   After each: what the stopping worker held still when its stop began (rounds or switch), ra-a running on exactly
 #   one worker and not moving, no still copy of it left on the source (one found there must be ended once the other
 #   worker runs it), and "pong" from this host through the public port. Step 7's compare then covers both moves.
+#   RA_CASES picks other cases, each UNIT:SIDE:AT, in order, ra-a moving to the worker it is not on each time
+#   (RA_CASES=all: all ten, the worker's program and the storage server on each side at rounds and switch, control twice):
+#     UNIT  worker (the worker's program, RA_UNIT), storage (its storage server, RA_STORAGE_UNIT), or control (the
+#           control node's program on RA_CONTROL, stopped and started again as it runs, with its own argv, directory,
+#           log and environment, which are never printed or written anywhere)
+#     SIDE  source or destination (ignored for control)
+#     AT    rounds (the dirtier keeps the rounds going; the restart comes at a round) or switch (at the switch's
+#           first line on that side; for control: control is stopped at a round with the dirtier set to end
+#           RA_CONTROL_DIRTY s later, so that the switch comes while control is down, and started RA_CONTROL_DOWN s
+#           after it stopped)
+#   Before the cases ra-a fills RA_MEMORY_MIB (512) of a tmpfs inside it with random bytes and keeps their sha256;
+#   before step 7 stops it (which loses its memory) the same bytes must read back, so the machine's memory came
+#   through every case whole. RA_AWAY_CMD, when given, runs on this host before the cases (with RA_MACHINE, RA_A and
+#   RA_B in its environment) to have ra-a's pages put away, so that every case also runs with pages away.
+#   Default "worker:source:rounds worker:source:switch". After each case also: nothing left behind (ra-a's regions,
+#   taps and volumes in held.json and its tap devices only on the worker it runs on; no "slowed" waiting reason; the
+#   cluster's record of its volumes open and held there). The slow writer's longest pause in each case is shown; it
+#   fails a case only for a restart of a worker's program (RA_STALL), not of a storage server or control.
 # PASS: no record changed, no node stopped following, no stall over RA_STALL, no line of the kinds counted in a
 # restart's window but writes held while reports pile up, each of which goes on within RA_HOLD_MS, segments granted in
 # each window where ra-a runs, no load write over RA_STALL, every checksum equal. The tables, then PASS or FAIL.
@@ -48,9 +66,12 @@
 # RA_CONTROL_LOG (/var/tmp/virtax-control/ctl-0.log) on it. RA_UNIT (virtax-worker-%s, %s the worker's name).
 # RA_IMAGE (docker.io/library/alpine:3.20), RA_DATA_GIB (8), RA_FIRST_GIB (4), RA_MORE_GIB (1), RA_AFTER (120),
 # RA_ALLOWED (check): the names of the machines that may be on the cluster beside the run's own; any other machine,
-# or a machine list that cannot be read, makes the run refuse to start, and stops it before a restart.
+# or a machine list that cannot be read, makes the run refuse to start, and stops it before a restart. A machine
+# labelled virtax.beside=yes (the owner's) is not counted, but while one runs on either worker the run refuses the
+# same way, since it restarts that worker's program, unless RUN_BESIDE_RESTART=1.
 # RA_HOLD_MS (1000): the longest a disk's writes may be held while the worker's reports pile up after a restart.
-# RA_MOVE=1, RA_PUBLIC_RANGE (public), RA_STALL (3), RA_LOAD_MB (20), RA_WAIT (300 s for a stop, start, move or a worker to find its machines), RA_KEEP=1.
+# RA_MOVE=1, RA_CASES, RA_STORAGE_UNIT (virtax-storage-%s), RA_CONTROL_DOWN (30), RA_CONTROL_DIRTY (8),
+# RA_PUBLIC_RANGE (public), RA_STALL (3), RA_LOAD_MB (20), RA_WAIT (300 s for a stop, start, move or a worker to find its machines), RA_KEEP=1.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -72,6 +93,16 @@ stall=${RA_STALL:-3}
 load_mb=${RA_LOAD_MB:-20}
 hold_most=${RA_HOLD_MS:-1000}
 moving=${RA_MOVE:-0}
+cases=${RA_CASES:-worker:source:rounds worker:source:switch}
+# RA_CASES=all: every program restarted alone while ra-a moves: the worker's
+# program and its storage server on either side at a round and at the
+# switch, then control at a round and with the switch coming while it is down.
+[ "$cases" != all ] || cases="worker:source:rounds worker:source:switch worker:destination:rounds worker:destination:switch storage:source:rounds storage:source:switch storage:destination:rounds storage:destination:switch control:-:rounds control:-:switch"
+storage_unit_of=${RA_STORAGE_UNIT:-virtax-storage-%s}
+control_down=${RA_CONTROL_DOWN:-30}
+control_dirty=${RA_CONTROL_DIRTY:-8}
+memory_mib=${RA_MEMORY_MIB:-512}
+away_cmd=${RA_AWAY_CMD:-}
 public_range=${RA_PUBLIC_RANGE:-public}
 wait_for=${RA_WAIT:-300}
 records=$(cat "$here/restart-alone-records.py")
@@ -110,9 +141,12 @@ json() { vx --json "$@"; }
 placed() { json machine get "$1" 2>/dev/null | jq -r '[((.phase // "stopped") | ascii_downcase | sub("^phase_"; "")), (.on // "-")] | join(" ")'; }
 inside() { vx machine exec --no-terminal --timeout "${2:-900}s" "$ra" -- sh -c "$1" 2>&1; }
 
-# The worker program's log and its storage server's, found from the running worker's --config.
+# The worker program's log and its storage server's, found from the worker
+# unit's command line (--config), never by looking through other processes.
 logs_of() {
-    on "$1" 'for p in $(pgrep -x virtax-worker); do args=$(timeout 2 tr "\0" " " </proc/$p/cmdline); case "$args" in *" storage "*) ;; *"--config "*) c=${args#*--config }; c=${c%% *}; d=$(dirname "$c"); echo "$d/worker.log $(dirname "$d")/storage.log"; exit 0 ;; esac; done; exit 1'
+    local unit
+    unit=$(printf "$unit_of" "$1")
+    on "$1" "args=\$(systemctl show -p ExecStart --value $(printf '%q' "$unit") | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//'); case \"\$args\" in *'--config '*) c=\${args#*--config }; c=\${c%% *}; d=\$(dirname \"\$c\"); echo \"\$d/worker.log \$(dirname \"\$d\")/storage.log\"; exit 0 ;; esac; exit 1"
 }
 size_of() { on "$1" "sudo -n stat -c %s $(printf '%q' "$2")" 2>/dev/null || echo 0; }
 
@@ -310,7 +344,16 @@ trap 'exit 130' INT TERM HUP
 # run's nor named in RA_ALLOWED stops it, and so does a machine list that cannot be read (the check fails closed).
 . "$(dirname "$0")/alone.sh"
 alone() {
-    TRY_ALLOWED=$allowed alone_check restart-alone --mine "$run_label" json machine list
+    TRY_ALLOWED=$allowed alone_check restart-alone --mine "$run_label" json machine list || return 1
+    [ "${RUN_BESIDE_RESTART:-0}" = 1 ] && return 0
+    local worker on
+    for worker in "$a" "$b"; do
+        on=$(alone_beside_on "$worker" json machine list) || { say "the machines on $worker cannot be read, so it restarts nothing"; return 1; }
+        [ -z "$on" ] || {
+            say "$worker runs $(paste -sd, - <<<"$on" | sed 's/,/, /g'), labelled virtax.beside=yes, whose worker it would restart, so it restarts nothing. RUN_BESIDE_RESTART=1 restarts beside them."
+            return 1
+        }
+    done
 }
 alone || exit 2
 
@@ -427,15 +470,16 @@ done <"$state/load-windows"
 # Restarts WORKER's program the moment a line of its log from byte OFFSET on matches PATTERN and names ra-a, from a
 # trigger on WORKER itself; prints when it did. Runs in the background; RA_WAIT bounds it.
 restart_on() {
-    local worker=$1 log=$2 offset=$3 pattern=$4 unit script
-    unit=$(printf "$unit_of" "$worker")
+    local worker=$1 log=$2 offset=$3 pattern=$4 unit=${5:-$(printf "$unit_of" "$1")} script restart
+    restart="systemctl restart $unit"
+    [ "$unit" = - ] && restart=true
     # tail --pid ends with the shell however the shell ends, so nothing is left following the log.
     script="re=$(printf '%q' "$pattern")
 coproc follow { exec tail --pid=\$\$ -c +$((offset + 1)) -F $(printf '%q' "$log") 2>/dev/null; }
 while IFS= read -r line <&\"\${follow[0]}\"; do
     if [[ \$line =~ \$re ]] && [[ \$line == *$ra* ]]; then
         date -u +%Y-%m-%dT%H:%M:%S.%6NZ
-        systemctl restart $unit
+        $restart
         exit 0
     fi
 done
@@ -497,47 +541,162 @@ settled_on() {
     echo -
 }
 
-# One case: moves ra-a FROM -> TO, restarts FROM's program on PATTERN, and judges what is left.
+# Stops the control node's program on RA_CONTROL as it runs and starts it again DOWN seconds after it stopped, with
+# the argv, directory, log and environment it ran with, read from /proc there and never printed or written; prints
+# "stopped TIME" and "started TIME".
+control_restart() {
+    local down=$1 script
+    script='set -u
+pids=()
+for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = virtax-control ] && pids+=("${p#/proc/}"); done
+[ "${#pids[@]}" -eq 1 ] || { echo "not one virtax-control process here: ${#pids[@]}"; exit 1; }
+pid=${pids[0]}
+[ "$(stat -c %U "/proc/$pid")" = "$(id -un)" ] || { echo "virtax-control runs as another user"; exit 1; }
+cwd=$(readlink "/proc/$pid/cwd"); log=$(readlink "/proc/$pid/fd/1")
+mapfile -d "" argv <"/proc/$pid/cmdline"; mapfile -d "" envs <"/proc/$pid/environ"
+kill -TERM "$pid"
+for _ in $(seq 600); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+kill -0 "$pid" 2>/dev/null && { echo "virtax-control did not stop within 60 s"; exit 1; }
+echo "stopped $(date -u +%Y-%m-%dT%H:%M:%S.%6NZ)"
+sleep '"$down"'
+cd "$cwd" && env -i "${envs[@]}" setsid "${argv[@]}" >>"$log" 2>&1 </dev/null &
+sleep 1
+for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = virtax-control ] && { echo "started $(date -u +%Y-%m-%dT%H:%M:%S.%6NZ)"; exit 0; }; done
+echo "virtax-control did not start again"; exit 1'
+    on "$control" "bash -c $(printf '%q' "$script")"
+}
+
+# What is left of ra-a on the workers once it runs on LANDED: "ok", or what is wrong. ra-a's entry in a worker's
+# held.json (regions, taps, volumes) and its tap devices only on LANDED; no "slowed" waiting reason; the cluster's
+# record of its volumes open and held on LANDED.
+leftovers() {
+    local landed=$1 worker held taps entry wrong="" records waiting
+    for worker in "$a" "$b"; do
+        held="$(dirname "$([ "$worker" = "$a" ] && echo "$a_worker_log" || echo "$b_worker_log")")/held.json"
+        entry=$(on "$worker" "sudo -n cat $(printf '%q' "$held")" 2>/dev/null | jq -c --arg id "$ra" '.[$id] // {} | {regions: ((.regions // []) | length), taps: (.taps // []), volumes: ((.volumes // []) | length)}' 2>/dev/null)
+        [ -n "$entry" ] || { wrong="$wrong $worker: held.json unreadable;"; continue; }
+        taps=$(jq -r '.taps[]' <<<"$entry")
+        if [ "$worker" = "$landed" ]; then
+            [ "$(jq '.regions' <<<"$entry")" -gt 0 ] || wrong="$wrong $worker (where it runs): no region held;"
+            for tap in $taps; do
+                on "$worker" "ip link show $(printf '%q' "$tap") >/dev/null 2>&1" || wrong="$wrong $worker: tap $tap held but not there;"
+            done
+            echo "$taps" >"$state/taps-of-ra"
+        elif [ "$(jq '.regions + (.taps | length) + .volumes' <<<"$entry")" -gt 0 ]; then
+            wrong="$wrong $worker (where it does not run): held.json still has $entry;"
+        fi
+    done
+    for worker in "$a" "$b"; do
+        [ "$worker" = "$landed" ] && continue
+        for tap in $(cat "$state/taps-of-ra" 2>/dev/null); do
+            on "$worker" "ip link show $(printf '%q' "$tap") >/dev/null 2>&1" && wrong="$wrong $worker: tap $tap is still there;"
+        done
+    done
+    waiting=$(json machine get "$ra" 2>/dev/null | jq -r '.waiting // empty')
+    [[ "$waiting" == *slowed* ]] && wrong="$wrong waiting: $waiting;"
+    records=$(read_records 2>/dev/null)
+    for volume in "${volumes[@]}"; do
+        local open held_by
+        open=$(jq -r --arg v "$volume" 'select(.volume == $v) | .open // "-"' <<<"$records")
+        held_by=$(jq -r --arg v "$volume" 'select(.volume == $v) | .held // "-"' <<<"$records")
+        [ "$open" = "$landed" ] && [ "$held_by" = "$landed" ] || wrong="$wrong $volume open $open held $held_by in the cluster's record;"
+    done
+    echo "${wrong:-ok}"
+}
+
+# One case, UNIT:SIDE:AT (see the header): ra-a moves to the worker it is not on; the unit on that side is restarted
+# at that moment; what is left is judged.
 move_case() {
-    local name=$1 from=$2 to=$3 pattern=$4 dirty=$5 log offset trigger restarted hit landed copy answered again=no
-    alone || { failed "$name: $from is not restarted: the cluster is not the run's alone"; return 1; }
-    log=$([ "$from" = "$a" ] && echo "$a_worker_log" || echo "$b_worker_log")
-    offset=$(size_of "$from" "$log")
-    [ "$dirty" = yes ] && { inside "echo \$((\$(date +%s) + 600)) >/ra-dirty-until; sync" 30 >/dev/null || failed "$name: the dirtier is not started"; }
-    restart_on "$from" "$log" "$offset" "$pattern" >"$state/trigger-$name" 2>&1 &
+    local spec=$1 unit side at from to watch log offset pattern trigger restarted="-" hit="-" landed copy answered again=no restart_unit left began
+    IFS=: read -r unit side at <<<"$spec"
+    alone || { failed "$spec: nothing is restarted: the cluster is not the run's alone"; return 1; }
+    from=$(placed "$ra" | cut -d' ' -f2)
+    to=$([ "$from" = "$a" ] && echo "$b" || echo "$a")
+    watch=$([ "$side" = destination ] && echo "$to" || echo "$from")
+    log=$([ "$watch" = "$a" ] && echo "$a_worker_log" || echo "$b_worker_log")
+    case "$side:$at" in
+    source:rounds | -:rounds | :rounds) pattern="a round of the move went straight to the other worker" ;;
+    source:switch | -:switch | :switch) pattern="held still for the switch|switches through a point" ;;
+    destination:rounds) pattern="a call of a round's pages begins.* round=[1-9]" ;;
+    destination:switch) pattern="the last of a moving machine is here" ;;
+    *) failed "$spec: no such case"; return 1 ;;
+    esac
+    case "$unit" in
+    worker) restart_unit=$(printf "$unit_of" "$watch") ;;
+    storage) restart_unit=$(printf "$storage_unit_of" "$watch") ;;
+    control)
+        restart_unit=-
+        [ "$at" = switch ] && pattern="a round of the move went straight to the other worker"
+        ;;
+    *) failed "$spec: no such unit"; return 1 ;;
+    esac
+    offset=$(size_of "$watch" "$log")
+    began=$(date +%s)
+    local dirty_for=600
+    [ "$unit:$at" = control:switch ] && dirty_for=$control_dirty
+    [ "$at" = rounds ] || [ "$unit:$at" = control:switch ] &&
+        { inside "echo \$((\$(date +%s) + $dirty_for)) >/ra-dirty-until; sync" 30 >/dev/null || failed "$spec: the dirtier is not started"; }
+    restart_on "$watch" "$log" "$offset" "$pattern" "$restart_unit" >"$state/trigger-$spec" 2>&1 &
     trigger=$!
     sleep 1
-    say "$name: ra-a moves $from -> $to; $from's program is restarted at: $pattern"
-    vx machine move "$ra" --to "$to" >/dev/null 2>&1 || failed "$name: the move is not taken"
+    say "$spec: ra-a moves $from -> $to; at \"$pattern\" on $watch: $([ "$unit" = control ] && echo "control on $control is stopped" || echo "$restart_unit is restarted")"
+    vx machine move "$ra" --to "$to" >/dev/null 2>&1 || failed "$spec: the move is not taken"
     wait "$trigger"
-    restarted=$(grep -m1 -E '^[0-9]{4}-' "$state/trigger-$name")
-    [ -n "$restarted" ] || { failed "$name: $from's program was not restarted (its log never said: $pattern)"; return 1; }
-    say "$name: $from's program restarted at $restarted"
-    on "$from" "systemctl is-active --quiet $(printf "$unit_of" "$from")" || { failed "$name: $(printf "$unit_of" "$from") is not active after its restart"; return 1; }
-    [ "$dirty" = yes ] && { for _ in 1 2 3 4 5 6 7 8 9 10; do inside 'echo 0 >/ra-dirty-until; sync' 30 >/dev/null && break; sleep 3; done; }
-    hit=$(stop_hit "$from" "$log" "$offset")
+    restarted=$(grep -m1 -E '^[0-9]{4}-' "$state/trigger-$spec")
+    [ -n "$restarted" ] || { failed "$spec: its moment never came on $watch (no line: $pattern)"; return 1; }
+    if [ "$unit" = control ]; then
+        local down=$control_down said
+        [ "$at" = rounds ] && down=2
+        said=$(control_restart "$down" 2>&1)
+        say "$spec: control: $(tr '\n' ' ' <<<"$said")"
+        grep -q '^started ' <<<"$said" || { failed "$spec: control was not stopped and started again: $(tr '\n' ' ' <<<"$said" | cut -c1-200)"; return 1; }
+        restarted=$(sed -n 's/^stopped //p' <<<"$said")
+    else
+        on "$watch" "systemctl is-active --quiet $(printf '%q' "$restart_unit")" || { failed "$spec: $restart_unit is not active after its restart"; return 1; }
+    fi
+    say "$spec: restarted at $restarted"
+    [ "$at" = rounds ] && { for _ in 1 2 3 4 5 6 7 8 9 10; do inside 'echo 0 >/ra-dirty-until; sync' 30 >/dev/null && break; sleep 3; done; }
+    [ "$unit:$side" = worker:source ] && hit=$(stop_hit "$watch" "$log" "$offset")
     landed=$(settled_on)
-    if [ "$name" = rounds ] && [ "$landed" != "$to" ] && [ "$landed" != - ]; then
-        say "$name: ra-a is on $landed after the restart; the move is asked again"
+    if [ "$at" = rounds ] && [ "$landed" != "$to" ] && [ "$landed" != - ]; then
+        say "$spec: ra-a is on $landed after the restart; the move is asked again"
         again=yes
         ra_does "move to $to again" machine move "$ra" --to "$to" --wait || true
         landed=$(settled_on)
     fi
-    copy=$(still_copy "$from" "$log" "$offset")
+    copy=$(still_copy "$from" "$([ "$from" = "$a" ] && echo "$a_worker_log" || echo "$b_worker_log")" "$(size_of "$from" "$([ "$from" = "$a" ] && echo "$a_worker_log" || echo "$b_worker_log")")")
     answered=$(pong)
-    printf '%s\t%s>%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$from" "$to" "$restarted" "$hit" "$again" "$landed" "$copy" "$answered" >>"$state/moves.tsv"
-    [ "$landed" != - ] || failed "$name: ra-a does not run on one worker, not moving, within $wait_for s"
-    [ "$name" != rounds ] || [ "$landed" = "$to" ] || failed "$name: the move's new attempt did not complete: ra-a is on $landed"
-    [ "$copy" != LEFT ] || failed "$name: a still copy of ra-a is left on $from"
-    [ "$answered" = yes ] || failed "$name: ra-a does not answer pong through $public"
-    say "$name: the stop hit the $hit; ra-a runs on $landed; still copy on $from: $copy; pong: $answered"
+    left=$([ "$landed" != - ] && leftovers "$landed" || echo "-")
+    echo "$spec $began $(date +%s) $unit" >>"$state/case-windows"
+    printf '%s\t%s>%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$spec" "$from" "$to" "$restarted" "$hit" "$again" "$landed" "$copy" "$answered" "$left" >>"$state/moves.tsv"
+    [ "$landed" != - ] || failed "$spec: ra-a does not run on one worker, not moving, within $wait_for s"
+    [ "$at" != rounds ] || [ "$landed" = "$to" ] || failed "$spec: the move's new attempt did not complete: ra-a is on $landed"
+    [ "$copy" != LEFT ] || failed "$spec: a still copy of ra-a is left on $from"
+    [ "$answered" = yes ] || failed "$spec: ra-a does not answer pong through $public"
+    [ "$left" = ok ] || [ "$landed" = - ] || failed "$spec: something is left behind:$left"
+    say "$spec: the stop hit the $hit; ra-a runs on $landed; still copy on $from: $copy; pong: $answered; left behind: $left"
 }
 
 if [ "$moving" = 1 ]; then
-    touch "$state/moves.tsv"
+    moves_began=$(date +%s)
+    touch "$state/moves.tsv" "$state/case-windows"
     [ "$(pong)" = yes ] || failed "ra-a does not answer pong through $public before the moves"
-    move_case rounds "$b" "$a" "a round of the move went straight to the other worker" yes
-    move_case switch "$a" "$b" "held still for the switch|switches through a point" no
+    memory_said=$(inside "mkdir -p /ra-memory && (mountpoint -q /ra-memory || mount -t tmpfs -o size=$((memory_mib + 64))m tmpfs /ra-memory) && dd if=/dev/urandom of=/ra-memory/pages bs=1M count=$memory_mib 2>/dev/null && sha256sum /ra-memory/pages | cut -d' ' -f1" 600 | tail -n 1)
+    [[ "$memory_said" =~ ^[0-9a-f]{64}$ ]] || failed "ra-a's memory pattern is not written: $memory_said"
+    say "ra-a holds $memory_mib MiB of random bytes in its memory (tmpfs), sha256 ${memory_said:0:16}…"
+    if [ -n "$away_cmd" ]; then
+        say "putting ra-a's pages away: $away_cmd"
+        RA_MACHINE=$ra RA_A=$a RA_B=$b bash -c "$away_cmd" >"$state/away.log" 2>&1 || failed "RA_AWAY_CMD failed: $(tail -n 3 "$state/away.log" | tr '\n' ' ')"
+    fi
+    for spec in $cases; do
+        move_case "$spec"
+    done
+fi
+
+if [ "$moving" = 1 ] && [[ "${memory_said:-}" =~ ^[0-9a-f]{64}$ ]]; then
+    memory_now=$(inside 'sha256sum /ra-memory/pages | cut -d" " -f1' 600 | tail -n 1)
+    [ "$memory_now" = "$memory_said" ] || failed "ra-a's memory did not come through the cases whole: sha256 ${memory_now:-unreadable} after, $memory_said before"
+    say "ra-a's memory after the cases: $([ "$memory_now" = "$memory_said" ] && echo whole || echo CHANGED)"
 fi
 
 # 7. Stop, start, back to WORKER_A, and every piece read again.
@@ -546,7 +705,7 @@ stopped_at=$(date +%s)
 stop_ra && start_ra && move_ra "$a" || exit 1
 inside 'cat /ra-writer.log' 120 | grep -E '^[0-9]+ [0-9.]+ [0-9]+$' >"$state/writer"
 last_kept=$(tail -n 1 "$state/writer" | awk '{ print $1 }')
-read -r gap gap_at <<<"$(awk -v s="$watching_since" -v u="$stopped_at" '$3 >= s && $3 <= u {
+read -r gap gap_at <<<"$(awk -v s="$watching_since" -v u="${moves_began:-$stopped_at}" '$3 >= s && $3 <= u {
         if (seen && $2 > up) { g = $2 - up; if (g > max) { max = g; at = $3 } } up = $2; seen = 1 }
         END { printf "%.2f %s\n", max, at }' "$state/writer")"
 [ -s "$state/writer" ] || failed "the slow writer's file cannot be read"
@@ -579,9 +738,22 @@ echo
 } | column -t -s $'\t'
 echo
 if [ "$moving" = 1 ]; then
+    while read -r spec from until unit; do
+        [ "$unit" = worker ] || continue
+        paused=$(awk -v s="$from" -v u="$until" '$3 >= s && $3 <= u { if (seen && $2 > up) { g = $2 - up; if (g > max) max = g } up = $2; seen = 1 } END { printf "%.2f", max }' "$state/writer")
+        awk -v x="$paused" -v s="$stall" 'BEGIN { exit !(x > s) }' && failed "$spec: the slow writer paused $paused s"
+    done <"$state/case-windows"
     {
-        printf 'move case\tway\tsource restarted\tstop hit\tasked again\truns on\tstill copy\tpong\n'
-        cat "$state/moves.tsv"
+        printf 'case\tway\trestarted\tstop hit\tasked again\truns on\tstill copy\tpong\tleft behind\twriter paused s\n'
+        while IFS=$'\t' read -r spec rest; do
+            paused=$(awk -v spec="$spec" '$1 == spec { print $2, $3 }' "$state/case-windows" | head -n 1 | {
+                read -r from until
+                awk -v s="${from:-0}" -v u="${until:-0}" '$3 >= s && $3 <= u {
+                    if (seen && $2 > up) { g = $2 - up; if (g > max) max = g } up = $2; seen = 1 }
+                    END { printf "%.2f", max }' "$state/writer"
+            })
+            printf '%s\t%s\t%s\n' "$spec" "$rest" "$paused"
+        done <"$state/moves.tsv"
     } | column -t -s $'\t'
     echo
 fi
@@ -596,7 +768,7 @@ for volume in "${volumes[@]}"; do
 done
 echo "restarts (worker, restarted, found its machines): $(tr '\n' ';' <"$state/restarts" 2>/dev/null)"
 echo "nodes not following through the restarts: $not_following (of $(grep -c . "$state/nodes-seen" 2>/dev/null || echo 0) looks)"
-echo "slow writer: longest pause ${gap} s from the record before to the stop; counter $last_said said before the stop, $last_kept kept"
+echo "slow writer: longest pause ${gap} s from the record before to $([ "$moving" = 1 ] && echo "the move cases" || echo "the stop"); counter $last_said said before the stop, $last_kept kept"
 echo "pieces: $equal of $((first + more)) equal"
 echo "notes in $state; run began $began UTC"
 touch "$state/finished"

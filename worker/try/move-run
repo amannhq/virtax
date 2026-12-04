@@ -30,6 +30,7 @@
 #        move-run --still DIR     works out each move's approximate stillness from the workers' logs (the destination's
 #                                 "runs" time minus the source's pause, two clocks) for a run that did not, and the report
 # needs: what the three scripts need (vx or VX=..., jq, python3, ssh to both workers and to ctl-0).
+# RUN_COMPARE (other runs' DIRs, joined by ':': their steps, rates, shares and redirect shown beside this run's),
 # MOVE_RUN_WORKERS ("worker-0 worker-1"), TRY_ALLOWED, TRY_BESIDE_OTHERS, MOVE_RUN_BUILD (the build every node
 # must run), RUN_HELD_TARGET_MS (100: a machine with a net and a small disk), RUN_BIGDISK_TARGET_MS (150),
 # RUN_HEAVY_TARGET_MBPS (2000), RUN_KNOWN (more known ERROR/WARN, a regular expression), MOVE_RUN_HISTORY
@@ -83,16 +84,20 @@ worker_facts() {
 }
 
 # What is left on the cluster that a run made, or a machine that was not there at the start: one line each, and
-# a line saying so when the lists cannot be read.
+# a line saying so when the lists cannot be read. What is labelled virtax.beside=yes is never counted (alone.sh),
+# nor anything that was there when the pass began (START, and START with its kind for disks, networks and ports).
 dirt() {
     local start=$1
     {
         json machine list | jq -er --rawfile start "$start" '
             ($start | split("\n")) as $there | .machines | arrays
-            | map(select((.name // "" | test("^(judge|flows|pg)-")) or ((.labels // {}) | has("virtax.test")) or ((.id as $id | $there | index($id)) == null))
+            | map(select(((.labels // {})["virtax.beside"]) != "yes"))
+            | map(select((.id as $id | $there | index($id)) == null)
                 | "machine \(.name) \(.id)") | join("\n")' || echo "the machines cannot be read"
         for kind in disk network port; do
-            json "$kind" list | jq -er --arg kind "$kind" '.[$kind + "s"] | arrays
+            json "$kind" list | jq -er --arg kind "$kind" --rawfile start "$start-${kind}s" '($start | split("\n")) as $there | .[$kind + "s"] | arrays
+                | map(select((.id as $id | $there | index($id)) == null))
+                | map(select(((.labels // {})["virtax.beside"]) != "yes"))
                 | map(select((.name // "" | test("^(judge|flows|pg)-")) or ((.labels // {}) | has("virtax.test")))
                     | "\($kind) \(.name) \(.id)") | join("\n")' || echo "the ${kind}s cannot be read"
         done
@@ -124,11 +129,12 @@ census() {
 }
 
 # The approximate stillness of every move of the pass PASS (destination's "runs" minus source's pause, two clocks):
-# both workers' redirect and arrival lines from SINCE to UNTIL, paired into PASS/still-approx.tsv.
+# both workers' redirect and arrival lines from SINCE to UNTIL, paired into PASS/still-approx.tsv; with them the
+# stalled rounds and the called-off moves, kept in PASS/still-lines.txt for the report.
 stillness() {
     local pass=$1 since=$2 until=$3 worker
     for worker in "$a" "$b"; do
-        on_host "$worker" "$(worker_dir "$worker"); sudo -n grep -a -E 'packets go to the worker it moves to|runs here, step by step|the moved machine runs in the vmm built ahead' \"\$dir/worker.log\"" 2>/dev/null |
+        on_host "$worker" "$(worker_dir "$worker"); sudo -n grep -a -E 'packets go to the worker it moves to|runs here, step by step|the moved machine runs in the vmm built ahead|a round of the move stalled|the move is called off' \"\$dir/worker.log\"" 2>/dev/null |
             sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$since" -v u="$until" -v w="$worker" '$1 >= s && $1 <= u { print w "\t" $0 }'
     done >"$pass/still-lines.txt"
     python3 -I "$here/move-run-report.py" still-approx "$pass" "$pass/still-lines.txt"
@@ -181,6 +187,10 @@ if [ -n "${MOVE_RUN_BUILD:-}" ]; then
 fi
 machines=$(json machine list) || { say "the cluster's machines cannot be read: $machines"; exit 2; }
 jq -er '.machines | map(.id) | join("\n")' <<<"$machines" >"$pass/start-machines" || { say "the machines' ids cannot be read"; exit 2; }
+for kind in disk network port; do
+    json "$kind" list | jq -er --arg kind "$kind" '.[$kind + "s"] | map(.id) | join("\n")' >"$pass/start-machines-${kind}s" ||
+        { say "the ${kind}s' ids cannot be read"; exit 2; }
+done
 
 began=$(date -u +%Y-%m-%dT%H:%M:%S)
 echo "$began" >"$pass/window"
@@ -193,6 +203,7 @@ build=$(jq -r '[(.controls // [])[], (.members // [])[]] | map(.build) | unique 
     done
     echo "settings: $(env | grep -E '^(JUDGE|RUN|MOVE_RUN|TRY)_' | grep -v -E '^(JUDGE_SSH)=' | sort | tr '\n' ' ')"
     echo "machines allowed to stay (TRY_ALLOWED): ${TRY_ALLOWED-check (unless set)}; beside others (TRY_BESIDE_OTHERS): ${TRY_BESIDE_OTHERS:-0}"
+    echo "beside: ${alone_beside:-none} (labelled virtax.beside=yes; never moved, stopped, removed or counted)"
 } >"$pass/nodes.txt"
 say "pass $(basename "$pass") of $dir begins on $build"
 cat "$pass/nodes.txt" >&2

@@ -13,7 +13,7 @@
 # connection broke. FAIL: the kept connection breaks, or a client gets no answer for longer than JUDGE_GAP (5 s);
 # a move refused or not over in JUDGE_WAIT; or the database does not answer before the moves. The counter the
 # kept connection wrote is read back after the last move: it must hold every write that was answered. Then
-# everything it made (named pg-, labelled virtax.test=move-pg) is removed (JUDGE_KEEP=1 keeps it).
+# everything it made is removed, from its own list of ids, never by a name or a label (JUDGE_KEEP=1 keeps it).
 #
 # usage: move-pg [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
 # needs: vx (or VX=...), jq, python3, ssh to both workers and to JUDGE_FROM_SSH.
@@ -128,9 +128,10 @@ echo "disk $data" >>"$state/made"
 "$vx" disk wait "$data" >/dev/null || { say "the data disk is not ready"; exit 2; }
 made=$(json machine create "$boot" --name pg-mover "${labelled[@]}" --on "$a" --memory "$memory" --net "eth0=$network" \
     --block "data=$data:/var/lib/postgresql/data" --env "POSTGRES_PASSWORD=$password" \
-    --env "PGPASSWORD=$password" --env "PGDATA=/var/lib/postgresql/data/pg" --wait -- sh -c "$database" 2>&1)
+    --env "PGPASSWORD=$password" --env "PGDATA=/var/lib/postgresql/data/pg" --wait -- sh -c "$database" 2>"$state/create.err")
+# vx says how the machine comes on stderr, kept apart: only its answer on stdout is JSON.
 id=$(jq -r '.id // empty' <<<"$made" 2>/dev/null)
-[ -n "$id" ] || { say "pg-mover is not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300)"; exit 1; }
+[ -n "$id" ] || { say "pg-mover is not made: $(tr '\n' ' ' <<<"$made" | cut -c1-300) $(tr '\n' ' ' <"$state/create.err" | cut -c1-300)"; exit 1; }
 echo "machine $id" >>"$state/made"
 echo "$id" >"$state/pg-mover.id"
 allocated=$(json port allocate "$range" tcp --name pg-in "${labelled[@]}" --to "$id:eth0:5432" --from "$from/32" 2>&1)

@@ -1,0 +1,105 @@
+#!/bin/bash
+# Concurrent live migrations against a running cluster, as a caller (vx and the control API; ssh to the two workers
+# only to read their logs, with sudo -n there): eight pattern machines, four on each worker, all moved at once in
+# each round, crossing in both directions, so that four arrive at each worker at the same time; then CROSS_INTO
+# rounds in which two machines move into the same worker at once from it alone.
+#
+# Each machine runs move-judge-inside.py (its pattern writer; cross-disk-* also a disk reader, cross-net-* a UDP
+# receiver of cross-send's pattern on WORKER_B). Per move one line: machine, round, way, outcome, path, still and held
+# in ms, why a move was called off ($state/moves.tsv). After each round every machine's kernel log is read: any
+# DIFFERS line, a writer that did not go on, or a move not over in WAIT (300 s), is a failure, and the run stops with
+# everything kept and the machines paused. A called-off move is not a failure (CROSS_CALLED_OFF=fail makes it one).
+#
+# usage: move-cross [WORKER_A] [WORKER_B]       (worker-0 and worker-1 unless given)
+# needs: vx (or VX=...), jq, ssh to both workers. It refuses to start beside machines it did not make (alone.sh).
+# CROSS_ROUNDS (10), CROSS_INTO (5), CROSS_CALLED_OFF=fail, CROSS_PAGES (16384), WAIT (300), IMAGE, KEEP=1, JUDGE_SSH.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+a=${1:-worker-0}
+b=${2:-worker-1}
+vx=${VX:-vx}
+rounds=${CROSS_ROUNDS:-10}
+into=${CROSS_INTO:-5}
+pages=${CROSS_PAGES:-16384}
+prefix=cross
+state=$(mktemp -d /tmp/cross.XXXXXX)
+network=""
+base=""
+. "$here/move-common.sh"
+trap cleanup EXIT
+
+make_ground
+say "the machines go on network $network, between $a and $b; notes in $state"
+names=()
+for side in a b; do
+    worker=$([ "$side" = a ] && echo "$a" || echo "$b")
+    for kind in idle idle disk net; do
+        n=${#names[@]}
+        name="cross-$kind-$n"
+        case $kind in
+        idle) make_machine "$name" "$worker" 1G "SEED=$((200 + n))" "CPU_PAGES=$pages" ;;
+        disk) make_machine "$name" "$worker" 1G "SEED=$((200 + n))" "CPU_PAGES=$pages" DISK=1 ;;
+        net) make_machine "$name" "$worker" 1G "SEED=$((200 + n))" "CPU_PAGES=$pages" NET=1 ;;
+        esac && names+=("$name")
+    done
+done
+echo "machines the run makes: ${names[*]} and a sender for each net machine"
+for name in "${names[@]}"; do
+    alive "$name" || failed "$name: its pattern writer does not say it is alive within 15 minutes"
+done
+for name in "${names[@]}"; do
+    [[ "$name" == cross-net-* ]] || continue
+    target=$(address_of "$(id_of "$name")")
+    sender_on=$(other_of "$(on_of "$(id_of "$name")")")
+    [ -n "$target" ] && make_machine "${name/net/send}" "$sender_on" 1G "SEED=$((300 + ${#name}))" "SEND=$target" ||
+        failed "$name: nothing is sent to it"
+done
+[ -s "$state/failures" ] && { say "the machines are not ready; nothing is moved"; cat "$state/failures"; exit 1; }
+
+# Moves the machines NAMES at once, each to the worker it is not on, as round R; then judges each.
+together() {
+    local r=$1 name
+    shift
+    declare -A before
+    for name in "$@"; do before[$name]=$(pattern_of "$name"); done
+    for name in "$@"; do
+        move_once "$name" "$(other_of "$(on_of "$(id_of "$name")")")" "$r" >"$state/line.$name" &
+    done
+    wait
+    for name in "$@"; do
+        cat "$state/line.$name"
+        judge_inside "$name" "${before[$name]}" "round $r"
+        [ "${CROSS_CALLED_OFF:-shown}" = fail ] && [ "$(cut -f4 "$state/line.$name")" = called-off ] &&
+            failed "$name round $r called off: $(cut -f8 "$state/line.$name")"
+    done
+}
+
+printf 'machine\tround\tway\toutcome\tpath\tstill_ms\theld_ms\twhy\n'
+for r in $(seq 1 "$rounds"); do
+    together "$r" "${names[@]}"
+    say "round $r: $(awk -F'\t' -v r="$r" '$2 == r { o[$4]++ } END { printf "%d moved, %d called off, %d lost", o["moved"], o["called-off"], o["lost"] }' "$state/moves.tsv")"
+    [ -s "$state/failures" ] && { say "the run stops at its first failure"; break; }
+done
+if [ ! -s "$state/failures" ]; then
+    for r in $(seq 1 "$into"); do
+        # Two machines on the same worker move into the other one at the same moment.
+        pair=()
+        for name in "${names[@]}"; do
+            [ "$(on_of "$(id_of "$name")")" = "$a" ] && pair+=("$name")
+            [ ${#pair[@]} -eq 2 ] && break
+        done
+        [ ${#pair[@]} -eq 2 ] || { say "no two machines on $a for two into $b"; break; }
+        together "into-$r" "${pair[@]}"
+        [ -s "$state/failures" ] && { say "the run stops at its first failure"; break; }
+    done
+fi
+echo
+summary
+echo "notes in $state (moves.tsv, failures)"
+if [ -s "$state/failures" ]; then
+    echo "FAIL"
+    cat "$state/failures"
+    exit 1
+fi
+echo "PASS"

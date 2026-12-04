@@ -10,12 +10,14 @@
 # Every flow sends a line every 50 ms and times its answer (move-flows.py).
 #
 # flows-mover is moved JUDGE_MOVES (10) times back and forth, starting from WORKER_A, then paused, moved, and
-# resumed. In the middle of one move a disk is plugged into it, which the cluster must refuse while it moves.
+# resumed. In the middle of one move a disk is plugged into it: the cluster takes it (asked again while it says
+# another worker has not let the disk go yet), and the machine has the disk wherever the move leaves it.
 # Per move: outcome, held still as the worker says, how the vmm it arrived in made it, and for each flow the
 # longest time without an answer within the move and whether its connection broke.
-# FAIL: a kept connection that breaks or answers nothing for longer than JUDGE_GAP (5 s) across a move, the plug
-# taken while the machine moves, a move refused or not over in JUDGE_WAIT, or a flow that does not answer before
-# the moves. Then everything named flows- is removed (JUDGE_KEEP=1 keeps it).
+# FAIL: a kept connection that breaks or answers nothing for longer than JUDGE_GAP (5 s) across a move, a plug
+# refused while the machine moves or a plugged disk the machine does not have or cannot read after the move, a move
+# refused or not over in JUDGE_WAIT, or a flow that does not answer before the moves. Then everything the run made
+# is removed, from its own list of ids, never by a name (JUDGE_KEEP=1 keeps it).
 #
 # usage: move-flows [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
 # needs: vx (or VX=...), jq, python3, ssh to both workers and to JUDGE_OUTSIDE_SSH.
@@ -150,6 +152,21 @@ flow_list() {
     printf 'outbound %s /flows/outbound.log\n' "$(id_of flows-mover)"
 }
 
+# Whether flows-mover (ID), once move N is over, has the disk plugged during it: among its blocks, and seen and
+# read inside it (a disk of 64 MiB, 131072 sectors), on whichever worker the move left it.
+plugged_seen() {
+    local id=$1 n=$2 on seen
+    on=$(on_of "$id")
+    json machine get "$id" | jq -e '[.shape.devices[]? | select(.kind == "block" and .name == "extra")] | length == 1' >/dev/null 2>&1 ||
+        failed "move $n: flows-mover on $on does not have the block plugged while it moved"
+    seen=$(exec_in --timeout 30s "$id" -- sh -c 'for d in /sys/block/*; do [ "$(cat "$d/size")" = 131072 ] && dd if="/dev/${d##*/}" of=/dev/null bs=1M count=64 2>/dev/null && echo read; done' 2>/dev/null)
+    if grep -q read <<<"$seen"; then
+        echo "move $n: the disk is seen and read in flows-mover on $on" >>"$state/plug"
+    else
+        failed "move $n: the disk plugged while it moved is not read in flows-mover on $on: $(tr '\n' ' ' <<<"$seen" | cut -c1-120)"
+    fi
+}
+
 # Moves flows-mover to TO; N names the move; HOW is "running", "paused" or "plug".
 judge_move() {
     local to=$1 n=$2 how=$3 id from since t0 t1 until answer on outcome why=-
@@ -164,16 +181,29 @@ judge_move() {
         if [ "$(jq -r '.moving // empty' <<<"$accepted" 2>/dev/null)" != "$to" ]; then
             say "move $n: the move was not seen under way, so no plug was tried in it"
             echo "move $n: not tried, the move was not seen under way: $(tr '\n' ' ' <<<"$accepted" | cut -c1-200)" >>"$state/plug"
-        elif answer=$("$vx" --json machine plug "$id" block extra "$extra" 2>&1); then
-            failed "move $n: a disk was plugged into flows-mover while it moved: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)"
-            echo "move $n: TAKEN while moving" >>"$state/plug"
-            plugged=1
         else
-            echo "move $n: refused while moving: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)" >>"$state/plug"
+            local tries=0 taken=
+            while :; do
+                if answer=$("$vx" --json machine plug "$id" block extra "$extra" 2>&1); then
+                    taken=1
+                    break
+                fi
+                tries=$((tries + 1))
+                grep -q "has not let the disk go" <<<"$answer" && [ $tries -lt 20 ] || break
+                sleep 0.5
+            done
+            if [ -n "$taken" ]; then
+                echo "move $n: taken while moving, after $tries times asked again" >>"$state/plug"
+                plugged=1
+            else
+                failed "move $n: a plug was refused while flows-mover moved: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)"
+                echo "move $n: refused while moving: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)" >>"$state/plug"
+            fi
         fi
         local until_on=$((SECONDS + wait_for))
         while [ "$(json machine get "$id" | jq -r '.moving // empty')" != "" ] && [ $SECONDS -lt $until_on ]; do sleep 0.5; done
         answer=""
+        [ -n "${plugged:-}" ] && plugged_seen "$id" "$n"
     else
         answer=$(timeout "$wait_for" "$vx" --json machine move "$id" --to "$to" --wait 2>&1)
     fi

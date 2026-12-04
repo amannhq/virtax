@@ -1,0 +1,149 @@
+#!/bin/bash
+# Drains of a worker by live moves, against a running cluster, as a caller (vx and the control API; ssh to the two
+# workers only to read their logs, with sudo -n there): DRAIN_MACHINES (20) pattern machines of mixed kinds on
+# WORKER_A, `vx node drain WORKER_A`, every one must arrive on WORKER_B intact and in the phase it had (running or
+# paused), `vx node undrain WORKER_A`; then the same from WORKER_B back to WORKER_A; DRAIN_CYCLES (5) drains in all.
+#
+# The machines (move-judge-inside.py in each): idle ones, two disk writers, two net talkers (each fed by a sender on
+# the other worker, which never moves), one kept PAUSED, and one with a 64 MiB disk PLUGGED in before the first drain.
+# Per machine per drain one line: machine, drain, way, outcome, path, still and held in ms, why a move was called off
+# ($state/moves.tsv). After each drain: a machine not on the other worker within DRAIN_WAIT (900 s), in another phase
+# than before, with a DIFFERS line, or whose writer did not go on, is a failure, and the run stops with everything
+# kept and the machines paused (the drained worker is undrained first, so that the cluster is whole).
+#
+# usage: move-drain [WORKER_A] [WORKER_B]       (worker-0 and worker-1 unless given)
+# needs: vx (or VX=...), jq, ssh to both workers. It refuses to start beside machines it did not make (alone.sh).
+# A drain moves every machine on its worker: while a machine labelled virtax.beside=yes (the owner's) runs on either
+# worker, it drains nothing and ends with status 2, before each drain too, unless RUN_BESIDE_DRAIN=1.
+# DRAIN_MACHINES (20), DRAIN_CYCLES (5), DRAIN_WAIT (900), DRAIN_PAGES (8192), IMAGE, KEEP=1, JUDGE_SSH,
+# RUN_BESIDE_DRAIN=1.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+a=${1:-worker-0}
+b=${2:-worker-1}
+vx=${VX:-vx}
+count=${DRAIN_MACHINES:-20}
+cycles=${DRAIN_CYCLES:-5}
+drain_wait=${DRAIN_WAIT:-900}
+pages=${DRAIN_PAGES:-8192}
+prefix=drain
+state=$(mktemp -d /tmp/drain.XXXXXX)
+network=""
+base=""
+draining=""
+. "$here/move-common.sh"
+finish() {
+    [ -n "$draining" ] && "$vx" node undrain "$draining" >/dev/null 2>&1 && say "undrained $draining on the way out"
+    cleanup
+}
+trap finish EXIT
+
+# The machines labelled virtax.beside=yes on WORKER, as one line; status 1 when the list cannot be read.
+beside_on() {
+    local on
+    on=$(alone_beside_on "$1" "$vx" --json machine list) || return 1
+    paste -sd, - <<<"$on" | sed 's/,/, /g'
+}
+. "$here/alone.sh"
+alone_or_refuse move-drain "$vx" --json machine list
+if [ "${RUN_BESIDE_DRAIN:-0}" != 1 ]; then
+    for worker in "$a" "$b"; do
+        on=$(beside_on "$worker") || { echo "move-drain: the machines on $worker cannot be read, so it drains nothing" >&2; exit 2; }
+        [ -z "$on" ] || {
+            echo "move-drain: $worker runs $on, labelled virtax.beside=yes, which a drain would move, so it drains nothing. RUN_BESIDE_DRAIN=1 drains beside them." >&2
+            exit 2
+        }
+    done
+fi
+make_ground
+say "the machines go on network $network, on $a, between $a and $b; notes in $state"
+names=()
+for n in $(seq 1 "$count"); do
+    case $n in
+    1 | 2) kind=disk ;;
+    3 | 4) kind=net ;;
+    *) kind=idle ;;
+    esac
+    name="drain-$kind-$n"
+    case $kind in
+    disk) make_machine "$name" "$a" 1G "SEED=$((400 + n))" "CPU_PAGES=$pages" DISK=1 ;;
+    net) make_machine "$name" "$a" 1G "SEED=$((400 + n))" "CPU_PAGES=$pages" NET=1 ;;
+    idle) make_machine "$name" "$a" 1G "SEED=$((400 + n))" "CPU_PAGES=$pages" ;;
+    esac && names+=("$name")
+done
+for name in "${names[@]}"; do
+    alive "$name" || failed "$name: its pattern writer does not say it is alive within 15 minutes"
+done
+for name in "${names[@]}"; do
+    [[ "$name" == drain-net-* ]] || continue
+    target=$(address_of "$(id_of "$name")")
+    [ -n "$target" ] && make_machine "${name/net/send}" "$b" 1G "SEED=$((500 + ${#name}))" "SEND=$target" ||
+        failed "$name: nothing is sent to it"
+done
+paused=${names[5]}
+plugged=${names[6]}
+"$vx" machine pause "$(id_of "$paused")" --wait >/dev/null 2>&1 || failed "$paused is not paused"
+extra=$(json disk create 64M --name drain-extra | jq -r '.id // empty')
+[ -n "$extra" ] && echo "disk $extra" >>"$state/made"
+"$vx" disk wait "$extra" >/dev/null 2>&1
+"$vx" machine plug "$(id_of "$plugged")" block extra "$extra" >/dev/null 2>&1 || failed "$plugged: the disk is not plugged in"
+echo "machines the run makes: ${names[*]} (paused: $paused; plugged: $plugged), and a sender on $b for each net machine"
+[ -s "$state/failures" ] && { say "the machines are not ready; nothing is drained"; cat "$state/failures"; exit 1; }
+
+printf 'machine\tdrain\tway\toutcome\tpath\tstill_ms\theld_ms\twhy\n'
+from=$a
+for cycle in $(seq 1 "$cycles"); do
+    to=$(other_of "$from")
+    declare -A phase_before pattern_before
+    for name in "${names[@]}"; do
+        phase_before[$name]=$(phase_of "$(id_of "$name")")
+        [ "${phase_before[$name]}" = running ] && pattern_before[$name]=$(pattern_of "$name")
+    done
+    if [ "${RUN_BESIDE_DRAIN:-0}" != 1 ]; then
+        on=$(beside_on "$from") || { failed "drain $cycle: the machines on $from cannot be read, so it is not drained"; break; }
+        [ -z "$on" ] || { failed "drain $cycle: $from runs $on, labelled virtax.beside=yes, so it is not drained (RUN_BESIDE_DRAIN=1 drains beside them)"; break; }
+    fi
+    since=$(date -u +%Y-%m-%dT%H:%M:%S)
+    began=$SECONDS
+    answer=$("$vx" node drain "$from" 2>&1) || { failed "drain $cycle: $from is not drained: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)"; break; }
+    draining=$from
+    say "drain $cycle: $from drains into $to"
+    until [ "$(json machine list | jq --arg w "$from" '[.machines[] | select((.name // "") | startswith("drain-")) | select(.on == $w)] | length')" = 0 ]; do
+        [ $((SECONDS - began)) -lt "$drain_wait" ] || { failed "drain $cycle: machines still on $from after ${drain_wait} s"; break; }
+        sleep 5
+    done
+    say "drain $cycle: $from holds none of the run's machines after $((SECONDS - began)) s"
+    for name in "${names[@]}"; do
+        id=$(id_of "$name")
+        on=$(on_of "$id")
+        outcome=moved
+        [ "$on" = "$to" ] || { outcome=lost; failed "$name drain $cycle: on $on, not on $to"; }
+        printf '%s\t%s\t%s>%s\t%s\t%s\n' "$name" "$cycle" "$from" "$to" "$outcome" "$(move_said "$id" "$from" "$since")" | tee -a "$state/moves.tsv"
+        now=$(phase_of "$id")
+        [ "$now" = "${phase_before[$name]}" ] || failed "$name drain $cycle: $now, where it was ${phase_before[$name]}"
+        if [ "$now" = running ]; then
+            judge_inside "$name" "${pattern_before[$name]}" "drain $cycle"
+        fi
+    done
+    if [ "${phase_before[$paused]}" = paused ]; then
+        "$vx" machine resume "$(id_of "$paused")" --wait >/dev/null 2>&1 &&
+            judge_inside "$paused" "" "drain $cycle (resumed to be read)" &&
+            "$vx" machine pause "$(id_of "$paused")" --wait >/dev/null 2>&1
+    fi
+    json machine get "$(id_of "$plugged")" | jq -e '[.shape.devices[]? | select(.kind == "block") | .name] | index("extra")' >/dev/null ||
+        failed "$plugged drain $cycle: its plugged disk is not there"
+    "$vx" node undrain "$from" >/dev/null 2>&1 || failed "drain $cycle: $from is not undrained"
+    draining=""
+    [ -s "$state/failures" ] && { say "the run stops at its first failure"; break; }
+    from=$to
+done
+echo
+summary
+echo "notes in $state (moves.tsv, failures)"
+if [ -s "$state/failures" ]; then
+    echo "FAIL"
+    cat "$state/failures"
+    exit 1
+fi
+echo "PASS"

@@ -37,7 +37,7 @@
 # a move reader's "differ" WARN in a worker's log, a big disk that does not read back as written, or a writer not seen
 # paused. After damage (DIFFERS, pages differ, a disk that does not read back, a writer that does not go on or is not
 # seen paused) the judge moves nothing more. A called-off move is shown with its reason and is not a
-# failure (JUDGE_CALLED_OFF=fail makes it one). Then everything named judge- is removed (JUDGE_KEEP=1 keeps it);
+# failure (JUDGE_CALLED_OFF=fail makes it one). Then everything the run made is removed, from its own list of ids, never by a name (JUDGE_KEEP=1 keeps it);
 # after ANY failure nothing is removed and the judge's machines are paused, for the failure to be read.
 #
 # usage: move-judge [WORKER_A] [WORKER_B]        (worker-0 and worker-1 unless given)
@@ -331,8 +331,17 @@ judge_move() {
     fi
     local rounds received switch prepared straight ran
     rounds=$(grep "mb_per_s=" <<<"$src" | while IFS= read -r line; do
-        printf '%s:%sMB@%s ' "$(field round "$line")" "$(($(field sent_bytes "$line") >> 20))" "$(field mb_per_s "$line")"
+        local share
+        share=$(field share "$line")
+        printf '%s:%sMB@%s%s ' "$(field round "$line")" "$(($(field sent_bytes "$line") >> 20))" "$(field mb_per_s "$line")" \
+            "$(awk -v s="${share:-1}" 'BEGIN { if (s + 0 < 1) printf "x%s", s }')"
     done)
+    # The seconds the rounds ran under each share of the machine's processors (share:seconds,...), on a build that
+    # slows a machine that writes faster than its rounds carry; - before it.
+    local shares
+    shares=$(grep "mb_per_s=" <<<"$src" | grep "share=" | while IFS= read -r line; do
+        echo "$(field share "$line") $(field ms "$line")"
+    done | awk '{ t[$1] += $2 } END { for (s in t) printf "%s%s:%.1f", (n++ ? "," : ""), s, t[s] / 1000 }')
     local stages path point settled agreed_line arrival disk_figures let_go handed_disks taken
     stages=$(grep "mb_per_s=" <<<"$src" | grep "scan_us=" | while IFS= read -r line; do
         printf '%s:%s ' "$(field round "$line")" "$(fields "$line" read_us scan_us blocked_us to_waited_us_most to_laid_us_most streams | tr ',' '/')"
@@ -417,7 +426,7 @@ judge_move() {
     if [ -n "$arrived_at" ] && [ -n "$paused_at" ] && [ -n "$(field redirect_us "$redirect_line")" ]; then
         still_approx=$(awk -v a="$arrived_at" -v p="$paused_at" -v r="$(field redirect_us "$redirect_line")" 'BEGIN { printf "%.0f", (a - (p - r / 1000000)) * 1000000 }')
     fi
-    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s>%s\t%s\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$name" "$n" "$from" "$to" "$outcome" "$(awk -v a="$t0" -v b="$t1" 'BEGIN { print (b - a) * 1000 }')" \
         "${rounds:--}" "${received:--}" "$(field took_us "$prepared")" "$(field restored "$straight")" \
         "$(field restored_us "$ran")" "$(field pause_save_freeze_us "$switch")" "$(field collect_us "$switch")" \
@@ -425,8 +434,8 @@ judge_move() {
         "$(field taken_us "$switch")" "$(field disks_us "$switch")" "$(field handed_over_and_agreed_us "$switch")" \
         "$(field run_us "$switch")" "$(field held_us "$switch")" "$differs" "$vmm_steps" "$why" \
         "$path" "$steps" "$arrival" "$disk_figures" "${stages:--}" "${tap_figures:--}" "${state_taken:--}" \
-        "${still:--}" "${redirect:--}" "$still_approx" >>"$state/moves.tsv"
-    say "$name move $n $from>$to: $outcome by $path, still ${still:-? (this build does not say)} us, held $(field held_us "$switch") us, approx still $still_approx us, restored $(field restored "$straight"), differs $differs${why:+ ($why)}"
+        "${still:--}" "${redirect:--}" "$still_approx" "${shares:--}" >>"$state/moves.tsv"
+    say "$name move $n $from>$to: $outcome by $path, still ${still:-? (this build does not say)} us, held $(field held_us "$switch") us, approx still $still_approx us, restored $(field restored "$straight"), differs $differs${shares:+, rounds under each share (s): $shares}${why:+ ($why)}"
 }
 
 cleanup() {
@@ -542,7 +551,7 @@ if [ -z "$damaged" ] && [[ " ${names[*]} " == *" judge-bigdisk "* ]]; then
 fi
 
 {
-    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\tvmm(how:steps_us)\twhy\tpath\tswitch_steps_us\tarrival_us\tdisks_us\tround_stages_us\ttaps\tstate_taken(total:steps_us)\tstill_us\tredirect\tstill_approx_us(two clocks)\n'
+    printf 'machine\tmove\tway\toutcome\twhole_ms\trounds(round:MB@MB/s)\treceived(round:MB/s per sender)\tprepared_us\trestored\trestored_us\tfreeze_us\tcollect_us\tlast_us\tlast_bytes\tready_us\ttaken_us\tdisks_us\tagreed_us\trun_us\theld_us\tdiffers\tvmm(how:steps_us)\twhy\tpath\tswitch_steps_us\tarrival_us\tdisks_us\tround_stages_us\ttaps\tstate_taken(total:steps_us)\tstill_us\tredirect\tstill_approx_us(two clocks)\tshares(share:seconds)\n'
     awk -F'\t' -v OFS='\t' '{ for (i = 1; i <= NF; i++) if ($i == "") $i = "-"; print }' "$state/moves.tsv"
 } | column -t -s $'\t'
 echo
