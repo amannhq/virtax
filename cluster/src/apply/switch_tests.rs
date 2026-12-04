@@ -473,7 +473,7 @@ fn bringing_back_is_refused_under_the_first_rules_and_once_the_machine_runs_on_i
     let before = second.clone();
     let outcome = apply(&mut second, back());
     assert!(
-        matches!(&outcome, Outcome::Refused(refusal) if refusal.detail_type == "virtax.control.RunsThere"),
+        matches!(&outcome, Outcome::Refused(refusal) if refusal.detail_type == "virtax.cluster.RunsThere"),
         "{outcome:?}"
     );
     assert!(second == before);
@@ -548,7 +548,7 @@ fn a_stop_ends_arriving_and_a_start_afterwards_is_not_brought_back() {
     let before = state.clone();
     let outcome = apply(&mut state, back());
     assert!(
-        matches!(&outcome, Outcome::Refused(refusal) if refusal.detail_type == "virtax.control.NotArriving"),
+        matches!(&outcome, Outcome::Refused(refusal) if refusal.detail_type == "virtax.cluster.NotArriving"),
         "a machine started anew is not arriving from before: {outcome:?}"
     );
     assert!(

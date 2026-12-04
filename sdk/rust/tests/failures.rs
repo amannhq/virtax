@@ -378,6 +378,69 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::FailedPrecondition,
+            sentence: "the machine is not between two workers",
+            name: "virtax.cluster.NotArriving",
+            detail: cluster::NotArriving {
+                machine: "mch_1".into(),
+            }
+            .encode_to_vec(),
+            shown: &["machine mch_1"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::NotArriving { .. })),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the machine is not between two workers",
+            name: "virtax.control.machine.NotArriving",
+            detail: api::machine::NotArriving {
+                machine: "mch_1".into(),
+            }
+            .encode_to_vec(),
+            shown: &["machine mch_1"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::NotArriving { .. })),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the worker the machine moved to runs it",
+            name: "virtax.cluster.RunsThere",
+            detail: cluster::RunsThere {
+                machine: "mch_1".into(),
+                on: "worker-1".into(),
+            }
+            .encode_to_vec(),
+            shown: &["machine mch_1", "on worker-1"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::RunsThere { .. })),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
+            sentence: "the worker the machine moved to has not said whether it runs the machine",
+            name: "virtax.control.machine.NotHeard",
+            detail: api::machine::NotHeard {
+                machine: "mch_1".into(),
+                on: "worker-1".into(),
+            }
+            .encode_to_vec(),
+            shown: &["machine mch_1", "on worker-1"],
+            class: Class::Conflict,
+            is: |e| matches!(e, Error::Conflict(Conflict::NotHeard { .. })),
+        },
+        Sent {
+            code: Code::Unavailable,
+            sentence: "the worker the machine moved to answers and cannot say yet whether it runs the machine",
+            name: "virtax.control.machine.NotSettled",
+            detail: api::machine::NotSettled {
+                machine: "mch_1".into(),
+                on: "worker-1".into(),
+            }
+            .encode_to_vec(),
+            shown: &["machine mch_1", "on worker-1"],
+            class: Class::Unavailable,
+            is: |e| matches!(e, Error::Unavailable(Unavailable::NotSettled { .. })),
+        },
+        Sent {
+            code: Code::FailedPrecondition,
             sentence: "it is still being made",
             name: "virtax.machine.NotReady",
             detail: model::NotReady {

@@ -71,10 +71,20 @@ message NotMoving {
 
 message RunsRequest {
   string machine = 1;
+  // The position of the asker's view of the cluster (control: its applied
+  // index; a source worker: its own view's position). Absent: answered from
+  // the worker's view as it is.
+  optional uint64 at = 2;
+  // The asker brings the machine back on any answer but "it runs" (control's
+  // back --silent): a worker that cannot tell then promises not to run it and
+  // answers false. Absent or false: such a worker answers absent.
+  bool keep = 3;
 }
 
 message RunsAnswer {
   // Whether the machine runs here: false when it surely does not, absent when
   // this worker cannot tell.
   optional bool runs = 1;
+  // The position of the view the answer came from.
+  optional uint64 view = 2;
 }

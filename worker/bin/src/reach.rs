@@ -156,6 +156,7 @@ impl Reach for Reached {
         let here = self.socket(&machine).await.is_ok();
         Ok(Response::new(crate::proto::RunsAnswer {
             runs: (!here).then_some(false),
+            view: None,
         }))
     }
 

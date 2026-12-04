@@ -471,6 +471,8 @@ message NotArriving {
 
 message RunsThere {
   string machine = 1;
+  // The worker the machine moved to.
+  string on = 2;
 }
 
 message NotSwitched {

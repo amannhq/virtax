@@ -86,7 +86,10 @@ impl Reach for Fake {
         &self,
         _request: Request<worker::RunsRequest>,
     ) -> Result<Response<worker::RunsAnswer>, Status> {
-        Ok(Response::new(worker::RunsAnswer { runs: Some(false) }))
+        Ok(Response::new(worker::RunsAnswer {
+            runs: Some(false),
+            view: None,
+        }))
     }
 
     async fn progress(
