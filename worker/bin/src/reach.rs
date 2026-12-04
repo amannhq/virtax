@@ -15,6 +15,7 @@ use crate::work::Sockets;
 pub struct Reached {
     sockets: Sockets,
     landing: crate::work::Landing,
+    runs: crate::work::runs::Runs,
 }
 
 /// The longest a request for a machine that is landing here waits for it to
@@ -24,12 +25,20 @@ const LANDING: std::time::Duration = std::time::Duration::from_secs(10);
 pub fn reach(
     sockets: Sockets,
     landing: crate::work::Landing,
+    runs: crate::work::runs::Runs,
     check: virtax_cluster::proof::Check,
 ) -> tonic::service::interceptor::InterceptedService<
     ReachServer<Reached>,
     virtax_cluster::proof::Check,
 > {
-    ReachServer::with_interceptor(Reached { sockets, landing }, check)
+    ReachServer::with_interceptor(
+        Reached {
+            sockets,
+            landing,
+            runs,
+        },
+        check,
+    )
 }
 
 type Chunks = std::pin::Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
@@ -144,19 +153,29 @@ fn started<T>(first: Option<T>) -> Result<T, Status> {
 
 #[tonic::async_trait]
 impl Reach for Reached {
-    /// A worker with no vmm for the machine surely does not run it; one that
-    /// has its vmm cannot tell here yet whether the guest has run, and says
-    /// nothing, so that the machine is brought back only by a person who made
-    /// sure.
+    /// Runs once this worker has run the machine's guest since the machine
+    /// came here; does not when it has no vmm for it, or holds it only built
+    /// ahead or paused and has never let it run, and from then on starts its
+    /// guest only while its own view still has it here; says nothing only
+    /// when it cannot tell (a vmm found paused after it started again, or a
+    /// start that does not end within [`LANDING`]).
     async fn runs(
         &self,
         request: Request<crate::proto::RunsRequest>,
     ) -> Result<Response<crate::proto::RunsAnswer>, Status> {
-        let machine = request.into_inner().machine;
-        let here = self.socket(&machine).await.is_ok();
-        Ok(Response::new(crate::proto::RunsAnswer {
-            runs: (!here).then_some(false),
-        }))
+        use crate::work::runs::Answer;
+        let id = MachineId::from(request.into_inner().machine.as_str());
+        let since = std::time::Instant::now();
+        let runs = loop {
+            match crate::work::runs::answer(&self.runs, &id) {
+                Answer::Runs => break Some(true),
+                Answer::DoesNot => break Some(false),
+                Answer::CannotTell => break None,
+                Answer::Starting if since.elapsed() >= LANDING => break None,
+                Answer::Starting => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+            }
+        };
+        Ok(Response::new(crate::proto::RunsAnswer { runs }))
     }
 
     async fn progress(
@@ -340,6 +359,7 @@ mod tests {
         Reached {
             sockets,
             landing: crate::work::Landing::default(),
+            runs: crate::work::runs::Runs::default(),
         }
     }
 
@@ -547,6 +567,7 @@ mod tests {
                     tonic::transport::Server::builder().add_service(reach(
                         sockets,
                         crate::work::Landing::default(),
+                        crate::work::runs::Runs::default(),
                         virtax_cluster::proof::NodeProof::default().check(),
                     )),
                     "127.0.0.1:7403".parse().unwrap(),

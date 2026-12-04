@@ -57,6 +57,17 @@ impl Placement {
     }
 }
 
+/// Why a machine on its way to another worker was not brought back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unbrought {
+    /// The worker it moved to said it runs it, or holds it paused.
+    RunsThere,
+    /// It is not on its way between two workers (any more).
+    NotArriving,
+    /// The cluster did not take the change, or refused it otherwise.
+    Refused(String),
+}
+
 pub trait Cluster: Send + Sync + 'static {
     fn node(&self) -> &NodeName;
 
@@ -235,6 +246,30 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn peer(&self, _worker: &NodeName) -> Option<crate::peers::Client> {
         None
+    }
+
+    /// Whether `worker` runs `machine`, as it answers (Reach.Runs): none
+    /// when it cannot tell or does not answer.
+    fn runs_there(
+        &self,
+        _worker: &NodeName,
+        _machine: &MachineId,
+    ) -> impl Future<Output = Option<bool>> + Send {
+        async { None }
+    }
+
+    /// Proposes that `machine`, on its way to another worker, is on this
+    /// worker again (BringBack), and answers with the cluster's outcome.
+    fn bring_back(
+        &self,
+        machine: &MachineId,
+    ) -> impl Future<Output = Result<(), Unbrought>> + Send {
+        let machine = machine.clone();
+        async move {
+            Err(Unbrought::Refused(format!(
+                "machine {machine} cannot be brought back here"
+            )))
+        }
     }
 
     fn triggered(

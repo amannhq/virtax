@@ -111,6 +111,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             });
         }
+        crate::waiting::over(id, crate::waiting::Source::Moved);
         tracing::info!(%id, disks = disks.len(), "a switch cut short is undone: its disks are taken back and its packets come here; it runs on here");
         Ok(true)
     }

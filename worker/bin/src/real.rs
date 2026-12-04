@@ -1659,6 +1659,64 @@ impl Cluster for Real {
         )
     }
 
+    async fn runs_there(&self, worker: &NodeName, machine: &MachineId) -> Option<bool> {
+        let at = self.worker_at(worker)?;
+        let channel =
+            virtax_program::watched_tcp_channel(&at.to_string(), virtax_cluster::ports::WORKERS)
+                .ok()?;
+        let mut reach =
+            crate::proto::reach_client::ReachClient::with_interceptor(channel, self.proof.carry());
+        let answered = tokio::time::timeout(
+            Duration::from_secs(10),
+            reach.runs(crate::proto::RunsRequest {
+                machine: machine.0.clone(),
+            }),
+        )
+        .await;
+        match answered {
+            Ok(Ok(answer)) => answer.into_inner().runs,
+            Ok(Err(status)) => {
+                tracing::warn!(%machine, %worker, "the worker it moved to does not say whether it runs it: {}", status.message());
+                None
+            }
+            Err(_) => {
+                tracing::warn!(%machine, %worker, "the worker it moved to does not say within 10 s whether it runs it");
+                None
+            }
+        }
+    }
+
+    async fn bring_back(&self, machine: &MachineId) -> Result<(), crate::cluster::Unbrought> {
+        use crate::cluster::Unbrought;
+        let change = cluster::Change {
+            change: Some(cluster::change::Change::BringBack(cluster::BringBack {
+                machine: machine.0.clone(),
+            })),
+        };
+        let proposer = Arc::clone(self.cluster.proposer());
+        let (at, outcome) = proposer
+            .propose(change)
+            .await
+            .map_err(|error| Unbrought::Refused(format!("the cluster did not take it: {error}")))?;
+        if let Err(held) = self.cluster.repository().reached(at).await {
+            tracing::warn!(%machine, at = at.0, "the machine's back is decided by control's answer alone: {held}");
+        }
+        self.changed.send_modify(|generation| *generation += 1);
+        match outcome {
+            Some(virtax_cluster::apply::Outcome::Done(_)) => Ok(()),
+            Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
+                Err(match refusal.detail_type.as_str() {
+                    "virtax.control.RunsThere" => Unbrought::RunsThere,
+                    "virtax.control.NotArriving" => Unbrought::NotArriving,
+                    _ => Unbrought::Refused(refusal.reason),
+                })
+            }
+            None => Err(Unbrought::Refused(String::from(
+                "the cluster did not say how it decided",
+            ))),
+        }
+    }
+
     async fn triggered(
         &self,
         of: &crate::triggers::Subject,

@@ -6,6 +6,9 @@ pub(super) struct Peered {
     pub(super) peer: PathBuf,
 }
 
+/// Every machine the source asked the cluster to have back, in order.
+pub(super) static BROUGHT_BACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// The workers a test holds up, by the path their peer is served at: why,
 /// and the view each keeps while the cluster goes on without it.
 static HELD: Mutex<BTreeMap<PathBuf, (String, Arc<State>)>> = Mutex::new(BTreeMap::new());
@@ -38,6 +41,42 @@ impl Cluster for Peered {
 
     fn held(&self) -> Option<String> {
         self.held_view().map(|(why, _)| why)
+    }
+
+    async fn runs_there(&self, _worker: &NodeName, machine: &MachineId) -> Option<bool> {
+        if machine.0.contains("-runs-there") {
+            return Some(true);
+        }
+        (machine.0.contains("-back") || machine.0.contains("-said-not")).then_some(false)
+    }
+
+    async fn bring_back(&self, machine: &MachineId) -> Result<(), crate::cluster::Unbrought> {
+        BROUGHT_BACK.lock().unwrap().push(machine.0.clone());
+        if machine.0.contains("-runs-there") || machine.0.contains("-said-not-but-runs") {
+            return Err(crate::cluster::Unbrought::RunsThere);
+        }
+        let hibernated = machine.0.contains("-back-sleeps");
+        self.local
+            .change(|state| {
+                if let Some(m) = state.machines.get_mut(machine) {
+                    m.on = Some("worker-0".into());
+                    m.moving = None;
+                    if hibernated {
+                        m.wanted = Phase::Hibernated;
+                    }
+                }
+                for disk in state
+                    .machines
+                    .get(machine)
+                    .map(|m| m.disks.clone())
+                    .unwrap_or_default()
+                {
+                    if let Some(volume) = state.volumes.get_mut(&disk.volume) {
+                        volume.open = Some("worker-0".into());
+                    }
+                }
+            })
+            .map_err(|error| crate::cluster::Unbrought::Refused(format!("{error:#}")))
     }
 
     async fn decide_placing(
@@ -495,8 +534,28 @@ pub(super) async fn hand_over_shaped(
             .unwrap()
             .unwrap();
     }
+    let mut brought_mid = false;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
+            if name.contains("back-mid") && !brought_mid {
+                let sent = super::LASTS
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(machine, part, _)| machine == name && *part == 0)
+                    .count();
+                if sent >= 2 {
+                    brought_mid = true;
+                    local
+                        .change(|state| {
+                            if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
+                                m.on = Some("worker-0".into());
+                                m.moving = None;
+                            }
+                        })
+                        .unwrap();
+                }
+            }
             let state = local.state();
             let machine = &state.machines[&MachineId::from(name)];
             if machine.on == Some(ends_on.into()) && machine.moving.is_none() {

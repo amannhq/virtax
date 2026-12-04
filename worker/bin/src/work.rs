@@ -99,6 +99,12 @@ pub(super) const MOVING_ON: Duration = Duration::from_secs(120);
 /// How many times a move sends its machine again to a worker that lost what
 /// was sent.
 pub(super) const SENT_AGAIN_AT_MOST: u32 = 2;
+/// How long after its switch is agreed a machine the worker it moved to does
+/// not run is asked back, once that worker says it does not run it.
+#[cfg(not(test))]
+pub(super) const BACK_AFTER: Duration = Duration::from_secs(5);
+#[cfg(test)]
+pub(super) const BACK_AFTER: Duration = Duration::from_secs(1);
 #[cfg(test)]
 pub(super) const MOVING_ON: Duration = Duration::from_secs(2);
 /// What the source says in a machine's waiting while it keeps the still copy
@@ -606,6 +612,9 @@ struct Shared<C, P> {
     /// The machines whose last came straight and which are not yet run here,
     /// nor failed to: a move's run is answered only once each has.
     landing: Landing,
+    /// Whether this worker has run each machine's guest since it came here,
+    /// and the machines it said it does not run: see [`runs`].
+    runs: runs::Runs,
     longest: usize,
     move_way: virtax_cluster::configuration::MoveWay,
     /// What a moving machine's switch aims at holding it still for, and the
@@ -723,6 +732,29 @@ struct Copy {
     lost: Arc<Mutex<Option<String>>>,
     /// How many times this copy was sent again.
     sent_again: u32,
+    /// The worker it moved to refused to run it, or lost what was sent once
+    /// it was sent again as often as it may be: it is asked back.
+    refused: Arc<AtomicBool>,
+    /// When this copy was first found here.
+    found_at: Instant,
+    /// The asking for it back, once begun, and what came of it: nothing is
+    /// sent again from then on.
+    back: Option<tokio::task::JoinHandle<switch::Back>>,
+}
+
+impl Copy {
+    fn new(on: NodeName) -> Self {
+        Self {
+            on,
+            asking: None,
+            runs_there: Arc::default(),
+            lost: Arc::default(),
+            sent_again: 0,
+            refused: Arc::default(),
+            found_at: Instant::now(),
+            back: None,
+        }
+    }
 }
 
 /// A still copy ended because its machine was stopped: the worker it moved
@@ -1309,6 +1341,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 arrivals: Mutex::default(),
                 arriving: Mutex::new(arriving),
                 landing: Arc::default(),
+                runs: Arc::default(),
                 longest: LONGEST,
                 move_way: virtax_cluster::configuration::MoveWay::default(),
                 still: straight::STILL,
@@ -1377,6 +1410,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// are landing here.
     pub fn with_landing(mut self, landing: Landing) -> Self {
         self.shared_mut().landing = landing;
+        self
+    }
+
+    /// Shares with whoever answers whether this worker runs a machine what it
+    /// knows of each machine's guest.
+    pub fn with_runs(mut self, runs: runs::Runs) -> Self {
+        runs::kept_at(&runs, runs::path(&self.shared_mut().parts.paths.held));
+        self.shared_mut().runs = runs;
         self
     }
 
@@ -1577,6 +1618,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Asked::Pages(pages) => {
                 let crate::peers::Pages { first, rest, held } = *pages;
                 Box::pin(async move {
+                    let id = MachineId::from(first.machine.as_str());
+                    if let Err(why) = runs::takes(&shared.runs, &id) {
+                        let _ = held.send(Err(crate::peers::NotHeld::Refused(why)));
+                        return;
+                    }
                     let written = shared.take_pages(first, rest).await;
                     let _ = held.send(written.map_err(|error| {
                         let why = format!("{error:#}");
@@ -1590,6 +1636,17 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             Asked::Last(last) => {
                 let crate::peers::Last { first, rest, ready } = *last;
                 Box::pin(async move {
+                    let id = MachineId::from(first.machine.as_str());
+                    if let Some(why) = shared.parts.cluster.held() {
+                        let _ = ready.send(Err(format!(
+                            "this worker cannot follow the cluster, so it takes the last of no machine: {why}"
+                        )));
+                        return;
+                    }
+                    if let Err(why) = runs::takes(&shared.runs, &id) {
+                        let _ = ready.send(Err(why));
+                        return;
+                    }
                     let readied = shared.take_last(first, rest).await;
                     let _ = ready.send(readied.map_err(|error| format!("{error:#}")));
                 })
@@ -1614,6 +1671,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 sends_again,
                 ran,
             } => Box::pin(async move {
+                if let Err(why) = runs::takes(&shared.runs, &machine) {
+                    let _ = ran.send(Err(crate::peers::NotRun::Refused(why)));
+                    return;
+                }
                 let done = shared.runs_here(&machine).await;
                 let _ = ran.send(done.map_err(|error| {
                     let why = format!("{error:#}");
@@ -1623,6 +1684,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                     }
                 }));
             }),
+            Asked::Expect { ref machine, .. }
+                if let Err(why) = runs::takes(&shared.runs, machine) =>
+            {
+                let _ = answer.send(Err(why));
+                return None;
+            }
             Asked::Expect { .. } if let Some(why) = shared.parts.cluster.held() => {
                 let _ = answer.send(Err(format!(
                     "this worker cannot follow the cluster, so no machine moves to it: {why}"
@@ -1817,29 +1884,23 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         let mut copies = BTreeMap::new();
         for (id, on) in found {
             let Some(on) = on else {
-                tracing::warn!(%id, "the still copy of a machine that moved away is placed here again: it is ended, never resumed");
+                tracing::info!(%id, "the still copy of a machine that moved away is placed here again (it was brought back): its disks and packets are taken back and it goes on here as it is wanted");
                 crate::waiting::over(&id, crate::waiting::Source::Moved);
-                copies.insert(id, true);
+                self.copies.remove(&id);
                 continue;
             };
-            let copy = self.copies.entry(id.clone()).or_insert_with(|| Copy {
-                on: on.clone(),
-                asking: None,
-                runs_there: Arc::default(),
-                lost: Arc::default(),
-                sent_again: 0,
-            });
+            let copy = self
+                .copies
+                .entry(id.clone())
+                .or_insert_with(|| Copy::new(on.clone()));
             if copy.on != on {
-                *copy = Copy {
-                    on: on.clone(),
-                    asking: None,
-                    runs_there: Arc::default(),
-                    lost: Arc::default(),
-                    sent_again: 0,
-                };
+                *copy = Copy::new(on.clone());
             }
             if let Some(why) = lock(&copy.lost).take() {
-                if copy.sent_again < SENT_AGAIN_AT_MOST {
+                if copy.sent_again >= SENT_AGAIN_AT_MOST {
+                    copy.refused.store(true, Ordering::Release);
+                }
+                if copy.sent_again < SENT_AGAIN_AT_MOST && copy.back.is_none() {
                     copy.sent_again += 1;
                     tracing::warn!(%id, %on, times = copy.sent_again, "{on} lost what was sent of the machine: its still copy here is sent again ({why})");
                     self.send_again.insert(id.clone(), (on.clone(), why));
@@ -1854,6 +1915,20 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .is_some_and(tokio::task::JoinHandle::is_finished)
             {
                 copy.asking = None;
+            }
+            if copy.back.is_none()
+                && copy.refused.load(Ordering::Acquire)
+                && copy.found_at.elapsed() >= BACK_AFTER
+            {
+                tracing::warn!(%id, %on, "{on} does not run the machine: its still copy here is asked back");
+                let (cluster, machine, to) = (
+                    Arc::clone(&self.shared.parts.cluster),
+                    id.clone(),
+                    on.clone(),
+                );
+                copy.back = Some(tokio::spawn(async move {
+                    switch::ask_back(cluster.as_ref(), &machine, &to).await
+                }));
             }
             if copy.runs_there.load(Ordering::Acquire) {
                 tracing::info!(%id, %on, "the still copy of a machine that moved there runs there now: it is ended here");
@@ -1880,6 +1955,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 let machine = id.0.clone();
                 let runs_there = Arc::clone(&copy.runs_there);
                 let lost = Arc::clone(&copy.lost);
+                let refused = Arc::clone(&copy.refused);
                 copy.asking = Some(tokio::spawn(async move {
                     let Some(mut peer) = peer else {
                         return;
@@ -1898,7 +1974,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         Ok(Err(status)) if status.code() == tonic::Code::NotFound => {
                             *lock(&lost) = Some(status.message().to_owned());
                         }
-                        _ => {}
+                        Ok(Err(_)) => refused.store(true, Ordering::Release),
+                        Err(_) => {}
                     }
                 }));
             }
@@ -1990,6 +2067,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             }
             Ok(Holding::Machine(id, phase, has, boots, _)) => {
                 tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
+                runs::found(&self.shared.runs, &id, phase == Phase::Running);
                 run_freely(&mut orders, &id, &self.shared.maybe_slowed).await;
                 self.shared.attach_vmm_telemetry(&socket, orders.clone());
                 self.shared.sockets_insert(&id, &socket);
@@ -2272,6 +2350,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         }
         self.shared
             .prune_arriving(&self.shared.parts.cluster.state());
+        runs::follow(
+            &self.shared.runs,
+            || self.shared.parts.cluster.state(),
+            &self.shared.node(),
+        );
         if ticked && let Some(network) = &self.shared.parts.network {
             let drops = network
                 .lock()
@@ -4615,7 +4698,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         let local = self.running.as_ref().map(|running| running.phase);
         if local == Some(Phase::Paused)
-            && matches!(wanted.wanted, Phase::Running | Phase::Paused)
+            && matches!(
+                wanted.wanted,
+                Phase::Running | Phase::Paused | Phase::Hibernated
+            )
             && self.half_switched(id, wanted)
             && !self.undo_half_switch(id, wanted).await?
         {
@@ -4681,7 +4767,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                             if self.running.as_ref().map(|running| running.phase)
                                 != Some(Phase::Paused)
                             {
-                                self.order(Steer::Pause).await?;
+                                self.order(id, Steer::Pause).await?;
                             }
                             self.report(id, Phase::Paused);
                         }
@@ -4779,7 +4865,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 );
                 let started = Instant::now();
                 let res = async {
-                    self.order(Steer::Pause).await?;
+                    self.order(id, Steer::Pause).await?;
                     self.report(id, Phase::Paused);
                     Ok::<_, anyhow::Error>(())
                 }
@@ -4803,7 +4889,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     self.warm(&wanted.disks)
                         .await
                         .context("its disks are not ready to be resumed on")?;
-                    self.order(Steer::Resume).await?;
+                    self.order(id, Steer::Resume).await?;
                     self.alter(state, id, wanted).await;
                     self.tell(id, wanted);
                     if self.reached(wanted) {
@@ -5130,7 +5216,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         });
     }
 
-    async fn order(&mut self, order: Steer) -> anyhow::Result<()> {
+    async fn order(&mut self, id: &MachineId, order: Steer) -> anyhow::Result<()> {
+        if matches!(order, Steer::Resume) {
+            runs::may_start(&self.shared.runs, id)?;
+        }
+        let resuming = matches!(order, Steer::Resume);
+        let ordered = self.order_now(order).await;
+        if resuming {
+            let ran = ordered.is_ok()
+                && self
+                    .running
+                    .as_ref()
+                    .is_some_and(|running| running.phase == Phase::Running);
+            runs::started(&self.shared.runs, id, ran);
+        }
+        ordered
+    }
+
+    async fn order_now(&mut self, order: Steer) -> anyhow::Result<()> {
         let running = self
             .running
             .as_mut()
@@ -5344,7 +5447,26 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         brought
     }
 
+    /// Starts the machine here, unless this worker said it does not run it
+    /// and its view no longer has it here when its guest is about to run;
+    /// what came of it is known to whoever asks whether this worker runs it.
     async fn start(
+        &mut self,
+        state: &State,
+        id: &MachineId,
+        wanted: &Machine,
+    ) -> anyhow::Result<()> {
+        let started = self.start_now(state, id, wanted).await;
+        let ran = started.is_ok()
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|running| running.phase == Phase::Running);
+        runs::started(&self.shared.runs, id, ran);
+        started
+    }
+
+    async fn start_now(
         &mut self,
         state: &State,
         id: &MachineId,
@@ -5443,6 +5565,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             None => self.make_or_bring(id, wanted, from.as_ref()).await?,
         };
         let vmm_from = seen.elapsed().as_micros();
+        if let Err(refused) = runs::may_start(&self.shared.runs, id) {
+            self.give_up_machine(id, Leaving::Stays).await?;
+            return Err(refused);
+        }
         let restored = match (&prepared, carried) {
             (Some(Prepared::Ready), Some(state)) => match self.restore(id, wanted, state).await {
                 Ok(running) => Some(running),
@@ -6375,7 +6501,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .as_ref()
             .is_some_and(|running| running.phase == Phase::Paused);
         if before == Phase::Running && paused {
-            self.order(Steer::Resume).await?;
+            self.order(id, Steer::Resume).await?;
         }
         let said = format!("its state could not be saved: {why}");
         self.parts.cluster.register(Change::Stayed {
@@ -7305,7 +7431,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let resumed = match self.warm(&wanted.disks).await {
             Err(error) => Err(error.context("its disks are not ready here again")),
             Ok(()) if wanted.wanted == Phase::Running && self.paused_here(id).await => {
-                self.order(Steer::Resume).await
+                self.order(id, Steer::Resume).await
             }
             Ok(()) => Ok(()),
         };
@@ -7376,6 +7502,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         if let Some(running) = self.running.take() {
             self.sockets_remove(id);
+            runs::gone(&self.shared.runs, id);
             let within = match running.phase {
                 Phase::Stopped => crate::vmm::STOPPED,
                 Phase::Running | Phase::Paused | Phase::Hibernated => crate::vmm::ENDING,
@@ -7518,7 +7645,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     /// Ends `id` at once; a machine its vmm already holds stopped is ended.
     async fn end_now(&mut self, id: &MachineId) -> anyhow::Result<()> {
-        let Err(error) = self.order(Steer::Stop { power_button: None }).await else {
+        let Err(error) = self.order(id, Steer::Stop { power_button: None }).await else {
             return Ok(());
         };
         let Some(running) = self.running.as_mut() else {
@@ -7790,6 +7917,7 @@ mod guard;
 mod laying;
 mod left_over;
 mod redirect;
+pub mod runs;
 mod stopping;
 mod straight;
 mod switch;

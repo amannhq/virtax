@@ -193,7 +193,7 @@ async fn a_machine_the_other_worker_does_not_run_after_its_switch_is_kept_held_s
     assert!(
         kept.waiting
             .as_deref()
-            .is_some_and(|why| why.contains("worker-1, which has not run it yet")),
+            .is_some_and(|why| why.contains("worker-1")),
         "and says what it waits for: {kept:?}"
     );
     assert!(kept.ended, "it is let go once worker-1 runs it");

@@ -22,6 +22,7 @@ use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod ahead;
 mod alter;
+mod back;
 
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
 /// round of pages taken and counted, since the worker a machine moves to is
@@ -211,7 +212,13 @@ impl crate::proto::workers_server::Workers for TakesPages {
                 again: chunk.again,
             });
         }
-        if machine.contains("lost-each-time") {
+        let sent_before = LASTS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(of, part, _)| *of == machine && *part == 0)
+            .count();
+        if machine.contains("lost-each-time") && sent_before > 1 {
             tokio::time::sleep(Duration::from_millis(1500)).await;
         }
         Ok(Response::new(crate::proto::LastReady {
@@ -336,6 +343,7 @@ mod reaching;
 mod redirect;
 mod refused;
 mod regions;
+mod runs;
 mod services;
 mod signed;
 mod slowed;
@@ -5326,6 +5334,9 @@ async fn a_live_layer_the_state_froze_under_a_running_machine_is_frozen_and_made
 struct Bench {
     _directory: tempfile::TempDir,
     local: Arc<Local>,
+    /// What the worker knows of whether it runs each machine, as Reach.Runs
+    /// reads it.
+    runs: crate::work::runs::Runs,
     processes: Arc<FakeProcesses>,
     memory: FakeMemory,
     here: Arc<Mutex<Here>>,
@@ -5391,10 +5402,13 @@ impl Bench {
         })
         .unwrap()
         .with_silences(silences);
+        let runs = crate::work::runs::Runs::default();
+        let worker = worker.with_runs(runs.clone());
         let working = tokio::spawn(worker.work(stop.clone()));
         Self {
             _directory: directory,
             local,
+            runs,
             processes,
             memory,
             here,
