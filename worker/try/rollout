@@ -75,6 +75,7 @@ ingress_card=eno2.2063
 ingress_addresses="10.20.63.11/32 10.20.63.100/32"
 firmware_url=https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd
 firmware_sha256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
+releases_url=${VIRTAX_RELEASES_URL:-https://storage.googleapis.com/virtax-releases}
 programs=(virtax-worker virtax-vmm virtax-control virtax-console virtax-ingress vx)
 
 dry_run="" module="" beside="" one_by_one="" through_points="" put_away="" reuse_file=""
@@ -127,6 +128,26 @@ kernel_tree() {
     flock -u 8
     [ "$(cat "$tree/linux/include/config/kernel.release")" = "$release" ] || fail "$tree is not kernel $release"
     printf '%s %s\n' "$tree/linux" "$release"
+}
+
+# How a build's guest compares with the newest release's (its manifest.json):
+# one line for the build's manifest.
+guest_against_release() {
+    local source=$1 files=$2 latest manifest
+    latest=$(curl -fsS --retry 2 "$releases_url/releases/latest" 2>/dev/null) || { echo "unknown: $releases_url cannot be read"; return; }
+    manifest=$(curl -fsS --retry 2 "$releases_url/releases/$latest/manifest.json" 2>/dev/null) || { echo "unknown: no manifest.json for $latest"; return; }
+    python3 - "$latest" "$source" "$files" "$manifest" <<'PYTHON'
+import json, sys
+latest, source, files, manifest = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+if "guest_files" not in manifest:
+    print("other than %s's, which was built before its guest was built the same on any builder" % latest)
+elif manifest["guest_files"] == files:
+    print("the same files as %s" % latest)
+elif manifest.get("guest_source") == source:
+    print("NOT THE SAME FILES as %s though built from the same source: the guest is not built the same here as there" % latest)
+else:
+    print("other than %s's: its source differs" % latest)
+PYTHON
 }
 
 build_now() {
@@ -210,6 +231,18 @@ PYTHON
         mv "$home/cache/firmware.fd.part" "$home/cache/firmware.fd"
     fi
     install -m 0644 "$home/cache/firmware.fd" "$out.part/firmware.fd"
+    # The guest as a release digests it (release/build): what it is built from
+    # and its files (bzImage, firmware.fd, assets/), so a build is compared
+    # with the newest release; a SHA from before guest/init/try/source has none.
+    local guest_source="" guest_files="" guest_release=""
+    if [ -x "$src/guest/init/try/source" ]; then
+        guest_source=$("$src/guest/init/try/source" "firmware $firmware_sha256")
+        guest_files=$(cd "$out.part" && { find assets -type f; echo firmware.fd; echo bzImage; } | LC_ALL=C sort |
+            while read -r file; do
+                case "$file" in bzImage) printf '%s  bzImage\n' "$(sha256sum <guest-bzImage | cut -d' ' -f1)" ;; *) sha256sum "$file" ;; esac
+            done | sha256sum | cut -d' ' -f1)
+        guest_release=$(guest_against_release "$guest_source" "$guest_files")
+    fi
     {
         echo "sha=$sha"
         echo "built=$(date -u +%FT%TZ)"
@@ -221,6 +254,9 @@ PYTHON
         [ -z "$rules" ] || echo "rules=$rules"
         [ -z "$abi" ] || echo "abi=$abi"
         [ -z "$abis" ] || echo "abis=$abis"
+        [ -z "$guest_source" ] || echo "guest_source=$guest_source"
+        [ -z "$guest_files" ] || echo "guest_files=$guest_files"
+        [ -z "$guest_release" ] || echo "guest_release=$guest_release"
     } >"$out.part/manifest"
     (cd "$out.part" && find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum >SHA256SUMS)
     rm -rf "$out" && mv "$out.part" "$out"
