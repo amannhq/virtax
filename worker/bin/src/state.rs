@@ -220,6 +220,10 @@ pub struct Machine {
     /// under way, when the move asked for a span of its own.
     #[serde(default)]
     pub held_still_at_most: Option<std::time::Duration>,
+    /// The worker the machine came from, while it is on its way between two
+    /// workers: moved here, not yet run or paused on the worker it is on.
+    #[serde(default)]
+    pub arriving: Option<NodeName>,
 }
 
 impl Machine {
@@ -566,6 +570,7 @@ impl State {
             found.on = Some(switch.to.clone());
             found.moving = None;
             found.from = None;
+            found.arriving = Some(switch.from.clone());
         }
         Ok(())
     }
@@ -1422,6 +1427,9 @@ impl State {
             .ok_or_else(|| Refused::NoSuchMachine(id.clone()))?;
         let was = machine.phase;
         machine.phase = to;
+        if matches!(to, Phase::Running | Phase::Paused | Phase::Stopped) {
+            machine.arriving = None;
+        }
         let disks = machine.disks.clone();
         let mut forgotten = None;
         let open = match to {
@@ -1899,6 +1907,7 @@ mod tests {
             moving: None,
             gently: None,
             held_still_at_most: None,
+            arriving: None,
             begin: None,
         }
     }

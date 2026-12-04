@@ -14,11 +14,11 @@ async fn a_machine_that_ran_here_runs_and_one_with_no_vmm_does_not() {
     bench.create("runs-ran", "10.64.0.3").await;
     want(&bench.local, phase_of("runs-ran", Phase::Running)).await;
     assert_eq!(
-        runs_here::answer(&bench.runs, &MachineId::from("runs-ran")),
+        runs_here::answer(&bench.runs, &MachineId::from("runs-ran"), None, false),
         Answer::Runs
     );
     assert_eq!(
-        runs_here::answer(&bench.runs, &MachineId::from("runs-nowhere")),
+        runs_here::answer(&bench.runs, &MachineId::from("runs-nowhere"), None, false),
         Answer::DoesNot
     );
     bench.end().await;
@@ -45,7 +45,7 @@ async fn a_machine_said_not_to_run_here_and_brought_back_is_never_started_here()
         "its start waits for its disk"
     );
     assert_eq!(
-        runs_here::answer(&bench.runs, &MachineId::from("runs-back")),
+        runs_here::answer(&bench.runs, &MachineId::from("runs-back"), None, false),
         Answer::DoesNot,
         "its guest has not run here"
     );
@@ -74,5 +74,61 @@ async fn a_machine_said_not_to_run_here_and_brought_back_is_never_started_here()
             "the guest of a machine brought back is never started here"
         );
     }
+    bench.end().await;
+}
+
+/// A hibernation asked of a machine on its way to this worker waits until it
+/// runs here or is brought back: the worker does not hibernate its copy
+/// meanwhile, and says why; once the machine is no longer arriving, it does.
+#[tokio::test]
+async fn a_hibernation_of_a_machine_arriving_here_waits_until_it_is_no_longer_arriving() {
+    let bench = Bench::new().await;
+    bench.create("runs-sleeps", "10.64.0.3").await;
+    want(&bench.local, phase_of("runs-sleeps", Phase::Running)).await;
+    bench
+        .local
+        .change(|state| {
+            let m = state
+                .machines
+                .get_mut(&MachineId::from("runs-sleeps"))
+                .unwrap();
+            m.arriving = Some("worker-9".into());
+        })
+        .unwrap();
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "runs-sleeps".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            bench.phase("runs-sleeps"),
+            Phase::Running,
+            "not hibernated while it is arriving"
+        );
+    }
+    assert!(
+        crate::waiting::reason(
+            &MachineId::from("runs-sleeps"),
+            crate::waiting::Source::Worker
+        )
+        .is_some_and(|why| why.contains("hibernation waits")),
+        "and it says why"
+    );
+    bench
+        .local
+        .change(|state| {
+            state
+                .machines
+                .get_mut(&MachineId::from("runs-sleeps"))
+                .unwrap()
+                .arriving = None;
+        })
+        .unwrap();
+    want(&bench.local, phase_of("runs-sleeps", Phase::Hibernated)).await;
     bench.end().await;
 }

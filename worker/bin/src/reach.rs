@@ -163,15 +163,16 @@ impl Reach for Reached {
         &self,
         request: Request<crate::proto::RunsRequest>,
     ) -> Result<Response<crate::proto::RunsAnswer>, Status> {
-        use crate::work::runs::Answer;
-        let id = MachineId::from(request.into_inner().machine.as_str());
+        use crate::work::runs::{Answer, STARTING_WAIT};
+        let request = request.into_inner();
+        let id = MachineId::from(request.machine.as_str());
         let since = std::time::Instant::now();
         let runs = loop {
-            match crate::work::runs::answer(&self.runs, &id) {
+            match crate::work::runs::answer(&self.runs, &id, request.at, request.keep) {
                 Answer::Runs => break Some(true),
                 Answer::DoesNot => break Some(false),
                 Answer::CannotTell => break None,
-                Answer::Starting if since.elapsed() >= LANDING => break None,
+                Answer::Starting if since.elapsed() >= STARTING_WAIT => break None,
                 Answer::Starting => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
             }
         };

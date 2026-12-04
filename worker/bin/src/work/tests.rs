@@ -53,6 +53,8 @@ static EXPECTED_ONCE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Machines a fake worker-1 said it lost what was sent of, once.
 static LOST: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// When the fake worker-1 was first asked to run each refused-then-lost machine.
+static REFUSED_SINCE: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 /// The still copies the fake worker-1 was told are gone, as forgets.
 static FORGOTTEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -240,6 +242,23 @@ impl crate::proto::workers_server::Workers for TakesPages {
             return Err(Status::failed_precondition(
                 "the worker it moved from did not say it sends it again: it is not told it was lost",
             ));
+        }
+        if machine.contains("refused-then-lost") {
+            let first = *REFUSED_SINCE
+                .lock()
+                .unwrap()
+                .entry(machine.clone())
+                .or_insert_with(Instant::now);
+            if first.elapsed() < Duration::from_millis(1800) {
+                return Err(Status::unavailable(
+                    "this worker cannot run the machine yet",
+                ));
+            }
+            if LOST.lock().unwrap().insert(machine.clone()) {
+                return Err(Status::not_found(
+                    "what was sent of it is not here any more: this worker started again",
+                ));
+            }
         }
         if machine.contains("forgot-always") && !RUNS_NOW.lock().unwrap().contains(&machine) {
             return Err(Status::not_found(
@@ -3003,6 +3022,7 @@ async fn init_is_told_the_nets_after_each_start_and_again_only_when_what_it_is_t
                     moving: None,
                     gently: None,
                     held_still_at_most: None,
+                    arriving: None,
                     begin: Some(begin_of("n", &[])),
                 },
             );
@@ -3252,6 +3272,7 @@ fn a_running_machine_the_state_places_elsewhere_by_mistake_is_kept() {
         moving: None,
         gently: None,
         held_still_at_most: None,
+        arriving: None,
     };
     state
         .machines

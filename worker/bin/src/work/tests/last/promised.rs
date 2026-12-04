@@ -28,7 +28,10 @@ async fn a_worker_that_said_it_does_not_run_a_coming_machine_takes_nothing_more_
         .await
         .expect("round 0 is held");
     let id = MachineId::from("m");
-    assert_eq!(runs::answer(&coming.shared.runs, &id), Answer::DoesNot);
+    assert_eq!(
+        runs::answer(&coming.shared.runs, &id, None, false),
+        Answer::DoesNot
+    );
     client
         .pages(tokio_stream::iter(vec![page(1, 0x22)]))
         .await

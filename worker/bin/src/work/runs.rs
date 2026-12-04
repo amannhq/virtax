@@ -28,6 +28,11 @@ enum Guest {
     Unknown,
 }
 
+/// The longest an answer waits for a start of the machine's guest that is
+/// under way here to end. Whoever asks waits longer for the answer, so that a
+/// worker that answers is never taken for one that does not.
+pub const STARTING_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// What this worker answers when asked whether it runs a machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -42,13 +47,15 @@ pub enum Answer {
     Starting,
 }
 
-/// A promise that this worker does not run a machine: it ends once this
-/// worker's view has shown the machine neither on it nor moving to it (the
-/// cluster brought it back, or placed it elsewhere) and then on it or moving
-/// to it again (placed on it anew).
+/// A promise that this worker does not run a machine, made with the cluster
+/// at position `at` or past it (the asker's view, or this worker's own if that
+/// was further): it ends once a view of this worker at or past `at` shows the
+/// machine not on its way to this worker (brought back, stopped, or placed
+/// anew).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Promise {
-    seen_elsewhere: bool,
+    #[serde(default)]
+    at: u64,
 }
 
 #[derive(Debug, Default)]
@@ -56,6 +63,8 @@ pub struct RunsHere {
     guests: BTreeMap<MachineId, Guest>,
     promised: BTreeMap<MachineId, Promise>,
     path: Option<PathBuf>,
+    /// The position of this worker's view when it was last followed.
+    seen: u64,
 }
 
 /// Shared between the worker and whoever answers for it.
@@ -117,20 +126,26 @@ pub fn kept_at(runs: &Runs, path: PathBuf) {
     here.path = Some(path);
 }
 
-/// What this worker answers of `id` now. An answer that it does not run it is
-/// a promise, made under the same lock that a start of its guest takes.
-pub fn answer(runs: &Runs, id: &MachineId) -> Answer {
+/// What this worker answers of `id` now, to an asker whose view is at `at`
+/// (if it says): from what this worker did with the guest, never from its
+/// view, so at once. An answer that it does not run it is a promise, made
+/// under the same lock that a start of its guest takes. With `keep`, a worker
+/// that cannot tell (a vmm found paused after it started again, not resumed
+/// since) promises too, since it has not run the guest since then.
+pub fn answer(runs: &Runs, id: &MachineId, at: Option<u64>, keep: bool) -> Answer {
     let mut here = lock(runs);
     match here.guests.get(id) {
         Some(Guest::Ran) => Answer::Runs,
-        Some(Guest::Unknown) => Answer::CannotTell,
         Some(Guest::Starting) => Answer::Starting,
-        None => {
-            if !here.promised.contains_key(id) {
-                here.promised.insert(id.clone(), Promise::default());
-                here.keep();
-                tracing::info!(%id, "this worker says it does not run the machine: it takes nothing more of it and never runs it until it is placed here anew");
+        Some(Guest::Unknown) if !keep => Answer::CannotTell,
+        Some(Guest::Unknown) | None => {
+            let at = at.unwrap_or(0).max(here.seen);
+            let promise = here.promised.entry(id.clone()).or_default();
+            if promise.at < at {
+                promise.at = at;
             }
+            here.keep();
+            tracing::info!(%id, at, "this worker says it does not run the machine: it takes nothing more of it and never runs it until a view at or past that position has it not on its way here");
             Answer::DoesNot
         }
     }
@@ -148,12 +163,19 @@ pub fn takes(runs: &Runs, id: &MachineId) -> Result<(), String> {
 }
 
 /// Whether `id`'s guest may be started or resumed here now: never while this
-/// worker has promised not to run it; otherwise it is starting.
-pub fn may_start(runs: &Runs, id: &MachineId) -> anyhow::Result<()> {
+/// worker has promised not to run it, nor while its latest view has the
+/// machine neither on this worker nor moving to it (`toward`); otherwise it is
+/// starting.
+pub fn may_start(runs: &Runs, id: &MachineId, toward: bool) -> anyhow::Result<()> {
     let mut here = lock(runs);
     if here.promised.contains_key(id) {
         bail!(
             "this worker said it does not run the machine, and the cluster has not placed it here anew: its guest is not started"
+        );
+    }
+    if !toward {
+        bail!(
+            "this worker's view has the machine neither on this worker nor moving to it: its guest is not started here"
         );
     }
     if here.guests.get(id) != Some(&Guest::Ran) {
@@ -189,34 +211,30 @@ pub fn gone(runs: &Runs, id: &MachineId) {
     lock(runs).guests.remove(id);
 }
 
-/// Follows each promise with this worker's view, read with `view` only after
-/// the promises are, so that it is never a view from before one was made: a
-/// promise ends once the view has shown its machine neither on this worker nor
-/// moving to it, and then on it or moving to it again; or once the machine is
-/// gone from the cluster.
-pub fn follow(runs: &Runs, view: impl FnOnce() -> Arc<State>, node: &NodeName) {
-    if lock(runs).promised.is_empty() {
+/// Follows each promise with this worker's view: `view` gives the position it
+/// is at least at and the view, read after the promises are. A promise ends
+/// once a view at or past its position shows its machine not on its way to
+/// this worker: gone from the cluster, placed on another worker, or on this
+/// one and not arriving (placed anew, by a start).
+pub fn follow(runs: &Runs, view: impl FnOnce() -> (u64, Arc<State>), node: &NodeName) {
+    let (seen, state) = view();
+    let mut here = lock(runs);
+    here.seen = here.seen.max(seen);
+    if here.promised.is_empty() {
         return;
     }
-    let state = view();
-    let mut here = lock(runs);
     let before = here.promised.clone();
     here.promised.retain(|id, promise| {
-        let Some(machine) = state.machines.get(id) else {
-            return false;
-        };
-        let toward = machine.on.as_ref() == Some(node) || machine.moving.as_ref() == Some(node);
-        match (promise.seen_elsewhere, toward) {
-            (false, false) => {
-                promise.seen_elsewhere = true;
-                true
-            }
-            (true, true) => {
-                tracing::info!(%id, "the cluster places the machine here anew: what this worker said of it is over");
-                false
-            }
-            _ => true,
+        if seen < promise.at {
+            return true;
         }
+        let arriving_here = state.machines.get(id).is_some_and(|machine| {
+            machine.on.as_ref() == Some(node) && machine.arriving.is_some()
+        });
+        if !arriving_here {
+            tracing::info!(%id, at = promise.at, seen, "the machine is no longer on its way here: what this worker said of it is over");
+        }
+        arriving_here
     });
     if here.promised != before {
         here.keep();
@@ -236,107 +254,120 @@ mod tests {
         MachineId::from("m")
     }
 
+    fn machine(on: &str, arriving: Option<&str>) -> crate::state::Machine {
+        crate::state::Machine {
+            most: None,
+            shape: crate::state::Shape {
+                cpus: 1,
+                memory: 1 << 20,
+                boot: "root".into(),
+                nets: Vec::new(),
+            },
+            boot: crate::state::Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: Vec::new(),
+            on: Some(NodeName::from(on)),
+            phase: crate::state::Phase::Running,
+            wanted: crate::state::Phase::Running,
+            from: None,
+            regions: Vec::new(),
+            moving: None,
+            gently: None,
+            held_still_at_most: None,
+            arriving: arriving.map(NodeName::from),
+            begin: None,
+        }
+    }
+
+    fn view(on: &str, arriving: Option<&str>) -> Arc<State> {
+        let mut state = State::new(64 << 20, Vec::new());
+        state.machines.insert(id(), machine(on, arriving));
+        Arc::new(state)
+    }
+
     #[test]
     fn each_answer_follows_what_this_worker_did_with_the_guest() {
         let runs = Runs::default();
-        may_start(&runs, &id()).unwrap();
-        assert_eq!(answer(&runs, &id()), Answer::Starting);
+        may_start(&runs, &id(), true).unwrap();
+        assert_eq!(answer(&runs, &id(), None, false), Answer::Starting);
         started(&runs, &id(), true);
-        assert_eq!(answer(&runs, &id()), Answer::Runs);
-        may_start(&runs, &id()).unwrap();
+        assert_eq!(answer(&runs, &id(), None, false), Answer::Runs);
+        may_start(&runs, &id(), true).unwrap();
         started(&runs, &id(), false);
         assert_eq!(
-            answer(&runs, &id()),
+            answer(&runs, &id(), None, false),
             Answer::Runs,
             "a resume that fails does not undo that it ran"
         );
         gone(&runs, &id());
         found(&runs, &id(), false);
         assert_eq!(
-            answer(&runs, &id()),
+            answer(&runs, &id(), None, false),
             Answer::CannotTell,
             "found paused after a restart"
         );
-        found(&runs, &id(), true);
-        assert_eq!(answer(&runs, &id()), Answer::Runs);
+        assert_eq!(
+            answer(&runs, &id(), Some(9), true),
+            Answer::DoesNot,
+            "asked to keep from running it, it promises: it has not resumed it since"
+        );
+        assert!(promised(&runs, &id()));
         let other = MachineId::from("never-run");
-        may_start(&runs, &other).unwrap();
+        may_start(&runs, &other, true).unwrap();
         started(&runs, &other, false);
         assert_eq!(
-            answer(&runs, &other),
+            answer(&runs, &other, None, false),
             Answer::DoesNot,
             "built ahead or landed, never let run"
+        );
+        assert!(
+            may_start(&runs, &MachineId::from("elsewhere"), false).is_err(),
+            "never started while the view has it neither here nor moving here"
         );
     }
 
     #[test]
-    fn a_promise_refuses_everything_until_the_machine_is_placed_here_anew_and_survives_a_restart() {
+    fn a_promise_holds_from_the_askers_position_until_a_view_past_it_has_the_machine_not_arriving_here()
+     {
         let directory = tempfile::tempdir().unwrap();
         let file = path(&directory.path().join("held.json"));
+        let here = NodeName::from("worker-1");
         let runs = Runs::default();
         kept_at(&runs, file.clone());
-        assert_eq!(answer(&runs, &id()), Answer::DoesNot);
+        follow(&runs, || (5, view("worker-0", None)), &here);
+        assert_eq!(
+            answer(&runs, &id(), Some(20), false),
+            Answer::DoesNot,
+            "answered at once, its view behind the asker's"
+        );
         assert!(takes(&runs, &id()).is_err());
-        assert!(may_start(&runs, &id()).is_err());
+        assert!(may_start(&runs, &id(), true).is_err());
         let again = Runs::default();
         kept_at(&again, file.clone());
         assert!(
             promised(&again, &id()),
             "a worker started again keeps to it"
         );
-        let mut state = State::new(64 << 20, Vec::new());
-        let here = NodeName::from("worker-1");
-        let place = |state: &mut State, on: &str, moving: Option<&str>| {
-            let machine = state
-                .machines
-                .entry(id())
-                .or_insert_with(|| crate::state::Machine {
-                    most: None,
-                    shape: crate::state::Shape {
-                        cpus: 1,
-                        memory: 1 << 20,
-                        boot: "root".into(),
-                        nets: Vec::new(),
-                    },
-                    boot: crate::state::Boot::Kernel {
-                        kernel: "/kernel".into(),
-                        command_line: String::new(),
-                        assets: None,
-                    },
-                    disks: Vec::new(),
-                    on: None,
-                    phase: crate::state::Phase::Running,
-                    wanted: crate::state::Phase::Running,
-                    from: None,
-                    regions: Vec::new(),
-                    moving: None,
-                    gently: None,
-                    held_still_at_most: None,
-                    begin: None,
-                });
-            machine.on = Some(NodeName::from(on));
-            machine.moving = moving.map(NodeName::from);
-        };
-        place(&mut state, "worker-0", Some("worker-1"));
-        follow(&again, || Arc::new(state.clone()), &here);
+        follow(&again, || (12, view("worker-0", None)), &here);
         assert!(
             promised(&again, &id()),
-            "a view from before the switch ends nothing"
+            "a view behind the asker's position ends nothing, whatever it shows"
         );
-        place(&mut state, "worker-1", None);
-        follow(&again, || Arc::new(state.clone()), &here);
+        follow(&again, || (20, view("worker-1", Some("worker-0"))), &here);
         assert!(promised(&again, &id()), "still on its way here");
-        place(&mut state, "worker-0", None);
-        follow(&again, || Arc::new(state.clone()), &here);
-        assert!(
-            promised(&again, &id()),
-            "brought back: nothing is taken yet"
-        );
-        assert!(takes(&again, &id()).is_err());
-        place(&mut state, "worker-0", Some("worker-1"));
-        follow(&again, || Arc::new(state.clone()), &here);
-        assert!(!promised(&again, &id()), "moved here anew: it is over");
-        assert!(takes(&again, &id()).is_ok());
+        follow(&again, || (25, view("worker-0", None)), &here);
+        assert!(!promised(&again, &id()), "brought back: it is over");
         assert!(!file.exists(), "and nothing is kept for it");
+        let placed = Runs::default();
+        assert_eq!(answer(&placed, &id(), Some(30), false), Answer::DoesNot);
+        follow(&placed, || (31, view("worker-1", None)), &here);
+        assert!(
+            !promised(&placed, &id()),
+            "brought back and started here anew between two looks: it is over, and the start may run"
+        );
+        assert!(may_start(&placed, &id(), true).is_ok());
     }
 }

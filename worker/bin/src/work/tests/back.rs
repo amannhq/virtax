@@ -153,3 +153,62 @@ async fn under_the_first_rules_a_machine_is_never_asked_back_and_is_held_until_i
     );
     assert!(kept.ended, "and given up once worker-1 runs it");
 }
+
+/// The worker it moved to first cannot say whether it runs the machine, then
+/// says it does not: the machine is asked back again after a while, and
+/// brought back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_back_that_could_not_be_settled_is_tried_again_and_brings_the_machine_back() {
+    let name = "prepared-never-runs-back-tells-late";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    let asked = RUNS_ASKED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|asked| *asked == name)
+        .count();
+    assert!(asked >= 2, "the other worker is asked again: {asked}");
+    assert_eq!(asked_back(name), 1, "brought back on its second answer");
+    assert_eq!(handed.phases, vec![i32::from(machine::Phase::Running)]);
+}
+
+/// Under the first rules, a machine the other worker refuses to run for a
+/// while and then loses is still sent again: asking it back was not possible,
+/// so nothing was asked, and sending again stays as the build before had it.
+#[tokio::test(flavor = "multi_thread")]
+async fn under_the_first_rules_a_refusal_then_a_loss_is_still_sent_again() {
+    let name = "prepared-xr-refused-then-lost-rules-one";
+    let _handed = hand_over_ending(name, Some(built()), "worker-1").await;
+    let sent = LASTS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(machine, part, _)| machine == name && *part == 0)
+        .count();
+    assert_eq!(sent, 2, "its last, and once more when it was lost");
+    assert_eq!(asked_back(name), 0);
+}
+
+/// A machine held still under the first rules is asked back once the second
+/// rules are agreed, as the asking is tried again with the rules looked at
+/// each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_held_under_the_first_rules_is_asked_back_once_the_second_are_agreed() {
+    let name = "prepared-never-runs-back-rules-one-raise";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    assert_eq!(asked_back(name), 1, "asked back after the raise");
+    assert_eq!(handed.phases, vec![i32::from(machine::Phase::Running)]);
+}
+
+/// A worker held up asks nothing back from its frozen view: the other worker
+/// is not asked whether it runs the machine, and nothing is proposed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_source_does_not_ask_a_machine_back() {
+    let name = "prepared-held-at-switch-never-runs-back";
+    let _handed = hand_over_ending(name, Some(built()), "worker-1").await;
+    assert_eq!(asked_back(name), 0, "nothing is proposed");
+    assert!(
+        !RUNS_ASKED.lock().unwrap().iter().any(|asked| asked == name),
+        "the other worker is not asked"
+    );
+}

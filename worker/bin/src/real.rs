@@ -1674,6 +1674,8 @@ impl Cluster for Real {
             Duration::from_secs(10),
             reach.runs(crate::proto::RunsRequest {
                 machine: machine.0.clone(),
+                at: Some(self.position()),
+                keep: false,
             }),
         )
         .await;
@@ -2240,6 +2242,10 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 moving: placed.moving.as_deref().map(NodeName::from),
                 gently: placed.gently.map(Duration::from_secs),
                 held_still_at_most: placed.held_still_at_most.map(Duration::from_millis),
+                arriving: placed
+                    .arriving
+                    .as_ref()
+                    .map(|arriving| NodeName::from(arriving.from.as_str())),
                 begin: begin(placed, &secrets),
                 regions: agreed
                     .regions

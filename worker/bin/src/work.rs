@@ -737,9 +737,14 @@ struct Copy {
     refused: Arc<AtomicBool>,
     /// When this copy was first found here.
     found_at: Instant,
-    /// The asking for it back, once begun, and what came of it: nothing is
-    /// sent again from then on.
-    back: Option<tokio::task::JoinHandle<switch::Back>>,
+    /// The asking for it back under way, and what it came to once over.
+    back: Option<tokio::task::JoinHandle<()>>,
+    back_said: Arc<Mutex<Option<switch::Back>>>,
+    /// How often it was asked back, and when it is asked again.
+    back_tries: u32,
+    back_next: Option<Instant>,
+    /// The cluster was asked to have it back: nothing is sent again.
+    asked_back: bool,
 }
 
 impl Copy {
@@ -753,6 +758,10 @@ impl Copy {
             refused: Arc::default(),
             found_at: Instant::now(),
             back: None,
+            back_said: Arc::default(),
+            back_tries: 0,
+            back_next: None,
+            asked_back: false,
         }
     }
 }
@@ -1900,7 +1909,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 if copy.sent_again >= SENT_AGAIN_AT_MOST {
                     copy.refused.store(true, Ordering::Release);
                 }
-                if copy.sent_again < SENT_AGAIN_AT_MOST && copy.back.is_none() {
+                if copy.sent_again < SENT_AGAIN_AT_MOST && !copy.asked_back {
                     copy.sent_again += 1;
                     tracing::warn!(%id, %on, times = copy.sent_again, "{on} lost what was sent of the machine: its still copy here is sent again ({why})");
                     self.send_again.insert(id.clone(), (on.clone(), why));
@@ -1916,18 +1925,48 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             {
                 copy.asking = None;
             }
+            if copy
+                .back
+                .as_ref()
+                .is_some_and(tokio::task::JoinHandle::is_finished)
+            {
+                copy.back = None;
+                if let Some(back) = lock(&copy.back_said).take() {
+                    copy.asked_back |= back.asked();
+                    copy.back_tries += 1;
+                    if let Some(why) = back.again() {
+                        let again = switch::back_again(copy.back_tries);
+                        copy.back_next = Some(Instant::now() + again);
+                        crate::waiting::says(
+                            &id,
+                            crate::waiting::Source::Moved,
+                            switch::waits_to_ask_back(&on, copy.back_tries, why, again),
+                        );
+                    } else {
+                        copy.back_next = Some(Instant::now() + MOVING_ON);
+                    }
+                }
+            }
+            let arriving_there = state
+                .machines
+                .get(&id)
+                .is_some_and(|machine| machine.arriving.is_some());
             if copy.back.is_none()
+                && arriving_there
                 && copy.refused.load(Ordering::Acquire)
                 && copy.found_at.elapsed() >= BACK_AFTER
+                && copy.back_next.is_none_or(|next| Instant::now() >= next)
             {
                 tracing::warn!(%id, %on, "{on} does not run the machine: its still copy here is asked back");
-                let (cluster, machine, to) = (
+                let (cluster, machine, to, said) = (
                     Arc::clone(&self.shared.parts.cluster),
                     id.clone(),
                     on.clone(),
+                    Arc::clone(&copy.back_said),
                 );
                 copy.back = Some(tokio::spawn(async move {
-                    switch::ask_back(cluster.as_ref(), &machine, &to).await
+                    let back = switch::ask_back(cluster.as_ref(), &machine, &to).await;
+                    *lock(&said) = Some(back);
                 }));
             }
             if copy.runs_there.load(Ordering::Acquire) {
@@ -2352,7 +2391,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .prune_arriving(&self.shared.parts.cluster.state());
         runs::follow(
             &self.shared.runs,
-            || self.shared.parts.cluster.state(),
+            || {
+                let position = self.shared.parts.cluster.position();
+                (position, self.shared.parts.cluster.state())
+            },
             &self.shared.node(),
         );
         if ticked && let Some(network) = &self.shared.parts.network {
@@ -2512,6 +2554,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                         .iter()
                         .filter(|(point, found)| {
                             found.of == id
+                                && wanted.arriving.is_none()
                                 && found.taken.is_none()
                                 && found.kept == Kept::ForCallers
                                 && !self.captured.contains(*point)
@@ -4707,6 +4750,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         {
             return Ok(());
         }
+        if wanted.wanted == Phase::Hibernated && wanted.arriving.is_some() {
+            waiting::says(
+                id,
+                waiting::Source::Worker,
+                String::from(
+                    "it is on its way here: its hibernation waits until it runs here or is brought back",
+                ),
+            );
+            return Ok(());
+        }
         if wanted.wanted != Phase::Hibernated || !self.called_off(state, id) {
             lock(&self.called_off).remove(id);
         }
@@ -5218,7 +5271,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     async fn order(&mut self, id: &MachineId, order: Steer) -> anyhow::Result<()> {
         if matches!(order, Steer::Resume) {
-            runs::may_start(&self.shared.runs, id)?;
+            runs::may_start(&self.shared.runs, id, self.toward_here(id))?;
         }
         let resuming = matches!(order, Steer::Resume);
         let ordered = self.order_now(order).await;
@@ -5466,6 +5519,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         started
     }
 
+    /// Whether this worker's latest view has `id` on this worker or moving to
+    /// it.
+    fn toward_here(&self, id: &MachineId) -> bool {
+        let node = self.node();
+        self.parts
+            .cluster
+            .state()
+            .machines
+            .get(id)
+            .is_some_and(|machine| {
+                machine.on.as_ref() == Some(&node) || machine.moving.as_ref() == Some(&node)
+            })
+    }
+
     async fn start_now(
         &mut self,
         state: &State,
@@ -5565,7 +5632,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             None => self.make_or_bring(id, wanted, from.as_ref()).await?,
         };
         let vmm_from = seen.elapsed().as_micros();
-        if let Err(refused) = runs::may_start(&self.shared.runs, id) {
+        if let Err(refused) = runs::may_start(&self.shared.runs, id, self.toward_here(id)) {
             self.give_up_machine(id, Leaving::Stays).await?;
             return Err(refused);
         }

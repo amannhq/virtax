@@ -51,7 +51,14 @@ impl Cluster for Peered {
     }
 
     async fn runs_there(&self, _worker: &NodeName, machine: &MachineId) -> Option<bool> {
-        RUNS_ASKED.lock().unwrap().push(machine.0.clone());
+        let asked = {
+            let mut asked = RUNS_ASKED.lock().unwrap();
+            asked.push(machine.0.clone());
+            asked.iter().filter(|of| **of == machine.0).count()
+        };
+        if machine.0.contains("-tells-late") && asked == 1 {
+            return None;
+        }
         if machine.0.contains("-runs-there") {
             return Some(true);
         }
@@ -69,6 +76,7 @@ impl Cluster for Peered {
                 if let Some(m) = state.machines.get_mut(machine) {
                     m.on = Some("worker-0".into());
                     m.moving = None;
+                    m.arriving = None;
                     if hibernated {
                         m.wanted = Phase::Hibernated;
                     }
@@ -546,8 +554,12 @@ pub(super) async fn hand_over_shaped(
             .unwrap();
     }
     let mut brought_mid = false;
+    let raised_at = Instant::now() + Duration::from_secs(3);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
+            if name.contains("-raise") && Instant::now() >= raised_at && local.rules() < 2 {
+                local.set_rules(2);
+            }
             if name.contains("back-mid") && !brought_mid {
                 let sent = super::LASTS
                     .lock()
@@ -562,6 +574,7 @@ pub(super) async fn hand_over_shaped(
                             if let Some(m) = state.machines.get_mut(&MachineId::from(name)) {
                                 m.on = Some("worker-0".into());
                                 m.moving = None;
+                                m.arriving = None;
                             }
                         })
                         .unwrap();
