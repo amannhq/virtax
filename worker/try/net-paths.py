@@ -9,9 +9,9 @@ keep HOST PORT SECONDS                 one kept TCP connection, a line every 50 
 df HOST PORT                           UDP datagrams with the don't-fragment bit, sizes up the sweep: "largest PACKET
                                        below_failed N" (PACKET counts the IP and UDP headers; below_failed is how many
                                        sizes under the largest got no answer)
-dns SERVER NAME WANT SECONDS [RATE]    A questions for NAME to SERVER for SECONDS, at most RATE a second when given; WANT
-                                       is an address, "none" (the name must not resolve to anything) or "any":
-                                       "rate R answered A wrong W failed F"
+dns SERVER NAME WANT SECONDS [RATE]    A questions for NAME to SERVER for SECONDS, at most RATE a second when given (0:
+                                       as fast as answers come); WANT is an address, "none" (the name must not resolve
+                                       to anything) or "any": "rate R answered A wrong W failed F"
 pattern N                              the pattern GET /bytes/N streams, to stdout
 iperf FILE                             one iperf3 -J answer: "bps B bytes N retrans R segments S lost L packets P"
 """
@@ -79,6 +79,8 @@ class Echo(socketserver.StreamRequestHandler):
     def handle(self):
         try:
             for line in self.rfile:
+                if line == b"peer\n":
+                    line = f"peer {self.client_address[0]} {self.client_address[1]}\n".encode()
                 self.wfile.write(line)
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
@@ -103,10 +105,34 @@ def serve(args):
     s.bind(("0.0.0.0", udp))
     while True:
         data, peer = s.recvfrom(65535)
+        if data == b"peer":
+            data = f"peer {peer[0]} {peer[1]}".encode()
         try:
             s.sendto(data, peer)
         except OSError:
             pass
+
+
+def peer(host, port, kind):
+    """The address the echo at HOST PORT sees this host's connection (tcp) or datagram (udp) come from."""
+    try:
+        if kind == "udp":
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(3)
+            for _ in range(3):
+                s.sendto(b"peer", (host, int(port)))
+                try:
+                    said = s.recv(200).decode().split()
+                    break
+                except socket.timeout:
+                    said = []
+        else:
+            with socket.create_connection((host, int(port)), timeout=5) as c:
+                c.sendall(b"peer\n")
+                said = c.makefile().readline().split()
+        print(f"{said[1]} {said[2]}" if len(said) == 3 and said[0] == "peer" else "none -")
+    except OSError as error:
+        print(f"none {type(error).__name__}")
 
 
 def cps(host, port, seconds):
@@ -224,8 +250,8 @@ def answers(reply):
     return ident, flags & 0xF, found, kinds
 
 
-def dns(server, name, want, seconds, rate=None):
-    pace = 1.0 / float(rate) if rate else 0.0
+def dns(server, name, want, seconds, rate="0"):
+    rate = float(rate) if rate else 0.0
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(1)
     end = time.monotonic() + float(seconds)
@@ -233,8 +259,10 @@ def dns(server, name, want, seconds, rate=None):
     asked = answered = wrong = failed = 0
     why = {}
     while time.monotonic() < end:
-        if pace:
-            time.sleep(max(0.0, began + asked * pace - time.monotonic()))
+        if rate > 0:
+            due = began + asked / rate
+            if due > time.monotonic():
+                time.sleep(due - time.monotonic())
         ident = random.randrange(65536)
         asked += 1
         try:
@@ -289,6 +317,8 @@ def main():
         serve(args)
     elif what == "cps":
         cps(*args)
+    elif what == "peer":
+        peer(*args)
     elif what == "hcps":
         hcps(*args)
     elif what == "keep":

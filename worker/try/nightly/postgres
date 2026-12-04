@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""The nightly's Postgres stage: a database in a machine with a data disk, written to from a second machine.
+
+Two machines of postgres:16-alpine on a network of their own: `db` (on worker-0, its data on a disk of its own,
+data checksums on) and `client` (on worker-1). From the client:
+  (a) the baseline: pgbench's TPC-B-like transactions a second at 1, 4 and 16 clients (BASELINE_SECONDS each), and
+      the time of one commit (a one-row insert, one client);
+  (b) under a write load: four clients each update a row and insert a marker row (its client, the step) per
+      transaction, and pgbench logs every transaction it was told was committed. During that load, one after the
+      other: live moves of db back and forth, a hibernate and a wake, a capture and a machine made from the point.
+      After each, every acknowledged marker row is there (per client, rows >= acknowledged transactions) and
+      pg_amcheck (heap and every index) passes; the machine made from the point holds every row acknowledged
+      before the capture began. It does as many steps as its budget lets: two moves, the hibernation, the capture,
+      then more moves, up to MOST_MOVES.
+
+Figures: tps_1, tps_4, tps_16, commit_ms, rows_lost, held_ms_pg (median hold of the moves, from the source worker's
+log, read in bounded pieces from where it was before the move), lifecycle_changes, lifecycle_failed; and
+held_ms_pg_most, load_tps (the load's transactions a second over every step).
+
+    postgres --out DIR --budget SECONDS --run RUN
+    postgres --cleanup --run RUN
+
+NIGHTLY_PG_STEPS (for a try: move, hibernate and capture, separated by commas) runs those steps in place of the plan.
+"""
+
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly  # noqa: E402
+
+IMAGE = "docker.io/library/postgres:16-alpine"
+DB_ON, CLIENT_ON = "worker-0", "worker-1"
+SCALE = 10
+BASELINE_SECONDS = 20
+LOAD_CLIENTS = 4
+MOST_MOVES = 6
+WAIT = 300
+PG = "-h {host} -U postgres"
+
+LOAD = r"""\set aid random(1, 100000 * :scale)
+\set delta random(-5000, 5000)
+BEGIN;
+UPDATE pgbench_accounts SET abalance = abalance + :delta WHERE aid = :aid;
+INSERT INTO marker (client, step) VALUES (:client_id, :step);
+END;
+"""
+COMMIT = "INSERT INTO marker (client, step) VALUES (:client_id, 0);\n"
+
+# What db runs: Postgres, its data in a directory of the data disk, everyone on the network let in.
+DB_ARGS = ["postgres", "-c", "max_connections=200", "-c", "listen_addresses=*"]
+DB_ENV = ["POSTGRES_HOST_AUTH_METHOD=trust", "PGDATA=/var/lib/postgresql/data/pg",
+          "POSTGRES_INITDB_ARGS=--data-checksums"]
+
+
+def number_after(text, words):
+    """The number that follows WORDS in TEXT (pgbench's report), or None."""
+    at = text.find(words)
+    if at < 0:
+        return None
+    rest = text[at + len(words):].strip().split()
+    try:
+        return float(rest[0])
+    except (IndexError, ValueError):
+        return None
+
+
+def counts(text):
+    """{client: count} from lines "CLIENT COUNT"."""
+    found = {}
+    for line in text.splitlines():
+        words = line.replace("|", " ").split()
+        if len(words) == 2 and all(word.lstrip("-").isdigit() for word in words):
+            found[int(words[0])] = int(words[1])
+    return found
+
+
+class Postgres:
+    def __init__(self, stage):
+        self.stage = stage
+        self.changes = 0
+        self.failed = 0
+        self.lost = 0
+        self.held = []
+        self.load_tps = []
+
+    # Making it.
+    def setup(self):
+        s = self.stage
+        self.network = s.make("network", "network", "create", "--name", "nightly-pg")
+        boots = []
+        for name in ("nightly-pg-db", "nightly-pg-client"):
+            boots.append(s.make("disk", "disk", "from-image", IMAGE, "--name", name))
+        self.data = s.make("disk", "disk", "create", "4G", "--name", "nightly-pg-data")
+        for disk in boots + [self.data]:
+            ok, said, _ = s.vx("disk", "wait", disk, timeout=WAIT, as_json=False)
+            if not ok:
+                raise nightly.Failed(f"the disk {disk} is not ready: {said}")
+        env = [word for pair in DB_ENV for word in ("--env", pair)]
+        self.db = s.make("machine", "machine", "create", boots[0], "--name", "nightly-pg-db", "--on", DB_ON,
+                         "--cpus", "2", "--memory", "2G", "--net", f"eth0={self.network}",
+                         "--block", f"data={self.data}:/var/lib/postgresql/data", *env, "--wait", "--", *DB_ARGS,
+                         timeout=WAIT)
+        self.client = s.make("machine", "machine", "create", boots[1], "--name", "nightly-pg-client",
+                             "--on", CLIENT_ON, "--cpus", "2", "--memory", "1G", "--net", f"eth0={self.network}",
+                             "--wait", "--", "sh", "-c", "while true; do sleep 3600; done", timeout=WAIT)
+        self.host = self.address(self.db)
+        self.pg = PG.format(host=self.host)
+        until = time.monotonic() + 180
+        while not s.inside(self.client, f"pg_isready -q {self.pg}", timeout=20)[0]:
+            if time.monotonic() > until:
+                raise nightly.Failed("Postgres in db does not answer within 180 s")
+            time.sleep(3)
+        ok, out, err = s.inside(self.client, f"cat > /tmp/load.sql <<'EOF'\n{LOAD}EOF\n"
+                                             f"cat > /tmp/commit.sql <<'EOF'\n{COMMIT}EOF\n"
+                                             f"pgbench -q -i -s {SCALE} {self.pg} postgres >/tmp/init.out 2>&1 && "
+                                             f"psql -q {self.pg} -c 'CREATE TABLE marker (client int, step int, "
+                                             f"at timestamptz DEFAULT clock_timestamp())' postgres", timeout=300)
+        if not ok:
+            raise nightly.Failed(f"the database is not initialised: {out[-300:]} {err}")
+        s.say(f"db {self.db} on {DB_ON} at {self.host}, client {self.client} on {CLIENT_ON}; pgbench scale {SCALE}")
+
+    def address(self, machine):
+        ok, answer, _ = self.stage.vx("machine", "get", machine, timeout=60)
+        for device in (answer.get("shape") or {}).get("devices", []) if ok else []:
+            if device.get("kind") == "net" and device.get("address"):
+                return device["address"]
+        raise nightly.Failed(f"no address for {machine}: {answer}")
+
+    def where(self, machine):
+        ok, answer, _ = self.stage.vx("machine", "get", machine, timeout=60)
+        return (answer.get("on"), answer.get("phase")) if ok and isinstance(answer, dict) else (None, None)
+
+    # (a) The baseline.
+    def baseline(self):
+        s = self.stage
+        for clients in (1, 4, 16):
+            ok, out, err = s.inside(self.client, f"pgbench -n -c {clients} -j {min(clients, 4)} "
+                                                 f"-T {BASELINE_SECONDS} {self.pg} postgres 2>&1",
+                                    timeout=BASELINE_SECONDS + 90)
+            tps = number_after(out, "tps =")
+            s.check(f"pgbench at {clients} client(s)", ok and tps is not None,
+                    f"{tps} transactions a second" if tps is not None else f"{out[-300:]} {err}")
+            s.figure(f"tps_{clients}", tps, "tx/s", "higher")
+        ok, out, err = s.inside(self.client, f"pgbench -n -c 1 -T 15 -f /tmp/commit.sql {self.pg} postgres 2>&1",
+                                timeout=105)
+        commit = number_after(out, "latency average =")
+        s.check("the time of a commit", ok and commit is not None,
+                f"{commit} ms" if commit is not None else f"{out[-300:]} {err}")
+        s.figure("commit_ms", commit, "ms", "lower")
+
+    # (b) Under the write load.
+    def under_load(self, step, seconds, action):
+        """Runs the load as step STEP for SECONDS, ACTION() in it after 8 s; checks what the load was told."""
+        s = self.stage
+        load = {}
+
+        def run_load():
+            load["result"] = s.inside(
+                self.client,
+                f"rm -f /tmp/pgl-{step}.*; pgbench -n -c {LOAD_CLIENTS} -j 2 -T {seconds} -D scale={SCALE} "
+                f"-D step={step} -f /tmp/load.sql -l --log-prefix=/tmp/pgl-{step} {self.pg} postgres 2>&1",
+                timeout=seconds + 240)
+
+        thread = threading.Thread(target=run_load)
+        thread.start()
+        time.sleep(8)
+        try:
+            action_ok, said = action()
+        except nightly.Failed as error:
+            action_ok, said = False, str(error)
+        thread.join()
+        ok, out, err = load.get("result", (False, "", "the load did not end"))
+        tps = number_after(out, "tps =")
+        if tps is not None:
+            self.load_tps.append(tps)
+        aborted = "aborted" in out
+        return action_ok, said, f"load {tps} tx/s{', clients aborted' if aborted else ''}"
+
+    def rows_after(self, step, machine=None, before=None):
+        """Acknowledged transactions of STEP (those that ended before BEFORE, the client's clock, when given)
+        against the marker rows MACHINE (db unless given) holds: the rows lost, and a line saying so."""
+        s = self.stage
+        when = f"&& $5 < {before}" if before else ""
+        ok, out, err = s.inside(self.client, f"cat /tmp/pgl-{step}.* 2>/dev/null | "
+                                             f"awk '$3 ~ /^[0-9]+$/ {when} {{ n[$1]++ }} END {{ for (c in n) "
+                                             f"print c, n[c] }}'", timeout=60)
+        if not ok:
+            return None, f"the load's log cannot be read: {err}"
+        told = counts(out)
+        target = machine or self.db
+        ok, out, err = s.inside(target, f"psql -At -F ' ' -h 127.0.0.1 -U postgres -c 'SELECT client, count(*) "
+                                        f"FROM marker WHERE step = {step} GROUP BY client' postgres", timeout=60)
+        if not ok:
+            return None, f"the marker rows cannot be read: {out[-200:]} {err}"
+        rows = counts(out)
+        lost = sum(max(0, n - rows.get(client, 0)) for client, n in told.items())
+        return lost, f"{sum(told.values())} acknowledged, {sum(rows.values())} rows, {lost} lost"
+
+    def consistent(self, machine):
+        ok, out, err = self.stage.inside(machine, "pg_amcheck -h 127.0.0.1 -U postgres --install-missing "
+                                                  "--heapallindexed postgres 2>&1", timeout=300)
+        return ok, "pg_amcheck passes" if ok else f"pg_amcheck: {out[-300:]} {err}"
+
+    def judge(self, step, name, action_ok, said, load, machine=None, before=None):
+        s = self.stage
+        self.changes += 1 if name != "capture" else 0
+        if not action_ok:
+            self.failed += 1
+        lost, rows = self.rows_after(step, machine, before)
+        if lost:
+            self.lost += lost
+        sound, amcheck = self.consistent(machine or self.db)
+        s.check(f"step {step}: {name}", action_ok and lost == 0 and sound, f"{said}; {load}; {rows}; {amcheck}")
+
+    def move(self, step):
+        s = self.stage
+        source, _ = self.where(self.db)
+        to = CLIENT_ON if source == DB_ON else DB_ON
+        log = nightly.worker_log(source) if source else None
+        since = nightly.log_size(source, log) if log else None
+
+        def action():
+            ok, answer, seconds = s.vx("machine", "move", self.db, "--to", to, "--wait", timeout=WAIT)
+            on, phase = self.where(self.db)
+            held = None
+            if log and since is not None:
+                for line in nightly.log_lines(source, log, since, self.db):
+                    if "the move's switch, step by step" in line and " held_us=" in line:
+                        value = line.split(" held_us=", 1)[1].split()[0].strip('"')
+                        held = int(value) / 1000 if value.isdigit() else held
+            if held is not None:
+                self.held.append(held)
+            moved = on == to and phase == "running"
+            return moved, (f"moved {source}>{to} in {seconds:.1f} s, held {held} ms" if moved else
+                           f"not moved {source}>{to}: on {on}, {phase}: {answer}")
+
+        self.judge(step, f"move {source}>{to}", *self.under_load(step, 45, action))
+
+    def hibernate(self, step):
+        s = self.stage
+
+        def action():
+            ok, answer, slept = s.vx("machine", "hibernate", self.db, "--wait", timeout=WAIT)
+            _, phase = self.where(self.db)
+            if phase != "hibernated":
+                return False, f"not hibernated: {phase}: {answer}"
+            ok, answer, woke = s.vx("machine", "wake", self.db, "--wait", timeout=WAIT)
+            on, phase = self.where(self.db)
+            return phase == "running", (f"hibernated in {slept:.1f} s, woken on {on} in {woke:.1f} s"
+                                        if phase == "running" else f"not woken: {phase}: {answer}")
+
+        self.judge(step, "hibernate and wake", *self.under_load(step, 100, action))
+        self.changes += 1
+
+    def capture(self, step):
+        s = self.stage
+        made = {}
+
+        def action():
+            ok, out, _ = s.inside(self.client, "date +%s", timeout=30)
+            made["before"] = out.strip() if ok and out.strip().isdigit() else None
+            point = s.make("point", "machine", "capture", self.db, "--name", "nightly-pg-point", timeout=WAIT)
+            made["point"] = point
+            ok, said, seconds = s.vx("point", "wait", point, timeout=WAIT, as_json=False)
+            return ok, f"captured {point}, ready in {seconds:.1f} s" if ok else f"the point is not ready: {said}"
+
+        action_ok, said, load = self.under_load(step, 45, action)
+        self.judge(step, "capture", action_ok, said, load)
+        self.changes += 1
+        point, before = made.get("point"), made.get("before")
+        if not action_ok or not point or not before:
+            return
+        # A machine from the point, on a network of its own: the point's memory still names db's address.
+        try:
+            ok, answer, _ = s.vx("point", "get", point, timeout=60)
+            disks = {d.get("name"): d.get("disk") for d in (answer.get("disks") or [])} if ok else {}
+            copies = {name: s.make("disk", "disk", "copy", disk, "--name", f"nightly-pg-from-point-{name}")
+                      for name, disk in disks.items()}
+            for copy in copies.values():
+                ok, said, _ = s.vx("disk", "wait", copy, timeout=WAIT, as_json=False)
+                if not ok:
+                    raise nightly.Failed(f"the copy {copy} is not ready: {said}")
+            network = s.make("network", "network", "create", "--name", "nightly-pg-from-point")
+            blocks = [w for name, copy in copies.items() if name != "boot"
+                      for w in ("--block", f"{name}={copy}:/var/lib/postgresql/data")]
+            began = time.monotonic()
+            carried = s.make("machine", "machine", "create", copies["boot"], "--point", point,
+                             "--name", "nightly-pg-from-point", "--on", CLIENT_ON, "--net", f"eth0={network}",
+                             *blocks, "--wait", timeout=WAIT)
+            started = time.monotonic() - began
+            self.changes += 1
+            until = time.monotonic() + 120
+            while not s.inside(carried, "pg_isready -q -h 127.0.0.1 -U postgres", timeout=20)[0]:
+                if time.monotonic() > until:
+                    raise nightly.Failed("Postgres of the machine from the point does not answer within 120 s")
+                time.sleep(3)
+            lost_before = 0
+            details = []
+            for earlier in range(1, step):
+                lost, said = self.rows_after(earlier, carried)
+                lost_before += lost or 0
+                details.append(f"step {earlier}: {said}")
+            lost, said = self.rows_after(step, carried, before)
+            lost_total = lost_before + (lost or 0)
+            self.lost += lost_total
+            sound, amcheck = self.consistent(carried)
+            s.check("a machine from the point", lost is not None and lost_total == 0 and sound,
+                    "; ".join([f"running in {started:.1f} s", f"before the capture: {said}", *details, amcheck]))
+            s.remove("machine", carried)
+        except nightly.Failed as error:
+            self.failed += 1
+            s.check("a machine from the point", False, str(error))
+
+
+def body(stage):
+    pg = Postgres(stage)
+    pg.setup()
+    pg.baseline()
+    plan = ["move", "move", "hibernate", "capture"] + ["move"] * (MOST_MOVES - 2)
+    if os.environ.get("NIGHTLY_PG_STEPS"):
+        plan = [kind for kind in os.environ["NIGHTLY_PG_STEPS"].split(",") if kind in ("move", "hibernate", "capture")]
+    cost = {"move": 90, "hibernate": 180, "capture": 240}
+    step = 0
+    for kind in plan:
+        if stage.left() < cost[kind]:
+            stage.notes.append(f"Its budget ended the steps after {step}.")
+            break
+        step += 1
+        getattr(pg, kind)(step)
+    stage.figure("rows_lost", pg.lost, "rows", "lower")
+    stage.figure("held_ms_pg", nightly.median(pg.held), "ms", "lower")
+    stage.figure("held_ms_pg_most", max(pg.held) if pg.held else None, "ms", "lower")
+    stage.figure("lifecycle_changes", pg.changes, "changes", "higher")
+    stage.figure("lifecycle_failed", pg.failed, "changes", "lower")
+    stage.figure("load_tps", nightly.median(pg.load_tps), "tx/s", "higher")
+    stage.notes.insert(0, f"{step} steps under load ({len(pg.held)} moves with a hold read), "
+                          f"{pg.lost} acknowledged rows lost, {pg.failed} of {pg.changes} changes failed.")
+
+
+if __name__ == "__main__":
+    nightly.main("postgres", 240, body)

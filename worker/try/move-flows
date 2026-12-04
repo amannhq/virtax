@@ -10,12 +10,13 @@
 # Every flow sends a line every 50 ms and times its answer (move-flows.py).
 #
 # flows-mover is moved JUDGE_MOVES (10) times back and forth, starting from WORKER_A, then paused, moved, and
-# resumed. In the middle of one move a disk is plugged into it: the cluster takes it (asked again while it says
-# another worker has not let the disk go yet), and the machine has the disk wherever the move leaves it.
+# resumed. In the middle of one move a disk is plugged into it: as the spec says, the cluster refuses it with
+# WrongPhase while the machine is on its way, takes it once the machine has arrived, and the machine has the disk.
 # Per move: outcome, held still as the worker says, how the vmm it arrived in made it, and for each flow the
 # longest time without an answer within the move and whether its connection broke.
 # FAIL: a kept connection that breaks or answers nothing for longer than JUDGE_GAP (5 s) across a move, a plug
-# refused while the machine moves or a plugged disk the machine does not have or cannot read after the move, a move
+# taken while the machine moves or refused then for another reason than its phase, a plug refused once it has
+# arrived, or a plugged disk the machine does not have or cannot read after the move, a move
 # refused or not over in JUDGE_WAIT, or a flow that does not answer before the moves. Then everything the run made
 # is removed, from its own list of ids, never by a name (JUDGE_KEEP=1 keeps it).
 #
@@ -91,6 +92,9 @@ ssh_to() {
     echo "$1"
 }
 on_host() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "$2"; }
+# Where each worker's log ended when the run began (bytes, "worker-0=N ..."): every read of it starts there,
+# never at the log's start, so that it reads only the run's own lines.
+log_from=""
 # The shell words that set dir, on worker NODE, to its worker's directory: found from its systemd unit, never
 # with ps or pgrep (a process stuck in the kernel makes them hang).
 worker_dir() {
@@ -98,7 +102,7 @@ worker_dir() {
 }
 
 lines_of() {
-    on_host "$1" "$(worker_dir "$1") && sudo -n grep -a '$2' \"\$dir/worker.log\"" 2>/dev/null |
+    on_host "$1" "$(worker_dir "$1") && o=$(tr ' ' '\n' <<<"$log_from" | sed -n "s|^$1=||p") && s=\$(sudo -n stat -c %s \"\$dir/worker.log\") && { [ \"\$s\" -ge \"\${o:-0}\" ] || o=0; } && sudo -n tail -c +\$((\${o:-0} + 1)) \"\$dir/worker.log\" | grep -a '$2'" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v s="$3" '$1 >= s'
 }
 
@@ -192,17 +196,39 @@ judge_move() {
                 grep -q "has not let the disk go" <<<"$answer" && [ $tries -lt 20 ] || break
                 sleep 0.5
             done
+            # The spec: while a machine is on its way, a plug is refused with WrongPhase, and the caller asks
+            # again once it has arrived.
             if [ -n "$taken" ]; then
-                echo "move $n: taken while moving, after $tries times asked again" >>"$state/plug"
+                failed "move $n: a plug was taken while flows-mover moved; it is refused until the machine has arrived"
+                echo "move $n: taken while moving (it should have been refused)" >>"$state/plug"
                 plugged=1
+            elif jq -e '.failure == "conflict" and (.phase // "") != ""' <<<"$answer" >/dev/null 2>&1; then
+                echo "move $n: refused while moving, as it should be (the machine's phase: $(jq -r .phase <<<"$answer"))" >>"$state/plug"
+                ask_again=1
             else
-                failed "move $n: a plug was refused while flows-mover moved: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)"
-                echo "move $n: refused while moving: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)" >>"$state/plug"
+                failed "move $n: a plug while flows-mover moved was refused otherwise than for its phase: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)"
+                echo "move $n: refused while moving, not for its phase: $(tr '\n' ' ' <<<"$answer" | cut -c1-200)" >>"$state/plug"
             fi
         fi
         local until_on=$((SECONDS + wait_for))
         while [ "$(json machine get "$id" | jq -r '.moving // empty')" != "" ] && [ $SECONDS -lt $until_on ]; do sleep 0.5; done
         answer=""
+        if [ -n "${ask_again:-}" ]; then
+            ask_again=""
+            local again tries=0
+            while :; do
+                again=$("$vx" --json machine plug "$id" block extra "$extra" 2>&1) && break
+                tries=$((tries + 1))
+                if ! jq -e '(.phase // "") != ""' <<<"$again" >/dev/null 2>&1 || [ $tries -ge 20 ]; then break; fi
+                sleep 0.5
+            done
+            if jq -e '.failure' <<<"$again" >/dev/null 2>&1 || ! jq -e . <<<"$again" >/dev/null 2>&1; then
+                failed "move $n: the plug asked again once flows-mover arrived is refused: $(tr '\n' ' ' <<<"$again" | cut -c1-200)"
+            else
+                echo "move $n: taken once the machine arrived, after $tries times asked again" >>"$state/plug"
+                plugged=1
+            fi
+        fi
         [ -n "${plugged:-}" ] && plugged_seen "$id" "$n"
     else
         answer=$(timeout "$wait_for" "$vx" --json machine move "$id" --to "$to" --wait 2>&1)
@@ -274,6 +300,8 @@ trap cleanup EXIT
 for worker in "$a" "$b"; do
     on_host "$worker" 'sudo -n true' 2>/dev/null ||
         { say "cannot read $worker's log: ssh $(ssh_to "$worker") with sudo -n does not work (JUDGE_SSH)"; exit 2; }
+    ends=$(on_host "$worker" "$(worker_dir "$worker") && sudo -n stat -c %s \"\$dir/worker.log\"" 2>/dev/null) || ends=""
+    log_from+=" $worker=${ends:-0}"
 done
 on_host "$outside_ssh" 'command -v python3' >/dev/null 2>&1 || { say "cannot run the outside echo server on $outside_ssh"; exit 2; }
 
