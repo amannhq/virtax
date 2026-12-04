@@ -126,10 +126,10 @@ stretches = ["missing-pool:0..1MiB"]
 paths = ["10.0.0.10:4420"]
 subsystem = "nqn.2024-08.example:block"
 host_nqn = "nqn.2014-08.example:worker-0"
-host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+host_id = "00000000-0000-4000-8000-000000000001"
 
 [worker.storage.pools.storage-1]
-nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+nguid = "00000000-0000-4000-8000-0000000000aa"
 "#;
     let error = ClusterSpec::parse(bad_stretch).expect_err("unknown pool should fail");
     assert!(error.to_string().contains("unknown pool"));
@@ -170,10 +170,10 @@ stretches = ["storage-1:0..512GiB"]
 paths = ["10.0.0.10:4420"]
 subsystem = "nqn.2024-08.example:block"
 host_nqn = "nqn.2014-08.example:worker-0"
-host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+host_id = "00000000-0000-4000-8000-000000000001"
 
 [worker.storage.pools.storage-1]
-nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+nguid = "00000000-0000-4000-8000-0000000000aa"
 
 [[worker]]
 name = "worker-1"
@@ -186,10 +186,10 @@ stretches = ["storage-1:512GiB..1TiB"]
 paths = ["10.0.0.10:4420"]
 subsystem = "nqn.2024-08.example:block"
 host_nqn = "nqn.2014-08.example:worker-1"
-host_id = "419f308a-1a1b-424a-87bd-fec269a259ca"
+host_id = "00000000-0000-4000-8000-000000000002"
 
 [worker.storage.pools.storage-1]
-nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+nguid = "00000000-0000-4000-8000-0000000000aa"
 "#;
     let spec = ClusterSpec::parse(two_workers).expect("disjoint slices should be valid");
     let temp = TempDir::new().expect("temp dir");
@@ -226,10 +226,10 @@ stretches = ["pool-a:0..512GiB"]
 paths = ["10.0.0.10:4420"]
 subsystem = "nqn.2024-08.example:block"
 host_nqn = "nqn.2014-08.example:worker-0"
-host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+host_id = "00000000-0000-4000-8000-000000000001"
 
 [worker.storage.pools.pool-a]
-nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+nguid = "00000000-0000-4000-8000-0000000000aa"
 
 [[worker]]
 name = "worker-1"
@@ -242,10 +242,10 @@ stretches = ["pool-b:256GiB..768GiB"]
 paths = ["10.0.0.10:4420"]
 subsystem = "nqn.2024-08.example:block"
 host_nqn = "nqn.2014-08.example:worker-1"
-host_id = "419f308a-1a1b-424a-87bd-fec269a259ca"
+host_id = "00000000-0000-4000-8000-000000000002"
 
 [worker.storage.pools.pool-b]
-nguid = "CE523A376D454C828C8726BE7A23FFE0"
+nguid = "000000000000400080000000000000AA"
 "#;
     let error = ClusterSpec::parse(overlapping).expect_err("overlapping stretches should fail");
     assert!(error.to_string().contains("overlapping worker stretches"));
@@ -295,10 +295,10 @@ stretches = ["storage-1:0..512GiB"]
 paths = ["10.0.0.10:4420"]
 subsystem = "nqn.2024-08.example:block"
 host_nqn = "nqn.2014-08.example:worker-0"
-host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+host_id = "00000000-0000-4000-8000-000000000001"
 
 [worker.storage.pools.storage-1]
-nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+nguid = "00000000-0000-4000-8000-0000000000aa"
 
 [[ingress]]
 name = "ingress-0"
@@ -483,12 +483,12 @@ push_before_stop_seconds = 60
 paths = ["10.0.0.10:4420"]
 subsystem = "nqn.2024-08.example:block"
 host_nqn = "nqn.2014-08.example:worker-0"
-host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+host_id = "00000000-0000-4000-8000-000000000001"
 connections = 8
 timeout_seconds = 45
 
 [worker.storage.pools.storage-1]
-nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+nguid = "00000000-0000-4000-8000-0000000000aa"
 
 [[worker]]
 name = "worker-1"
@@ -585,7 +585,7 @@ ssh = "ubuntu@10.0.0.2"
 at = "10.0.0.2"
 
 [worker.storage.pools.storage-1]
-nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+nguid = "00000000-0000-4000-8000-0000000000aa"
 "#;
     let err = ClusterSpec::parse(missing_target).expect_err("nguid pool without target must fail");
     assert!(err.to_string().contains("worker.storage.target"));
@@ -605,11 +605,11 @@ at = "10.0.0.2"
 paths = ["10.0.0.10:4420"]
 subsystem = "nqn.2024-08.example:block"
 host_nqn = "nqn.2014-08.example:worker-0"
-host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+host_id = "00000000-0000-4000-8000-000000000001"
 connections = 0
 
 [worker.storage.pools.storage-1]
-nguid = "ce523a37-6d45-4c82-8c87-26be7a23ffe0"
+nguid = "00000000-0000-4000-8000-0000000000aa"
 "#;
     assert!(
         ClusterSpec::parse(zero_connections).is_err(),
