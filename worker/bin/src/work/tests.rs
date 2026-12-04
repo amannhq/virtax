@@ -1163,7 +1163,18 @@ impl Vmm for FakeVmm {
         }
         self.0.lock().unwrap().ran = true;
         self.ran_strictly();
-        self.to(machine::Phase::Running)
+        let resumed = self.to(machine::Phase::Running);
+        let lost = self
+            .0
+            .lock()
+            .unwrap()
+            .holding
+            .as_ref()
+            .is_some_and(|(machine, _)| machine.id.contains("resume-reply-lost"));
+        if lost {
+            return Err(Status::unavailable("the answer was lost on the way"));
+        }
+        resumed
     }
 
     async fn seen(&self, _: Request<vmm::SeenRequest>) -> Result<Response<vmm::Seen>, Status> {

@@ -132,3 +132,50 @@ async fn a_hibernation_of_a_machine_arriving_here_waits_until_it_is_no_longer_ar
     want(&bench.local, phase_of("runs-sleeps", Phase::Hibernated)).await;
     bench.end().await;
 }
+
+/// A resume whose answer is lost after the vmm resumed the guest leaves this
+/// worker unable to tell whether the guest runs: asked then, it does not say
+/// it does not run it, and promises nothing.
+#[tokio::test]
+async fn a_resume_whose_answer_is_lost_is_never_taken_for_a_guest_that_does_not_run() {
+    let bench = Bench::new().await;
+    let id = MachineId::from("runs-resume-reply-lost");
+    bench.create("runs-resume-reply-lost", "10.64.0.3").await;
+    want(
+        &bench.local,
+        phase_of("runs-resume-reply-lost", Phase::Running),
+    )
+    .await;
+    for phase in [Phase::Paused] {
+        want(
+            &bench.local,
+            Want::Want {
+                machine: "runs-resume-reply-lost".into(),
+                phase,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of("runs-resume-reply-lost", phase)).await;
+    }
+    runs_here::gone(&bench.runs, &id);
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "runs-resume-reply-lost".into(),
+            phase: Phase::Running,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let answer = runs_here::answer(&bench.runs, &id, None, false);
+    assert_ne!(
+        answer,
+        Answer::DoesNot,
+        "a guest that may run is never said not to run"
+    );
+    assert!(
+        !runs_here::promised(&bench.runs, &id),
+        "and nothing is promised"
+    );
+    bench.end().await;
+}

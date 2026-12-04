@@ -200,6 +200,15 @@ pub fn started(runs: &Runs, id: &MachineId, ran: bool) {
     }
 }
 
+/// `id`'s resume did not say how it ended: whether its guest runs here now
+/// is not known, unless it is known to have run already.
+pub fn unsure(runs: &Runs, id: &MachineId) {
+    let mut here = lock(runs);
+    if here.guests.get(id) != Some(&Guest::Ran) {
+        here.guests.insert(id.clone(), Guest::Unknown);
+    }
+}
+
 /// A vmm found here holds `id` with its guest running, or paused.
 pub fn found(runs: &Runs, id: &MachineId, running: bool) {
     let guest = if running { Guest::Ran } else { Guest::Unknown };

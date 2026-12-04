@@ -5276,12 +5276,33 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let resuming = matches!(order, Steer::Resume);
         let ordered = self.order_now(order).await;
         if resuming {
-            let ran = ordered.is_ok()
-                && self
-                    .running
-                    .as_ref()
-                    .is_some_and(|running| running.phase == Phase::Running);
-            runs::started(&self.shared.runs, id, ran);
+            match &ordered {
+                Ok(()) => {
+                    let ran = self
+                        .running
+                        .as_ref()
+                        .is_some_and(|running| running.phase == Phase::Running);
+                    runs::started(&self.shared.runs, id, ran);
+                }
+                // The vmm may have resumed the guest and lost its answer: never
+                // taken as not run unless the vmm says it holds it paused.
+                Err(_) => {
+                    let paused = match self.running.as_mut() {
+                        Some(running) => matches!(
+                            holding(&mut running.orders).await,
+                            Ok(Holding::Machine(_, Phase::Paused | Phase::Stopped, ..))
+                        ),
+                        None => false,
+                    };
+                    match paused {
+                        true => runs::started(&self.shared.runs, id, false),
+                        false => {
+                            tracing::warn!(%id, "the machine's resume did not say how it ended, nor does its vmm: whether its guest runs here is not known");
+                            runs::unsure(&self.shared.runs, id);
+                        }
+                    }
+                }
+            }
         }
         ordered
     }
