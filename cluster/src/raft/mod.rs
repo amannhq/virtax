@@ -109,9 +109,19 @@ pub async fn start(
     keep: &Path,
     network: Network,
 ) -> Result<(Raft, Arc<Shared>), Unstarted> {
+    start_applying(name, keep, network, crate::APPLIES).await
+}
+
+/// `start`, for a build that applies `applies`.
+pub(crate) async fn start_applying(
+    name: &NodeName,
+    keep: &Path,
+    network: Network,
+    applies: crate::proto::Applies,
+) -> Result<(Raft, Arc<Shared>), Unstarted> {
     std::fs::create_dir_all(keep).map_err(Unstarted::Log)?;
     let mut log = Log::open(&keep.join("log")).map_err(Unstarted::Log)?;
-    let machine = Machine::open(&keep.join("state.sqlite"), &mut log)
+    let machine = Machine::open_applying(&keep.join("state.sqlite"), &mut log, applies)
         .await
         .map_err(Unstarted::State)?;
     let shared = machine.shared();

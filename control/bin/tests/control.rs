@@ -271,6 +271,28 @@ async fn networks_disks_and_machines_are_kept_by_the_cluster_and_refused_as_the_
             "{raise:?}"
         );
 
+        up.usage(UsageRequest {
+            from: "worker-8".to_owned(),
+            build: virtax_cluster::BUILD.to_owned(),
+            applies: Some(virtax_cluster::proto::Applies { from: 2, to: 3 }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let refused = cluster
+            .join(cluster::JoinRequest {
+                node: Some(Learner {
+                    kind: Some(learner::Kind::Worker(Worker {
+                        name: "worker-8".to_owned(),
+                        at: "127.0.0.8".to_owned(),
+                    })),
+                }),
+                applies: None,
+            })
+            .await
+            .expect_err("what a node said before it asked counts when the join does not say");
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused:?}");
+
         for held in [Some("its build cannot apply rules 3"), None] {
             up.usage(UsageRequest {
                 from: "worker-0".to_owned(),

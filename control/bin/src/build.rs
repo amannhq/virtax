@@ -46,13 +46,13 @@ pub async fn raise(api: Api, stop: CancellationToken) {
         if !api.cluster.is_leader() {
             continue;
         }
+        let state = api.state();
         let controls: Vec<String> = api
             .cluster
             .controls()
             .iter()
             .map(|control| control.name.to_string())
             .collect();
-        let state = api.state();
         let Some(to) = virtax_cluster::rules::raisable(&state, &controls) else {
             continue;
         };
