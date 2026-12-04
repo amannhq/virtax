@@ -69,6 +69,11 @@ pub enum Unstarted {
 /// How long a stopping node waits for its state to be kept.
 const STOPPING: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// When this control node, while it leads, raises the rules, and to which:
+/// its own watch as it says it to the other control nodes. Nothing while it
+/// does not lead or watches nothing.
+pub type RaiseDue = Arc<std::sync::Mutex<Option<(u32, std::time::SystemTime)>>>;
+
 pub struct Cluster {
     node: Node,
     common: Common,
@@ -81,6 +86,7 @@ pub struct Cluster {
     helds: Helds,
     said: Said,
     heard: Arc<heard::Heard>,
+    raise_due: RaiseDue,
     _raft_metrics: Option<raft::metrics::MetricsGuard>,
 }
 
@@ -116,6 +122,7 @@ impl Cluster {
             helds: Helds::default(),
             said: Said::default(),
             heard: Arc::default(),
+            raise_due: RaiseDue::default(),
             _raft_metrics: None,
         })
     }
@@ -155,12 +162,56 @@ impl Cluster {
             helds: Helds::default(),
             said: Said::default(),
             heard: Arc::default(),
+            raise_due: RaiseDue::default(),
             _raft_metrics: Some(raft_metrics),
         })
     }
 
     pub fn node(&self) -> &Node {
         &self.node
+    }
+
+    /// Says when this control node, as the leader, raises the rules to which:
+    /// what it answers another control node that asks.
+    pub fn say_raise_due(&self, due: Option<(u32, std::time::SystemTime)>) {
+        *self
+            .raise_due
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = due;
+    }
+
+    /// When the leader raises the rules, asked of the leader: (to, due) as it
+    /// watches, None when it watches nothing; an error when no leader can be
+    /// asked. This node answers itself when it leads.
+    pub async fn leader_raise_due(
+        &self,
+    ) -> Result<Option<(u32, std::time::SystemTime)>, tonic::Status> {
+        if self.is_leader() {
+            return Ok(*self
+                .raise_due
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+        let leader = self
+            .leader()
+            .ok_or_else(|| tonic::Status::unavailable("no control node leads"))?;
+        let channel = virtax_program::tcp_channel(leader.at.as_str(), ports::NODES)
+            .map_err(|error| tonic::Status::unavailable(format!("{error:#}")))?;
+        let mut nodes =
+            proto::nodes_client::NodesClient::with_interceptor(channel, self.proof.carry());
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            nodes.raise_due(proto::RaiseDueRequest {}),
+        )
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("the leader does not answer"))??
+        .into_inner();
+        Ok(answer.to.zip(answer.due_ns).map(|(to, ns)| {
+            (
+                to,
+                std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ns),
+            )
+        }))
     }
 
     pub fn common(&self) -> &Common {
@@ -321,6 +372,7 @@ impl Cluster {
                 Arc::clone(&self.said),
                 self.common.ranges.clone(),
                 Arc::clone(&self.repository),
+                Arc::clone(&self.raise_due),
             ))
             .max_decoding_message_size(LARGEST_MESSAGE)
             .max_encoding_message_size(LARGEST_MESSAGE),

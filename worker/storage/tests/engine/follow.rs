@@ -706,6 +706,23 @@ fn a_follower_behind_the_grants_reads_on_from_the_places_the_writer_named() {
 /// knows only its view stops short of where the pool is; the same follow
 /// carrying the places the writer holds, as a moving machine's worker tells
 /// them while the rounds run, reads on to there.
+/// Each place with a digest of all it holds, so that a place written since
+/// differs from the same place before: one the writer went on filling, one it
+/// wrote a checkpoint over, and one it gave back and took again.
+fn contents(place: &Place, places: &[(PoolName, u64)]) -> Vec<(PoolName, u64, u64)> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut held = vec![0; place.segment as usize];
+    places
+        .iter()
+        .map(|(on, at)| {
+            place.pool.read(*at, &mut held).expect("a place's bytes");
+            let mut digest = DefaultHasher::new();
+            held.hash(&mut digest);
+            (on.clone(), *at, digest.finish())
+        })
+        .collect()
+}
+
 #[test]
 fn a_follow_carrying_the_writers_places_keeps_up_with_a_writer_the_view_lags() {
     let place = Place::small();
@@ -723,7 +740,7 @@ fn a_follow_carrying_the_writers_places_keeps_up_with_a_writer_the_view_lags() {
     destination
         .follow(&volume, Some(pushed(&place, "v-0")))
         .expect("a follow on");
-    let known = held_by(&place, "worker-0", "v-0");
+    let before = contents(&place, &held_by(&place, "worker-0", "v-0"));
     for round in 0..12u64 {
         model.write(
             &disk,
@@ -732,20 +749,22 @@ fn a_follow_carrying_the_writers_places_keeps_up_with_a_writer_the_view_lags() {
         );
     }
     disk.flush().expect("a flush");
-    let through = pushed(&place, "v-0");
-    let held = held_by(&place, "worker-0", "v-0");
-    let granted: Vec<(PoolName, u64)> = held
-        .iter()
-        .filter(|place| !known.contains(place))
-        .cloned()
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release, after which nothing of the layer changes");
+    let through = released.tail.end;
+    let written: Vec<(PoolName, u64)> = contents(&place, &released.held)
+        .into_iter()
+        .filter(|now| !before.contains(now))
+        .map(|(on, at, _)| (on, at))
         .collect();
-    assert!(!granted.is_empty(), "the writer took new segments");
+    assert!(!written.is_empty(), "the writer wrote places since");
     let withheld: Vec<_> = {
         let mut state = place.record.state.lock().expect("record");
         let (withheld, kept): (Vec<_>, Vec<_>) = state
             .segments
             .drain(..)
-            .partition(|segment| granted.contains(&(segment.on.clone(), segment.at)));
+            .partition(|segment| written.contains(&(segment.on.clone(), segment.at)));
         state.segments = kept;
         withheld
     };
@@ -757,7 +776,7 @@ fn a_follow_carrying_the_writers_places_keeps_up_with_a_writer_the_view_lags() {
         "it stops where its view runs out: {plain:?} {through}"
     );
     let carried = destination
-        .follow_carrying(&volume, Some(through), &held)
+        .follow_carrying(&volume, Some(through), &released.held)
         .expect("a follow carrying the writer's places");
     assert!(
         carried.at >= through,
@@ -770,9 +789,6 @@ fn a_follow_carrying_the_writers_places_keeps_up_with_a_writer_the_view_lags() {
         .expect("record")
         .segments
         .extend(withheld);
-    let released = source
-        .release(&volume, Duration::from_secs(30))
-        .expect("a release");
     switched(&place, "v-0", "worker-0", "worker-1");
     let taken = destination
         .take_over(&volume, &released.tail)

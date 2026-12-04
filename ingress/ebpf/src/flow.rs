@@ -90,6 +90,8 @@ pub struct Flow {
     pub source: Point,
     pub destination: Point,
     pub service: u8,
+    /// The IP packet's length, its header included.
+    pub length: u16,
     start: usize,
 }
 
@@ -124,6 +126,7 @@ impl Flow {
                 port: ports.destination,
             },
             service: ip.service,
+            length: u16::from_be_bytes(ip.length),
             start,
         })
     }

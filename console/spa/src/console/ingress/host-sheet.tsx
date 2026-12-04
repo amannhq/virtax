@@ -164,7 +164,7 @@ export function HostSheet({ id }: { id: HostId }) {
           <div className="flex flex-col gap-s">
             {one.to === undefined && (
               <Callout tone="note" title="It points at nothing">
-                <p>Its machine was removed. Point it at another machine.</p>
+                <p>It points at no machine, so it answers as for a machine that does not answer. Point it at a machine.</p>
               </Callout>
             )}
             {one.to !== undefined && (

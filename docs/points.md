@@ -62,7 +62,9 @@ Waking machine mch_4e2d81f6a09c4b37d512
 
 A hibernated machine's memory is put in the pool, and the machine stops using a worker: no processors and no memory there. It stays the same machine, with its id, name, devices, disks and addresses. When it wakes, it carries on where it left off on whichever worker has room, which need not be the one it left.
 
-A machine is hibernated and woken only when you ask. Nothing wakes it by itself yet: not a connection arriving for it, and not a packet from another machine.
+A machine is hibernated only when you ask. It wakes when you ask, or when a connection arrives for one of its [hosts](reaching-machines.md#hosts) made with `--wakes`: the ingress node holds the connection, for ten seconds at most, has the cluster wake the machine, and passes the connection on as soon as it runs. Nothing else wakes it: not a public port, a gateway or a packet from another machine.
+
+With `--wait`, `hibernate` and `wake` answer only once the machine is there. A hibernation the worker cannot finish is called off, and the machine runs on.
 
 ## Moving a running machine
 
@@ -71,7 +73,7 @@ $ vx machine move mch_4e2d81f6a09c4b37d512 --to worker-3
 The machine mch_4e2d81f6a09c4b37d512 is moving.
 ```
 
-The machine keeps running while it moves. Its memory is copied to the new worker in rounds while it runs, and it is held still only for the last, short round. Its disks stay where they are, in the pool. Its connections go with it.
+The machine keeps running while it moves. Its memory is copied to the new worker in rounds while it runs, each round sending what it wrote during the one before. When what is left is small enough, the machine is held still for the switch: the last of its memory goes over, and it runs on the new worker. A switch aims to hold the machine still for 50 ms, unless the cluster is [set otherwise](cluster.md#moving-machines). Its disks stay where they are, in the pool. Its addresses and its connections go with it.
 
 The answer comes at once. While the move is under way, `vx machine get` shows both workers:
 
@@ -80,4 +82,13 @@ The answer comes at once. While the move is under way, `vx machine get` shows bo
  Moving to: worker-3
 ```
 
-Without `--to`, the cluster picks a worker with room. A move that cannot finish is called off: the machine stays where it was, running, and `vx cluster events` says why.
+With `--wait`, the command answers once the move is done:
+
+```text
+$ vx machine move mch_4e2d81f6a09c4b37d512 --wait
+The machine mch_4e2d81f6a09c4b37d512 is on worker-2.
+```
+
+Without `--to`, the cluster picks a worker with room. `--held-still-at-most` is the longest the machine may be held still, such as `--held-still-at-most 100ms`; one second unless the cluster is set otherwise. A machine that writes faster than its memory can be sent is slowed down while the rounds catch up. A switch that would hold it still longer than its most, rounds that do not catch up even so, or a worker that cannot take the machine, call the move off: the machine stays where it was, running, `vx machine get` says why on a `Called off` line, and `vx cluster events` shows it. You can ask again.
+
+A worker set to move machines through the pool (`move_way = "pool"` in [its settings](cluster.md#a-workers-settings)) sends no rounds: it holds the machine still while its memory is handed over through the pool.

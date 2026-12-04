@@ -2401,12 +2401,18 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             &self.shared.node(),
         );
         if ticked && let Some(network) = &self.shared.parts.network {
-            let drops = network
+            let counted = network
                 .lock()
                 .expect("the network is not poisoned")
                 .drops_since();
-            if !drops.is_empty() {
-                tracing::info!(drops = %said_drops(&drops), "the packet programs dropped packets since the last look");
+            if !counted.dropped.is_empty() {
+                tracing::info!(drops = %said_drops(&counted.dropped), "the packet programs dropped packets since the last look");
+            }
+            if !counted.carried_back.is_empty() {
+                tracing::info!(
+                    answers = %said_drops(&counted.carried_back),
+                    "answers carried back through the ingress node instead of leaving from this worker since the last look, none dropped"
+                );
             }
         }
         self.shared.sweep_left_over();

@@ -35,10 +35,10 @@ describe("a point that can never become ready", () => {
   });
 });
 
-describe("a host whose machine was removed", () => {
+describe("a host that points at nothing", () => {
   const host = { id: "hst_1", hostname: "demo.acme.dev", mode: "http", dns: { by: "owner", addresses: [] }, resolves: true, ready: true, made: "2026-12-02T05:00:00Z" } as Host;
 
-  test("points at nothing, and says why", () => {
-    expect(pointsAt(host)).toBe("Nothing: its machine was removed");
+  test("says it answers as for a machine that does not answer", () => {
+    expect(pointsAt(host)).toBe("Nothing: it answers as for a machine that does not answer");
   });
 });

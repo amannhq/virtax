@@ -128,6 +128,7 @@ impl Cluster for Answers {
                         applies: None,
                     },
                 ],
+                due: None,
             }),
         }))
     }

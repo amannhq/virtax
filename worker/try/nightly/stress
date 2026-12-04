@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""The nightly's stress stage: about an hour of machines made, started, stopped, hibernated, woken, forked and
+removed against staging, every operation checked for its result and timed.
+
+Five parts, one after the other, each a share of the budget:
+  churn      (20%)  machines made, started, stopped, started again and removed, over and over, four at a time
+  density    (20%)  NIGHTLY_STRESS_DENSITY (20) small machines at once on each worker, every one answering,
+                    then all removed; again while the part lasts
+  fork       (15%)  a machine captured, NIGHTLY_STRESS_FORKS (3) machines made from the point, each holding the
+                    marker the machine had in memory, then removed; again while the part lasts
+  hibernate  (15%)  six machines hibernated and woken over and over, each with its marker and its counter going on
+  mix        (30%)  all of these at random, four at a time, from a fixed seed (NIGHTLY_STRESS_SEED, printed)
+
+Every machine runs a small loop that keeps a marker and a counter in its memory (/dev/shm); a machine is judged by
+them: a new one says a marker, a woken or forked one says the marker it had, and its counter goes on.
+
+Every operation is one line of DIR/operations.tsv (time, part, operation, machine, ok, seconds, answer); a failed
+one is kept in DIR/failures.json with its machine's id, the answer it got and the time.
+
+Figures: operations, operations_failed, machines_at_once, create_seconds_p50, create_seconds_p99,
+start_seconds_p99, wake_seconds_p99, and more (stop, hibernate, capture, fork, remove).
+
+    stress --out DIR --budget SECONDS --run RUN
+    stress --cleanup --run RUN
+NIGHTLY_IMAGE (docker.io/library/alpine:3.21), NIGHTLY_STRESS_MEMORY (512M).
+"""
+
+import concurrent.futures
+import json
+import os
+import random
+import sys
+import threading
+import time
+from collections import defaultdict
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly  # noqa: E402
+
+IMAGE = os.environ.get("NIGHTLY_IMAGE", "docker.io/library/alpine:3.21")
+MEMORY = os.environ.get("NIGHTLY_STRESS_MEMORY", "512M")
+DENSITY = int(os.environ.get("NIGHTLY_STRESS_DENSITY", "20"))
+FORKS = int(os.environ.get("NIGHTLY_STRESS_FORKS", "3"))
+SEED = int(os.environ.get("NIGHTLY_STRESS_SEED", "20261204"))
+PARALLEL = 6
+WAIT = 300
+LOOP = ('trap "exit 0" TERM; [ -s /dev/shm/mark ] || head -c 8 /dev/urandom | od -An -tx1 | tr -d " \\n" > /dev/shm/mark; '
+        'i=0; while :; do i=$((i + 1)); echo $i > /dev/shm/count; sleep 1; done')
+SHARES = [("churn", 0.20), ("density", 0.20), ("fork", 0.15), ("hibernate", 0.15), ("mix", 0.30)]
+
+
+class Machine:
+    def __init__(self, ident, disk, name):
+        self.id, self.disk, self.name = ident, disk, name
+        self.mark = None
+        self.up = False
+
+
+class Stress:
+    def __init__(self, stage):
+        self.stage = stage
+        self.lock = threading.Lock()
+        self.count = 0
+        self.failed = []
+        self.times = defaultdict(list)
+        self.network = None
+        self.base = None
+        self.serial = 0
+        self.at_once = 0
+        self.part = "setup"
+        self.live = 0
+        stage.write("operations.tsv", "time\tpart\toperation\tmachine\tok\tseconds\tanswer\n")
+
+    # Operations: each one checked, timed and recorded.
+    def record(self, op, machine, ok, seconds, answer):
+        text = answer if isinstance(answer, str) else json.dumps(answer)
+        line = f"{nightly.now()}\t{self.part}\t{op}\t{machine or '-'}\t{'ok' if ok else 'FAILED'}\t{seconds:.2f}\t" \
+               f"{' '.join(text.split())[:150 if ok else 600]}\n"
+        with self.lock:
+            self.count += 1
+            if ok:
+                self.times[op].append(seconds)
+            else:
+                self.failed.append({"time": nightly.now(), "part": self.part, "operation": op,
+                                    "machine": machine, "answer": " ".join(text.split())[:1000],
+                                    "seconds": round(seconds, 2)})
+            if self.stage.out and self.stage.logged < nightly.LOG_LIMIT:
+                with open(self.stage.out / "operations.tsv", "a") as ops:
+                    ops.write(line)
+                self.stage.logged += len(line)
+        if not ok:
+            self.stage.say(f"FAILED {op} {machine or ''}: {' '.join(text.split())[:300]}")
+
+    def op(self, op, machine, *args, timeout=WAIT, want_id=False):
+        ok, answer, seconds = self.stage.vx(*args, timeout=timeout)
+        ident = None
+        if ok and want_id:
+            ident = answer.get("id") if isinstance(answer, dict) else None
+            if not ident:
+                ok, answer = False, f"the answer names no id: {answer}"
+        self.record(op, machine, ok, seconds, answer)
+        return ok, (ident if want_id else answer)
+
+    def said(self, machine, what, patience=30):
+        """What MACHINE's loop keeps in /dev/shm/WHAT, asked again for up to PATIENCE seconds; '' when nothing."""
+        until = time.monotonic() + patience
+        while True:
+            ok, out, _, _ = self.stage.vx_out("machine", "exec", "--no-terminal", "--timeout", "15s", machine.id,
+                                              "--", "cat", f"/dev/shm/{what}", timeout=60)
+            if ok and out.strip():
+                return out.strip()
+            if time.monotonic() > until:
+                return ""
+            time.sleep(1)
+
+    def judge(self, op, machine, began, problem):
+        self.record(op, machine.id, problem is None, time.monotonic() - began, problem or "as it should be")
+        return problem is None
+
+    def name(self, what):
+        with self.lock:
+            self.serial += 1
+            return f"nightly-{what}-{self.serial}"
+
+    # Machines.
+    def make(self, what, on=None):
+        name = self.name(what)
+        ok, disk = self.op("disk-copy", None, "disk", "copy", self.base, "--name", f"{name}-boot",
+                           "--label", self.stage.label, want_id=True)
+        if not ok:
+            return None
+        self.stage.keep("disk", disk)
+        if not self.op("disk-wait", disk, "disk", "wait", disk)[0]:
+            self.drop_disk(disk)
+            return None
+        args = ["machine", "create", disk, "--name", name, "--label", self.stage.label, "--memory", MEMORY,
+                "--net", f"eth0={self.network}", "--wait"]
+        if on:
+            args += ["--on", on]
+        ok, ident = self.op("create", None, *args, "--", "sh", "-c", LOOP, want_id=True)
+        if not ok:
+            self.drop_disk(disk)
+            return None
+        self.stage.keep("machine", ident)
+        machine = Machine(ident, disk, name)
+        self.running(machine, True)
+        began = time.monotonic()
+        machine.mark = self.said(machine, "mark")
+        if not self.judge("check-new", machine, began, None if machine.mark else "it says no marker"):
+            self.drop(machine)
+            return None
+        return machine
+
+    def running(self, machine, up):
+        with self.lock:
+            if machine.up != up:
+                machine.up = up
+                self.live += 1 if up else -1
+                self.at_once = max(self.at_once, self.live)
+
+    def drop_disk(self, disk):
+        began = time.monotonic()
+        until = began + 90
+        while True:
+            ok, said, _ = self.stage.vx("disk", "remove", disk, timeout=60, as_json=False)
+            if ok or time.monotonic() > until:
+                break
+            time.sleep(3)
+        self.record("disk-remove", disk, ok, time.monotonic() - began, said)
+        if ok:
+            self.stage.forget("disk", disk)
+
+    def drop(self, machine):
+        """Stops (at once) and removes MACHINE and its boot disk."""
+        self.stage.vx("machine", "stop", machine.id, "--force", "--wait", timeout=WAIT, as_json=False)
+        self.running(machine, False)
+        ok, _ = self.op("remove", machine.id, "machine", "remove", machine.id)
+        if ok:
+            self.stage.forget("machine", machine.id)
+            self.drop_disk(machine.disk)
+
+    def stop(self, machine):
+        ok = self.op("stop", machine.id, "machine", "stop", machine.id, "--grace", "5s", "--wait")[0]
+        if ok:
+            self.running(machine, False)
+        return ok
+
+    def start(self, machine):
+        if not self.op("start", machine.id, "machine", "start", machine.id, "--wait")[0]:
+            return False
+        self.running(machine, True)
+        began = time.monotonic()
+        machine.mark = self.said(machine, "mark")
+        return self.judge("check-start", machine, began, None if machine.mark else "it says no marker after a start")
+
+    def hibernate_and_wake(self, machine):
+        before = self.said(machine, "count", patience=10)
+        if not self.op("hibernate", machine.id, "machine", "hibernate", machine.id, "--wait")[0]:
+            return False
+        self.running(machine, False)
+        if not self.op("wake", machine.id, "machine", "wake", machine.id, "--wait")[0]:
+            return False
+        self.running(machine, True)
+        began = time.monotonic()
+        mark = self.said(machine, "mark")
+        time.sleep(2)
+        after = self.said(machine, "count", patience=10)
+        problem = None
+        if mark != machine.mark:
+            problem = f"its marker is {mark or 'gone'} after the wake, {machine.mark} before"
+        elif not (before.isdigit() and after.isdigit() and int(after) > int(before)):
+            problem = f"its counter does not go on: {before or '?'} before, {after or '?'} after"
+        return self.judge("check-wake", machine, began, problem)
+
+    def capture(self, machine):
+        """A point of MACHINE, ready, and its frozen boot disk: (point, disk) or None."""
+        ok, point = self.op("capture", machine.id, "machine", "capture", machine.id, "--name",
+                            self.name("point"), "--label", self.stage.label, want_id=True)
+        if not ok:
+            return None
+        self.stage.keep("point", point)
+        if not self.op("point-wait", point, "point", "wait", point)[0]:
+            return None
+        ok, got = self.op("point-get", point, "point", "get", point)
+        frozen = None
+        if ok and isinstance(got, dict):
+            frozen = next((d.get("disk") for d in got.get("disks") or [] if d.get("name") == "boot"), None)
+        if not frozen:
+            self.record("point-boot", point, False, 0, f"the point names no boot disk: {got}")
+            return None
+        return point, frozen
+
+    def fork(self, point, frozen, source):
+        name = self.name("fork")
+        ok, disk = self.op("disk-copy", point, "disk", "copy", frozen, "--name", f"{name}-boot",
+                           "--label", self.stage.label, want_id=True)
+        if not ok:
+            return None
+        self.stage.keep("disk", disk)
+        if not self.op("disk-wait", disk, "disk", "wait", disk)[0]:
+            self.drop_disk(disk)
+            return None
+        ok, ident = self.op("fork", point, "machine", "create", disk, "--point", point, "--name", name,
+                            "--label", self.stage.label, "--net", f"eth0={self.network}", "--wait", want_id=True)
+        if not ok:
+            self.drop_disk(disk)
+            return None
+        self.stage.keep("machine", ident)
+        machine = Machine(ident, disk, name)
+        self.running(machine, True)
+        began = time.monotonic()
+        machine.mark = self.said(machine, "mark")
+        problem = None if machine.mark == source.mark else \
+            f"it says the marker {machine.mark or 'none'}, its point's machine {source.mark}"
+        self.judge("check-fork", machine, began, problem)
+        return machine
+
+    def drop_point(self, point):
+        ok, _ = self.op("point-remove", point, "point", "remove", point)
+        if ok:
+            self.stage.forget("point", point)
+
+    # The parts.
+    def churn(self, end):
+        def one():
+            while time.monotonic() < end:
+                machine = self.make("churn")
+                if not machine:
+                    time.sleep(5)
+                    continue
+                if self.stop(machine) and self.start(machine):
+                    self.stop(machine)
+                self.drop(machine)
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            list(pool.map(lambda _: one(), range(4)))
+
+    def density(self, end):
+        rounds = 0
+        while rounds == 0 or time.monotonic() < end:
+            rounds += 1
+            wanted = [worker for worker in nightly.WORKERS for _ in range(DENSITY)]
+            with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
+                machines = [m for m in pool.map(lambda on: self.make("density", on), wanted) if m]
+            time.sleep(20)
+            try:
+                listed = self.stage.listed("machine", "--label", self.stage.label, "--phase", "running")
+                together = len(listed)
+            except nightly.Failed as error:
+                self.stage.say(str(error))
+                together = len(machines)
+            with self.lock:
+                self.at_once = max(self.at_once, together)
+            self.stage.say(f"density round {rounds}: {together} machines of the run running at once, "
+                           f"{len(machines)} of {len(wanted)} made")
+
+            def answers(machine):
+                began = time.monotonic()
+                mark = self.said(machine, "mark", patience=20)
+                self.judge("check-dense", machine, began,
+                           None if mark == machine.mark else f"it says {mark or 'nothing'}, it said {machine.mark}")
+            with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
+                list(pool.map(answers, machines))
+                list(pool.map(self.drop, machines))
+            if time.monotonic() + 240 > end:
+                break
+        return rounds
+
+    def forks(self, end):
+        source = self.make("fork-source")
+        if not source:
+            return 0
+        rounds = 0
+        while time.monotonic() < end:
+            rounds += 1
+            taken = self.capture(source)
+            if not taken:
+                time.sleep(5)
+                continue
+            point, frozen = taken
+            with concurrent.futures.ThreadPoolExecutor(FORKS) as pool:
+                made = [m for m in pool.map(lambda _: self.fork(point, frozen, source), range(FORKS)) if m]
+                list(pool.map(self.drop, made))
+            self.drop_point(point)
+        self.drop(source)
+        return rounds
+
+    def hibernation(self, end):
+        with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
+            machines = [m for m in pool.map(lambda _: self.make("hibernate"), range(6)) if m]
+        rounds = 0
+        while machines and time.monotonic() < end:
+            rounds += 1
+            with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
+                list(pool.map(self.hibernate_and_wake, machines))
+        with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
+            list(pool.map(self.drop, machines))
+        return rounds
+
+    def mix(self, end):
+        pool_lock = threading.Lock()
+        idle = []
+        points = []
+        done = defaultdict(int)
+
+        def take(rng):
+            with pool_lock:
+                if not idle:
+                    return None
+                return idle.pop(rng.randrange(len(idle)))
+
+        def give(machine):
+            with pool_lock:
+                idle.append(machine)
+
+        def one(n):
+            rng = random.Random(SEED * 100 + n)
+            while time.monotonic() < end:
+                with pool_lock:
+                    size = len(idle)
+                choice = rng.choices(["make", "restart", "hibernate", "fork", "remove"], [3, 3, 3, 2, 2])[0]
+                if size < 3 or (choice == "make" and size < 12):
+                    machine = self.make("mix")
+                    if machine:
+                        give(machine)
+                    else:
+                        time.sleep(5)
+                    done["make"] += 1
+                    continue
+                machine = take(rng)
+                if not machine:
+                    time.sleep(1)
+                    continue
+                done[choice] += 1
+                if choice == "restart":
+                    ok = self.stop(machine) and self.start(machine)
+                elif choice == "hibernate":
+                    ok = self.hibernate_and_wake(machine)
+                elif choice == "fork":
+                    taken = self.capture(machine)
+                    ok = bool(taken)
+                    if taken:
+                        with pool_lock:
+                            points.append(taken[0])
+                        forked = self.fork(taken[0], taken[1], machine)
+                        if forked:
+                            give(forked)
+                else:
+                    self.drop(machine)
+                    continue
+                if ok:
+                    give(machine)
+                else:
+                    self.drop(machine)
+
+        self.stage.say(f"mix: seed {SEED}")
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            list(pool.map(one, range(4)))
+        with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
+            list(pool.map(self.drop, idle))
+        for point in points:
+            self.drop_point(point)
+        return dict(done)
+
+
+def body(stage):
+    stress = Stress(stage)
+    stage.say(f"stress: seed {SEED}, image {IMAGE}, machines of {MEMORY}, density {DENSITY} a worker, "
+              f"{stage.left():.0f} s of work")
+    ok, network, _ = stage.vx("network", "create", "--name", f"nightly-{stage.run}-stress", "--label", stage.label)
+    if not ok or not isinstance(network, dict) or not network.get("id"):
+        raise nightly.Failed(f"its network is not made: {network}")
+    stage.keep("network", network["id"])
+    stress.network = network["id"]
+    ok, base, _ = stage.vx("disk", "from-image", IMAGE, "--name", f"nightly-{stage.run}-image", "--label", stage.label)
+    if not ok or not isinstance(base, dict) or not base.get("id"):
+        raise nightly.Failed(f"the image disk is not made: {base}")
+    stage.keep("disk", base["id"])
+    stress.base = base["id"]
+    ok, said, _ = stage.vx("disk", "wait", stress.base, timeout=600, as_json=False)
+    if not ok:
+        raise nightly.Failed(f"the image disk is not ready: {said}")
+
+    work = stage.left()
+    ends = []
+    at = time.monotonic()
+    for part, share in SHARES:
+        at += work * share
+        ends.append((part, at))
+    rounds = {}
+    for part, end in ends:
+        if stage.left() < 60:
+            stage.say(f"{part}: no time left for it")
+            rounds[part] = 0
+            continue
+        stress.part = part
+        began = time.monotonic()
+        stage.say(f"{part}: begins, until {end - began:.0f} s from now")
+        if part == "churn":
+            stress.churn(end)
+            rounds[part] = len(stress.times.get("create", []))
+        elif part == "density":
+            rounds[part] = stress.density(end)
+        elif part == "fork":
+            rounds[part] = stress.forks(end)
+        elif part == "hibernate":
+            rounds[part] = stress.hibernation(end)
+        else:
+            rounds[part] = stress.mix(end)
+        stage.say(f"{part}: ends after {time.monotonic() - began:.0f} s: {rounds[part]}")
+    stress.part = "cleanup"
+
+    times = stress.times
+    stage.figure("operations", stress.count, "operations", "higher")
+    stage.figure("operations_failed", len(stress.failed), "operations", "lower")
+    stage.figure("machines_at_once", stress.at_once, "machines", "higher")
+    for name, op, share in [("create_seconds_p50", "create", 0.5), ("create_seconds_p99", "create", 0.99),
+                            ("start_seconds_p99", "start", 0.99), ("wake_seconds_p99", "wake", 0.99),
+                            ("start_seconds_p50", "start", 0.5), ("wake_seconds_p50", "wake", 0.5),
+                            ("stop_seconds_p99", "stop", 0.99), ("hibernate_seconds_p99", "hibernate", 0.99),
+                            ("capture_seconds_p99", "capture", 0.99), ("point_wait_seconds_p99", "point-wait", 0.99),
+                            ("fork_seconds_p99", "fork", 0.99), ("remove_seconds_p99", "remove", 0.99),
+                            ("disk_copy_seconds_p99", "disk-copy", 0.99)]:
+        stage.figure(name, nightly.percentile(times.get(op, []), share), "s", "lower")
+    stage.write("failures.json", json.dumps(stress.failed, indent=2) + "\n")
+    stage.check("every operation succeeded", not stress.failed,
+                f"{len(stress.failed)} of {stress.count} failed" + (
+                    ": " + "; ".join(f"{f['operation']} {f['machine'] or ''} at {f['time']}: {f['answer'][:160]}"
+                                     for f in stress.failed[:5]) if stress.failed else ""))
+    stage.check("every part ran", all(rounds.get(part) for part, _ in SHARES),
+                ", ".join(f"{part} {rounds.get(part)}" for part, _ in SHARES))
+    wanted = DENSITY * len(nightly.WORKERS)
+    stage.check("density reached", stress.at_once >= wanted, f"{stress.at_once} machines at once, {wanted} wanted")
+    stage.notes.append(f"{stress.count} operations, {len(stress.failed)} failed, seed {SEED}; at most "
+                       f"{stress.at_once} machines of the run at once; create p50 "
+                       f"{nightly.percentile(times.get('create', []), 0.5) or 0:.1f} s.")
+    return {"seed": SEED, "parts": rounds}
+
+
+if __name__ == "__main__":
+    nightly.main("stress", 300, body)

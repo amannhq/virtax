@@ -44,6 +44,10 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
     let proof = NodeProof::new(common.node_key.as_ref());
     let kek = common.kek.clone();
     let addresses = common.addresses.clone();
+    let answered_from: Vec<String> = common
+        .answered_from_worker()
+        .map(|block| block.as_str().to_owned())
+        .collect();
 
     let stop = virtax_program::stop_on_signals()?;
     let (cluster, learned) = match flags.state {
@@ -65,7 +69,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         .collect::<Result<Vec<_>, _>>()?;
     let _carried = match cards.is_empty() {
         false => Some(public::serve(
-            public::settings(&this, addresses.as_str(), cards)?,
+            public::settings(&this, addresses.as_str(), cards, &answered_from)?,
             own.name.clone(),
             ingress.dns.as_ref().map(|dns| dns.address),
             learned.clone(),

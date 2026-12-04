@@ -1,5 +1,5 @@
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -17,6 +17,10 @@ pub struct Settings {
     pub pins: PathBuf,
     pub outside: Option<Outside>,
     pub edges: Vec<Edge>,
+    /// The blocks of this node's own ranges whose answers leave from the
+    /// worker: a worker sends answers out under no other public address, and
+    /// an ingress node asks it to only for public ports in them.
+    pub answered_from: Vec<Block>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,6 +212,22 @@ impl Block {
     }
 }
 
+impl Block {
+    /// The IPv4 block `block` writes, or none for an IPv6 one, which the
+    /// packet programs do not carry.
+    pub fn v4(block: &str) -> Result<Option<Self>, Error> {
+        let unreadable = || Error::Block(block.to_owned());
+        let (address, _) = block.split_once('/').ok_or_else(unreadable)?;
+        match address
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| unreadable())?
+        {
+            std::net::IpAddr::V4(_) => block.parse().map(Some),
+            std::net::IpAddr::V6(_) => Ok(None),
+        }
+    }
+}
+
 impl FromStr for Block {
     type Err = Error;
 
@@ -315,6 +335,9 @@ pub struct Flow {
 pub struct PublicFlow {
     pub flow: Flow,
     pub ingress: Ipv4Addr,
+    /// The public port the flow's answers leave under from the worker; none
+    /// when they go back through the ingress node.
+    pub answers: Option<SocketAddrV4>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

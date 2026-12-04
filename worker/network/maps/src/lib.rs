@@ -2,6 +2,12 @@
 
 pub const GENEVE_PORT: u16 = 6082;
 
+/// The largest IP packet a machine sends and a wrapped packet carries, on
+/// every node: the underlay's 1,500 bytes less the wrapping. Workers and
+/// ingress nodes judge by it whether a packet fits an option, so they must
+/// all use this one value.
+pub const MTU: u16 = 1450;
+
 pub const PIN_DIRECTORY: &str = "/sys/fs/bpf/virtax-net";
 
 pub type Address = [u8; 4];
@@ -27,6 +33,26 @@ pub mod option {
     pub const INGRESS: u8 = 1;
     /// The option's data, in four-byte words.
     pub const WORDS: u8 = 1;
+    /// The Geneve option an ingress node adds, alone, to what arrives at a
+    /// public port whose range's answers leave from the workers: the public
+    /// port's address and port, which the worker sends the answers out under.
+    /// A worker that does not know it ignores it (it reads an option only
+    /// when it is the one of [`INGRESS`] alone).
+    pub const PUBLIC: u8 = 2;
+    /// The public option's data, in four-byte words: address, port, two
+    /// bytes of padding.
+    pub const PUBLIC_WORDS: u8 = 2;
+    /// The bytes the public option adds to a wrapped packet: its header and
+    /// its data.
+    pub const PUBLIC_BYTES: u16 = 4 + 4 * PUBLIC_WORDS as u16;
+
+    /// Whether an IP packet of `length` bytes fits a network of `mtu`
+    /// wrapped with the public option. The ingress node adds the option only
+    /// to a packet that fits; a worker takes a packet that fits and comes
+    /// without it as from a port whose answers do not leave from the worker.
+    pub const fn public_fits(length: u16, mtu: u16) -> bool {
+        length as u32 + PUBLIC_BYTES as u32 <= mtu as u32
+    }
 }
 
 pub mod place {
@@ -106,6 +132,15 @@ pub const MOST_BLOCKS: usize = 16;
 pub struct Block {
     pub address: Address,
     pub mask: Address,
+}
+
+/// Blocks of addresses: the first `count` of `blocks`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blocks {
+    pub count: u8,
+    pub _pad: [u8; 3],
+    pub blocks: [Block; MOST_BLOCKS],
 }
 
 #[repr(C)]
@@ -198,6 +233,15 @@ pub mod names {
     pub const CONFIG: &str = "VIRTAX_CONFIG";
     pub const TRACE: &str = "VIRTAX_TRACE";
     pub const DROPS: &str = "VIRTAX_DROPS";
+    /// On an ingress node: the public ports whose answers leave from the
+    /// workers.
+    pub const FROM_WORKER: &str = "VIRTAX_FROM_WORKER";
+    /// On a worker: for each caller of a public port whose answers leave
+    /// from the workers, the public address and port its answers leave under.
+    pub const ANSWERS: &str = "VIRTAX_ANSWERS";
+    /// On a worker: the blocks of the ranges of its own configuration whose
+    /// answers leave from the workers; no answer leaves under another.
+    pub const ANSWERED_FROM: &str = "VIRTAX_ANSWERED_FROM";
 }
 
 pub mod most {
@@ -228,6 +272,17 @@ pub mod reason {
     pub const BLOCKED: u32 = 14;
     pub const REWRITING: u32 = 15;
     pub const NOT_LEFT_HERE: u32 = 16;
+    /// Not a drop: a public option naming an address outside this worker's
+    /// own from-worker ranges, or from no ingress node of the cluster, was
+    /// ignored, and the answers go back through the ingress node.
+    pub const ANSWER_NOT_OURS: u32 = 17;
+    /// Not a drop: a machine's answer that was to leave from the worker
+    /// found no resolved route out of its card, and went back through the
+    /// ingress node.
+    pub const ANSWER_NO_ROUTE: u32 = 18;
+    /// The reasons that count packets carried back through the ingress node
+    /// rather than dropped.
+    pub const CARRIED_BACK: [u32; 2] = [ANSWER_NOT_OURS, ANSWER_NO_ROUTE];
     /// The slots the worker's programs count their drops under, by program.
     pub const AT_THE_MACHINE: u32 = 29;
     pub const FROM_OTHER_HOSTS: u32 = 30;
@@ -255,6 +310,8 @@ pub mod reason {
             BLOCKED => "blocked",
             REWRITING => "rewriting",
             NOT_LEFT_HERE => "not-left-here",
+            ANSWER_NOT_OURS => "public-port-not-ours",
+            ANSWER_NO_ROUTE => "no-route-out-of-the-worker",
             AT_THE_MACHINE => "at-the-machine",
             FROM_OTHER_HOSTS => "from-other-hosts",
             FROM_THIS_HOST => "from-this-host",
@@ -278,7 +335,8 @@ pub struct Trace {
 #[cfg(feature = "user")]
 mod user {
     use super::{
-        Back, Config, Egress, FlowKey, Host, Left, Net, PortKey, Public, Tap, Through, Trace,
+        Back, Blocks, Config, Egress, FlowKey, Host, Left, Net, PortKey, Public, Tap, Through,
+        Trace,
     };
 
     macro_rules! pod {
@@ -289,6 +347,7 @@ mod user {
     }
 
     pod!(
-        Net, Tap, Host, PortKey, FlowKey, Through, Left, Public, Back, Egress, Config, Trace
+        Net, Tap, Host, PortKey, FlowKey, Through, Left, Public, Back, Egress, Config, Trace,
+        Blocks
     );
 }

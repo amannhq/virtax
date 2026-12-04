@@ -157,6 +157,15 @@ fn build_common_table(
             ),
         );
     }
+    if let Some(raise_after) = spec.cluster.raise_after {
+        common.insert(
+            "raise_after".to_owned(),
+            toml::Value::Integer(
+                i64::try_from(raise_after)
+                    .context("cluster.raise_after exceeds TOML integer range")?,
+            ),
+        );
+    }
     if let Some(left_behind) = spec.cluster.left_behind {
         common.insert(
             "left_behind".to_owned(),
@@ -164,6 +173,15 @@ fn build_common_table(
                 i64::try_from(left_behind)
                     .context("cluster.left_behind exceeds TOML integer range")?,
             ),
+        );
+    }
+    if let Some(move_still) = spec.cluster.move_still {
+        common.insert("move_still".to_owned(), toml::Value::Float(move_still));
+    }
+    if let Some(move_still_at_most) = spec.cluster.move_still_at_most {
+        common.insert(
+            "move_still_at_most".to_owned(),
+            toml::Value::Float(move_still_at_most),
         );
     }
     if !spec.cluster.host_services.is_empty() {

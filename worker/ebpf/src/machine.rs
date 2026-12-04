@@ -2,6 +2,7 @@ use aya_ebpf::bindings::TC_ACT_REDIRECT;
 use aya_ebpf::programs::TcContext;
 use virtax_network_maps::{Address, Config, Hardware, Trace, hardware, protocol, reason, wrapped};
 
+use crate::answer::{self, NotSent};
 use crate::decision::{Decision, Reason};
 use crate::egress::{self, Leaving};
 use crate::packet::{self, ARP, End, Frame, IPV4, Packet, same};
@@ -43,7 +44,7 @@ pub fn at_the_machine(mut ctx: TcContext, config: &Config) -> i32 {
             );
             return action;
         }
-        route(frame, &packet, config, tap.address, ethernet.source)
+        route(&ctx, frame, &packet, config, tap.address, ethernet.source)
     } else {
         Decision::Drop(Reason::Short)
     };
@@ -58,6 +59,7 @@ fn asks_settings(packet: &Packet) -> bool {
 }
 
 fn route(
+    ctx: &TcContext,
     frame: Frame,
     packet: &Packet,
     config: &Config,
@@ -71,6 +73,17 @@ fn route(
     maps::seen(source);
     let flow = packet.flow(End::Source);
     if let Some(ingress) = flow.as_ref().and_then(maps::through) {
+        if maps::answers_leave_here()
+            && let Some(flow) = &flow
+            && let Some(public) = maps::answer(flow)
+        {
+            let service = packet.ip.service;
+            match answer::send(ctx, config, flow, service, packet.transport_at(), public) {
+                Ok(ifindex) => return Decision::Redirect { ifindex },
+                Err(NotSent::Spoilt) => return Decision::Drop(Reason::Rewriting),
+                Err(NotSent::Untouched) => maps::dropped(reason::ANSWER_NO_ROUTE),
+            }
+        }
         return Decision::Wrap {
             remote: ingress,
             wrapped: wrapped::PUBLIC,

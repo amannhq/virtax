@@ -8,7 +8,7 @@ Everything a caller does through the API is a change to the state. A create, a s
 
 The leader sends each agreed change to every other node. Workers and ingress nodes learn the state this way but never vote. Workers also report what happens to them: a machine that started, a machine whose command ended, a disk that finished being made. Those reports are changes too, and go through the leader like any other.
 
-An answer from the API means the change has been agreed. It does not mean the work is done. When you start a machine, the answer comes once the cluster has agreed that the machine is wanted running and has picked its worker. The machine's phase turns to `running` when the worker says so. Until then `vx machine get` shows `Phase: stopped → running`, and `vx cluster events` shows each change as it happens.
+An answer from the API means the change has been agreed. It does not mean the work is done. When you start a machine, the answer comes once the cluster has agreed that the machine is wanted running and has picked its worker. The machine's phase turns to `running` when the worker says so. Until then `vx machine get` shows `Phase: stopped → running`, and `vx cluster events` shows each change as it happens. `--wait` makes a command wait until the work is done.
 
 ## What happens when you make a machine
 
@@ -27,6 +27,8 @@ An `efi` machine boots through firmware from whatever system its boot disk holds
 A machine's disks and the memory of its points are kept in the pool, a set of shared volumes that every worker reaches. A disk is a chain of layers. Reading looks down the chain from the top, and writing goes to the top layer only. Copying a disk or taking a point adds a layer on top and copies nothing.
 
 A worker keeps what its machines write on its own disk first and pushes it to the pool in the background. A machine's flush is answered as soon as the storage server has the write. A worker that is told to stop pushes everything first. Only a worker that loses power without warning loses what it had not pushed yet.
+
+A machine's running memory is on its worker. A worker can be set to put the coldest of it in a file on its own disk, and bring it back when it is touched, so that it can give its machines more memory than it has: see [Putting memory away](cluster.md#putting-memory-away-the-swap-file).
 
 Because everything lives in the pool, a machine is not bound to its worker. A machine started from a point, a machine that wakes, and a machine that moves can each go to any worker.
 

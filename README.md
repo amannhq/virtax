@@ -2,7 +2,7 @@
 
 virtax runs virtual machines on a cluster of your own servers. Each machine is a KVM virtual machine with its own kernel. It can start from an OCI image, much like a container, or boot a whole system through firmware. You make machines and everything around them through one API, with the `vx` command line, the web console or the TypeScript SDK.
 
-A machine's disks and memory live in a storage pool that every server in the cluster reaches. So a machine is not tied to the server it runs on. You can take a point of a running machine, its memory and disks at one instant, and start new machines from it on any server. You can hibernate a machine and wake it elsewhere, or move it to another server while it runs.
+A machine's disks and memory live in a storage pool that every server in the cluster reaches. So a machine is not tied to the server it runs on. You can take a point of a running machine, its memory and disks at one instant, and start new machines from it on any server. You can hibernate a machine and wake it elsewhere, or move it to another server while it runs, holding it still for about 50 ms.
 
 virtax is a few programs that you run on your servers, and shared block storage for the pool, such as NVMe over TCP volumes that every server reaches. It needs no container runtime, no database and no load balancer of its own.
 
@@ -18,6 +18,8 @@ virtax is a few programs that you run on your servers, and shared block storage 
 
 **`vx`** is the command line. Every command maps to one operation of the API.
 
+**`virtax-install`** sets up a cluster on your servers over SSH from one file that describes it, and upgrades it one node at a time.
+
 **The SDKs** are a TypeScript library (`@virtax/sdk`) and a Rust crate (`virtax-sdk`), for programs that make and manage machines.
 
 ## What you make
@@ -32,10 +34,11 @@ A **point** is a machine at one instant: its memory, its processors and its devi
 
 ## An example
 
-You sign in once. `vx login` shows a code, and you approve it in the console:
+Install `vx`, and sign in once. `vx login` shows a code, and you approve it in the console:
 
 ```text
-$ vx login --api api.example.com
+$ curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh
+$ vx login --api https://api.example.com
 ```
 
 Make a network, and a disk from an image. The command answers at once, and the disk is ready when the image has been fetched and turned into a block device:
@@ -68,7 +71,7 @@ $ vx machine create dsk_0b9f37c2e15a4d6b9e70 --name web-1 --cpus 2 --memory 2G \
 Processors: 2 of at most 2
     Memory: 2 GiB of at most 2 GiB
    Devices: boot  block  dsk_0b9f37c2e15a4d6b9e70
-            eth0  net  net_7c1e5a90b2d44f0e8a31  10.232.0.2  out: everything
+            eth0  net  net_7c1e5a90b2d44f0e8a31  10.64.0.2  out: everything
    Command: httpd -f -p 8080
  Variables: PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ```
@@ -125,10 +128,11 @@ $ vx machine create dsk_e7b2c4198a3f4d60b5c9 --point pnt_a83c0e6d27f14b59c6e2 --
 | `virtax-ingress` | every ingress node | `ingress/` |
 | `virtax-init` | inside every oci machine, on virtax's own kernel | `guest/` |
 | `vx` | your computer | `cli/` |
+| `virtax-install` | your computer | `installer/` |
 | `@virtax/sdk` | your programs | `sdk/typescript/` |
 | `virtax-sdk` | your Rust programs | `sdk/rust/` |
 
-Every node runs Linux on x86-64, and workers need KVM. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
+Every node runs Linux on x86-64, and workers need KVM and a kernel the release has virtax's host module for. [Installing](docs/installing.md) says how to set up a cluster from a release. To build everything from this repository on Ubuntu 24.04, run `./setup` once to install what the build needs, then `./check`, which builds every program and runs its tests.
 
 ## More
 
@@ -142,3 +146,5 @@ The pages in [docs](docs/) explain each part in more detail:
 - [Reaching machines from the outside](docs/reaching-machines.md)
 - [The cluster](docs/cluster.md)
 - [vx and the SDK](docs/vx-and-sdk.md)
+- [Installing](docs/installing.md)
+- [Monitoring](docs/monitoring.md)

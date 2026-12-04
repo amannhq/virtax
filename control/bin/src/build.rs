@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::proto::{Built, Noted, RaiseRules, change::Change};
@@ -34,18 +35,71 @@ pub async fn tell(api: Api, stop: CancellationToken) {
     }
 }
 
+/// How often the leader looks whether the rules can be raised.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// Since when every node has been able to apply rules `to` without a break,
+/// as this control node has watched it while it led: in memory only, so that
+/// a leader that starts again, or another control node that becomes the
+/// leader, starts the time again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watched {
+    pub to: u32,
+    pub since: Instant,
+    pub wall: SystemTime,
+}
+
+#[derive(Debug, Default)]
+pub struct Watch(Mutex<Option<Watched>>);
+
+impl Watch {
+    /// When the raise to `to` is due, when this node leads and watches it.
+    pub fn due(&self, to: u32, after: Duration) -> Option<SystemTime> {
+        let watched = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        watched
+            .filter(|watched| watched.to == to)
+            .map(|watched| watched.wall + after)
+    }
+}
+
+/// One look of the leader: what it watches from now on, and whether to raise
+/// now. `to` is the newest rules every node can apply when newer than the
+/// agreed ones. The time starts again when this node does not lead, when no
+/// newer rules can be applied by all (a node said it applies less, or one
+/// that cannot joined), and when the rules all can apply change.
+pub fn looked(
+    watched: Option<Watched>,
+    leading: bool,
+    to: Option<u32>,
+    now: Instant,
+    wall: SystemTime,
+    after: Duration,
+) -> (Option<Watched>, bool) {
+    let (true, Some(to)) = (leading, to) else {
+        return (None, false);
+    };
+    let watched = match watched {
+        Some(watched) if watched.to == to => watched,
+        _ => Watched {
+            to,
+            since: now,
+            wall,
+        },
+    };
+    (Some(watched), now.duration_since(watched.since) >= after)
+}
+
 /// The leader raises the cluster's rules, by itself, to the newest rules
-/// every control node and every member can apply, once they are newer than
-/// the agreed ones.
+/// every control node and every member can apply, once all of them have been
+/// able to apply them without a break for the configuration's `raise_after`.
 pub async fn raise(api: Api, stop: CancellationToken) {
+    let after = Duration::from_secs(api.cluster.common().raise_after.0);
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
-            () = tokio::time::sleep(EVERY) => {}
+            () = tokio::time::sleep(LOOK_EVERY) => {}
         }
-        if !api.cluster.is_leader() {
-            continue;
-        }
+        let leading = api.cluster.is_leader();
         let state = api.state();
         let controls: Vec<String> = api
             .cluster
@@ -53,7 +107,38 @@ pub async fn raise(api: Api, stop: CancellationToken) {
             .iter()
             .map(|control| control.name.to_string())
             .collect();
-        let Some(to) = virtax_cluster::rules::raisable(&state, &controls) else {
+        let to = leading
+            .then(|| virtax_cluster::rules::raisable(&state, &controls))
+            .flatten();
+        let now = {
+            let mut watched = api.raise.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = *watched;
+            let (next, now) = looked(
+                before,
+                leading,
+                to,
+                Instant::now(),
+                SystemTime::now(),
+                after,
+            );
+            if let Some(next) = next
+                && before.is_none_or(|before| before.since != next.since)
+            {
+                tracing::info!(
+                    to = next.to,
+                    after_s = after.as_secs(),
+                    "every node can apply newer rules: the leader raises them once that has lasted"
+                );
+            }
+            if before.is_some() && next.is_none() {
+                tracing::info!("the time before a raise of the rules starts again");
+            }
+            *watched = next;
+            api.cluster
+                .say_raise_due(next.map(|next| (next.to, next.wall + after)));
+            now
+        };
+        let Some(to) = to.filter(|_| now) else {
             continue;
         };
         let agreed = virtax_cluster::rules_of(&state);
@@ -66,3 +151,7 @@ pub async fn raise(api: Api, stop: CancellationToken) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "build_tests.rs"]
+mod tests;

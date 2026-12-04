@@ -18,6 +18,7 @@ const hearing = new Set<Heard>();
 const kept: Event[] = [];
 let following = false;
 let last: Event["at"] | undefined;
+const reconnects = new Set<() => void>();
 
 
 export function follow(): void {
@@ -33,7 +34,10 @@ export function follow(): void {
         for (const heard of hearing) heard(event);
       },
       end: () => {
-        setTimeout(open, 2000);
+        setTimeout(() => {
+          open();
+          for (const then of reconnects) then();
+        }, 2000);
       },
     });
   };
@@ -44,15 +48,25 @@ export function happened(): readonly Event[] {
   return kept;
 }
 
+export function hear(heard: Heard): () => void {
+  hearing.add(heard);
+  return () => {
+    hearing.delete(heard);
+  };
+}
+
+export function whenReconnected(then: () => void): () => void {
+  reconnects.add(then);
+  return () => {
+    reconnects.delete(then);
+  };
+}
+
 export function useHeard(heard: Heard): void {
   const latest = useRef(heard);
   latest.current = heard;
   useEffect(() => {
-    const one: Heard = (event) => latest.current(event);
-    hearing.add(one);
-    return () => {
-      hearing.delete(one);
-    };
+    return hear((event) => latest.current(event));
   }, []);
 }
 

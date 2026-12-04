@@ -58,8 +58,13 @@
 # NET_IMAGE (nicolaka/netshoot, pinned), NET_RANGE (public), NET_OUTSIDE (109.94.97.83), NET_OUTSIDE_SSH (ctl-0),
 # NET_INGRESS (virtax-ingress-0), NET_INGRESS_SSH (ctl-0), NET_INGRESS_LOG (/var/tmp/virtax-ingress/node/ingress.log),
 # NET_HOST_ID, NET_HOST, NET_HOST_CERTIFICATE, NET_DNS_SERVER (109.94.97.83), NET_DNS_NAMES (ns1.staging.virtax.dev),
-# NET_DNS_OUTSIDE_RATE (250: outside names asked from inside, at most this many a second, under what the workers'
-# own firewall lets a host send to a name server), NET_SECONDS (10), NET_UDP_RATE (100M), NET_BULK_REPLY (200M), NET_RETRANS (0.001), NET_FLOOR (0.1), NET_KEEP=1,
+# NET_DNS_RATE, else NET_DNS_OUTSIDE_RATE (250: outside names asked from inside, at most this many a second, under
+# what the workers' own firewall lets a host send to a name server; 0: unpaced), NET_SECONDS (10), NET_UDP_RATE (100M),
+# NET_BULK_REPLY (200M), NET_RETRANS (0.001), NET_FLOOR (0.1), NET_KEEP=1,
+# NET_OUTSIDE_RETRANS (judge; figure: an outside path's retransmits are said, not judged against the baseline),
+# NET_RESOLVE_TIMES (25: how often a new host's name must resolve in a row before it is measured),
+# NET_FILE_BYTES (268435456: the size of each file sent each way), NET_LABEL (virtax.test=net-paths: the label of
+# everything it makes), NET_PASSES (2; 1: only the pass at home on NET_A),
 # JUDGE_SSH ("worker-0=ubuntu@10.0.0.1 ...").
 set -uo pipefail
 
@@ -82,7 +87,10 @@ bulk_reply=${NET_BULK_REPLY:-200M}
 retrans_floor=${NET_RETRANS:-0.001}
 floor=${NET_FLOOR:-0.1}
 iperf=${NET_IPERF3:-}
-big=268435456
+label=${NET_LABEL:-virtax.test=net-paths}
+passes=${NET_PASSES:-2}
+dns_rate=${NET_DNS_RATE:-${NET_DNS_OUTSIDE_RATE:-250}}
+big=${NET_FILE_BYTES:-268435456}
 probe_file=$here/net-paths.py
 probe=$(cat "$probe_file")
 if [ "${1:-}" = --sweep ]; then
@@ -172,11 +180,11 @@ made() { echo "$1 $2" >>"$state/made"; }
 make_machine() {
     local name=$1 on=$2 net=$3 disk answer
     shift 3
-    disk=$(json disk copy --name "$name-disk" --label virtax.test=net-paths "$base" | jq -r '.id // empty')
+    disk=$(json disk copy --name "$name-disk" --label "$label" "$base" | jq -r '.id // empty')
     [ -n "$disk" ] || { say "$name: no copy of the image disk"; return 1; }
     made disk "$disk"
     "$vx" disk wait "$disk" >/dev/null || { say "$name: its disk is not ready"; return 1; }
-    answer=$(json machine create --name "$name" --label virtax.test=net-paths --on "$on" --cpus 2 --memory 2G \
+    answer=$(json machine create --name "$name" --label "$label" --on "$on" --cpus 2 --memory 2G \
         --net "eth0=$net" "$@" --command sh --command=-c \
         --command 'iperf3 -s -D -p 5201; iperf3 -s -D -p 5202; python3 -c "$0" serve; exec sleep infinity' --command "$probe" \
         "$disk" 2>&1)
@@ -292,8 +300,12 @@ reply_check() {
 judge() {
     local path=$1 notes=$2 class=$3 worker=$4
     python3 -I - "$path" "$notes" "$class" "$worker" "$ingress" "$retrans_floor" "${NET_REPLY_FLOOR_MBS:-5}" "${NET_REPLY_RETRANS:-0.01}" "$(cat "$state/baseline.retrans" 2>/dev/null)" "${NET_INSIDE_REPLY_MBS:-100}" <<'PY' >>"$state/results"
+import os
 import sys
 path, notes, klass, worker, ingress, floor, reply_floor, reply_retrans, baseline, inside_floor = sys.argv[1:11]
+# NET_OUTSIDE_RETRANS=figure: an outside path's retransmits against the baseline are said, not judged (the baseline
+# crosses the same internet link minutes earlier and swings by itself).
+judged = os.environ.get("NET_OUTSIDE_RETRANS", "judge") != "figure"
 floor, reply_floor, reply_retrans = float(floor), float(reply_floor), float(reply_retrans)
 said = {"bulk": [], "fail": []}
 for line in open(notes):
@@ -320,7 +332,7 @@ if said.get("best"):
     parts.append(f"retrans {worst * 100:.3f}% (iperf3 senders, many flows)" + (f"; baseline {base * 100:.3f}%" if base is not None and klass == "outside" else ""))
     if klass == "baseline":
         print(worst, file=open(notes.rsplit("/", 1)[0] + "/baseline.retrans", "w"))
-    elif klass == "outside" and base is not None and worst > 2 * base and worst > floor:
+    elif klass == "outside" and base is not None and worst > 2 * base and worst > floor and judged:
         why.append(f"{worst * 100:.3f}% retransmitted by many flows, over twice the baseline's {base * 100:.3f}%")
     print(f"BULK {path} {worker} {klass} {min(bf, br) / 1e6:.0f}", file=open(notes + ".bulk", "w"))
 if said.get("guest"):
@@ -384,6 +396,13 @@ for f in said.get("reach", []):
     parts.append("reach " + " ".join(f))
     if f[-1] != "none":
         why.append("a packet crossed between the networks: " + " ".join(f))
+for f in said.get("callers", []):
+    kind, seen, want = (f + ["-", "-", "-"])[:3]
+    parts.append(f"the machine sees the caller over {kind} as {seen} (the caller is {want})")
+    if seen in ("none", "-") or want in ("none", "-") or seen != want:
+        why.append(f"over {kind} the machine sees the caller as {seen}, not as {want}")
+for f in said.get("resolves", []):
+    parts.append(f"resolves reliably {f[0]} s after it was made")
 for f in said.get("skip", []):
     parts.append("SKIPPED " + " ".join(f))
 for f in said.get("fail", []):
@@ -393,14 +412,24 @@ print(f"{path} | machine on {worker} | ingress {ingress} | " + " | ".join(parts)
 PY
 }
 
-# The workers' and the ingress node's drop lines in the windows of the paths, after each pass's line.
+# The workers' and the ingress node's drop lines in the windows of the paths, after each pass's line: read only from
+# where each log stood when the run began (log_marks), at most 64 MiB of each, never a whole log.
+worker_log_of() { echo "config=\$(systemctl show -p ExecStart virtax-worker-$1.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); log=\$(dirname \"\$config\")/worker.log"; }
+log_marks() {
+    local w
+    for w in "$a" "$b"; do
+        echo "$w $(on_host "$w" "$(worker_log_of "$w"); sudo -n stat -c %s \"\$log\"" 2>/dev/null || echo 0)"
+    done >"$state/log_marks"
+    echo "ingress $(on_host "$ingress_ssh" "sudo -n stat -c %s $(printf '%q' "$ingress_log")" 2>/dev/null || echo 0)" >>"$state/log_marks"
+}
+mark_of() { awk -v n="$1" '$1 == n { print $2 + 0 }' "$state/log_marks" 2>/dev/null | head -n 1; }
 drops() {
     local w
     for w in "$a" "$b"; do
-        on_host "$w" "config=\$(systemctl show -p ExecStart virtax-worker-$w.service | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2); [ -n \"\$config\" ] && sudo -n grep -a 'dropped packets since the last look' \"\$(dirname \"\$config\")/worker.log\"" 2>/dev/null |
+        on_host "$w" "$(worker_log_of "$w"); [ -n \"\$config\" ] && sudo -n tail -c +$(($(mark_of "$w") + 1)) \"\$log\" | head -c 67108864 | grep -a 'dropped packets since the last look'" 2>/dev/null |
             sed -E 's/\x1b\[[0-9;]*m//g' | awk -v w="$w" '{ print w, $0 }'
     done >"$state/drops.txt"
-    on_host "$ingress_ssh" "sudo -n grep -a 'dropped packets since the last look' $(printf '%q' "$ingress_log")" 2>/dev/null |
+    on_host "$ingress_ssh" "sudo -n tail -c +$(($(mark_of ingress) + 1)) $(printf '%q' "$ingress_log") | head -c 67108864 | grep -a 'dropped packets since the last look'" 2>/dev/null |
         sed -E 's/\x1b\[[0-9;]*m//g' | awk -v w="$ingress" '{ print w, $0 }' >>"$state/drops.txt"
     python3 -I - "$state/windows" "$state/drops.txt" <<'PY'
 import sys, re, datetime
@@ -447,11 +476,11 @@ on_host "$outside_ssh" "cat > $outside_dir/pids" <"$state/outside.pids"
     { say "this host cannot reach the outside servers at $outside:17200 (a firewall?): nothing is made"; exit 2; }
 say "outside servers on $outside_ssh ($outside_dir, iperf3 sha256 $(sha256sum "$iperf" | cut -c1-16)…): iperf3 17201, echo 17200/udp 17202, http 17203"
 
-net1=$(json network create --name np-net-1 --label virtax.test=net-paths | jq -r '.id // empty')
-net2=$(json network create --name np-net-2 --label virtax.test=net-paths | jq -r '.id // empty')
+net1=$(json network create --name np-net-1 --label "$label" | jq -r '.id // empty')
+net2=$(json network create --name np-net-2 --label "$label" | jq -r '.id // empty')
 [ -n "$net1" ] && made network "$net1"
 [ -n "$net2" ] && made network "$net2"
-base=$(json disk from-image "$image" --name np-image --label virtax.test=net-paths | jq -r '.id // empty')
+base=$(json disk from-image "$image" --name np-image --label "$label" | jq -r '.id // empty')
 [ -n "$base" ] && made disk "$base"
 [ -n "$net1" ] && [ -n "$net2" ] && [ -n "$base" ] && "$vx" disk wait "$base" >/dev/null || { say "the networks or the image disk are not made"; exit 1; }
 
@@ -469,7 +498,10 @@ ssh-keygen -q -t ed25519 -N '' -C net-paths -f "$state/key"
 scp -q -o BatchMode=yes "$state/key.pub" "$(ssh_to "$outside_ssh"):$state/key.pub"
 
 pass=0
-for home in "$a" "$b"; do
+log_marks
+homes=("$a" "$b")
+[ "$passes" != 1 ] || homes=("$a")
+for home in "${homes[@]}"; do
     pass=$((pass + 1))
     other=$([ "$home" = "$a" ] && echo "$b" || echo "$a")
     p=np$pass
@@ -487,17 +519,24 @@ for home in "$a" "$b"; do
     # public-port
     notes=$state/$p-public.notes
     start=$(began_at)
-    port_iperf=$(json port allocate "$range" tcp --name "$p-iperf" --label virtax.test=net-paths --to "$(id_of "$p-a"):eth0:5201")
+    port_iperf=$(json port allocate "$range" tcp --name "$p-iperf" --label "$label" --to "$(id_of "$p-a"):eth0:5201")
     port_iperf_id=$(jq -r '.id // empty' <<<"$port_iperf"); [ -n "$port_iperf_id" ] && made port "$port_iperf_id"
     pub=$(jq -r '.address // empty' <<<"$port_iperf"); pnum=$(jq -r '.port // empty' <<<"$port_iperf")
-    udp_id=$(json port allocate "$range" udp --name "$p-iperf-udp" --label virtax.test=net-paths --address "$pub" --port "$pnum" --to "$(id_of "$p-a"):eth0:5201" | jq -r '.id // empty')
+    udp_id=$(json port allocate "$range" udp --name "$p-iperf-udp" --label "$label" --address "$pub" --port "$pnum" --to "$(id_of "$p-a"):eth0:5201" | jq -r '.id // empty')
     [ -n "$udp_id" ] && made port "$udp_id"
-    allocate() { json port allocate "$range" "$1" --name "$2" --label virtax.test=net-paths --address "$pub" --to "$(id_of "$p-a"):eth0:$3"; }
+    allocate() { json port allocate "$range" "$1" --name "$2" --label "$label" --address "$pub" --to "$(id_of "$p-a"):eth0:$3"; }
     port_echo=$(allocate tcp "$p-echo" 7000); echo_id=$(jq -r '.id // empty' <<<"$port_echo"); [ -n "$echo_id" ] && made port "$echo_id"
     port_dgram=$(allocate udp "$p-dgram" 7001); dgram_id=$(jq -r '.id // empty' <<<"$port_dgram"); [ -n "$dgram_id" ] && made port "$dgram_id"
     port_http=$(allocate tcp "$p-http" 8080); http_id=$(jq -r '.id // empty' <<<"$port_http"); [ -n "$http_id" ] && made port "$http_id"
     if [ -n "$port_iperf_id" ] && [ -n "$echo_id" ] && [ -n "$dgram_id" ] && [ -n "$http_id" ]; then
         [ -n "$udp_id" ] || echo "skip udp: no UDP port $pnum beside the TCP one" >>"$notes"
+        # Through a public port the machine sees the caller's own address: the address its echo says, against the one
+        # the outside host's echo (no virtax between) says for this same host, over TCP and UDP.
+        for kind in tcp udp; do
+            want=$(probe_here peer "$outside" "$([ $kind = tcp ] && echo 17200 || echo 17202)" "$kind" | cut -d' ' -f1)
+            seen=$(probe_here peer "$pub" "$(jq -r .port <<<"$([ $kind = tcp ] && echo "$port_echo" || echo "$port_dgram")")" "$kind" | cut -d' ' -f1)
+            echo "callers $kind $seen $want" >>"$notes"
+        done
         measures here "$pub" "$pnum" "$(jq -r .port <<<"$port_echo")" "$(jq -r .port <<<"$port_dgram")" "$notes" "$p-a"
         reply_check here "$pub" "$pnum" "$notes" "$p-a"
         want_bytes=$(numfmt --from=iec "$bulk_reply")
@@ -514,17 +553,44 @@ for home in "$a" "$b"; do
     notes=$state/$p-host.notes
     start=$(began_at)
     host_id=""
+    host_made=$(date +%s.%N)
     if [ -n "${NET_HOST_ID:-}" ]; then
         NET_HOST=$(json host get "$NET_HOST_ID" | jq -r '.hostname // empty')
         "$vx" host route "$NET_HOST_ID" "$(id_of "$p-a"):8080" >/dev/null 2>&1 && host_id=$NET_HOST_ID
         echo "$NET_HOST_ID" >"$state/routed-host"
     elif [ -n "${NET_HOST:-}" ] && [ -n "${NET_HOST_CERTIFICATE:-}" ]; then
-        host_id=$(json host create "$NET_HOST" "$(id_of "$p-a"):8080" --name "$p-host" --label virtax.test=net-paths --certificate "$NET_HOST_CERTIFICATE" | jq -r '.id // empty')
+        host_id=$(json host create "$NET_HOST" "$(id_of "$p-a"):8080" --name "$p-host" --label "$label" --certificate "$NET_HOST_CERTIFICATE" | jq -r '.id // empty')
         [ -n "$host_id" ] && made host "$host_id"
     fi
     if [ -n "${NET_HOST_ID:-}" ] || [ -n "${NET_HOST_CERTIFICATE:-}" ]; then
         if [ -n "$host_id" ] && [ -n "${NET_HOST:-}" ]; then
             "$vx" host wait "$host_id" >/dev/null 2>&1
+            # A new host's name may not resolve for its first seconds (a resolver keeps a "no such name" it was
+            # given): it is measured only once it has resolved NET_RESOLVE_TIMES (25) times in a row, 0.2 s apart,
+            # and the time from making the host to the first of those is said ("resolves").
+            streak=0 streak_from=""
+            resolve_until=$(($(date +%s) + 180))
+            while [ "$streak" -lt "${NET_RESOLVE_TIMES:-25}" ] && [ "$(date +%s)" -lt "$resolve_until" ]; do
+                if getent ahostsv4 "$NET_HOST" >/dev/null 2>&1; then
+                    [ "$streak" -gt 0 ] || streak_from=$(date +%s.%N)
+                    streak=$((streak + 1))
+                else
+                    streak=0
+                fi
+                sleep 0.2
+            done
+            if [ "$streak" -ge "${NET_RESOLVE_TIMES:-25}" ]; then
+                echo "resolves $(awk -v a="$host_made" -v b="$streak_from" 'BEGIN { printf "%.1f", b - a }') times ${NET_RESOLVE_TIMES:-25}" >>"$notes"
+            else
+                echo "fail the host's name does not resolve ${NET_RESOLVE_TIMES:-25} times in a row within 180 s" >>"$notes"
+            fi
+            # Measured only once the host answers over HTTPS (its name and certificate reach the ingress node).
+            ready=""
+            for i in $(seq 60); do
+                [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "https://$NET_HOST/bytes/1")" = 200 ] && { ready=$i; break; }
+                sleep 1
+            done
+            [ -n "$ready" ] || echo "fail the host does not answer over HTTPS within 60 s of being ready" >>"$notes"
             before=$(tcp_of "$p-a")
             echo "files $(files "https://$NET_HOST")" >>"$notes"
             truncate -s 100G "$state/zeros"
@@ -553,7 +619,7 @@ for home in "$a" "$b"; do
     # gateway
     notes=$state/$p-gateway.notes
     start=$(began_at)
-    gw=$(json gateway create "$range" --name "$p-gateway" --label virtax.test=net-paths --to "$(id_of "$p-a")" --key "$state/key.pub")
+    gw=$(json gateway create "$range" --name "$p-gateway" --label "$label" --to "$(id_of "$p-a")" --key "$state/key.pub")
     gw_id=$(jq -r '.id // empty' <<<"$gw")
     if [ -n "$gw_id" ]; then
         made gateway "$gw_id"
@@ -594,7 +660,7 @@ for home in "$a" "$b"; do
     want=$(probe_here pattern "$big" | sha256sum | cut -c1-64)
     echo "files $(mbps "$(awk '{ print $1 * 8 }' <<<"$get_said")") $(mbps "$(awk '{ print $3 * 8 }' <<<"$put_said")") $([ "$(awk '{ print $2 }' <<<"$get_said")" = "$want" ] && [ "$(awk '{ print $2 }' <<<"$put_said")" = "$want" ] && echo ok || echo DIFFERS)" >>"$notes"
     resolver=$(inside "$p-a" awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)
-    for name in example.com github.com; do echo "dns outside:$name $(probe_in "$p-a" dns "$resolver" "$name" any 5 "${NET_DNS_OUTSIDE_RATE:-250}")" >>"$notes"; done
+    for name in example.com github.com; do echo "dns outside:$name $(probe_in "$p-a" dns "$resolver" "$name" any 5 "$dns_rate")" >>"$notes"; done
     window egress "$home" "$start"
     judge egress "$notes" inside "$home"; tail -n 1 "$state/results"
 

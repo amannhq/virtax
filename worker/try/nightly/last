@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""The nightly's last stage, the only one that restarts a node's program or drains a worker, and only a worker
+that holds no machine but the run's own (none labelled virtax.beside=yes, none of anyone else). When every worker
+holds such a machine it does nothing and says so.
+
+(a) A worker-only restart, as worker/try/restart-alone proves it: a machine of the run with a slow writer (a line
+    every 0.2 s, fsynced) on the chosen worker; that worker's PROGRAM is started again (systemctl restart
+    virtax-worker-NAME; its storage server and vmms run on) and the stage waits until it found the machine again.
+    Checked: the cluster's record of the machine's volume is the same before and after (worker/try/
+    restart-alone-records.py, read twice on ctl-0, read-only), every node alive and serving after, the writer's
+    longest gap under NIGHTLY_STALL_MS (3000).
+(b) A drain and undrain of that worker with three machines of the run on it, each with the slow writer as a light
+    load: every one moved live to the other worker by a switch, none through a point, none stopped or started again
+    (each writer's guest uptime goes on), and the worker undrained and seen serving at the end.
+Figures: restart_seconds, writes_stalled_ms (the writer's longest gap beyond its 0.2 s), drain_seconds,
+machines_moved, drain_failed (0 or 1), moves_through_a_point; also writer_longest_gap_ms and move_held_ms_max.
+It never touches a control or ingress node, nor the host module, and leaves the worker undrained.
+
+    last --out DIR --budget SECONDS --run RUN
+    last --cleanup --run RUN          (also undrains the worker a stopped run of RUN left drained, from its note on this host)
+"""
+
+import json
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly  # noqa: E402
+
+IMAGE = "docker.io/library/alpine:3.20"
+STATE_DB = "/var/tmp/virtax-control/ctl-0/control/state.sqlite"
+RECORDS = Path(__file__).resolve().parents[1] / "restart-alone-records.py"
+STALL_MS = 3000
+WRITER = ('f=/writer.log; i=$(tail -n 1 $f 2>/dev/null | cut -d" " -f1); i=${i:-0}; while :; do i=$((i + 1)); '
+          'echo "$i $(cut -d" " -f1 /proc/uptime) $(date +%s)" >>$f; sync $f 2>/dev/null || sync; sleep 0.2; done')
+DRAINED_FILE = Path("/tmp/virtax-nightly-last-drained")
+
+
+def vx_text(stage, *args, timeout=120):
+    """vx ARGS on ctl-0, its whole standard output (stage.vx cuts text short): (ok, text)."""
+    words = " ".join(shlex.quote(str(arg)) for arg in args)
+    status, out, err = nightly.ssh(nightly.CONTROL, f"source ~/virtax-env && exec {shlex.quote(stage.vx_path)} {words}",
+                                   timeout=timeout)
+    return status == 0, out if status == 0 else (out + err)[-600:]
+
+
+def records(volumes):
+    """The cluster's record of VOLUMES, read until two reads 3 s apart agree: (text, agreed)."""
+    script = RECORDS.read_text()
+    command = "python3 - " + " ".join(shlex.quote(v) for v in [STATE_DB, *volumes])
+    last = ""
+    for _ in range(8):
+        reads = []
+        for _ in range(2):
+            done = subprocess.run(nightly.SSH + [nightly.CONTROL, command], input=script, capture_output=True,
+                                  text=True, timeout=60)
+            reads.append("\n".join(done.stdout.splitlines()[1:]))
+            time.sleep(3)
+        last = reads[1]
+        if reads[0] and reads[0] == reads[1]:
+            return reads[0], True
+    return last, False
+
+
+def machines_on(stage, worker):
+    """The machines on WORKER or moving to it: [(id, name, ours)]."""
+    found = []
+    for machine in stage.listed("machine"):
+        if worker in (machine.get("on"), machine.get("moving")):
+            labels = machine.get("labels") or {}
+            ours = labels.get("virtax.test") == f"nightly-{stage.run}"
+            found.append((machine.get("id"), machine.get("name") or machine.get("id"), ours))
+    return found
+
+
+def member(stage, name):
+    ok, answer, _ = stage.vx("node", "list", timeout=60)
+    if not ok or not isinstance(answer, dict):
+        return {}
+    return next((m for m in answer.get("members", []) if m.get("name") == name), {})
+
+
+def all_serving(stage):
+    ok, answer, _ = stage.vx("node", "list", timeout=60)
+    if not ok or not isinstance(answer, dict):
+        return False, f"node list: {answer}"
+    bad = [f"{m.get('name')} {m.get('health')}/{m.get('membership')}" for m in answer.get("members", [])
+           if m.get("health") != "alive" or m.get("membership") != "serving"]
+    return not bad, ", ".join(bad) or "every member alive and serving"
+
+
+def make_machine(stage, name, base, network, worker):
+    ok, disk, _ = stage.vx("disk", "copy", "--name", f"{name}-boot", "--label", stage.label, base, timeout=120)
+    if not ok or not isinstance(disk, dict) or not disk.get("id"):
+        raise nightly.Failed(f"{name}'s disk is not made: {disk}")
+    stage.keep("disk", disk["id"])
+    stage.vx("disk", "wait", disk["id"], timeout=300, as_json=False)
+    ok, made, _ = stage.vx("machine", "create", "--name", name, "--label", stage.label, "--on", worker, "--cpus", "1",
+                           "--memory", "1G", "--net", f"eth0={network}", "--when-it-ends", "restart", "--command", "sh",
+                           "--command=-c", "--command", WRITER, disk["id"], timeout=180)
+    if not ok or not isinstance(made, dict) or not made.get("id"):
+        raise nightly.Failed(f"{name} is not made: {made}")
+    stage.keep("machine", made["id"])
+    until = time.monotonic() + 240
+    while time.monotonic() < until:
+        ok, got, _ = stage.vx("machine", "get", made["id"], timeout=60)
+        if ok and isinstance(got, dict) and got.get("phase") == "running" and got.get("on") == worker:
+            return made["id"], disk["id"]
+        time.sleep(3)
+    raise nightly.Failed(f"{name} does not run on {worker} within 240 s")
+
+
+def writer_lines(stage, machine):
+    """The writer's lines in MACHINE: [(counter, uptime_s, wall_s)] (busybox's date has no nanoseconds: gaps are
+    timed by the guest's uptime, windows chosen by the wall clock's second)."""
+    ok, text = vx_text(stage, "machine", "exec", "--no-terminal", "--timeout", "60s", machine, "--", "tail", "-n",
+                       "6000", "/writer.log", timeout=90)
+    lines = []
+    for line in text.splitlines() if ok else []:
+        words = line.split()
+        if len(words) == 3 and words[0].isdigit() and words[2].isdigit():
+            try:
+                lines.append((int(words[0]), float(words[1]), int(words[2])))
+            except ValueError:
+                pass
+    return lines
+
+
+def longest_gap_ms(lines, since_s, until_s):
+    stamps = [uptime for _, uptime, wall in lines if since_s <= wall <= until_s]
+    if len(stamps) < 2:
+        return None
+    return max(b - a for a, b in zip(stamps, stamps[1:])) * 1000.0
+
+
+def restart(stage, worker, machine, boot):
+    log = nightly.worker_log(worker)
+    if not log:
+        raise nightly.Failed(f"{worker}'s worker.log is not found from its unit")
+    # The record is read once the cluster has the volume open and held on the worker (the kept state follows
+    # what was applied within seconds), so that what the restart may change is all that can differ.
+    settled_by = time.monotonic() + 120
+    while True:
+        before, agreed = records([boot])
+        settled = agreed and all(
+            json.loads(line).get("open") == worker and json.loads(line).get("held") == worker
+            for line in before.splitlines() if line.strip())
+        if settled or time.monotonic() > settled_by:
+            break
+        time.sleep(5)
+    stage.check("the volume's record holds still before the restart, open and held on the worker", settled, before[:300])
+    offset = nightly.log_size(worker, log) or 0
+    began_s = int(time.time())
+    began = time.monotonic()
+    stage.say(f"restarting virtax-worker-{worker} (its storage server and vmms stay)")
+    status, _, err = nightly.ssh(worker, f"sudo -n systemctl restart virtax-worker-{worker}", timeout=120)
+    stage.check("the worker's program is started again", status == 0, err.strip()[:300])
+    found = None
+    while time.monotonic() - began < 300:
+        lines = [line for line in nightly.log_lines(worker, log, offset, "found a machine running") if machine in line]
+        if lines:
+            found = time.monotonic() - began
+            break
+        time.sleep(2)
+    stage.check("the worker found the machine again", found is not None,
+                f"in {found:.1f} s" if found is not None else "not within 300 s")
+    stage.figure("restart_seconds", found, "s", "lower")
+    time.sleep(20)
+    after, agreed = records([boot])
+    stage.check("the volume's record is the same after the restart", agreed and after == before,
+                "same" if after == before else f"before {before[:300]} after {after[:300]}")
+    serving, said = all_serving(stage)
+    stage.check("every node alive and serving after the restart", serving, said)
+    gap = longest_gap_ms(writer_lines(stage, machine), began_s - 10, int(time.time()) + 1)
+    stage.figure("writer_longest_gap_ms", gap, "ms", "lower")
+    if gap is None:
+        stage.check("the writer's gap over the restart is read", False, "no writer lines in the window")
+    else:
+        stage.figure("writes_stalled_ms", max(0.0, gap - 200.0), "ms", "lower")
+        stage.check("the writer does not stall over the restart", gap - 200.0 < STALL_MS,
+                    f"longest gap {gap:.0f} ms (stall limit {STALL_MS} ms)")
+
+
+def drain(stage, worker, other, ours):
+    log = nightly.worker_log(worker)
+    offset = nightly.log_size(worker, log) if log else None
+    uptimes = {m: (writer_lines(stage, m) or [(0, None, 0)])[-1][1] for m in ours}
+    began = time.monotonic()
+    ok, said, _ = stage.vx("node", "drain", worker, timeout=60, as_json=False)
+    if not ok:
+        stage.check("the drain is taken", False, said)
+        stage.figure("drain_failed", 1, "", "lower")
+        return
+    DRAINED_FILE.write_text(f"{stage.run} {worker}\n")
+    stopped, moved_at = set(), None
+    while time.monotonic() - began < min(600, max(120, stage.left() - 120)):
+        placed = {m.get("id"): m for m in stage.listed("machine") if m.get("id") in ours}
+        stopped |= {i for i, m in placed.items() if m.get("phase") not in ("running", None)}
+        if all(m.get("on") == other and not m.get("moving") and m.get("phase") == "running"
+               for m in placed.values()) and len(placed) == len(ours):
+            moved_at = time.monotonic() - began
+            break
+        time.sleep(2)
+    members = member(stage, worker)
+    stage.say(f"{worker} after the drain: {members.get('membership')}")
+    stage.figure("drain_seconds", moved_at, "s", "lower")
+    moved = sum(1 for m in stage.listed("machine") if m.get("id") in ours and m.get("on") == other)
+    stage.figure("machines_moved", moved, "", "higher")
+    switches = [line for line in (nightly.log_lines(worker, log, offset, "the move's switch, step by step")
+                                  if log and offset is not None else []) if any(m in line for m in ours)]
+    points = [line for line in (nightly.log_lines(worker, log, offset, "the move switches through a point")
+                                if log and offset is not None else []) if any(m in line for m in ours)]
+    held = [int(word.split("=", 1)[1]) for line in switches for word in line.split()
+            if word.startswith(("still_us=", "held_us=")) and word.split("=", 1)[1].isdigit()]
+    stage.figure("moves_through_a_point", len(points), "", "lower")
+    stage.figure("move_held_ms_max", max(held) / 1000.0 if held else None, "ms", "lower")
+    after = {m: (writer_lines(stage, m) or [(0, None, 0)])[-1][1] for m in ours}
+    unread = [m for m in ours if uptimes[m] is None or after[m] is None]
+    rebooted = [m for m in ours if m not in unread and after[m] < uptimes[m]]
+    failed = moved_at is None or moved != len(ours) or bool(stopped) or bool(points) or bool(rebooted) or bool(unread)
+    stage.figure("drain_failed", 1 if failed else 0, "", "lower")
+    stage.check("every machine of the run moved live off the drained worker", moved_at is not None and moved == len(ours),
+                f"{moved} of {len(ours)} on {other}" + (f" in {moved_at:.1f} s" if moved_at is not None else ", not all within the drain's time"))
+    stage.check("no move through a point", not points, f"{len(points)} through a point; {len(switches)} switches logged")
+    stage.check("no machine stopped or started again by the drain", not stopped and not rebooted and not unread,
+                f"stopped: {sorted(stopped)}; started again: {rebooted}; writer not read: {unread}"
+                if stopped or rebooted or unread else "none (each writer's guest uptime went on)")
+
+
+def undrain(stage, worker):
+    ok, said, _ = stage.vx("node", "undrain", worker, timeout=60, as_json=False)
+    serving = False
+    for _ in range(30):
+        if member(stage, worker).get("membership") == "serving":
+            serving = True
+            break
+        time.sleep(2)
+    if serving:
+        DRAINED_FILE.unlink(missing_ok=True)
+    stage.check("the worker is undrained and serving", serving, said if not ok else "serving")
+
+
+def body(stage):
+    workers = nightly.WORKERS
+    chosen = None
+    for worker in workers:
+        if all(ours for _, _, ours in machines_on(stage, worker)):
+            chosen = worker
+            break
+    if not chosen:
+        stage.check("skipped: every worker holds a machine beside the run", True,
+                    "; ".join(f"{w}: {', '.join(n for _, n, o in machines_on(stage, w) if not o)}" for w in workers))
+        stage.notes.append("Nothing was restarted or drained: every worker holds a machine that is not the run's.")
+        return None
+    other = next(w for w in workers if w != chosen)
+    stage.say(f"the chosen worker is {chosen}; the drain moves the run's machines to {other}")
+    ok, image, _ = stage.vx("disk", "from-image", IMAGE, "--name", "nightly-last-image", "--label", stage.label,
+                            timeout=300)
+    if not ok or not isinstance(image, dict) or not image.get("id"):
+        raise nightly.Failed(f"the image disk is not made: {image}")
+    stage.keep("disk", image["id"])
+    stage.vx("disk", "wait", image["id"], timeout=600, as_json=False)
+    ok, network, _ = stage.vx("network", "create", "--name", "nightly-last-net", "--label", stage.label, timeout=60)
+    if not ok or not isinstance(network, dict) or not network.get("id"):
+        raise nightly.Failed(f"the network is not made: {network}")
+    stage.keep("network", network["id"])
+    first, boot = make_machine(stage, "nightly-last-a", image["id"], network["id"], chosen)
+    if not all(o for _, _, o in machines_on(stage, chosen)):
+        stage.check("skipped: a machine beside the run came onto the worker", True, chosen)
+        return None
+    restart(stage, chosen, first, boot)
+    ours = [first]
+    for name in ("nightly-last-b", "nightly-last-c"):
+        machine, _ = make_machine(stage, name, image["id"], network["id"], chosen)
+        ours.append(machine)
+    if not all(o for _, _, o in machines_on(stage, chosen)):
+        stage.check("skipped: a machine beside the run came onto the worker before the drain", True, chosen)
+        return None
+    try:
+        drain(stage, chosen, other, ours)
+    finally:
+        undrain(stage, chosen)
+    stage.notes.append(f"Restarted {chosen}'s program under one machine of the run, then drained and undrained it "
+                       f"with {len(ours)} machines of the run on it.")
+    return None
+
+
+def cleanup_undrain():
+    """A stopped run of this RUN may have left its worker drained: undrain it (ctl-0's note says which)."""
+    run = sys.argv[sys.argv.index("--run") + 1] if "--run" in sys.argv else ""
+    words = DRAINED_FILE.read_text().split() if DRAINED_FILE.exists() else []
+    if len(words) != 2 or words[0] != run:
+        return
+    _, directory = nightly.staging_build()
+    vx = f"{directory}/vx" if directory else "/usr/local/bin/vx"
+    done = nightly.ssh(nightly.CONTROL, f"source ~/virtax-env && {shlex.quote(vx)} node undrain {shlex.quote(words[1])}",
+                       timeout=60)
+    if done[0] == 0:
+        DRAINED_FILE.unlink(missing_ok=True)
+    print(f"undrain of {words[1]}: {'done' if done[0] == 0 else done[2].strip()[:300]}")
+
+
+if __name__ == "__main__":
+    if "--cleanup" in sys.argv:
+        cleanup_undrain()
+    nightly.main("last", 240, body)

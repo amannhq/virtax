@@ -67,8 +67,14 @@ impl Outcome {
         }
     }
 
-    pub fn wrap(ctx: &TcContext, config: &Config, remote: Address, wrapped: u32) -> Self {
-        match wrap::wrap(ctx, config, remote, wrapped) {
+    pub fn wrap(
+        ctx: &TcContext,
+        config: &Config,
+        remote: Address,
+        wrapped: u32,
+        public: Option<virtax_network_maps::Back>,
+    ) -> Self {
+        match wrap::wrap(ctx, config, remote, wrapped, public) {
             Ok(()) => Self {
                 action: redirect(config.tunnel),
                 trace: Trace {
