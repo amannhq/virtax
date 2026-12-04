@@ -24,8 +24,12 @@ enum Guest {
     /// Its guest has run here since the machine came here.
     Ran,
     /// A vmm found here after this worker started again holds it paused:
-    /// whether its guest ran here is not known.
+    /// whether its guest ran here before is not known, and this worker has
+    /// not resumed it since.
     Unknown,
+    /// Its resume did not say how it ended, nor did its vmm: its guest may
+    /// run. Never promised, whoever asks.
+    MayRun,
 }
 
 /// The longest an answer waits for a start of the machine's guest that is
@@ -144,6 +148,7 @@ pub fn answer(runs: &Runs, id: &MachineId, at: Option<u64>, keep: bool) -> Answe
     match here.guests.get(id) {
         Some(Guest::Ran) => Answer::Runs,
         Some(Guest::Starting) => Answer::Starting,
+        Some(Guest::MayRun) => Answer::CannotTell,
         Some(Guest::Unknown) if !keep => Answer::CannotTell,
         Some(Guest::Unknown) | None => {
             let at = at.unwrap_or(0).max(here.seen);
@@ -224,7 +229,7 @@ pub fn ready(runs: &Runs) {
 pub fn unsure(runs: &Runs, id: &MachineId) {
     let mut here = lock(runs);
     if here.guests.get(id) != Some(&Guest::Ran) {
-        here.guests.insert(id.clone(), Guest::Unknown);
+        here.guests.insert(id.clone(), Guest::MayRun);
     }
 }
 
@@ -349,6 +354,15 @@ mod tests {
             "asked to keep from running it, it promises: it has not resumed it since"
         );
         assert!(promised(&runs, &id()));
+        let resumed = MachineId::from("resume-lost");
+        may_start(&runs, &resumed, true).unwrap();
+        unsure(&runs, &resumed);
+        assert_eq!(
+            answer(&runs, &resumed, Some(9), true),
+            Answer::CannotTell,
+            "a guest whose resume said nothing may run: never promised, even asked to keep"
+        );
+        assert!(!promised(&runs, &resumed));
         let other = MachineId::from("never-run");
         may_start(&runs, &other, true).unwrap();
         started(&runs, &other, false);

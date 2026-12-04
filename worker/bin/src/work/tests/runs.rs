@@ -173,6 +173,11 @@ async fn a_resume_whose_answer_is_lost_is_never_taken_for_a_guest_that_does_not_
         Answer::DoesNot,
         "a guest that may run is never said not to run"
     );
+    assert_ne!(
+        runs_here::answer(&bench.runs, &id, Some(1), true),
+        Answer::DoesNot,
+        "not even to an asker that brings it back on anything but that it runs"
+    );
     assert!(
         !runs_here::promised(&bench.runs, &id),
         "and nothing is promised"
