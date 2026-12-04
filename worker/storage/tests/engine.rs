@@ -4347,3 +4347,73 @@ fn a_keep_that_begins_while_the_layers_in_hand_are_told_asks_for_its_first_place
     assert!(events.iter().any(|event| event.starts_with("asked")));
     engine.stop();
 }
+
+#[test]
+fn a_layer_whole_in_the_pool_whose_whole_was_never_agreed_is_told_whole_again_when_it_is_opened_after_a_restart()
+ {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let mut model = Model::new(size);
+    open_on(&place, "worker-0");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    scribble(&mut model, &disk, 43, 200);
+    disk.flush().expect("a flush");
+    let told_before = place.record.told().len();
+    engine
+        .drop_volume(&VolumeName::from("v"))
+        .expect("the drop");
+    let live = place.record.told()[told_before..]
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen { live, .. } => Some(live.clone()),
+            _ => None,
+        })
+        .expect("the drop froze the live layer under a new one");
+    let frozen = AnyLayer::Disk(LayerName::from("v-0"));
+    let wholes = |place: &Place| {
+        place
+            .record
+            .told()
+            .iter()
+            .filter(|told| **told == Told::Whole(frozen.clone()))
+            .count()
+    };
+    assert_eq!(wholes(&place), 1, "the drop made the frozen layer whole");
+    engine.stop();
+    {
+        let mut state = place.record.state.lock().expect("record");
+        for segment in &mut state.segments {
+            if segment.layer() == Some(&frozen) {
+                segment.usage = Use::Held {
+                    by: NodeName::from("worker-0"),
+                    layer: frozen.clone(),
+                };
+            }
+        }
+    }
+    place
+        .record
+        .put("v", size, &["v-0"], Some(live.as_str()), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    let disk = engine
+        .warm(&VolumeName::from("v"))
+        .expect("warm after the restart");
+    model.check(&disk);
+    assert_eq!(
+        wholes(&place),
+        2,
+        "the layer is told whole again while its places are held"
+    );
+    let held = place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .filter(|segment| matches!(&segment.usage, Use::Held { layer, .. } if *layer == frozen))
+        .count();
+    assert_eq!(held, 0, "no place stays held for a whole layer");
+    engine.stop();
+}

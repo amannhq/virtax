@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::cluster::{
     AnyLayer, Asking, LayerName, LocalLayer, MemoryLayerName, PointId, PoolName, Segment, Told,
-    VolumeName,
+    Use, VolumeName,
 };
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
@@ -459,6 +459,9 @@ impl Engine {
                     "layer {name} is frozen in the volume's chain but still takes writes on this worker"
                 )));
             }
+            if layer.phase() == Phase::Whole {
+                self.tell_whole_unless_agreed(name, segments);
+            }
             return Ok(layer);
         }
         let any = AnyLayer::Disk(name.clone());
@@ -473,6 +476,7 @@ impl Engine {
             && let Some(layer) = self.whole_layer(name, &found, end)?
         {
             self.remember(&layer);
+            self.tell_whole_unless_agreed(name, segments);
             return Ok(layer);
         }
         found.refuse_overwritten(&any)?;
@@ -490,6 +494,27 @@ impl Engine {
             return Ok(layer);
         }
         Err(EngineError::NotWhole(any))
+    }
+
+    /// Tells that layer `name`, whole in the pool, is whole when this storage
+    /// server has not told it since it started and the cluster still has
+    /// places held for it: its whole was told before and never agreed (the
+    /// worker told stopped first), and nothing else lets go of those places.
+    fn tell_whole_unless_agreed(&self, name: &LayerName, segments: &[Segment]) {
+        if self.shared.told_whole(name) {
+            return;
+        }
+        let any = AnyLayer::Disk(name.clone());
+        let held: Vec<(&PoolName, u64)> = segments
+            .iter()
+            .filter(|segment| matches!(&segment.usage, Use::Held { layer, .. } if *layer == any))
+            .map(|segment| (&segment.on, segment.at))
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        tracing::warn!(layer = %name, ?held, "a layer whole in the pool still has places held for it: it is told whole again");
+        self.shared.tell(Told::Whole(any));
     }
 
     /// Gives back the places the cluster holds by this worker for layer
