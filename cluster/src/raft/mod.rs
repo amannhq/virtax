@@ -112,33 +112,57 @@ pub async fn start(
     start_applying(name, keep, network, crate::APPLIES).await
 }
 
-/// Brings a COPY of a node's keep from the state kept there to everything
-/// its log has committed, by this build's rules, and answers how far it came
-/// and the state. It refuses a log that lacks an entry after the kept state
-/// (purged past it), and a copy this build is held up on. Never point it at
-/// a keep a node uses.
-pub async fn replay(keep: &Path) -> std::io::Result<(u64, crate::proto::State)> {
+/// Brings a COPY of a node's keep from its replay base, or from the state
+/// kept there when the log no longer follows the base, to everything its log
+/// has committed, by this build's rules, and answers where it started, how
+/// far it came and the state. It refuses a log that lacks an entry after the
+/// state it starts from (purged past it), and a copy this build is held up on.
+/// Never point it at a keep a node uses: it writes the base over the kept
+/// state.
+pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::proto::State)> {
     use openraft::storage::RaftLogStorage;
-    let kept: Option<u64> = rusqlite::Connection::open_with_flags(
-        keep.join("state.sqlite"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(std::io::Error::other)?
-    .query_row("SELECT applied FROM kept", [], |row| {
-        row.get::<_, String>(0)
-    })
-    .ok()
-    .and_then(|applied| {
-        serde_json::from_str::<Option<openraft::type_config::alias::LogIdOf<Types>>>(&applied).ok()
-    })
-    .flatten()
-    .map(|id| id.index);
+    let index_of = |applied: String| {
+        serde_json::from_str::<Option<openraft::type_config::alias::LogIdOf<Types>>>(&applied)
+            .ok()
+            .flatten()
+            .map(|id| id.index)
+    };
     let mut log = Log::open(&keep.join("log"))?;
     let purged = log
         .get_log_state()
         .await?
         .last_purged_log_id
         .map(|id| id.index);
+    let connection =
+        rusqlite::Connection::open(keep.join("state.sqlite")).map_err(std::io::Error::other)?;
+    let kept: Option<u64> = connection
+        .query_row("SELECT applied FROM kept", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .ok()
+        .and_then(index_of);
+    let base: Option<u64> = connection
+        .query_row("SELECT applied FROM replay_base", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .ok()
+        .and_then(index_of)
+        .filter(|base| purged.is_none_or(|purged| purged <= *base))
+        .filter(|base| kept.is_some_and(|kept| *base <= kept));
+    let kept = match base {
+        Some(base) => {
+            connection
+                .execute(
+                    "UPDATE kept SET applied = b.applied, membership = b.membership, state = b.state
+                     FROM (SELECT applied, membership, state FROM replay_base) AS b",
+                    [],
+                )
+                .map_err(std::io::Error::other)?;
+            Some(base)
+        }
+        None => kept,
+    };
+    drop(connection);
     if let Some(purged) = purged
         && kept.is_none_or(|kept| purged > kept)
     {
@@ -160,7 +184,7 @@ pub async fn replay(keep: &Path) -> std::io::Result<(u64, crate::proto::State)> 
         return Err(std::io::Error::other(format!("held up: {why}")));
     }
     let current = machine.shared().current();
-    Ok((current.at.0, current.state.as_ref().clone()))
+    Ok((kept, current.at.0, current.state.as_ref().clone()))
 }
 
 /// `start`, for a build that applies `applies`.
