@@ -11,7 +11,7 @@ use virtax_network::{
 use crate::state::{Learned, Protocol, RangeUse, View, Worker};
 
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 64, 0, 1);
-const MTU: u16 = 1450;
+const MTU: u16 = virtax_network::MTU;
 const HTTP: u16 = 80;
 const HTTPS: u16 = 443;
 const DNS: u16 = 53;

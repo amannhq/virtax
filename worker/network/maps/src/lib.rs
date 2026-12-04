@@ -2,6 +2,12 @@
 
 pub const GENEVE_PORT: u16 = 6082;
 
+/// The largest IP packet a machine sends and a wrapped packet carries, on
+/// every node: the underlay's 1,500 bytes less the wrapping. Workers and
+/// ingress nodes judge by it whether a packet fits an option, so they must
+/// all use this one value.
+pub const MTU: u16 = 1450;
+
 pub const PIN_DIRECTORY: &str = "/sys/fs/bpf/virtax-net";
 
 pub type Address = [u8; 4];

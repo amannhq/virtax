@@ -19,4 +19,4 @@ pub use model::{
 };
 pub use network::{Carried, Counted, DEVICE, Network, TUNNEL};
 pub use programs::programs;
-pub use virtax_network_maps::PIN_DIRECTORY;
+pub use virtax_network_maps::{MTU, PIN_DIRECTORY};
