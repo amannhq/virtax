@@ -487,7 +487,6 @@ fn a_hibernation_of_an_arriving_machine_waits_and_a_back_brings_it_to_the_source
         &mut state,
         change(Change::HibernateMachine(proto::HibernateMachine {
             machine: String::from("m1"),
-            ..Default::default()
         })),
     ));
     assert_eq!(state.machines[0].wanted(), Phase::Hibernated);
@@ -541,7 +540,6 @@ fn a_stop_ends_arriving_and_a_start_afterwards_is_not_brought_back() {
         change(Change::StartMachine(proto::StartMachine {
             machine: String::from("m1"),
             on: String::from("w2"),
-            ..Default::default()
         })),
     ));
     assert_eq!(state.machines[0].arriving, None);

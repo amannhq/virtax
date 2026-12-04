@@ -2,11 +2,29 @@ use std::process::Command;
 
 use crate::spec::ClusterSpec;
 use crate::up::{
-    ANSWERS, LARGEST_SEGMENT, RAISE_AFTER, ReleaseManifest, answers_check, answers_unknown_to,
-    sets_answers, strict_check, strict_keys, unknown_to,
+    ANSWERS, LARGEST_SEGMENT, RAISE_AFTER, ReleaseManifest, Strict, sets_answers, strict_check,
+    strict_keys, unknown_to,
 };
 
 const EXAMPLE: &str = include_str!("../cluster.example.toml");
+
+/// The example cluster file with its ports range saying how answers leave.
+fn with_answers() -> String {
+    EXAMPLE.replacen(
+        "name = \"ports\"\nuse = \"ports\"\n",
+        "name = \"ports\"\nuse = \"ports\"\nanswers = \"from-worker\"\n",
+        1,
+    )
+}
+
+/// The key a range's answers are, as the installer refuses it.
+fn answers() -> Strict {
+    let spec = ClusterSpec::parse(&with_answers()).expect("a range may say answers");
+    strict_keys(&spec)
+        .into_iter()
+        .find(|key| key.knows == ANSWERS)
+        .expect("answers is a key older nodes refuse")
+}
 
 /// What a node's answers check says when the release stamp of its role
 /// reads `installed`, or is missing when none. The stamp is read through a
@@ -18,7 +36,10 @@ fn checked(installed: Option<&str>) -> (bool, String) {
     };
     let output = Command::new("sh")
         .arg("-c")
-        .arg(format!("{cat}\n{}", answers_check("worker", "r2")))
+        .arg(format!(
+            "{cat}\n{}",
+            strict_check(&answers(), "worker", "r2")
+        ))
         .output()
         .expect("sh runs");
     (
@@ -55,7 +76,7 @@ fn a_release_that_does_not_say_it_knows_answers_is_refused_in_its_words() {
     .expect("a manifest that knows answers");
     assert!(knowing.knows(ANSWERS));
     assert_eq!(
-        answers_unknown_to("r1"),
+        unknown_to(&answers(), "r1"),
         "cluster.ranges sets answers, and release r1 does not say it knows the key: a node reads its configuration strictly and does not start with a key it does not know; install a release that knows it, or leave answers out"
     );
 }

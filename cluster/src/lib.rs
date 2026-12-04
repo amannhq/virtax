@@ -364,18 +364,9 @@ impl Cluster {
         proof::Check,
     > {
         tonic::service::interceptor::InterceptedService::new(
-            proto::nodes_server::NodesServer::new(proposer::nodes(
-                Arc::clone(&self.proposer),
-                Arc::clone(&self.usage),
-                Arc::clone(&self.seen),
-                Arc::clone(&self.helds),
-                Arc::clone(&self.said),
-                self.common.ranges.clone(),
-                Arc::clone(&self.repository),
-                Arc::clone(&self.raise_due),
-            ))
-            .max_decoding_message_size(LARGEST_MESSAGE)
-            .max_encoding_message_size(LARGEST_MESSAGE),
+            proto::nodes_server::NodesServer::new(proposer::nodes(self))
+                .max_decoding_message_size(LARGEST_MESSAGE)
+                .max_encoding_message_size(LARGEST_MESSAGE),
             self.proof.check(),
         )
     }

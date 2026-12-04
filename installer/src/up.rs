@@ -341,20 +341,6 @@ pub(crate) fn sets_answers(spec: &ClusterSpec) -> bool {
         .any(|range| range.get("answers").is_some())
 }
 
-/// Why a release that does not say it knows a range's answers is refused
-/// while the cluster file sets them.
-pub(crate) fn answers_unknown_to(version: &str) -> String {
-    unknown_to(&strict_answers(), version)
-}
-
-fn strict_answers() -> Strict {
-    Strict {
-        knows: ANSWERS,
-        sets: "cluster.ranges sets answers",
-        key: "answers",
-    }
-}
-
 /// Why a release that does not say it knows a key the cluster file sets is
 /// refused.
 pub(crate) fn unknown_to(strict: &Strict, version: &str) -> String {
@@ -365,12 +351,6 @@ pub(crate) fn unknown_to(strict: &Strict, version: &str) -> String {
         sets = strict.sets,
         key = strict.key,
     )
-}
-
-/// The node's check that the release it runs, if it can tell, is `version`
-/// itself, while the cluster file sets answers.
-pub(crate) fn answers_check(role: &str, version: &str) -> String {
-    strict_check(&strict_answers(), role, version)
 }
 
 /// The node's check that the release it runs, if it can tell, is `version`
@@ -402,7 +382,7 @@ async fn preflight(spec: &ClusterSpec, manifest: &ReleaseManifest) -> Result<()>
             failed.push(unknown_to(key, &manifest.version));
         }
     }
-    let answers_check = |role: &str| {
+    let strict_checks = |role: &str| {
         strict
             .iter()
             .map(|key| strict_check(key, role, &manifest.version))
@@ -412,20 +392,20 @@ async fn preflight(spec: &ClusterSpec, manifest: &ReleaseManifest) -> Result<()>
     for node in &spec.control {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = answers_check("control");
+        let check = strict_checks("control");
         checks.spawn(async move { preflight_host(&name, &target, None, &check).await });
     }
     for node in &spec.worker {
         let name = node.name.clone();
         let target = node.ssh.clone();
         let kernel = kernel_check(&manifest.version, &manifest.kernels());
-        let check = answers_check("worker");
+        let check = strict_checks("worker");
         checks.spawn(async move { preflight_host(&name, &target, Some(&kernel), &check).await });
     }
     for node in &spec.ingress {
         let name = node.name.clone();
         let target = node.ssh.clone();
-        let check = answers_check("ingress");
+        let check = strict_checks("ingress");
         checks.spawn(async move { preflight_host(&name, &target, None, &check).await });
     }
 
@@ -454,7 +434,7 @@ async fn preflight_host(
     name: &str,
     target: &str,
     worker_kernel: Option<&str>,
-    answers_check: &str,
+    strict_checks: &str,
 ) -> Result<()> {
     let mut script = String::from(
         r#"set -eu
@@ -474,7 +454,7 @@ command -v systemctl >/dev/null 2>&1 || { echo "systemd (systemctl) is required"
         );
         script.push_str(kernel_check);
     }
-    script.push_str(answers_check);
+    script.push_str(strict_checks);
 
     ssh::run_stdin(target, "sh -s", script.as_bytes())
         .await

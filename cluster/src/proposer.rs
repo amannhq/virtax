@@ -949,26 +949,18 @@ impl nodes_server::Nodes for Nodes {
     }
 }
 
-pub(crate) fn nodes(
-    proposer: Arc<Proposer>,
-    usage: Usages,
-    seen: Seen,
-    helds: Helds,
-    said: Said,
-    ranges: Vec<crate::configuration::RangeConfig>,
-    repository: Arc<crate::Repository>,
-    raise_due: crate::RaiseDue,
-) -> Nodes {
+/// The Nodes service of `cluster`: it shares what the cluster's node keeps.
+pub(crate) fn nodes(cluster: &crate::Cluster) -> Nodes {
     Nodes {
-        proposer,
-        usage,
-        seen,
-        helds,
-        said,
-        ranges,
-        repository,
+        proposer: Arc::clone(&cluster.proposer),
+        usage: Arc::clone(&cluster.usage),
+        seen: Arc::clone(&cluster.seen),
+        helds: Arc::clone(&cluster.helds),
+        said: Arc::clone(&cluster.said),
+        ranges: cluster.common.ranges.clone(),
+        repository: Arc::clone(&cluster.repository),
         builds: Mutex::default(),
-        raise_due,
+        raise_due: Arc::clone(&cluster.raise_due),
     }
 }
 
