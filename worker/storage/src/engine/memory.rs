@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::mem::DropGuard;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use virtax_host_module::Pages;
 
@@ -20,6 +21,26 @@ use super::{EngineError, PageSink, PageSource};
 const IN_FLIGHT: usize = 16;
 const BRING_IN_FLIGHT: u64 = 1024;
 const BRING_WRITERS: usize = 4;
+
+/// Time summed into a counter many threads add to.
+#[derive(Default)]
+struct Spent(AtomicU64);
+
+impl Spent {
+    fn since(&self, at: Instant) {
+        let nanos = u64::try_from(at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.0.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    /// The time summed, shared out over `ways` threads that ran side by side.
+    fn ms(&self, ways: usize) -> u64 {
+        self.0.load(Ordering::Relaxed) / 1_000_000 / ways.max(1) as u64
+    }
+}
+
+fn ms(spent: Duration) -> u64 {
+    u64::try_from(spent.as_millis()).unwrap_or(u64::MAX)
+}
 
 struct Gathering {
     data: Vec<u8>,
@@ -450,6 +471,7 @@ impl Engine {
         let (sender, receiver) = mpsc::channel();
         let mut in_flight = 0usize;
         let mut since_flush = 0u64;
+        let (mut module, mut pool, mut buffers) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
         let mut mark = self.shared.pools.mark();
         let saving = |saved: u64| Told::Saving {
             layer: layer.clone(),
@@ -460,9 +482,12 @@ impl Engine {
         let mut told_at = Instant::now();
         for piece in resumed..pieces {
             let len = runs.piece_len(piece);
+            let waited = Instant::now();
             let mut data = pieces_held
                 .take(len as usize, &stopped)
                 .ok_or(EngineError::Stopped)?;
+            buffers += waited.elapsed();
+            let reading = Instant::now();
             let read =
                 runs.parts(piece * PIECE, len)
                     .into_iter()
@@ -476,6 +501,7 @@ impl Engine {
                                 source,
                             })
                     });
+            module += reading.elapsed();
             if let Err(error) = read {
                 pieces_held.give(data);
                 return Err(error);
@@ -505,10 +531,12 @@ impl Engine {
             }
             pieces_held.lend(data);
             issued?;
+            let waited = Instant::now();
             while in_flight >= IN_FLIGHT {
                 receiver.recv().map_err(|_| EngineError::Stopped)??;
                 in_flight -= 1;
             }
+            pool += waited.elapsed();
             if told_at.elapsed() >= SAVING_EVERY {
                 told_at = Instant::now();
                 self.shared
@@ -516,11 +544,13 @@ impl Engine {
             }
             since_flush += len;
             if since_flush >= FLUSH_EVERY {
+                let waited = Instant::now();
                 while in_flight > 0 {
                     receiver.recv().map_err(|_| EngineError::Stopped)??;
                     in_flight -= 1;
                 }
                 flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+                pool += waited.elapsed();
                 mark = self.shared.pools.mark();
                 since_flush = 0;
                 self.save_saving(layer, sum, (piece + 1) * PIECE, &places)?;
@@ -529,11 +559,13 @@ impl Engine {
                 return Err(EngineError::Stopped);
             }
         }
+        let waited = Instant::now();
         while in_flight > 0 {
             receiver.recv().map_err(|_| EngineError::Stopped)??;
             in_flight -= 1;
         }
         flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+        pool += waited.elapsed();
         let mark = self.shared.pools.mark();
         let index = MemoryIndex {
             tag: tag(layer.as_str()),
@@ -551,6 +583,9 @@ impl Engine {
             runs = runs.pages.len(),
             resumed_at = resumed * PIECE,
             took = ?started.elapsed(),
+            module_read_ms = ms(module),
+            pool_wait_ms = ms(pool),
+            buffers_wait_ms = ms(buffers),
             "a layer of memory is whole in the pool"
         );
         self.give_back_unused(&any, &std::mem::take(strays));
@@ -584,19 +619,24 @@ impl Engine {
         let (arrived, pending) = mpsc::channel::<(u64, Result<Vec<u8>, EngineError>)>();
         let pending = Mutex::new(pending);
         let (done, finished) = mpsc::channel::<Result<(), EngineError>>();
+        let (pool, module, buffers) = (Spent::default(), Spent::default(), Spent::default());
+        let (pool, module, buffers) = (&pool, &module, &buffers);
         let failure = thread::scope(|scope| {
             for _ in 0..BRING_WRITERS {
                 let done = done.clone();
                 let pending = &pending;
                 scope.spawn(move || {
                     loop {
+                        let waited = Instant::now();
                         let next = pending
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .recv();
+                        pool.since(waited);
                         let Ok((piece, outcome)) = next else {
                             return;
                         };
+                        let handing = Instant::now();
                         let written = outcome.and_then(|data| {
                             let handed = if data_crc(&data) == crcs[piece as usize] {
                                 runs.parts(piece * PIECE, data.len() as u64)
@@ -620,6 +660,7 @@ impl Engine {
                             shared.pieces.give(data);
                             handed
                         });
+                        module.since(handing);
                         if done.send(written).is_err() {
                             return;
                         }
@@ -638,7 +679,10 @@ impl Engine {
                     if let [(ordinal, within, span)] = spans[..]
                         && let Some(place) = places.get(&ordinal)
                     {
-                        let Some(into) = shared.pieces.take(span as usize, &stopped) else {
+                        let waited = Instant::now();
+                        let taken = shared.pieces.take(span as usize, &stopped);
+                        buffers.since(waited);
+                        let Some(into) = taken else {
                             failure = Some(EngineError::Stopped);
                             break;
                         };
@@ -656,7 +700,10 @@ impl Engine {
                         issued += 1;
                         continue;
                     }
-                    let Some(whole) = shared.pieces.take(len as usize, &stopped) else {
+                    let waited = Instant::now();
+                    let taken = shared.pieces.take(len as usize, &stopped);
+                    buffers.since(waited);
+                    let Some(whole) = taken else {
                         failure = Some(EngineError::Stopped);
                         break;
                     };
@@ -750,11 +797,21 @@ impl Engine {
         if let Some(failure) = failure {
             return Err(failure);
         }
+        let finishing = Instant::now();
         sink.finish().map_err(|source| EngineError::Io {
             what: format!("finishing layer of memory {layer}"),
             source,
         })?;
-        tracing::info!(%layer, bytes = runs.total, took = ?started.elapsed(), "a layer of memory was brought from the pool");
+        tracing::info!(
+            %layer,
+            bytes = runs.total,
+            took = ?started.elapsed(),
+            pool_wait_ms = pool.ms(BRING_WRITERS),
+            module_write_ms = module.ms(BRING_WRITERS),
+            buffers_wait_ms = buffers.ms(1),
+            finish_ms = ms(finishing.elapsed()),
+            "a layer of memory was brought from the pool"
+        );
         Ok(())
     }
 }
