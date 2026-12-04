@@ -23,6 +23,11 @@
 #                                machines whose command ends reach stopped)
 #   rollout drained WORKER       whether WORKER holds nothing, each proof read
 #                                from control's kept state and the node itself
+#   rollout replay SHA           the replay gate alone (a roll runs it before it
+#                                changes anything): when SHA's cluster crate
+#                                differs from control's build, both replay a
+#                                copy of control's keep on ctl-0, and their
+#                                states must be the same
 #   rollout verify SHA [NODE...] after any roll: each node (every one when none
 #                                is named) against SHA's staged build, what
 #                                changed in [own], what is left behind
@@ -364,11 +369,7 @@ vx_on_control() {
 # of control's own build; says which. With --dry-run, says what it would do.
 find_control_vx() {
     local sha=$1 found
-    if [ -n "$dry_run" ]; then
-        printf '  control reads go through the vx of the staged commit whose virtax-control control runs (else %s'"'"'s)\n' "${sha:0:12}"
-        control_vx=""
-        return 0
-    fi
+    # A dry run looks too (it only reads), so that it judges the running build's rules as the roll will.
     found=$(ssh "$control_host" "sudo bash -s" <<<"$(declare -f pids_named)"'
 pid=$(pids_named virtax-control | tail -n 1)
 [ -n "$pid" ] || exit 0
@@ -382,7 +383,7 @@ done') || found=""
         say "control runs the virtax-control of ${found:0:12}: what is read from control is read with that commit's vx"
     else
         control_vx=""
-        say "control runs a virtax-control staged nowhere here (or none runs): what is read from control is read with ${sha:0:12}'s vx"
+        say "control runs a virtax-control staged nowhere here (or none runs, or it could not be looked at): what is read from control is read with ${sha:0:12}'s vx, and the running build's rules are not known"
     fi
 }
 
@@ -2293,6 +2294,7 @@ roll() {
     done
     find_control_vx "$sha"
     rules_check "$sha"
+    replay_gate "$sha"
     guard "$sha" "${nodes[@]}"
     say "$verb ${nodes[*]} onto $sha$([ -n "$dry_run" ] && echo ' (dry run: nothing runs)')"
     local rolling=() cluster_order=""
@@ -2648,6 +2650,7 @@ roll_one_by_one() {
     done
     find_control_vx "$sha"
     rules_check "$sha"
+    replay_gate "$sha"
     local expected cluster refusals rolling=()
     expected=$(manifest_value "$sha" cluster)
     for node in "${nodes[@]}"; do case "$node" in worker-*) rolling+=("$node") ;; esac; done
@@ -2745,12 +2748,14 @@ roll_one_by_one() {
             printf '  vx node undrain %s; until control records it serving\n' "$worker"
         else
             vx_on_control "$sha" node undrain "$worker" | sed 's/^/  /' || fail "$worker runs ${sha:0:12} but control did not take its undrain: vx node undrain $worker"
+            # Read from control live: its kept state follows only when the next change is applied, which on a
+            # quiet cluster may be minutes later.
             local serving=""
-            for _ in $(seq 15); do
-                [ "$(control_record "$worker" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("membership"))')" = serving ] && { serving=1; break; }
+            for _ in $(seq 60); do
+                [ "$(vx_on_control "$sha" --json node list 2>/dev/null | python3 -c 'import json, sys, os; print(next((m.get("membership") for m in json.load(sys.stdin).get("members", []) if m.get("name") == sys.argv[1]), ""))' "$worker" 2>/dev/null)" = serving ] && { serving=1; break; }
                 sleep 2
             done
-            [ -n "$serving" ] || fail "$worker runs ${sha:0:12} but control does not record it serving 30 s after its undrain"
+            [ -n "$serving" ] || fail "$worker runs ${sha:0:12} but control does not say it serves 120 s after its undrain"
         fi
         done_workers+=("$worker")
         # The first-check moves its machine both ways only when every worker
@@ -2914,6 +2919,90 @@ cross_build_gate() {
     esac
 }
 
+# The replay gate: when SHA's cluster crate differs from that of the build control runs, both builds replay one copy
+# of control's keep each (from its replay base when the log still follows it, else from its kept state) and their
+# states must be the same, field by field. A difference, a build held up on the copy, or a copy that cannot be
+# replayed stops the roll before anything changes. The two replays are built here (each build's own `replay` and
+# `same` examples, else worker/try/rollout-replay's stand-ins), and run on the control host in a directory of
+# their own, on copies made through sqlite's backup and cp -a of the log, which is removed after; nothing of the
+# running control is touched and nothing of its keep is printed or leaves the host.
+replay_gate() {
+    local sha=$1 running=$control_vx cluster_now cluster_new work side commit tree dir said code
+    if [ -z "$running" ]; then
+        fail "the replay gate cannot run: the build control runs is not known here"
+    fi
+    [ "$running" != "$sha" ] || return 0
+    cluster_now=$(manifest_value "$running" cluster) || cluster_now=""
+    cluster_new=$(manifest_value "$sha" cluster) || cluster_new=""
+    if [ -n "$cluster_now" ] && [ "$cluster_now" = "$cluster_new" ]; then
+        say "the replay gate: the cluster crate is the same in ${running:0:12} and ${sha:0:12} ($cluster_new): nothing to replay"
+        return 0
+    fi
+    if [ -n "$dry_run" ]; then
+        printf '  the replay gate: %s and %s (cluster %s -> %s) each replay a copy of control'"'"'s keep on %s; their states must be the same\n' \
+            "${running:0:12}" "${sha:0:12}" "${cluster_now:-?}" "${cluster_new:-?}" "$control_host"
+        return 0
+    fi
+    say "the replay gate: cluster ${cluster_now:-?} (${running:0:12}, control's) -> $cluster_new (${sha:0:12}): both replay control's keep"
+    work=$(mktemp -d "$home/replay.XXXXXX")
+    for side in old new; do
+        commit=$([ "$side" = old ] && echo "$running" || echo "$sha")
+        tree=$work/$side
+        git -C "$src" worktree add --quiet --detach "$tree" "$commit" || { rm -rf "$work"; git -C "$src" worktree prune; fail "the replay gate: no worktree of ${commit:0:12}"; }
+        if [ ! -f "$tree/cluster/examples/same.rs" ]; then
+            mkdir -p "$tree/cluster/examples"
+            for example in replay same; do
+                git -C "$src" show "$sha:worker/try/rollout-replay/$example.rs" >"$tree/cluster/examples/$example.rs" 2>/dev/null ||
+                    git -C "$src" show "origin/main:worker/try/rollout-replay/$example.rs" >"$tree/cluster/examples/$example.rs"
+            done
+        fi
+        if ! (cd "$tree" && PATH="$HOME/.cargo/bin:$PATH" CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$work/target-$side cargo build --quiet --release --locked -p virtax-cluster --example replay --example same) >"$work/build-$side.log" 2>&1; then
+            tail -n 20 "$work/build-$side.log" >&2
+            git -C "$src" worktree remove --force "$work/old" 2>/dev/null || :
+            git -C "$src" worktree remove --force "$work/new" 2>/dev/null || :
+            rm -rf "$work"
+            git -C "$src" worktree prune
+            fail "the replay gate: the replay of ${commit:0:12} does not build"
+        fi
+        install -m 0755 "$work/target-$side/release/examples/replay" "$work/replay-$side"
+        install -m 0755 "$work/target-$side/release/examples/same" "$work/same-$side"
+        git -C "$src" worktree remove --force "$tree"
+    done
+    dir=/var/tmp/virtax-replay-${sha:0:12}-$(date -u +%Y%m%dT%H%M%S)
+    ssh "$control_host" "mkdir -m 0700 $dir" &&
+        scp -q "$work/replay-old" "$work/replay-new" "$work/same-new" "$control_host:$dir/" ||
+        { rm -rf "$work"; fail "the replay gate: its binaries do not reach $control_host:$dir"; }
+    rm -rf "$work"
+    # Expanded here on purpose: the directory and the keep's path; \$ is the control host's.
+    # shellcheck disable=SC2087
+    said=$(ssh "$control_host" "bash -s" <<REPLAY 2>&1
+set -u
+cd $dir
+keep=\$(dirname $state_db)
+mkdir -m 0700 a
+python3 - "\$keep/state.sqlite" a/state.sqlite <<'PY' || { echo "the copy of the state is not made"; exit 3; }
+import sqlite3, sys
+src = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
+dst = sqlite3.connect(sys.argv[2])
+src.backup(dst)
+dst.close()
+src.close()
+PY
+cp -a "\$keep/log" a/log || { echo "the copy of the log is not made"; exit 3; }
+cp -a a b
+echo "old \$(./replay-old a a.state 2>&1 | tail -n 1)"
+echo "new \$(./replay-new b b.state 2>&1 | tail -n 1)"
+[ -s a.state ] && [ -s b.state ] || exit 3
+./same-new a.state b.state
+REPLAY
+    )
+    code=$?
+    ssh "$control_host" "rm -rf $dir" && say "the replay gate's copies and binaries are removed: $control_host:$dir (made and removed now)"
+    printf '%s\n' "$said" | sed 's/^/  /'
+    [ "$code" = 0 ] || fail "the replay gate FAILED: ${running:0:12} and ${sha:0:12} do not give the same state from control's keep (above): nothing is rolled"
+    say "the replay gate: the two builds give the same state"
+}
+
 # Runs one call of a roll's plan (as --dry-run prints them) on one host, to
 # go on with a roll from where it stopped.
 step() {
@@ -2944,6 +3033,7 @@ stage) [ $# -eq 2 ] || usage; stage "$2" ;;
 status) shift; status "$@" ;;
 drained) [ $# -eq 2 ] || usage; drained "$2" ;;
 verify) [ $# -ge 2 ] || usage; sha=$(full_sha "$2"); shift 2; verify "$sha" "$@" ;;
+replay) [ $# -eq 2 ] || usage; sha=$(full_sha "$2"); find_control_vx "$sha"; replay_gate "$sha" ;;
 roll | back)
     [ $# -ge 2 ] || usage
     [ -n "$dry_run" ] || lock_staging "$1" "$(full_sha "$2")"
