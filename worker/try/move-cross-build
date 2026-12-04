@@ -1,0 +1,307 @@
+#!/bin/bash
+# The cross-build gate of OUR release procedure on staging, never part of a client's roll: moves between a worker
+# that runs the build being rolled (SHA, on WORKER_ROLLED) and one that still runs the build before (release/before,
+# on WORKER_BEFORE), judged as a caller (vx and the control API) and by reading both workers, with sudo -n there.
+# It is run in a one-by-one roll of staging right after the first worker is rolled, while the two builds are mixed;
+# `rollout roll --one-by-one` never runs it by itself.
+#
+# IT RESTARTS A WORKER'S PROGRAM UNDER TEST MACHINES: once each way, the worker unit of the destination of a move
+# (virtax-worker-NODE, KillMode=process: its storage server and its vmms stay) is stopped the moment that move's last
+# came there, before the machine runs, and started again. Before each restart, every machine on that worker that is
+# not the gate's own and is labelled virtax.beside=yes is moved to the other worker by a live move (its path and hold
+# printed); any other machine there that is not its own is a refusal, not a move.
+#
+# What it does: four pattern machines (move-judge-inside.py: a memory writer, and on two of them a disk writer), two
+# on each worker; XBUILD_ROUNDS (2) rounds in which each moves to the other worker, so that every round moves two
+# machines each way between the builds; then the restart, once with each worker as the destination.
+# FAIL (exit 1): a move refused, called off or not over in WAIT (300 s); a move between the builds that goes through
+# a point (unless XBUILD_POINTS=ok, as the roll's --through-points says); a page or block that DIFFERS or a writer
+# that does not go on; after a move or a restart, a machine not running on exactly one worker (vx, both workers'
+# held.json and the host modules' regions), or one still named in a worker's arriving.json or left-over.json; and
+# once everything is removed, anything of its machines left on either worker. A failure keeps and pauses what it made.
+# REFUSED (exit 2): the workers do not run the two builds, release/before names no build, a machine it does not know
+# is on either worker, or a machine labelled virtax.beside=yes cannot be moved off a worker before its restart.
+# PASS (exit 0). It removes only its own ids, from its own list.
+#
+# usage: move-cross-build SHA WORKER_ROLLED WORKER_BEFORE
+# needs: vx (or VX=..., the vx of control's build), jq, python3, ssh with sudo -n to both workers (JUDGE_SSH), SHA
+# and release/before's build staged on both (/var/tmp/virtax-<sha>). XBUILD_ROUNDS (2), XBUILD_POINTS=ok,
+# XBUILD_TRIES (3: moves tried for each restart to stop the destination before the machine runs there), WAIT (300),
+# IMAGE, KEEP=1.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+[ $# -eq 3 ] || { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
+sha=$1
+rolled=$2
+before_worker=$3
+a=$before_worker
+b=$rolled
+vx=${VX:-vx}
+rounds=${XBUILD_ROUNDS:-2}
+tries=${XBUILD_TRIES:-3}
+prefix=xbuild
+state=$(mktemp -d /tmp/xbuild.XXXXXX)
+network=""
+base=""
+before_sha=$(head -n 1 "$here/../../release/before" 2>/dev/null | tr -d '[:space:]')
+. "$here/move-common.sh"
+trap cleanup EXIT
+
+refuse() { say "REFUSED: $*"; echo "REFUSED: $*" >"$state/refused"; exit 2; }
+on_worker() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "sudo -n bash -s -- $(printf '%q ' "${@:2}")"; }
+
+# The staged commit whose virtax-worker WORKER's worker unit runs, by the sha of its program; empty when none is.
+runs_build() {
+    on_worker "$1" "$1" <<'HOST'
+pid=$(systemctl show -p MainPID --value "virtax-worker-$1" 2>/dev/null)
+[ -n "$pid" ] && [ "$pid" != 0 ] || exit 0
+runs=$(sha256sum "/proc/$pid/exe" | cut -d" " -f1)
+for dir in /var/tmp/virtax-*/; do
+    [ -f "$dir/manifest" ] && [ -f "$dir/virtax-worker" ] || continue
+    [ "$(sha256sum "$dir/virtax-worker" | cut -d" " -f1)" = "$runs" ] && { basename "$dir" | sed "s/^virtax-//"; break; }
+done
+HOST
+}
+
+# What WORKER holds of each machine ID given, one line each: "ID held arriving left_over regions", read only: its
+# held.json, arriving.json and left-over.json, and the regions its host module lists for the machine (by the memory
+# it lies in, or by its own layer's name for one no memory maps).
+holds_of() {
+    local worker=$1
+    shift
+    on_worker "$worker" "$worker" "$sha" "$@" <<'HOST'
+node=$1 sha=$2
+shift 2
+argv=$(systemctl show -p ExecStart --value "virtax-worker-$node" 2>/dev/null)
+held=$(grep -o -- '--held [^ ;]*' <<<"$argv" | head -1 | cut -d' ' -f2)
+regions=$("/var/tmp/virtax-$sha/virtax-module-look" regions 2>/dev/null || echo '{"regions":[]}')
+python3 - "$held" "$regions" "$@" <<'PYTHON'
+import json, os, sys
+held_path, regions, ids = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3:]
+def load(path):
+    try:
+        return json.load(open(path))
+    except Exception:
+        return {} if path.endswith("held.json") or path.endswith("left-over.json") else []
+held = load(held_path)
+arriving = load(os.path.join(os.path.dirname(held_path), "arriving.json"))
+left = load(os.path.join(os.path.dirname(held_path), "left-over.json"))
+for id in ids:
+    count = sum(1 for r in regions.get("regions", []) if r.get("machine") == id or (r.get("own") or "").startswith(id + "."))
+    print(id, int(id in held), int(id in arriving), int(id in left), count)
+PYTHON
+HOST
+}
+
+# The machines on WORKER that are not the gate's own, running or paused: "id name beside" (beside: yes or no).
+others_on() {
+    json machine list | python3 -c '
+import json, sys
+ours = set(open(sys.argv[2]).read().split())
+for x in json.load(sys.stdin).get("machines", []):
+    if x.get("on") != sys.argv[1] or x["id"] in ours:
+        continue
+    if x.get("wanted") in ("running", "paused") or x.get("phase") in ("running", "paused"):
+        print(x["id"], x.get("name") or x["id"], "yes" if (x.get("labels") or {}).get("virtax.beside") == "yes" else "no")' "$1" "$state/made"
+}
+
+# Refuses when a machine the gate does not know is on WORKER (one labelled virtax.beside=yes is known).
+known_only() {
+    local unknown
+    unknown=$(others_on "$1" | awk '$3 == "no" { print $2 "(" $1 ")" }' | tr '\n' ' ')
+    [ -z "$unknown" ] || refuse "machines it does not know are on $1: $unknown"
+}
+
+# Moves every machine labelled virtax.beside=yes off WORKER to OTHER by a live move, printing its path and hold;
+# refuses when one cannot be moved, or a machine it does not know is there.
+clear_worker() {
+    local worker=$1 other=$2 id name beside since on said
+    known_only "$worker"
+    while read -r id name beside; do
+        [ "$beside" = yes ] || continue
+        since=$(date -u +%Y-%m-%dT%H:%M:%S)
+        timeout "${WAIT:-300}" "$vx" --json machine move "$id" --to "$other" --wait >/dev/null 2>&1
+        on=$(on_of "$id")
+        said=$(move_said "$id" "$worker" "$since")
+        say "beside the gate: $name ($id) $worker -> $on: path $(cut -f1 <<<"$said"), still $(cut -f2 <<<"$said") ms, held $(cut -f3 <<<"$said") ms"
+        [ "$on" = "$other" ] || refuse "$name ($id), labelled virtax.beside=yes, could not be moved off $worker before its restart: it is on $on ($(cut -f4 <<<"$said"))"
+    done < <(others_on "$worker")
+    known_only "$worker"
+}
+
+# Judges that machine NAME runs on exactly one worker, as vx says, and that neither worker names it as arriving
+# or left over; asked again for up to 90 s while the worker it left still gives it up. WHAT names the step.
+one_copy() {
+    local name=$1 what=$2 id on phase line until=$((SECONDS + 90)) wrong
+    id=$(id_of "$name")
+    while :; do
+        on=$(on_of "$id")
+        phase=$(phase_of "$id")
+        wrong=""
+        [ "$phase" = running ] || wrong="it is $phase on $on"
+        for worker in "$a" "$b"; do
+            line=$(holds_of "$worker" "$id")
+            read -r _ held arriving left regions <<<"$line"
+            if [ "$worker" = "$on" ]; then
+                [ "${held:-0}" = 1 ] && [ "${regions:-0}" -gt 0 ] || wrong+=" $worker, where it runs, holds it? held.json $held, regions $regions;"
+                [ "${arriving:-0}" = 0 ] && [ "${left:-0}" = 0 ] || wrong+=" $worker still names it arriving=$arriving left_over=$left;"
+            else
+                [ "${held:-0}" = 0 ] && [ "${regions:-0}" = 0 ] && [ "${arriving:-0}" = 0 ] && [ "${left:-0}" = 0 ] ||
+                    wrong+=" $worker, where it does not run, holds held.json=$held regions=$regions arriving=$arriving left_over=$left;"
+            fi
+        done
+        [ -z "$wrong" ] && return 0
+        [ $SECONDS -lt $until ] || { failed "$name after $what: not one running copy on $on:$wrong"; return 1; }
+        sleep 5
+    done
+}
+
+# Judges one move's line of moves.tsv (as move_once prints it): moved, and by a switch unless XBUILD_POINTS=ok.
+judge_line() {
+    local line=$1 name outcome path why
+    name=$(cut -f1 <<<"$line")
+    outcome=$(cut -f4 <<<"$line")
+    path=$(cut -f5 <<<"$line")
+    why=$(cut -f8 <<<"$line")
+    case "$outcome" in
+    moved) ;;
+    called-off) failed "$name move $(cut -f2 <<<"$line") $(cut -f3 <<<"$line"): called off between the builds: $why" ;;
+    *) return ;;
+    esac
+    [[ "$path" == point* ]] && [ "${XBUILD_POINTS:-}" != ok ] &&
+        failed "$name move $(cut -f2 <<<"$line") $(cut -f3 <<<"$line"): through a point between the builds: $path"
+}
+
+# Moves NAME (on FROM) to TO, with TO's worker stopped the moment the move's last came there and started again;
+# up to XBUILD_TRIES moves until the stop came before the machine ran on TO. Then judges where it runs.
+restart_during() {
+    local name=$1 to=$2 id from try since watched line caught="" before
+    id=$(id_of "$name")
+    for try in $(seq 1 "$tries"); do
+        from=$(on_of "$id")
+        [ "$from" != "$to" ] || { move_once "$name" "$(other_of "$to")" "reset-$try" >/dev/null; from=$(on_of "$id"); }
+        clear_worker "$to" "$from"
+        before=$(pattern_of "$name")
+        since=$(date -u +%Y-%m-%dT%H:%M:%S)
+        # On TO itself: the moment its log says the move's last is here, the worker is stopped (SIGSTOP to its
+        # main pid alone), then its unit is restarted; what it saw is written for the gate to read.
+        on_worker "$to" "$to" "$id" "${WAIT:-300}" >"$state/watch.$try" 2>&1 <<'HOST' &
+node=$1 id=$2 wait=$3
+argv=$(systemctl show -p ExecStart --value "virtax-worker-$node")
+log=$(dirname "$(grep -o -- '--config [^ ;]*' <<<"$argv" | head -1 | cut -d' ' -f2)")/worker.log
+pid=$(systemctl show -p MainPID --value "virtax-worker-$node")
+found=""
+while IFS= read -r line; do
+    case "$line" in *"$id"*) case "$line" in *"the last of a moving machine is here"*) found=1; break ;; esac ;; esac
+done < <(timeout "$wait" tail -n 0 -F "$log" 2>/dev/null)
+if [ -n "$found" ]; then
+    kill -STOP "$pid" && echo "stopped $pid at $(date -u +%H:%M:%S.%N)"
+    systemctl restart "virtax-worker-$node" && echo "restarted at $(date -u +%H:%M:%S.%N)"
+else
+    echo "no last came for $id within $wait s"
+fi
+HOST
+        watched=$!
+        sleep 2
+        line=$(move_once "$name" "$to" "restart-$to-$try")
+        wait "$watched"
+        say "restart of $to during $name's move (try $try): $(tr '\n' ' ' <"$state/watch.$try")"
+        local until=$((SECONDS + ${WAIT:-300}))
+        until [ "$(json machine get "$id" | jq -r '.moving // empty')" = "" ] && [ "$(phase_of "$id")" = running ]; do
+            [ $SECONDS -lt $until ] || { failed "$name: not running and settled within ${WAIT:-300} s after $to's restart"; return; }
+            sleep 2
+        done
+        grep -q "^restarted" "$state/watch.$try" || { failed "$name: $to was not restarted during its move: $(tr '\n' ' ' <"$state/watch.$try")"; return; }
+        one_copy "$name" "$to's restart (try $try)"
+        judge_inside "$name" "$before" "$to's restart (try $try)"
+        if grep -qE "lost what was sent|is sent again" < <(lines_of "$from" "$id" "$since"); then
+            caught=1
+            say "restart of $to: the stop came before $name ran there; $from sent it again, and it runs on $(on_of "$id")"
+            break
+        fi
+        say "restart of $to: $name ran there before the stop, or the move was settled otherwise (try $try of $tries)"
+    done
+    [ -n "$caught" ] || say "restart of $to: in $tries tries the stop never came between the last and the run; only a restart beside a machine that runs was judged"
+    echo "$name restart of $to: $([ -n "$caught" ] && echo "lost and sent again" || echo "not caught between the last and the run")" >>"$state/restarts"
+}
+
+# ---- the gate ----
+[ -n "$before_sha" ] || refuse "release/before names no build"
+[ "$before_sha" != "$sha" ] || refuse "release/before names $sha itself: there is no build before to move against"
+runs_rolled=$(runs_build "$rolled")
+runs_before=$(runs_build "$before_worker")
+[ "$runs_rolled" = "$sha" ] || refuse "$rolled runs ${runs_rolled:-a build staged nowhere}, not $sha"
+[ "$runs_before" = "$before_sha" ] || refuse "$before_worker runs ${runs_before:-a build staged nowhere}, not release/before's $before_sha"
+for worker in "$a" "$b"; do
+    on_worker "$worker" true </dev/null >/dev/null 2>&1 || refuse "no ssh with sudo -n to $worker (JUDGE_SSH)"
+    known_only "$worker"
+done
+say "the cross-build gate: $before_worker runs release/before's ${before_sha:0:12}, $rolled runs ${sha:0:12}; notes in $state"
+
+network=$(json network create --name "$prefix-net" | jq -r '.id // empty')
+[ -n "$network" ] || refuse "the network $prefix-net is not made"
+base=$(json disk from-image "${IMAGE:-docker.io/library/python:3.12-alpine}" --name "$prefix-image" | jq -r '.id // empty')
+[ -n "$base" ] || refuse "the image disk is not made"
+"$vx" disk wait "$base" >/dev/null || refuse "the image disk is not ready"
+
+names=()
+n=0
+for worker in "$a" "$b"; do
+    for kind in idle disk; do
+        name="$prefix-$kind-$n"
+        case $kind in
+        idle) make_machine "$name" "$worker" 1G "SEED=$((400 + n))" CPU_PAGES=16384 ;;
+        disk) make_machine "$name" "$worker" 1G "SEED=$((400 + n))" CPU_PAGES=16384 DISK=1 ;;
+        esac && names+=("$name")
+        n=$((n + 1))
+    done
+done
+for name in "${names[@]}"; do
+    alive "$name" || failed "$name: its pattern writer does not say it is alive within 15 minutes"
+done
+[ -s "$state/failures" ] && { say "the machines are not ready; nothing is moved"; cat "$state/failures"; exit 1; }
+
+printf 'machine\tmove\tway\toutcome\tpath\tstill_ms\theld_ms\twhy\n'
+for r in $(seq 1 "$rounds"); do
+    for name in "${names[@]}"; do
+        before=$(pattern_of "$name")
+        line=$(move_once "$name" "$(other_of "$(on_of "$(id_of "$name")")")" "$r")
+        echo "$line"
+        judge_line "$line"
+        [ "$(cut -f4 <<<"$line")" = moved ] && one_copy "$name" "move $r"
+        judge_inside "$name" "$before" "move $r"
+    done
+    [ -s "$state/failures" ] && { say "the gate stops at its first failure"; break; }
+done
+
+if [ ! -s "$state/failures" ]; then
+    restart_during "${names[0]}" "$rolled"
+    [ -s "$state/failures" ] || restart_during "${names[1]}" "$before_worker"
+fi
+
+echo
+summary
+[ -s "$state/restarts" ] && cat "$state/restarts"
+if [ -s "$state/failures" ]; then
+    echo "FAIL"
+    cat "$state/failures"
+    exit 1
+fi
+
+# Once its machines are removed, nothing of them may be left on either worker.
+ids=$(awk '$1 == "machine" { print $2 }' "$state/made" | tr '\n' ' ')
+cleanup
+trap - EXIT
+until=$((SECONDS + 90))
+while :; do
+    left=""
+    for worker in "$a" "$b"; do
+        # shellcheck disable=SC2086
+        left+=$(holds_of "$worker" $ids | awk -v w="$worker" '$2 + $3 + $4 + $5 > 0 { printf " %s on %s (held %s arriving %s left_over %s regions %s);", $1, w, $2, $3, $4, $5 }')
+    done
+    [ -z "$left" ] && break
+    [ $SECONDS -lt $until ] || { echo "FAIL"; echo "left behind once removed:$left"; exit 1; }
+    sleep 5
+done
+echo "PASS"
