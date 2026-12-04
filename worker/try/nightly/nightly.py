@@ -17,6 +17,7 @@ It writes DIR/result.json (status, checks, figures, left_behind, notes) and its 
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -355,6 +356,23 @@ def away_by_machine(worker):
     if regions is None:
         return None
     return {machine: (held or {}).get("away", 0) for machine, held in (regions.get("machines") or {}).items()}
+
+
+SWITCH = "the move's switch, step by step"
+
+
+def micro(name, line):
+    """The microseconds field NAME of a worker's log LINE, in milliseconds, or None."""
+    found = re.search(rf"\b{name}=(?:Some\()?(\d+)", line or "")
+    return int(found.group(1)) / 1000 if found else None
+
+
+def move_held(worker, path, since, machine):
+    """How long MACHINE was held still in its last move's switch, as WORKER (the source) says it in its log PATH from
+    byte SINCE on (read bounded): (held_ms, still_ms), None for what it does not say."""
+    lines = log_lines(worker, path, since, machine) if path and since is not None else []
+    switch = next((line for line in reversed(lines) if SWITCH in line), "")
+    return micro("held_us", switch), micro("still_us", switch)
 
 
 def main(stage_name, cleanup_reserve, body, cleanup=None):
