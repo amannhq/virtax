@@ -73,28 +73,44 @@ where
         .await
 }
 
-/// What an ask of Runs came to: only a missing answer, or a connection that
-/// could not be had, is silence; anything the worker itself answered is not.
-pub(crate) async fn heard(
-    asked: impl std::future::Future<Output = Result<tonic::Response<proto::RunsAnswer>, Status>>,
-    patience: std::time::Duration,
-) -> Heard {
-    match tokio::time::timeout(patience, asked).await {
-        Err(_) => Heard::Silent,
-        Ok(Err(status))
-            if matches!(
-                status.code(),
-                Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled
-            ) =>
-        {
-            Heard::Silent
-        }
-        Ok(Err(_)) => Heard::Unsettled { view: None },
-        Ok(Ok(answer)) => {
-            let answer = answer.into_inner();
-            match answer.runs {
-                Some(runs) => Heard::Said(runs),
-                None => Heard::Unsettled { view: answer.view },
+/// How long a control node waits before it asks a worker again whose
+/// request did not reach its handler (the worker's program restarting or
+/// stopping, a connection refused or reset).
+pub(crate) const RUNS_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What asking Runs came to. A request that did not reach the worker's
+/// handler is asked again, each time over a fresh connection, until
+/// `patience` is over: only then, with nothing heard, is the worker silent.
+/// Anything the worker answered in between is taken as it is.
+pub(crate) async fn heard<F, Asked>(mut ask: F, patience: std::time::Duration) -> Heard
+where
+    F: FnMut() -> Asked,
+    Asked: std::future::Future<Output = Result<tonic::Response<proto::RunsAnswer>, Status>>,
+{
+    let until = tokio::time::Instant::now() + patience;
+    loop {
+        match tokio::time::timeout_at(until, ask()).await {
+            Err(_) => return Heard::Silent,
+            Ok(Err(status))
+                if matches!(
+                    status.code(),
+                    Code::Unavailable | Code::DeadlineExceeded | Code::Cancelled
+                ) =>
+            {
+                let again = tokio::time::Instant::now() + RUNS_AGAIN_AFTER;
+                if again >= until {
+                    tokio::time::sleep_until(until).await;
+                    return Heard::Silent;
+                }
+                tokio::time::sleep_until(again).await;
+            }
+            Ok(Err(_)) => return Heard::Unsettled { view: None },
+            Ok(Ok(answer)) => {
+                let answer = answer.into_inner();
+                return match answer.runs {
+                    Some(runs) => Heard::Said(runs),
+                    None => Heard::Unsettled { view: answer.view },
+                };
             }
         }
     }
@@ -280,12 +296,19 @@ impl Api {
         let Some(address) = address else {
             return Heard::Silent;
         };
-        let Ok(channel) = self.workers.to(&address, virtax_cluster::ports::WORKERS) else {
-            return Heard::Silent;
+        let key = self.cluster.common().node_key.clone();
+        let ask = || {
+            let address = address.clone();
+            let key = key.clone();
+            async move {
+                let channel = virtax_program::tcp_channel(&address, virtax_cluster::ports::WORKERS)
+                    .map_err(|error| Status::unavailable(format!("{error:#}")))?;
+                let proof = NodeProof::new(key.as_ref());
+                let mut reach = ReachClient::with_interceptor(channel, proof.carry());
+                ask_runs(&mut reach, machine, at, keep).await
+            }
         };
-        let proof = NodeProof::new(self.cluster.common().node_key.as_ref());
-        let mut reach = ReachClient::with_interceptor(channel, proof.carry());
-        heard(ask_runs(&mut reach, machine, at, keep), RUNS_PATIENCE).await
+        heard(ask, RUNS_PATIENCE).await
     }
 
     fn reach(
