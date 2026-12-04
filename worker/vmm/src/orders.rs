@@ -356,22 +356,35 @@ fn found_for(
     }
 }
 
-fn taken_on(fittings: &Fittings) -> Option<SeenName> {
-    let state = crate::saved::decode(&fittings.state.as_ref()?.0).ok()?;
+/// The assets the state in `fittings` was taken on, for a machine that has
+/// assets; refused when such a state names none, for it could only be
+/// carried on over other assets than it was taken on.
+fn taken_on(fittings: &Fittings) -> Result<Option<SeenName>, Status> {
+    let Some(saved) = fittings.state.as_ref() else {
+        return Ok(None);
+    };
+    let Ok(state) = crate::saved::decode(&saved.0) else {
+        return Ok(None);
+    };
     if state.assets.is_empty() {
-        if fittings.assets.is_some() {
-            tracing::warn!(
-                "the state names no assets: it was saved by an older vmm, and the machine is carried on over the assets made from its directories"
-            );
-        }
-        return None;
+        return match fittings.assets.is_some() {
+            true => Err(failure(
+                Code::FailedPrecondition,
+                "the state names no assets: it was saved before states named the assets they were taken on, and it is carried on over no others",
+                "virtax.vmm.OtherAssets",
+                &proto::OtherAssets {
+                    taken: String::new(),
+                    handed: None,
+                },
+            )),
+            false => Ok(None),
+        };
     }
     match state.assets.parse() {
-        Ok(name) => Some(name),
-        Err(error) => {
-            tracing::warn!(%error, "the state names its assets wrongly");
-            None
-        }
+        Ok(name) => Ok(Some(name)),
+        Err(error) => Err(Status::invalid_argument(format!(
+            "the state names its assets wrongly: {error}"
+        ))),
     }
 }
 
@@ -914,7 +927,7 @@ impl vmm_server::Vmm for Orders {
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let fittings = Fittings::try_from(request.fittings.unwrap_or_default())
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        let assets = match taken_on(&fittings) {
+        let assets = match taken_on(&fittings)? {
             Some(taken) => {
                 let (fittings, cache) = (fittings.clone(), self.shared.assets.clone());
                 let shown = tokio::task::spawn_blocking(move || carried(&fittings, &taken, &cache))
