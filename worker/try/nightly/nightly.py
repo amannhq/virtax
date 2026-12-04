@@ -147,6 +147,14 @@ class Stage:
         said = " ".join((out + " " + err).split())[:600]
         return status == 0, said, seconds
 
+    def vx_out(self, *args, timeout=120):
+        """vx ARGS on the control host, its output kept apart: (ok, stdout, stderr, seconds)."""
+        words = " ".join(shlex.quote(str(arg)) for arg in args)
+        command = f"source ~/virtax-env && exec {shlex.quote(self.vx_path)} {words}"
+        began = time.monotonic()
+        status, out, err = ssh(CONTROL, command, timeout=timeout)
+        return status == 0, out, " ".join(err.split())[:600], time.monotonic() - began
+
     def listed(self, kind, *filters):
         ok, answer, _ = self.vx(kind, "list", *filters, timeout=120)
         if not ok or not isinstance(answer, dict):
