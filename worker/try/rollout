@@ -40,6 +40,14 @@
 #               needed), each move's path and hold printed. A worker that fails stays
 #               drained on its old programs; one that does not drain is
 #               undrained, and no machine is ever stopped.
+#   --cross-build  with --one-by-one (roll only; ours on staging, never a
+#               client's): once the first worker is rolled, first-checked and
+#               undrained, run SHA's worker/try/move-cross-build between it
+#               and the other worker (still on release/before's build), with
+#               control's vx; PASS goes on, FAIL rolls the first worker back
+#               onto release/before's build one by one and stops, REFUSED
+#               stops and puts nothing back. It restarts a worker's program
+#               under its own test machines (see that script)
 #   --through-points  go on with a roll one by one although the two builds'
 #               guest assets differ (moves between them go through a point)
 #   --put-away  roll workers whose [own] sets put_away (refused without it):
@@ -78,7 +86,7 @@ firmware_sha256=dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624
 releases_url=${VIRTAX_RELEASES_URL:-https://storage.googleapis.com/virtax-releases}
 programs=(virtax-worker virtax-vmm virtax-control virtax-console virtax-ingress vx)
 
-dry_run="" module="" beside="" one_by_one="" through_points="" put_away="" reuse_file=""
+dry_run="" module="" beside="" one_by_one="" through_points="" put_away="" reuse_file="" cross_build=""
 own_keys=()
 given=()
 for argument in "$@"; do
@@ -88,6 +96,7 @@ for argument in "$@"; do
     --beside) beside=1 ;;
     --one-by-one) one_by_one=1 ;;
     --through-points) through_points=1 ;;
+    --cross-build) cross_build=1 ;;
     --put-away) put_away=1 ;;
     --reuse-file) reuse_file=1 ;;
     --unset=*) own_keys+=("${argument#--unset=}=") ;;
@@ -2586,6 +2595,11 @@ roll_one_by_one() {
     before_sha=$(worker_runs "${rolling[0]:-${workers[0]}}")
     before_sha=${before_sha:-$control_vx}
     [ ${#rolling[@]} -eq 0 ] || assets_check "$sha" "${workers[@]}"
+    if [ -n "$cross_build" ]; then
+        [ "$verb" = roll ] || fail "--cross-build is for a roll, not a $verb"
+        [ ${#rolling[@]} -ge 1 ] || fail "--cross-build needs a worker to roll"
+        cross_build_ready "$sha"
+    fi
     # Every node's configuration is read by its staged program before the
     # first drain, so that no node is left unable to start halfway through.
     for node in "${nodes[@]}"; do
@@ -2677,6 +2691,7 @@ roll_one_by_one() {
         [ "$moves" = moves ] || say "the first-check on $worker neither moves its machine nor hibernates and wakes it: the other workers do not hold ${sha:0:12}'s init library yet"
         first_check "$sha" "$worker" "$moves" || fail "the first-check on $worker failed: $worker runs ${sha:0:12} and serves; nothing more is rolled"
         end_check "$sha" "$worker" || fail "the end-check on $worker failed: $worker runs ${sha:0:12} and serves; nothing more is rolled"
+        [ -z "$cross_build" ] || [ ${#done_workers[@]} -ne 1 ] || cross_build_gate "$sha" "$worker"
     done
     local with_control="" with_ingress=""
     for node in "${nodes[@]}"; do case "$node" in control) with_control=1 ;; ingress) with_ingress=1 ;; esac; done
@@ -2753,6 +2768,77 @@ roll_one_by_one() {
     before_line "$sha" "$before_sha"
 }
 
+# The cross-build gate's checkout: SHA's worker/try and release/ in a new
+# directory (the build checkout is left alone), and a vx there that runs
+# control's vx on the control host. Prints the directory.
+cross_build_checkout() {
+    local sha=$1 gate
+    gate=$(mktemp -d /tmp/rollout-cross-build.XXXXXX)
+    git -C "$src" archive "$sha" worker/try release | tar -x -C "$gate"
+    # Expanded here on purpose: the host and the build; \$ is the wrapper's.
+    cat >"$gate/vx" <<WRAPPER
+#!/bin/bash
+exec ssh $control_host "source ~/virtax-env >/dev/null 2>&1; /var/tmp/virtax-${control_vx:-$sha}/vx \$(printf '%q ' "\$@")"
+WRAPPER
+    chmod +x "$gate/vx"
+    printf '%s\n' "$gate"
+}
+
+# Before a roll with --cross-build drains anything: SHA has the gate, and
+# release/before names a build staged on every worker to roll back onto.
+cross_build_ready() {
+    local sha=$1 gate before host
+    gate=$(cross_build_checkout "$sha")
+    [ -x "$gate/worker/try/move-cross-build" ] || fail "--cross-build: ${sha:0:12} has no worker/try/move-cross-build"
+    before=$(head -n 1 "$gate/release/before" 2>/dev/null | tr -d '[:space:]')
+    rm -rf "${gate:?}"
+    [ -n "$before" ] || fail "--cross-build: ${sha:0:12}'s release/before names no build to roll a failed worker back onto"
+    [ "$before" != "$sha" ] || fail "--cross-build: release/before names ${sha:0:12} itself"
+    for host in "${workers[@]}"; do
+        ssh "$host" "cd /var/tmp/virtax-$before 2>/dev/null && sha256sum --check --quiet SHA256SUMS" ||
+            fail "--cross-build: release/before's ${before:0:12} is not staged on $host: rollout stage $before"
+    done
+    say "--cross-build: after the first worker, worker/try/move-cross-build of ${sha:0:12} against release/before's ${before:0:12}"
+}
+
+# The cross-build gate after ROLLED, the first worker rolled: PASS goes on;
+# FAIL rolls ROLLED back onto release/before's build one by one and stops;
+# REFUSED, or any other end, stops with nothing put back.
+cross_build_gate() {
+    local sha=$1 rolled=$2 other="" host gate before code=0 flags=()
+    for host in "${workers[@]}"; do [ "$host" = "$rolled" ] || other=$host; done
+    gate=$(cross_build_checkout "$sha")
+    before=$(head -n 1 "$gate/release/before" | tr -d '[:space:]')
+    if [ -n "$dry_run" ]; then
+        printf '  the cross-build gate: VX=<vx of control on %s>%s worker/try/move-cross-build %s %s %s (from %s'"'"'s checkout)\n' \
+            "$control_host" "${through_points:+ XBUILD_POINTS=ok}" "$sha" "$rolled" "$other" "${sha:0:12}"
+        printf '  FAIL: rollout back %s %s --one-by-one, then stop; REFUSED: stop, nothing put back\n' "$before" "$rolled"
+        rm -rf "${gate:?}"
+        return 0
+    fi
+    say "--- the cross-build gate: $rolled on ${sha:0:12}, $other on release/before's ${before:0:12}"
+    if (cd "$gate" && VX="$gate/vx" XBUILD_POINTS="${through_points:+ok}" worker/try/move-cross-build "$sha" "$rolled" "$other"); then
+        code=0
+    else
+        code=$?
+    fi
+    rm -rf "${gate:?}"
+    case "$code" in
+    0) say "the cross-build gate: PASS; the roll goes on" ;;
+    1)
+        say "the cross-build gate: FAIL: $rolled is rolled back onto release/before's ${before:0:12} one by one"
+        [ -z "$beside" ] || flags+=(--beside)
+        [ -z "$through_points" ] || flags+=(--through-points)
+        [ -z "$put_away" ] || flags+=(--put-away --reuse-file)
+        "$0" back "$before" "$rolled" --one-by-one "${flags[@]}" ||
+            fail "the cross-build gate FAILED and $rolled could NOT be rolled back onto ${before:0:12} (above): nothing more is rolled"
+        fail "the cross-build gate FAILED (above): $rolled is back on release/before's ${before:0:12}; nothing more is rolled"
+        ;;
+    2) fail "the cross-build gate REFUSED (above): nothing more is rolled and nothing is put back; $rolled runs ${sha:0:12} and serves" ;;
+    *) fail "the cross-build gate ended with code $code (above): nothing more is rolled and nothing is put back; $rolled runs ${sha:0:12} and serves" ;;
+    esac
+}
+
 # Runs one call of a roll's plan (as --dry-run prints them) on one host, to
 # go on with a roll from where it stopped.
 step() {
@@ -2791,6 +2877,7 @@ roll | back)
         shift 2
         roll_one_by_one "$verb" "$sha" "$@"
     else
+        [ -z "$cross_build" ] || fail "--cross-build is only for a roll --one-by-one"
         roll "$@"
     fi
     ;;
