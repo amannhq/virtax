@@ -22,10 +22,12 @@ fn can(applies: Option<Applies>, rules: u32) -> bool {
     applies.is_some_and(|applies| applies.from <= rules && rules <= applies.to)
 }
 
-/// What every node has said its build applies, by name: each control node
-/// from `controls`, and each member that is alive; a member that is down has
-/// not said, and holds a raise back.
-fn said<'a>(state: &'a proto::State, controls: &'a [String]) -> Vec<(String, Option<Applies>)> {
+/// What every node has said its build applies, by name, as the state has
+/// it: each control node that has said its build, and each member, which
+/// holds a raise back while it is down as one that has said nothing does.
+/// The leader judges a raise by it, and every node judges the raise again by
+/// it as it applies it, so that the two can never disagree.
+fn said(state: &proto::State) -> Vec<(String, Option<Applies>)> {
     let members = state.members.iter().filter_map(|member| {
         let name = match member.node.as_ref()?.kind.as_ref()? {
             proto::learner::Kind::Worker(worker) => worker.name.clone(),
@@ -34,18 +36,32 @@ fn said<'a>(state: &'a proto::State, controls: &'a [String]) -> Vec<(String, Opt
         let alive = member.health() == proto::Health::Alive;
         Some((name, member.applies.filter(|_| alive)))
     });
-    controls
-        .iter()
+    state
+        .control_builds
+        .keys()
         .map(|name| (name.clone(), state.control_applies.get(name).copied()))
         .chain(members)
         .collect()
 }
 
+/// What every node has said, with each configured control node that has not
+/// said its build yet, as one that has said nothing.
+fn said_by_all(state: &proto::State, controls: &[String]) -> Vec<(String, Option<Applies>)> {
+    let mut nodes = said(state);
+    for name in controls {
+        if !nodes.iter().any(|(known, _)| known == name) {
+            nodes.push((name.clone(), None));
+        }
+    }
+    nodes
+}
+
 /// The newest rules some node's build applies, when they are newer than the
 /// agreed ones and some node holds a raise to them back: none when no node
-/// applies newer rules, or every node can follow.
+/// applies newer rules, or every node can follow. `controls` are the control
+/// nodes the configuration names.
 pub fn raise(state: &proto::State, controls: &[String]) -> Option<Raise> {
-    let nodes = said(state, controls);
+    let nodes = said_by_all(state, controls);
     let to = nodes
         .iter()
         .filter_map(|(_, applies)| applies.map(|applies| applies.to))
@@ -62,15 +78,22 @@ pub fn raise(state: &proto::State, controls: &[String]) -> Option<Raise> {
 }
 
 /// The newest rules every node can apply, when they are newer than the
-/// agreed ones: what the cluster's rules may be raised to now.
+/// agreed ones: what the leader raises the cluster's rules to. It asks what
+/// every node applies as the raise's own apply judges it (`all_can`), and
+/// more: every control node the configuration names must have said it, so
+/// that the leader never proposes a raise the apply would refuse, nor one
+/// past a control node that has not said its build yet.
 pub fn raisable(state: &proto::State, controls: &[String]) -> Option<u32> {
     let agreed = crate::rules_of(state);
-    let nodes = said(state, controls);
+    let nodes = said_by_all(state, controls);
     let newest = nodes
         .iter()
         .map(|(_, applies)| applies.map(|applies| applies.to))
         .min()??;
-    (newest > agreed && nodes.iter().all(|(_, applies)| can(*applies, newest))).then_some(newest)
+    (newest > agreed
+        && nodes.iter().all(|(_, applies)| can(*applies, newest))
+        && all_can(state, newest))
+    .then_some(newest)
 }
 
 /// Whether every node that runs, each control node and each member that is
@@ -87,19 +110,10 @@ pub fn all_run(state: &proto::State, build: &str) -> bool {
 }
 
 /// Whether every node the state knows can apply `rules`, judged from the
-/// state alone, as each node does when it applies a raise: every control node
-/// that said its build, and every member, by what it last said. A node that
-/// has not said what its build applies holds the raise back.
+/// state alone, as each node does when it applies a raise and as the leader
+/// does before it proposes one.
 pub fn all_can(state: &proto::State, rules: u32) -> bool {
-    let members = state
-        .members
-        .iter()
-        .all(|member| can(member.applies, rules));
-    let controls = state
-        .control_builds
-        .keys()
-        .all(|name| can(state.control_applies.get(name).copied(), rules));
-    members && controls
+    said(state).iter().all(|(_, applies)| can(*applies, rules))
 }
 
 #[cfg(test)]

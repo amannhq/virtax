@@ -361,3 +361,60 @@ async fn a_wait_for_a_change_this_node_will_never_show_ends_with_what_holds_it_u
         "a wait begun while held ends at once"
     );
 }
+
+/// What openraft does to a node it sends a snapshot: the state machine takes
+/// it, then the log is purged up to it. A real raft node must start again on
+/// that keep, held up on the build that could not follow, and caught up on
+/// one that can.
+#[tokio::test]
+async fn a_raft_node_whose_snapshot_was_set_aside_and_its_log_purged_starts_again() {
+    use openraft::storage::RaftLogStorage;
+
+    let directory = tempfile::tempdir().expect("a directory");
+    let keep = directory.path().join("w1");
+    std::fs::create_dir_all(&keep).expect("its keep");
+    {
+        let mut log = Log::open(&keep.join("log")).expect("the log opens");
+        let mut machine = Machine::open_applying(&keep.join("state.sqlite"), &mut log, FIRST)
+            .await
+            .expect("the state opens");
+        let entries = |last: u64| {
+            std::iter::once(EntryOf::<Types>::new_blank(id(0)))
+                .chain((1..=last).map(joined))
+                .collect::<Vec<_>>()
+        };
+        written(&mut log, entries(10)).await;
+        machine
+            .apply(tokio_stream::iter(
+                entries(5).into_iter().map(|entry| Ok((entry, None))),
+            ))
+            .await
+            .expect("applied up to 5: the snapshot at 10 comes from ahead of it");
+        let (meta, bytes) = snapshot_at(10, 2);
+        machine
+            .install_snapshot(&meta, bytes)
+            .await
+            .expect("set aside");
+        log.purge(id(10))
+            .await
+            .expect("the log purged up to the snapshot");
+    }
+    let name = crate::node::NodeName::from(String::from("w1"));
+    let network = || super::super::Network::new(crate::proof::NodeProof::new(None));
+    let (raft, shared) = super::super::start_applying(&name, &keep, network(), FIRST)
+        .await
+        .expect("a raft node on the build that could not follow starts again");
+    assert!(shared.held().is_some_and(|why| why.contains("rules 2")));
+    raft.shutdown().await.expect("it stops");
+    drop(raft);
+    let (raft, shared) = super::super::start_applying(&name, &keep, network(), NEWER)
+        .await
+        .expect("a raft node on a build that can follow starts");
+    assert_eq!(shared.held(), None);
+    assert_eq!(
+        names(&shared.current().state),
+        ["w9"],
+        "it holds the snapshot's state"
+    );
+    raft.shutdown().await.expect("it stops");
+}
