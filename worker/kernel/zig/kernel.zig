@@ -212,6 +212,14 @@ pub const away = struct {
     pub const reportFailed = virtax_away_report_failed;
     extern fn virtax_held_pages() u64;
     extern fn virtax_away_kick() void;
+    extern fn virtax_away_writer_waits() void;
+    extern fn virtax_away_writer_done() void;
+    extern fn virtax_away_hurried() bool;
+    pub const writerWaits = virtax_away_writer_waits;
+    pub const writerDone = virtax_away_writer_done;
+    pub const hurried = virtax_away_hurried;
+    extern fn virtax_away_found_full() void;
+    pub const foundFull = virtax_away_found_full;
     extern fn virtax_away_flush_soon() void;
     extern fn virtax_away_freed() void;
     extern fn virtax_away_seen() u64;
