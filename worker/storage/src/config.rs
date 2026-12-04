@@ -228,10 +228,10 @@ mod tests {
             paths = ["10.0.0.1:4420", "10.0.0.2:4420"]
             subsystem = "nqn.2024-01.example:pool"
             host_nqn = "nqn.2014-08.example:host"
-            host_id = "9927973b-576a-4b2a-a9dc-46476fbd21e1"
+            host_id = "00000000-0000-4000-8000-000000000001"
 
             [pools.storage-2]
-            nguid = "91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"
+            nguid = "00000000-0000-4000-8000-0000000000bb"
 
             [pools.scratch]
             file = "/var/tmp/pool"
@@ -246,8 +246,8 @@ mod tests {
         };
         assert_eq!(target.paths.len(), 2);
         assert_eq!(target.connections, CONNECTIONS);
-        assert_eq!(nguid.0[0], 0x91);
-        assert_eq!(target.host_id.0[15], 0xe1);
+        assert_eq!(nguid.0[15], 0xbb);
+        assert_eq!(target.host_id.0[15], 0x01);
         assert_eq!(
             config.pools.get("scratch"),
             Some(&PoolSource::File {
@@ -264,7 +264,7 @@ mod tests {
             node = "worker-0"
             local = "/tmp/x"
             [pools.storage-2]
-            nguid = "91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"
+            nguid = "00000000-0000-4000-8000-0000000000bb"
             "#,
         );
         assert!(matches!(
