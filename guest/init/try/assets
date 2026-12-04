@@ -1,4 +1,15 @@
 #!/bin/sh
+# Builds the guest's init into DIRECTORY/init (init itself as root, its library
+# named by its sha256, and the C library's files they need in lib/) and, given
+# the guest kernel's tree, the guest module into DIRECTORY/kernel; prints the
+# library's name last.
+#
+# Init is built in the container guest/init/builder describes, from the
+# checkout at /src, cargo's registry at /cargo and its own target directory at
+# /target, with the toolchain rust-toolchain.toml names: no path of the
+# builder and no file of the builder's own system is built into it, so the
+# same source gives the same bytes on any builder (guest/init/try/source says
+# what that source is). Needs docker.
 set -eu
 
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then
@@ -12,17 +23,42 @@ fi
 mkdir -p "$1/init/lib"
 out=$(cd "$1" && pwd)
 cd "$(dirname "$0")/../../.."
+repo=$(pwd)
 
-cargo build --release --package virtax-init --features guest >&2
-built=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release
+target=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+toolchain=$(rustc --print sysroot)
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+mkdir -p "$target/guest-init" "$cargo_home/registry" "$cargo_home/git"
 
-install -m 0755 "$built/virtax-init" "$out/init/root"
-name=$(sha256sum "$built/libvirtax_init.so" | cut -d ' ' -f 1)
-install -m 0644 "$built/libvirtax_init.so" "$out/init/$name"
+recipe=guest/init/builder/Dockerfile
+image=virtax-guest-builder:$(sha256sum "$recipe" | cut -c1-16)
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+    echo "assets: building $image from $recipe" >&2
+    docker build --quiet --tag "$image" - <"$recipe" >&2
+fi
 
-for needed in $(ldd "$built/virtax-init" "$built/libvirtax_init.so" | awk '/=> \// { print $3; next } /^\t\// { print $1 }' | sort -u); do
-    install -m 0755 "$(readlink -f "$needed")" "$out/init/lib/$(basename "$needed")"
+docker run --rm --user "$(id -u):$(id -g)" --network host \
+    --volume "$repo:/src:ro" \
+    --volume "$toolchain:/toolchain:ro" \
+    --volume "$cargo_home/registry:/cargo/registry" \
+    --volume "$cargo_home/git:/cargo/git" \
+    --volume "$target/guest-init:/target" \
+    --volume "$out/init:/out" \
+    --env HOME=/tmp --env CARGO_HOME=/cargo --env CARGO_TARGET_DIR=/target \
+    --env PATH=/toolchain/bin:/usr/bin:/bin --env CARGO_INCREMENTAL=0 \
+    --workdir /src "$image" sh -euc '
+cargo build --release --locked --package virtax-init --features guest >&2
+built=/target/release
+install -m 0755 "$built/virtax-init" /out/root
+name=$(sha256sum "$built/libvirtax_init.so" | cut -d " " -f 1)
+install -m 0644 "$built/libvirtax_init.so" "/out/$name"
+for needed in $(ldd "$built/virtax-init" "$built/libvirtax_init.so" | awk "/=> \\// { print \$3; next } /^\\t\\// { print \$1 }" | sort -u); do
+    install -m 0755 "$(readlink -f "$needed")" "/out/lib/$(basename "$needed")"
 done
+echo "$name" >/out/.library
+'
+name=$(cat "$out/init/.library")
+rm -f "$out/init/.library"
 
 if [ -n "$tree" ]; then
     module=$(VIRTAX_KERNEL_HEADERS=$tree cargo build --release --package virtax-guest-module --message-format=json |
