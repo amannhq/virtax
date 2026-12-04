@@ -58,7 +58,8 @@
 # NET_IMAGE (nicolaka/netshoot, pinned), NET_RANGE (public), NET_OUTSIDE (109.94.97.83), NET_OUTSIDE_SSH (ctl-0),
 # NET_INGRESS (virtax-ingress-0), NET_INGRESS_SSH (ctl-0), NET_INGRESS_LOG (/var/tmp/virtax-ingress/node/ingress.log),
 # NET_HOST_ID, NET_HOST, NET_HOST_CERTIFICATE, NET_DNS_SERVER (109.94.97.83), NET_DNS_NAMES (ns1.staging.virtax.dev),
-# NET_SECONDS (10), NET_UDP_RATE (100M), NET_BULK_REPLY (200M), NET_RETRANS (0.001), NET_FLOOR (0.1), NET_KEEP=1,
+# NET_DNS_OUTSIDE_RATE (250: outside names asked from inside, at most this many a second, under what the workers'
+# own firewall lets a host send to a name server), NET_SECONDS (10), NET_UDP_RATE (100M), NET_BULK_REPLY (200M), NET_RETRANS (0.001), NET_FLOOR (0.1), NET_KEEP=1,
 # JUDGE_SSH ("worker-0=ubuntu@10.0.0.1 ...").
 set -uo pipefail
 
@@ -593,7 +594,7 @@ for home in "$a" "$b"; do
     want=$(probe_here pattern "$big" | sha256sum | cut -c1-64)
     echo "files $(mbps "$(awk '{ print $1 * 8 }' <<<"$get_said")") $(mbps "$(awk '{ print $3 * 8 }' <<<"$put_said")") $([ "$(awk '{ print $2 }' <<<"$get_said")" = "$want" ] && [ "$(awk '{ print $2 }' <<<"$put_said")" = "$want" ] && echo ok || echo DIFFERS)" >>"$notes"
     resolver=$(inside "$p-a" awk '/^nameserver/ { print $2; exit }' /etc/resolv.conf)
-    for name in example.com github.com; do echo "dns outside:$name $(probe_in "$p-a" dns "$resolver" "$name" any 5)" >>"$notes"; done
+    for name in example.com github.com; do echo "dns outside:$name $(probe_in "$p-a" dns "$resolver" "$name" any 5 "${NET_DNS_OUTSIDE_RATE:-250}")" >>"$notes"; done
     window egress "$home" "$start"
     judge egress "$notes" inside "$home"; tail -n 1 "$state/results"
 
