@@ -2444,6 +2444,10 @@ mod batch_tests;
 mod usage_tests;
 
 #[cfg(test)]
+#[path = "real_silent_leader_tests.rs"]
+mod silent_leader_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

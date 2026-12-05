@@ -109,7 +109,14 @@ impl Cluster {
 
     pub fn new(node: Node, common: Common) -> Result<Self, virtax_program::Error> {
         let proof = NodeProof::new(common.node_key.as_ref());
-        let proposer = Proposer::new(node.name().clone(), &common, &proof, None)?;
+        let heard = Arc::<heard::Heard>::default();
+        let proposer = Proposer::new(
+            node.name().clone(),
+            &common,
+            &proof,
+            None,
+            Arc::clone(&heard),
+        )?;
         Ok(Self {
             node,
             common,
@@ -121,7 +128,7 @@ impl Cluster {
             seen: Seen::default(),
             helds: Helds::default(),
             said: Said::default(),
-            heard: Arc::default(),
+            heard,
             raise_due: RaiseDue::default(),
             _raft_metrics: None,
         })
@@ -147,7 +154,14 @@ impl Cluster {
                 tracing::debug!(%error, "the cluster was started before");
             }
         }
-        let proposer = Proposer::new(node.name().clone(), &common, &proof, Some(raft.clone()))?;
+        let heard = Arc::<heard::Heard>::default();
+        let proposer = Proposer::new(
+            node.name().clone(),
+            &common,
+            &proof,
+            Some(raft.clone()),
+            Arc::clone(&heard),
+        )?;
         let repository = Arc::new(Repository::new(Some(shared)));
         let raft_metrics = raft::metrics::observe(&raft, &common.controls, Arc::clone(&repository));
         Ok(Self {
@@ -161,7 +175,7 @@ impl Cluster {
             seen: Seen::default(),
             helds: Helds::default(),
             said: Said::default(),
-            heard: Arc::default(),
+            heard,
             raise_due: RaiseDue::default(),
             _raft_metrics: Some(raft_metrics),
         })
