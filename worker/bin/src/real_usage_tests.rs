@@ -11,8 +11,12 @@ use crate::cluster::Cluster as _;
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// This test process's own addresses on loopback, one prefix for all of them.
+static PREFIX: std::sync::LazyLock<Ipv4Addr> =
+    std::sync::LazyLock::new(virtax_program::testing::loopback);
+
 fn at(d: u8) -> Ipv4Addr {
-    let [_, b, c, _] = virtax_program::testing::loopback().octets();
+    let [_, b, c, _] = PREFIX.octets();
     Ipv4Addr::new(127, b, c, d)
 }
 

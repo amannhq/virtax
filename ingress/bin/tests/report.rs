@@ -151,11 +151,20 @@ mod among_control_nodes {
 
     const PATIENCE: Duration = Duration::from_secs(20);
 
-    fn common() -> Common {
-        let [_, b, c, _] = virtax_program::testing::loopback().octets();
+    /// This test process's own addresses on loopback, one prefix for all of them.
+    static PREFIX: std::sync::LazyLock<Ipv4Addr> =
+        std::sync::LazyLock::new(virtax_program::testing::loopback);
+
+    fn at(d: u8) -> Ipv4Addr {
+        let [_, b, c, _] = PREFIX.octets();
+        Ipv4Addr::new(127, b, c, d)
+    }
+
+    /// Three control nodes at `first` and the two addresses after it.
+    fn common(first: u8) -> Common {
         let controls = (0..3)
             .map(|n| {
-                let at = Ipv4Addr::new(127, b, c, 230 + n);
+                let at = at(first + n);
                 format!("{{ name = \"ctl-{n}\", at = \"{at}\" }}")
             })
             .collect::<Vec<_>>()
@@ -202,6 +211,21 @@ mod among_control_nodes {
         control.cluster.stop().await;
     }
 
+    fn report(common: &Common, stop: &CancellationToken) {
+        tokio::spawn(virtax_ingress::report::report(
+            NodeName::from("ingress-0".to_owned()),
+            IngressConfig {
+                addresses: Vec::new(),
+                dns: None,
+            },
+            common.controls.clone(),
+            NodeProof::new(common.node_key.as_ref()),
+            || None,
+            Duration::from_millis(200),
+            stop.clone(),
+        ));
+    }
+
     fn seen(control: &Up) -> Option<Instant> {
         control
             .cluster
@@ -233,25 +257,14 @@ mod among_control_nodes {
     async fn the_leader_hears_the_ingress_node_while_the_first_control_node_is_down_and_after_the_leader_changes()
      {
         let keep = tempfile::tempdir().unwrap();
-        let common = common();
+        let common = common(230);
         let (second, third) = (
             up(&common, 1, keep.path()).await,
             up(&common, 2, keep.path()).await,
         );
         let stop = CancellationToken::new();
         let started = Instant::now();
-        tokio::spawn(virtax_ingress::report::report(
-            NodeName::from("ingress-0".to_owned()),
-            IngressConfig {
-                addresses: Vec::new(),
-                dns: None,
-            },
-            common.controls.clone(),
-            NodeProof::new(common.node_key.as_ref()),
-            || None,
-            Duration::from_millis(200),
-            stop.clone(),
-        ));
+        report(&common, &stop);
         let leader = heard_by_leader(&[&second, &third], started).await;
 
         let first = up(&common, 0, keep.path()).await;
@@ -274,5 +287,43 @@ mod among_control_nodes {
         for control in left {
             down(control).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_control_node_never_keeps_the_leader_from_hearing_the_ingress_node() {
+        let keep = tempfile::tempdir().unwrap();
+        let common = common(235);
+        let silent = std::net::TcpListener::bind(SocketAddr::new(at(235).into(), ports::NODES))
+            .expect("the silent control node listens");
+        let (second, third) = (
+            up(&common, 1, keep.path()).await,
+            up(&common, 2, keep.path()).await,
+        );
+        let stop = CancellationToken::new();
+        let started = Instant::now();
+        report(&common, &stop);
+        let leader = heard_by_leader(&[&second, &third], started).await;
+
+        let watched = Instant::now();
+        let mut longest = Duration::ZERO;
+        while watched.elapsed() < 2 * virtax_ingress::report::PATIENCE {
+            let last = seen(leader).expect("the leader has heard the ingress node");
+            longest = longest.max(last.elapsed());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            longest < virtax_ingress::report::PATIENCE / 2,
+            "a control node that takes the connection and never answers keeps the leader from \
+             hearing the ingress node for {longest:?} at a time"
+        );
+        assert!(
+            longest < Duration::from_secs(common.dead_after.0),
+            "the leader never finds the ingress node dead"
+        );
+
+        stop.cancel();
+        drop(silent);
+        down(&second).await;
+        down(&third).await;
     }
 }
