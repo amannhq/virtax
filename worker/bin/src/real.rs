@@ -28,6 +28,9 @@ pub(crate) const PILE: usize = 500;
 /// How often a report proposed at once is tried before it is given up.
 const NOW_TRIES: u32 = 20;
 const AGAIN: Duration = Duration::from_secs(1);
+/// How long one control node may take to answer a usage report sent to
+/// several: a control node that does not answer at all holds up no other.
+const USAGE_PATIENCE: Duration = Duration::from_secs(2);
 const BOOT: &str = "boot";
 
 #[derive(Debug, Clone)]
@@ -247,6 +250,30 @@ impl Real {
     /// with every usage report; set once, from its own configuration.
     pub fn overcommits(&self, overcommit: virtax_cluster::Overcommit) {
         let _ = self.overcommit.set(overcommit);
+    }
+
+    /// The client this worker sends its usage to `control` with: made once
+    /// per control node and kept.
+    fn usage_client(&self, control: &virtax_cluster::Control) -> Option<Nodes> {
+        let mut clients = self
+            .usage
+            .lock()
+            .expect("the usage clients are not poisoned");
+        if let Some(client) = clients.get(control.name.as_str()) {
+            return Some(client.clone());
+        }
+        let Ok(channel) =
+            virtax_program::tcp_channel(control.at.as_str(), virtax_cluster::ports::NODES)
+        else {
+            tracing::warn!(control = %control.name.as_str(), "the control node's address is unusable");
+            return None;
+        };
+        let client = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
+            channel,
+            self.proof.carry(),
+        );
+        clients.insert(control.name.as_str().to_owned(), client.clone());
+        Some(client)
     }
 
     fn overcommit(&self) -> virtax_cluster::Overcommit {
@@ -1805,46 +1832,32 @@ impl Cluster for Real {
             &sizes,
         );
         request.held = self.cluster.repository().held();
-        let Some(control) = self
-            .cluster
-            .leader()
-            .or_else(|| self.cluster.controls().first())
-            .cloned()
-        else {
-            return;
+        let controls = match self.cluster.leader() {
+            Some(leader) => vec![leader.clone()],
+            None => self.cluster.controls().to_vec(),
         };
-        let client = {
-            let mut clients = self
-                .usage
-                .lock()
-                .expect("the usage clients are not poisoned");
-            match clients.get(control.name.as_str()) {
-                Some(client) => client.clone(),
-                None => {
-                    let Ok(channel) = virtax_program::tcp_channel(
-                        control.at.as_str(),
-                        virtax_cluster::ports::NODES,
-                    ) else {
-                        tracing::warn!(control = %control.name.as_str(), "the control node's address is unusable");
-                        return;
-                    };
-                    let client = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
-                        channel,
-                        self.proof.carry(),
-                    );
-                    clients.insert(control.name.as_str().to_owned(), client.clone());
-                    client
+        let mut sending = tokio::task::JoinSet::new();
+        for control in controls {
+            let Some(mut client) = self.usage_client(&control) else {
+                continue;
+            };
+            let request = request.clone();
+            sending.spawn(async move {
+                match tokio::time::timeout(USAGE_PATIENCE, client.usage(request)).await {
+                    Ok(Ok(_)) => {
+                        tracing::debug!(control = %control.name.as_str(), "the usage was taken")
+                    }
+                    Ok(Err(status)) => {
+                        tracing::warn!(%status, control = %control.name.as_str(), "the usage was not taken")
+                    }
+                    Err(_) => {
+                        tracing::warn!(control = %control.name.as_str(), "the control node did not take the usage in time")
+                    }
                 }
-            }
-        };
-        match client.clone().usage(request).await {
-            Ok(_) => {
-                tracing::debug!(?usage, control = %control.name.as_str(), "the usage was taken")
-            }
-            Err(status) => {
-                tracing::warn!(%status, control = %control.name.as_str(), "the usage was not taken")
-            }
+            });
         }
+        sending.join_all().await;
+        tracing::debug!(?usage, "the usage is sent");
     }
 }
 
@@ -2425,6 +2438,10 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
 
 #[cfg(test)]
 mod batch_tests;
+
+#[cfg(test)]
+#[path = "real_usage_tests.rs"]
+mod usage_tests;
 
 #[cfg(test)]
 mod tests {

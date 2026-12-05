@@ -125,6 +125,7 @@ pub async fn run(flags: Flags) -> anyhow::Result<()> {
         controls,
         proof,
         move || repository.held(),
+        report::EVERY,
         stop.clone(),
     ));
 

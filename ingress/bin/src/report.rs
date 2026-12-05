@@ -26,12 +26,15 @@ pub fn here(from: &NodeName, config: &IngressConfig) -> HereRequest {
     }
 }
 
+/// Tells every control node, each `every`, that this ingress node is here:
+/// all of them, so that whichever leads hears it.
 pub async fn report(
     from: NodeName,
     config: IngressConfig,
     controls: Vec<Control>,
     proof: NodeProof,
     held: impl Fn() -> Option<String>,
+    every: Duration,
     stop: CancellationToken,
 ) {
     let mut request = here(&from, &config);
@@ -50,7 +53,7 @@ pub async fn report(
             }
         })
         .collect();
-    let mut ticks = tokio::time::interval(EVERY);
+    let mut ticks = tokio::time::interval(every);
     loop {
         tokio::select! {
             () = stop.cancelled() => return,

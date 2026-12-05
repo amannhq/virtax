@@ -193,6 +193,9 @@ pub trait Cluster: Send + Sync + 'static {
 
     fn grant(&self, layer: &AnyLayer) -> impl Future<Output = Result<Placed, Refused>> + Send;
 
+    /// Tells the control nodes `usage`: the leader alone while this worker
+    /// knows one, every control node while it knows none, so that whichever
+    /// leads hears it.
     fn usage(&self, usage: Usage) -> impl Future<Output = ()> + Send;
 
     /// Keeps how large each pool volume is, as this worker's storage server
