@@ -2,7 +2,7 @@ use std::fmt::Debug;
 use std::io;
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -82,6 +82,11 @@ pub struct Log {
     /// One past the index of the last entry the kept state has applied, 0
     /// when nothing is kept: the log is never purged past it.
     kept: Arc<AtomicU64>,
+    /// The rules of the state this node has applied, as the state machine
+    /// tells them: from rules 3 on, entries are written compact.
+    rules: Arc<AtomicU32>,
+    /// Whether this run of the node has said that it writes entries compact.
+    compact_said: Arc<AtomicBool>,
 }
 
 fn after(index: u64) -> u64 {
@@ -98,7 +103,14 @@ impl Log {
             waiting: Arc::new(AtomicBool::new(false)),
             flushed: Arc::new(watch::Sender::new(last.map_or(0, |id| after(id.index)))),
             kept: Arc::new(AtomicU64::new(0)),
+            rules: Arc::new(AtomicU32::new(0)),
+            compact_said: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Where the state machine tells the rules of the state it applied.
+    pub(crate) fn rules(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.rules)
     }
 
     /// Follows how far the log is written to disk.
@@ -210,11 +222,7 @@ impl Log {
             .entries
             .get(index.to_be_bytes())
             .map_err(io)?
-            .map(|value| {
-                serde_json::from_slice::<EntryOf<Types>>(&value)
-                    .map(|entry| entry.log_id)
-                    .map_err(io)
-            })
+            .map(|value| super::entry::decode(&value).map(|entry| entry.log_id))
             .transpose()
     }
 
@@ -244,9 +252,7 @@ fn last_in(opened: &Opened) -> io::Result<Option<LogIdOf<Types>>> {
         .last_key_value()
         .map(|guard| {
             let value = guard.value().map_err(io)?;
-            serde_json::from_slice::<EntryOf<Types>>(&value)
-                .map(|entry| entry.log_id)
-                .map_err(io)
+            super::entry::decode(&value).map(|entry| entry.log_id)
         })
         .transpose()
 }
@@ -267,7 +273,7 @@ impl RaftLogReader<Types> for Log {
             .range(from.to_be_bytes()..)
             .map(|guard| {
                 let value = guard.value().map_err(io)?;
-                serde_json::from_slice::<EntryOf<Types>>(&value).map_err(io)
+                super::entry::decode(&value)
             })
             .take_while(|entry| {
                 entry
@@ -325,18 +331,30 @@ impl RaftLogStorage<Types> for Log {
         I::IntoIter: OptionalSend,
     {
         let mut last = None;
+        let mut first = None;
+        let compact = self.rules.load(Ordering::Acquire) >= super::entry::COMPACT_RULES;
         let changes = entries
             .into_iter()
             .map(|entry| {
+                first.get_or_insert(entry.log_id.index);
                 last = Some(entry.log_id.index);
                 Ok(Change::Insert(
                     Space::Entries,
                     entry.log_id.index.to_be_bytes().to_vec(),
-                    serde_json::to_vec(&entry).map_err(io)?,
+                    super::entry::encode(&entry, compact)?,
                 ))
             })
             .collect::<io::Result<Vec<_>>>()?;
         self.written("entries", &changes).await?;
+        if compact
+            && let Some(first) = first
+            && !self.compact_said.swap(true, Ordering::Relaxed)
+        {
+            tracing::info!(
+                from = first,
+                "this node keeps the cluster's changes in its log compact from this entry on, as rules 3 have it"
+            );
+        }
         if let Some(last) = last {
             self.flushed.send_if_modified(|flushed| {
                 let moved = after(last) > *flushed;
@@ -395,6 +413,21 @@ impl RaftLogStorage<Types> for Log {
         }
         drop(opened);
         self.written("a purge", &changes).await
+    }
+}
+
+#[cfg(test)]
+impl Log {
+    /// The bytes the entry at `index` is stored as, for tests that look at
+    /// its form.
+    pub(crate) async fn stored(&self, index: u64) -> Option<Vec<u8>> {
+        self.current()
+            .await
+            .entries
+            .get(index.to_be_bytes())
+            .ok()
+            .flatten()
+            .map(|value| value.to_vec())
     }
 }
 

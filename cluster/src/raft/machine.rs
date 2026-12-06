@@ -149,6 +149,8 @@ pub struct Machine {
     kept_when: Instant,
     /// Tells the log how far it may be purged: one past the position kept.
     kept_at: Arc<AtomicU64>,
+    /// Tells the log and the network the rules of the state as applied.
+    rules: Arc<std::sync::atomic::AtomicU32>,
     /// How far the log is on disk: an entry is applied only once it is.
     flushed: watch::Receiver<u64>,
     dropper: Dropper,
@@ -432,6 +434,8 @@ impl Machine {
         });
         let (agreed, _) = broadcast::channel(4096);
         let kept_at = log.kept();
+        let rules = log.rules();
+        rules.store(crate::rules_of(&kept.state), Ordering::Release);
         kept_at.store(purge_bound(on_disk.as_ref(), base), Ordering::Release);
         let mut machine = Self {
             connection: Arc::new(Mutex::new(connection)),
@@ -448,6 +452,7 @@ impl Machine {
             keep_after_entries: KEEP_AFTER_ENTRIES,
             kept_when: Instant::now(),
             kept_at,
+            rules,
             flushed: log.flushed(),
             dropper: Dropper::start(),
             applies,
@@ -577,6 +582,8 @@ impl Machine {
         for (_, spare) in self.spares.drain(..) {
             self.dropper.hand(spare);
         }
+        self.rules
+            .store(crate::rules_of(&self.kept.state), Ordering::Release);
         let replaced = self.shared.current.send_replace(Current {
             at: Position(self.kept.applied.as_ref().map_or(0, |id| id.index)),
             state: Arc::new(self.kept.state.clone()),
@@ -600,6 +607,8 @@ impl Machine {
     fn hand_over(&mut self) {
         let batch = std::mem::take(&mut self.unpublished);
         let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
+        self.rules
+            .store(crate::rules_of(&self.kept.state), Ordering::Release);
         let state = Arc::new(std::mem::take(&mut self.kept.state));
         let replaced = self.shared.current.send_replace(Current {
             at: Position(at),
@@ -881,3 +890,6 @@ mod replaced_tests;
 
 #[cfg(test)]
 mod copies_tests;
+
+#[cfg(test)]
+mod compact_tests;

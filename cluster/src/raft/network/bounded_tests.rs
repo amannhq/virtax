@@ -29,7 +29,7 @@ fn request(sizes: &[usize]) -> AppendEntriesRequest<Types> {
 }
 
 fn sent(sizes: &[usize], most: usize) -> Vec<u64> {
-    bounded(request(sizes), most)
+    bounded(request(sizes), most, false)
         .entries
         .iter()
         .map(|entry| entry.log_id.index)

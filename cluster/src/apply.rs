@@ -2578,6 +2578,9 @@ mod reported_many_tests;
 mod point_carried_tests;
 
 #[cfg(test)]
+mod rules_tests;
+
+#[cfg(test)]
 mod point_failed_tests;
 
 #[cfg(test)]

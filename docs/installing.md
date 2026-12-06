@@ -178,7 +178,15 @@ Stop or hibernate the machines (a stopped or hibernated machine is on no worker)
 
 #### From 0.1.2 to 0.1.3
 
-Set `[release] version = "0.1.3"` and run `up`: it updates the control nodes first, then each worker once its machines have moved off it, then the ingress nodes. Both releases apply changes by rules 1 and 2, so nothing is raised, and any node can be given 0.1.2 again. Release 0.1.3 adds no key to `cluster.toml`, its host module is 0.1.2's, and its guest's files are 0.1.2's. From 0.1.1, the notes below hold for 0.1.3 as they do for 0.1.2.
+Set `[release] version = "0.1.3"` and run `up`: it updates the control nodes first, then each worker once its machines have moved off it, then the ingress nodes. Release 0.1.3 applies changes by rules 1 to 3, and 0.1.2 by rules 1 and 2, so the cluster stays on rules 2 while any node runs 0.1.2. Once the last node runs 0.1.3, the leader raises the rules to 3 when `raise_after` has passed, an hour unless given. Until the raise any node can be given 0.1.2 again; from the raise on none can, and a node of 0.1.2 is not let in.
+
+Rules 3 change nothing in how a change is applied. They are for the form in which a node keeps the cluster's changes in its log and sends them to the other nodes: the change's own bytes with its place in the log, where the releases before keep and send text several times that size. An entry takes about a quarter of the room on disk and in memory, and one read back for a node that lags takes a twentieth of the time. Each node keeps its log in the new form from the first entry it writes after it has applied the raise, and reads both forms for as long as its log holds any of the old one.
+
+Do not give a node 0.1.2 or older once the rules are 3. Such a release cannot read the new form: its program stops as it starts, with `cannot keep the log: expected value at line 1 column 1`, on a control node, a worker and an ingress node alike. It does not damage the log (only the log's own housekeeping files are rewritten), and given 0.1.3 again the node starts where it was.
+
+Release 0.1.3 adds no key to `cluster.toml`, its host module is 0.1.2's, and its guest's files are 0.1.2's. From 0.1.1, upgrade as the notes below say for 0.1.2: the cluster stays on rules 1 while any node runs 0.1.1, and once the last node runs 0.1.3 the leader raises it straight to 3.
+
+A cluster installed with 0.1.3 starts on rules 1 and raises itself straight to 3, once its nodes have been able to apply them for `raise_after`; `raise_after = 0` raises at once.
 
 #### From 0.1.1 to 0.1.2
 

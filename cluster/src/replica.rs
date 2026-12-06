@@ -41,7 +41,16 @@ fn answer<T: Serialize, E: std::fmt::Display>(result: Result<T, E>) -> Result<Ve
 impl replica_server::Replica for Replica {
     async fn learn(&self, request: Request<LearnRequest>) -> Result<Response<LearnAnswer>, Status> {
         let raft = self.raft()?;
-        let rpc: AppendEntriesRequest<Types> = read(&request.into_inner().raft)?;
+        let request = request.into_inner();
+        let mut rpc: AppendEntriesRequest<Types> = read(&request.raft)?;
+        if !request.entries.is_empty() {
+            rpc.entries = request
+                .entries
+                .iter()
+                .map(|entry| crate::raft::entry::decode(entry))
+                .collect::<Result<_, _>>()
+                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        }
         let result = raft
             .append_entries(rpc)
             .await
@@ -58,6 +67,7 @@ impl replica_server::Replica for Replica {
         Ok(Response::new(LearnAnswer {
             at,
             raft: answer(result)?,
+            reads_compact: true,
         }))
     }
 

@@ -36,6 +36,7 @@ fn configure(directory: &Path, address: std::net::Ipv4Addr) -> std::path::PathBu
             controls = [{{ name = "ctl-0", at = "{address}" }}]
             kek = "kek"
             node_key = "node-key"
+            {raise}
 
             [own]
             name = "ctl-0"
@@ -43,7 +44,11 @@ fn configure(directory: &Path, address: std::net::Ipv4Addr) -> std::path::PathBu
             listen = "{address}"
             keep = "{keep}"
             "#,
-            keep = directory.join("keep").display()
+            keep = directory.join("keep").display(),
+            raise = match std::env::var("VIRTAX_LOAD_RAISE").is_ok() {
+                true => "raise_after = 0",
+                false => "",
+            },
         ),
     )
     .expect("the configuration is written");
@@ -164,6 +169,35 @@ async fn life(api: &Channel, proof: &Proof, up: &mut Up, network: &str, stays: b
         .remove(disk::RemoveRequest { disk: made.id })
         .await
         .expect("disk removed");
+}
+
+/// How many KiB the files under `path` take.
+fn kib(path: &Path) -> u64 {
+    std::fs::read_dir(path).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(
+                |entry| match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    true => kib(&entry.path()),
+                    false => entry.metadata().map_or(0, |meta| meta.len() / 1024),
+                },
+            )
+            .sum()
+    })
+}
+
+/// How many bytes the process passed to writes, and how many reached the
+/// disk, so far.
+fn written(pid: u32) -> (u64, u64) {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+    let field = |key: &str| {
+        text.lines()
+            .find(|line| line.starts_with(key))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (field("wchar:"), field("write_bytes:"))
 }
 
 fn status(pid: u32) -> (u64, u64) {
@@ -297,6 +331,7 @@ async fn probe_control_under_load() {
                             ..Default::default()
                         }),
                         build: virtax_cluster::BUILD.to_owned(),
+                        applies: Some(virtax_cluster::APPLIES),
                         ..Default::default()
                     })
                     .await;
@@ -357,14 +392,20 @@ async fn probe_control_under_load() {
         working.join_all().await;
         let (rss, anon) = status(pid);
         eprintln!(
-            "LOAD round={round} lives={} rss_mib={rss} anon_mib={anon} round_trip={:?}",
+            "LOAD round={round} lives={} rss_mib={rss} anon_mib={anon} log_kib={} written_mib={} round_trip={:?}",
             round * lives,
+            kib(&directory.path().join("keep").join("control").join("log")),
+            written(pid).0 >> 20,
             round_trip(&api, &proof).await
         );
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
     let (rss, anon) = status(pid);
-    eprintln!("LOAD rested rss_mib={rss} anon_mib={anon}");
+    let rules = ClusterClient::with_interceptor(api.clone(), proof.clone())
+        .version(cluster::VersionRequest {})
+        .await
+        .map_or(0, |version| version.into_inner().rules);
+    eprintln!("LOAD rested rss_mib={rss} anon_mib={anon} rules={rules}");
     if std::env::var("VIRTAX_LOAD_WRAP").is_ok() {
         let _ = std::process::Command::new("kill")
             .arg("-TERM")
