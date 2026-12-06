@@ -13,6 +13,10 @@ Figures, at the start and at the end (all reading only, except the no-op changes
   (ctl-0's TCP segments retransmitted against those sent since it started).
 At the end only, over the night (against what preflight kept in its hosts.json): busy_percent_H and steal_percent_H
 (the CPUs' share busy and stolen), card_drops_night_H, tcp_retransmit_percent_night_ctl_0.
+After every stage (nightly.main), a smaller record of control alone, as that stage leaves it, so that a night shows
+where control climbs: control_after_memory_mib, control_after_anon_mib (its anonymous memory),
+control_after_log_mib, control_after_state_mib, control_after_round_trip_ms and control_after_read_ms
+(AFTER_ROUND_TRIPS of each). They are context, never judged.
 The control's figures are judged night to night (lower is better); the hosts' are context, never judged.
 A host that cannot be read is said in the stage's log and notes; it fails nothing.
 """
@@ -27,6 +31,7 @@ from pathlib import Path
 import nightly
 
 ROUND_TRIPS = 20
+AFTER_ROUND_TRIPS = 5
 KEEP = os.environ.get("NIGHTLY_CONTROL_KEEP", "/var/tmp/virtax-control")
 FILE = "hosts.json"
 
@@ -48,7 +53,7 @@ awk '/^Tcp:/ { if (h) { print "tcp_retrans", $13; print "tcp_out", $12; exit } h
 
 CONTROL_READ = r"""
 p=$(cat {keep}/ctl-0.pid 2>/dev/null)
-[ -n "$p" ] && awk '/^VmRSS:/ {{ print "control_rss_kib", $2 }}' /proc/$p/status
+[ -n "$p" ] && awk '/^VmRSS:/ {{ print "control_rss_kib", $2 }} /^RssAnon:/ {{ print "control_anon_kib", $2 }}' /proc/$p/status
 du -sk {keep}/ctl-0/control/log 2>/dev/null | awk '{{ print "control_log_kib", $1 }}'
 du -sk {keep}/ctl-0/control/state.sqlite* 2>/dev/null | awk '{{ n += $1 }} END {{ if (NR) print "control_state_kib", n }}'
 """
@@ -90,14 +95,14 @@ def placements(stage):
     return {m.get("name"): m.get("placement") for m in members if m.get("kind") == "worker"}
 
 
-def round_trips(stage):
-    """ROUND_TRIPS timed no-op changes and as many reads, on ctl-0: {"reads": [ms], "writes": [ms]} or None."""
+def round_trips(stage, times=ROUND_TRIPS):
+    """TIMES timed no-op changes and as many reads, on ctl-0: {"reads": [ms], "writes": [ms]} or None."""
     worker = next((name for name, placed in sorted(placements(stage).items()) if placed == "included"), None)
     if not worker:
         stage.say("hosts: no worker is included, so no no-op change is timed against control")
         return None
     command = (f"source ~/virtax-env >/dev/null 2>&1 && python3 -I - {shlex.quote(stage.vx_path)} "
-               f"{shlex.quote(worker)} {ROUND_TRIPS}")
+               f"{shlex.quote(worker)} {times}")
     try:
         done = subprocess.run(nightly.SSH + [nightly.CONTROL, command], input=TIMED, capture_output=True, text=True,
                               timeout=300)
@@ -192,3 +197,24 @@ def over_the_night(stage, hosts):
         if host == nightly.CONTROL and sent > 0:
             stage.figure(f"tcp_retransmit_percent_night_{h}",
                          (now.get("tcp_retrans", 0) - then.get("tcp_retrans", 0)) * 100 / sent, "%", None)
+
+
+def after_stage(stage):
+    """Control as the stage leaves it, as the stage's own context figures (control_after_*): its memory, its log and
+    state on disk, and AFTER_ROUND_TRIPS timed no-op changes and reads. Reading only, but for those no-op changes;
+    it never fails the stage."""
+    try:
+        status, out, err = nightly.ssh(nightly.CONTROL, CONTROL_READ.format(keep=shlex.quote(KEEP)), timeout=60)
+        control = said(out) if status == 0 or out else {}
+        timed = round_trips(stage, AFTER_ROUND_TRIPS)
+    except Exception as error:  # noqa: BLE001: the record never stops a stage
+        stage.say(f"hosts: control was not read after the stage: {type(error).__name__}: {error}")
+        return
+    for key, name in (("control_rss_kib", "control_after_memory_mib"), ("control_anon_kib", "control_after_anon_mib"),
+                      ("control_log_kib", "control_after_log_mib"), ("control_state_kib", "control_after_state_mib")):
+        if key in control:
+            stage.figure(name, control[key] / 1024, "MiB", None)
+    if timed and timed["writes"]:
+        stage.figure("control_after_round_trip_ms", statistics.median(timed["writes"]), "ms", None)
+    if timed and timed["reads"]:
+        stage.figure("control_after_read_ms", statistics.median(timed["reads"]), "ms", None)
