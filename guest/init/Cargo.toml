@@ -35,8 +35,8 @@ tonic.workspace = true
 tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+virtax-guest-program.workspace = true
 virtax-init-proto.workspace = true
-virtax-program.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true

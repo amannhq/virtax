@@ -300,7 +300,7 @@ impl Services {
             }
             let socket = self.places.socket(&name);
             telling.spawn(async move {
-                let mut client = GuestClient::new(virtax_program::unix_channel(socket));
+                let mut client = GuestClient::new(virtax_guest_program::unix_channel(socket));
                 let told = tokio::time::timeout(
                     HOOK_WAIT,
                     client.hook(HookRequest {
@@ -328,7 +328,7 @@ impl Services {
 }
 
 fn no_such_service(service: String) -> Status {
-    virtax_program::failure(
+    virtax_guest_program::failure(
         Code::NotFound,
         "the machine has no such guest service",
         "virtax.init.NoSuchService",
@@ -511,7 +511,7 @@ impl Keeper {
 }
 
 async fn configure(places: &Places, name: &str, machine: &str, config: &str, why: Why) {
-    let mut client = GuestClient::new(virtax_program::unix_channel(places.socket(name)));
+    let mut client = GuestClient::new(virtax_guest_program::unix_channel(places.socket(name)));
     loop {
         let request = ConfigureRequest {
             config: config.to_owned(),
@@ -731,8 +731,8 @@ mod tests {
             let router = tonic::transport::Server::builder()
                 .add_service(GuestServer::new(fake.clone()))
                 .add_service(RootServer::new(fake));
-            let stop = virtax_program::stop_on_signals().unwrap();
-            virtax_program::serve_unix(router, Path::new(&at), stop)
+            let stop = virtax_guest_program::stop_on_signals().unwrap();
+            virtax_guest_program::serve_unix(router, Path::new(&at), stop)
                 .await
                 .unwrap();
         });
@@ -845,7 +845,7 @@ mod tests {
         let missing = call(&services, "missing").await.unwrap_err();
         assert_eq!(missing.code(), Code::NotFound);
         let detail: NoSuchService =
-            virtax_program::failure_detail(&missing, "virtax.init.NoSuchService").unwrap();
+            virtax_guest_program::failure_detail(&missing, "virtax.init.NoSuchService").unwrap();
         assert_eq!(detail.service, "missing");
 
         let asked = Instant::now();

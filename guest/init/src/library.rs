@@ -212,13 +212,13 @@ impl root_server::Root for Swap {
                 self.replacing.notify_one();
                 Ok(Response::new(ReplaceAnswer { library }))
             }
-            Loading::NoSuchLibrary => Err(virtax_program::failure(
+            Loading::NoSuchLibrary => Err(virtax_guest_program::failure(
                 Code::NotFound,
                 "the machine's assets have no library of this name",
                 "virtax.init.NoSuchLibrary",
                 &NoSuchLibrary { library },
             )),
-            Loading::NotALibrary => Err(virtax_program::failure(
+            Loading::NotALibrary => Err(virtax_guest_program::failure(
                 Code::InvalidArgument,
                 "the file of this name is not a library this root can load",
                 "virtax.init.NotALibrary",

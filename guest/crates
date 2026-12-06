@@ -1,0 +1,18 @@
+# The workspace crates the guest's files are built from, one directory a line,
+# each with why the guest needs it. Every line of these crates is built into
+# what a machine carries: an edit anywhere in them can move a line a panic
+# site, an async block or a log call of the guest is compiled with, and so
+# change the guest's files. No other workspace crate may be built into the
+# guest, and none of these may read the commit or the time when it is built
+# (guest/init/try/source --crates checks both, guest/init/try/steady proves
+# it by building the guest twice).
+#
+# init itself: the guest's PID 1 and the library it runs.
+guest/init
+# init's calls, as the worker and the guest's services speak them.
+guest/init/proto
+# logs, stopping on signals, serving and calling over a unix socket, a call's
+# failure details: the part of virtax's programs init runs.
+guest/program
+# the guest's kernel module.
+guest/kernel

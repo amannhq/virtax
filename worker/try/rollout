@@ -571,13 +571,38 @@ done
 HOST
 }
 
+# Which of the guest's crates (guest/crates, as SHA lists them) changed
+# between BEFORE and SHA, so that whoever rolls sees at once whether the
+# guest's files were meant to change.
+guest_crates_changed() {
+    local before=$1 sha=$2 crates stat
+    crates=$(git -C "$src" show "$sha:guest/crates" 2>/dev/null | sed -e 's/#.*//' -e '/^[[:space:]]*$/d') || crates=""
+    if [ -z "$crates" ]; then
+        say "  ${sha:0:12} lists no guest crates (guest/crates): which of them changed cannot be told"
+        return 0
+    fi
+    if ! git -C "$src" cat-file -e "$before^{commit}" 2>/dev/null; then
+        say "  ${before:0:12} is not in $src: which guest crates changed cannot be told"
+        return 0
+    fi
+    # Word splitting on purpose: one path a word.
+    # shellcheck disable=SC2086
+    stat=$(git -C "$src" diff --stat "$before" "$sha" -- $crates)
+    if [ -z "$stat" ]; then
+        say "  no guest crate changed between ${before:0:12} and ${sha:0:12} ($(paste -sd ' ' <<<"$crates")): what else the guest is built from did (guest/init/try/source --paths)"
+    else
+        say "  the guest's crates changed between ${before:0:12} and ${sha:0:12}:"
+        sed 's/^/    /' <<<"$stat"
+    fi
+}
+
 # G7: moves between a worker of the build the nodes run and one of SHA's
 # carry a machine on only over the very guest image its state names, so when
 # the two builds' guest assets differ (the init library, or any file under
 # assets/) every such move goes through a point. Says so and refuses unless
 # --through-points; also when what a worker runs is staged nowhere.
 assets_check() {
-    local sha=$1 host before differ=""
+    local sha=$1 host before differ="" told=" "
     shift
     local new_library new_assets
     new_library=$(manifest_value "$sha" library)
@@ -597,6 +622,8 @@ assets_check() {
             say "$host runs ${before:0:12}: the same guest assets as ${sha:0:12} (library ${new_library:0:12}, assets $new_assets)"
         else
             say "$host runs ${before:0:12}: its guest assets differ from ${sha:0:12}'s (library ${old_library:0:12} -> ${new_library:0:12}, assets $old_assets -> $new_assets)"
+            [[ "$told" == *" $before "* ]] || guest_crates_changed "$before" "$sha"
+            told="$told$before "
             differ=1
         fi
     done

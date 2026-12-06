@@ -31,6 +31,7 @@ tracing.workspace = true
 tracing-opentelemetry = { workspace = true, optional = true }
 tracing-subscriber.workspace = true
 url = { workspace = true, optional = true }
+virtax-guest-program.workspace = true
 
 [features]
 testing = ["dep:nix", "nix/signal"]

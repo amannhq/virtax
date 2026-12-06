@@ -13,12 +13,12 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::Code;
 use tonic::transport::{Channel, Server};
+use virtax_guest_program::failure_detail;
 use virtax_init_proto::files::files_client::FilesClient;
 use virtax_init_proto::files::{
     self as proto, Chunk, Entry, EntryType, ListRequest, MkdirRequest, ReadRequest,
     RealpathRequest, RemoveRequest, RenameRequest, StatRequest, WriteRequest, read,
 };
-use virtax_program::failure_detail;
 
 use super::passwd::from_tables;
 use super::{Files, Place, User, not_begun};
@@ -59,11 +59,11 @@ impl Machine {
         let router = Server::builder().add_service(files.server());
         let serving = stop.clone();
         let at = socket.clone();
-        tokio::spawn(async move { virtax_program::serve_unix(router, &at, serving).await });
+        tokio::spawn(async move { virtax_guest_program::serve_unix(router, &at, serving).await });
         while !socket.exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let client = FilesClient::new(virtax_program::unix_channel(socket));
+        let client = FilesClient::new(virtax_guest_program::unix_channel(socket));
         Self {
             _dir: dir,
             root,
