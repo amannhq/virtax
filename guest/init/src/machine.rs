@@ -549,7 +549,7 @@ impl Machine {
                 .retain(|mount| !changed.unmounted.contains(mount));
             state.mounted.extend(changed.mounted);
             done.map_err(|unmade| match unmade {
-                Unmade::Busy { block, at } => virtax_program::failure(
+                Unmade::Busy { block, at } => virtax_guest_program::failure(
                     tonic::Code::FailedPrecondition,
                     format!("the disk {block} at {at} is in use inside the machine"),
                     "virtax.init.DiskBusy",

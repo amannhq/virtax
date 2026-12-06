@@ -1,17 +1,18 @@
 use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
-use tokio::net::{TcpListener, UnixListener, UnixStream};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::net::TcpListener;
 use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::{TcpListenerStream, UnixListenerStream};
+use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::server::Router;
 use tonic::transport::{Channel, Endpoint, Server, Uri};
-use tracing_subscriber::EnvFilter;
+use virtax_guest_program::{GRACE, within_grace};
+
+pub use virtax_guest_program::{failure, failure_detail, logs, unix_channel};
 
 pub const BUILD: &str = env!("VIRTAX_PROGRAM_BUILD");
 
@@ -20,8 +21,6 @@ pub struct TraceContext {
     pub traceparent: String,
     pub tracestate: Option<String>,
 }
-
-const GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -43,29 +42,18 @@ pub enum Error {
     Address(String),
 }
 
-pub fn logs() {
-    tracing_subscriber::fmt()
-        .with_writer(io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_env("VIRTAX_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+impl From<virtax_guest_program::Error> for Error {
+    fn from(error: virtax_guest_program::Error) -> Self {
+        match error {
+            virtax_guest_program::Error::Listen { at, source } => Self::Listen { at, source },
+            virtax_guest_program::Error::Serve { at, source } => Self::Serve { at, source },
+            virtax_guest_program::Error::Signals(source) => Self::Signals(source),
+        }
+    }
 }
 
 pub fn stop_on_signals() -> Result<CancellationToken, Error> {
-    let mut terminate = signal(SignalKind::terminate()).map_err(Error::Signals)?;
-    let mut interrupt = signal(SignalKind::interrupt()).map_err(Error::Signals)?;
-    let stop = CancellationToken::new();
-    let stopping = stop.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-        tracing::info!("stopping");
-        stopping.cancel();
-    });
-    Ok(stop)
+    Ok(virtax_guest_program::stop_on_signals()?)
 }
 
 pub async fn serve_tcp(
@@ -134,55 +122,7 @@ pub async fn serve_tcp_watched(
 }
 
 pub async fn serve_unix(router: Router, at: &Path, stop: CancellationToken) -> Result<(), Error> {
-    let listener = bind_unix(at).map_err(|source| Error::Listen {
-        at: at.display().to_string(),
-        source,
-    })?;
-    tracing::info!(at = %at.display(), "listening");
-    let served = router.serve_with_incoming_shutdown(
-        UnixListenerStream::new(listener),
-        stop.clone().cancelled_owned(),
-    );
-    let served = within_grace(served, &stop, GRACE).await;
-    if let Err(error) = std::fs::remove_file(at) {
-        tracing::warn!(at = %at.display(), %error, "cannot remove socket");
-    }
-    served.map_err(|source| Error::Serve {
-        at: at.display().to_string(),
-        source,
-    })
-}
-
-async fn within_grace<T>(
-    served: impl Future<Output = Result<(), T>>,
-    stop: &CancellationToken,
-    grace: Duration,
-) -> Result<(), T> {
-    let deadline = async {
-        stop.cancelled().await;
-        tokio::time::sleep(grace).await;
-        tracing::warn!("connections still open after the grace period; closing them");
-    };
-    tokio::select! {
-        served = served => served,
-        () = deadline => Ok(()),
-    }
-}
-
-fn bind_unix(at: &Path) -> io::Result<UnixListener> {
-    if let Some(parent) = at.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    match UnixListener::bind(at) {
-        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
-            if std::os::unix::net::UnixStream::connect(at).is_ok() {
-                return Err(error);
-            }
-            std::fs::remove_file(at)?;
-            UnixListener::bind(at)
-        }
-        bound => bound,
-    }
+    Ok(virtax_guest_program::serve_unix(router, at, stop).await?)
 }
 
 pub const STREAM_WINDOW: u32 = 8 << 20;
@@ -532,65 +472,6 @@ fn bracketed(host: &str) -> String {
         Ok(_) => format!("[{host}]"),
         Err(_) => host.to_owned(),
     }
-}
-
-pub fn unix_channel(at: impl Into<PathBuf>) -> Channel {
-    let at = at.into();
-    Endpoint::from_static("http://localhost").connect_with_connector_lazy(tower::service_fn(
-        move |_: Uri| {
-            let at = at.clone();
-            async move { UnixStream::connect(at).await.map(TokioIo::new) }
-        },
-    ))
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct Any {
-    #[prost(string, tag = "1")]
-    type_url: String,
-    #[prost(bytes = "vec", tag = "2")]
-    value: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
-struct RpcStatus {
-    #[prost(int32, tag = "1")]
-    code: i32,
-    #[prost(string, tag = "2")]
-    message: String,
-    #[prost(message, repeated, tag = "3")]
-    details: Vec<Any>,
-}
-
-pub fn failure(
-    code: tonic::Code,
-    reason: impl std::fmt::Display,
-    name: &str,
-    detail: &impl prost::Message,
-) -> tonic::Status {
-    let message = reason.to_string();
-    let details = prost::Message::encode_to_vec(&RpcStatus {
-        code: code as i32,
-        message: message.clone(),
-        details: vec![Any {
-            type_url: format!("type.googleapis.com/{name}"),
-            value: detail.encode_to_vec(),
-        }],
-    });
-    tonic::Status::with_details(code, message, details.into())
-}
-
-pub fn failure_detail<T: prost::Message + Default>(
-    status: &tonic::Status,
-    name: &str,
-) -> Option<T> {
-    let decoded = <RpcStatus as prost::Message>::decode(status.details()).ok()?;
-    let wanted = format!("type.googleapis.com/{name}");
-    decoded
-        .details
-        .into_iter()
-        .find(|detail| detail.type_url == wanted)
-        .and_then(|detail| T::decode(detail.value.as_slice()).ok())
 }
 
 pub mod checked;

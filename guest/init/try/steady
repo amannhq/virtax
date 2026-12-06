@@ -1,0 +1,92 @@
+#!/bin/sh
+# Proves that the guest's files change only with the guest's crates
+# (guest/crates): builds the guest's assets a second time, from a copy of the
+# checkout that is another commit made later, in which a harmless function
+# opens every Rust file of every workspace crate guest/crates does not list,
+# so that each of their lines moves; the files must be byte for byte those of
+# ASSETS, which guest/init/try/assets built from this checkout (it is built
+# first when ASSETS does not exist). Fails when they differ, and says which.
+# Takes the guest kernel's tree to build and compare the guest's module too.
+#
+#   guest/init/try/steady ASSETS [GUEST-KERNEL-TREE]
+set -eu
+
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    echo "usage: guest/init/try/steady ASSETS [GUEST-KERNEL-TREE]" >&2
+    exit 2
+fi
+tree=${2:-}
+cd "$(dirname "$0")/../../.."
+repo=$(pwd)
+
+guest/init/try/source --crates >&2
+if [ ! -d "$1" ]; then
+    guest/init/try/assets "$1" ${tree:+"$tree"} >/dev/null
+fi
+built=$(cd "$1" && pwd)
+
+target=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+mkdir -p "$target/guest-steady"
+copy=$(mktemp -d "$target/guest-steady/copy.XXXXXX")
+trap 'rm -rf "$copy"' EXIT INT TERM
+
+# Every file of the copy is new (tar -m), so that cargo builds every
+# workspace crate again and runs their build scripts again, now.
+git ls-files -z --cached --others --exclude-standard | tar -C "$repo" --null --ignore-failed-read -T - -cf - | tar -C "$copy" -m -xf -
+moved=$(cargo metadata --format-version 1 --no-deps --locked | python3 -c '
+import json, os, sys
+meta = json.load(sys.stdin)
+root, copy = meta["workspace_root"], sys.argv[1]
+own = {line.split("#")[0].strip() for line in open(os.path.join(root, "guest/crates"))} - {""}
+members = sorted((os.path.relpath(os.path.dirname(p["manifest_path"]), root), p["name"]) for p in meta["packages"])
+dirs = [d for d, _ in members]
+harmless = "#[allow(dead_code)]\nfn harmless_added_by_guest_steady() -> u64 {\n    std::hint::black_box(7)\n}\n\n"
+moved = []
+for path, name in members:
+    if path in own:
+        continue
+    moved.append(name)
+    for directory, children, files in os.walk(os.path.join(copy, path)):
+        here = os.path.relpath(directory, copy)
+        children[:] = [c for c in children if c != "target" and os.path.join(here, c) not in dirs]
+        for file in files:
+            if not file.endswith(".rs"):
+                continue
+            full = os.path.join(directory, file)
+            lines = open(full).read().split("\n")
+            at, depth = 0, 0
+            for number, line in enumerate(lines):
+                bare = line.strip()
+                if depth == 0 and not (bare == "" or bare.startswith("//") or bare.startswith("#![")):
+                    break
+                if depth > 0 or bare.startswith("#!["):
+                    depth += line.count("[") - line.count("]")
+                at = number + 1
+            while at > 0 and lines[at - 1].strip() == "":
+                at -= 1
+            lines.insert(at, ("\n" if at else "") + harmless.rstrip("\n"))
+            open(full, "w").write("\n".join(lines))
+print(" ".join(moved))
+' "$copy")
+
+(
+    cd "$copy"
+    git init --quiet
+    git add --all
+    GIT_AUTHOR_DATE="$(date -R)" GIT_COMMITTER_DATE="$(date -R)" \
+        git -c user.name=steady -c user.email=steady@guest.invalid commit --quiet -m "every crate not the guest's moved"
+)
+echo "steady: building the guest again with every line moved in: $moved" >&2
+CARGO_TARGET_DIR=$target/guest-steady/target "$copy/guest/init/try/assets" "$copy/assets" ${tree:+"$tree"} >/dev/null
+
+digests() {
+    (cd "$1" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum)
+}
+digests "$built" >"$copy/built.sums"
+digests "$copy/assets" >"$copy/again.sums"
+if ! cmp -s "$copy/built.sums" "$copy/again.sums"; then
+    echo "steady: the guest's files changed with crates that are not the guest's ($(guest/init/try/source --crates)):" >&2
+    diff "$copy/built.sums" "$copy/again.sums" >&2 || :
+    exit 1
+fi
+echo "steady: the guest's files are the same with every line of the crates that are not the guest's moved, at another commit, built later: $(wc -l <"$copy/built.sums") files"

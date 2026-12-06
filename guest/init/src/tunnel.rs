@@ -66,7 +66,7 @@ impl Spot {
 }
 
 pub fn nothing_listens() -> Status {
-    virtax_program::failure(
+    virtax_guest_program::failure(
         Code::NotFound,
         "nothing listens there inside the machine",
         "virtax.init.NothingListens",
@@ -342,7 +342,7 @@ impl Waiting {
 }
 
 fn in_use() -> Status {
-    virtax_program::failure(
+    virtax_guest_program::failure(
         Code::FailedPrecondition,
         "something inside the machine listens there already",
         "virtax.init.InUse",
@@ -466,7 +466,7 @@ pub async fn accept(
         .await?
         .ok_or_else(|| Status::invalid_argument("an accept needs its request"))?;
     let connection = machine.waiting().take(&first.connection).ok_or_else(|| {
-        virtax_program::failure(
+        virtax_guest_program::failure(
             Code::NotFound,
             "no such connection waits to be taken",
             "virtax.init.NoSuchConnection",

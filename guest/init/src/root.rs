@@ -49,7 +49,7 @@ struct Context {
 
 fn main() -> ExitCode {
     console();
-    virtax_program::logs();
+    virtax_guest_program::logs();
     let options = match options() {
         Ok(options) => options,
         Err(problem) => {

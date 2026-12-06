@@ -5296,6 +5296,22 @@ name = "virtax-guest-module"
 version = "0.0.0"
 
 [[package]]
+name = "virtax-guest-program"
+version = "0.0.0"
+dependencies = [
+ "hyper-util",
+ "prost",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "virtax-host-module"
 version = "0.0.0"
 dependencies = [
@@ -5389,6 +5405,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "virtax-guest-program",
  "virtax-init-proto",
  "virtax-machine",
  "virtax-program",
@@ -5536,6 +5553,7 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "url",
+ "virtax-guest-program",
 ]
 
 [[package]]

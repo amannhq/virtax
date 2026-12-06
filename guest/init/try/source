@@ -1,33 +1,44 @@
 #!/bin/sh
-# What the guest's files are built from, as one digest: the files of every
-# workspace package the guest's init and module are built from (and the
-# guest kernel's build), the lock file, the workspace manifest, the
-# toolchain file, cargo's own configuration, the init builder's recipe and
-# this script with guest/init/try/assets, the compiler's version, and each
-# EXTRA word given. Two builds with the same digest must give the same files.
+# What the guest's files are built from, as one digest: the files of the
+# guest's crates (guest/crates), the guest kernel's build, the lock file, the
+# workspace manifest, the toolchain file, cargo's own configuration, the init
+# builder's recipe and this script with guest/init/try/assets, the compiler's
+# version, and each EXTRA word given. Two builds with the same digest must
+# give the same files.
+#
+# Before anything else it checks guest/crates: the workspace crates the
+# guest's init and module are built from must be exactly the ones it lists,
+# and none of them may read the commit or the time when it is built (a build
+# script that asks git or the clock, a variable read at build other than
+# cargo's own, a crate that exists to embed build information, C's __DATE__).
 #
 #   guest/init/try/source [EXTRA...]          the digest
 #   guest/init/try/source --paths [EXTRA...]  the paths it covers, one a line
+#   guest/init/try/source --crates            the check alone, then one line:
+#                                             which crates are the guest's
 set -eu
 
-paths=0
-if [ "${1:-}" = --paths ]; then
-    paths=1
-    shift
-fi
+mode=digest
+case "${1:-}" in
+--paths) mode=paths; shift ;;
+--crates) mode=crates; shift ;;
+esac
 cd "$(dirname "$0")/../../.."
 
-list() {
-    printf '%s\n' Cargo.lock Cargo.toml rust-toolchain.toml .cargo guest/init/builder guest/init/try guest/linux
-    cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-gnu | python3 -c '
-import json, os, sys
+own=$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' guest/crates)
+
+crates=$(cargo metadata --format-version 1 --locked --filter-platform x86_64-unknown-linux-gnu | python3 -c '
+import json, os, re, sys
 meta = json.load(sys.stdin)
 root = meta["workspace_root"]
+own = set(sys.argv[1].split())
 members = set(meta["workspace_members"])
 packages = {p["id"]: p for p in meta["packages"]}
 nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-wanted = [i for i in members if packages[i]["name"] in ("virtax-init", "virtax-guest-module")]
-seen, stack = set(), list(wanted)
+def where(i):
+    return os.path.relpath(os.path.dirname(packages[i]["manifest_path"]), root)
+built = [i for i in members if packages[i]["name"] in ("virtax-init", "virtax-guest-module")]
+seen, stack = set(), list(built)
 while stack:
     i = stack.pop()
     if i in seen:
@@ -36,13 +47,66 @@ while stack:
     for dep in nodes[i]["deps"]:
         if any(kind["kind"] in (None, "build") for kind in dep["dep_kinds"]):
             stack.append(dep["pkg"])
-for i in sorted(seen & members):
-    print(os.path.relpath(os.path.dirname(packages[i]["manifest_path"]), root))
-'
-}
+guest = {where(i): i for i in seen & members}
+wrong = []
+for path in sorted(set(guest) - own):
+    wrong.append("%s (%s) is built into the guest, but guest/crates does not list it: give the guest a crate of its own instead" % (packages[guest[path]]["name"], path))
+for path in sorted(own - set(guest)):
+    wrong.append("guest/crates lists %s, which the guest is not built from" % path)
 
-covered=$(list | LC_ALL=C sort -u)
-if [ "$paths" = 1 ]; then
+embedders = {"built", "build-data", "git-version", "git2", "gix", "shadow-rs", "vergen", "vergen-git2", "vergen-gitcl", "vergen-gix"}
+clocks = {"chrono", "time"}
+asks = re.compile(r"\bgit\b|\.git\b|\bHEAD\b|SystemTime|UNIX_EPOCH|SOURCE_DATE_EPOCH|\bchrono\b|\bdate\b|\btime\b")
+reads = re.compile(r"\b(?:option_)?env!\(\s*\"([^\"]*)\"")
+includes = re.compile(r"\binclude(?:_str|_bytes)?!\(\s*\"([^\"]*)\"")
+dated = re.compile(r"__DATE__|__TIME__|__TIMESTAMP__")
+for path, i in sorted(guest.items()):
+    package = packages[i]
+    name = package["name"]
+    for dep in nodes[i]["deps"]:
+        kinds = {kind["kind"] for kind in dep["dep_kinds"]}
+        named = packages[dep["pkg"]]["name"]
+        if (named in embedders and kinds & {None, "build"}) or (named in clocks and "build" in kinds):
+            wrong.append("%s depends on %s, which reads the commit or the time when it is built" % (name, named))
+    for target in package["targets"]:
+        if "custom-build" in target["kind"]:
+            for number, line in enumerate(open(target["src_path"]), 1):
+                if asks.search(line):
+                    wrong.append("%s:%d: %s'"'"'s build script may read the commit or the time: %s" % (os.path.relpath(target["src_path"], root), number, name, line.strip()))
+    base = os.path.join(root, path)
+    nested = {os.path.join(root, p) for p in guest if p != path and p.startswith(path + "/")}
+    for directory, children, files in os.walk(base):
+        children[:] = [c for c in children if c != "target" and os.path.join(directory, c) not in nested]
+        for file in files:
+            full = os.path.join(directory, file)
+            if file.endswith(".rs"):
+                for number, line in enumerate(open(full), 1):
+                    for variable in reads.findall(line):
+                        if not (variable.startswith("CARGO_") or variable == "OUT_DIR"):
+                            wrong.append("%s:%d: %s reads %s when it is built" % (os.path.relpath(full, root), number, name, variable))
+                    for included in includes.findall(line):
+                        at = os.path.relpath(os.path.normpath(os.path.join(directory, included)), root)
+                        if not any(at == p or at.startswith(p + "/") for p in guest):
+                            wrong.append("%s:%d: %s builds in %s, which no crate of the guest holds" % (os.path.relpath(full, root), number, name, at))
+            elif file.endswith((".c", ".h")):
+                for number, line in enumerate(open(full), 1):
+                    if dated.search(line):
+                        wrong.append("%s:%d: %s builds in the date or the time" % (os.path.relpath(full, root), number, name))
+if wrong:
+    sys.exit("\n".join("guest crates: " + line for line in wrong))
+print(" ".join(sorted(packages[i]["name"] for i in guest.values())))
+' "$own")
+
+if [ "$mode" = crates ]; then
+    echo "guest crates: $crates"
+    exit 0
+fi
+
+covered=$({
+    printf '%s\n' Cargo.lock Cargo.toml rust-toolchain.toml .cargo guest/crates guest/init/builder guest/init/try guest/linux
+    printf '%s\n' "$own"
+} | LC_ALL=C sort -u)
+if [ "$mode" = paths ]; then
     printf '%s\n' "$covered"
     exit 0
 fi

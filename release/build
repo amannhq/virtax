@@ -171,6 +171,8 @@ guest_stage="$scratch/guest"
 mkdir -p "$guest_stage"
 install -m 0644 "$guest_linux_dir/bzImage" "$guest_stage/bzImage"
 guest_library=$("$repo/guest/init/try/assets" "$guest_stage/assets" "$guest_linux_dir/linux-$guest_linux_version" | tail -n 1)
+say "proving the guest's files change only with the guest's crates"
+"$repo/guest/init/try/steady" "$guest_stage/assets" "$guest_linux_dir/linux-$guest_linux_version"
 
 firmware_cache="$target_dir/release-cache/firmware.fd"
 mkdir -p "$(dirname "$firmware_cache")"

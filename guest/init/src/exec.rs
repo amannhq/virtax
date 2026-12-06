@@ -277,7 +277,7 @@ impl Command {
 }
 
 fn exec_name_taken(exec: String) -> Status {
-    virtax_program::failure(
+    virtax_guest_program::failure(
         Code::FailedPrecondition,
         "a command of that name runs in the machine already",
         "virtax.init.ExecNameTaken",
@@ -286,7 +286,7 @@ fn exec_name_taken(exec: String) -> Status {
 }
 
 fn no_such_exec(exec: String) -> Status {
-    virtax_program::failure(
+    virtax_guest_program::failure(
         Code::NotFound,
         "no command of that name is kept in the machine",
         "virtax.init.NoSuchExec",
@@ -357,7 +357,7 @@ fn signal(pid: i32, signal: Signal) {
 }
 
 fn no_such_user(users::NoSuchUser(user): users::NoSuchUser) -> Status {
-    virtax_program::failure(
+    virtax_guest_program::failure(
         Code::InvalidArgument,
         "the machine has no such user",
         "virtax.init.NoSuchUser",

@@ -1,7 +1,7 @@
 use nix::errno::Errno;
 use tonic::{Code, Status};
+use virtax_guest_program::failure;
 use virtax_init_proto::files as proto;
-use virtax_program::failure;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {

@@ -4,6 +4,8 @@ cd "$(dirname "$0")"
 
 export CARGO_BUILD_WARNINGS=deny
 
+guest/init/try/source --crates
+
 cargo fmt --all --check
 zig fmt --check worker/kernel guest/kernel
 test -z "$(gofmt -l worker/images)"
