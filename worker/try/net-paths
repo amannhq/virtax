@@ -46,6 +46,11 @@
 # it. Through the public port it FAILS under NET_REPLY_FLOOR_MBS (5 MB/s) or over NET_REPLY_RETRANS (0.01, 1%):
 # the ingress program that dropped coalesced replies gave 25-29 KB/s with a third retransmitted, the fixed one
 # 41-42 MB/s with 1 of 225,077. On the other bulk paths the same two numbers are printed and judged by NET_RETRANS.
+# Egress also prints what the home worker's own devices on a machine's way out dropped in its window ("own drops":
+# its card toward NET_OUTSIDE and the links under it on transmit, every tap both ways). NET_EGRESS_RETRANS=figure
+# judges egress's bulk reply as the public port's (only over NET_REPLY_RETRANS): it leaves through a 100 GbE card
+# for NET_OUTSIDE's 10 GbE port, and one slow-start overshoot of a 200M flow there is 80-190 segments (0.05-0.13%);
+# the caller then judges by the worker's own drops instead.
 # Every machine's command stays (its servers, then sleep): a command that ends at once must never be part of it.
 #
 # usage: net-paths [NET_A] [NET_B]        (worker-0 and worker-1 unless given)
@@ -62,6 +67,7 @@
 # what the workers' own firewall lets a host send to a name server; 0: unpaced), NET_SECONDS (10), NET_UDP_RATE (100M),
 # NET_BULK_REPLY (200M), NET_RETRANS (0.001), NET_FLOOR (0.1), NET_KEEP=1,
 # NET_OUTSIDE_RETRANS (judge; figure: an outside path's retransmits are said, not judged against the baseline),
+# NET_EGRESS_RETRANS (judge; figure: egress's bulk reply is judged only over NET_REPLY_RETRANS),
 # NET_RESOLVE_TIMES (25: how often a new host's name must resolve in a row before it is measured),
 # NET_FILE_BYTES (268435456: the size of each file sent each way), NET_LABEL (virtax.test=net-paths: the label of
 # everything it makes), NET_PASSES (2; 1: only the pass at home on NET_A),
@@ -149,6 +155,14 @@ probe_in() { inside "$1" python3 -c "$probe" "${@:2}"; }
 probe_here() { python3 -I "$probe_file" "$@"; }
 # The guest's Tcp RetransSegs and OutSegs: "retrans out".
 tcp_of() { inside "$1" awk '/^Tcp:/ { if (h) { print $13, $12; exit } h = 1 }' /proc/net/snmp; }
+# What WORKER's own devices on a machine's way out have dropped so far: its card toward NET_OUTSIDE (and the links
+# under it) on transmit, and every tap both ways: "card count", read from /sys only.
+own_drops() {
+    on_host "$1" "dev=\$(ip -o route get $outside | sed -n 's/.* dev \([^ ]*\).*/\1/p'); n=0
+        for d in \$dev \$(ls -d /sys/class/net/\$dev/lower_* 2>/dev/null | sed 's#.*/lower_##'); do n=\$((n + \$(cat /sys/class/net/\$d/statistics/tx_dropped))); done
+        for f in /sys/class/net/*/tun_flags; do f=\${f%/tun_flags}; [ -d \"\$f\" ] && n=\$((n + \$(cat \$f/statistics/rx_dropped) + \$(cat \$f/statistics/tx_dropped))); done
+        echo \${dev:--} \$n" 2>/dev/null || echo "- -"
+}
 mbps() { awk -v b="$1" 'BEGIN { printf "%.0f", b / 1e6 }'; }
 
 cleanup() {
@@ -306,6 +320,8 @@ path, notes, klass, worker, ingress, floor, reply_floor, reply_retrans, baseline
 # NET_OUTSIDE_RETRANS=figure: an outside path's retransmits against the baseline are said, not judged (the baseline
 # crosses the same internet link minutes earlier and swings by itself).
 judged = os.environ.get("NET_OUTSIDE_RETRANS", "judge") != "figure"
+# NET_EGRESS_RETRANS=figure: egress's bulk reply is judged as the public port's, only over NET_REPLY_RETRANS.
+egress_figure = os.environ.get("NET_EGRESS_RETRANS", "judge") == "figure"
 floor, reply_floor, reply_retrans = float(floor), float(reply_floor), float(reply_retrans)
 said = {"bulk": [], "fail": []}
 for line in open(notes):
@@ -377,8 +393,16 @@ for f in said.get("replycheck", []):
     parts.append(f"bulk reply {mbs:.1f} MB/s, guest retransmitted {int(g[2]) - int(g[0])}/{int(g[3]) - int(g[1])} = {r * 100:.3f}%")
     if path == "public-port" and (mbs < reply_floor or r > reply_retrans):
         why.append(f"the bulk reply through the public port: {mbs:.1f} MB/s, {r * 100:.3f}% retransmitted (floor {reply_floor} MB/s, {reply_retrans * 100:.0f}%)")
+    elif path == "egress" and egress_figure:
+        if r > reply_retrans or mbs < float(inside_floor):
+            why.append(f"the bulk reply: {mbs:.1f} MB/s, {r * 100:.3f}% retransmitted (floor {inside_floor} MB/s, {reply_retrans * 100:.0f}%)")
     elif path != "public-port" and (r > floor or mbs < float(inside_floor)):
         why.append(f"the bulk reply: {mbs:.1f} MB/s, {r * 100:.3f}% retransmitted (floor {inside_floor} MB/s, {floor * 100:.1f}%)")
+for f in said.get("owndrops", []):
+    if len(f) == 3 and f[1].isdigit() and f[2].isdigit():
+        parts.append(f"the worker's card {f[0]} and taps dropped {int(f[2]) - int(f[1])}")
+    else:
+        parts.append("the worker's own drops: not read")
 for f in said.get("reply", []):
     parts.append("bulk reply " + " ".join(f))
     if "DIFFERS" in f or "short" in f:
@@ -653,8 +677,10 @@ for home in "${homes[@]}"; do
     # egress
     notes=$state/$p-egress.notes
     start=$(began_at)
+    own_before=$(own_drops "$home")
     measures "$p-a" "$outside" 17201 17200 17202 "$notes" "$p-a"
     reply_check "$p-a" "$outside" 17201 "$notes" "$p-a" send
+    echo "owndrops $(awk '{ print $1 }' <<<"$own_before") $(awk '{ print $2 }' <<<"$own_before") $(own_drops "$home" | awk '{ print $2 }')" >>"$notes"
     get_said=$(T=400s inside "$p-a" sh -c "curl -fsS --max-time 300 -w ' %{speed_download}\\n' -o /tmp/g http://$outside:17203/bytes/$big && sha256sum /tmp/g | cut -c1-64; rm -f /tmp/g" | tr '\n' ' ')
     put_said=$(T=400s inside "$p-a" sh -c "python3 -c \"\$0\" pattern $big >/tmp/p && curl -fsS --max-time 300 -T /tmp/p -w ' %{speed_upload}' http://$outside:17203/sink; rm -f /tmp/p" "$probe" | tr '\n' ' ')
     want=$(probe_here pattern "$big" | sha256sum | cut -c1-64)
