@@ -38,6 +38,31 @@ pub fn copy_differed() {
     COPY_DIFFERED.add(1, &[]);
 }
 
+static COPY_BROUGHT_UP: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    global::meter("virtax-cluster")
+        .u64_counter(metric_names::COPY_BROUGHT_UP)
+        .with_unit("{copy}")
+        .build()
+});
+
+/// A copy of the state was brought up to date by applying the batches it
+/// lacked again.
+pub fn copy_brought_up() {
+    COPY_BROUGHT_UP.add(1, &[]);
+}
+
+static COPY_COPIED: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    global::meter("virtax-cluster")
+        .u64_counter(metric_names::COPY_COPIED)
+        .with_unit("{copy}")
+        .build()
+});
+
+/// The state was copied whole, as no copy could be brought up to date.
+pub fn copy_copied() {
+    COPY_COPIED.add(1, &[]);
+}
+
 pub struct MetricsGuard {
     _term: ObservableGauge<u64>,
     _is_leader: ObservableGauge<u64>,

@@ -176,20 +176,48 @@ pub struct Machine {
     /// The batches applied after the oldest spare, each with the position it
     /// ended at, oldest first.
     batches: std::collections::VecDeque<(u64, Vec<Change>)>,
-    /// How many copies were brought up to date, for the check every
-    /// [`CHECK_EVERY`] of them.
+    /// The changes applied since readers were last handed the state, the
+    /// batch [`Machine::hand_over`] hands over next: kept across an apply
+    /// that ended on an error, so that no change applied is ever left out of
+    /// the batches a spare is brought up by.
+    unpublished: Vec<Change>,
+    /// How large the state was encoded when it was last kept, for
+    /// [`compares`].
+    kept_bytes: usize,
+    /// When a copy brought up to date was last compared with what readers
+    /// have.
+    compared: Option<Instant>,
+    /// Whether spares are still brought up to date: never again on this node
+    /// once one came out different, until it is started again.
+    bringing_up: bool,
+    /// How many copies were brought up to date.
     brought_up: u64,
-    /// How many times the state was copied whole, as readers still held
-    /// every spare.
+    /// How many times the state was copied whole.
     copied: u64,
+}
+
+/// A state under this many bytes encoded has every copy brought up to date
+/// compared with what readers have, in a release build too.
+const COMPARE_ALWAYS_UNDER: usize = 1 << 20;
+/// How often a copy brought up to date is compared at least, over that size.
+const COMPARE_EVERY: Duration = Duration::from_secs(1);
+
+/// Whether a copy brought up to date is compared with what readers have:
+/// always in a debug build; in a release build while the state as last kept
+/// is smaller than [`COMPARE_ALWAYS_UNDER`], and otherwise when the last
+/// compare is [`COMPARE_EVERY`] old, or there was none. A wrong copy that is
+/// not compared would become the node's state for good, and every later copy
+/// would come from it.
+fn compares(debug: bool, kept_bytes: usize, since_compared: Option<Duration>) -> bool {
+    debug
+        || kept_bytes < COMPARE_ALWAYS_UNDER
+        || since_compared.is_none_or(|since| since >= COMPARE_EVERY)
 }
 
 /// How many copies readers were handed the machine keeps to bring up to date:
 /// readers that hold the copy before the newest (as control's events do, to
 /// compare it with the next) leave the one before that free.
 const SPARES: usize = 3;
-/// How often a copy brought up to date is compared with what readers have.
-const CHECK_EVERY: u64 = 256;
 
 /// How far the log may be purged: one past the replay base when there is one,
 /// else one past the kept state.
@@ -430,6 +458,10 @@ impl Machine {
             behind: false,
             spares: Vec::new(),
             batches: std::collections::VecDeque::new(),
+            unpublished: Vec::new(),
+            kept_bytes: 0,
+            compared: None,
+            bringing_up: true,
             brought_up: 0,
             copied: 0,
         };
@@ -457,6 +489,7 @@ impl Machine {
         let applied = serde_json::to_string(&self.kept.applied).map_err(io)?;
         let membership = serde_json::to_string(&self.kept.membership).map_err(io)?;
         let state = self.kept.state.encode_to_vec();
+        self.kept_bytes = state.len();
         let connection = self
             .connection
             .lock()
@@ -540,6 +573,7 @@ impl Machine {
     fn publish(&mut self) {
         self.behind = false;
         self.batches.clear();
+        self.unpublished.clear();
         for (_, spare) in self.spares.drain(..) {
             self.dropper.hand(spare);
         }
@@ -561,7 +595,8 @@ impl Machine {
     /// batch that arrives meanwhile waits for it: the second apply never
     /// interleaves with the next batch, and it is never on a change's path
     /// before the change is answered.
-    fn hand_over(&mut self, batch: Vec<Change>) {
+    fn hand_over(&mut self) {
+        let batch = std::mem::take(&mut self.unpublished);
         let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
         let state = Arc::new(std::mem::take(&mut self.kept.state));
         let replaced = self.shared.current.send_replace(Current {
@@ -592,9 +627,9 @@ impl Machine {
     /// agreed changes sent to watchers and the answers are made once, by the
     /// first apply), and depends on nothing but the change, the state and the
     /// rules, so the spare ends where the state did. One that does not,
-    /// compared always in a debug build and every [`CHECK_EVERY`] times
-    /// otherwise, is an error and a counter, and is thrown away for a copy of
-    /// what readers have; a spare is never handed to readers before it is
+    /// compared as [`compares`] says, is an error and a counter, and is thrown
+    /// away for a copy of what readers have, after which this node copies the
+    /// state whole until it is started again; a spare is never handed to readers before it is
     /// brought up to date.
     fn ready(&mut self) {
         if !std::mem::take(&mut self.behind) {
@@ -604,10 +639,10 @@ impl Machine {
         let free = self
             .spares
             .iter()
-            .rposition(|(_, spare)| Arc::strong_count(spare) == 1);
+            .rposition(|(_, spare)| Arc::strong_count(spare) == 1)
+            .filter(|_| self.bringing_up);
         let Some(free) = free else {
-            self.kept.state = current.as_ref().clone();
-            self.copied += 1;
+            self.copy(&current);
             return;
         };
         let older: Vec<(u64, Arc<State>)> = self.spares.drain(..free).collect();
@@ -616,8 +651,7 @@ impl Machine {
         }
         let (from, spare) = self.spares.remove(0);
         let Ok(mut state) = Arc::try_unwrap(spare) else {
-            self.kept.state = current.as_ref().clone();
-            self.copied += 1;
+            self.copy(&current);
             return;
         };
         let lacking: Vec<Change> = self
@@ -632,24 +666,37 @@ impl Machine {
             }
         });
         self.brought_up += 1;
-        if (cfg!(debug_assertions) || self.brought_up.is_multiple_of(CHECK_EVERY))
-            && *current != state
-        {
-            tracing::error!(
-                at = self.kept.applied.as_ref().map(|id| id.index),
-                from,
-                "a batch applied again ended elsewhere than the first time: apply is not the same on two runs, so two nodes could disagree too; the copy is thrown away for a copy of what readers have"
-            );
-            crate::raft::metrics::copy_differed();
-            debug_assert!(
-                false,
-                "applying a batch again ends where it did the first time"
-            );
-            self.dropper.hand(Arc::new(state));
-            self.kept.state = current.as_ref().clone();
-            return;
+        crate::raft::metrics::copy_brought_up();
+        let since = self.compared.map(|compared| compared.elapsed());
+        if compares(cfg!(debug_assertions), self.kept_bytes, since) {
+            self.compared = Some(Instant::now());
+            if *current != state {
+                tracing::error!(
+                    at = self.kept.applied.as_ref().map(|id| id.index),
+                    from,
+                    "a batch applied again ended elsewhere than the first time: apply is not the same on two runs, so two nodes could disagree too; the copy is thrown away for a copy of what readers have, and this node brings no copy up again until it is started again"
+                );
+                crate::raft::metrics::copy_differed();
+                self.bringing_up = false;
+                self.spares.clear();
+                self.batches.clear();
+                debug_assert!(
+                    false,
+                    "applying a batch again ends where it did the first time"
+                );
+                self.dropper.hand(Arc::new(state));
+                self.copy(&current);
+                return;
+            }
         }
         self.kept.state = state;
+    }
+
+    /// Makes the state as applied a copy of what readers have.
+    fn copy(&mut self, current: &State) {
+        self.kept.state = current.clone();
+        self.copied += 1;
+        crate::raft::metrics::copy_copied();
     }
 
     fn snapshot(&self) -> SnapshotOf<Types, Vec<u8>> {
@@ -701,7 +748,6 @@ impl RaftStateMachine<Types> for Machine {
         self.ready();
         let mut answers = Vec::new();
         let mut agreed = Vec::new();
-        let mut batch = Vec::new();
         while let Some(next) = entries.next().await {
             let (entry, responder) = next?;
             let at = entry.log_id.index;
@@ -724,7 +770,7 @@ impl RaftStateMachine<Types> for Machine {
             }
             let (outcome, told) = applied_one(&mut self.kept, &self.shared.told, entry)?;
             if let Some(told) = &told {
-                batch.push(told.change.clone());
+                self.unpublished.push(told.change.clone());
             }
             agreed.extend(told);
             self.since_kept += 1;
@@ -732,7 +778,7 @@ impl RaftStateMachine<Types> for Machine {
                 answers.push((responder, Applied { at, outcome }));
             }
         }
-        self.hand_over(batch);
+        self.hand_over();
         for agreed in agreed {
             let _ = self.shared.agreed.send(agreed);
         }

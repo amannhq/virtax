@@ -17,6 +17,10 @@ pub mod metrics {
     pub fn proposed(_: &'static str) {}
 
     pub fn copy_differed() {}
+
+    pub fn copy_brought_up() {}
+
+    pub fn copy_copied() {}
 }
 mod network;
 
