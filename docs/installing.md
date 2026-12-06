@@ -12,7 +12,7 @@ The script downloads `vx` for your system (Linux or macOS), checks it against th
 
 | Variable | What it does |
 |---|---|
-| `VIRTAX_VERSION` | install this version, such as `0.1.1`, in place of the newest |
+| `VIRTAX_VERSION` | install this version, such as `0.1.2`, in place of the newest |
 | `VIRTAX_INSTALL_DIR` | install into this directory in place of `~/.local/bin` |
 | `VIRTAX_BASE_URL` | download from another bucket |
 
@@ -32,7 +32,7 @@ mv virtax-install-linux-x86_64 virtax-install
 
 - Ubuntu 24.04 LTS on x86-64, with systemd. It is the system virtax is built on and runs on, and the one that works today: the server programs are built against its C library (glibc 2.39), so an older system such as Ubuntu 22.04 or Debian 12 cannot run `virtax-worker` or `virtax-ingress`.
 - SSH from your computer that needs no password (your `~/.ssh/config`, ssh-agent and `ProxyJump` are used), and `sudo` that needs no password: `ssh <target> 'sudo -n true'` must work.
-- Workers also need `/dev/kvm`, and to run a kernel the release carries virtax's host module for, exactly: `uname -r` must print one of the release's kernels. The module needs Linux 6.17 or later. Release 0.1.1 carries it for `6.17.0-42-generic` and `7.0.0-44-generic`, Ubuntu 24.04's own kernels (packages `linux-image-6.17.0-42-generic` and `linux-image-7.0.0-44-generic`; `linux-generic-hwe-24.04` installs the second today), and for `6.17.0-boxd+`, the kernel boxd's own workers run. Ubuntu 24.04's first kernel, 6.8, is too old, and no release carries the module for a Debian kernel. A kernel update that changes `uname -r` leaves the worker without its module until a release carries it, so hold the kernel package on workers. `manifest.json` lists a release's kernels, and `virtax-install up` prints them.
+- Workers also need `/dev/kvm`, and to run a kernel the release carries virtax's host module for, exactly: `uname -r` must print one of the release's kernels. The module needs Linux 6.17 or later. Release 0.1.2 carries it for `6.17.0-42-generic` and `7.0.0-44-generic`, Ubuntu 24.04's own kernels (packages `linux-image-6.17.0-42-generic` and `linux-image-7.0.0-44-generic`; `linux-generic-hwe-24.04` installs the second today), and for `6.17.0-boxd+`, the kernel boxd's own workers run. Ubuntu 24.04's first kernel, 6.8, is too old, and no release carries the module for a Debian kernel. A kernel update that changes `uname -r` leaves the worker without its module until a release carries it, so hold the kernel package on workers. `manifest.json` lists a release's kernels, and `virtax-install up` prints them.
 - Shared block storage for the pool that every worker reaches, such as an NVMe over TCP target. A file on the worker can be the pool only in a cluster of one worker, such as one that tries virtax out (see [file pools](#a-file-pool)).
 
 Before it changes any server, `virtax-install up` checks every one of them over SSH and refuses the whole rollout, naming each server that is not fit and why, in the words the check says on that server:
@@ -42,7 +42,7 @@ Before it changes any server, `virtax-install up` checks every one of them over 
 | a system other than Ubuntu or Debian | `unsupported OS: fedora (need ubuntu or debian)` |
 | a machine that is not x86-64 | `unsupported architecture: aarch64 (need x86_64)` |
 | a worker without KVM | `/dev/kvm is missing on worker host` |
-| a worker on a kernel the release has no module for, a Debian worker among them | `this host runs kernel 6.12.48+deb13-amd64, and release 0.1.1 has the host module only for kernels 6.17.0-42-generic, 7.0.0-44-generic, 6.17.0-boxd+` |
+| a worker on a kernel the release has no module for, a Debian worker among them | `this host runs kernel 6.12.48+deb13-amd64, and release 0.1.2 has the host module only for kernels 6.17.0-42-generic, 7.0.0-44-generic, 6.17.0-boxd+` |
 
 The check lets Debian through for control and ingress nodes, but they are not tried there, and Debian 12 cannot run `virtax-ingress`.
 
@@ -57,7 +57,7 @@ writes a starter `cluster.toml` with every setting explained in comments (`init 
 ```toml
 [release]
 url = "https://storage.googleapis.com/virtax-releases"
-version = "0.1.1"                       # or "latest"
+version = "0.1.2"                       # or "latest"
 
 [cluster]
 name_servers = ["1.1.1.1", "8.8.8.8"]
@@ -176,13 +176,21 @@ worker 'worker-1' cannot be updated: it has 2 machine(s) on it (mch_a, mch_b), a
 
 Stop or hibernate the machines (a stopped or hibernated machine is on no worker), run `up` again, and start or wake them when it is done. The control nodes `up` updated before it refused stay updated, as in any upgrade still under way. Taking out the last worker that has machines is refused the same way, with `cannot be removed`.
 
+#### From 0.1.1 to 0.1.2
+
+Set `[release] version = "0.1.2"` and run `up`: it updates the control nodes first, then each worker once its machines have moved off it, then the ingress nodes. Release 0.1.1 applies changes by rules 1 and release 0.1.2 by rules 1 and 2, so the cluster stays on rules 1 while any node runs 0.1.1. Once the last node runs 0.1.2, the leader raises the rules to 2 when `raise_after` has passed, an hour unless given. Until the raise any node can be given 0.1.1 again; from the raise on none can, and a node of 0.1.1 is not let in.
+
+A range's `answers` and `largest_segment` and `[cluster] raise_after` are new in 0.1.2, and a node of 0.1.1 refuses a configuration that has them. `up` refuses to set them while any node runs another release, so upgrade every node to 0.1.2 without them, then add them and run `up` again.
+
+A cluster installed with 0.1.2 starts on rules 1 as well and raises itself to 2 the same way, once its nodes have been able to apply them for `raise_after`; `raise_after = 0` raises at once.
+
 ## A release of your own
 
 To run virtax from your own build, make a release on an Ubuntu 24.04 x86-64 machine set up with `./setup`:
 
 ```sh
-./release/build 0.1.1
-./release/publish 0.1.1 gs://your-bucket
+./release/build 0.1.2
+./release/publish 0.1.2 gs://your-bucket
 ```
 
-`release/build` writes the release's files to `dist/0.1.1/`, with the host module for each kernel listed in `release/kernels` (6.17 or later only). `release/build-cli 0.1.1`, run on macOS, adds `vx` and `virtax-install` for that system. `release/publish` uploads them to a Google Cloud Storage bucket, with `install-vx.sh` and the SDKs' registries, and makes the version the newest unless given `--no-latest`. Then set `[release] url` to the bucket's address, `https://storage.googleapis.com/your-bucket`.
+`release/build` writes the release's files to `dist/0.1.2/`, with the host module for each kernel listed in `release/kernels` (6.17 or later only). `release/build-cli 0.1.2`, run on macOS, adds `vx` and `virtax-install` for that system. `release/publish` uploads them to a Google Cloud Storage bucket, with `install-vx.sh` and the SDKs' registries, and makes the version the newest unless given `--no-latest`. Then set `[release] url` to the bucket's address, `https://storage.googleapis.com/your-bucket`.
