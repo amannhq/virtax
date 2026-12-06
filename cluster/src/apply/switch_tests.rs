@@ -1130,3 +1130,30 @@ fn the_volumes_an_operator_looks_at_say_who_has_them_and_what_each_layer_is() {
         "every volume when no disk or layer is named"
     );
 }
+
+#[test]
+fn a_switch_sent_again_after_no_answer_is_refused_and_changes_nothing() {
+    let mut state = switched(2);
+    let before = state.clone();
+    let again = apply(&mut state, change(Change::Switch(switch(&[7, 9]))));
+    assert!(matches!(again, Outcome::Refused(_)), "{again:?}");
+    assert!(state == before, "the switch agreed the first time stands");
+}
+
+#[test]
+fn a_bring_back_sent_again_after_no_answer_is_refused_and_changes_nothing() {
+    let mut state = switched(2);
+    done(apply(&mut state, back()));
+    let before = state.clone();
+    let again = apply(&mut state, back());
+    let Outcome::Refused(refusal) = &again else {
+        panic!("a second bring back is refused: {again:?}");
+    };
+    let runs: proto::RunsThere = refusal.decode().unwrap();
+    assert_eq!(
+        (refusal.detail_type.as_str(), runs.on.as_str()),
+        ("virtax.cluster.RunsThere", "w1"),
+        "it names the worker the machine is back on, the one that asked"
+    );
+    assert!(state == before, "the machine stays back where it came from");
+}

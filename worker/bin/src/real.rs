@@ -657,7 +657,7 @@ async fn propose_in_order(
         change: Some(change),
     };
     let mut held = None;
-    let outcome = loop {
+    let (at, outcome) = loop {
         match proposer.propose_traced(change.clone(), trace.clone()).await {
             Ok((at, outcome)) => {
                 if let Err(error) = repository.reached(at).await {
@@ -668,7 +668,7 @@ async fn propose_in_order(
                     );
                     held = Some(error);
                 }
-                break outcome;
+                break (at, outcome);
             }
             Err(virtax_cluster::NotProposed::TooLarge { size, most }) => {
                 return Err(TooLarge { size, most });
@@ -679,10 +679,108 @@ async fn propose_in_order(
             }
         }
     };
-    if count == 1 {
-        return Ok((vec![outcome], held));
+    let outcomes = match count {
+        1 => vec![outcome],
+        _ => each_outcome(outcome.as_ref(), count),
+    };
+    if held.is_some()
+        && outcomes
+            .iter()
+            .flatten()
+            .any(virtax_cluster::told::is_repeated)
+    {
+        tracing::error!(
+            at = at.0,
+            count,
+            "the cluster took these reports before and does not know what they came to, and this worker's view is held up: they wait, and nothing after them is sent, until the view shows them"
+        );
+        held = held_until_reached(repository, at).await;
     }
-    Ok((each_outcome(outcome.as_ref(), count), held))
+    Ok((outcomes, held))
+}
+
+/// Waits until this worker's view shows `at`, however long its view is held
+/// up: what is decided from it after is decided from a view that has the
+/// change. Answers how the view is held up when it can never get there.
+async fn held_until_reached(
+    repository: &virtax_cluster::repository::Repository,
+    at: virtax_cluster::Position,
+) -> Option<virtax_cluster::Held> {
+    loop {
+        let error = repository.reached(at).await.err()?;
+        let Some(mut held) = repository.watch_held() else {
+            return Some(error);
+        };
+        if held.wait_for(Option::is_none).await.is_err() {
+            return Some(error);
+        }
+    }
+}
+
+/// What a report this worker, `me`, made and the cluster answered as taken
+/// before, `outcome`, came to, judged from `agreed`, which shows it:
+/// - a set of grants was refused when this worker does not hold all its
+///   places for its layer;
+/// - a move was refused only when the machine is still here and still on its
+///   way to the worker it moved to, as no applied move ever leaves it: the
+///   machine is resumed here only when the agreed state has it here for this
+///   very move, and anywhere else this worker lets its copy go;
+/// - an image's digest was refused when the disk is still being made and has
+///   no digest, or another one.
+///
+/// Any other outcome is as the cluster answered.
+fn judged(
+    agreed: &cluster::State,
+    me: &str,
+    reported: &cluster::Reported,
+    outcome: virtax_cluster::apply::Outcome,
+) -> virtax_cluster::apply::Outcome {
+    use virtax_cluster::apply::{Answer, Outcome, Refusal};
+    if !virtax_cluster::told::is_repeated(&outcome) {
+        return outcome;
+    }
+    let came = match &reported.reported {
+        Some(cluster::reported::Reported::Granted(granted)) => {
+            let held = |place: &cluster::Segment| {
+                agreed.segments.iter().any(|segment| {
+                    segment.on == place.on
+                        && segment.at == place.at
+                        && matches!(&segment.r#use, Some(segment::Use::Held(held)) if held.by == granted.by && held.layer == granted.to)
+                })
+            };
+            granted.granted.iter().chain(&granted.also).all(held)
+        }
+        Some(cluster::reported::Reported::Moved(moved)) => !agreed.machines.iter().any(|machine| {
+            machine.id == moved.machine
+                && machine.on.as_deref() == Some(me)
+                && machine.moving.as_deref() == Some(moved.to.as_str())
+        }),
+        Some(cluster::reported::Reported::Resolved(resolved)) => !agreed
+            .making
+            .iter()
+            .any(|making| making.disk == resolved.disk && making.digest != resolved.digest),
+        _ => {
+            tracing::warn!(
+                ?reported,
+                "the cluster took this report before and no longer knows what it came to: it is taken as done"
+            );
+            return outcome;
+        }
+    };
+    match came {
+        true => Outcome::Done(Answer {
+            type_name: String::from("virtax.cluster.Noted"),
+            bytes: Vec::new(),
+        }),
+        false => Outcome::Refused(Refusal {
+            code: tonic::Code::FailedPrecondition as i32,
+            reason: String::from(
+                "the cluster took this report before, and its state shows it was refused",
+            ),
+            detail_type: String::new(),
+            detail: Vec::new(),
+        }),
+    }
 }
 
 /// What goes again of a change the cluster refused for its size: a batch as
@@ -863,7 +961,9 @@ async fn report_in_order(
             }
         };
         let mut follows = Vec::new();
+        let agreed = repository.agreed().1;
         for (report, outcome) in batch.into_iter().zip(outcomes) {
+            let outcome = outcome.map(|outcome| judged(&agreed, &by.0, &report.reported, outcome));
             if matches!(outcome, Some(virtax_cluster::apply::Outcome::Refused(_)))
                 && report.registered.len() > 1
                 && grant(&report).is_some()
@@ -2442,6 +2542,14 @@ mod batch_tests;
 #[cfg(test)]
 #[path = "real_usage_tests.rs"]
 mod usage_tests;
+
+#[cfg(test)]
+#[path = "real_leader_tests.rs"]
+mod leader_tests;
+
+#[cfg(test)]
+#[path = "real_judged_tests.rs"]
+mod judged_tests;
 
 #[cfg(test)]
 mod tests {

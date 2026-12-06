@@ -21,6 +21,7 @@ pub mod replica;
 pub mod repository;
 pub mod rules;
 mod sizes;
+pub mod told;
 mod traced;
 
 use std::collections::BTreeMap;
@@ -145,7 +146,14 @@ impl Cluster {
 
     pub fn new(node: Node, common: Common) -> Result<Self, virtax_program::Error> {
         let proof = NodeProof::new(common.node_key.as_ref());
-        let proposer = Proposer::new(node.name().clone(), &common, &proof, None)?;
+        let heard = Arc::<heard::Heard>::default();
+        let proposer = Proposer::new(
+            node.name().clone(),
+            &common,
+            &proof,
+            None,
+            Arc::clone(&heard),
+        )?;
         Ok(Self {
             node,
             common,
@@ -157,7 +165,7 @@ impl Cluster {
             seen: Seen::default(),
             helds: Helds::default(),
             said: Said::default(),
-            heard: Arc::default(),
+            heard,
             leader: None,
             raise_due: RaiseDue::default(),
             _raft_metrics: None,
@@ -184,10 +192,16 @@ impl Cluster {
                 tracing::debug!(%error, "the cluster was started before");
             }
         }
-        let proposer = Proposer::new(node.name().clone(), &common, &proof, Some(raft.clone()))?;
+        let heard = Arc::<heard::Heard>::default();
+        let proposer = Proposer::new(
+            node.name().clone(),
+            &common,
+            &proof,
+            Some(raft.clone()),
+            Arc::clone(&heard),
+        )?;
         let repository = Arc::new(Repository::new(Some(shared)));
         let raft_metrics = raft::metrics::observe(&raft, &common.controls, Arc::clone(&repository));
-        let heard = Arc::<heard::Heard>::default();
         let leader = follow_leader(&raft, raft::id(node.name()), Arc::clone(&heard));
         Ok(Self {
             node,

@@ -7,6 +7,10 @@ cluster's rules within what every node applies); every worker taking machines; t
 not the one wanted, or waiting, seen twice 15 s apart); nothing left labelled virtax.test=nightly-* by an earlier
 run (anything found is removed by that label, and said). It makes nothing.
 
+It also records the hosts and the control node as the night finds them (hosts.py: control's round trip over no-op
+changes, its memory and its log on disk, each host's load, pressure and card drops, ctl-0's TCP retransmits), as
+figures and in hosts.json, which last reads at the end of the night.
+
 result.json's "staging": the build's commit (short), the cluster's build, its rules, each node's name, role and
 build, and how many machines were there before.
 
@@ -20,6 +24,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hosts  # noqa: E402
 import nightly  # noqa: E402
 
 TROUBLE_AGAIN = 15
@@ -127,6 +132,7 @@ def body(stage):
         "machines": before,
     }
     stage.figure("machines_before", before, "machines", "lower")
+    hosts.record(stage, "start")
     stage.notes.append(f"Staging runs {staging['build']} (cluster build {staging['cluster_build']}, rules {rules}) "
                        f"on {len(everyone)} nodes, with {before} machines before the run.")
     if not stage.sha:
