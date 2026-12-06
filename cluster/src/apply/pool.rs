@@ -197,6 +197,8 @@ pub fn given_back(state: &mut proto::State, report: &proto::reported::GivenBack)
 }
 
 #[cfg(test)]
+mod collect_once_tests;
+#[cfg(test)]
 mod collect_oracle_tests;
 #[cfg(test)]
 mod given_back_tests;
@@ -239,42 +241,22 @@ pub fn local(state: &mut proto::State, by: &str, local: &proto::reported::Local)
     Ok(super::Answer::of(&proto::Noted {}))
 }
 
+/// Forgets what nothing keeps any longer. A part of the state that has
+/// nothing in it is not looked through for what could keep it, and each
+/// layer is asked once whether something refers to it.
 pub fn collect(state: &mut proto::State) {
-    let points: HashSet<&str, Quickly> = state
-        .points
-        .iter()
-        .map(|point| point.id.as_str())
-        .chain(state.carried.values().map(String::as_str))
-        .collect();
-    let machines: HashSet<&str, Quickly> = state
-        .machines
-        .iter()
-        .map(|machine| machine.id.as_str())
-        .collect();
-    let carried_on: HashSet<&str, Quickly> = state
-        .machines
-        .iter()
-        .filter_map(|machine| machine.from.as_deref())
-        .collect();
-    let moving = state
-        .machines
-        .iter()
-        .any(|machine| machine.moving.is_some());
-    state.taken.retain(|taken| {
-        points.contains(taken.point.as_str())
-            || (moving && taken.machine.is_empty())
-            || (!taken.machine.is_empty() && machines.contains(taken.machine.as_str()))
-            || carried_on.contains(taken.point.as_str())
-    });
-    let unready: HashSet<&str, Quickly> = state
-        .points
-        .iter()
-        .filter(|point| !point.ready)
-        .map(|point| point.id.as_str())
-        .collect();
-    state
-        .point_on
-        .retain(|point, _| unready.contains(point.as_str()));
+    forget_taken(state);
+    if !state.point_on.is_empty() {
+        let unready: HashSet<&str, Quickly> = state
+            .points
+            .iter()
+            .filter(|point| !point.ready)
+            .map(|point| point.id.as_str())
+            .collect();
+        state
+            .point_on
+            .retain(|point, _| unready.contains(point.as_str()));
+    }
     super::images::settle(state);
     super::images::forget_unmade(state);
     let referenced = Referenced::of(Referrers {
@@ -314,15 +296,25 @@ pub fn collect(state: &mut proto::State) {
             segment.r#use = Some(Use::Free(proto::segment::Free {}));
         }
     }
-    let used = used(state, &referenced);
+    let held: Vec<bool> = state
+        .layers
+        .iter()
+        .map(|known| {
+            known
+                .layer
+                .as_ref()
+                .is_some_and(|layer| referenced.holds(layer))
+        })
+        .collect();
+    let used = used(state, &held);
     let mut at = 0;
     state.layers.retain_mut(|known| {
-        let used = used.get(at).copied().unwrap_or(false);
+        let kept = held.get(at).copied().unwrap_or(false) || used.get(at).copied().unwrap_or(false);
         at += 1;
-        let Some(layer) = known.layer.as_ref() else {
+        if known.layer.is_none() {
             return false;
-        };
-        if used || referenced.holds(layer) {
+        }
+        if kept {
             return true;
         }
         known.whole = false;
@@ -330,22 +322,57 @@ pub fn collect(state: &mut proto::State) {
     });
 }
 
-/// For each of the state's layers, whether it is named, not referenced, and
-/// still has a segment held or sealed for it; the segments are looked
-/// through only for the layers that are not referenced.
-fn used(state: &proto::State, referenced: &Referenced) -> Vec<bool> {
+/// Forgets the points taken that no point, machine or carry keeps.
+fn forget_taken(state: &mut proto::State) {
+    if state.taken.is_empty() {
+        return;
+    }
+    let points: HashSet<&str, Quickly> = state
+        .points
+        .iter()
+        .map(|point| point.id.as_str())
+        .chain(state.carried.values().map(String::as_str))
+        .collect();
+    let machines: HashSet<&str, Quickly> = state
+        .machines
+        .iter()
+        .map(|machine| machine.id.as_str())
+        .collect();
+    let carried_on: HashSet<&str, Quickly> = state
+        .machines
+        .iter()
+        .filter_map(|machine| machine.from.as_deref())
+        .collect();
+    let moving = state
+        .machines
+        .iter()
+        .any(|machine| machine.moving.is_some());
+    state.taken.retain(|taken| {
+        points.contains(taken.point.as_str())
+            || (moving && taken.machine.is_empty())
+            || (!taken.machine.is_empty() && machines.contains(taken.machine.as_str()))
+            || carried_on.contains(taken.point.as_str())
+    });
+}
+
+/// For each of the state's layers, whether it is named, not `held` by a
+/// reference, and still has a segment held or sealed for it; the segments
+/// are looked through only when some named layer is not referenced.
+fn used(state: &proto::State, held: &[bool]) -> Vec<bool> {
     let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = state
         .layers
         .iter()
-        .filter_map(|known| known.layer.as_ref())
-        .filter(|layer| !referenced.holds(layer))
+        .zip(held)
+        .filter(|(_, held)| !**held)
+        .filter_map(|(known, _)| known.layer.as_ref())
         .map(|layer| (layer, false))
         .collect();
-    if !asked.is_empty() {
-        for layer in state.segments.iter().filter_map(layer_of) {
-            if let Some(found) = asked.get_mut(layer) {
-                *found = true;
-            }
+    if asked.is_empty() {
+        return vec![false; state.layers.len()];
+    }
+    for layer in state.segments.iter().filter_map(layer_of) {
+        if let Some(found) = asked.get_mut(layer) {
+            *found = true;
         }
     }
     state
