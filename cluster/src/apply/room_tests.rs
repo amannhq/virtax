@@ -183,3 +183,33 @@ fn the_stretches_a_worker_named_are_carried_over_once_and_given_back_when_it_lea
         "what the worker that left had is handed out again"
     );
 }
+
+#[test]
+fn an_ask_for_room_sent_again_after_no_answer_hands_a_second_piece_that_can_be_given_back() {
+    let mut state = cluster(256);
+    assert_eq!(piece(&mut state, "w1"), (0, 64));
+    assert_eq!(
+        piece(&mut state, "w1"),
+        (64, 128),
+        "an ask for room is not stamped: sent again, it is a second ask"
+    );
+    done::<proto::Noted>(give(&mut state, "w1", 64, 128));
+    assert_eq!(
+        piece(&mut state, "w2"),
+        (64, 128),
+        "the spare given back is handed to the next that asks"
+    );
+}
+
+#[test]
+fn room_given_back_sent_again_after_no_answer_is_refused_and_changes_nothing() {
+    let mut state = cluster(256);
+    assert_eq!(piece(&mut state, "w1"), (0, 64));
+    done::<proto::Noted>(give(&mut state, "w1", 0, 64));
+    let before = state.clone();
+    assert_eq!(
+        refused(give(&mut state, "w1", 0, 64)),
+        "virtax.cluster.Malformed"
+    );
+    assert!(state == before, "the second giving back changes nothing");
+}

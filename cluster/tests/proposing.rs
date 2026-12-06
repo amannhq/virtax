@@ -269,3 +269,136 @@ async fn a_leader_that_answers_slowly_but_is_heard_is_waited_for() {
         cluster.stop().await;
     }
 }
+
+/// A report of `worker-0`, stamped `sequence`, of a machine the cluster does
+/// not have: the cluster refuses it.
+fn unknown_machine_waits(sequence: u64) -> Change {
+    Change {
+        change: Some(change::Change::Reported(virtax_cluster::proto::Reported {
+            reported: Some(virtax_cluster::proto::reported::Reported::Waiting(
+                virtax_cluster::proto::reported::Waiting {
+                    machine: String::from("mch_nowhere"),
+                    why: Some(String::from("waits")),
+                },
+            )),
+            by: String::from("worker-0"),
+            incarnation: 1,
+            sequence,
+        })),
+    }
+}
+
+fn one_control(d: u8) -> Common {
+    toml::from_str(&format!(
+        "controls = [{{ name = \"ctl-0\", at = \"{}\" }}]\nkek = \"kek\"\nnode_key = \"node key\"",
+        at(d)
+    ))
+    .expect("the configuration reads")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_sent_again_is_answered_with_what_it_came_to_and_never_written_twice() {
+    let keep = tempfile::tempdir().expect("a directory");
+    let common = one_control(30);
+    let stop = CancellationToken::new();
+    let control = up(&common, 0, at(30).into(), keep.path(), &stop).await;
+    leading(&[&control]).await;
+    let worker = learner(&common, at(31), keep.path(), &stop).await;
+    let mut heard = control
+        .repository()
+        .subscribe()
+        .expect("a copy of the state");
+
+    let report = unknown_machine_waits(1);
+    let (at_first, first) = worker
+        .proposer()
+        .propose(report.clone())
+        .await
+        .expect("answered");
+    assert!(
+        matches!(&first, Some(virtax_cluster::apply::Outcome::Refused(refusal)) if refusal.detail_type == "virtax.machine.NoSuchMachine"),
+        "{first:?}"
+    );
+    let (at_again, again) = worker
+        .proposer()
+        .propose(report.clone())
+        .await
+        .expect("answered");
+    assert_eq!(
+        again, first,
+        "the repeat says it was refused, not a bare note"
+    );
+    assert!(
+        at_again >= at_first,
+        "answered at a position that has the report"
+    );
+
+    let mut written = 0;
+    while let Ok(Ok(agreed)) = tokio::time::timeout(Duration::from_millis(500), heard.recv()).await
+    {
+        if agreed.change == report {
+            written += 1;
+        }
+    }
+    assert_eq!(
+        written, 1,
+        "the repeat is answered without writing it again"
+    );
+
+    stop.cancel();
+    worker.stop().await;
+    control.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_node_started_again_answers_a_repeat_as_repeated_which_an_older_worker_takes_as_done()
+ {
+    let keep = tempfile::tempdir().expect("a directory");
+    let common = one_control(34);
+    let stop = CancellationToken::new();
+    let control = up(&common, 0, at(34).into(), keep.path(), &stop).await;
+    leading(&[&control]).await;
+    let worker = learner(&common, at(35), keep.path(), &stop).await;
+    let report = unknown_machine_waits(1);
+    let (at_first, first) = worker
+        .proposer()
+        .propose(report.clone())
+        .await
+        .expect("answered");
+    assert!(matches!(
+        first,
+        Some(virtax_cluster::apply::Outcome::Refused(_))
+    ));
+
+    stop.cancel();
+    control.stop().await;
+    drop(control);
+    let again_stop = CancellationToken::new();
+    let control = up(&common, 0, at(34).into(), keep.path(), &again_stop).await;
+    leading(&[&control]).await;
+
+    let (at_again, again) = tokio::time::timeout(PATIENCE, async {
+        loop {
+            match worker.proposer().propose(report.clone()).await {
+                Ok(answered) => return answered,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    })
+    .await
+    .expect("answered");
+    let again = again.expect("an outcome");
+    assert!(
+        virtax_cluster::told::is_repeated(&again),
+        "a control node that no longer knows what the report came to says so: {again:?}"
+    );
+    assert!(
+        matches!(again, virtax_cluster::apply::Outcome::Done(_)),
+        "an older worker, which knows no such answer, takes it as done, as it took a note before"
+    );
+    assert!(at_again >= at_first, "the position has the report applied");
+
+    again_stop.cancel();
+    worker.stop().await;
+    control.stop().await;
+}

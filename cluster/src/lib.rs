@@ -21,6 +21,7 @@ pub mod replica;
 pub mod repository;
 pub mod rules;
 mod sizes;
+pub mod told;
 mod traced;
 
 use std::collections::BTreeMap;

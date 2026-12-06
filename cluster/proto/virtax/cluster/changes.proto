@@ -417,6 +417,11 @@ message Started {
 
 message Noted {}
 
+// The answer to a report the cluster applied before, sent again, when the
+// control node that answers no longer knows what it came to: the proposer
+// reads that from the agreed state, at or after the answer's position.
+message Repeated {}
+
 message NoSuchNode {
   string node = 1;
 }

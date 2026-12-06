@@ -122,6 +122,12 @@ impl Repository {
         self.shared.as_ref().map(|shared| shared.watch_held())
     }
 
+    /// What each node's newest stamped reports came to, as this node applied
+    /// them; none for a node that keeps no copy of the state.
+    pub fn told(&self) -> Option<&crate::told::Told> {
+        self.shared.as_ref().map(|shared| shared.told())
+    }
+
     pub fn agreed(&self) -> (Position, Arc<State>) {
         self.shared.as_ref().map_or_else(
             || (Position(0), Arc::new(State::default())),

@@ -509,17 +509,6 @@ fn report_kind(change: &Change) -> Option<&'static str> {
     })
 }
 
-fn not_newer(state: &crate::proto::State, change: &Change) -> bool {
-    let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
-        return false;
-    };
-    !reported.by.is_empty()
-        && state.reported.iter().any(|known| {
-            known.node == reported.by
-                && (known.incarnation, known.sequence) >= (reported.incarnation, reported.sequence)
-        })
-}
-
 pub(crate) fn changes_nothing(state: &crate::proto::State, change: &Change) -> Option<Outcome> {
     let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
         return None;
@@ -771,16 +760,22 @@ impl nodes_server::Nodes for Nodes {
             metrics.last_log_index == metrics.last_applied.map(|applied| applied.index)
         };
         let (agreed, state) = self.repository.agreed();
-        let kind = report_kind(&change);
-        if let Some(kind) = &kind
-            && not_newer(&state, &change)
+        if let Some(told) = self.repository.told()
+            && let Some(outcome) = told.known(&state, &change)
         {
             tracing::info!(
-                kind,
                 from = request.from,
-                "a report not newer than the last applied of its node is ignored"
+                at = agreed.0,
+                "a report applied before is answered with what it came to, and not proposed again"
             );
+            let outcome = serde_json::to_vec(&outcome)
+                .map_err(|error| Status::internal(error.to_string()))?;
+            return Ok(Response::new(ProposeAnswer {
+                at: agreed.0,
+                outcome,
+            }));
         }
+        let kind = report_kind(&change);
         let unchanged = (idle && kind.is_some())
             .then(|| changes_nothing(&state, &change))
             .flatten();
