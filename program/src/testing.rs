@@ -61,6 +61,11 @@ impl Running {
         }
     }
 
+    /// The program's process id, while it runs.
+    pub fn id(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
     pub fn exited(&mut self) -> Option<ExitStatus> {
         self.child
             .as_mut()
