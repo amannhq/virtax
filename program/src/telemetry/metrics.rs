@@ -63,6 +63,7 @@ pub mod raft {
     pub const APPLIED_INDEX: &str = "virtax.raft.applied.index";
     pub const REPLICATION_LAG: &str = "virtax.raft.replication.lag";
     pub const PROPOSALS: &str = "virtax.raft.proposals";
+    pub const COPY_DIFFERED: &str = "virtax.raft.copy.differed";
 }
 
 pub mod cluster {

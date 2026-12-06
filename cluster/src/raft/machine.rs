@@ -165,7 +165,31 @@ pub struct Machine {
     /// no further than it, so that every entry after it is still there.
     base: Option<u64>,
     replay_stride: u64,
+    /// What the state as applied lacks: readers are handed the state itself
+    /// when a batch is applied, and the copy they held before comes back to be
+    /// brought up to date after the batch is answered.
+    behind: bool,
+    /// Copies readers were handed before, each with the position it shows,
+    /// oldest first, at most [`SPARES`]: one no reader holds any longer is
+    /// brought up to date to be the state as applied again.
+    spares: Vec<(u64, Arc<State>)>,
+    /// The batches applied after the oldest spare, each with the position it
+    /// ended at, oldest first.
+    batches: std::collections::VecDeque<(u64, Vec<Change>)>,
+    /// How many copies were brought up to date, for the check every
+    /// [`CHECK_EVERY`] of them.
+    brought_up: u64,
+    /// How many times the state was copied whole, as readers still held
+    /// every spare.
+    copied: u64,
 }
+
+/// How many copies readers were handed the machine keeps to bring up to date:
+/// readers that hold the copy before the newest (as control's events do, to
+/// compare it with the next) leave the one before that free.
+const SPARES: usize = 3;
+/// How often a copy brought up to date is compared with what readers have.
+const CHECK_EVERY: u64 = 256;
 
 /// How far the log may be purged: one past the replay base when there is one,
 /// else one past the kept state.
@@ -403,6 +427,11 @@ impl Machine {
             set_aside,
             base,
             replay_stride: REPLAY_STRIDE,
+            behind: false,
+            spares: Vec::new(),
+            batches: std::collections::VecDeque::new(),
+            brought_up: 0,
+            copied: 0,
         };
         if let Some(why) = &machine.held {
             tracing::error!(at = ?machine.kept.applied, "this node is held up: {why}");
@@ -424,6 +453,7 @@ impl Machine {
     /// Keeps the state on disk, as one statement: the row is the old state or
     /// the new one, never a part of either.
     fn keep(&mut self) -> io::Result<()> {
+        self.ready();
         let applied = serde_json::to_string(&self.kept.applied).map_err(io)?;
         let membership = serde_json::to_string(&self.kept.membership).map_err(io)?;
         let state = self.kept.state.encode_to_vec();
@@ -505,12 +535,121 @@ impl Machine {
         self.on_disk != self.kept.applied
     }
 
-    fn publish(&self) {
+    /// Hands readers a copy of the state as applied, which replaced it whole:
+    /// the copies readers held before show another state and are let go.
+    fn publish(&mut self) {
+        self.behind = false;
+        self.batches.clear();
+        for (_, spare) in self.spares.drain(..) {
+            self.dropper.hand(spare);
+        }
         let replaced = self.shared.current.send_replace(Current {
             at: Position(self.kept.applied.as_ref().map_or(0, |id| id.index)),
             state: Arc::new(self.kept.state.clone()),
         });
         self.dropper.hand(replaced.state);
+    }
+
+    /// Hands readers the state as applied itself, after `batch` was applied
+    /// to it, and keeps the copy they had before as a spare.
+    ///
+    /// The machine has no state of its own until [`Machine::ready`] makes it
+    /// again once the batch is answered: from the newest spare no reader holds
+    /// any longer, given the batches it lacks, or else as a copy of what
+    /// readers have. The machine takes no next batch before it returns from
+    /// applying this one, and it makes its state ready before then, so a next
+    /// batch that arrives meanwhile waits for it: the second apply never
+    /// interleaves with the next batch, and it is never on a change's path
+    /// before the change is answered.
+    fn hand_over(&mut self, batch: Vec<Change>) {
+        let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
+        let state = Arc::new(std::mem::take(&mut self.kept.state));
+        let replaced = self.shared.current.send_replace(Current {
+            at: Position(at),
+            state,
+        });
+        self.spares.push((replaced.at.0, replaced.state));
+        if self.spares.len() > SPARES {
+            let (_, oldest) = self.spares.remove(0);
+            self.dropper.hand(oldest);
+        }
+        self.batches.push_back((at, batch));
+        let oldest = self.spares.first().map_or(at, |(from, _)| *from);
+        while self
+            .batches
+            .front()
+            .is_some_and(|(ended, _)| *ended <= oldest)
+        {
+            self.batches.pop_front();
+        }
+        self.behind = true;
+    }
+
+    /// Makes the state as applied again, as [`Machine::hand_over`] says. A
+    /// spare is brought up to date by applying the batches it lacks again,
+    /// with [`apply::apply`] alone and without a word. That function changes
+    /// nothing but the state it is handed (the record of told reports, the
+    /// agreed changes sent to watchers and the answers are made once, by the
+    /// first apply), and depends on nothing but the change, the state and the
+    /// rules, so the spare ends where the state did. One that does not,
+    /// compared always in a debug build and every [`CHECK_EVERY`] times
+    /// otherwise, is an error and a counter, and is thrown away for a copy of
+    /// what readers have; a spare is never handed to readers before it is
+    /// brought up to date.
+    fn ready(&mut self) {
+        if !std::mem::take(&mut self.behind) {
+            return;
+        }
+        let current = Arc::clone(&self.shared.current.borrow().state);
+        let free = self
+            .spares
+            .iter()
+            .rposition(|(_, spare)| Arc::strong_count(spare) == 1);
+        let Some(free) = free else {
+            self.kept.state = current.as_ref().clone();
+            self.copied += 1;
+            return;
+        };
+        let older: Vec<(u64, Arc<State>)> = self.spares.drain(..free).collect();
+        for (_, old) in older {
+            self.dropper.hand(old);
+        }
+        let (from, spare) = self.spares.remove(0);
+        let Ok(mut state) = Arc::try_unwrap(spare) else {
+            self.kept.state = current.as_ref().clone();
+            self.copied += 1;
+            return;
+        };
+        let lacking: Vec<Change> = self
+            .batches
+            .iter()
+            .filter(|(ended, _)| *ended > from)
+            .flat_map(|(_, batch)| batch.iter().cloned())
+            .collect();
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::new(), || {
+            for change in lacking {
+                apply::apply(&mut state, change);
+            }
+        });
+        self.brought_up += 1;
+        if (cfg!(debug_assertions) || self.brought_up.is_multiple_of(CHECK_EVERY))
+            && *current != state
+        {
+            tracing::error!(
+                at = self.kept.applied.as_ref().map(|id| id.index),
+                from,
+                "a batch applied again ended elsewhere than the first time: apply is not the same on two runs, so two nodes could disagree too; the copy is thrown away for a copy of what readers have"
+            );
+            crate::raft::metrics::copy_differed();
+            debug_assert!(
+                false,
+                "applying a batch again ends where it did the first time"
+            );
+            self.dropper.hand(Arc::new(state));
+            self.kept.state = current.as_ref().clone();
+            return;
+        }
+        self.kept.state = state;
     }
 
     fn snapshot(&self) -> SnapshotOf<Types, Vec<u8>> {
@@ -559,8 +698,10 @@ impl RaftStateMachine<Types> for Machine {
             + Unpin
             + openraft::OptionalSend,
     {
+        self.ready();
         let mut answers = Vec::new();
         let mut agreed = Vec::new();
+        let mut batch = Vec::new();
         while let Some(next) = entries.next().await {
             let (entry, responder) = next?;
             let at = entry.log_id.index;
@@ -582,19 +723,23 @@ impl RaftStateMachine<Types> for Machine {
                 continue;
             }
             let (outcome, told) = applied_one(&mut self.kept, &self.shared.told, entry)?;
+            if let Some(told) = &told {
+                batch.push(told.change.clone());
+            }
             agreed.extend(told);
             self.since_kept += 1;
             if let Some(responder) = responder {
                 answers.push((responder, Applied { at, outcome }));
             }
         }
-        self.publish();
+        self.hand_over(batch);
         for agreed in agreed {
             let _ = self.shared.agreed.send(agreed);
         }
         for (responder, applied) in answers {
             responder.send(applied);
         }
+        self.ready();
         if self.since_kept >= self.keep_after_entries || self.kept_when.elapsed() >= KEEP_AFTER {
             self.keep()?;
         }
@@ -602,6 +747,7 @@ impl RaftStateMachine<Types> for Machine {
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        self.ready();
         if self.unkept()
             && let Err(error) = self.keep()
         {
@@ -632,6 +778,7 @@ impl RaftStateMachine<Types> for Machine {
             state,
         };
         self.base = None;
+        self.behind = false;
         self.keep()?;
         self.publish();
         Ok(())
@@ -640,6 +787,7 @@ impl RaftStateMachine<Types> for Machine {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<Types, Vec<u8>>>, io::Error> {
+        self.ready();
         if self.unkept() {
             self.keep()?;
         }
@@ -672,3 +820,6 @@ mod replay_tests;
 
 #[cfg(test)]
 mod replaced_tests;
+
+#[cfg(test)]
+mod copies_tests;

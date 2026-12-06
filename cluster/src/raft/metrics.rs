@@ -25,6 +25,19 @@ pub fn proposed(outcome: &'static str) {
     PROPOSALS.add(1, &[KeyValue::new("virtax.outcome", outcome)]);
 }
 
+static COPY_DIFFERED: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    global::meter("virtax-cluster")
+        .u64_counter(metric_names::COPY_DIFFERED)
+        .with_unit("{copy}")
+        .build()
+});
+
+/// A copy of the state brought up to date by applying a batch again differed
+/// from the state that batch made the first time.
+pub fn copy_differed() {
+    COPY_DIFFERED.add(1, &[]);
+}
+
 pub struct MetricsGuard {
     _term: ObservableGauge<u64>,
     _is_leader: ObservableGauge<u64>,
