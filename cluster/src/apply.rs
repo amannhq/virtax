@@ -925,10 +925,17 @@ fn health(state: &mut proto::State, change: proto::FoundHealth) -> Applied {
 }
 
 fn settle_drains(state: &mut proto::State) {
-    let busy: HashSet<String> = state
+    if !state
+        .members
+        .iter()
+        .any(|member| member.membership() == proto::Membership::Draining)
+    {
+        return;
+    }
+    let busy: HashSet<&str> = state
         .machines
         .iter()
-        .filter_map(|machine| machine.on.clone())
+        .filter_map(|machine| machine.on.as_deref())
         .collect();
     for member in &mut state.members {
         if member.membership() == proto::Membership::Draining
@@ -1820,7 +1827,32 @@ fn range_free(state: &proto::State, range: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// A free address of a network's own range.
+/// The addresses of `addresses` that are IPv4 addresses, as numbers. An
+/// address reads as a number only in the one form a number is written in, so
+/// a number is in here exactly when its written form is among `addresses`.
+fn numbered<'a>(addresses: impl Iterator<Item = &'a str>) -> HashSet<u32> {
+    addresses
+        .filter_map(|address| address.parse::<std::net::Ipv4Addr>().ok())
+        .map(u32::from)
+        .collect()
+}
+
+/// The addresses machines' nets have, and those `claimed` and `kept`, as
+/// numbers.
+fn unavailable(state: &proto::State, claimed: &HashSet<String>, kept: &[String]) -> HashSet<u32> {
+    numbered(
+        state
+            .machines
+            .iter()
+            .flat_map(|machine| nets(machine.shape.as_ref()))
+            .filter_map(|net| net.address.as_deref())
+            .chain(claimed.iter().map(String::as_str))
+            .chain(kept.iter().map(String::as_str)),
+    )
+}
+
+/// A free address of a network's own range: the first that no net has and
+/// that is not claimed or kept.
 fn free_in_range(
     state: &proto::State,
     range: &str,
@@ -1829,19 +1861,11 @@ fn free_in_range(
 ) -> Result<String, Refusal> {
     let (first, size) =
         block_of(range).ok_or_else(|| malformed("an IPv4 block for the network's range"))?;
-    let taken: HashSet<&str> = state
-        .machines
-        .iter()
-        .flat_map(|machine| nets(machine.shape.as_ref()))
-        .filter_map(|net| net.address.as_deref())
-        .collect();
+    let unavailable = unavailable(state, claimed, kept);
     (0..size)
-        .map(|offset| std::net::Ipv4Addr::from(first + offset).to_string())
-        .find(|candidate| {
-            !taken.contains(candidate.as_str())
-                && !claimed.contains(candidate)
-                && !kept.contains(candidate)
-        })
+        .map(|offset| first + offset)
+        .find(|candidate| !unavailable.contains(candidate))
+        .map(|chosen| std::net::Ipv4Addr::from(chosen).to_string())
         .ok_or_else(|| {
             proto::NoAddressFree {
                 block: String::from(range),
@@ -1850,6 +1874,9 @@ fn free_in_range(
         })
 }
 
+/// A free address of `block` for a net of a network without a range of its
+/// own: the first past the block's first two that no net has, that is not
+/// claimed or kept, and that no network's range holds.
 fn free_address(
     state: &proto::State,
     block: &str,
@@ -1865,21 +1892,17 @@ fn free_address(
     }
     let size = 1u32 << (32 - prefix);
     let first = (u32::from(address) & !(size - 1)) + 2;
-    let taken: HashSet<&str> = state
-        .machines
-        .iter()
-        .flat_map(|machine| nets(machine.shape.as_ref()))
-        .filter_map(|net| net.address.as_deref())
-        .collect();
+    let unavailable = unavailable(state, claimed, kept);
     let ranges = ranges(state);
     (0..size - 3)
-        .map(|offset| std::net::Ipv4Addr::from(first + offset).to_string())
+        .map(|offset| first + offset)
         .find(|candidate| {
-            !taken.contains(candidate.as_str())
-                && !claimed.contains(candidate)
-                && !kept.contains(candidate)
-                && !ranges.iter().any(|range| holds(*range, candidate))
+            !unavailable.contains(candidate)
+                && !ranges
+                    .iter()
+                    .any(|range| (range.0..range.0.saturating_add(range.1)).contains(candidate))
         })
+        .map(|chosen| std::net::Ipv4Addr::from(chosen).to_string())
         .ok_or_else(|| {
             proto::NoAddressFree {
                 block: String::from(block),
@@ -1887,6 +1910,9 @@ fn free_address(
             .into()
         })
 }
+
+#[cfg(test)]
+mod walks_tests;
 
 fn usable_address(
     state: &proto::State,
