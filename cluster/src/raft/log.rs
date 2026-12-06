@@ -30,15 +30,20 @@ struct Opened {
     meta: Keyspace,
 }
 
+/// How much of the log's blocks read back from disk the log keeps in memory:
+/// the entries a learner that lags is sent are read once, in order.
+const CACHE: u64 = 8 << 20;
+/// How large the entries written since the last flush may grow in memory
+/// before they are flushed to disk. Kept with a keyspace when it is made:
+/// a log made before keeps the size it was made with.
+const MEMTABLE: u64 = 8 << 20;
+
 impl Opened {
     fn open(at: &Path) -> io::Result<Self> {
-        let database = Database::builder(at).open().map_err(io)?;
-        let entries = database
-            .keyspace("entries", KeyspaceCreateOptions::default)
-            .map_err(io)?;
-        let meta = database
-            .keyspace("meta", KeyspaceCreateOptions::default)
-            .map_err(io)?;
+        let database = Database::builder(at).cache_size(CACHE).open().map_err(io)?;
+        let made = || KeyspaceCreateOptions::default().max_memtable_size(MEMTABLE);
+        let entries = database.keyspace("entries", made).map_err(io)?;
+        let meta = database.keyspace("meta", made).map_err(io)?;
         Ok(Self {
             database,
             entries,
