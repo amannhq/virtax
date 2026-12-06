@@ -12,10 +12,15 @@ about AWAY_GIB, beside what the worker held before.
      back stays <= keep + OVER; the move back is a switch; the other worker's log (read in bounded pieces from where
      it was) gives the rounds' MB/s (laying_at_keep_mib_s: its first round) and the hold (held_ms_at_keep); its
      memory read back as written after.
-  c  a machine with pages away hibernated: its region gone, put_away down and room up by its pages away (within
-     MARGIN); woken, its memory read back as written.
+  c  a machine with pages away hibernated, the writers paused: its region gone; put_away down by its pages away and
+     by what the other machines brought back in meanwhile (their away before less after), and room up as much as
+     put_away went down (within MARGIN); no other machine holds less than before (held + away); the module sampled
+     through the hibernation into cell-c.tsv; then the other machines' memory read back as written, and the sleeper,
+     woken, its own.
   e  at a quiet moment (writers paused, two reads 2 s apart agree): put_away + room = the file; and once its machines
-     are removed, put_away is back to what it was before (within MARGIN) and none of them is in the regions.
+     are removed, in_memory + put_away is back to what it was before (within MARGIN; what was there before may have
+     been put away meanwhile) and none of them is in the regions.
+A read-back counts only once the writer says a read-back ended after it was asked (its verifies count passed).
 
 Figures: pages_read_back_wrong, put_away_gb, read_back_mib_s, laying_at_keep_mib_s, held_ms_at_keep; and
 fill_s, in_memory_most_gb.
@@ -84,6 +89,15 @@ class Swap:
                 said[key] = int(value)
         return said
 
+    def said(self, machine):
+        """MACHINE's state once it answers with one (a few tries), else {}."""
+        for _ in range(5):
+            said = self.state(machine)
+            if "pages" in said:
+                return said
+            time.sleep(1)
+        return {}
+
     def tell(self, machine, what):
         self.stage.inside(machine, f"echo {what} > /putaway.cmd", timeout=30)
 
@@ -101,7 +115,9 @@ class Swap:
 
     def read_back(self, machines, cell):
         """Reads every page of MACHINES (their writers paused) back: (bytes read, seconds), and counts pages not as
-        written; leaves the writers paused."""
+        written; leaves the writers paused. A read-back is this one's only once the writer's count of read-backs ended
+        has passed what it was when it was asked: verified and bad stay from the read-back before until then."""
+        asked = {machine: self.said(machine).get("verifies", 0) for machine in machines}
         for machine in machines:
             self.tell(machine, "verify")
         began = time.monotonic()
@@ -110,7 +126,7 @@ class Swap:
             until = time.monotonic() + 900
             while True:
                 said = self.state(machine)
-                if said.get("pages") and said.get("verified") == said["pages"]:
+                if said.get("verifies", 0) > asked[machine] and said.get("verified") == said.get("pages"):
                     read += said["pages"] * 4096
                     if said.get("bad"):
                         self.wrong += said["bad"]
@@ -256,7 +272,22 @@ class Swap:
         self.tell(moving, "mark")
         self.resume([moving])
 
+    def figures(self):
+        """The worker's totals, each machine's {held, away} as its host module says them (a region's own layer
+        only), and what is put away of no region's own layer (layers kept for points or below a region), read once
+        each."""
+        held = look(self.worker) or {}
+        machines = (look(self.worker, "regions") or {}).get("machines") or {}
+        elsewhere = held.get("put_away", 0) - sum((value or {}).get("away", 0) for value in machines.values())
+        return held, {m: (machines.get(m) or {}) for m in self.machines if m in machines}, elsewhere
+
     def cell_c(self):
+        """While one machine with pages away hibernates, the others keep every page. Every slot the sleeper had is
+        given up with its region: its pages away when it froze, and any of its pages put away while it was saved to
+        make room for pages another machine brought back meanwhile; a page brought back after leaves put_away too.
+        So put_away falls by the sleeper's pages away and by what the others brought back (their away before less
+        after), no more; each other machine holds as much as before (held + away), and its memory reads back as
+        written before the sleeper wakes."""
         s = self.stage
         regions = look(self.worker, "regions") or {}
         away = {m: ((regions.get("machines") or {}).get(m) or {}).get("away", 0) for m in self.machines[1:]}
@@ -265,31 +296,66 @@ class Swap:
             s.check("cell c: a machine with pages away hibernated", False,
                     "no machine but the moved one has pages away to hibernate")
             return
+        others = [m for m in self.machines if m != sleeping]
         self.pause(self.machines)
-        put = ((look(self.worker, "regions") or {}).get("machines") or {}).get(sleeping, {}).get("away", 0)
-        held0 = look(self.worker) or {}
-        ok, answer, slept = s.vx("machine", "hibernate", sleeping, "--wait", timeout=WAIT)
-        held1 = look(self.worker) or {}
-        regions = look(self.worker, "regions") or {}
+        held0, mine0, elsewhere0 = self.figures()
+        put = mine0.get(sleeping, {}).get("away", 0)
+        samples, stop = [], threading.Event()
+        began = time.monotonic()
+
+        def sample():
+            while not stop.is_set():
+                held, mine, _ = self.figures()
+                samples.append(f"{time.monotonic() - began:.1f}\t{held.get('in_memory', 0)}\t{held.get('put_away', 0)}"
+                               f"\t{held.get('room', 0)}\t{held.get('layers', 0)}\t"
+                               + "\t".join(f"{mine.get(m, {}).get('held', 0)}\t{mine.get(m, {}).get('away', 0)}"
+                                           for m in self.machines))
+                time.sleep(0.5)
+
+        sampler = threading.Thread(target=sample)
+        sampler.start()
+        try:
+            ok, answer, slept = s.vx("machine", "hibernate", sleeping, "--wait", timeout=WAIT)
+            time.sleep(2)
+        finally:
+            stop.set()
+            sampler.join()
+        held1, mine1, elsewhere1 = self.figures()
+        s.write("cell-c.tsv", "seconds\tin_memory\tput_away\troom\tlayers\t"
+                + "\t".join(f"{m} held\t{m} away" for m in self.machines) + "\n" + "\n".join(samples) + "\n")
         _, phase = self.where(sleeping)
         down = held0.get("put_away", 0) - held1.get("put_away", 0)
         up = held1.get("room", 0) - held0.get("room", 0)
-        bad = []
-        if sleeping in (regions.get("machines") or {}):
+        back = {m: mine0.get(m, {}).get("away", 0) - mine1.get(m, {}).get("away", 0) for m in others}
+        bad, per = [], []
+        for m in others:
+            had = mine0.get(m, {}).get("held", 0) + mine0.get(m, {}).get("away", 0)
+            has = mine1.get(m, {}).get("held", 0) + mine1.get(m, {}).get("away", 0)
+            per.append(f"{m} held {mine0.get(m, {}).get('held', 0) / GIB:.2f}->{mine1.get(m, {}).get('held', 0) / GIB:.2f}"
+                       f" away {mine0.get(m, {}).get('away', 0) / GIB:.2f}->{mine1.get(m, {}).get('away', 0) / GIB:.2f} GiB")
+            if has + OVER < had:
+                bad.append(f"{m} holds {has}, {had - has} less than before")
+        if sleeping in mine1:
             bad.append("it is still in the regions")
-        if abs(down - put) > MARGIN:
-            bad.append(f"put_away went down by {down}, not about {put}")
-        if abs(up - put) > MARGIN:
-            bad.append(f"room went up by {up}, not about {put}")
+        expected = put + sum(back.values())
+        if abs(down - expected) > MARGIN:
+            bad.append(f"put_away went down by {down}, not about {expected} (its {put} away and the others' "
+                       f"{sum(back.values())} brought back)")
+        if abs(up - down) > MARGIN:
+            bad.append(f"room went up by {up}, not by the {down} put_away went down")
         if phase != "hibernated":
             bad.append(f"it is {phase}, not hibernated")
+        read, seconds = self.read_back(others, "c")
+        s.say(f"cell c: the other machines' {read / GIB:.1f} GiB read back in {seconds:.0f} s")
         ok, answer, woke = s.vx("machine", "wake", sleeping, "--wait", timeout=WAIT)
         if self.where(sleeping)[1] != "running":
             bad.append(f"it does not wake: {answer}")
         s.check("cell c: a machine with pages away hibernated", not bad,
                 f"{put / GIB:.2f} GiB away; hibernated in {slept:.1f} s, put_away down {down / GIB:.2f}, room up "
-                f"{up / GIB:.2f} GiB; woken in {woke:.1f} s{'; ' if bad else ''}{'; '.join(bad)}")
-        if not bad:
+                f"{up / GIB:.2f} GiB, the others' away changed by {-sum(back.values()) / GIB:+.2f} GiB ({'; '.join(per)}), "
+                f"put away of no region {elsewhere0 / GIB:.2f}->{elsewhere1 / GIB:.2f} GiB; "
+                f"woken in {woke:.1f} s{'; ' if bad else ''}{'; '.join(bad)}")
+        if self.where(sleeping)[1] == "running":
             self.read_back([sleeping], "c")
             self.tell(sleeping, "mark")
         self.resume(self.machines)
@@ -309,10 +375,12 @@ class Swap:
         machines = regions.get("machines") or {}
         left = [m for m in self.machines if m in machines]
         others = sum((value or {}).get("away", 0) for key, value in machines.items() if key not in self.machines)
-        mine = held.get("put_away", 0) - others
-        s.check("cell e: put away given back once its machines are removed", mine <= MARGIN and not left,
-                f"put_away {held.get('put_away', 0) / GIB:.2f} GiB, of which other machines' {others / GIB:.2f}"
-                f"{'; still in the regions: ' + ', '.join(left) if left else ''}")
+        before = held_before.get("in_memory", 0) + held_before.get("put_away", 0)
+        after = held.get("in_memory", 0) + held.get("put_away", 0)
+        s.check("cell e: put away given back once its machines are removed", after - before <= MARGIN and not left,
+                f"put_away {held.get('put_away', 0) / GIB:.2f} GiB, of which other machines' {others / GIB:.2f}; "
+                f"in memory and put away {after / GIB:.2f} GiB, {before / GIB:.2f} before the run (pages of what was "
+                f"there before may have been put away meanwhile){'; still in the regions: ' + ', '.join(left) if left else ''}")
 
 
 def beside_the_run(stage, worker, mine, before):

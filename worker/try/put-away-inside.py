@@ -5,9 +5,11 @@ goes on rewriting DIRTY_PCT percent of the pages each pass, and keeps for every 
 It is told what to do through /putaway.cmd and says where it is in /putaway.state, one line of key=value:
   pause    stop writing; state says paused=1 once no page is being written
   resume   go on writing
-  verify   (paused) read every page back against what was written last; state says verified=N bad=M
+  verify   (paused) read every page back against what was written last; state says verified=N bad=M, and verifies
+           (how many read-backs have ended) one up once it has: verified and bad left from a read-back before are
+           not this one's, so a caller waits for verifies to pass what it was when it asked
   mark     count written pages from zero again (after a freeze: what the machine's own layer holds since)
-State: filled=0|1 pages=N written_bytes=B since_mark_bytes=B rate_bytes=B/s paused=0|1 verified=N bad=M gen=G
+State: filled=0|1 pages=N written_bytes=B since_mark_bytes=B rate_bytes=B/s paused=0|1 verified=N bad=M verifies=V gen=G
 A page that is not what was written last is also said in the kernel's log as "putaway: DIFFERS ..." (at most 100).
 """
 import mmap
@@ -41,7 +43,7 @@ def record(index, gen):
 region = mmap.mmap(-1, PAGES * PAGE, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
 gens = bytearray(PAGES * 4)
 state = {"filled": 0, "pages": PAGES, "written_bytes": 0, "since_mark_bytes": 0, "rate_bytes": 0,
-         "paused": 0, "verified": 0, "bad": 0, "gen": 0}
+         "paused": 0, "verified": 0, "bad": 0, "verifies": 0, "gen": 0}
 reported = [0]
 dirty = bytearray(PAGES)
 
@@ -79,6 +81,7 @@ def verify():
                     i, gen_of(i), got[0], got[1], got[2], got[3]))
     state["verified"] = PAGES
     state["bad"] = bad
+    state["verifies"] += 1
 
 
 def command():
@@ -110,6 +113,8 @@ def main():
             state["paused"] = 0
         elif said == "verify":
             state["paused"] = 1
+            state["verified"] = 0
+            state["bad"] = 0
             say()
             verify()
         elif said == "mark":

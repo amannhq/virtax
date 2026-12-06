@@ -121,13 +121,15 @@ paused() {
     done
     return 1
 }
-# Waits for NAME's read-back that was asked for (its writer paused): prints "verified bad".
+# Waits for NAME's read-back that was asked for (its writer paused) when its count of read-backs ended was ASKED:
+# prints "verified bad". verified and bad stay from the read-back before until that count passes ASKED.
 verified() {
-    local until=$((SECONDS + 900)) said pages
+    local asked=$2 until=$((SECONDS + 900)) said pages
     while [ $SECONDS -lt $until ]; do
         said=$(writer "$1")
         pages=$(kv pages "$said")
-        [ -n "$pages" ] && [ "$(kv verified "$said")" = "$pages" ] && { echo "$pages $(kv bad "$said")"; return 0; }
+        [ -n "$pages" ] && [ "$(kv verifies "$said")" -gt "$asked" ] 2>/dev/null &&
+            [ "$(kv verified "$said")" = "$pages" ] && { echo "$pages $(kv bad "$said")"; return 0; }
         sleep 2
     done
     echo "- -"
@@ -135,12 +137,14 @@ verified() {
 # Reads back every machine of NAMES; a page not as written is a failure of cell WHAT. Leaves the writers paused.
 as_written() {
     local what=$1 name read
+    local -A asked=()
     shift
     for name in "$@"; do
+        asked[$name]=$(kv verifies "$(writer "$name")" || true)
         tell "$name" "verify"
     done
     for name in "$@"; do
-        read=$(verified "$name")
+        read=$(verified "$name" "${asked[$name]:-0}")
         [ "$(awk '{ print $2 }' <<<"$read")" = 0 ] ||
             failed "cell $what: $name's memory is not as written (pages read, bad: $read)"
     done
