@@ -275,3 +275,96 @@ fn a_file_added_later_appears_and_nothing_else_moves() {
         "{rewritten} blocks that held something changed"
     );
 }
+
+/// The name of the image this vmm makes of [`guest_like`]'s files.
+const GUEST_LIKE: &str = "54af45e920594c5391cef82ce8371a830ab9e608c25890fa4b6c9959e05df64e";
+
+/// Bytes that look like nothing in particular, the same on every host.
+fn pattern(length: usize, seed: u32) -> Vec<u8> {
+    let mut state = seed;
+    (0..length)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect()
+}
+
+/// Files shaped like a guest's assets (init, its library, the C library with a
+/// link, the guest's module, a guest service with a directory of many names),
+/// every mode set, so that nothing of the host running the test reaches them.
+fn guest_like(root: &Path) {
+    let directory = |relative: &str| {
+        let path = root.join(relative);
+        fs::create_dir_all(&path).expect("a directory");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("mode");
+    };
+    let file = |relative: &str, contents: Vec<u8>, mode: u32| {
+        let path = root.join(relative);
+        fs::write(&path, contents).expect("written");
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("mode");
+    };
+    for relative in [
+        "",
+        "init",
+        "init/lib",
+        "kernel",
+        "services",
+        "services/web",
+        "services/web/bin",
+    ] {
+        directory(relative);
+    }
+    file("init/root", pattern(300_001, 1), 0o755);
+    file(
+        "init/7cc37f3e6f84077c1f06144dd4e671899733ae49dbdcc0bb50cafd2290c1949a",
+        pattern(70_000, 2),
+        0o644,
+    );
+    file("init/lib/ld-linux-x86-64.so.2", pattern(20_000, 3), 0o755);
+    file("init/lib/libc.so.6", pattern(4096, 4), 0o755);
+    file("init/lib/empty", Vec::new(), 0o644);
+    symlink("libc.so.6", root.join("init/lib/libc.so")).expect("a link");
+    file("kernel/virtax_guest.ko", pattern(21_224, 5), 0o644);
+    file(
+        "services/web.json",
+        br#"{"run":["/bin/web"]}"#.to_vec(),
+        0o644,
+    );
+    for n in 0..300 {
+        file(
+            &format!("services/web/bin/a-rather-long-name-for-file-number-{n:04}"),
+            n.to_string().into_bytes(),
+            0o644,
+        );
+    }
+}
+
+/// The image of the same files keeps its name from build to build: a state is
+/// carried on only over the very image it names.
+#[test]
+fn the_image_of_the_same_files_keeps_its_name_from_build_to_build() {
+    let source = tempfile::tempdir().expect("a directory");
+    guest_like(source.path());
+    let cache = tempfile::tempdir().expect("a directory");
+    let image = Assets {
+        from: vec![source.path().to_path_buf()],
+    }
+    .image(cache.path())
+    .expect("the image is made");
+    let name = image
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .expect("a name");
+    assert_eq!(
+        name, GUEST_LIKE,
+        "this vmm names the image of the same files {name}, where the vmm before named it \
+         {GUEST_LIKE}: it lays the image out otherwise. A machine's state is carried on only over \
+         the very image it names, so until every worker runs this vmm, every move or wake between \
+         a worker with the old layout and one with the new goes through a point (longer holds, \
+         busy machines may be called off), and a running machine's image is never made again \
+         as it was. A change that means this must either keep making the old layout for the \
+         machines whose state names it, or accept that cost and say so in its pull request and \
+         its release; then GUEST_LIKE becomes the new name."
+    );
+}

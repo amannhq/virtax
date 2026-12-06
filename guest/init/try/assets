@@ -11,6 +11,9 @@
 # same source gives the same bytes on any builder (guest/init/try/source says
 # what that source is). Needs docker.
 set -eu
+# Every directory made here has the same mode on every builder, whatever its
+# umask: a directory's mode is part of the image a vmm makes of the assets.
+umask 022
 
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then
     echo "usage: guest/init/try/assets DIRECTORY [GUEST-KERNEL-TREE]" >&2
