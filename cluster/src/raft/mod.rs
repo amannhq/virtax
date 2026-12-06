@@ -1,3 +1,4 @@
+pub(crate) mod entry;
 mod log;
 mod machine;
 #[cfg(feature = "telemetry")]
@@ -229,6 +230,7 @@ pub(crate) async fn start_applying(
     }
     .validate()
     .map_err(|error| Unstarted::Raft(error.into()))?;
+    let network = network.following(log.rules());
     let raft = Raft::new(id(name), Arc::new(config), network, log, machine)
         .await
         .map_err(|error| Unstarted::Raft(error.into()))?;

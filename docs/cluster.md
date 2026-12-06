@@ -5,12 +5,12 @@ A cluster is control nodes, workers and ingress nodes. Each runs one program: `v
 ```text
 $ vx node list
 NAME       KIND     ADDRESS     MEMBERSHIP  PLACEMENT  HEALTH  BUILD             RULES
-control-1  control  192.0.2.10                                 4c1d07e9a2b35f86  1-2
-control-2  control  192.0.2.12                                 4c1d07e9a2b35f86  1-2
-control-3  control  192.0.2.13                                 4c1d07e9a2b35f86  1-2
-ingress-1  ingress  192.0.2.11  serving                alive   4c1d07e9a2b35f86  1-2
-worker-1   worker   192.0.2.20  serving     included   alive   4c1d07e9a2b35f86  1-2
-worker-2   worker   192.0.2.21  serving     included   alive   4c1d07e9a2b35f86  1-2
+control-1  control  192.0.2.10                                 4c1d07e9a2b35f86  1-3
+control-2  control  192.0.2.12                                 4c1d07e9a2b35f86  1-3
+control-3  control  192.0.2.13                                 4c1d07e9a2b35f86  1-3
+ingress-1  ingress  192.0.2.11  serving                alive   4c1d07e9a2b35f86  1-3
+worker-1   worker   192.0.2.20  serving     included   alive   4c1d07e9a2b35f86  1-3
+worker-2   worker   192.0.2.21  serving     included   alive   4c1d07e9a2b35f86  1-3
 ```
 
 `vx node get` shows one node in full: for a worker, its processors, its memory and how much of it is in use and given to machines, its share of the pool, its own disk and what on it has not reached the pool yet, and the memory it has put away. `vx cluster totals` adds up the workers, machines, processors, memory and pool of the whole cluster, and `vx cluster pool` shows each volume of the pool, how much of it is used, and how much is handed to which worker.
@@ -35,7 +35,7 @@ From then on the leader sends it every change, and it reports back what happens 
 
 ## Builds and rules
 
-Every node works out its copy of the state from the changes, with the program it runs. A cluster is upgraded one node at a time, so for a while its nodes run different builds. What keeps their copies the same is the cluster's rules: a number that says how changes are applied. Each build says which rules it can apply, oldest to newest (the `RULES` column, such as `1-2`), and the cluster applies changes by one of them.
+Every node works out its copy of the state from the changes, with the program it runs. A cluster is upgraded one node at a time, so for a while its nodes run different builds. What keeps their copies the same is the cluster's rules: a number that says how changes are applied. Each build says which rules it can apply, oldest to newest (the `RULES` column, such as `1-3`), and the cluster applies changes by one of them. Rules can also change how a node keeps its copy of the changes and sends it to the other nodes, where a build before could not read the new way: rules 3 do that for the log (see [Upgrading](installing.md#from-012-to-013)).
 
 When every node runs a build that can apply newer rules, the leader raises the cluster's rules to the newest they all can, and from that change on every node applies by them. It does not raise the moment it could: it waits until every node has been able to apply the newer rules, without a break, for `raise_after` of the common configuration, an hour unless given, and zero for at once. The wait starts again when a node says it applies less, when a node joins that cannot apply them, and when another control node becomes the leader. Until the raise, any node can still be given the build before again, so an upgrade can be taken back for that long after its last node; from the raise on it cannot. Rules are never lowered. Some operations need newer rules, such as `vx machine back`, which needs rules 2; until the cluster applies them, they are refused with `the cluster's nodes do not all run a build that can do this yet`. A node whose build cannot apply the cluster's rules is not let in. A member whose build cannot follow what the cluster has agreed is held up: it says why, which `vx node get` shows as `Held up by`, until it runs a build that can.
 

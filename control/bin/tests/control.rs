@@ -626,7 +626,7 @@ async fn the_leader_raises_the_rules_once_every_node_could_apply_them_for_the_ti
         let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
         let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
         let mut cluster = ClusterClient::with_interceptor(api.clone(), proof.clone());
-        let newer = virtax_cluster::proto::Applies { from: 1, to: 2 };
+        let newer = virtax_cluster::APPLIES;
         cluster
             .join(cluster::JoinRequest {
                 node: Some(Learner {
@@ -669,7 +669,7 @@ async fn the_leader_raises_the_rules_once_every_node_could_apply_them_for_the_ti
                         }
                     }
                     Some(_) => {}
-                    None if version.rules == 2 => return version,
+                    None if version.rules == virtax_cluster::APPLIES.to => return version,
                     None => {}
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -765,7 +765,7 @@ async fn every_control_node_says_when_the_raise_is_due_and_one_that_cannot_ask_t
             .iter()
             .map(|api| ClusterClient::with_interceptor(api.clone(), proof.clone()))
             .collect();
-        let newer = virtax_cluster::proto::Applies { from: 1, to: 2 };
+        let newer = virtax_cluster::APPLIES;
         clusters[0]
             .clone()
             .join(cluster::JoinRequest {
