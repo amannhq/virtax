@@ -3707,6 +3707,9 @@ fn fail_points(state: &mut proto::State) {
     }
 }
 
+#[cfg(test)]
+mod same_order_tests;
+
 /// A machine made from a point and waiting to start rests stopped, and says
 /// why, once that point has failed or is gone: nothing can start it from it.
 fn stop_unstartable(state: &mut proto::State) {
@@ -3728,8 +3731,10 @@ fn stop_unstartable(state: &mut proto::State) {
         let named = state
             .carried
             .iter()
-            .find(|(_, hidden)| **hidden == from)
-            .map_or(from.clone(), |(point, _)| point.clone());
+            .filter(|(_, hidden)| **hidden == from)
+            .map(|(point, _)| point)
+            .min()
+            .map_or(from.clone(), Clone::clone);
         let why = match failed.get(&named).or_else(|| failed.get(&from)) {
             Some(why) => format!("its point {named} failed: {why}"),
             None if !pool::point_known(state, &from) => {
