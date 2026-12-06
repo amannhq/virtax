@@ -8,7 +8,7 @@ virtax is a few programs that you run on your servers, and shared block storage 
 
 ## The parts
 
-**Control nodes** hold the cluster's state and serve the API. They agree on every change before anything acts on it. With three or five of them the cluster keeps working while one is down.
+**Control nodes** hold the cluster's state and serve the API. They agree on every change before anything acts on it. With three of them the cluster keeps working while one is down, and with five while two are.
 
 **Workers** run the machines. Each worker has a virtual machine monitor per machine, a storage server that serves the machines' disks from the pool, and a network that gives every machine its addresses.
 

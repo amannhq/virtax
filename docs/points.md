@@ -91,4 +91,13 @@ The machine mch_4e2d81f6a09c4b37d512 is on worker-2.
 
 Without `--to`, the cluster picks a worker with room. `--held-still-at-most` is the longest the machine may be held still, such as `--held-still-at-most 100ms`; one second unless the cluster is set otherwise. A machine that writes faster than its memory can be sent is slowed down while the rounds catch up. A switch that would hold it still longer than its most, rounds that do not catch up even so, or a worker that cannot take the machine, call the move off: the machine stays where it was, running, `vx machine get` says why on a `Called off` line, and `vx cluster events` shows it. You can ask again.
 
+After the switch the machine is on the new worker, and the worker it came from still holds it, still and whole, until the new worker says it runs there. If the new worker goes down or is cut off before then, `vx machine back` brings the machine back to the worker it came from, which lets it run on:
+
+```text
+$ vx machine back mch_4e2d81f6a09c4b37d512
+The machine mch_4e2d81f6a09c4b37d512 is on worker-1 again.
+```
+
+The cluster first asks the new worker whether it runs the machine. When it does, `back` is refused with `the worker the machine moved to runs it`. When it answers but cannot say yet, `back` is refused, and works when asked again a little later. A worker that does not answer could still be running the machine, so `back` is refused with `the worker the machine moved to has not said whether it runs the machine`, unless you give `--silent`: with it, you say that you have made sure the worker does not run the machine. A machine that is not between two workers cannot be brought back (`the machine is not between two workers`).
+
 A worker set to move machines through the pool (`move_way = "pool"` in [its settings](cluster.md#a-workers-settings)) sends no rounds: it holds the machine still while its memory is handed over through the pool.
