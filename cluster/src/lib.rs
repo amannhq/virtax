@@ -86,8 +86,44 @@ pub struct Cluster {
     helds: Helds,
     said: Said,
     heard: Arc<heard::Heard>,
+    /// The control node this node takes to lead, followed once for every
+    /// caller of [`Cluster::leading`]; none on a node that keeps no copy.
+    leader: Option<tokio::sync::watch::Receiver<Option<u64>>>,
     raise_due: RaiseDue,
     _raft_metrics: Option<raft::metrics::MetricsGuard>,
+}
+
+/// Follows the control node `me` takes to lead, by `raft`'s metrics and what
+/// it has `heard`, in one task for as long as the node runs or anyone
+/// follows it.
+fn follow_leader(
+    raft: &Raft,
+    me: u64,
+    heard: Arc<heard::Heard>,
+) -> tokio::sync::watch::Receiver<Option<u64>> {
+    let mut metrics = raft.metrics();
+    let (send, receive) = tokio::sync::watch::channel(heard::effective(
+        metrics.borrow_watched().current_leader,
+        me,
+        &heard,
+    ));
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(heard::LEADER_LOST_AFTER / 8);
+        loop {
+            tokio::select! {
+                changed = metrics.changed() => if changed.is_err() { break },
+                _ = tick.tick() => {}
+                () = send.closed() => break,
+            }
+            let leader = heard::effective(metrics.borrow_watched().current_leader, me, &heard);
+            send.send_if_modified(|known| {
+                let changed = *known != leader;
+                *known = leader;
+                changed
+            });
+        }
+    });
+    receive
 }
 
 impl Cluster {
@@ -122,6 +158,7 @@ impl Cluster {
             helds: Helds::default(),
             said: Said::default(),
             heard: Arc::default(),
+            leader: None,
             raise_due: RaiseDue::default(),
             _raft_metrics: None,
         })
@@ -150,6 +187,8 @@ impl Cluster {
         let proposer = Proposer::new(node.name().clone(), &common, &proof, Some(raft.clone()))?;
         let repository = Arc::new(Repository::new(Some(shared)));
         let raft_metrics = raft::metrics::observe(&raft, &common.controls, Arc::clone(&repository));
+        let heard = Arc::<heard::Heard>::default();
+        let leader = follow_leader(&raft, raft::id(node.name()), Arc::clone(&heard));
         Ok(Self {
             node,
             common,
@@ -161,7 +200,8 @@ impl Cluster {
             seen: Seen::default(),
             helds: Helds::default(),
             said: Said::default(),
-            heard: Arc::default(),
+            heard,
+            leader: Some(leader),
             raise_due: RaiseDue::default(),
             _raft_metrics: Some(raft_metrics),
         })
@@ -262,37 +302,11 @@ impl Cluster {
             .find(|control| raft::id(&control.name) == leader)
     }
 
+    /// Follows the control node this node takes to lead: every caller shares
+    /// one watch, so that a follower costs nothing when Raft's metrics move.
     pub fn leading(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
-        match &self.raft {
-            Some(raft) => {
-                let mut metrics = raft.metrics();
-                let (me, heard) = (raft::id(self.node.name()), Arc::clone(&self.heard));
-                let (send, receive) = tokio::sync::watch::channel(heard::effective(
-                    metrics.borrow_watched().current_leader,
-                    me,
-                    &heard,
-                ));
-                tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(heard::LEADER_LOST_AFTER / 8);
-                    loop {
-                        tokio::select! {
-                            changed = metrics.changed() => if changed.is_err() { break },
-                            _ = tick.tick() => {}
-                        }
-                        let leader =
-                            heard::effective(metrics.borrow_watched().current_leader, me, &heard);
-                        send.send_if_modified(|known| {
-                            let changed = *known != leader;
-                            *known = leader;
-                            changed
-                        });
-                        if send.is_closed() {
-                            break;
-                        }
-                    }
-                });
-                receive
-            }
+        match &self.leader {
+            Some(leader) => leader.clone(),
             None => tokio::sync::watch::channel(None).1,
         }
     }

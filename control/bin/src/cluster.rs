@@ -344,8 +344,9 @@ impl Service for Api {
                         break;
                     }
                 }
-                if leading.changed().await.is_err() {
-                    break;
+                tokio::select! {
+                    () = send.closed() => break,
+                    changed = leading.changed() => if changed.is_err() { break },
                 }
             }
         });
@@ -377,8 +378,12 @@ impl Service for Api {
                     }
                 }
                 seen = upto;
-                if !follow || latest.changed().await.is_err() {
+                if !follow {
                     return;
+                }
+                tokio::select! {
+                    () = send.closed() => return,
+                    changed = latest.changed() => if changed.is_err() { return },
                 }
             }
         });
