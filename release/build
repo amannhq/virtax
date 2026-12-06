@@ -99,11 +99,11 @@ prepare_tree() {
 }
 modules_stage="$scratch/modules"
 kernel_releases=()
-while read -r package tree_release repository branch commit; do
+while read -r package tree_release repository branch tree_commit; do
     case "$package" in '' | '#'*) continue ;; esac
     if [ "$package" = tree ]; then
         kernel_release=$tree_release
-        package="the tree $repository at $commit"
+        package="the tree $repository at $tree_commit"
     else
         kernel_release=${package#linux-headers-}
     fi
@@ -111,8 +111,8 @@ while read -r package tree_release repository branch commit; do
         echo "$package is for kernel $kernel_release: this kernel cannot install a page in a fault with vmf_insert_page_mkwrite; the host module needs 6.17 or later" >&2
         exit 1
     fi
-    if [ -n "$commit" ]; then
-        headers=$(prepare_tree "$kernel_release" "$repository" "$branch" "$commit")
+    if [ -n "$tree_commit" ]; then
+        headers=$(prepare_tree "$kernel_release" "$repository" "$branch" "$tree_commit")
     else
         headers="/usr/src/$package"
         if [ ! -d "$headers" ]; then
@@ -252,6 +252,8 @@ python3 - "$out/manifest.json" "$version" "$commit" "$("$repo/release/cluster-bu
     "$guest_library" "$guest_source" "$guest_files" "$guest_change" "${kernel_releases[@]}" <<'PYTHON'
 import json, sys
 path, version, commit, cluster, library, source, files, change, *kernels = sys.argv[1:]
+if not commit:
+    sys.exit("release: the commit the release is built from is empty: manifest.json is not written")
 manifest = {
     "version": version,
     "commit": commit,
