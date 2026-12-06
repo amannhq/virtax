@@ -195,8 +195,10 @@ at = "192.0.2.10"
 # -----------------------------------------------------------------------------
 # Worker nodes (optional — omit to test a control-only cluster first)
 # -----------------------------------------------------------------------------
-# Ubuntu/Debian x86_64 hosts with KVM (/dev/kvm) and a kernel version matching
-# one of the release's prebuilt `virtax_host.ko` modules (checked in preflight).
+# Ubuntu 24.04 x86_64 hosts with KVM (/dev/kvm) running exactly one of the
+# kernels the release carries a prebuilt `virtax_host.ko` for (6.17 or later;
+# `uname -r` must match, checked in preflight). Release 0.1.1: 6.17.0-42-generic,
+# 7.0.0-44-generic (Ubuntu 24.04 packages) and 6.17.0-boxd+. No Debian kernel.
 # Runs `virtax-storage.service` and `virtax-worker.service` (spawns `virtax-vmm`
 # per VM).
 [[worker]]
@@ -274,7 +276,10 @@ host_id = "00000000-0000-4000-8000-000000000001"
 
 # Named storage pools. Each pool is either a shared NVMe namespace (`nguid`,
 # 32 hex digits) on `[worker.storage.target]` or a local file-backed pool
-# (`file` + `size`, e.g. for single-node/dev testing).
+# (`file` + `size`). A file pool is for a cluster of ONE worker: the cluster hands
+# every worker room in every pool by name and reads a machine's disk on whichever
+# worker runs it, but only its own worker reaches a file, so virtax-install
+# refuses a file pool when cluster.toml has more than one worker.
 [worker.storage.pools.storage-1]
 # The namespace's own NGUID on your target (`nvme id-ns`); a made-up example here.
 nguid = "00000000-0000-4000-8000-0000000000aa"

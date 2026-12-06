@@ -40,9 +40,18 @@ pub fn is_worker_available_for_placement(member: &Member) -> bool {
             .is_none_or(|placement| placement == Placement::Included as i32)
 }
 
+/// Why a worker is drained: to update it in place, or to take it out of the
+/// cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainFor {
+    Update,
+    Removal,
+}
+
 /// Verifies that draining `name` can make progress before initiating `Cluster/Drain`.
 pub fn check_can_drain_worker(
     name: &str,
+    why: DrainFor,
     members: &[Member],
     machines_on_worker: &[String],
 ) -> Result<()> {
@@ -67,8 +76,18 @@ pub fn check_can_drain_worker(
         })
     });
     if !other_available {
+        let (done, instead) = match why {
+            DrainFor::Update => (
+                "updated",
+                "Stop or hibernate those machines first (vx machine stop, vx machine hibernate), run virtax-install up again, and start or wake them once it is done; or add a worker to cluster.toml for them to move to",
+            ),
+            DrainFor::Removal => (
+                "removed",
+                "Stop or hibernate those machines first (vx machine stop, vx machine hibernate) and run virtax-install up again, or keep the worker in cluster.toml",
+            ),
+        };
         bail!(
-            "cannot drain worker '{name}': {} machine(s) ({listed}) are on it and no other serving, included, alive worker is available to receive them",
+            "worker '{name}' cannot be {done}: it has {} machine(s) on it ({listed}), and no other worker is serving, alive and taking machines, so its drain could never finish. {instead}.",
             machines_on_worker.len()
         );
     }
@@ -248,7 +267,7 @@ impl ControlSession {
     }
 
     /// Initiates drain (if not already draining/drained) and waits until `Membership::Drained`.
-    pub async fn drain_and_wait(&self, name: &str, timeout: Duration) -> Result<()> {
+    pub async fn drain_and_wait(&self, name: &str, why: DrainFor, timeout: Duration) -> Result<()> {
         let nodes = self.nodes().await?;
         let member = nodes
             .members
@@ -261,7 +280,7 @@ impl ControlSession {
         }
 
         let machines = self.machines_on(name).await?;
-        check_can_drain_worker(name, &nodes.members, &machines)?;
+        check_can_drain_worker(name, why, &nodes.members, &machines)?;
 
         if member.membership() != Membership::Draining {
             if machines.is_empty() {

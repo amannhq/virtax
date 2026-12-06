@@ -5,7 +5,7 @@ use virtax_cluster::proto::{
     Health, Ingress, Learner, Member, Membership, Placement, Worker, learner,
 };
 
-use crate::control_api::check_can_drain_worker;
+use crate::control_api::{DrainFor, check_can_drain_worker};
 use crate::render::render_all;
 use crate::spec::ClusterSpec;
 use crate::state::ClusterState;
@@ -160,7 +160,8 @@ fn check_can_drain_allows_empty_worker_even_when_sole_or_dead() {
         Placement::Included,
         Health::Alive,
     )];
-    check_can_drain_worker("worker-0", &solo, &[]).expect("empty solo worker can drain");
+    check_can_drain_worker("worker-0", DrainFor::Update, &solo, &[])
+        .expect("empty solo worker can drain");
 
     let dead = vec![worker_member(
         "worker-0",
@@ -168,7 +169,8 @@ fn check_can_drain_allows_empty_worker_even_when_sole_or_dead() {
         Placement::Included,
         Health::Dead,
     )];
-    check_can_drain_worker("worker-0", &dead, &[]).expect("empty dead worker can drain");
+    check_can_drain_worker("worker-0", DrainFor::Update, &dead, &[])
+        .expect("empty dead worker can drain");
 }
 
 #[test]
@@ -181,14 +183,26 @@ fn check_can_drain_refuses_busy_worker_without_other_available_worker() {
         Placement::Included,
         Health::Alive,
     )];
-    let err = check_can_drain_worker("worker-0", &solo, &machines)
+    let err = check_can_drain_worker("worker-0", DrainFor::Update, &solo, &machines)
         .expect_err("solo busy worker cannot drain");
+    let said = err.to_string();
     assert!(
-        err.to_string().contains("mch_1, mch_2")
-            && err
-                .to_string()
-                .contains("no other serving, included, alive worker"),
-        "{err:#}"
+        said.starts_with(
+            "worker 'worker-0' cannot be updated: it has 2 machine(s) on it (mch_1, mch_2)"
+        ) && said.contains("its drain could never finish")
+            && said.contains("Stop or hibernate those machines first")
+            && said.contains("add a worker to cluster.toml"),
+        "{said}"
+    );
+
+    let err = check_can_drain_worker("worker-0", DrainFor::Removal, &solo, &machines)
+        .expect_err("solo busy worker cannot be removed");
+    let said = err.to_string();
+    assert!(
+        said.starts_with("worker 'worker-0' cannot be removed: it has 2 machine(s) on it")
+            && said.contains("Stop or hibernate those machines first")
+            && said.contains("keep the worker in cluster.toml"),
+        "{said}"
     );
 
     // Other worker is excluded, draining, or dead -> still cannot receive VMs.
@@ -221,7 +235,7 @@ fn check_can_drain_refuses_busy_worker_without_other_available_worker() {
             ),
             other,
         ];
-        assert!(check_can_drain_worker("worker-0", &members, &machines).is_err());
+        assert!(check_can_drain_worker("worker-0", DrainFor::Update, &members, &machines).is_err());
     }
 }
 
@@ -241,8 +255,13 @@ fn check_can_drain_refuses_dead_worker_with_machines_even_when_peer_exists() {
             Health::Alive,
         ),
     ];
-    let err = check_can_drain_worker("worker-0", &members, &["mch_1".to_owned()])
-        .expect_err("dead busy worker cannot drain");
+    let err = check_can_drain_worker(
+        "worker-0",
+        DrainFor::Update,
+        &members,
+        &["mch_1".to_owned()],
+    )
+    .expect_err("dead busy worker cannot drain");
     assert!(
         err.to_string().contains("dead worker 'worker-0'"),
         "{err:#}"
@@ -265,8 +284,13 @@ fn check_can_drain_allows_busy_worker_when_healthy_peer_exists() {
             Health::Alive,
         ),
     ];
-    check_can_drain_worker("worker-0", &members, &["mch_1".to_owned()])
-        .expect("busy worker can drain to healthy peer");
+    check_can_drain_worker(
+        "worker-0",
+        DrainFor::Update,
+        &members,
+        &["mch_1".to_owned()],
+    )
+    .expect("busy worker can drain to healthy peer");
 }
 
 #[test]

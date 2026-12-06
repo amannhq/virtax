@@ -7,7 +7,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use virtax_cluster::proto::{Member, Membership};
 
-use crate::control_api::{ControlSession, MemberKind, member_name_and_kind};
+use crate::control_api::{ControlSession, DrainFor, MemberKind, member_name_and_kind};
 use crate::render::{
     RenderedCluster, RenderedControl, RenderedIngress, RenderedWorker, render_all,
 };
@@ -634,7 +634,9 @@ async fn reconcile_workers(
                 })
                 .is_some_and(|member| member.membership() == Membership::Serving);
 
-            session.drain_and_wait(&node.name, drain_timeout).await?;
+            session
+                .drain_and_wait(&node.name, DrainFor::Update, drain_timeout)
+                .await?;
 
             let restarts = write_worker_configs(&node.ssh, files).await?;
             run_node_installer(&node.ssh, "worker", base_url, version, &restarts, true).await?;
@@ -682,7 +684,9 @@ async fn reconcile_workers(
     // 3. Drain and leave workers removed from cluster.toml.
     for name in &plan.workers_to_remove {
         println!("virtax-install: removing worker '{name}' (no longer in cluster.toml)...");
-        session.drain_and_wait(name, drain_timeout).await?;
+        session
+            .drain_and_wait(name, DrainFor::Removal, drain_timeout)
+            .await?;
         if session.leave(name).await? {
             println!("  worker '{name}' left cluster");
         } else {

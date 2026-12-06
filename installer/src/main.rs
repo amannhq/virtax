@@ -36,9 +36,10 @@ Quickstart:
        virtax-install up cluster.toml
 
 Requirements:
-  - Target hosts: Ubuntu/Debian x86_64 with systemd
+  - Target hosts: Ubuntu 24.04 x86_64 with systemd
   - Access: non-interactive SSH (~/.ssh/config, ssh-agent, ProxyJump) and passwordless sudo
-  - Workers: /dev/kvm, NVMe-oF storage, and an Ubuntu kernel the release carries virtax_host.ko for
+  - Workers: /dev/kvm, NVMe-oF storage (a file pool only in a cluster of one worker), and exactly
+    a kernel the release carries virtax_host.ko for (6.17 or later; no Debian kernel)
 
 State & Releases:
   - Generated cluster secrets (kek, node-key, default CA, operator api-key) are saved in
@@ -53,7 +54,8 @@ Rollout sequence:
   4. Tunnel to the Raft leader over SSH (works with private-network control planes).
   5. Add and join new workers first (waiting until healthy), then upgrade existing workers that
      changed one by one (draining VMs off each worker before updating worker, storage, or kmod,
-     then undraining), then drain and remove workers deleted from cluster.toml.
+     then undraining), then drain and remove workers deleted from cluster.toml. A worker with
+     machines and no other worker to take them is refused at once: stop or hibernate them first.
   6. Converge ingress nodes (joining new ones, skipping unchanged ones, and removing deleted ones).
 
 Re-running `up` is safe and idempotent: unchanged nodes are not restarted, upgraded workers are
@@ -62,7 +64,7 @@ drained first, added nodes are joined, and removed nodes are drained and left cl
 #[derive(Parser)]
 #[command(
     name = "virtax-install",
-    about = "Install and configure a Virtax cluster on Ubuntu/Debian servers over SSH",
+    about = "Install and configure a Virtax cluster on Ubuntu servers over SSH",
     after_help = ROOT_AFTER_HELP
 )]
 struct Flags {
