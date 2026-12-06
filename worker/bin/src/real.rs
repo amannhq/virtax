@@ -717,12 +717,21 @@ async fn held_until_reached(
     }
 }
 
-/// What a report the cluster answered as taken before, `outcome`, came to,
-/// judged from `agreed`, which shows it: a set of grants whose places this
-/// worker does not hold was refused, and a move whose machine is not on its
-/// destination was refused. Any other outcome is as the cluster answered.
+/// What a report this worker, `me`, made and the cluster answered as taken
+/// before, `outcome`, came to, judged from `agreed`, which shows it:
+/// - a set of grants was refused when this worker does not hold all its
+///   places for its layer;
+/// - a move was refused only when the machine is still here and still on its
+///   way to the worker it moved to, as no applied move ever leaves it: the
+///   machine is resumed here only when the agreed state has it here for this
+///   very move, and anywhere else this worker lets its copy go;
+/// - an image's digest was refused when the disk is still being made and has
+///   no digest, or another one.
+///
+/// Any other outcome is as the cluster answered.
 fn judged(
     agreed: &cluster::State,
+    me: &str,
     reported: &cluster::Reported,
     outcome: virtax_cluster::apply::Outcome,
 ) -> virtax_cluster::apply::Outcome {
@@ -741,11 +750,15 @@ fn judged(
             };
             granted.granted.iter().chain(&granted.also).all(held)
         }
-        Some(cluster::reported::Reported::Moved(moved)) => agreed.machines.iter().any(|machine| {
+        Some(cluster::reported::Reported::Moved(moved)) => !agreed.machines.iter().any(|machine| {
             machine.id == moved.machine
-                && machine.on.as_deref() == Some(moved.to.as_str())
-                && machine.from.as_deref() == Some(moved.from.as_str())
+                && machine.on.as_deref() == Some(me)
+                && machine.moving.as_deref() == Some(moved.to.as_str())
         }),
+        Some(cluster::reported::Reported::Resolved(resolved)) => !agreed
+            .making
+            .iter()
+            .any(|making| making.disk == resolved.disk && making.digest != resolved.digest),
         _ => {
             tracing::warn!(
                 ?reported,
@@ -950,7 +963,7 @@ async fn report_in_order(
         let mut follows = Vec::new();
         let agreed = repository.agreed().1;
         for (report, outcome) in batch.into_iter().zip(outcomes) {
-            let outcome = outcome.map(|outcome| judged(&agreed, &report.reported, outcome));
+            let outcome = outcome.map(|outcome| judged(&agreed, &by.0, &report.reported, outcome));
             if matches!(outcome, Some(virtax_cluster::apply::Outcome::Refused(_)))
                 && report.registered.len() > 1
                 && grant(&report).is_some()
@@ -2533,6 +2546,10 @@ mod usage_tests;
 #[cfg(test)]
 #[path = "real_leader_tests.rs"]
 mod leader_tests;
+
+#[cfg(test)]
+#[path = "real_judged_tests.rs"]
+mod judged_tests;
 
 #[cfg(test)]
 mod tests {
