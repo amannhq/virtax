@@ -546,6 +546,8 @@ impl ClusterSpec {
             }
         }
 
+        check_file_pools(&self.worker)?;
+
         for (nguid, mut spans) in by_nguid {
             spans.sort_by_key(|(from, to, _, _)| (*from, *to));
             for pair in spans.windows(2) {
@@ -604,6 +606,34 @@ fn check_control_count(count: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A file pool is a file on its own worker's disk, which no other worker
+/// reaches, while the cluster hands any worker room in any pool volume by the
+/// volume's name and reads a machine's disk on whichever worker the machine
+/// runs on: a file pool is for a cluster of one worker.
+fn check_file_pools(workers: &[WorkerNode]) -> Result<()> {
+    if workers.len() < 2 {
+        return Ok(());
+    }
+    let files: Vec<String> = workers
+        .iter()
+        .flat_map(|node| {
+            node.storage
+                .pools
+                .iter()
+                .filter(|(_, pool)| matches!(pool, StoragePoolSpec::File { .. }))
+                .map(|(pool, _)| format!("worker '{}' storage.pools.{pool}.file", node.name))
+        })
+        .collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "a file pool is for a cluster of one worker, and cluster.toml has {} workers with {}: the cluster hands every worker room in every pool by the pool's name, and moves machines between workers, but a file is reached only from its own worker; give every worker the shared pool on an NVMe over TCP target (storage.pools.<name>.nguid with [worker.storage.target]) in its place",
+        workers.len(),
+        files.join(", ")
+    )
 }
 
 fn check_move_still(still: Option<f64>, at_most: Option<f64>) -> Result<()> {

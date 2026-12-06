@@ -505,9 +505,14 @@ overcommit = "disabled"
 move_way = "straight"
 move_connections = "shared"
 
-[worker.storage.pools.local-file]
-file = "/var/lib/virtax/pool.img"
-size = "32GiB"
+[worker.storage.target]
+paths = ["10.0.0.10:4420"]
+subsystem = "nqn.2024-08.example:block"
+host_nqn = "nqn.2014-08.example:worker-1"
+host_id = "00000000-0000-4000-8000-000000000002"
+
+[worker.storage.pools.storage-1]
+nguid = "00000000-0000-4000-8000-0000000000aa"
 "#;
     let spec = ClusterSpec::parse(input).expect("valid worker config");
     let temp = TempDir::new().expect("temp dir");
@@ -564,17 +569,127 @@ size = "32GiB"
     assert_eq!(w1_cfg.own.move_way, MoveWay::Straight);
     assert_eq!(w1_cfg.own.move_connections, MoveConnections::Shared);
     assert!(rendered.workers[1].worker_env.contains("--outside ens3"));
-    assert!(!rendered.workers[1].storage_toml.contains("[target]"));
+}
+
+const ONE_CONTROL: &str = r#"
+[[control]]
+name = "ctl-0"
+ssh = "ubuntu@10.0.0.1"
+at = "10.0.0.1"
+"#;
+
+fn file_worker(name: &str, host: u8, pool: &str) -> String {
+    format!(
+        r#"
+[[worker]]
+name = "{name}"
+ssh = "ubuntu@10.0.0.{host}"
+at = "10.0.0.{host}"
+
+[worker.storage.pools.{pool}]
+file = "/var/lib/virtax/pool.img"
+size = "32GiB"
+"#
+    )
+}
+
+fn namespace_worker(name: &str, host: u8) -> String {
+    format!(
+        r#"
+[[worker]]
+name = "{name}"
+ssh = "ubuntu@10.0.0.{host}"
+at = "10.0.0.{host}"
+
+[worker.storage.target]
+paths = ["10.0.0.10:4420"]
+subsystem = "nqn.2024-08.example:block"
+host_nqn = "nqn.2014-08.example:{name}"
+host_id = "00000000-0000-4000-8000-0000000000{host:02}"
+
+[worker.storage.pools.storage-1]
+nguid = "00000000-0000-4000-8000-0000000000aa"
+"#
+    )
+}
+
+/// The one worker of a cluster may keep its pool in a file, which is
+/// rendered into its storage server's configuration with no target.
+#[test]
+fn a_file_pool_on_the_only_worker_is_rendered() {
+    let rendered = rendered(&format!(
+        "{ONE_CONTROL}{}",
+        file_worker("worker-0", 2, "local-file")
+    ));
+    let storage = &rendered.workers[0].storage_toml;
+    assert!(!storage.contains("[target]"), "{storage}");
     assert!(
-        rendered.workers[1]
-            .storage_toml
-            .contains("file = \"/var/lib/virtax/pool.img\"")
+        storage.contains("file = \"/var/lib/virtax/pool.img\""),
+        "{storage}"
     );
     assert!(
-        rendered.workers[1]
-            .storage_toml
-            .contains(&format!("size = {}", 32u64 << 30))
+        storage.contains(&format!("size = {}", 32u64 << 30)),
+        "{storage}"
     );
+}
+
+/// A file pool is refused once the cluster has a second worker: whether both
+/// keep a file under one name, each under its own, or the other worker uses
+/// the shared namespace. The refusal names every file pool by its setting.
+#[test]
+fn a_file_pool_is_refused_in_a_cluster_of_more_than_one_worker() {
+    for (workers, named) in [
+        (
+            format!(
+                "{}{}",
+                file_worker("worker-0", 2, "local"),
+                file_worker("worker-1", 3, "local")
+            ),
+            vec![
+                "worker 'worker-0' storage.pools.local.file",
+                "worker 'worker-1' storage.pools.local.file",
+            ],
+        ),
+        (
+            format!(
+                "{}{}",
+                file_worker("worker-0", 2, "local-0"),
+                file_worker("worker-1", 3, "local-1")
+            ),
+            vec![
+                "worker 'worker-0' storage.pools.local-0.file",
+                "worker 'worker-1' storage.pools.local-1.file",
+            ],
+        ),
+        (
+            format!(
+                "{}{}",
+                namespace_worker("worker-0", 2),
+                file_worker("worker-1", 3, "local")
+            ),
+            vec!["worker 'worker-1' storage.pools.local.file"],
+        ),
+    ] {
+        let refused = ClusterSpec::parse(&format!("{ONE_CONTROL}{workers}"))
+            .expect_err("a file pool beside a second worker");
+        let said = format!("{refused:#}");
+        assert!(
+            said.contains(
+                "a file pool is for a cluster of one worker, and cluster.toml has 2 workers"
+            ),
+            "{said}"
+        );
+        for pool in named {
+            assert!(said.contains(pool), "{pool} is not named: {said}");
+        }
+    }
+
+    ClusterSpec::parse(&format!(
+        "{ONE_CONTROL}{}{}",
+        namespace_worker("worker-0", 2),
+        namespace_worker("worker-1", 3)
+    ))
+    .expect("two workers on the shared namespace");
 }
 
 #[test]

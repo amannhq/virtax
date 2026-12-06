@@ -30,10 +30,21 @@ mv virtax-install-linux-x86_64 virtax-install
 
 ### What the servers need
 
-- Ubuntu or Debian on x86-64, with systemd.
+- Ubuntu 24.04 LTS on x86-64, with systemd. It is the system virtax is built on and runs on, and the one that works today: the server programs are built against its C library (glibc 2.39), so an older system such as Ubuntu 22.04 or Debian 12 cannot run `virtax-worker` or `virtax-ingress`.
 - SSH from your computer that needs no password (your `~/.ssh/config`, ssh-agent and `ProxyJump` are used), and `sudo` that needs no password: `ssh <target> 'sudo -n true'` must work.
-- Workers also need `/dev/kvm`, and a kernel the release carries virtax's host module for. `manifest.json` lists those kernels, and `virtax-install up` prints them.
-- Shared block storage for the pool that every worker reaches, such as an NVMe over TCP target. For a single worker that only tries virtax out, a file on the worker can be the pool.
+- Workers also need `/dev/kvm`, and to run a kernel the release carries virtax's host module for, exactly: `uname -r` must print one of the release's kernels. The module needs Linux 6.17 or later. Release 0.1.1 carries it for `6.17.0-42-generic` and `7.0.0-44-generic`, Ubuntu 24.04's own kernels (packages `linux-image-6.17.0-42-generic` and `linux-image-7.0.0-44-generic`; `linux-generic-hwe-24.04` installs the second today), and for `6.17.0-boxd+`, the kernel boxd's own workers run. Ubuntu 24.04's first kernel, 6.8, is too old, and no release carries the module for a Debian kernel. A kernel update that changes `uname -r` leaves the worker without its module until a release carries it, so hold the kernel package on workers. `manifest.json` lists a release's kernels, and `virtax-install up` prints them.
+- Shared block storage for the pool that every worker reaches, such as an NVMe over TCP target. A file on the worker can be the pool only in a cluster of one worker, such as one that tries virtax out (see [file pools](#a-file-pool)).
+
+Before it changes any server, `virtax-install up` checks every one of them over SSH and refuses the whole rollout, naming each server that is not fit and why, in the words the check says on that server:
+
+| On | The check says |
+|---|---|
+| a system other than Ubuntu or Debian | `unsupported OS: fedora (need ubuntu or debian)` |
+| a machine that is not x86-64 | `unsupported architecture: aarch64 (need x86_64)` |
+| a worker without KVM | `/dev/kvm is missing on worker host` |
+| a worker on a kernel the release has no module for, a Debian worker among them | `this host runs kernel 6.12.48+deb13-amd64, and release 0.1.1 has the host module only for kernels 6.17.0-42-generic, 7.0.0-44-generic, 6.17.0-boxd+` |
+
+The check lets Debian through for control and ingress nodes, but they are not tried there, and Debian 12 cannot run `virtax-ingress`.
 
 ### Writing cluster.toml
 
@@ -110,8 +121,18 @@ dns = { address = "203.0.113.11", name = "ns1.example.com" }
 - `[[cluster.issuers]]` are where certificates come from: `kind = "acme"` (with `directory`, `email`, `challenges`, and an `account` for external account binding) or `kind = "ca"`; `default_issuer` names the one used unless a caller says. Without any, `virtax-install` makes a certificate authority of its own named `default`, so that TLS works from the start.
 - `[[cluster.host_services]]` and `[[cluster.guest_services]]` add [services](overview.md#inside-an-oci-machine) from OCI images, and `[cluster.telemetry]` sends telemetry to a collector: see [Monitoring](monitoring.md). Every program `virtax-install` starts is given it: `virtax-control`, the `virtax-console` beside it, `virtax-worker` (which sends on its machine monitors' traces and logs), its storage server and `virtax-ingress`. Without it, none of them sends anything.
 - `[[control]]` are the control nodes: one, three so that the cluster keeps working while one is down, or five so that it keeps working while two are. `virtax-install` refuses an even number and more than five. `ssh` is how your computer reaches the server, `at` where the other nodes reach it. `listen` and `console_listen` change where the API (port 7400) and the console (port 7480) listen.
-- `[[worker]]` are the workers. `outside` is the card with the default route, which machines' traffic to the outside leaves by. `[worker.storage]` names the local directory a worker keeps writes in before they reach the pool, the NVMe over TCP target with this worker's own `host_nqn` and `host_id` (make one with `uuidgen`), and the pool's volumes by their NGUID, or a file pool (`file` and `size`). A worker takes its share of the pool from the cluster as it needs it. The rest of a worker's settings, such as how far its memory is overcommitted and putting memory away to a file, are in [The cluster](cluster.md#a-workers-settings).
+- `[[worker]]` are the workers. `outside` is the card with the default route, which machines' traffic to the outside leaves by. `[worker.storage]` names the local directory a worker keeps writes in before they reach the pool, the NVMe over TCP target with this worker's own `host_nqn` and `host_id` (make one with `uuidgen`), and the pool's volumes by their NGUID, or a [file pool](#a-file-pool) (`file` and `size`). A worker takes its share of the pool from the cluster as it needs it. The rest of a worker's settings, such as how far its memory is overcommitted and putting memory away to a file, are in [The cluster](cluster.md#a-workers-settings).
 - `[[ingress]]` are the ingress nodes. `addresses` are the outside addresses the server already has, and `dns` the address and name of its DNS server for the cluster's [zones](reaching-machines.md#zones). `virtax-install` does not add addresses to cards.
+
+#### A file pool
+
+A file pool, `[worker.storage.pools.<name>]` with `file` and `size` in place of `nguid`, keeps the pool in a file on the worker's own disk. It is for one worker: the cluster hands every worker room in every pool volume by the volume's name, and reads a machine's disk on whichever worker the machine runs on, but a file is reached only from its own worker. A second worker would read another worker's data under the same name as rubbish, or be handed room in a file it cannot reach. So `virtax-install` refuses a file pool in a `cluster.toml` with more than one worker, whatever the pools are named, and names each one:
+
+```
+a file pool is for a cluster of one worker, and cluster.toml has 2 workers with worker 'worker-1' storage.pools.local.file: ...
+```
+
+To grow a cluster that started on a file pool, move it to a pool on an NVMe over TCP target first.
 
 ### Setting it up
 
@@ -147,6 +168,14 @@ With `[cluster.api]`, the API's outside name is `https://` and that name. Withou
 
 Run `up` again after any change to `cluster.toml`: a new node, a node taken out, another setting, or another `[release] version`. The cluster serves throughout. Its nodes run different builds for as long as the upgrade lasts; [The cluster](cluster.md#builds-and-rules) says how the cluster handles that.
 
+A worker is updated by moving its machines to the other workers first, so a cluster of one worker cannot be upgraded while machines run on it: they have nowhere to go. `up` does not wait out `--drain-timeout` for that. When it comes to a worker that has machines on it and no other worker that is serving, alive and taking machines, it refuses at once, before it changes that worker:
+
+```
+worker 'worker-1' cannot be updated: it has 2 machine(s) on it (mch_a, mch_b), and no other worker is serving, alive and taking machines, so its drain could never finish. Stop or hibernate those machines first (vx machine stop, vx machine hibernate), run virtax-install up again, and start or wake them once it is done; or add a worker to cluster.toml for them to move to.
+```
+
+Stop or hibernate the machines (a stopped or hibernated machine is on no worker), run `up` again, and start or wake them when it is done. The control nodes `up` updated before it refused stay updated, as in any upgrade still under way. Taking out the last worker that has machines is refused the same way, with `cannot be removed`.
+
 ## A release of your own
 
 To run virtax from your own build, make a release on an Ubuntu 24.04 x86-64 machine set up with `./setup`:
@@ -156,4 +185,4 @@ To run virtax from your own build, make a release on an Ubuntu 24.04 x86-64 mach
 ./release/publish 0.1.1 gs://your-bucket
 ```
 
-`release/build` writes the release's files to `dist/0.1.1/`, with the host module for each kernel listed in `release/kernels`. `release/build-cli 0.1.1`, run on macOS, adds `vx` and `virtax-install` for that system. `release/publish` uploads them to a Google Cloud Storage bucket, with `install-vx.sh` and the SDKs' registries, and makes the version the newest unless given `--no-latest`. Then set `[release] url` to the bucket's address, `https://storage.googleapis.com/your-bucket`.
+`release/build` writes the release's files to `dist/0.1.1/`, with the host module for each kernel listed in `release/kernels` (6.17 or later only). `release/build-cli 0.1.1`, run on macOS, adds `vx` and `virtax-install` for that system. `release/publish` uploads them to a Google Cloud Storage bucket, with `install-vx.sh` and the SDKs' registries, and makes the version the newest unless given `--no-latest`. Then set `[release] url` to the bucket's address, `https://storage.googleapis.com/your-bucket`.
