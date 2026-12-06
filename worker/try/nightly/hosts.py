@@ -19,6 +19,11 @@ control_after_log_mib, control_after_state_mib, control_after_round_trip_ms and 
 (AFTER_ROUND_TRIPS of each). They are context, never judged.
 The control's figures are judged night to night (lower is better); the hosts' are context, never judged.
 A host that cannot be read is said in the stage's log and notes; it fails nothing.
+
+One check, at the end: no node's log says, over the night, that a copy of the state brought up to date by applying
+a batch again ended elsewhere than the state itself (virtax.raft.copy.differed counts the same: every count comes
+with that line). Preflight keeps how far each node's log went (control's, each worker's, the ingress node's); last
+reads what each gained since, all of it.
 """
 
 import json
@@ -34,6 +39,9 @@ ROUND_TRIPS = 20
 AFTER_ROUND_TRIPS = 5
 KEEP = os.environ.get("NIGHTLY_CONTROL_KEEP", "/var/tmp/virtax-control")
 FILE = "hosts.json"
+INGRESS_LOG = os.environ.get("NIGHTLY_INGRESS_LOG", "/var/tmp/virtax-ingress/node/ingress.log")
+# What a node logs when a copy of the state it brought up to date differs from the state (cluster/src/raft/machine.rs).
+COPY_DIFFERED = "a batch applied again ended elsewhere than the first time"
 
 # What a host says of itself, one "key value" a line, from /proc and /sys only.
 READ = r"""
@@ -132,6 +140,47 @@ def read_hosts(stage):
     return hosts
 
 
+def node_logs():
+    """Each node's log: [(host, path)], those that can be found."""
+    logs = [(nightly.CONTROL, f"{KEEP}/ctl-0.log"), (nightly.CONTROL, INGRESS_LOG)]
+    for worker in nightly.WORKERS:
+        path = nightly.worker_log(worker)
+        if path:
+            logs.append((worker, path))
+    return logs
+
+
+def log_offsets(stage):
+    """How far each node's log goes now: [[host, path, bytes]]."""
+    offsets = []
+    for host, path in node_logs():
+        size = nightly.log_size(host, path)
+        if size is None:
+            stage.say(f"hosts: {host}:{path} cannot be read, so it is not checked at the end")
+            continue
+        offsets.append([host, path, size])
+    return offsets
+
+
+def copies_differed(stage):
+    """At the end: the check that no node's log gained, since preflight, the line of a copy that differed."""
+    start_file = stage.out.parent / "preflight" / FILE if stage.out else None
+    try:
+        offsets = json.loads(start_file.read_text())["logs"]
+    except (AttributeError, OSError, ValueError, KeyError):
+        stage.say("hosts: preflight did not keep where the nodes' logs went, so they are read whole")
+        offsets = [[host, path, 0] for host, path in node_logs()]
+    found = []
+    for host, path, since in offsets:
+        size = nightly.log_size(host, path)
+        if size is None:
+            continue
+        lines = nightly.log_lines(host, path, since if size >= since else 0, COPY_DIFFERED, most=1 << 40)
+        found.extend(f"{host}:{path}: {line.strip()[:300]}" for line in lines)
+    stage.check("no node found a copy of the state that differs from the state", not found,
+                "; ".join(found[:3]) if found else "")
+
+
 def record(stage, when):
     """The record at WHEN ("start" or "end") as figures, kept in the stage's FILE; at the end also what changed
     since preflight's."""
@@ -140,6 +189,8 @@ def record(stage, when):
         timed = round_trips(stage)
     except Exception as error:  # noqa: BLE001: the record never stops a stage
         stage.say(f"hosts: the record at the {when} was not taken: {type(error).__name__}: {error}")
+        if when == "end":
+            copies_differed(stage)
         return
     if timed and timed["writes"]:
         stage.figure("control_round_trip_ms", statistics.median(timed["writes"]), "ms", "lower")
@@ -164,9 +215,12 @@ def record(stage, when):
         stage.figure(f"tcp_retransmit_percent_{slug(nightly.CONTROL)}",
                      control.get("tcp_retrans", 0) * 100 / control["tcp_out"], "%", None)
     kept = {"when": when, "at": nightly.now(), "hosts": hosts, "round_trips": timed}
+    if when == "start":
+        kept["logs"] = log_offsets(stage)
     stage.write(FILE, json.dumps(kept, indent=2) + "\n")
     if when == "end":
         over_the_night(stage, hosts)
+        copies_differed(stage)
     if timed and timed["writes"] and timed["reads"]:
         stage.notes.append(f"Control's round trip at the {when}: {statistics.median(timed['writes']):.1f} ms "
                            f"(a read alone {statistics.median(timed['reads']):.1f} ms).")
