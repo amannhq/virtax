@@ -131,6 +131,10 @@ async fn a_change_alone_is_answered_before_a_copy_is_brought_up_after_it() {
         making.join_all().await;
         for _ in 0..5 {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            let earlier = lines(&log)
+                .iter()
+                .filter(|text| text.contains(ANSWERED))
+                .count();
             let mut networks = networks.clone();
             networks
                 .create(network::CreateRequest {
@@ -144,12 +148,9 @@ async fn a_change_alone_is_answered_before_a_copy_is_brought_up_after_it() {
             let (answered, position) = written
                 .iter()
                 .enumerate()
-                .rev()
-                .find_map(|(line, text)| {
-                    text.contains(ANSWERED)
-                        .then(|| at(text).map(|position| (line, position)))
-                        .flatten()
-                })
+                .filter(|(_, text)| text.contains(ANSWERED))
+                .nth(earlier)
+                .and_then(|(line, text)| at(text).map(|position| (line, position)))
                 .expect("the node logs the change's answer");
             let copied = written
                 .iter()
