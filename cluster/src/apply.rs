@@ -23,7 +23,7 @@ pub struct Answer {
 }
 
 impl Answer {
-    fn of<M: Named>(message: &M) -> Self {
+    pub(crate) fn of<M: Named>(message: &M) -> Self {
         Self {
             type_name: String::from(M::NAME),
             bytes: message.encode_to_vec(),
@@ -136,6 +136,7 @@ named! {
     proto::SignInAttempt => "virtax.cluster.SignInAttempt",
     proto::WaitingPairing => "virtax.cluster.WaitingPairing",
     proto::Noted => "virtax.cluster.Noted",
+    proto::Repeated => "virtax.cluster.Repeated",
     proto::ReportOutcomes => "virtax.cluster.ReportOutcomes",
     proto::RoomHanded => "virtax.cluster.RoomHanded",
     proto::PublicPort => "virtax.cluster.PublicPort",

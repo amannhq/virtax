@@ -33,6 +33,9 @@ pub struct Shared {
     agreed: broadcast::Sender<Agreed>,
     /// Whether the state machine has stopped, its state kept.
     stopped: watch::Sender<bool>,
+    /// What each node's newest stamped reports came to, as this node applied
+    /// them: beside the state, for the answers to reports sent again.
+    told: crate::told::Told,
 }
 
 impl Shared {
@@ -46,6 +49,7 @@ impl Shared {
             }),
             agreed: broadcast::Sender::new(16),
             stopped: watch::Sender::new(false),
+            told: crate::told::Told::default(),
             held: watch::Sender::new(None),
         }
     }
@@ -66,6 +70,12 @@ impl Shared {
     /// what the cluster agreed; none while nothing does.
     pub fn held(&self) -> Option<String> {
         self.held.borrow().clone()
+    }
+
+    /// What each node's newest stamped reports came to, as this node applied
+    /// them.
+    pub fn told(&self) -> &crate::told::Told {
+        &self.told
     }
 
     /// Follows what holds this node up.
@@ -201,6 +211,7 @@ fn unappliable(applies: crate::proto::Applies, entry: &EntryOf<Types>) -> Option
 /// is told as agreed.
 fn applied_one(
     kept: &mut Kept,
+    told: &crate::told::Told,
     entry: EntryOf<Types>,
 ) -> io::Result<(Option<apply::Outcome>, Option<Agreed>)> {
     let at = entry.log_id.index;
@@ -212,9 +223,10 @@ fn applied_one(
         }
         EntryPayload::Normal(proposal) => {
             let change = Change::decode(proposal.change.as_slice()).map_err(io)?;
+            let repeats = crate::told::repeats(&kept.state, &change);
             let outcome = apply::apply(&mut kept.state, change.clone());
             (
-                Some(outcome),
+                Some(told.answered(&change, &repeats, outcome)),
                 Some(Agreed {
                     change,
                     at: Position(at),
@@ -330,6 +342,7 @@ impl Machine {
             .filter(|base| purged.is_none_or(|purged| purged <= *base))
             .filter(|base| on_disk.is_some_and(|kept| *base <= kept.index));
         let committed = log.read_committed().await?;
+        let told = crate::told::Told::default();
         let mut replayed = 0;
         let mut held = match &set_aside {
             Some((_, snapshot)) => State::decode(snapshot.as_slice())
@@ -351,7 +364,7 @@ impl Machine {
                     held = Some(why);
                     break;
                 }
-                applied_one(&mut kept, entry)?;
+                applied_one(&mut kept, &told, entry)?;
                 replayed += 1;
             }
             tracing::info!(
@@ -376,6 +389,7 @@ impl Machine {
                 agreed,
                 stopped: watch::Sender::new(false),
                 held: watch::Sender::new(held.clone()),
+                told,
             }),
             on_disk,
             since_kept: 0,
@@ -567,7 +581,7 @@ impl RaftStateMachine<Types> for Machine {
                 }
                 continue;
             }
-            let (outcome, told) = applied_one(&mut self.kept, entry)?;
+            let (outcome, told) = applied_one(&mut self.kept, &self.shared.told, entry)?;
             agreed.extend(told);
             self.since_kept += 1;
             if let Some(responder) = responder {

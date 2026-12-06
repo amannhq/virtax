@@ -56,6 +56,6 @@ fn a_report_says_its_kind_and_whether_it_is_newer_than_what_was_applied() {
         }],
         ..Default::default()
     };
-    assert!(not_newer(&state, &waiting(5, "x")));
-    assert!(!not_newer(&state, &waiting(6, "x")));
+    assert_eq!(crate::told::repeats(&state, &waiting(5, "x")), vec![true]);
+    assert_eq!(crate::told::repeats(&state, &waiting(6, "x")), vec![false]);
 }

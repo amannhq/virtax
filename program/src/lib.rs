@@ -475,6 +475,38 @@ fn watched_listener(at: SocketAddr) -> io::Result<TcpListener> {
     socket.listen(1024)
 }
 
+/// A channel like [`tcp_channel`] that gives up connecting after `connect`,
+/// failing its call with [`Unconnected`], and whose connection is seen to
+/// stop within seconds while calls are open: HTTP/2 pings, each to be
+/// answered within [`WATCH_PING_ANSWER`].
+pub fn pinged_tcp_channel(host: &str, port: u16, connect: Duration) -> Result<Channel, Error> {
+    let uri = format!("http://{}:{port}", bracketed(host));
+    let endpoint = Endpoint::from_shared(uri.clone()).map_err(|_| Error::Address(uri))?;
+    let host = host.to_owned();
+    Ok(wide(endpoint)
+        .http2_keep_alive_interval(WATCH_PING)
+        .keep_alive_timeout(WATCH_PING_ANSWER)
+        .keep_alive_while_idle(false)
+        .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+            let host = host.clone();
+            async move {
+                let connecting = tokio::net::TcpStream::connect((host.as_str(), port));
+                let stream = match tokio::time::timeout(connect, connecting).await {
+                    Ok(stream) => stream?,
+                    Err(_) => return Err(Unconnected(connect).into()),
+                };
+                stream.set_nodelay(true)?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(TokioIo::new(stream))
+            }
+        })))
+}
+
+/// Why a call of a [`pinged_tcp_channel`] failed when its connection was not
+/// made in time: the call never reached the other end.
+#[derive(Debug, thiserror::Error)]
+#[error("no connection was made within {0:?}")]
+pub struct Unconnected(pub Duration);
+
 /// A channel like [`tcp_channel`] whose connection is seen to stop within
 /// seconds: HTTP/2 pings while calls are open, and a TCP user timeout.
 pub fn watched_tcp_channel(host: &str, port: u16) -> Result<Channel, Error> {

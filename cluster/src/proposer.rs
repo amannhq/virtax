@@ -74,6 +74,8 @@ pub fn never_proposed(status: &Status) -> bool {
     said_no || never_sent(status)
 }
 
+/// Whether the call that failed with `status` never reached the control
+/// node: its connection was refused, or not made within [`CONNECT`].
 fn never_sent(status: &Status) -> bool {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
     while let Some(error) = cause {
@@ -82,10 +84,22 @@ fn never_sent(status: &Status) -> bool {
         {
             return true;
         }
+        if error.is::<virtax_program::Unconnected>() {
+            return true;
+        }
         cause = error.source();
     }
     false
 }
+
+/// How long a connection to a control node may take to be made.
+const CONNECT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a control node not known to lead may take to answer a change
+/// once connected: it refuses at once, unless it leads after all. A
+/// connection not made in time ends the call first, as one never sent.
+const NOT_LEADING_PATIENCE: std::time::Duration = CONNECT
+    .checked_add(crate::heard::LEADER_LOST_AFTER)
+    .expect("a few seconds");
 
 fn written(
     error: &openraft::errors::RaftError<
@@ -128,6 +142,7 @@ type Up = NodesClient<InterceptedService<crate::traced::Up, Carry>>;
 pub struct Proposer {
     from: NodeName,
     raft: Option<Raft>,
+    heard: Arc<crate::heard::Heard>,
     up: Vec<(u64, Up)>,
     lane: Lane,
 }
@@ -166,28 +181,51 @@ impl Proposer {
         common: &Common,
         proof: &NodeProof,
         raft: Option<Raft>,
+        heard: Arc<crate::heard::Heard>,
     ) -> Result<Self, virtax_program::Error> {
         let up = common
             .controls
             .iter()
             .map(|control| {
-                virtax_program::tcp_channel(control.at.as_str(), ports::NODES).map(|channel| {
-                    let channel = crate::traced::up(channel);
-                    (
-                        id(&control.name),
-                        NodesClient::with_interceptor(channel, proof.carry())
-                            .max_decoding_message_size(LARGEST_MESSAGE)
-                            .max_encoding_message_size(LARGEST_MESSAGE),
-                    )
-                })
+                virtax_program::pinged_tcp_channel(control.at.as_str(), ports::NODES, CONNECT).map(
+                    |channel| {
+                        let channel = crate::traced::up(channel);
+                        (
+                            id(&control.name),
+                            NodesClient::with_interceptor(channel, proof.carry())
+                                .max_decoding_message_size(LARGEST_MESSAGE)
+                                .max_encoding_message_size(LARGEST_MESSAGE),
+                        )
+                    },
+                )
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
             from,
             raft,
+            heard,
             up,
             lane: Lane::default(),
         })
+    }
+
+    /// The control node this node takes to lead: the one Raft names, while
+    /// this node has heard from it lately, as [`crate::Cluster::leader`] judges.
+    fn leader(&self) -> Option<u64> {
+        let raft = self.raft.as_ref()?;
+        crate::heard::effective(
+            raft.metrics().borrow_watched().current_leader,
+            id(&self.from),
+            &self.heard,
+        )
+    }
+
+    /// Returns once `node` is no longer the control node this node takes to
+    /// lead.
+    async fn gone(&self, node: u64) {
+        while self.leader() == Some(node) {
+            tokio::time::sleep(crate::heard::LEADER_LOST_AFTER / 8).await;
+        }
     }
 
     pub fn from(&self) -> &NodeName {
@@ -256,10 +294,7 @@ impl Proposer {
             });
             return res;
         }
-        let leader = match &self.raft {
-            Some(raft) => raft.current_leader().await,
-            None => None,
-        };
+        let leader = self.leader();
         let ordered = self
             .up
             .iter()
@@ -269,7 +304,7 @@ impl Proposer {
                     .iter()
                     .filter(|(node, _)| leader.is_some_and(|leader| leader != *node)),
             );
-        for (_, up) in ordered {
+        for (node, up) in ordered {
             let request = ProposeRequest {
                 from: from.to_owned(),
                 change: Some(change.clone()),
@@ -278,7 +313,26 @@ impl Proposer {
                     tracestate: t.tracestate.clone(),
                 }),
             };
-            match up.clone().propose(request).await {
+            let mut up = up.clone();
+            let call = up.propose(request);
+            let answered = if leader == Some(*node) {
+                tokio::select! {
+                    answered = call => Some(answered),
+                    () = self.gone(*node) => None,
+                }
+            } else {
+                tokio::time::timeout(NOT_LEADING_PATIENCE, call).await.ok()
+            };
+            let Some(answered) = answered else {
+                tracing::warn!(
+                    node,
+                    "a control node did not answer a change in time: it may or may not have taken it"
+                );
+                return Err(NotProposed::Unknown(
+                    "the control node it was sent to did not answer".to_owned(),
+                ));
+            };
+            match answered {
                 Ok(answer) => {
                     let answer = answer.into_inner();
                     let outcome = (!answer.outcome.is_empty())
@@ -453,17 +507,6 @@ fn report_kind(change: &Change) -> Option<&'static str> {
         Some(Reported::Dropped(_)) => "Dropped",
         Some(Reported::Local(_)) => "Local",
     })
-}
-
-fn not_newer(state: &crate::proto::State, change: &Change) -> bool {
-    let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
-        return false;
-    };
-    !reported.by.is_empty()
-        && state.reported.iter().any(|known| {
-            known.node == reported.by
-                && (known.incarnation, known.sequence) >= (reported.incarnation, reported.sequence)
-        })
 }
 
 pub(crate) fn changes_nothing(state: &crate::proto::State, change: &Change) -> Option<Outcome> {
@@ -717,16 +760,22 @@ impl nodes_server::Nodes for Nodes {
             metrics.last_log_index == metrics.last_applied.map(|applied| applied.index)
         };
         let (agreed, state) = self.repository.agreed();
-        let kind = report_kind(&change);
-        if let Some(kind) = &kind
-            && not_newer(&state, &change)
+        if let Some(told) = self.repository.told()
+            && let Some(outcome) = told.known(&state, &change)
         {
             tracing::info!(
-                kind,
                 from = request.from,
-                "a report not newer than the last applied of its node is ignored"
+                at = agreed.0,
+                "a report applied before is answered with what it came to, and not proposed again"
             );
+            let outcome = serde_json::to_vec(&outcome)
+                .map_err(|error| Status::internal(error.to_string()))?;
+            return Ok(Response::new(ProposeAnswer {
+                at: agreed.0,
+                outcome,
+            }));
         }
+        let kind = report_kind(&change);
         let unchanged = (idle && kind.is_some())
             .then(|| changes_nothing(&state, &change))
             .flatten();
