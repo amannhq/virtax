@@ -4,7 +4,7 @@ The long-running programs, `virtax-control`, `virtax-worker`, `virtax-storage`, 
 
 ## Turning it on
 
-With `virtax-install`, add `[cluster.telemetry]` to `cluster.toml`, and run `virtax-install up` again. Control nodes, workers with their storage servers, and ingress nodes then send to the collector:
+With `virtax-install`, add `[cluster.telemetry]` to `cluster.toml`, and run `virtax-install up` again. Control nodes with the consoles beside them, workers with their storage servers, and ingress nodes then send to the collector:
 
 ```toml
 [cluster.telemetry]
@@ -30,6 +30,8 @@ A program whose telemetry settings are wrong does not start. Once it runs, a col
 The standard OpenTelemetry variables, set in a program's environment, override these settings: `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL` (`grpc` or `http/protobuf`), `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER` and `OTEL_LOGS_EXPORTER` (`otlp` or `none`), `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`, `OTEL_METRIC_EXPORT_INTERVAL` (in milliseconds), `OTEL_RESOURCE_ATTRIBUTES`, and `OTEL_SDK_DISABLED=true` to send nothing.
 
 Everything sent carries `service.name` (the program, such as `virtax-worker`), `service.version` and `virtax.node.name`, the node it runs on. Logs also go to standard error, and `VIRTAX_LOG` picks which, such as `VIRTAX_LOG=info` or `VIRTAX_LOG=debug`.
+
+Every node hands what reads the cluster's state a copy of the state it applied, and brings a copy it gets back up to date by applying again the changes it lacks. `virtax.raft.copy.brought_up` counts the copies brought up to date, and `virtax.raft.copy.copied` the times the state was copied whole instead. `virtax.raft.copy.differed` counts the copies that, brought up to date, were found to differ from the state the same changes made the first time. That means applying a change does not end the same way twice, so two nodes could disagree as well: the node logs it as an error, copies the state whole, and brings no copy up to date again until it is started again. It should stay at zero.
 
 ## Dashboards
 
