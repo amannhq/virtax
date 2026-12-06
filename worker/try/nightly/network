@@ -10,7 +10,11 @@ of a path's two directions, best of 1, 8 and 64 connections), dns_answers_failed
 machine), host_resolves_seconds (from making the host to its name resolving 25 times in a row; the host is measured
 only after), public_port_retransmit_percent (a figure, not judged: it crosses the same internet link as the baseline,
 which swings by itself; the check is the ingress node's own drops by reason on the public port's and host's paths),
-and baseline_mbit_s (this host to the outside host, no virtax between).
+egress_reply_retransmit_percent (the guest's retransmits over one 200M flow from a machine to the outside host: a
+figure, judged only over 1%: it leaves through the worker's 100 GbE card for ctl-0's 10 GbE port, where one
+slow-start overshoot is 80-190 segments, 0.05-0.13%; the check is that the worker's own drops in egress's window,
+its packet programs', its card's on transmit and its taps', are fewer than the segments retransmitted, so cannot
+account for them), and baseline_mbit_s (this host to the outside host, no virtax between).
 
 What it needs besides staging: this host outside the cluster (the nightly's machine), ctl-0 as the outside host
 (its public address 109.94.97.83: an iperf3 and net-paths.py's servers on high ports there, as ctl-0's user, ended at
@@ -167,6 +171,7 @@ def judge(stage, state):
                 theirs = [pair.strip() for pair in words[1].split(",") if pair.strip().startswith(ingress + " ")]
                 stage.check(f"the ingress node drops nothing on the {head[1]} path", not theirs,
                             ", ".join(theirs) or "no drops")
+    egress_own_drops(stage, state)
     answered = failed = 0
     rates = []
     for notes in state.glob("*-egress.notes"):
@@ -192,6 +197,43 @@ def judge(stage, state):
         (kept / notes.name).write_text(notes.read_text(errors="replace")[:200000])
 
 
+def egress_own_drops(stage, state):
+    """The egress bulk reply's retransmits, a figure, and the check that the home worker's own drops in egress's
+    window are fewer than the segments retransmitted: its packet programs' (net-paths' drops), its card's toward the
+    outside host on transmit and its taps' (the notes' owndrops)."""
+    retransmitted = sent = card = None
+    card_name = "-"
+    for notes in state.glob("*-egress.notes"):
+        for line in notes.read_text(errors="replace").splitlines():
+            words = line.split()
+            if words[:1] == ["replycheck"] and "guest" in words:
+                guest = words[words.index("guest") + 1:]
+                if len(guest) == 4 and all(word.isdigit() for word in guest):
+                    retransmitted, sent = int(guest[2]) - int(guest[0]), max(1, int(guest[3]) - int(guest[1]))
+            if words[:1] == ["owndrops"] and len(words) == 4 and words[2].isdigit() and words[3].isdigit():
+                card_name, card = words[1], int(words[3]) - int(words[2])
+    if retransmitted is None:
+        return
+    stage.figure("egress_reply_retransmit_percent", retransmitted * 100.0 / sent, "%", "lower")
+    programs = None
+    if (state / "drops").exists():
+        for line in (state / "drops").read_text(errors="replace").splitlines():
+            head, _, said = line.partition(":")
+            words = head.split()
+            if len(words) >= 4 and words[1] == "egress" and words[3] == HOME:
+                programs = sum(int(pair.rsplit("=", 1)[1]) for pair in said.split(",")
+                               if pair.strip().startswith(HOME + " ") and pair.rsplit("=", 1)[-1].isdigit())
+    if card is None or programs is None:
+        stage.check("the worker's own drops on the egress path are counted", False,
+                    f"packet programs {programs}, card and taps {card}: see net-paths.log")
+        return
+    own = programs + card
+    stage.check("the worker's own drops cannot account for the egress bulk reply's retransmits",
+                own < retransmitted or retransmitted <= 0.001 * sent,
+                f"the reply retransmitted {retransmitted}/{sent} = {retransmitted * 100.0 / sent:.3f}%; {HOME} dropped "
+                f"{own} (packet programs {programs}, card {card_name} and taps {card})")
+
+
 def body(stage):
     iperf = iperf3(stage)
     hostname, cert = certificate(stage)
@@ -199,7 +241,7 @@ def body(stage):
     seconds = "3" if budget_left > 900 else "2"
     sized = {} if budget_left > 900 else {"NET_FILE_BYTES": str(64 << 20), "NET_BULK_REPLY": "50M"}
     env = dict(os.environ, **sized, VX=str(vx_wrapper(stage, stage.out)), NET_IPERF3=str(iperf), NET_LABEL=stage.label,
-               NET_PASSES="1", NET_SECONDS=seconds, NET_OUTSIDE_RETRANS="figure", NET_DNS_RATE=DNS_RATE, TRY_BESIDE_OTHERS="1")
+               NET_PASSES="1", NET_SECONDS=seconds, NET_OUTSIDE_RETRANS="figure", NET_EGRESS_RETRANS="figure", NET_DNS_RATE=DNS_RATE, TRY_BESIDE_OTHERS="1")
     if cert:
         env.update(NET_HOST=hostname, NET_HOST_CERTIFICATE=cert)
     code, state, _ = run_net_paths(stage, env, stage.left() - 30)
