@@ -428,5 +428,8 @@ def main(stage_name, cleanup_reserve, body, cleanup=None):
         if stage.made:
             stage.say(f"removing what it made: {len(stage.made) - len(stage.removed)} things")
             stage.remove_made()
+    import hosts  # noqa: PLC0415: hosts imports this module
+
+    hosts.after_stage(stage)
     stage.finish(extra)
     sys.exit(0)
