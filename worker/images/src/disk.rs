@@ -240,32 +240,49 @@ pub enum PoolsError {
 
 /// Opens the pool volumes the way the storage server's configuration names
 /// them; a file stands in for a pool volume and is made as large as it says.
+/// Each pool volume is connected on a thread of its own, all at once; the
+/// first that fails, in name order, is the error.
 pub fn open_pools(pools: &BTreeMap<String, PoolSource>) -> Result<Pools, PoolsError> {
-    pools
-        .iter()
-        .map(|(name, source)| {
-            let opened: Arc<dyn PoolIo> = match source {
-                PoolSource::File { path, size } => {
-                    Arc::new(FilePool::create(path, *size, FILE_BLOCK).map_err(|source| {
-                        PoolsError::File {
-                            name: name.clone(),
-                            path: path.clone(),
-                            source,
-                        }
-                    })?)
+    std::thread::scope(|scope| {
+        let opening: Vec<_> = pools
+            .iter()
+            .map(|(name, source)| (name, scope.spawn(move || open_pool(name, source))))
+            .collect();
+        opening
+            .into_iter()
+            .map(|(name, opening)| {
+                let opened = opening
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                Ok((PoolName::from(name.as_str()), opened))
+            })
+            .collect()
+    })
+}
+
+fn open_pool(name: &str, source: &PoolSource) -> Result<Arc<dyn PoolIo>, PoolsError> {
+    let started = std::time::Instant::now();
+    let opened: Arc<dyn PoolIo> = match source {
+        PoolSource::File { path, size } => {
+            Arc::new(FilePool::create(path, *size, FILE_BLOCK).map_err(|source| {
+                PoolsError::File {
+                    name: name.to_owned(),
+                    path: path.clone(),
+                    source,
                 }
-                PoolSource::Namespace { target, nguid } => Arc::new(
-                    virtax_pool::PoolVolume::connect(&namespace(target, nguid.0)).map_err(
-                        |error| PoolsError::Namespace {
-                            name: name.clone(),
-                            reason: error.to_string(),
-                        },
-                    )?,
-                ),
-            };
-            Ok((PoolName::from(name.as_str()), opened))
-        })
-        .collect()
+            })?)
+        }
+        PoolSource::Namespace { target, nguid } => Arc::new(
+            virtax_pool::PoolVolume::connect(&namespace(target, nguid.0)).map_err(|error| {
+                PoolsError::Namespace {
+                    name: name.to_owned(),
+                    reason: error.to_string(),
+                }
+            })?,
+        ),
+    };
+    tracing::info!(pool = %name, size = opened.size(), took_ms = started.elapsed().as_millis(), "pool volume opened");
+    Ok(opened)
 }
 
 fn namespace(target: &Target, nguid: [u8; 16]) -> virtax_pool::Config {
