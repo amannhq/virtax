@@ -16,7 +16,7 @@ use crate::waiting;
 const BEGIN: &str = "/virtax.init.Init/Begin";
 const STOP: &str = "/virtax.init.Init/Stop";
 const PATIENCE: Duration = Duration::from_secs(120);
-const AGAIN: Duration = Duration::from_secs(1);
+const STOPPING: Duration = Duration::from_secs(15);
 const FIRST_PAUSE: Duration = Duration::from_millis(50);
 /// How long one try of begin may take before it is taken as failed and tried
 /// again: a connection to init that went dead without a word never answers.
@@ -168,7 +168,7 @@ pub async fn stop(socket: &std::path::Path, grace: Duration) -> anyhow::Result<(
         grace: grace.as_secs_f64(),
     }
     .encode_to_vec();
-    let answered = tokio::time::timeout(grace + AGAIN * 5, called(socket, STOP, request))
+    let answered = tokio::time::timeout(grace + STOPPING, called(socket, STOP, request))
         .await
         .context("init did not say it stopped in time")??;
     let answer = init::StopAnswer::decode(answered.as_slice())
