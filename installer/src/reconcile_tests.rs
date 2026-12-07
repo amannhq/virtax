@@ -895,7 +895,11 @@ fn install_node_decides_on_the_module_swap_before_it_installs_anything_of_the_wo
 /// `new` over an installed and loaded one whose bytes are `old`, with `rmmod`
 /// and the new module's `modprobe` succeeding or not; answers whether it
 /// succeeded, the calls the stand-ins saw, and the installed module's bytes.
-fn module_swap(rmmod_works: bool, new_loads: bool) -> (bool, Vec<String>, Vec<u8>) {
+fn module_swap(
+    rmmod_works: bool,
+    new_loads: bool,
+    holds_when_stopped: &str,
+) -> (bool, Vec<String>, Vec<u8>) {
     let dir = TempDir::new().expect("temp dir");
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).expect("bin dir");
@@ -944,8 +948,14 @@ fn module_swap(rmmod_works: bool, new_loads: bool) -> (bool, Vec<String>, Vec<u8
             "/etc/modules-load.d/virtax.conf",
             &dir.path().join("virtax.conf").display().to_string(),
         );
+    let refused = install_node_function("module_swap_refused")
+        .replace(
+            "/lib/modules/$(uname -r)/extra/virtax_host.ko",
+            &dest.display().to_string(),
+        )
+        .replace("/proc/modules", &modules.display().to_string());
     let script = format!(
-        "set -euo pipefail\nscratch='{}'\nrestart_storage=0\nrestart_worker=0\nsay() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nvmms_left() {{ return 1; }}\n{}\n{}\n{function}\ninstall_host_module '{}'\n",
+        "set -euo pipefail\nscratch='{}'\nrestart_storage=0\nrestart_worker=0\nsay() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '{holds_when_stopped}'; }}\nvmms_left() {{ return 1; }}\n{}\n{}\n{refused}\n{function}\ninstall_host_module '{}'\n",
         dir.path().display(),
         install_node_function("holds_nothing"),
         install_node_function("end_spare_vmms"),
@@ -978,7 +988,7 @@ fn module_swap(rmmod_works: bool, new_loads: bool) -> (bool, Vec<String>, Vec<u8
 
 #[test]
 fn a_host_module_that_cannot_be_unloaded_leaves_the_worker_running_as_it_was() {
-    let (ok, calls, installed) = module_swap(false, true);
+    let (ok, calls, installed) = module_swap(false, true, "0 0 0");
     assert!(!ok, "the run stops");
     assert_eq!(installed, b"old", "the module installed is the one before");
     assert_eq!(
@@ -994,7 +1004,7 @@ fn a_host_module_that_cannot_be_unloaded_leaves_the_worker_running_as_it_was() {
 
 #[test]
 fn a_new_host_module_that_does_not_load_is_replaced_by_the_one_before_and_the_worker_runs_on() {
-    let (ok, calls, installed) = module_swap(true, false);
+    let (ok, calls, installed) = module_swap(true, false, "0 0 0");
     assert!(!ok, "the run stops");
     assert_eq!(installed, b"old", "the module before is put back");
     let after_rmmod: Vec<&str> = calls
@@ -1016,7 +1026,7 @@ fn a_new_host_module_that_does_not_load_is_replaced_by_the_one_before_and_the_wo
 
 #[test]
 fn a_host_module_is_swapped_with_the_spare_vmms_ended_first_and_loaded_at_once() {
-    let (ok, calls, installed) = module_swap(true, true);
+    let (ok, calls, installed) = module_swap(true, true, "0 0 0");
     assert!(ok, "{calls:?}");
     assert_eq!(installed, b"new");
     let calls: Vec<&str> = calls
@@ -1048,4 +1058,62 @@ fn install_node_swaps_the_host_module_before_it_installs_any_program_of_the_work
         .find("install_binary \"$unpack/bin/virtax-worker\"")
         .expect("the bundle installs the worker");
     assert!(swap < first_worker_binary, "the module is swapped first");
+}
+
+#[test]
+fn a_host_module_that_holds_something_once_the_worker_is_stopped_is_not_unloaded() {
+    let (ok, calls, installed) = module_swap(true, true, "0 1 0");
+    assert!(!ok, "the run stops");
+    assert_eq!(installed, b"old", "the module installed is the one before");
+    assert_eq!(
+        calls,
+        vec![
+            "systemctl stop virtax-worker.service virtax-storage.service",
+            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
+            "systemctl start virtax-storage.service virtax-worker.service",
+        ],
+        "asked again right before rmmod, it is refused and the worker runs on"
+    );
+}
+
+/// What install-node.sh's `module_holds` says with the module loaded or not,
+/// and its control device at `device`.
+fn module_holds_here(loaded: bool, device: &std::path::Path) -> String {
+    let dir = TempDir::new().expect("temp dir");
+    let modules = dir.path().join("modules");
+    std::fs::write(
+        &modules,
+        if loaded {
+            "virtax_host 1 0 - Live 0x0\n"
+        } else {
+            "kvm 1 0 - Live 0x0\n"
+        },
+    )
+    .expect("loaded modules");
+    let function = install_node_function("module_holds")
+        .replace("/proc/modules", &modules.display().to_string())
+        .replace("/dev/virtax-control", &device.display().to_string());
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(format!("set -euo pipefail\n{function}\nmodule_holds\n"))
+        .output()
+        .expect("bash runs");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[test]
+fn a_loaded_host_module_without_its_device_cannot_say_what_it_holds() {
+    let dir = TempDir::new().expect("temp dir");
+    let missing = dir.path().join("virtax-control");
+    assert_eq!(
+        module_holds_here(false, &missing),
+        "0 0 0",
+        "nothing loaded holds nothing"
+    );
+    assert_eq!(
+        module_holds_here(true, &missing),
+        "?",
+        "loaded, and no device to ask"
+    );
 }

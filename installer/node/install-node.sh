@@ -168,16 +168,17 @@ vmms_left() {
 }
 
 # What the host module holds that unloading it would destroy, as "put_away layers regions": its put-away pages, its
-# memory layers (a capture's or a hibernation's may not be in the pool yet) and its regions; "?" when it cannot say,
-# a module too old to answer included. Nothing ("0 0 0") when it is not loaded.
+# memory layers (a capture's or a hibernation's may not be in the pool yet) and its regions. Nothing ("0 0 0") when
+# it is not loaded; "?" when a loaded module cannot say, a module too old to answer or one without its device
+# included.
 module_holds() {
+    if ! grep -q '^virtax_host ' /proc/modules; then
+        echo "0 0 0"
+        return 0
+    fi
     python3 -c '
 import fcntl, os, struct
-try:
-    fd = os.open("/dev/virtax-control", os.O_RDWR)
-except FileNotFoundError:
-    print("0 0 0")
-    raise SystemExit
+fd = os.open("/dev/virtax-control", os.O_RDWR)
 buf = bytearray(40)
 fcntl.ioctl(fd, (3 << 30) | (40 << 16) | (ord("x") << 8) | 12, buf, True)
 in_memory, put_away, room, layers, regions = struct.unpack("<5Q", buf)
@@ -427,6 +428,13 @@ install_host_module() {
             vmms_left || break
             sleep 0.2
         done
+        # Asked again with the worker's programs stopped, when nothing can give the module anything more: an undrain
+        # during the install included.
+        if module_swap_refused "$module"; then
+            systemctl start virtax-storage.service virtax-worker.service || true
+            echo "the worker's programs are started again as they were, and nothing on the worker is changed" >&2
+            exit 1
+        fi
         if ! /sbin/rmmod virtax_host; then
             systemctl start virtax-storage.service virtax-worker.service || true
             echo "the host module could not be unloaded to be replaced: the worker's programs are started again as they were, and nothing on the worker is changed" >&2
