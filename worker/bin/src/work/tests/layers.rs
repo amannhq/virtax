@@ -445,19 +445,22 @@ async fn a_stop_during_a_save_keeps_the_layers_being_saved() {
     bench.end().await;
 }
 
-/// A layer kept at a stop because the pool was still saving it, whose point
-/// and layer of memory are then deleted before the save ends, is given up
-/// once the save ends: nothing names it any more.
-#[tokio::test]
-async fn a_layer_saved_for_a_point_deleted_meanwhile_is_given_up_once_the_save_ends() {
-    let bench = Bench::new().await;
-    bench.create("m-gone-point", "10.64.0.3").await;
-    want(&bench.local, phase_of("m-gone-point", Phase::Running)).await;
-    bench.here.lock().unwrap().saving_slowly = true;
+/// Stops machine `name` while the pool saves its memory for a hibernation,
+/// with the save to fail or not once let go, then deletes the point and its
+/// layer of memory while the save is still under way; answers the layers the
+/// stop kept, which stay as long as the save is under way.
+async fn saved_for_a_deleted_point(bench: &Bench, name: &str, fails: bool) -> Vec<MemoryLayerName> {
+    bench.create(name, "10.64.0.3").await;
+    want(&bench.local, phase_of(name, Phase::Running)).await;
+    {
+        let mut here = bench.here.lock().unwrap();
+        here.saving_slowly = true;
+        here.saving_fails = fails;
+    }
     want(
         &bench.local,
         Want::Want {
-            machine: "m-gone-point".into(),
+            machine: name.into(),
             phase: Phase::Hibernated,
         },
     )
@@ -469,9 +472,9 @@ async fn a_layer_saved_for_a_point_deleted_meanwhile_is_given_up_once_the_save_e
     })
     .await
     .expect("the hibernation saves its memory to the pool");
-    stopped(&bench, "m-gone-point").await;
+    stopped(bench, name).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let kept: Vec<MemoryLayerName> = all_held(&bench).into_iter().collect();
+    let kept: Vec<MemoryLayerName> = all_held(bench).into_iter().collect();
     assert!(
         !kept.is_empty(),
         "the layer being saved is kept at the stop"
@@ -485,15 +488,51 @@ async fn a_layer_saved_for_a_point_deleted_meanwhile_is_given_up_once_the_save_e
         .unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
-        still_held(&bench, &kept),
+        still_held(bench, &kept),
         kept,
         "while its save is under way the layer stays"
     );
     bench.here.lock().unwrap().saving_slowly = false;
+    kept
+}
+
+/// A layer kept at a stop because the pool was still saving it, whose point
+/// and layer of memory are then deleted before the save ends, is given up
+/// once the save ends whole: nothing names it any more.
+#[tokio::test]
+async fn a_layer_saved_for_a_point_deleted_meanwhile_is_given_up_once_the_save_ends() {
+    let bench = Bench::new().await;
+    let kept = saved_for_a_deleted_point(&bench, "m-gone-point", false).await;
     let left = let_go(&bench, &kept).await;
     assert!(
         left.is_empty(),
         "once the save ends, the layer no point names any more goes: {left:?}"
+    );
+    bench.end().await;
+}
+
+/// The same layer whose save fails is kept: a point naming it may still come
+/// to be agreed, and only a layer saved whole is given up for being named by
+/// nothing.
+#[tokio::test]
+async fn a_layer_whose_save_failed_is_kept_though_nothing_names_it() {
+    let bench = Bench::new().await;
+    let kept = saved_for_a_deleted_point(&bench, "m-failed-save", true).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    want(
+        &bench.local,
+        Want::Volume {
+            volume: "after-the-failure".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        still_held(&bench, &kept),
+        kept,
+        "a layer whose save failed stays"
     );
     bench.end().await;
 }

@@ -3055,11 +3055,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         Ok(())
     }
 
-    /// The layers this worker saved or began to save to the pool whose save
-    /// is no longer under way and that nothing names any more: no point, no
-    /// layer of memory the cluster knows, and no region, here or in the
-    /// cluster. A point deleted while its layer was still being saved leaves
-    /// such a layer, which nothing else gives up.
+    /// The layers this worker saved whole to the pool, with no save of them
+    /// still under way, that nothing names any more: no point, no layer of
+    /// memory the cluster knows, and no region, here or in the cluster. A
+    /// point deleted while its layer was still being saved leaves such a
+    /// layer, which nothing else gives up. A layer whose save failed is kept:
+    /// a point that names it may still come to be agreed.
     fn saved_for_nothing(&self, state: &State) -> Vec<MemoryLayerName> {
         let mut named: BTreeSet<MemoryLayerName> = lock(&self.shared.held)
             .0
@@ -3090,15 +3091,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             })
             .cloned()
             .collect();
+        let heard = &self.shared.parts.link.heard;
         candidates
             .into_iter()
             .filter(|layer| {
-                self.shared
-                    .parts
-                    .link
-                    .heard
-                    .unanswered(&|order| matches!(order, Order::Save(saved) if saved == layer))
-                    .is_empty()
+                heard.read(|heard| heard.saved.contains(layer))
+                    && heard
+                        .unanswered(&|order| matches!(order, Order::Save(saved) if saved == layer))
+                        .is_empty()
             })
             .collect()
     }
