@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use super::cluster::{
-    AnyLayer, Asking, LayerName, LocalLayer, MemoryLayerName, PointId, PoolName, Segment, Told,
-    Use, VolumeName,
+    AnyLayer, Asking, LayerName, LiveLeft, LocalLayer, MemoryLayerName, PointId, PoolName, Segment,
+    Told, Use, VolumeName,
 };
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
@@ -252,22 +252,9 @@ impl Engine {
             frozen.push(self.frozen_layer(name, &segments)?);
         }
         let live = match &chain.live {
-            Some(name) => Some(self.live_layer(name, &segments)?),
+            Some(name) => Some(self.live_layer(volume, name, record.left.as_ref(), &segments)?),
             None => None,
         };
-        if let (Some(live), Some(left)) = (&live, &record.left)
-            && live.name == left.layer
-            && live.next_seq() < left.sequence
-        {
-            tracing::error!(%volume, layer = %left.layer, read = live.next_seq(), left = left.sequence, end = left.end, "the pool has less of a live layer than the worker that had it left at a switch; the volume is not opened");
-            return Err(EngineError::Invalid(format!(
-                "the pool has live layer {} of volume {volume} up to batch {}, and the worker that had it left it at batch {} (at {})",
-                left.layer,
-                live.next_seq(),
-                left.sequence,
-                left.end
-            )));
-        }
         let extents: usize = frozen
             .iter()
             .chain(live.iter())
@@ -751,25 +738,33 @@ impl Engine {
         Ok(layer)
     }
 
+    /// The live layer `name` of `volume`, opened here only when it has every
+    /// batch the worker that had it `left` at a switch: a layer that has
+    /// fewer is neither kept nor pushed nor cleaned here, so that nothing of
+    /// it is written before the volume is opened.
     fn live_layer(
         &self,
+        volume: &VolumeName,
         name: &LayerName,
+        left: Option<&LiveLeft>,
         segments: &[Segment],
     ) -> Result<Arc<Layer>, EngineError> {
-        self.opening(name, || self.live_layer_once(name, segments))
+        self.opening(name, || self.live_layer_once(volume, name, left, segments))
     }
 
     fn live_layer_once(
         &self,
+        volume: &VolumeName,
         name: &LayerName,
+        left: Option<&LiveLeft>,
         segments: &[Segment],
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
+            short_of_left(volume, &layer, left)?;
             return Ok(layer);
         }
         let any = AnyLayer::Disk(name.clone());
         let found = self.shared.pools.find(&any, segments)?;
-        self.give_back_strays(name, &found);
         if let Some(by) = found.map_writers.values().next() {
             tracing::error!(layer = %name, by, "a layer the volume's record has live is whole in the pool; it is not opened");
             return Err(EngineError::FrozenInPool {
@@ -782,13 +777,21 @@ impl Engine {
             .keys()
             .next_back()
             .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
-        let layer = if self.set_aside_unless_fits(name, &found, true)? {
+        let kept_here = self.set_aside_unless_fits(name, &found, true)?;
+        let layer = if kept_here {
             self.recovered(name, &found, Phase::Live)?
         } else if !found.log.is_empty() {
             self.replayed(name, &found, end, Phase::Live)?
         } else {
             self.fresh(name)?
         };
+        if let Err(short) = short_of_left(volume, &layer, left) {
+            if !kept_here {
+                remove_layer_dir(&layer)?;
+            }
+            return Err(short);
+        }
+        self.give_back_strays(name, &found);
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
@@ -1264,6 +1267,27 @@ fn remove_dir(dir: &Path, name: &LayerName) -> Result<(), EngineError> {
             source,
         }),
     }
+}
+
+/// Refuses live layer `layer` of `volume` when it has fewer batches than the
+/// worker that had it `left` at a switch.
+fn short_of_left(
+    volume: &VolumeName,
+    layer: &Layer,
+    left: Option<&LiveLeft>,
+) -> Result<(), EngineError> {
+    let Some(left) = left.filter(|left| left.layer == layer.name) else {
+        return Ok(());
+    };
+    let read = layer.next_seq();
+    if read >= left.sequence {
+        return Ok(());
+    }
+    tracing::error!(%volume, layer = %left.layer, read, left = left.sequence, end = left.end, "the pool has less of a live layer than the worker that had it left at a switch; the volume is not opened");
+    Err(EngineError::Invalid(format!(
+        "the pool has live layer {} of volume {volume} up to batch {read}, and the worker that had it left it at batch {} (at {})",
+        left.layer, left.sequence, left.end
+    )))
 }
 
 fn fresh_live(volume: &VolumeName) -> LayerName {
