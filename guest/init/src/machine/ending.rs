@@ -114,6 +114,11 @@ async fn first_run_cannot_start(policy: WhenItEnds) {
     );
     answers_again_and_stops(&machine).await;
     assert_eq!(said_cannot_run(&machine), machine.state().runs as usize);
+    assert_eq!(
+        *machine.ends.borrow(),
+        machine.state().runs,
+        "one end for each run"
+    );
 }
 
 async fn restart_cannot_start(policy: WhenItEnds) {
@@ -153,6 +158,11 @@ async fn restart_cannot_start(policy: WhenItEnds) {
     tries(&machine, &mut ends, 2).await;
     stops(&machine).await;
     assert_eq!(said_cannot_run(&machine), machine.state().runs as usize - 1);
+    assert_eq!(
+        *machine.ends.borrow(),
+        machine.state().runs,
+        "one end for each run"
+    );
 }
 
 async fn first_run_cannot_start_and_stops(policy: WhenItEnds) {

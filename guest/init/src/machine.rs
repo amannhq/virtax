@@ -592,17 +592,18 @@ impl Machine {
             Err(error) => tracing::warn!(%error, "cannot give the image a locale"),
         }
         let machine = Arc::clone(self);
-        let started = tokio::task::spawn_blocking(move || machine.start(&begun)).await;
+        let started = tokio::task::spawn_blocking(move || machine.start(&begun))
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error)));
         match started {
-            Ok(Ok(running)) => self.watch(running),
-            Ok(Err(error)) => {
+            Ok(running) => self.watch(running),
+            Err(error) => {
                 self.log.write(
                     Stream::Errors,
                     format!("cannot run the command: {error}").as_bytes(),
                 );
                 self.cannot_start();
             }
-            Err(error) => tracing::error!(%error, "cannot start the command"),
         }
     }
 
