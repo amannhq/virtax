@@ -440,12 +440,13 @@ fn run_service_convergence_holding(
     }
 
     let script = format!(
-        "set -euo pipefail\nrole='{role}'\ndrained={}\nvmm_changed={}\nrestart_control=0\nrestart_console=0\nrestart_storage=0\nrestart_worker=0\nrestart_ingress=0\ndaemon_reload={}\nsay() {{ :; }}\nworker_holds() {{ printf '{}'; }}\n{}\n{}\n{}\n{}",
+        "set -euo pipefail\nrole='{role}'\ndrained={}\nvmm_changed={}\nrestart_control=0\nrestart_console=0\nrestart_storage=0\nrestart_worker=0\nrestart_ingress=0\ndaemon_reload={}\nsay() {{ :; }}\nworker_holds() {{ printf '{}'; }}\n{}\n{}\n{}\n{}\n{}",
         usize::from(drained),
         usize::from(vmm_changed),
         usize::from(daemon_reload),
         holds,
         install_node_function("holds_nothing"),
+        install_node_function("end_spare_vmms"),
         &INSTALL_NODE[mark_start..mark_end],
         restart_invocations,
         &INSTALL_NODE[tail_start..],
@@ -888,4 +889,163 @@ fn install_node_decides_on_the_module_swap_before_it_installs_anything_of_the_wo
         refused < first_worker_binary,
         "the module swap is refused before any of the worker is installed"
     );
+}
+
+/// Runs install-node.sh's `install_host_module` for a module whose bytes are
+/// `new` over an installed and loaded one whose bytes are `old`, with `rmmod`
+/// and the new module's `modprobe` succeeding or not; answers whether it
+/// succeeded, the calls the stand-ins saw, and the installed module's bytes.
+fn module_swap(rmmod_works: bool, new_loads: bool) -> (bool, Vec<String>, Vec<u8>) {
+    let dir = TempDir::new().expect("temp dir");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin dir");
+    let calls = dir.path().join("calls");
+    let dest = dir.path().join("installed.ko");
+    std::fs::write(&dest, b"old").expect("the installed module");
+    let module = dir.path().join("new.ko");
+    std::fs::write(&module, b"new").expect("the new module");
+    let modules = dir.path().join("modules");
+    std::fs::write(&modules, "virtax_host 1 0 - Live 0x0\n").expect("loaded modules");
+    let log = calls.display().to_string();
+    for (name, body) in [
+        ("systemctl", format!("echo \"systemctl $*\" >> {log}\n")),
+        ("depmod", format!("echo \"depmod $*\" >> {log}\n")),
+        ("modinfo", "uname -r\n".to_owned()),
+        (
+            "rmmod",
+            format!(
+                "echo \"rmmod $*\" >> {log}\n{}",
+                if rmmod_works {
+                    format!(": > {}\n", modules.display())
+                } else {
+                    "exit 1\n".to_owned()
+                }
+            ),
+        ),
+        (
+            "modprobe",
+            format!(
+                "echo \"modprobe $* $(cat {dest})\" >> {log}\nif [ \"$(cat {dest})\" = new ] && [ {new_loads} = false ]; then exit 1; fi\necho 'virtax_host 1 0 - Live 0x0' > {modules}\n",
+                dest = dest.display(),
+                modules = modules.display()
+            ),
+        ),
+    ] {
+        crate::stubs::executable(&bin.join(name), &format!("#!/bin/sh\n{body}"));
+    }
+    let function = install_node_function("install_host_module")
+        .replace("/sbin/", "")
+        .replace(
+            "/lib/modules/$running/extra/virtax_host.ko",
+            &dest.display().to_string(),
+        )
+        .replace("/proc/modules", &modules.display().to_string())
+        .replace(
+            "/etc/modules-load.d/virtax.conf",
+            &dir.path().join("virtax.conf").display().to_string(),
+        );
+    let script = format!(
+        "set -euo pipefail\nscratch='{}'\nrestart_storage=0\nrestart_worker=0\nsay() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nvmms_left() {{ return 1; }}\n{}\n{}\n{function}\ninstall_host_module '{}'\n",
+        dir.path().display(),
+        install_node_function("holds_nothing"),
+        install_node_function("end_spare_vmms"),
+        module.display()
+    );
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .expect("bash runs");
+    let seen = std::fs::read_to_string(&calls)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    (
+        output.status.success(),
+        seen,
+        std::fs::read(&dest).expect("the installed module"),
+    )
+}
+
+#[test]
+fn a_host_module_that_cannot_be_unloaded_leaves_the_worker_running_as_it_was() {
+    let (ok, calls, installed) = module_swap(false, true);
+    assert!(!ok, "the run stops");
+    assert_eq!(installed, b"old", "the module installed is the one before");
+    assert_eq!(
+        calls,
+        vec![
+            "systemctl stop virtax-worker.service virtax-storage.service",
+            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
+            "rmmod virtax_host",
+            "systemctl start virtax-storage.service virtax-worker.service",
+        ]
+    );
+}
+
+#[test]
+fn a_new_host_module_that_does_not_load_is_replaced_by_the_one_before_and_the_worker_runs_on() {
+    let (ok, calls, installed) = module_swap(true, false);
+    assert!(!ok, "the run stops");
+    assert_eq!(installed, b"old", "the module before is put back");
+    let after_rmmod: Vec<&str> = calls
+        .iter()
+        .skip_while(|call| !call.starts_with("rmmod "))
+        .map(String::as_str)
+        .filter(|call| !call.starts_with("depmod "))
+        .collect();
+    assert_eq!(
+        after_rmmod,
+        vec![
+            "rmmod virtax_host",
+            "modprobe virtax_host new",
+            "modprobe virtax_host old",
+            "systemctl start virtax-storage.service virtax-worker.service",
+        ]
+    );
+}
+
+#[test]
+fn a_host_module_is_swapped_with_the_spare_vmms_ended_first_and_loaded_at_once() {
+    let (ok, calls, installed) = module_swap(true, true);
+    assert!(ok, "{calls:?}");
+    assert_eq!(installed, b"new");
+    let calls: Vec<&str> = calls
+        .iter()
+        .map(String::as_str)
+        .filter(|call| !call.starts_with("depmod "))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            "systemctl stop virtax-worker.service virtax-storage.service",
+            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
+            "rmmod virtax_host",
+            "modprobe virtax_host new",
+        ]
+    );
+}
+
+#[test]
+fn install_node_swaps_the_host_module_before_it_installs_any_program_of_the_worker() {
+    let start = INSTALL_NODE
+        .find("install_server_bundle() {")
+        .expect("install-node.sh has install_server_bundle");
+    let bundle = &INSTALL_NODE[start..];
+    let swap = bundle
+        .find("install_host_module \"$module\"")
+        .expect("the bundle swaps the module");
+    let first_worker_binary = bundle
+        .find("install_binary \"$unpack/bin/virtax-worker\"")
+        .expect("the bundle installs the worker");
+    assert!(swap < first_worker_binary, "the module is swapped first");
 }
