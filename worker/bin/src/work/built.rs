@@ -1,13 +1,44 @@
 //! How a moving machine is built where it runs now, as its vmm says, for the
 //! worker it moves to: what that worker prepares a vmm as ahead of the switch.
 
-use super::{ASKING, Cluster, Hand, Processes, vmm};
+use super::{ASKING, Cluster, Hand, MachineId, Processes, seen_now, vmm};
 
 impl<C: Cluster, P: Processes> Hand<C, P> {
     /// How this worker's vmm has the machine built, or none when it does not
     /// say: the worker it moves to then takes and starts it at the carry-on.
     pub(super) async fn as_built(&mut self) -> Option<virtax_vmm::AsBuilt> {
         self.as_built_and_lost().await.0
+    }
+
+    /// Shows the worker the machine moves to the assets it sees, for as long
+    /// as the move holds what this gives: nothing for a machine without
+    /// assets, or whose vmm does not say which file they are.
+    pub(super) async fn shows(
+        &mut self,
+        id: &MachineId,
+        built: Option<&virtax_vmm::AsBuilt>,
+    ) -> Option<crate::peers::Shows> {
+        built?.assets.as_ref()?;
+        let seen = match seen_now(self.running.as_ref()).await {
+            Ok(seen) => seen?,
+            Err(error) => {
+                tracing::warn!(%id, "the assets the machine sees are not shown to the worker it moves to: {error:#}");
+                return None;
+            }
+        };
+        let name: virtax_vmm::assets::SeenName = match seen.assets.parse() {
+            Ok(name) => name,
+            Err(error) => {
+                tracing::warn!(%id, "the assets the machine sees are not shown to the worker it moves to: {error}");
+                return None;
+            }
+        };
+        let kept = virtax_vmm::assets::seen::kept(&self.shared.parts.processes.assets(), &name);
+        if seen.file != kept {
+            tracing::info!(%id, assets = %name, file = %seen.file.display(), "the assets the machine sees are not shown to the worker it moves to: its vmm has them from a file other than the one this worker keeps them in");
+            return None;
+        }
+        Some(self.shared.showing.show(name.as_str(), kept))
     }
 
     /// As [`Self::as_built`], with the blocks the vmm says it cannot have

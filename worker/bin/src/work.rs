@@ -41,9 +41,15 @@ const RUNNING_HERE: Duration = Duration::from_secs(10);
 /// pool has of its memory to be brought before it makes its regions.
 /// How long a moved machine's carry-on is kept for its run's answer to tell.
 const ARRIVALS: Duration = Duration::from_secs(60);
-/// How long a carry-on waits for the vmm kept for a moved machine to be
-/// built ahead, before it takes and starts the machine instead.
-const PREPARING: Duration = Duration::from_secs(10);
+/// The longest a carry-on waits for the first word of the vmm kept for a
+/// coming machine being built ahead; a decision taken while it is still
+/// being built is that it failed.
+const FIRST_WORD: Duration = Duration::from_secs(2);
+/// The longest one call building the vmm kept for a coming machine ahead
+/// may take: only against a vmm that never answers, since the time a build
+/// takes follows the length of the machine's assets and the host's load,
+/// and no carry-on waits for it.
+const BUILDING_AHEAD: Duration = Duration::from_secs(30);
 const RECEIVING: Duration = Duration::from_secs(60);
 /// How long a call of a round's pages may bring no chunk before it fails,
 /// saying so.
@@ -54,6 +60,15 @@ const CHUNK_BOUND: Duration = Duration::from_secs(2);
 /// How long a worker a machine is handed over to waits for its view to have
 /// the machine's point kept, to bring its state ahead of the agreed move.
 const FETCHING_AHEAD: Duration = Duration::from_secs(10);
+/// How long a worker getting ready for a move waits for the assets of the
+/// machine from the worker it moves from: well within the second the rounds
+/// wait for the vmm built ahead once they would end, for the tens of
+/// megabytes an image is.
+const FETCHING_ASSETS: Duration = Duration::from_secs(5);
+/// The most a machine's assets brought from another worker may be: an image
+/// is around a hundred megabytes, holes included.
+const FETCHED_MOST: u64 = 1 << 30;
+const FETCHING_PREFIX: &str = ".fetched.";
 const FETCHING: Duration = Duration::from_secs(120);
 const KNOWING: Duration = Duration::from_secs(30);
 /// How long work waits for this worker's view of the cluster to show what
@@ -457,15 +472,100 @@ impl Running {
 /// pages the rounds sent.
 struct Receiving {
     regions: Vec<HeldRegion>,
-    /// Whether the vmm kept for the machine is built ahead for it, once it
-    /// is known.
-    prepared: tokio::sync::watch::Receiver<Option<Prepared>>,
+    /// What building the vmm kept for the machine ahead came to so far.
+    prepared: Arc<tokio::sync::watch::Sender<Ahead>>,
     /// The machine's state, once its last came: it is then carried on from
     /// these regions as they are, with this state.
     state: Option<Saved>,
     /// The frozen layers of the worker it moves from whose pages round 0
     /// sent: what the regions' own layers here stand for at the carry-on.
     over: BTreeSet<MemoryLayerName>,
+}
+
+/// The vmm kept for a coming machine and what it is to be built ahead as.
+struct Building {
+    socket: PathBuf,
+    request: vmm::PrepareRequest,
+    from: NodeName,
+    shows: bool,
+}
+
+/// What building the vmm kept for a coming machine ahead came to, as one
+/// value that its build and the decision of its carry-on change at once.
+#[derive(Clone, Debug, Default)]
+struct Ahead {
+    /// What the last build that ended said of the vmm.
+    said: Option<Prepared>,
+    /// A build of the vmm is under way.
+    building: bool,
+    /// What the carry-on does with the vmm is decided: no build starts or
+    /// says anything from then on.
+    decided: bool,
+}
+
+/// Starts a build of the vmm, unless the carry-on decided already.
+fn build_starts(ahead: &tokio::sync::watch::Sender<Ahead>) -> bool {
+    let mut starts = false;
+    ahead.send_if_modified(|ahead| {
+        starts = !ahead.decided;
+        ahead.building = starts;
+        false
+    });
+    starts
+}
+
+/// Says what a build or a fetch came to, unless the carry-on decided
+/// already; the build is over either way.
+fn build_says(ahead: &tokio::sync::watch::Sender<Ahead>, said: Prepared) {
+    ahead.send_if_modified(|ahead| {
+        ahead.building = false;
+        if ahead.decided {
+            return false;
+        }
+        ahead.said = Some(said);
+        true
+    });
+}
+
+/// Decides what the carry-on does with the vmm: what was said of it, or,
+/// while it is being built, that it failed, which ends it and has another
+/// vmm take the machine, whatever that build still does to it.
+fn decide(ahead: &tokio::sync::watch::Sender<Ahead>) -> Prepared {
+    let mut decided = Prepared::Not("its vmm was not built ahead".into());
+    ahead.send_if_modified(|ahead| {
+        ahead.decided = true;
+        if ahead.building {
+            decided = Prepared::Failed(
+                "its vmm was being built ahead as its carry-on was decided".into(),
+            );
+        } else if let Some(said) = &ahead.said {
+            decided = said.clone();
+        }
+        false
+    });
+    decided
+}
+
+/// What building the vmm kept for a coming machine ahead came to.
+fn prepared_by(id: &MachineId, started: Instant, built: anyhow::Result<()>) -> Prepared {
+    match built {
+        Ok(()) => {
+            tracing::info!(%id, took_us = started.elapsed().as_micros(), "the vmm kept for a coming machine is built ahead: only its state is lacking");
+            Prepared::Ready
+        }
+        Err(error) => {
+            let unimplemented = error
+                .downcast_ref::<tonic::Status>()
+                .is_some_and(|status| status.code() == tonic::Code::Unimplemented);
+            if unimplemented {
+                tracing::info!(%id, "its vmm cannot be built ahead; it is taken and started at its carry-on");
+                Prepared::Not("its vmm cannot be built ahead".to_owned())
+            } else {
+                tracing::warn!(%id, "its vmm is not built ahead; it is taken and started at its carry-on: {error:#}");
+                Prepared::Failed(format!("its vmm is not built ahead: {error:#}"))
+            }
+        }
+    }
 }
 
 /// A moved machine's carry-on here: when this worker's view showed it moved
@@ -542,6 +642,8 @@ struct Expected {
     layers: BTreeSet<MemoryLayerName>,
     /// What carrying its connections here added, undone if it does not come.
     carried: Option<virtax_network::Carried>,
+    /// Whether the worker it moves from answers for the assets it sees.
+    shows: bool,
 }
 
 /// How many parts of a coming machine's last, but its first, are laid, for
@@ -701,6 +803,7 @@ struct Shared<C, P> {
     sent: Mutex<BTreeMap<PointId, Saved>>,
     guests: crate::services::Guests,
     library: Option<crate::services::library::Library>,
+    showing: crate::peers::Showing,
     vmm_telemetry: Option<virtax_program::telemetry::VmmForwarder>,
     telemetry_attached: Arc<Mutex<BTreeSet<PathBuf>>>,
     wake: tokio::sync::mpsc::UnboundedSender<()>,
@@ -1364,7 +1467,104 @@ async fn seen_now(running: Option<&Running>) -> anyhow::Result<Option<SeenFile>>
 }
 
 const NO_ASSETS: &str = "virtax.vmm.NoAssets";
+
 const OTHER_ASSETS: &str = "virtax.vmm.OtherAssets";
+
+static FETCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Removes what fetches of assets by an earlier run of this worker left in
+/// `cache` when it ended in the middle of one.
+fn sweep_fetching(cache: &Path) {
+    let directory = cache.join(virtax_vmm::assets::seen::SEEN);
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return;
+    };
+    let own = format!("{FETCHING_PREFIX}{}.", std::process::id());
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(FETCHING_PREFIX) && !name.starts_with(&own) {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {
+                    tracing::info!(file = %entry.path().display(), "what an earlier fetch of assets left is removed")
+                }
+                Err(error) => {
+                    tracing::warn!(file = %entry.path().display(), "what an earlier fetch of assets left cannot be removed: {error}")
+                }
+            }
+        }
+    }
+}
+
+/// The assets named `seen`, as the worker `peer` sends them, written into
+/// `making` with their holes kept, and then read back whole: only the very
+/// assets `name` says are taken. Says how many bytes of data came.
+async fn fetched_into(
+    peer: &mut crate::peers::Client,
+    seen: &str,
+    making: &Path,
+    name: &virtax_vmm::assets::SeenName,
+) -> anyhow::Result<u64> {
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let mut chunks = peer
+        .assets(crate::proto::AssetsRequest {
+            seen: seen.to_owned(),
+        })
+        .await
+        .map_err(|status| anyhow!("it does not send them: {}", status.message()))?
+        .into_inner();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o444)
+        .open(making)
+        .with_context(|| format!("cannot write {}", making.display()))?;
+    let mut size = None;
+    let mut bytes = 0;
+    while let Some(chunk) = chunks
+        .message()
+        .await
+        .map_err(|status| anyhow!("they stopped coming: {}", status.message()))?
+    {
+        if chunk.size > FETCHED_MOST {
+            bail!(
+                "they were said to be {} bytes, more than the {FETCHED_MOST} assets may be",
+                chunk.size
+            );
+        }
+        match size {
+            None => size = Some(chunk.size),
+            Some(said) if said != chunk.size => {
+                bail!("they were said to be {said} bytes, then {}", chunk.size)
+            }
+            Some(_) => {}
+        }
+        let end = chunk.at.checked_add(chunk.data.len() as u64);
+        if end.is_none_or(|end| end > chunk.size) {
+            bail!("a piece of them lies past their end");
+        }
+        file.write_all_at(&chunk.data, chunk.at)
+            .with_context(|| format!("cannot write {}", making.display()))?;
+        bytes += chunk.data.len() as u64;
+    }
+    let size = size.ok_or_else(|| anyhow!("nothing of them came"))?;
+    file.set_len(size)
+        .with_context(|| format!("cannot write {}", making.display()))?;
+    drop(file);
+    let (checking, wanted) = (making.to_path_buf(), name.clone());
+    tokio::task::spawn_blocking(move || virtax_vmm::assets::seen::opened_as(&checking, &wanted))
+        .await
+        .map_err(|error| anyhow!("they could not be read back: {error}"))?
+        .map_err(|error| {
+            anyhow!(
+                "the copy is not the assets it is named after: {:#}",
+                anyhow::Error::from(error)
+            )
+        })?;
+    Ok(bytes)
+}
 
 fn refused(what: &'static str) -> impl FnOnce(tonic::Status) -> anyhow::Error {
     move |status| anyhow!("the vmm refused to {what}: {}", status.message())
@@ -1471,6 +1671,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 sent: Mutex::default(),
                 guests: crate::services::Guests::default(),
                 library: None,
+                showing: crate::peers::Showing::default(),
                 vmm_telemetry: None,
                 telemetry_attached: Arc::new(Mutex::new(BTreeSet::new())),
                 gate: Arc::default(),
@@ -1571,6 +1772,13 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         self
     }
 
+    /// The assets this worker's moves show the workers they go to, as its
+    /// peers' server answers for them.
+    pub fn with_showing(mut self, showing: crate::peers::Showing) -> Self {
+        self.shared_mut().showing = showing;
+        self
+    }
+
     pub fn with_vmm_telemetry(
         mut self,
         vmm_telemetry: Option<virtax_program::telemetry::VmmForwarder>,
@@ -1624,6 +1832,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
 
     pub async fn work(mut self, stop: CancellationToken) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.shared.parts.paths.vmms)?;
+        sweep_fetching(&self.shared.parts.processes.assets());
         self.inventory().await?;
         if self.unanswered.is_empty() {
             runs::ready(&self.shared.runs);
@@ -3700,6 +3909,52 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .ok_or_else(|| anyhow!("the state of {point} was fetched and is gone"))
     }
 
+    /// Has the assets named `seen` kept here under that name, from the worker
+    /// `from` a machine that sees them moves from, when it says it answers
+    /// for them: taken only when they are the very assets the name says.
+    /// Says how many bytes of data came.
+    async fn fetch_assets(&self, from: &NodeName, shows: bool, seen: &str) -> anyhow::Result<u64> {
+        if !shows {
+            bail!("{from} does not say it answers for the assets of its machines");
+        }
+        let name: virtax_vmm::assets::SeenName = seen.parse()?;
+        let mut peer = self
+            .parts
+            .cluster
+            .peer(from)
+            .ok_or_else(|| anyhow!("no client reaches {from}"))?;
+        let cache = self.parts.processes.assets();
+        let directory = cache.join(virtax_vmm::assets::seen::SEEN);
+        std::fs::create_dir_all(&directory)
+            .with_context(|| format!("cannot keep assets in {}", directory.display()))?;
+        let making = directory.join(format!(
+            "{FETCHING_PREFIX}{}.{}",
+            std::process::id(),
+            FETCHED.fetch_add(1, Ordering::Relaxed)
+        ));
+        let fetched = tokio::time::timeout(
+            FETCHING_ASSETS,
+            fetched_into(&mut peer, seen, &making, &name),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow!(
+                "they did not come within {} s",
+                FETCHING_ASSETS.as_secs()
+            ))
+        });
+        let kept = virtax_vmm::assets::seen::kept(&cache, &name);
+        let placed = fetched.and_then(|bytes| {
+            std::fs::rename(&making, &kept)
+                .with_context(|| format!("cannot keep them as {}", kept.display()))?;
+            Ok(bytes)
+        });
+        if placed.is_err() {
+            let _ = std::fs::remove_file(&making);
+        }
+        placed
+    }
+
     /// Brings from the pool the assets `point`'s state was taken on, as a
     /// file on this worker.
     async fn fetch_seen(&self, point: &PointId) -> anyhow::Result<SeenFile> {
@@ -3898,12 +4153,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let laying::Laid { bytes, took: laid } = laying.done().await.inspect_err(|error| {
             tracing::warn!(%id, round, again, "a call of a round's pages ends with its pages not held: {error:#}");
         })?;
-        let prepared = self
+        let ahead = self
             .receiving
             .lock()
             .await
             .get(&id)
-            .is_some_and(|receiving| matches!(*receiving.prepared.borrow(), Some(Prepared::Ready)));
+            .map(|receiving| Arc::clone(&receiving.prepared));
+        let prepared =
+            ahead.is_some_and(|ahead| matches!(ahead.borrow().said, Some(Prepared::Ready)));
         tracing::info!(
             %id,
             round,
@@ -4082,12 +4339,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             self.sweep_left_over();
         }
         tracing::info!(%id, regions = made.len(), took_us = started.elapsed().as_micros(), "the regions for a coming machine's pages are made");
-        let (prepared, told) = tokio::sync::watch::channel(None);
+        let ahead = Arc::new(tokio::sync::watch::Sender::new(Ahead::default()));
         self.receiving.lock().await.insert(
             id.clone(),
             Receiving {
                 regions: made,
-                prepared: told,
+                prepared: Arc::clone(&ahead),
                 state: None,
                 over: BTreeSet::new(),
             },
@@ -4095,8 +4352,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let shared = Arc::clone(self);
         let id = id.clone();
         tokio::spawn(async move {
-            let done = shared.prepare(&id).await;
-            prepared.send_replace(Some(done));
+            shared.prepare(&id, &ahead).await;
         });
         Ok(())
     }
@@ -4105,8 +4361,66 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// runs now says it is built, once its memory is made here: all of it
     /// but its state. Without that told, or with a vmm that cannot, the
     /// machine is taken and started at its carry-on as before.
-    async fn prepare(&self, id: &MachineId) -> Prepared {
+    async fn prepare(&self, id: &MachineId, ahead: &tokio::sync::watch::Sender<Ahead>) {
         let started = Instant::now();
+        let building = match self.building(id) {
+            Ok(building) => building,
+            Err(not) => {
+                build_says(ahead, not);
+                return;
+            }
+        };
+        if !build_starts(ahead) {
+            return;
+        }
+        let built = self.build_ahead(&building).await;
+        let lacking = built.as_ref().err().and_then(|error| {
+            error.downcast_ref::<tonic::Status>().and_then(|status| {
+                virtax_program::failure_detail::<vmm::OtherAssets>(status, OTHER_ASSETS)
+            })
+        });
+        let Some(other) = lacking else {
+            build_says(ahead, prepared_by(id, started, built));
+            return;
+        };
+        build_says(
+            ahead,
+            Prepared::Not(format!(
+                "its vmm is not built ahead: the assets it sees, {}, are being brought from {}",
+                other.taken, building.from
+            )),
+        );
+        let fetching = Instant::now();
+        match self
+            .fetch_assets(&building.from, building.shows, &other.taken)
+            .await
+        {
+            Ok(bytes) => {
+                tracing::info!(%id, from = %building.from, assets = other.taken, bytes, took_us = fetching.elapsed().as_micros(), "the assets the machine sees came from the worker it moves from");
+            }
+            Err(why) => {
+                tracing::warn!(%id, from = %building.from, assets = other.taken, took_us = fetching.elapsed().as_micros(), "the assets the machine sees did not come from the worker it moves from: {why:#}");
+                build_says(
+                    ahead,
+                    Prepared::Not(format!(
+                        "its vmm is not built ahead: the assets it sees, {}, could not be brought from {}: {why:#}",
+                        other.taken, building.from
+                    )),
+                );
+                return;
+            }
+        }
+        if !build_starts(ahead) {
+            tracing::info!(%id, "the assets the machine sees came after its carry-on here was decided: its vmm is not built ahead");
+            return;
+        }
+        let built = self.build_ahead(&building).await;
+        build_says(ahead, prepared_by(id, started, built));
+    }
+
+    /// What the vmm kept for a coming machine is to be built ahead as, or
+    /// why it is not.
+    fn building(&self, id: &MachineId) -> Result<Building, Prepared> {
         let kept = lock(&self.expecting).get(id).map(|expected| {
             (
                 expected.built.clone(),
@@ -4116,53 +4430,52 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     .iter()
                     .map(|(tap, _)| tap.clone())
                     .collect::<Vec<_>>(),
+                expected.from.clone(),
+                expected.shows,
             )
         });
-        let (built, socket, taps) = match kept {
-            Some((Some(built), Some(socket), taps)) => (built, socket, taps),
-            Some((None, ..)) => {
-                return Prepared::Not(
-                    "the worker it moves from did not say how it is built".into(),
-                );
+        let (built, socket, taps, from, shows) = match kept {
+            Some((Some(built), Some(socket), taps, from, shows)) => {
+                (built, socket, taps, from, shows)
             }
-            Some((_, None, _)) | None => {
-                return Prepared::Not("no vmm is kept for it".into());
+            Some((None, ..)) => {
+                return Err(Prepared::Not(
+                    "the worker it moves from did not say how it is built".into(),
+                ));
+            }
+            Some((_, None, ..)) | None => {
+                return Err(Prepared::Not("no vmm is kept for it".into()));
             }
         };
         let Some(wanted) = self.parts.cluster.state().machines.get(id).cloned() else {
-            return Prepared::Not("the cluster does not know it".into());
+            return Err(Prepared::Not("the cluster does not know it".into()));
         };
         let (request, _) = self.handed(id, &wanted, taps, None);
-        let prepared = async {
-            let mut orders = crate::vmm::connect(&socket).await?;
-            orders
-                .prepare(vmm::PrepareRequest {
-                    machine: request.machine,
-                    fittings: request.fittings,
-                    built: Some(built),
-                })
-                .await
-                .map_err(anyhow::Error::from)
-        }
-        .await;
-        match prepared {
-            Ok(_) => {
-                tracing::info!(%id, took_us = started.elapsed().as_micros(), "the vmm kept for a coming machine is built ahead: only its state is lacking");
-                Prepared::Ready
-            }
-            Err(error) => {
-                let unimplemented = error
-                    .downcast_ref::<tonic::Status>()
-                    .is_some_and(|status| status.code() == tonic::Code::Unimplemented);
-                if unimplemented {
-                    tracing::info!(%id, "its vmm cannot be built ahead; it is taken and started at its carry-on");
-                    Prepared::Not("its vmm cannot be built ahead".to_owned())
-                } else {
-                    tracing::warn!(%id, "its vmm is not built ahead; it is taken and started at its carry-on: {error:#}");
-                    Prepared::Failed(format!("its vmm is not built ahead: {error:#}"))
-                }
-            }
-        }
+        Ok(Building {
+            socket,
+            request: vmm::PrepareRequest {
+                machine: request.machine,
+                fittings: request.fittings,
+                built: Some(built),
+            },
+            from,
+            shows,
+        })
+    }
+
+    async fn build_ahead(&self, building: &Building) -> anyhow::Result<()> {
+        tokio::time::timeout(BUILDING_AHEAD, async {
+            let mut orders = crate::vmm::connect(&building.socket).await?;
+            orders.prepare(building.request.clone()).await?;
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow!(
+                "it was not built ahead within {} s",
+                BUILDING_AHEAD.as_secs()
+            ))
+        })
     }
 
     /// Ends the vmm kept for a coming machine, which then is taken by
@@ -4186,7 +4499,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Ends the vmm kept for a coming machine unless it was left as it was,
     /// so that the regions made for its pages can be let go.
     async fn unprepare(&self, id: &MachineId, received: &Receiving) {
-        let untouched = matches!(&*received.prepared.borrow(), Some(Prepared::Not(_)));
+        let untouched = matches!(decide(&received.prepared), Prepared::Not(_));
         if !untouched {
             self.end_kept(id).await;
         }
@@ -4467,22 +4780,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         &self,
         id: &MachineId,
     ) -> Option<(Saved, Vec<HeldRegion>, Prepared, Mapped)> {
-        let mut told = {
+        let ahead = {
             let receiving = self.receiving.lock().await;
             let found = receiving.get(id)?;
             found.state.as_ref()?;
-            found.prepared.clone()
+            Arc::clone(&found.prepared)
         };
-        let prepared = match tokio::time::timeout(PREPARING, told.wait_for(Option::is_some)).await {
-            Ok(Ok(prepared)) => prepared
-                .clone()
-                .unwrap_or_else(|| Prepared::Not("its vmm was not built ahead".into())),
-            Ok(Err(_)) => Prepared::Not("its vmm was not built ahead".into()),
-            Err(_) => Prepared::Not(format!(
-                "its vmm is not built ahead within {} s",
-                PREPARING.as_secs()
-            )),
-        };
+        let mut first = ahead.subscribe();
+        let _ =
+            tokio::time::timeout(FIRST_WORD, first.wait_for(|ahead| ahead.said.is_some())).await;
+        let prepared = decide(&ahead);
         let machine = self.receive_lock(id);
         let receiving = machine.lock().await;
         let received = self.receiving.lock().await.remove(id);
@@ -4758,7 +5065,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 from,
                 built,
                 attempt,
-            } => self.expect(&machine, from, built, attempt).await,
+                shows,
+            } => self.expect(&machine, from, built, attempt, shows).await,
             Asked::Bring(coming) => self.bring_coming(coming).await,
             Asked::Forget {
                 machine,
@@ -4795,6 +5103,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         from: NodeName,
         built: Option<vmm::AsBuilt>,
         attempt: String,
+        shows: bool,
     ) -> anyhow::Result<()> {
         let state = self.parts.cluster.state();
         let machine = state
@@ -4884,6 +5193,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 vmm: Some(socket),
                 layers: BTreeSet::new(),
                 carried: None,
+                shows,
             },
         );
         if !under.is_empty() {
@@ -6967,12 +7277,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.drop_move_peer(id);
         self.progress(id, to, crate::progress::Step::Preparing);
         let built = self.as_built().await;
+        let _shows = self.shows(id, built.as_ref()).await;
         if let Some(mut peer) = self.parts.cluster.peer(to) {
             let since = Instant::now();
             let expected = loop {
                 let expected = tokio::time::timeout(
                     EXPECTING,
                     peer.expect(crate::proto::ExpectRequest {
+                        assets: true,
                         machine: id.0.clone(),
                         from: self.shared.node().0,
                         built: built.clone(),
