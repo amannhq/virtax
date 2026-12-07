@@ -20,6 +20,15 @@ one is kept in DIR/failures.json with its machine's id, the answer it got and th
 Figures: operations, operations_failed, machines_at_once, create_seconds_p50, create_seconds_p99,
 start_seconds_p99, wake_seconds_p99, and more (stop, hibernate, capture, fork, remove).
 
+A short run (NIGHTLY_SHORT=1, which nightly/run.py --short sets; its budget is the suite's short_budget, about ten
+minutes) does the same five parts, each planned as its share of the time left when it begins, and each at least
+once, so that one density round (the same NIGHTLY_STRESS_DENSITY a worker) and one fork, hibernate and mix round
+always happen. What it judges is what does not depend on its length: every operation succeeded (operations_failed,
+the suite's threshold of 0), every part ran, density reached (machines_at_once), and the medians. What depends on
+the length is listed in result.json's "not_judged", which the nightly's comparison does not judge against a whole
+run's: operations (a count), and each p99 figure taken from fewer than P99_SAMPLES (100) operations (it is then
+little more than the slowest one).
+
     stress --out DIR --budget SECONDS --run RUN
     stress --cleanup --run RUN
 NIGHTLY_IMAGE (docker.io/library/alpine:3.21), NIGHTLY_STRESS_MEMORY (512M).
@@ -49,6 +58,8 @@ WAIT = 300
 LOOP = ('trap "exit 0" TERM; [ -s /dev/shm/mark ] || head -c 8 /dev/urandom | od -An -tx1 | tr -d " \\n" > /dev/shm/mark; '
         'i=0; while :; do i=$((i + 1)); echo $i > /dev/shm/count; sleep 1; done')
 SHARES = [("churn", 0.20), ("density", 0.20), ("fork", 0.15), ("hibernate", 0.15), ("mix", 0.30)]
+SHORT = os.environ.get("NIGHTLY_SHORT") == "1"
+P99_SAMPLES = 100
 
 
 class Machine:
@@ -265,7 +276,9 @@ class Stress:
     # The parts.
     def churn(self, end):
         def one():
-            while time.monotonic() < end:
+            first = SHORT
+            while first or time.monotonic() < end:
+                first = False
                 machine = self.make("churn")
                 if not machine:
                     time.sleep(5)
@@ -312,7 +325,7 @@ class Stress:
         if not source:
             return 0
         rounds = 0
-        while time.monotonic() < end:
+        while (SHORT and rounds == 0) or time.monotonic() < end:
             rounds += 1
             taken = self.capture(source)
             if not taken:
@@ -330,7 +343,7 @@ class Stress:
         with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
             machines = [m for m in pool.map(lambda _: self.make("hibernate"), range(6)) if m]
         rounds = 0
-        while machines and time.monotonic() < end:
+        while machines and ((SHORT and rounds == 0) or time.monotonic() < end):
             rounds += 1
             with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
                 list(pool.map(self.hibernate_and_wake, machines))
@@ -356,7 +369,9 @@ class Stress:
 
         def one(n):
             rng = random.Random(SEED * 100 + n)
-            while time.monotonic() < end:
+            steps = 0
+            while (SHORT and steps < 3) or time.monotonic() < end:
+                steps += 1
                 with pool_lock:
                     size = len(idle)
                 choice = rng.choices(["make", "restart", "hibernate", "fork", "remove"], [3, 3, 3, 2, 2])[0]
@@ -429,8 +444,11 @@ def body(stage):
         at += work * share
         ends.append((part, at))
     rounds = {}
-    for part, end in ends:
-        if stage.left() < 60:
+    for number, (part, end) in enumerate(ends):
+        if SHORT:
+            portion = dict(SHARES)[part] / sum(later for _, later in SHARES[number:])
+            end = time.monotonic() + max(0.0, stage.left()) * portion
+        if stage.left() < 60 and not SHORT:
             stage.say(f"{part}: no time left for it")
             rounds[part] = 0
             continue
@@ -468,6 +486,13 @@ def body(stage):
                 f"{len(stress.failed)} of {stress.count} failed" + (
                     ": " + "; ".join(f"{f['operation']} {f['machine'] or ''} at {f['time']}: {f['answer'][:160]}"
                                      for f in stress.failed[:5]) if stress.failed else ""))
+    if SHORT:
+        counts = {"create_seconds_p99": "create", "start_seconds_p99": "start", "wake_seconds_p99": "wake",
+                  "stop_seconds_p99": "stop", "hibernate_seconds_p99": "hibernate", "capture_seconds_p99": "capture",
+                  "point_wait_seconds_p99": "point-wait", "fork_seconds_p99": "fork", "remove_seconds_p99": "remove",
+                  "disk_copy_seconds_p99": "disk-copy"}
+        not_judged = ["operations"] + [name for name, op in counts.items() if len(times.get(op, [])) < P99_SAMPLES]
+        stage.notes.append(f"A short run ({stage.budget} s): not judged against a whole run's: {', '.join(not_judged)}.")
     stage.check("every part ran", all(rounds.get(part) for part, _ in SHARES),
                 ", ".join(f"{part} {rounds.get(part)}" for part, _ in SHARES))
     wanted = DENSITY * len(nightly.WORKERS)
@@ -475,7 +500,7 @@ def body(stage):
     stage.notes.append(f"{stress.count} operations, {len(stress.failed)} failed, seed {SEED}; at most "
                        f"{stress.at_once} machines of the run at once; create p50 "
                        f"{nightly.percentile(times.get('create', []), 0.5) or 0:.1f} s.")
-    return {"seed": SEED, "parts": rounds}
+    return {"seed": SEED, "parts": rounds, **({"short": True, "not_judged": not_judged} if SHORT else {})}
 
 
 if __name__ == "__main__":
