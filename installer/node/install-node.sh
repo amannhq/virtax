@@ -145,17 +145,40 @@ print(struct.unpack("<5Q", buf)[4])' 2>/dev/null) || regions="?"
     printf 'taps\t%s\n' "$found"
 }
 
+# Ends the vmms left in the worker's unit, which on a drained worker are spare ones only: never while the worker
+# holds anything of a machine, whose vmm would be among them.
+end_spare_vmms() {
+    local holds
+    holds=$(worker_holds)
+    if holds_nothing "$holds"; then
+        systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service 2>/dev/null || true
+    else
+        say "the worker holds something of a machine, so no vmm is ended: $(tr '\n\t' '; ' <<<"$holds")"
+    fi
+}
+
+# Whether any virtax-vmm process is left on the host, read from /proc/*/comm alone (a process stuck in the kernel
+# makes ps and pgrep hang on its command line).
+vmms_left() {
+    local proc
+    for proc in /proc/[0-9]*; do
+        [ "$(cat "$proc/comm" 2>/dev/null)" = virtax-vmm ] && return 0
+    done
+    return 1
+}
+
 # What the host module holds that unloading it would destroy, as "put_away layers regions": its put-away pages, its
-# memory layers (a capture's or a hibernation's may not be in the pool yet) and its regions; "?" when it cannot say,
-# a module too old to answer included. Nothing ("0 0 0") when it is not loaded.
+# memory layers (a capture's or a hibernation's may not be in the pool yet) and its regions. Nothing ("0 0 0") when
+# it is not loaded; "?" when a loaded module cannot say, a module too old to answer or one without its device
+# included.
 module_holds() {
+    if ! grep -q '^virtax_host ' /proc/modules; then
+        echo "0 0 0"
+        return 0
+    fi
     python3 -c '
 import fcntl, os, struct
-try:
-    fd = os.open("/dev/virtax-control", os.O_RDWR)
-except FileNotFoundError:
-    print("0 0 0")
-    raise SystemExit
+fd = os.open("/dev/virtax-control", os.O_RDWR)
 buf = bytearray(40)
 fcntl.ioctl(fd, (3 << 30) | (40 << 16) | (ord("x") << 8) | 12, buf, True)
 in_memory, put_away, room, layers, regions = struct.unpack("<5Q", buf)
@@ -183,7 +206,103 @@ holds_nothing() {
 }
 
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+
+# A swap of the host module under way: armed from the stop of the worker's programs until they are installed again.
+swap_armed=0
+swap_dest=""
+swap_before=""
+swap_new_loaded=0
+# The worker's programs are stopped, for the swap or to reload kvm: from the stop until the service section has started
+# them again.
+programs_down=0
+
+# The worker's programs and units, as a swap keeps them to put them back.
+worker_program_files() {
+    printf '%s\n' /usr/local/bin/virtax-worker /usr/local/bin/virtax-vmm \
+        /etc/systemd/system/virtax-storage.service /etc/systemd/system/virtax-worker.service
+}
+
+# Keeps the worker's programs and units as they are before a swap, in $scratch/before.
+keep_worker_programs() {
+    local file
+    mkdir -p "$scratch/before"
+    while read -r file; do
+        if [ -f "$file" ]; then
+            cp -p "$file" "$scratch/before/$(basename "$file")"
+        fi
+    done < <(worker_program_files)
+}
+
+# Puts back each of the worker's programs and units that a swap kept and that has changed since.
+put_back_worker_programs() {
+    local file kept
+    while read -r file; do
+        kept="$scratch/before/$(basename "$file")"
+        if [ -f "$kept" ] && ! cmp -s "$kept" "$file"; then
+            cp -p "$kept" "$file.before" && mv -f "$file.before" "$file"
+            case "$file" in
+            *.service) daemon_reload=1 ;;
+            esac
+        fi
+    done < <(worker_program_files)
+}
+
+# When the run ends with a swap armed, whatever failed: the worker's programs and units before and the module before
+# are installed and loaded again (the new module, if loaded, unloaded first: nothing can hold anything in it with the
+# programs stopped), so that the node is as it was. When it ends with the programs stopped after the swap finished, or
+# stopped to reload kvm, they are started again. Each step is tried on its own; none stops the others, and what
+# happened is said.
+swap_put_back() {
+    [ "$swap_armed" -eq 1 ] || [ "$programs_down" -eq 1 ] || return 0
+    set +e
+    local said=()
+    if [ "$swap_armed" -eq 1 ]; then
+        put_back_worker_programs
+        if grep -q '^virtax_host ' /proc/modules && [ "$swap_new_loaded" -eq 1 ]; then
+            /sbin/rmmod virtax_host || said+=("the new host module could not be unloaded and stays loaded")
+        fi
+        if ! grep -q '^virtax_host ' /proc/modules; then
+            if [ -n "$swap_before" ]; then
+                install -m 0644 "$swap_before" "$swap_dest"
+            else
+                rm -f "$swap_dest"
+            fi
+            /sbin/depmod -a "$(uname -r)"
+            if /sbin/modprobe virtax_host; then
+                said+=("the host module before is loaded again")
+            else
+                said+=("the host module before did not load again")
+            fi
+        elif [ "$swap_new_loaded" -eq 0 ]; then
+            said+=("the host module before is still loaded")
+        fi
+    elif [ "$swap_new_loaded" -eq 1 ]; then
+        said+=("the new host module stays")
+    fi
+    [ "$daemon_reload" -eq 0 ] || systemctl daemon-reload
+    if systemctl start virtax-storage.service virtax-worker.service; then
+        said+=("the worker's programs are started again")
+    else
+        said+=("the worker's programs did not start again")
+    fi
+    local message=${said[0]} part
+    for part in "${said[@]:1}"; do
+        message+="; $part"
+    done
+    if [ "$swap_armed" -eq 1 ]; then
+        echo "the host module's swap did not finish: $message" >&2
+    elif [ "$swap_new_loaded" -eq 1 ]; then
+        echo "the run stopped after the host module was swapped: $message" >&2
+    else
+        echo "the run stopped with the worker's programs stopped: $message" >&2
+    fi
+}
+
+on_exit() {
+    swap_put_back
+    rm -rf "$scratch"
+}
+trap on_exit EXIT
 
 ensure_packages() {
     local packages=(ca-certificates curl)
@@ -307,11 +426,12 @@ install_server_bundle() {
         if module_swap_refused "$module"; then
             exit 1
         fi
+        install_host_module "$module"
         install_binary "$unpack/bin/virtax-worker" virtax-worker
         install_binary "$unpack/bin/virtax-vmm" virtax-vmm
         install_unit "$unpack/systemd/virtax-storage.service" virtax-storage.service
         install_unit "$unpack/systemd/virtax-worker.service" virtax-worker.service
-        install_host_module "$module"
+        swap_armed=0
         ;;
     ingress)
         install_binary "$unpack/bin/virtax-ingress" virtax-ingress
@@ -386,28 +506,52 @@ install_host_module() {
 
     dest="/lib/modules/$running/extra/virtax_host.ko"
     mkdir -p "$(dirname "$dest")"
-
-    local changed=1
-    if [ -f "$dest" ] && cmp -s "$module" "$dest"; then
-        changed=0
-    fi
-
-    if [ "$changed" -eq 1 ]; then
-        if grep -q '^virtax_host ' /proc/modules; then
-            say "stopping worker services to replace virtax_host.ko"
-            systemctl stop virtax-worker.service virtax-storage.service 2>/dev/null || true
-            /sbin/rmmod virtax_host
-        fi
-        install -m 0644 "$module" "$dest"
-        /sbin/depmod -a "$running"
-        restart_storage=1
-        restart_worker=1
-    fi
-
     printf 'virtax_host\n' >/etc/modules-load.d/virtax.conf
-    if ! grep -q '^virtax_host ' /proc/modules; then
-        /sbin/modprobe virtax_host
+
+    if [ -f "$dest" ] && cmp -s "$module" "$dest"; then
+        if ! grep -q '^virtax_host ' /proc/modules; then
+            /sbin/modprobe virtax_host
+        fi
+        return 0
     fi
+
+    # The swap comes before any of the worker's programs is installed, and from the stop on whatever fails leaves the
+    # node running (swap_put_back).
+    if grep -q '^virtax_host ' /proc/modules; then
+        swap_dest=$dest
+        if [ -f "$dest" ]; then
+            swap_before="$scratch/virtax_host.ko.before"
+            cp -p "$dest" "$swap_before"
+        fi
+        say "stopping worker services to replace virtax_host.ko"
+        keep_worker_programs
+        swap_armed=1
+        programs_down=1
+        systemctl stop virtax-worker.service virtax-storage.service 2>/dev/null || true
+        end_spare_vmms
+        for _ in $(seq 50); do
+            vmms_left || break
+            sleep 0.2
+        done
+        # Asked again with the worker's programs stopped, when nothing can give the module anything more: an undrain
+        # during the install included.
+        if module_swap_refused "$module"; then
+            exit 1
+        fi
+        if ! /sbin/rmmod virtax_host; then
+            echo "the host module could not be unloaded to be replaced" >&2
+            exit 1
+        fi
+    fi
+    install -m 0644 "$module" "$dest"
+    /sbin/depmod -a "$running"
+    if ! /sbin/modprobe virtax_host; then
+        echo "the new host module does not load" >&2
+        exit 1
+    fi
+    swap_new_loaded=1
+    restart_storage=1
+    restart_worker=1
 }
 
 install_guest_bundle() {
@@ -472,6 +616,7 @@ ensure_amd_avic() {
 
     if systemctl is-active --quiet virtax-worker.service 2>/dev/null; then
         say "stopping virtax-worker to reload kvm_amd with avic=1"
+        programs_down=1
         systemctl stop virtax-worker.service
         restart_worker=1
     fi
@@ -560,6 +705,7 @@ ensure_intel_apicv() {
 
     if systemctl is-active --quiet virtax-worker.service 2>/dev/null; then
         say "stopping virtax-worker to reload kvm_intel with APICv/IPIv enabled"
+        programs_down=1
         systemctl stop virtax-worker.service
         restart_worker=1
     fi
@@ -643,18 +789,6 @@ if [ "$daemon_reload" -eq 1 ]; then
     systemctl daemon-reload
 fi
 
-# Ends the vmms left in the worker's unit, which on a drained worker are spare ones only: never while the worker
-# holds anything of a machine, whose vmm would be among them.
-end_spare_vmms() {
-    local holds
-    holds=$(worker_holds)
-    if holds_nothing "$holds"; then
-        systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service 2>/dev/null || true
-    else
-        say "the worker holds something of a machine, so no vmm is ended: $(tr '\n\t' '; ' <<<"$holds")"
-    fi
-}
-
 ensure_service() {
     local unit=$1 should_restart=$2
     systemctl enable "$unit" >/dev/null
@@ -703,6 +837,7 @@ worker)
             ensure_service virtax-worker.service "$restart_worker"
         fi
     fi
+    programs_down=0
     ;;
 ingress)
     ensure_service virtax-ingress.service "$restart_ingress"
