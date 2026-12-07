@@ -137,6 +137,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             Ok(Outcome::InUse) => Removal::StillMapped,
             Ok(Outcome::Done) => {
                 tracing::info!(%id, region = %left.region, own = %left.own, bytes = ?bytes, "a region left over from an earlier attempt's pages is removed");
+                self.give_up_layers_with(
+                    &std::iter::once(left.region.clone()).collect(),
+                    &std::iter::once(left.own.clone()).collect(),
+                );
                 Removal::Removed
             }
             Ok(Outcome::Missing) => {
