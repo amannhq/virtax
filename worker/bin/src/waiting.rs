@@ -38,6 +38,9 @@ pub enum Source {
     /// The machine moved and the worker it moved to has not run it yet: this
     /// worker keeps it held still, with all of it, until it does.
     Moved,
+    /// A disk of a machine that never ran here waits to be let go until the
+    /// storage server says, on its new link, whether it holds such a disk.
+    LinkWord,
 }
 
 const BETWEEN: &str = "; ";

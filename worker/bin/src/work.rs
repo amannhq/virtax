@@ -368,6 +368,18 @@ impl HeldRegion {
     }
 }
 
+/// How a volume is let go here.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LettingGo {
+    /// By this order to the storage server.
+    By(Order),
+    /// Not again: given up so already, or being given up.
+    Already,
+    /// Not yet: a disk of a machine that never ran here, beside a storage
+    /// server that has not said on its new link whether it holds one.
+    AwaitsWord,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldMachine {
     pub regions: Vec<HeldRegion>,
@@ -1140,7 +1152,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// build before, which holds nothing until resumed and lets a volume go
     /// by a Drop as before. None for one given up so already and not warm here
     /// since: ordering it let go again could open it here and freeze it.
-    fn letting_go(&self, volume: &VolumeName) -> Option<Order> {
+    fn letting_go(&self, volume: &VolumeName) -> LettingGo {
         let (held, given_up, refused, server_holds) = self.parts.link.heard.read(|heard| {
             (
                 heard.held.contains(volume),
@@ -1150,10 +1162,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             )
         });
         if given_up {
-            return None;
+            return LettingGo::Already;
         }
         if refused {
-            return Some(Order::Drop(volume.clone()));
+            return LettingGo::By(Order::Drop(volume.clone()));
         }
         let arriving = !held && {
             let arriving = lock(&self.arriving).clone();
@@ -1165,13 +1177,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         match (held, arriving, server_holds) {
             (true, _, _) | (false, true, Some(true)) => {
                 tracing::info!(%volume, held, arriving, "a disk of a machine that did not run here is given up as it was taken");
-                Some(Order::GiveUp(volume.clone()))
+                LettingGo::By(Order::GiveUp(volume.clone()))
             }
-            (false, true, None) => {
-                tracing::info!(%volume, "a disk of a machine that did not run here waits for the storage server to say whether it holds it");
-                None
+            (false, true, None) => LettingGo::AwaitsWord,
+            (false, true, Some(false)) | (false, false, _) => {
+                LettingGo::By(Order::Drop(volume.clone()))
             }
-            (false, true, Some(false)) | (false, false, _) => Some(Order::Drop(volume.clone())),
         }
     }
 
@@ -2842,7 +2853,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .read(|heard| idle_volumes(&heard.warm, &heard.dropped, &used));
         for volume in idle {
             tracing::info!(%volume, "no machine here uses this warm volume; it is dropped");
-            if let Some(order) = self.shared.letting_go(&volume) {
+            if let LettingGo::By(order) = self.shared.letting_go(&volume) {
                 self.shared.parts.link.order(order);
             }
         }
@@ -3437,13 +3448,24 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// Orders the storage server to let `volumes` go and waits until it
     /// has: each one's live layer frozen, whole in the pool and given up.
-    async fn drop_volumes(&self, volumes: &[VolumeName]) -> anyhow::Result<()> {
-        if self
-            .parts
-            .link
-            .heard
-            .read(|heard| heard.server_holds.is_none())
-        {
+    async fn drop_volumes(&self, id: &MachineId, volumes: &[VolumeName]) -> anyhow::Result<()> {
+        let mut awaiting = Vec::new();
+        for volume in volumes {
+            match self.letting_go(volume) {
+                LettingGo::By(order) => self.parts.link.order(order),
+                LettingGo::AwaitsWord => awaiting.push(volume.clone()),
+                LettingGo::Already => {}
+            }
+        }
+        if !awaiting.is_empty() {
+            tracing::info!(%id, disks = ?awaiting, "disks of a machine that never ran here wait for the storage server to say, on its new link, whether it holds a volume until it is resumed");
+            waiting::says(
+                id,
+                waiting::Source::LinkWord,
+                String::from(
+                    "its disks wait for the storage server to say, on its new link, whether it holds a disk until it is resumed",
+                ),
+            );
             let said = self
                 .until_heard(
                     SERVER_SAYS,
@@ -3453,14 +3475,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 )
                 .await;
             if said.is_err() {
+                self.parts.link.order(Order::Local);
                 bail!(
-                    "its disks are not let go yet: the storage server has not said, on its new link, whether it holds a volume until it is resumed, and a disk of a machine that never ran here is let go only once it has"
+                    "its disks are not let go yet: the storage server has not said, on its new link, whether it holds a volume until it is resumed (asked again), and a disk of a machine that never ran here is let go only once it has"
                 );
             }
-        }
-        for volume in volumes {
-            if let Some(order) = self.letting_go(volume) {
-                self.parts.link.order(order);
+            waiting::over(id, waiting::Source::LinkWord);
+            for volume in &awaiting {
+                if let LettingGo::By(order) = self.letting_go(volume) {
+                    self.parts.link.order(order);
+                }
             }
         }
         self.until_heard(
@@ -3482,7 +3506,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .iter()
             .map(|disk| disk.volume.clone())
             .collect();
-        self.drop_volumes(&volumes)
+        self.drop_volumes(id, &volumes)
             .await
             .context("the machine's disks are not let go yet")?;
         if let Some(entry) = lock(&self.held).0.get_mut(id) {
@@ -7072,7 +7096,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .iter()
             .map(|disk| disk.volume.clone())
             .collect();
-        self.drop_volumes(&volumes)
+        self.drop_volumes(id, &volumes)
             .await
             .context("the machine's disks are not let go in time; the move is called off")?;
         let dropped = still.elapsed();
@@ -7796,7 +7820,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 }
             }
             Leaving::Leaves => {
-                self.drop_volumes(&held.volumes).await?;
+                self.drop_volumes(id, &held.volumes).await?;
                 lock(&self.held).0.remove(id);
             }
         }

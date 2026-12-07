@@ -1136,8 +1136,7 @@ impl Engine {
 
     pub fn drop_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
         if self.disk(volume).is_none() && self.is_followed(volume) {
-            tracing::info!(%volume, "a volume this worker only follows is let go as it is: it is not opened here, and nothing of it is frozen here");
-            self.unfollow(volume);
+            tracing::info!(%volume, "a volume this worker only follows is let go as it is: it is not opened here and nothing of it is frozen here; its follow is left to the worker");
             self.shared.tell(Told::Dropped(volume.clone()));
             return Ok(());
         }
