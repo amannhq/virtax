@@ -20,7 +20,7 @@ use virtax_init_proto::init::{
 };
 use virtax_init_proto::init::{CallRequest, Hook, ToldAnswer, ToldRequest};
 
-use crate::children::Children;
+use crate::children::{Children, KILLED};
 use crate::disks::{self, Devices};
 use crate::environment;
 use crate::files;
@@ -34,6 +34,13 @@ use crate::users::{self, User};
 
 const AGAIN: Duration = Duration::from_secs(1);
 const FIT: Duration = Duration::from_secs(2);
+const HANDING: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ran {
+    Now,
+    Before,
+}
 
 struct Running {
     pid: i32,
@@ -51,6 +58,7 @@ struct State {
     stopping: bool,
     runs: u32,
     command: Option<Running>,
+    unanswered: Option<Ending>,
 }
 
 struct Changed {
@@ -118,6 +126,39 @@ pub struct Machine {
     children: Arc<Children>,
     ends: watch::Sender<u32>,
     waiting: Arc<Waiting>,
+}
+
+fn policy(state: &State) -> WhenItEnds {
+    state
+        .begun
+        .as_ref()
+        .and_then(|begun| begun.run.as_ref())
+        .and_then(|run| WhenItEnds::try_from(run.when_it_ends).ok())
+        .unwrap_or(WhenItEnds::Stop)
+}
+
+fn strangers(known: &[i32]) -> Vec<i32> {
+    let parent = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| !known.contains(pid))
+        .filter(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let (_, after) = stat.rsplit_once(')')?;
+                    let mut fields = after.split_whitespace();
+                    let living = fields.next()? != "Z";
+                    let child = fields.next()?.parse::<i32>().ok()? == parent;
+                    Some(living && child)
+                })
+                .unwrap_or(false)
+        })
+        .collect()
 }
 
 fn internal(why: impl std::fmt::Display) -> Status {
@@ -283,16 +324,25 @@ fn write_file(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<(
 
 impl Machine {
     pub fn resume(handoff: Handoff) -> Arc<Self> {
-        let children = Children::start();
+        let children = Children::start(
+            handoff
+                .command
+                .iter()
+                .map(|command| (command.pid, command.ended))
+                .chain(
+                    handoff
+                        .services
+                        .iter()
+                        .filter_map(|service| Some((service.pid?, service.ended))),
+                ),
+        );
         let command = handoff.command.and_then(|command| {
-            let running = Running {
+            Some(Running {
                 pid: command.pid,
                 pidfd: adopt(command.pidfd)?,
                 output: adopt(command.output)?,
                 errors: adopt(command.errors)?,
-            };
-            children.adopt(running.pid, command.ended);
-            Some(running)
+            })
         });
         let machine = Arc::new(Self {
             state: Mutex::new(State {
@@ -303,6 +353,7 @@ impl Machine {
                 stopping: handoff.stopping,
                 runs: handoff.runs,
                 command: None,
+                unanswered: None,
             }),
             services: Services::new(
                 Path::new(services::FILES),
@@ -318,9 +369,33 @@ impl Machine {
         if let Some(begun) = machine.state().begun.as_ref() {
             machine.services.resume(&handoff.services, &begun.machine);
         }
-        if let Some(running) = command {
-            machine.watch(running);
+        match (command, handoff.unanswered) {
+            (Some(running), _) => machine.watch(running, Ran::Before),
+            (None, Some(status)) => {
+                let answering = Arc::clone(&machine);
+                tokio::spawn(async move {
+                    answering.ended(Ending::of(status)).await;
+                });
+            }
+            (None, None) => machine.unfinished(
+                &handoff
+                    .services
+                    .iter()
+                    .filter_map(|service| service.pid)
+                    .collect::<Vec<_>>(),
+            ),
         }
+        machine
+    }
+
+    #[cfg(test)]
+    fn booted(handoff: Handoff) -> Arc<Self> {
+        let begun = handoff.begun.clone();
+        let machine = Self::resume(Handoff {
+            begun: None,
+            ..handoff
+        });
+        machine.state().begun = begun;
         machine
     }
 
@@ -333,10 +408,23 @@ impl Machine {
     }
 
     pub async fn hand_off(&self) -> Handoff {
+        let until = tokio::time::Instant::now() + HANDING;
+        let _serial = match tokio::time::timeout_at(until, self.serial.lock()).await {
+            Ok(serial) => Some(serial),
+            Err(_) => {
+                tracing::warn!(
+                    "the machine stayed busy for {}s; init hands off without waiting for it",
+                    HANDING.as_secs()
+                );
+                None
+            }
+        };
+        let seen = self.children.hand_off();
+        let ended = |pid: i32| seen.get(&pid).copied().flatten();
         let mut state = self.state();
         let command = state.command.take().map(|running| handoff::Command {
             pid: running.pid,
-            ended: self.children.ended(running.pid),
+            ended: ended(running.pid),
             pidfd: running.pidfd.into_raw_fd(),
             output: running.output.into_raw_fd(),
             errors: running.errors.into_raw_fd(),
@@ -349,7 +437,8 @@ impl Machine {
             mounted: state.mounted.clone(),
             stopping: state.stopping,
             runs: state.runs,
-            services: self.services.hand_off(),
+            unanswered: state.unanswered.map(Ending::status),
+            services: self.services.hand_off(ended),
         }
     }
 
@@ -473,21 +562,35 @@ impl Machine {
             .unwrap_or_default()
     }
 
-    fn watch(self: &Arc<Self>, running: Running) {
+    fn watch(self: &Arc<Self>, running: Running, ran: Ran) {
         let pid = running.pid;
-        for (stream, read) in [
-            (Stream::Output, &running.output),
-            (Stream::Errors, &running.errors),
-        ] {
-            match read
-                .try_clone()
-                .and_then(|read| log::pump(Arc::clone(&self.log), stream, read))
-            {
+        let reads = [
+            (Stream::Output, running.output.try_clone()),
+            (Stream::Errors, running.errors.try_clone()),
+        ];
+        {
+            let mut state = self.state();
+            if ran == Ran::Now {
+                if self.children.handed() {
+                    // SAFETY: kill takes plain numbers; init no longer reaps, so the pid is still the command's.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    tracing::warn!(
+                        pid,
+                        "the command started as init handed off and is ended; the next library starts it"
+                    );
+                    return;
+                }
+                state.runs += 1;
+                state.unanswered = None;
+            }
+            state.command = Some(running);
+        }
+        for (stream, read) in reads {
+            match read.and_then(|read| log::pump(Arc::clone(&self.log), stream, read)) {
                 Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "cannot read what the command writes"),
             }
         }
-        self.state().command = Some(running);
         let machine = Arc::clone(self);
         tokio::spawn(async move {
             let status = machine.children.wait(pid).await;
@@ -575,6 +678,14 @@ impl Machine {
     }
 
     fn cannot_start(self: &Arc<Self>) {
+        {
+            let mut state = self.state();
+            if self.children.handed() {
+                return;
+            }
+            state.runs += 1;
+            state.unanswered = Some(Ending::Code(127));
+        }
         let machine = Arc::clone(self);
         tokio::spawn(async move {
             machine.ended(Ending::Code(127)).await;
@@ -582,10 +693,13 @@ impl Machine {
     }
 
     async fn run(self: &Arc<Self>) {
-        let Some(begun) = self.state().begun.clone() else {
+        let begun = {
+            let state = self.state();
+            state.begun.clone().filter(|_| !self.children.handed())
+        };
+        let Some(begun) = begun else {
             return;
         };
-        self.state().runs += 1;
         match crate::locale::ensure(Path::new("/")) {
             Ok(crate::locale::Wrote::Nothing) => {}
             Ok(wrote) => tracing::info!(?wrote, "the image is given the locale C.UTF-8"),
@@ -596,7 +710,10 @@ impl Machine {
             .await
             .unwrap_or_else(|error| Err(io::Error::other(error)));
         match started {
-            Ok(running) => self.watch(running),
+            Ok(running) => self.watch(running, Ran::Now),
+            Err(_) if self.children.handed() => {
+                tracing::info!("the start is left to the next library");
+            }
             Err(error) => {
                 self.log.write(
                     Stream::Errors,
@@ -645,17 +762,78 @@ impl Machine {
         })
     }
 
+    fn unfinished(self: &Arc<Self>, known: &[i32]) {
+        let (runs, policy) = {
+            let state = self.state();
+            if state.begun.is_none() || state.stopping {
+                return;
+            }
+            (state.runs, policy(&state))
+        };
+        let first = runs == 0;
+        if !first && policy == WhenItEnds::RestartOnFailure {
+            tracing::warn!(
+                "the previous library handed over a command that had ended without saying how; whether it failed cannot be told, so it is not started again"
+            );
+            return;
+        }
+        let strangers = strangers(known);
+        if !strangers.is_empty() {
+            let said = match first {
+                true => format!(
+                    "the previous library handed over a machine whose first run had not finished, and init has children it was not told of (pids {strangers:?}): the command may still be starting, so it is not started"
+                ),
+                false => format!(
+                    "the previous library handed over a command that had ended without saying how, and init has children it was not told of (pids {strangers:?}): the command may still be starting, so it is neither started again nor is the machine stopped"
+                ),
+            };
+            tracing::warn!("{said}");
+            self.log.write(Stream::Errors, said.as_bytes());
+            return;
+        }
+        let machine = Arc::clone(self);
+        match first {
+            true => {
+                tracing::info!(
+                    "the previous library handed over a machine whose first run had not finished"
+                );
+                tokio::spawn(async move {
+                    let _serial = machine.serial.lock().await;
+                    let still = {
+                        let state = machine.state();
+                        state.begun.is_some()
+                            && !state.stopping
+                            && !machine.children.handed()
+                            && state.runs == 0
+                            && state.command.is_none()
+                    };
+                    if still {
+                        machine.run().await;
+                    }
+                });
+            }
+            false => {
+                tracing::info!(
+                    ?policy,
+                    "the previous library handed over a command that had ended without saying how"
+                );
+                tokio::spawn(async move {
+                    machine.ended(Ending::Code(0)).await;
+                });
+            }
+        }
+    }
+
     async fn ended(self: &Arc<Self>, ending: Ending) {
         let policy = {
             let mut state = self.state();
             state.command = None;
-            let policy = state
-                .begun
-                .as_ref()
-                .and_then(|begun| begun.run.as_ref())
-                .and_then(|run| WhenItEnds::try_from(run.when_it_ends).ok())
-                .unwrap_or(WhenItEnds::Stop);
-            (!state.stopping).then_some(policy)
+            let policy = policy(&state);
+            let policy = (!state.stopping).then_some(policy);
+            if policy.is_some() {
+                state.unanswered = Some(ending);
+            }
+            policy
         };
         self.ends.send_modify(|ends| *ends += 1);
         tracing::info!(?ending, "the command ended");
@@ -672,20 +850,38 @@ impl Machine {
             Ok(()) => {
                 tokio::time::sleep(AGAIN).await;
                 let _serial = self.serial.lock().await;
-                if !self.state().stopping {
+                let again = {
+                    let state = self.state();
+                    !state.stopping && !self.children.handed()
+                };
+                if again {
                     Box::pin(self.run()).await;
                 }
             }
             Err(off) => {
+                let _serial = self.serial.lock().await;
+                {
+                    let state = self.state();
+                    if state.stopping || self.children.handed() {
+                        return;
+                    }
+                }
                 tracing::info!(?off, "the machine goes off");
-                self.release().await;
+                let _ = self.release().await;
                 disks::turn(off);
             }
         }
     }
 
-    async fn release(&self) {
-        self.services.stop().await;
+    async fn release(&self) -> bool {
+        let left = self.services.stop().await;
+        for service in &left {
+            let said = format!(
+                "the guest service {service} did not end within {}s of SIGKILL; the disks are let go without it",
+                KILLED.as_secs()
+            );
+            self.log.write(Stream::Errors, said.as_bytes());
+        }
         let mounted: Vec<Mount> = {
             let mut state = self.state();
             state.stopping = true;
@@ -707,6 +903,7 @@ impl Machine {
         if let Err(error) = released {
             tracing::error!(%error, "cannot let go of the disks");
         }
+        left.is_empty()
     }
 
     async fn stop(&self, grace: f64) -> StopAnswer {
@@ -721,6 +918,7 @@ impl Machine {
                 .unwrap_or(StopSignal::TERM);
             (state.command.as_ref().map(|running| running.pid), signal)
         };
+        let mut whole = true;
         if let Some(pid) = pid {
             let mut ends = self.ends.subscribe();
             let gone = |machine: &Self| machine.state().command.is_none();
@@ -738,15 +936,27 @@ impl Machine {
             .await;
             if waited.is_err() {
                 let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
-                while !gone(self) {
-                    if ends.changed().await.is_err() {
-                        break;
+                let killed = tokio::time::timeout(KILLED, async {
+                    while !gone(self) {
+                        if ends.changed().await.is_err() {
+                            return;
+                        }
                     }
+                })
+                .await;
+                if killed.is_err() {
+                    let said = format!(
+                        "the command (pid {pid}) did not end within {}s of SIGKILL; the disks are let go without it",
+                        KILLED.as_secs()
+                    );
+                    tracing::warn!("{said}");
+                    self.log.write(Stream::Errors, said.as_bytes());
+                    whole = false;
                 }
             }
         }
-        self.release().await;
-        StopAnswer { stopped: true }
+        whole &= self.release().await;
+        StopAnswer { stopped: whole }
     }
 
     fn logs(&self, request: &LogsRequest) -> BoxStream<Line> {
@@ -914,3 +1124,6 @@ mod writing {
         assert_eq!(written.mode() & 0o777, 0o644);
     }
 }
+
+#[cfg(test)]
+mod handed;

@@ -57,6 +57,13 @@ impl Ending {
         }
     }
 
+    pub fn status(self) -> i32 {
+        match self {
+            Self::Code(code) => (code & 0xff) << 8,
+            Self::Signal(signal) => signal & 0x7f,
+        }
+    }
+
     pub fn failed(self) -> bool {
         self != Self::Code(0)
     }
@@ -429,5 +436,18 @@ mod tests {
         assert_eq!(Ending::Signal(libc::SIGTERM).asked(), None);
         assert_eq!(Ending::Code(libc::SIGHUP).asked(), None);
         assert_eq!(Ending::Code(0).asked(), None);
+    }
+
+    #[test]
+    fn an_ending_reads_back_from_its_status() {
+        for ending in [
+            Ending::Code(0),
+            Ending::Code(3),
+            Ending::Code(127),
+            Ending::Signal(libc::SIGKILL),
+            Ending::Signal(libc::SIGHUP),
+        ] {
+            assert_eq!(Ending::of(ending.status()), ending);
+        }
     }
 }
