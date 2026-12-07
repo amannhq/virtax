@@ -314,6 +314,7 @@ pub struct Hearing {
     unanswered: Mutex<Vec<Order>>,
     last_heard: Mutex<Instant>,
     disk: Mutex<Option<Disk>>,
+    left: Mutex<BTreeMap<VolumeName, crate::state::LiveLeft>>,
 }
 
 /// The worker's own disk for local data, as the storage server last told it.
@@ -333,6 +334,7 @@ impl Default for Hearing {
             unanswered: Mutex::default(),
             last_heard: Mutex::new(Instant::now()),
             disk: Mutex::new(None),
+            left: Mutex::default(),
         }
     }
 }
@@ -393,6 +395,53 @@ impl Order {
 }
 
 impl Hearing {
+    /// Where this worker let each of its disks go at a switch whose machine
+    /// it still holds: told to the storage server for a disk the cluster no
+    /// longer says it of, so that it opens none from a pool short of it.
+    pub fn keep_left(&self, left: BTreeMap<VolumeName, crate::state::LiveLeft>) {
+        *self
+            .left
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = left;
+    }
+
+    /// `answered` with this worker's own release point for a volume whose
+    /// record says none, when it is of the volume's live layer.
+    fn with_own_left(&self, mut answered: wire::Answered) -> wire::Answered {
+        let Some(wire::answered::To::Volume(wire::VolumeAnswer {
+            volume: Some(volume),
+            ..
+        })) = &mut answered.to
+        else {
+            return answered;
+        };
+        if volume.left.is_some() {
+            return answered;
+        }
+        let own = self
+            .left
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&VolumeName::from(volume.name.as_str()))
+            .cloned();
+        let live = volume
+            .chain
+            .iter()
+            .find(|layer| layer.is == i32::from(wire::layer::Is::Live))
+            .map(|layer| layer.layer.as_str());
+        if let Some(own) = own
+            && live == Some(own.layer.0.as_str())
+        {
+            tracing::info!(volume = volume.name, layer = %own.layer, end = own.end, sequence = own.sequence, "a volume this worker let go at a switch, and has again, is answered with where it let it go");
+            volume.left = Some(wire::LiveLeft {
+                layer: own.layer.0,
+                end: own.end,
+                sequence: own.sequence,
+            });
+        }
+        answered
+    }
+
     pub fn disk(&self) -> Option<Disk> {
         *self
             .disk
@@ -619,7 +668,7 @@ async fn talk<C: Cluster>(
                             Ok(Some(wire::TalkAnswer {
                                 said: Some(wire::talk_answer::Said::Asked(asked)),
                             })) => {
-                                tokio::spawn(answer_once_known(cluster.clone(), asked, sending.clone()));
+                                tokio::spawn(answer_once_known(cluster.clone(), heard.clone(), asked, sending.clone()));
                             }
                             Ok(Some(wire::TalkAnswer { said: Some(said) })) => {
                                 if let Some(answered) = hear(cluster.as_ref(), &heard, said).await {
@@ -677,7 +726,9 @@ async fn hear<C: Cluster>(
     said: wire::talk_answer::Said,
 ) -> Option<wire::Answered> {
     match said {
-        wire::talk_answer::Said::Asked(asked) => Some(answer(cluster, asked).await),
+        wire::talk_answer::Said::Asked(asked) => {
+            Some(heard.with_own_left(answer(cluster, asked).await))
+        }
         wire::talk_answer::Said::Told(wire::Told {
             told: Some(wire::told::Told::Failed(failed)),
         }) => {
@@ -1102,6 +1153,7 @@ fn not_known_yet<C: Cluster>(cluster: &C, asked: &wire::Asked) -> bool {
 /// storage server asks or is ordered meanwhile.
 async fn answer_once_known<C: Cluster>(
     cluster: Arc<C>,
+    heard: Arc<Hearing>,
     asked: wire::Asked,
     sending: mpsc::Sender<wire::TalkRequest>,
 ) {
@@ -1121,7 +1173,7 @@ async fn answer_once_known<C: Cluster>(
             "waited {KNOWING:?} for this worker to know the point it was asked about"
         );
     }
-    let answered = answer(cluster.as_ref(), asked).await;
+    let answered = heard.with_own_left(answer(cluster.as_ref(), asked).await);
     let _ = sending
         .send(wire::TalkRequest {
             from_worker: Some(wire::talk_request::FromWorker::Answered(answered)),
@@ -1246,6 +1298,8 @@ mod dropped_tests;
 mod given_back_tests;
 #[cfg(test)]
 mod known_tests;
+#[cfg(test)]
+mod own_left_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1272,7 +1326,12 @@ mod tests {
         };
         assert!(not_known_yet(local.as_ref(), &asked));
         let (sending, mut sent) = mpsc::channel(4);
-        tokio::spawn(answer_once_known(local.clone(), asked, sending));
+        tokio::spawn(answer_once_known(
+            local.clone(),
+            Arc::new(Hearing::default()),
+            asked,
+            sending,
+        ));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
             sent.try_recv().is_err(),

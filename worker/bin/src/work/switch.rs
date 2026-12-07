@@ -233,6 +233,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             Ok(ready) => ready,
             Err(error) => return Switched::CalledOff(error),
         };
+        let left: Vec<(VolumeName, crate::state::LiveLeft)> = ready
+            .released
+            .iter()
+            .map(|released| {
+                (
+                    released.volume.clone(),
+                    crate::state::LiveLeft {
+                        layer: released.live.clone(),
+                        end: released.end,
+                        sequence: released.sequence,
+                    },
+                )
+            })
+            .collect();
         let switch = Switch {
             machine: id.clone(),
             from: self.node(),
@@ -269,6 +283,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         let agreed = still.elapsed();
         tracing::info!(%id, %to, at, agreed_us = agreed.as_micros(), "the move's switch is agreed: the machine is the other worker's");
+        if let Some(entry) = lock(&self.held).0.get_mut(id) {
+            entry.left = left;
+        }
+        self.keep_held();
         let ran = self.tell_run(id, to, at).await;
         let held = still.elapsed();
         if ran.is_some() && carrying == redirect::Carrying::Ahead {
@@ -303,14 +321,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         // Brought back while it was told to run there: its disks and memory are
         // this worker's again, kept for the pass to take back and run on.
         let back = ran.is_none() && !self.on_there(id, to);
-        if !back {
+        if ran.is_some() {
             if let Some(entry) = lock(&self.held).0.get_mut(id) {
                 entry.volumes.clear();
+                entry.left.clear();
             }
             self.keep_held();
             if let Err(error) = self.give_up_disks(&volumes).await {
                 tracing::warn!(%id, %to, "the disks the machine took with it are not given up here yet: {error:#}");
             }
+        } else if !back {
+            // Kept, not given up: a released live layer takes no write here
+            // until it is taken back, so the other worker stays its one writer.
+            tracing::info!(%id, %to, disks = volumes.len(), "{to} has not said it runs the machine: its disks stay let go here, never written, until {to} says it runs it (then they are given up) or it is brought back (then they are taken back as they were let go)");
         }
         if ran.is_some()
             && let Some(still) = self.still.as_mut()

@@ -371,12 +371,29 @@ pub struct HeldMachine {
     pub taps: Vec<String>,
     #[serde(default)]
     pub volumes: Vec<VolumeName>,
+    /// Where this worker let each disk go at the machine's last switch away,
+    /// for as long as it holds the disks.
+    #[serde(default)]
+    pub left: Vec<(VolumeName, crate::state::LiveLeft)>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Held(BTreeMap<MachineId, HeldMachine>);
 
 impl Held {
+    /// Where this worker let go each disk it still holds.
+    fn left(&self) -> BTreeMap<VolumeName, crate::state::LiveLeft> {
+        self.0
+            .values()
+            .flat_map(|held| {
+                held.left
+                    .iter()
+                    .filter(|(volume, _)| held.volumes.contains(volume))
+                    .cloned()
+            })
+            .collect()
+    }
+
     fn load(path: &Path) -> anyhow::Result<Self> {
         match path.exists() {
             true => Ok(serde_json::from_slice(&std::fs::read(path)?)?),
@@ -1325,6 +1342,7 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
 impl<C: Cluster, P: Processes> Worker<C, P> {
     pub fn new(parts: Parts<C, P>) -> anyhow::Result<Self> {
         let held = Held::load(&parts.paths.held)?;
+        parts.link.heard.keep_left(held.left());
         let rests = kept_rests(&rests_path(&parts.paths.held), STILL_AT_MOST_KEPT);
         let left = left_over::load(&left_over::path(&parts.paths.held));
         let arriving = kept_arriving(&arriving_path(&parts.paths.held));
@@ -3159,7 +3177,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     fn keep_held(&self) {
-        let kept = lock(&self.held).store(&self.parts.paths.held);
+        let (kept, left) = {
+            let held = lock(&self.held);
+            (held.store(&self.parts.paths.held), held.left())
+        };
+        self.parts.link.heard.keep_left(left);
         if let Err(error) = kept {
             tracing::error!("cannot keep what the worker holds: {error:#}");
         }
