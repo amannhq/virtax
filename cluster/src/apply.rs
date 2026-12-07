@@ -376,20 +376,63 @@ fn inherited(
 type Applied = Result<Answer, Refusal>;
 
 pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
+    apply_noting(state, change).0
+}
+
+/// Applies `change` as [`apply`] does, and says whether the collection that
+/// ends it changed anything.
+pub fn apply_noting(state: &mut proto::State, change: proto::Change) -> (Outcome, Collected) {
+    let applied = match change.change {
+        Some(change) => applied(state, change),
+        None => Err(malformed("the change is empty")),
+    };
+    match applied {
+        Ok(answer) => (Outcome::Done(answer), settle(state)),
+        Err(refusal) => (Outcome::Refused(refusal), Collected::Nothing),
+    }
+}
+
+/// Applies `change` again to a copy that is where the state was when the
+/// change was first applied, `collected` being what the collection did that
+/// first time. A collection that changed nothing then is not run again, and
+/// that is exact: what a collection does is a function of the state it is
+/// handed alone, and the copy comes to the same state before it, since it
+/// starts from the same state and applies the same change with the same
+/// passes, each a function of the change and the state alone. A copy that
+/// still ended elsewhere is what the machine's compare of copies catches.
+pub fn apply_again(
+    state: &mut proto::State,
+    change: proto::Change,
+    collected: Collected,
+) -> Outcome {
+    if collected == Collected::Something {
+        return apply(state, change);
+    }
     let applied = match change.change {
         Some(change) => applied(state, change),
         None => Err(malformed("the change is empty")),
     };
     match applied {
         Ok(answer) => {
-            settle(state);
+            let (_, passes) = SETTLE
+                .split_last()
+                .expect("the collection is the last pass");
+            for (_, pass) in passes {
+                pass(state);
+            }
             Outcome::Done(answer)
         }
         Err(refusal) => Outcome::Refused(refusal),
     }
 }
 
+pub use pool::Collected;
+
 type Pass = fn(&mut proto::State);
+
+fn collect(state: &mut proto::State) {
+    pool::collect(state);
+}
 
 /// What follows every change that is applied, in order, each pass by its
 /// name.
@@ -403,13 +446,17 @@ const SETTLE: [(&str, Pass); 10] = [
     ("asked on", forget_asked_on),
     ("called off", forget_called_off),
     ("disks waiting", forget_disks_waiting),
-    ("pool", pool::collect),
+    ("pool", collect),
 ];
 
-fn settle(state: &mut proto::State) {
-    for (_, pass) in SETTLE {
+fn settle(state: &mut proto::State) -> Collected {
+    let (_, passes) = SETTLE
+        .split_last()
+        .expect("the collection is the last pass");
+    for (_, pass) in passes {
         pass(state);
     }
+    pool::collect(state)
 }
 
 fn tell_stranded(state: &mut proto::State) {

@@ -244,7 +244,15 @@ pub fn local(state: &mut proto::State, by: &str, local: &proto::reported::Local)
 /// Forgets what nothing keeps any longer. A part of the state that has
 /// nothing in it is not looked through for what could keep it, and each
 /// layer is asked once whether something refers to it.
-pub fn collect(state: &mut proto::State) {
+pub fn collect(state: &mut proto::State) -> Collected {
+    let sizes = (
+        state.taken.len(),
+        state.point_on.len(),
+        state.image_names,
+        state.images.len(),
+        state.layers.len(),
+    );
+    let mut changed = false;
     forget_taken(state);
     if !state.point_on.is_empty() {
         let unready: HashSet<&str, Quickly> = state
@@ -294,6 +302,7 @@ pub fn collect(state: &mut proto::State) {
         };
         if free {
             segment.r#use = Some(Use::Free(proto::segment::Free {}));
+            changed = true;
         }
     }
     let held: Vec<bool> = state
@@ -317,9 +326,30 @@ pub fn collect(state: &mut proto::State) {
         if kept {
             return true;
         }
+        changed |= known.whole;
         known.whole = false;
         !known.here.is_empty()
     });
+    let now = (
+        state.taken.len(),
+        state.point_on.len(),
+        state.image_names,
+        state.images.len(),
+        state.layers.len(),
+    );
+    match changed || now != sizes {
+        true => Collected::Something,
+        false => Collected::Nothing,
+    }
+}
+
+/// Whether a collection changed the state it was given. Collecting is a
+/// function of that state alone, so the same state collected again comes
+/// to the same: when it changed nothing once, it changes nothing again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Collected {
+    Nothing,
+    Something,
 }
 
 /// Forgets the points taken that no point, machine or carry keeps.

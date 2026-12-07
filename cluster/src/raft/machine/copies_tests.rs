@@ -847,3 +847,218 @@ async fn a_node_that_found_a_copy_different_copies_the_state_whole_from_then_on(
     assert_eq!(machine.brought_up, 0, "no copy is brought up again");
     assert_eq!(machine.copied, 3, "each is copied whole");
 }
+
+/// The changes that make machine `m1`, running on `w1`, with a memory layer
+/// `mem-a` that its region refers to and whose place is sealed.
+fn machine_with_a_sealed_region() -> Vec<Kind> {
+    use virtax_machine::proto::Phase;
+    let mut story = Story::new();
+    let memory = |name: &str| proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::Memory(String::from(name))),
+    };
+    let mut changes = Story::start();
+    changes.extend([
+        Kind::CreateDisk(proto::CreateDisk {
+            id: String::from("d1"),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: String::from("d1-live"),
+            base: String::from("d1-base"),
+        }),
+        reported(proto::reported::Reported::Ready(proto::ReadyDisk {
+            disk: String::from("d1"),
+            size: 0,
+            says: None,
+        })),
+        Kind::CreateMachine(proto::CreateMachine {
+            id: String::from("m1"),
+            made: None,
+            start: Some(virtax_machine::proto::Start {
+                from: Some(virtax_machine::proto::start::From::Efi(
+                    virtax_machine::proto::FromEfi {
+                        disk: String::from("d1"),
+                        size: Some(virtax_machine::proto::Size {
+                            cpus: 1,
+                            memory: 1 << 20,
+                            most: None,
+                        }),
+                    },
+                )),
+            }),
+            described: None,
+            devices: Vec::new(),
+            on: String::from("w1"),
+        }),
+        transition(1, Phase::Running),
+        story.held(proto::stored_layer_name::Name::Memory(String::from(
+            "mem-a",
+        ))),
+        regions("mem-a"),
+        reported(proto::reported::Reported::Whole(memory("mem-a"))),
+    ]);
+    changes
+}
+
+/// `m1`'s region, now made of `layer` alone.
+fn regions(layer: &str) -> Kind {
+    reported(proto::reported::Reported::Regions(proto::Regions {
+        machine: String::from("m1"),
+        are: vec![proto::MemoryRegion {
+            at: 0,
+            size: 1 << 20,
+            layers: vec![String::from(layer)],
+        }],
+    }))
+}
+
+fn network(id: &str) -> Kind {
+    Kind::CreateNetwork(proto::CreateNetwork {
+        id: String::from(id),
+        made: None,
+        described: None,
+        range: None,
+    })
+}
+
+/// Entries for `changes`, from `first` on.
+fn entries(first: u64, changes: Vec<Kind>) -> Vec<EntryOf<Types>> {
+    changes
+        .into_iter()
+        .zip(first..)
+        .map(|(change, index)| entry(index, change))
+        .collect()
+}
+
+/// What the machine noted of each change of the batch that ended at `ended`.
+fn noted(machine: &Machine, ended: u64) -> Vec<apply::Collected> {
+    machine
+        .batches
+        .iter()
+        .find(|(at, _)| *at == ended)
+        .map(|(_, batch)| batch.iter().map(|(_, collected)| *collected).collect())
+        .expect("the batch is kept")
+}
+
+/// A copy two batches behind is brought up through a batch in which only the
+/// middle change's collection changed anything: it skips the other
+/// collections, runs that one, and ends where the state as applied is.
+#[tokio::test]
+async fn a_copy_brought_up_runs_only_the_collections_that_changed_something() {
+    use apply::Collected::{Nothing, Something};
+    let directory = tempfile::tempdir().expect("a directory");
+    let (mut log, mut machine) = open(directory.path()).await;
+    let mut reference = Reference::new();
+    let mut next = 1;
+    let mut batch =
+        async |changes: Vec<Kind>, machine: &mut Machine, reference: &mut Reference| -> u64 {
+            let batch = entries(next, changes);
+            next += u64::try_from(batch.len()).expect("small");
+            for one in batch.clone() {
+                reference.apply(one);
+            }
+            applied(&mut log, machine, batch).await;
+            next - 1
+        };
+    batch(machine_with_a_sealed_region(), &mut machine, &mut reference).await;
+    batch(vec![network("n2")], &mut machine, &mut reference).await;
+    let holding = machine.shared().current();
+    let copied = machine.copied;
+    batch(vec![network("n3")], &mut machine, &mut reference).await;
+    assert_eq!(
+        machine.copied,
+        copied + 1,
+        "with the only spare held, the state is copied whole"
+    );
+    drop(holding);
+    let holding = machine.shared().current();
+    let brought_up = machine.brought_up;
+    let ended = batch(
+        vec![network("n4"), regions("mem-b"), network("n5")],
+        &mut machine,
+        &mut reference,
+    )
+    .await;
+    assert_eq!(
+        machine.brought_up,
+        brought_up + 1,
+        "the copy from before the held one is brought up, through two batches"
+    );
+    assert_eq!(
+        holding.at.0,
+        ended - 3,
+        "the reader holds the copy one batch behind"
+    );
+    assert_eq!(
+        noted(&machine, ended),
+        vec![Nothing, Something, Nothing],
+        "only the change that leaves mem-a unreferenced had its collection change anything"
+    );
+    assert!(
+        reference
+            .0
+            .state
+            .segments
+            .iter()
+            .all(|segment| matches!(segment.r#use, Some(proto::segment::Use::Free(_)))),
+        "mem-a's place is free again in the state as applied"
+    );
+    same(
+        &machine,
+        &reference,
+        "after a copy two batches behind is brought up",
+    );
+    drop(holding);
+    batch(vec![network("n6")], &mut machine, &mut reference).await;
+    same(&machine, &reference, "a batch after it");
+}
+
+/// A snapshot installed after a batch whose collection changed something,
+/// with a reader holding a copy, drops the batches and what was noted of
+/// them: no copy is ever brought up across the snapshot.
+#[tokio::test]
+async fn a_snapshot_drops_the_batches_and_what_was_noted_of_them() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let (mut log, mut machine) = open(directory.path()).await;
+    let mut reference = Reference::new();
+    let made = entries(1, machine_with_a_sealed_region());
+    let next = u64::try_from(made.len()).expect("small") + 1;
+    for batch in [made, entries(next, vec![regions("mem-b")])] {
+        for one in batch.clone() {
+            reference.apply(one);
+        }
+        applied(&mut log, &mut machine, batch).await;
+    }
+    assert_eq!(noted(&machine, next), vec![apply::Collected::Something]);
+    let _holding = machine.shared().current();
+    let skipped = entries(next + 1, vec![network("n2"), regions("mem-c")]);
+    log.append(skipped.clone(), IOFlushed::noop())
+        .await
+        .expect("appended");
+    for one in skipped {
+        reference.apply(one);
+    }
+    let meta = SnapshotMetaOf::<Types> {
+        last_log_id: reference.0.applied,
+        last_membership: reference.0.membership.clone(),
+    };
+    machine
+        .install_snapshot(&meta, reference.bytes())
+        .await
+        .expect("installed");
+    assert!(
+        machine.batches.is_empty() && machine.unpublished.is_empty(),
+        "no batch from before the snapshot is kept"
+    );
+    same(&machine, &reference, "after the snapshot");
+    let after = entries(next + 3, vec![network("n3"), regions("mem-d")]);
+    for one in after.clone() {
+        reference.apply(one);
+    }
+    applied(&mut log, &mut machine, after).await;
+    assert!(
+        machine.batches.iter().all(|(ended, _)| *ended > next + 2),
+        "only batches after the snapshot are kept"
+    );
+    same(&machine, &reference, "a batch after the snapshot");
+}
