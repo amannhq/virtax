@@ -12,8 +12,10 @@ holds such a machine it does nothing and says so.
 (b) A drain and undrain of that worker with three machines of the run on it, each with the slow writer as a light
     load: every one moved live to the other worker by a switch, none through a point, none stopped or started again
     (each writer's guest uptime goes on), and the worker undrained and seen serving at the end.
-Figures: restart_seconds, writes_stalled_ms (the writer's longest gap beyond its 0.2 s), drain_seconds,
-machines_moved, drain_failed (0 or 1), moves_through_a_point; also writer_longest_gap_ms and move_held_ms_max.
+Figures: restart_seconds (the worker's own time, from its log: its "stopping" line to its "found a machine running"
+line for the machine; the stage polls for the latter only to know when to stop waiting), writes_stalled_ms (the
+writer's longest gap beyond its 0.2 s), drain_seconds, machines_moved, drain_failed (0 or 1), moves_through_a_point;
+also writer_longest_gap_ms and move_held_ms_max.
 It never touches a control or ingress node, nor the host module, and leaves the worker undrained.
 Whatever it did, it ends with the record preflight began (hosts.py): the hosts and the control node as the night
 leaves them, and what changed over it (busy and stolen CPU, card drops, ctl-0's TCP retransmits).
@@ -27,6 +29,7 @@ import shlex
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -139,6 +142,26 @@ def longest_gap_ms(lines, since_s, until_s):
     return max(b - a for a, b in zip(stamps, stamps[1:])) * 1000.0
 
 
+def logged_at(line):
+    """The time a worker's log LINE begins with, in seconds since the epoch, or None."""
+    try:
+        return datetime.fromisoformat(line.split(None, 1)[0].replace("Z", "+00:00")).timestamp()
+    except (ValueError, IndexError):
+        return None
+
+
+def restart_took(stopping, found, machine):
+    """The worker's own time for a restart, from its log's lines read after the fact: its first "stopping" line
+    (STOPPING, the lines holding "stopping") to its first "found a machine running" line for MACHINE after it
+    (FOUND); None when either is missing."""
+    stops = [logged_at(line) for line in stopping if line.rstrip().endswith(": stopping")]
+    stopped = next((at for at in stops if at is not None), None)
+    if stopped is None:
+        return None
+    founds = [logged_at(line) for line in found if machine in line and "found a machine running" in line]
+    return next((at - stopped for at in founds if at is not None and at >= stopped), None)
+
+
 def restart(stage, worker, machine, boot):
     log = nightly.worker_log(worker)
     if not log:
@@ -168,9 +191,18 @@ def restart(stage, worker, machine, boot):
             found = time.monotonic() - began
             break
         time.sleep(2)
-    stage.check("the worker found the machine again", found is not None,
-                f"in {found:.1f} s" if found is not None else "not within 300 s")
-    stage.figure("restart_seconds", found, "s", "lower")
+    took = None
+    if found is not None:
+        took = restart_took(nightly.log_lines(worker, log, offset, "stopping"),
+                            nightly.log_lines(worker, log, offset, "found a machine running"), machine)
+    if found is None:
+        said = "not within 300 s"
+    elif took is None:
+        said = f"seen within {found:.1f} s; its log gives no stopping line to time it from"
+    else:
+        said = f"in {took:.2f} s by its own log"
+    stage.check("the worker found the machine again", found is not None, said)
+    stage.figure("restart_seconds", took, "s", "lower")
     time.sleep(20)
     after, agreed = records([boot])
     stage.check("the volume's record is the same after the restart", agreed and after == before,
