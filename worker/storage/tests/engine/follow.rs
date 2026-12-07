@@ -571,6 +571,50 @@ fn a_disk_the_pool_really_has_less_of_keeps_this_workers_own_copy_as_it_was() {
 }
 
 #[test]
+fn a_copy_a_crashed_open_held_aside_never_replaces_what_was_written_after_it() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 11, 300);
+    let held = place.dir.path().join("worker-1/layers/%held/v-0");
+    std::fs::create_dir_all(&held).expect("a held copy's directory");
+    std::fs::write(held.join("layer"), b"torn").expect("a record");
+    std::fs::write(held.join("7"), pattern(7, 64 << 10)).expect("a segment file");
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    left_at(&place, "v-0", released.tail.end, released.tail.seq);
+    let taken = destination
+        .take_over(&volume, &released.tail)
+        .expect("a take over");
+    source.give_up_volume(&volume).expect("given up");
+    place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .retain(|segment| segment.usage != Use::Free);
+    scribble(&mut model, &taken, 15, 300);
+    taken.flush().expect("a flush");
+    destination.stop();
+    let again = place.worker("worker-1");
+    model.check(&again.warm(&volume).expect("warm again after a restart"));
+    assert!(
+        !held.exists(),
+        "no copy is held aside once the engine has started"
+    );
+}
+
+#[test]
 fn a_live_layer_left_with_batches_the_pool_has_none_of_is_not_opened_fresh() {
     let place = Place::small();
     let volume = VolumeName::from("v");

@@ -158,6 +158,7 @@ impl Engine {
                 }
             });
         engine.clear_dropped();
+        engine.put_back_held()?;
         Engine::keep_room(&engine);
         Ok(engine)
     }
@@ -402,20 +403,32 @@ impl Engine {
         })
     }
 
-    /// Puts back a copy of `name` that an open cut short by a stop left held
-    /// aside, in place of whatever that open made from the pool.
-    fn put_back_held(&self, name: &LayerName) -> Result<(), EngineError> {
-        let held = self
-            .shared
-            .layers_root
-            .join(HELD)
-            .join(escaped(name.as_str()));
-        if !held.exists() {
-            return Ok(());
+    /// Puts back, as this engine starts, every copy an open that a crash cut
+    /// short left held aside, in place of whatever that open made from the
+    /// pool: only an open holds a copy aside, and it puts it back or deletes
+    /// it before it ends, so nothing else can have been made in its place.
+    fn put_back_held(&self) -> Result<(), EngineError> {
+        let holding = self.shared.layers_root.join(HELD);
+        let entries = match fs::read_dir(&holding) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(EngineError::Io {
+                    what: format!("listing {}", holding.display()),
+                    source,
+                });
+            }
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let file = entry.file_name();
+            let Some(name) = file.to_str().and_then(unescaped).map(LayerName::from) else {
+                continue;
+            };
+            remove_dir(&self.shared.layers_root.join(&file), &name)?;
+            tracing::warn!(layer = %name, "this worker's copy of a layer, held aside by an open a crash cut short, is put back");
+            self.put_held_back(&name, &entry.path())?;
         }
-        remove_dir(&self.shared.layers_root.join(escaped(name.as_str())), name)?;
-        tracing::warn!(layer = %name, "this worker's copy of a layer, held aside by an open that did not finish, is put back");
-        self.put_held_back(name, &held)
+        Ok(())
     }
 
     /// Deletes this worker's copy of `name` once the layer is opened from
@@ -777,7 +790,13 @@ impl Engine {
             tag(name.as_str()),
         )
         .filter(|checkpoint| checkpoint.at <= end + BLOCK_U64);
-        let replayed = replay(&store, tag(name.as_str()), newest.as_ref())?;
+        let replayed = match replay(&store, tag(name.as_str()), newest.as_ref()) {
+            Ok(replayed) => replayed,
+            Err(error) => {
+                store.fetches_ended();
+                return Err(error.into());
+            }
+        };
         tracing::info!(layer = %name, end = replayed.end, batches = replayed.seq, from = replayed.from, "a layer's log was read back from the pool");
         let from = replayed.from;
         let mut ends = replayed.ends;
@@ -848,7 +867,6 @@ impl Engine {
             .keys()
             .next_back()
             .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
-        self.put_back_held(name)?;
         let fits = match LayerStore::exists(&self.shared.layers_root, name.as_str()) {
             true => self.local_store_fits(name, &found, true),
             false => Err("it has no record".to_owned()),
