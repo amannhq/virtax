@@ -329,6 +329,16 @@ async fn a_switched_machine_s_disk_handed_over_is_taken_over_and_not_warmed() {
             "the disk is not warmed: {:?}",
             here.warmed
         );
+        let at = |what: &str| {
+            here.disks
+                .iter()
+                .position(|(done, of)| *done == what && of == "m.root")
+        };
+        assert!(
+            matches!((at("take over"), at("resume")), (Some(taken), Some(resumed)) if taken < resumed),
+            "taken over held, and resumed once the machine runs here: {:?}",
+            here.disks
+        );
     }
     coming.end().await;
 }
@@ -443,6 +453,417 @@ async fn a_disk_let_go_is_read_on_with_the_places_its_writer_named() {
             ("storage-2".to_owned(), 128 << 20)
         ]),
         "read on with the places named: {followed_with:?}"
+    );
+    coming.end().await;
+}
+
+/// A machine switched here whose disk was taken over, and whose start then
+/// fails, is brought back to the worker it came from: the disk this worker
+/// took over is let go as it was taken (given up, as a released layer is),
+/// never dropped, since a drop of a written live layer freezes it while the
+/// worker it came from takes the same live layer back.
+#[tokio::test]
+async fn a_disk_taken_over_for_a_start_that_failed_is_given_up_and_never_dropped() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .processes
+        .starts
+        .unfit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    coming
+        .processes
+        .starts
+        .refusing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming
+        .client
+        .pushed(crate::proto::PushedRequest {
+            machine: "m".into(),
+            volume: "m.root".into(),
+            through: 0,
+            at: 0,
+            left: Some(crate::proto::DiskLeft {
+                live: "m.root.live".into(),
+                sequence: 0,
+                newest_slot: None,
+                newest_at: None,
+                ..Default::default()
+            }),
+            held: Vec::new(),
+        })
+        .await
+        .expect("the disk is read up to where it was let go");
+    coming.switched(Phase::Running);
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.arriving = Some("worker-0".into());
+            }
+        })
+        .unwrap();
+    let ran = coming
+        .client
+        .run(crate::proto::RunRequest {
+            machine: "m".into(),
+            at: 1,
+            ..Default::default()
+        })
+        .await;
+    assert!(ran.is_err(), "the start fails here: {ran:?}");
+    let volume = String::from("m.root");
+    assert!(
+        coming
+            .here
+            .lock()
+            .unwrap()
+            .disks
+            .contains(&("take over", volume.clone())),
+        "the disk was taken over for the start"
+    );
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.on = Some("worker-0".into());
+                m.moving = None;
+                m.arriving = None;
+            }
+            if let Some(disk) = state.volumes.get_mut(&VolumeName::from("m.root")) {
+                disk.open = Some("worker-0".into());
+                disk.held = Some("worker-0".into());
+            }
+        })
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !coming
+        .here
+        .lock()
+        .unwrap()
+        .disks
+        .contains(&("give up", volume.clone()))
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    {
+        let here = coming.here.lock().unwrap();
+        assert!(
+            !here.dropped.contains(&volume),
+            "a disk taken over for a start that failed is never dropped: {:?} {:?}",
+            here.dropped,
+            here.disks
+        );
+        assert!(
+            here.disks.contains(&("give up", volume.clone())),
+            "it is given up as it was taken: {:?}",
+            here.disks
+        );
+        assert!(
+            !here.disks.contains(&("resume", volume.clone())),
+            "it is never taken as this worker's to write: {:?}",
+            here.disks
+        );
+    }
+    coming.end().await;
+}
+
+/// The same, brought back late (after the worker it came from stopped telling
+/// it to run, as #936 now has it bring the machine back): meanwhile the disk
+/// is never dropped nor resumed here, however often its start is tried again
+/// (a start tried again warms it held, as it can no longer be taken over),
+/// and it is given up as it was taken.
+#[tokio::test]
+async fn a_disk_taken_over_for_a_start_that_failed_stays_as_it_was_taken_until_a_late_back() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .processes
+        .starts
+        .unfit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    coming
+        .processes
+        .starts
+        .refusing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming
+        .client
+        .pushed(crate::proto::PushedRequest {
+            machine: "m".into(),
+            volume: "m.root".into(),
+            through: 0,
+            at: 0,
+            left: Some(crate::proto::DiskLeft {
+                live: "m.root.live".into(),
+                sequence: 0,
+                newest_slot: None,
+                newest_at: None,
+                ..Default::default()
+            }),
+            held: Vec::new(),
+        })
+        .await
+        .expect("the disk is read up to where it was let go");
+    coming.switched(Phase::Running);
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.arriving = Some("worker-0".into());
+            }
+        })
+        .unwrap();
+    let ran = coming
+        .client
+        .run(crate::proto::RunRequest {
+            machine: "m".into(),
+            at: 1,
+            ..Default::default()
+        })
+        .await;
+    assert!(ran.is_err(), "the start fails here: {ran:?}");
+    let volume = String::from("m.root");
+    assert!(
+        coming
+            .here
+            .lock()
+            .unwrap()
+            .disks
+            .contains(&("take over", volume.clone())),
+        "the disk was taken over for the start"
+    );
+    tokio::time::sleep(crate::work::MOVING_ON + Duration::from_secs(1)).await;
+    {
+        let here = coming.here.lock().unwrap();
+        assert!(
+            !here.dropped.contains(&volume)
+                && !here
+                    .disks
+                    .iter()
+                    .any(|(what, of)| *what == "resume" && *of == volume),
+            "neither dropped nor taken as this worker's to write while the machine may still be brought back: {:?} {:?}",
+            here.dropped,
+            here.disks
+        );
+        assert!(
+            here.warmed.contains(&volume),
+            "its start was tried again meanwhile, and warmed the disk held: {:?}",
+            here.warmed
+        );
+    }
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.on = Some("worker-0".into());
+                m.moving = None;
+                m.arriving = None;
+            }
+            if let Some(disk) = state.volumes.get_mut(&VolumeName::from("m.root")) {
+                disk.open = Some("worker-0".into());
+                disk.held = Some("worker-0".into());
+            }
+        })
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !coming
+        .here
+        .lock()
+        .unwrap()
+        .disks
+        .contains(&("give up", volume.clone()))
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    {
+        let here = coming.here.lock().unwrap();
+        assert!(
+            !here.dropped.contains(&volume),
+            "a disk taken over for a start that failed is never dropped: {:?} {:?}",
+            here.dropped,
+            here.disks
+        );
+        assert!(
+            here.disks.contains(&("give up", volume.clone())),
+            "it is given up as it was taken: {:?}",
+            here.disks
+        );
+        assert!(
+            !here.disks.contains(&("resume", volume.clone())),
+            "it is never taken as this worker's to write: {:?}",
+            here.disks
+        );
+    }
+    coming.end().await;
+}
+
+/// Whether a disk belongs to a machine that never ran here is this worker's
+/// own record, not what the storage server last said: with nothing told held
+/// (as after the storage server started again), a disk of a machine kept as
+/// arriving here is given up as it was taken; once the machine is no longer
+/// arriving here, it is dropped.
+#[tokio::test]
+async fn a_disk_of_a_machine_kept_as_arriving_is_given_up_whatever_the_storage_server_last_said() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    coming.switched(Phase::Running);
+    let volume = VolumeName::from("m.root");
+    lock(&coming.shared.held)
+        .0
+        .entry(MachineId::from("m"))
+        .or_default()
+        .volumes = vec![volume.clone()];
+    assert!(
+        !coming
+            .shared
+            .parts
+            .link
+            .heard
+            .read(|heard| heard.held.contains(&volume)),
+        "the storage server says nothing held of it"
+    );
+    assert!(
+        matches!(coming.shared.letting_go(&volume), Some(Order::GiveUp(given)) if given == volume),
+        "kept as arriving here: given up as it was taken"
+    );
+    coming.shared.arriving(&MachineId::from("m"), false);
+    assert!(
+        matches!(coming.shared.letting_go(&volume), Some(Order::Drop(dropped)) if dropped == volume),
+        "no longer arriving here: dropped"
+    );
+    coming.end().await;
+}
+
+/// A machine stopped while arriving here, with nothing told held of its disk
+/// (as after the storage server started again): the pass that stops it lets
+/// its disk go by a GiveUp, as a disk of a machine that never ran here, never
+/// by a Drop that could open it here and freeze it.
+#[tokio::test]
+async fn a_disk_of_a_machine_stopped_while_arriving_is_given_up_never_dropped() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    coming.switched(Phase::Running);
+    let volume = VolumeName::from("m.root");
+    lock(&coming.shared.held)
+        .0
+        .entry(MachineId::from("m"))
+        .or_default()
+        .volumes = vec![volume.clone()];
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Stopped;
+                m.phase = Phase::Stopped;
+            }
+        })
+        .unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            {
+                let here = coming.here.lock().unwrap();
+                if here.dropped.contains(&String::from("m.root")) {
+                    return "a Drop";
+                }
+                if here.disks.contains(&("give up", String::from("m.root"))) {
+                    return "a GiveUp";
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("its disk is let go");
+    assert_eq!(
+        outcome, "a GiveUp",
+        "the stopped machine's disk is let go by {outcome}"
+    );
+    coming.end().await;
+}
+
+/// Beside a storage server of the build before (it says nothing of holding a
+/// volume until resumed, takes a volume over writable and tells no `held`),
+/// a disk of a machine that never ran here is let go by a Drop as before:
+/// never a GiveUp that server would refuse at every pass.
+#[tokio::test]
+async fn beside_a_storage_server_of_the_build_before_a_disk_is_let_go_by_a_drop() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    coming.switched(Phase::Running);
+    let volume = VolumeName::from("m.root");
+    lock(&coming.shared.held)
+        .0
+        .entry(MachineId::from("m"))
+        .or_default()
+        .volumes = vec![volume.clone()];
+    let heard = &coming.shared.parts.link.heard;
+    let cluster = coming.local.as_ref();
+    crate::link::heard_for_test(
+        cluster,
+        heard,
+        wire::told::Told::Local(wire::TellLocal {
+            layers: Vec::new(),
+            holds_until_resumed: false,
+        }),
+    )
+    .await;
+    crate::link::heard_for_test(
+        cluster,
+        heard,
+        wire::told::Told::Warm(wire::TellWarm {
+            volume: volume.0.clone(),
+            live: "m.root.live".into(),
+            held: false,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(coming.shared.letting_go(&volume), Some(Order::Drop(dropped)) if dropped == volume),
+        "let go by a Drop, as the build before did"
+    );
+    crate::link::heard_for_test(
+        cluster,
+        heard,
+        wire::told::Told::Local(wire::TellLocal {
+            layers: Vec::new(),
+            holds_until_resumed: true,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(coming.shared.letting_go(&volume), Some(Order::GiveUp(given)) if given == volume),
+        "a storage server that holds until resumed is asked to give it up"
     );
     coming.end().await;
 }

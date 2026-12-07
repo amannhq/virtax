@@ -1626,6 +1626,9 @@ struct Here {
     /// worker that talks to it, as a storage server tells a worker started
     /// again what it holds.
     released_on_connect: Vec<String>,
+    /// Volumes warmed or taken over held, not resumed nor let go since: told
+    /// held again to a worker that talks to it anew.
+    held: BTreeSet<String>,
     /// Volumes warmed, in order: those warmed more often than dropped are
     /// told warm to every worker that talks to it, as a storage server tells
     /// a worker started again.
@@ -1694,7 +1697,13 @@ impl FakeStorage {
         use wire::ordered::Order as O;
         match order {
             O::Warm(warm) => {
-                self.here.lock().unwrap().warmed.push(warm.volume.clone());
+                {
+                    let mut here = self.here.lock().unwrap();
+                    here.warmed.push(warm.volume.clone());
+                    if warm.until_resumed {
+                        here.held.insert(warm.volume.clone());
+                    }
+                }
                 if let Some(live) = self
                     .cluster
                     .state()
@@ -1715,6 +1724,7 @@ impl FakeStorage {
                     .cloned()
                     .unwrap_or_default();
                 vec![told(wire::told::Told::Warm(wire::TellWarm {
+                    held: warm.until_resumed,
                     volume: warm.volume,
                     live,
                 }))]
@@ -1726,6 +1736,7 @@ impl FakeStorage {
                         trace: None,
                     }),
                     why: String::from("an order of no kind"),
+                    ..Default::default()
                 }))]
             }
             O::Release(release) if release.volume.starts_with("prepared-serving") => {
@@ -1738,6 +1749,7 @@ impl FakeStorage {
                         "volume {} still takes requests: 1 of its queues run, and it is let go only once its vmm has stopped them",
                         release.volume
                     ),
+                    ..Default::default()
                 }))]
             }
             O::Release(release) if release.volume.starts_with("prepared-unreleased") => {
@@ -1747,6 +1759,7 @@ impl FakeStorage {
                         trace: None,
                     }),
                     why: String::from("this storage server cannot let a volume go as it is"),
+                    ..Default::default()
                 }))]
             }
             O::Release(release) => {
@@ -1775,6 +1788,7 @@ impl FakeStorage {
                 }))]
             }
             O::Resume(resume) => {
+                self.here.lock().unwrap().held.remove(&resume.volume);
                 self.here
                     .lock()
                     .unwrap()
@@ -1785,6 +1799,7 @@ impl FakeStorage {
                 }))]
             }
             O::GiveUp(give_up) => {
+                self.here.lock().unwrap().held.remove(&give_up.volume);
                 self.here
                     .lock()
                     .unwrap()
@@ -1826,6 +1841,9 @@ impl FakeStorage {
                 }))]
             }
             O::TakeOver(take) => {
+                if take.until_resumed {
+                    self.here.lock().unwrap().held.insert(take.volume.clone());
+                }
                 self.here
                     .lock()
                     .unwrap()
@@ -1842,6 +1860,7 @@ impl FakeStorage {
                 vec![told(wire::told::Told::Warm(wire::TellWarm {
                     volume: take.volume,
                     live,
+                    held: take.until_resumed,
                 }))]
             }
             O::Unfollow(unfollow) => {
@@ -1853,6 +1872,7 @@ impl FakeStorage {
                 Vec::new()
             }
             O::Drop(drop) => {
+                self.here.lock().unwrap().held.remove(&drop.volume);
                 self.here.lock().unwrap().dropped.push(drop.volume.clone());
                 vec![told(wire::told::Told::Dropped(wire::TellDropped {
                     volume: drop.volume,
@@ -1869,6 +1889,7 @@ impl FakeStorage {
                         trace: None,
                     }),
                     why: format!("no such point {}", keep.point),
+                    ..Default::default()
                 }))]
             }
             O::Keep(keep)
@@ -1886,6 +1907,7 @@ impl FakeStorage {
                         trace: None,
                     }),
                     why: format!("no such point {}", keep.point),
+                    ..Default::default()
                 }))]
             }
             O::Keep(keep) => {
@@ -1936,6 +1958,7 @@ impl FakeStorage {
                         trace: None,
                     }),
                     why: String::from("the layer is already a layer on this worker"),
+                    ..Default::default()
                 }))]
             }
             O::Freeze(freeze) => {
@@ -1967,6 +1990,7 @@ impl FakeStorage {
                         trace: None,
                     }),
                     why: String::from("the pool has no room"),
+                    ..Default::default()
                 }))]
             }
             O::Save(save) => vec![whole(wire::any_layer::Kind::Memory(save.layer))],
@@ -2003,6 +2027,7 @@ impl FakeStorage {
     fn local(&self) -> Told {
         told(wire::told::Told::Local(wire::TellLocal {
             layers: self.here.lock().unwrap().local.clone(),
+            holds_until_resumed: true,
         }))
     }
 }
@@ -2063,10 +2088,12 @@ impl StorageLink for FakeStorage {
                 .get(&volume)
                 .cloned()
                 .unwrap_or_default();
+            let held = storage.here.lock().unwrap().held.contains(&volume);
             saying
                 .send(told(wire::told::Told::Warm(wire::TellWarm {
                     volume,
                     live,
+                    held,
                 })))
                 .await
                 .map_err(|_| Status::internal("the fake storage server cannot talk"))?;

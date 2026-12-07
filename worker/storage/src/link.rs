@@ -41,6 +41,7 @@ struct Said {
     saving: HashMap<MemoryLayerName, (u64, u64)>,
     given_back: HashMap<AnyLayer, BTreeSet<(PoolName, u64)>>,
     released: BTreeMap<VolumeName, crate::engine::Released>,
+    held: BTreeSet<VolumeName>,
     failed: Vec<crate::TellFailed>,
     sizes: Option<crate::TellSizes>,
 }
@@ -60,15 +61,20 @@ impl Said {
     /// cluster does not show already.
     fn remember(&mut self, told: &Told, heard: bool) {
         match told {
-            Told::Warm { volume, live } => {
+            Told::Warm { volume, live, held } => {
                 self.warm.insert(volume.clone(), live.clone());
                 self.unheard_drops.remove(volume);
                 self.released.remove(volume);
+                match held {
+                    true => self.held.insert(volume.clone()),
+                    false => self.held.remove(volume),
+                };
             }
             Told::Dropped(volume) => {
                 self.warm.remove(volume);
                 self.frozen.remove(volume);
                 self.released.remove(volume);
+                self.held.remove(volume);
             }
             Told::Released(released) => {
                 self.released
@@ -76,6 +82,7 @@ impl Said {
             }
             Told::Resumed(volume) => {
                 self.released.remove(volume);
+                self.held.remove(volume);
             }
             Told::Followed { .. } => {}
             Told::Kept(point) => {
@@ -149,6 +156,7 @@ impl Said {
             .map(|(volume, live)| Told::Warm {
                 volume: volume.clone(),
                 live: self.frozen.get(volume).cloned().or_else(|| live.clone()),
+                held: self.held.contains(volume),
             })
             .chain(self.unheard_drops.iter().cloned().map(Told::Dropped));
         let kept = self.kept.iter().cloned().map(Told::Kept);
@@ -417,7 +425,13 @@ impl Link {
     }
 
     pub fn failed(&self, order: crate::Ordered, why: String) {
-        self.fail(order, why, Remembered::Yes);
+        self.fail(order, why, false, Remembered::Yes);
+    }
+
+    /// As [`Self::failed`], saying whether it failed because the volume's
+    /// live layer takes writes here.
+    pub fn failed_as(&self, order: crate::Ordered, why: String, takes_writes: bool) {
+        self.fail(order, why, takes_writes, Remembered::Yes);
     }
 
     #[cfg(test)]
@@ -431,14 +445,15 @@ impl Link {
     }
 
     pub fn refused(&self, order: crate::Ordered, why: String) {
-        self.fail(order, why, Remembered::No);
+        self.fail(order, why, false, Remembered::No);
     }
 
-    fn fail(&self, order: crate::Ordered, why: String, remembered: Remembered) {
-        tracing::warn!(?order, %why, "an order failed");
+    fn fail(&self, order: crate::Ordered, why: String, takes_writes: bool, remembered: Remembered) {
+        tracing::warn!(?order, %why, takes_writes, "an order failed");
         let failed = crate::TellFailed {
             order: Some(order),
             why,
+            takes_writes,
         };
         let mut state = self.state();
         let heard = state.talk.as_ref().is_some_and(|talk| {

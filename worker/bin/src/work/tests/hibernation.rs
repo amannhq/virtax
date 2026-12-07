@@ -454,6 +454,7 @@ impl StorageLink for Between {
                                         trace: None,
                                     }),
                                     why: format!("no such point {}", keep.point),
+                                    ..Default::default()
                                 })),
                             })),
                         };

@@ -99,7 +99,7 @@ fn a_live_layer_followed_while_it_is_written_is_taken_over_exactly_where_it_was_
     );
     switched(&place, "v-0", "worker-0", "worker-1");
     let taken = destination
-        .take_over(&volume, &released.tail)
+        .take_over(&volume, &released.tail, false)
         .expect("a take over");
     model.check(&taken);
     source.give_up_volume(&volume).expect("given up");
@@ -150,7 +150,7 @@ fn a_follower_left_behind_by_given_back_segments_reads_on_from_the_newest_checkp
         .expect("a release");
     switched(&place, "v-0", "worker-0", "worker-1");
     let taken = destination
-        .take_over(&volume, &released.tail)
+        .take_over(&volume, &released.tail, false)
         .expect("a take over after reading from the newest checkpoint");
     model.check(&taken);
 }
@@ -178,11 +178,11 @@ fn a_take_over_is_refused_unless_the_pool_has_exactly_what_was_let_go() {
         ..released.tail.clone()
     };
     assert!(
-        destination.take_over(&volume, &more).is_err(),
+        destination.take_over(&volume, &more, false).is_err(),
         "a batch the pool does not have is never taken as written"
     );
     let taken = destination
-        .take_over(&volume, &released.tail)
+        .take_over(&volume, &released.tail, false)
         .expect("the take over as it was let go");
     model.check(&taken);
 }
@@ -245,7 +245,7 @@ fn a_volume_with_frozen_layers_is_followed_and_taken_over_with_them() {
         .expect("a release");
     switched(&place, "v-1", "worker-0", "worker-1");
     let taken = destination
-        .take_over(&volume, &released.tail)
+        .take_over(&volume, &released.tail, false)
         .expect("a take over");
     assert_eq!(taken.layers().len(), 2);
     model.check(&taken);
@@ -272,7 +272,7 @@ fn a_volume_no_longer_followed_keeps_nothing_here() {
         seq: 0,
         newest: None,
     };
-    assert!(destination.take_over(&volume, &tail).is_err());
+    assert!(destination.take_over(&volume, &tail, false).is_err());
     assert!(
         local_files(&place, "worker-1", "v-0") == 0,
         "nothing of the live layer is kept by the follower"
@@ -309,7 +309,7 @@ fn a_worker_restarted_after_a_take_over_opens_the_disk_from_the_pool_only_with_a
     switched(&place, "v-0", "worker-0", "worker-1");
     left_at(&place, "v-0", released.tail.end, released.tail.seq);
     destination
-        .take_over(&volume, &released.tail)
+        .take_over(&volume, &released.tail, false)
         .expect("a take over");
     source.give_up_volume(&volume).expect("given up");
     destination.stop();
@@ -593,7 +593,7 @@ fn a_copy_a_crashed_open_held_aside_never_replaces_what_was_written_after_it() {
     switched(&place, "v-0", "worker-0", "worker-1");
     left_at(&place, "v-0", released.tail.end, released.tail.seq);
     let taken = destination
-        .take_over(&volume, &released.tail)
+        .take_over(&volume, &released.tail, false)
         .expect("a take over");
     source.give_up_volume(&volume).expect("given up");
     place
@@ -856,7 +856,7 @@ fn how_long_a_disk_shaped_like_stagings_busiest_takes_to_follow_and_take_over() 
     switched(&place, live, "worker-0", "worker-1");
     let started = Instant::now();
     let taken = destination
-        .take_over(&volume, &released.tail)
+        .take_over(&volume, &released.tail, false)
         .expect("a take over");
     let take_over_took = started.elapsed();
     let mut whole = vec![0u8; size as usize];
@@ -1121,7 +1121,7 @@ fn a_follower_behind_the_grants_reads_on_from_the_places_the_writer_named() {
     switched(&place, "v-0", "worker-0", "worker-1");
     behind.hidden.lock().expect("hidden").clear();
     let taken = destination
-        .take_over(&volume, &released.tail)
+        .take_over(&volume, &released.tail, false)
         .expect("a take over, once the view has the switch and the grants before it");
     model.check(&taken);
     source.give_up_volume(&volume).expect("given up");
@@ -1219,7 +1219,473 @@ fn a_follow_carrying_the_writers_places_keeps_up_with_a_writer_the_view_lags() {
         .extend(withheld);
     switched(&place, "v-0", "worker-0", "worker-1");
     let taken = destination
-        .take_over(&volume, &released.tail)
+        .take_over(&volume, &released.tail, false)
         .expect("a take over");
     model.check(&taken);
+}
+
+/// A source that wrote a live layer and let it go for a switch, and a
+/// destination following it: the layer released and the cluster's switch
+/// done, ready to be taken over on `worker-1`.
+fn let_go_to_worker_1(place: &Place, model: &mut Model) -> (Arc<Engine>, Arc<Engine>, Tail) {
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    for round in 0..4u64 {
+        scribble(model, &disk, 300 + round, 150);
+        overwrite(model, &disk, 4, MIB);
+        disk.flush().expect("a flush");
+        destination
+            .follow(&volume, Some(pushed(place, "v-0")))
+            .expect("a follow on");
+    }
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(place, "v-0", "worker-0", "worker-1");
+    (source, destination, released.tail)
+}
+
+/// What was told of `v` and its live layer since `since`: a push further,
+/// a freeze or segments given back.
+fn changes_of_v(place: &Place, since: usize, pushed_before: u64) -> Vec<Told> {
+    place.record.told()[since..]
+        .iter()
+        .filter(|told| match told {
+            Told::Pushed { layer, through, .. } => {
+                layer.as_str() == "v-0" && *through > pushed_before
+            }
+            Told::Frozen { volume, .. } => volume.as_str() == "v",
+            Told::GivenBack { layer, .. } => *layer == AnyLayer::Disk(LayerName::from("v-0")),
+            _ => false,
+        })
+        .cloned()
+        .collect()
+}
+
+/// A volume taken over until it is resumed writes nothing of its live layer:
+/// a write waits, nothing is pushed further, frozen or given back, and the
+/// layer's log stays where it was let go; once resumed the write lands.
+#[test]
+fn a_volume_taken_over_until_resumed_writes_nothing_until_it_is_resumed() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+    let taken = destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    assert!(taken.held(), "the live layer is held until it is resumed");
+    model.check(&taken);
+    let before = stats(&destination, "v-0");
+    let told = place.record.told().len();
+    let data = pattern(77, 64 * 1024);
+    let (done, written) = std::sync::mpsc::channel();
+    let writing = {
+        let taken = Arc::clone(&taken);
+        let data = data.clone();
+        thread::spawn(move || {
+            let _ = done.send(taken.write(0, &data).map_err(|error| error.to_string()));
+        })
+    };
+    assert!(
+        written.recv_timeout(Duration::from_millis(500)).is_err(),
+        "a write waits while the layer is held"
+    );
+    thread::sleep(Duration::from_millis(300));
+    let held = stats(&destination, "v-0");
+    assert_eq!(
+        (held.end, held.pushed, held.checkpoint, &held.given_back),
+        (
+            before.end,
+            before.pushed,
+            before.checkpoint,
+            &before.given_back
+        ),
+        "nothing of the layer changes while it is held"
+    );
+    assert_eq!(changes_of_v(&place, told, before.pushed), Vec::new());
+    destination.resume(&volume).expect("resumed");
+    assert_eq!(
+        written
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the waiting write is answered once the layer is resumed"),
+        Ok(())
+    );
+    writing.join().expect("the writer");
+    model.bytes[..data.len()].copy_from_slice(&data);
+    assert!(!taken.held());
+    source.give_up_volume(&volume).expect("given up");
+    scribble(&mut model, &taken, 400, 100);
+    taken.flush().expect("a flush");
+    settle(&destination);
+    model.check(&taken);
+    destination.stop();
+    source.stop();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-2"));
+    model.check(&place.worker("worker-2").warm(&volume).expect("warm"));
+}
+
+/// A volume taken over until it is resumed, whose machine does not come to
+/// run there, is left exactly as the worker it came from let it go: dropped
+/// there it is given up, never frozen, a write that waited fails, and the
+/// worker it came from takes its live layer back and writes on.
+#[test]
+fn a_volume_taken_over_for_a_machine_that_does_not_run_there_is_left_as_it_was_let_go() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+    let taken = destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    let before = stats(&destination, "v-0");
+    let told = place.record.told().len();
+    let (done, written) = std::sync::mpsc::channel();
+    let writing = {
+        let taken = Arc::clone(&taken);
+        thread::spawn(move || {
+            let _ = done.send(
+                taken
+                    .write(0, &pattern(78, 4096))
+                    .map_err(|error| error.to_string()),
+            );
+        })
+    };
+    thread::sleep(Duration::from_millis(200));
+    destination.drop_volume(&volume).expect("dropped");
+    assert!(destination.disk(&volume).is_none());
+    assert!(
+        written
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the waiting write is answered")
+            .is_err(),
+        "a write that waited fails once the volume is given up"
+    );
+    writing.join().expect("the writer");
+    assert!(place.record.told()[told..].contains(&Told::Dropped(volume.clone())));
+    assert_eq!(
+        changes_of_v(&place, told, before.pushed),
+        Vec::new(),
+        "nothing of the layer is pushed further, frozen or given back"
+    );
+    switched(&place, "v-0", "worker-1", "worker-0");
+    source.resume(&volume).expect("taken back");
+    let back = source.disk(&volume).expect("still open on the source");
+    model.check(&back);
+    scribble(&mut model, &back, 500, 100);
+    back.flush().expect("a flush");
+    settle(&source);
+    model.check(&back);
+    source.stop();
+    destination.stop();
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-2"));
+    model.check(&place.worker("worker-2").warm(&volume).expect("warm"));
+}
+
+/// How long the writes a machine makes while its disk is held wait once the
+/// disk is resumed: eight writers waiting, from the resume to each answer,
+/// idle and with every other processor busy. Run with --ignored --nocapture.
+#[test]
+#[ignore = "a measurement"]
+fn how_long_writes_wait_once_a_held_volume_is_resumed() {
+    for loaded in [false, true] {
+        let busy = Arc::new(AtomicBool::new(loaded));
+        let cpus = thread::available_parallelism().map_or(2, std::num::NonZero::get);
+        let spinning: Vec<_> = (1..if loaded { cpus } else { 1 })
+            .map(|_| {
+                let busy = Arc::clone(&busy);
+                thread::spawn(move || {
+                    let mut spin = 0u64;
+                    while busy.load(Ordering::Relaxed) {
+                        spin = std::hint::black_box(spin.wrapping_add(1));
+                    }
+                })
+            })
+            .collect();
+        let mut waited = Vec::new();
+        for _ in 0..20 {
+            let place = Place::small();
+            let volume = VolumeName::from("v");
+            let mut model = Model::new(SIZE);
+            let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+            let taken = destination
+                .take_over(&volume, &tail, true)
+                .expect("a take over");
+            let (done, answered) = std::sync::mpsc::channel();
+            let writers: Vec<_> = (0..8u64)
+                .map(|writer| {
+                    let taken = Arc::clone(&taken);
+                    let done = done.clone();
+                    thread::spawn(move || {
+                        taken
+                            .write(writer * MIB, &pattern(writer + 1, 64 * 1024))
+                            .expect("a write");
+                        let _ = done.send(Instant::now());
+                    })
+                })
+                .collect();
+            thread::sleep(Duration::from_millis(50));
+            let resumed = Instant::now();
+            destination.resume(&volume).expect("resumed");
+            for _ in 0..8 {
+                let at = answered
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("a write is answered");
+                waited.push(at.saturating_duration_since(resumed));
+            }
+            for writer in writers {
+                writer.join().expect("a writer");
+            }
+            destination.stop();
+            source.stop();
+        }
+        busy.store(false, Ordering::Relaxed);
+        for thread in spinning {
+            thread.join().expect("a busy thread");
+        }
+        waited.sort();
+        let at = |part: f64| waited[((waited.len() - 1) as f64 * part) as usize];
+        eprintln!(
+            "writes after the resume, {}: {} writes, median {:?}, p90 {:?}, p99 {:?}, most {:?}",
+            if loaded { "loaded" } else { "idle" },
+            waited.len(),
+            at(0.5),
+            at(0.9),
+            at(0.99),
+            waited[waited.len() - 1]
+        );
+    }
+}
+
+/// Giving up a volume that is not warm here (this storage server lost it, or
+/// gave it up already) tells it dropped at once: whoever ordered it hears an
+/// answer, and nothing is opened.
+#[test]
+fn a_volume_given_up_that_is_not_warm_here_is_told_dropped() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let engine = place.worker("worker-1");
+    let told = place.record.told().len();
+    engine.give_up_volume(&volume).expect("given up");
+    assert!(engine.disk(&volume).is_none(), "nothing is opened");
+    assert!(place.record.told()[told..].contains(&Told::Dropped(volume.clone())));
+}
+
+/// A layer taken over held, whose machine then runs here (resumed) without
+/// writing, is frozen and sealed when its volume is dropped, as any layer this
+/// worker had: a third worker opens the frozen layer whole.
+#[test]
+fn a_volume_resumed_here_and_dropped_unwritten_is_frozen_and_sealed() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+    destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    destination
+        .resume(&volume)
+        .expect("resumed: its machine runs here");
+    source.give_up_volume(&volume).expect("given up");
+    let told = place.record.told().len();
+    destination.drop_volume(&volume).expect("dropped");
+    let fresh = place.record.told()[told..]
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen {
+                volume: frozen,
+                live,
+            } if *frozen == volume => Some(live.clone()),
+            _ => None,
+        })
+        .expect("its live layer is frozen");
+    assert!(
+        place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
+        "and sealed whole"
+    );
+    destination.stop();
+    source.stop();
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some(fresh.as_str()), Some("worker-2"));
+    model.check(
+        &place
+            .worker("worker-2")
+            .warm(&volume)
+            .expect("warm on a third worker"),
+    );
+}
+
+/// A held open of a local copy that has batches the pool has not yet keeps
+/// them here until it is resumed: nothing of it is pushed further while held.
+#[test]
+fn a_held_open_pushes_nothing_further_until_it_is_resumed() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    switched_to_worker_1(&place, &mut model);
+    let engine = place.worker("worker-1");
+    let disk = engine.warm(&volume).expect("warm");
+    written_and_stopped(&place, &mut model, &engine, &disk);
+    place.record.free("pool-a", 0, 512 * MIB, place.segment);
+    let again = place.worker("worker-1");
+    let held = again.warm_until_resumed(&volume).expect("a held open");
+    assert!(held.held());
+    let before = stats(&again, "v-0");
+    assert!(
+        before.pushed < before.end,
+        "batches the pool has not: {before:?}"
+    );
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        stats(&again, "v-0").pushed,
+        before.pushed,
+        "nothing pushed while held"
+    );
+    again.resume(&volume).expect("resumed");
+    settle(&again);
+    let after = stats(&again, "v-0");
+    assert!(after.pushed >= before.end, "pushed once resumed: {after:?}");
+    model.check(&held);
+}
+
+/// A write waiting on a held layer ends at once when the layer is marked
+/// given up, before the volume is let go.
+#[test]
+fn a_write_waiting_on_a_held_layer_ends_when_it_is_given_up() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+    let taken = destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    let (done, written) = std::sync::mpsc::channel();
+    let writing = {
+        let taken = Arc::clone(&taken);
+        thread::spawn(move || {
+            let _ = done.send(taken.write(0, &pattern(79, 4096)).is_err());
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    let ended = Instant::now();
+    taken.end_waiting();
+    assert_eq!(
+        written.recv_timeout(Duration::from_secs(1)),
+        Ok(true),
+        "the waiting write fails at once"
+    );
+    assert!(ended.elapsed() < Duration::from_secs(1));
+    writing.join().expect("the writer");
+    destination.give_up_volume(&volume).expect("given up");
+    destination.stop();
+    source.stop();
+}
+
+/// The places granted to a held layer that hold no header of it are not
+/// given back while it is held, since the worker it came from may still
+/// write them; once resumed here they are.
+#[test]
+fn strays_of_a_held_layer_are_given_back_only_once_it_is_resumed() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    switched_to_worker_1(&place, &mut model);
+    let stray = held_stray(&place, "worker-1", "v-0");
+    let engine = place.worker("worker-1");
+    let since = place.record.told().len();
+    let disk = engine.warm_until_resumed(&volume).expect("a held open");
+    assert!(disk.held());
+    let given_back = |since: usize| {
+        place.record.told()[since..].contains(&Told::GivenBack {
+            layer: AnyLayer::Disk(LayerName::from("v-0")),
+            segments: vec![stray.clone()],
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    assert!(!given_back(since), "not given back while held");
+    engine.resume(&volume).expect("resumed");
+    assert!(given_back(since), "given back once resumed");
+    model.check(&disk);
+}
+
+/// A held takeover whose storage server starts again before the volume is let
+/// go: the worker, which knows the machine never ran there, orders it given
+/// up, and the restarted server, which has nothing of it warm, tells it
+/// dropped without opening it: nothing is frozen, sealed or written into the
+/// pool. (A drop here would open its copy writable and freeze it.)
+#[test]
+fn a_held_takeover_given_up_after_a_storage_restart_is_never_frozen() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+    let taken = destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    assert!(taken.held());
+    destination.stop();
+    let pool = std::fs::read(place.dir.path().join("pool")).expect("the pool");
+    let told = place.record.told().len();
+    let restarted = place.worker("worker-1");
+    restarted.give_up_volume(&volume).expect("given up");
+    assert!(restarted.disk(&volume).is_none(), "nothing is opened");
+    let after: Vec<Told> = place.record.told()[told..].to_vec();
+    assert!(after.contains(&Told::Dropped(volume.clone())), "{after:?}");
+    assert!(
+        !after.iter().any(|told| matches!(
+            told,
+            Told::Frozen { .. } | Told::Whole(_) | Told::Pushed { .. } | Told::GivenBack { .. }
+        )),
+        "nothing frozen, sealed, pushed or given back: {after:?}"
+    );
+    assert!(
+        std::fs::read(place.dir.path().join("pool")).expect("the pool") == pool,
+        "the pool is byte for byte as it was"
+    );
+    switched(&place, "v-0", "worker-1", "worker-0");
+    source
+        .resume(&volume)
+        .expect("taken back by the worker it came from");
+    let back = source.disk(&volume).expect("open there still");
+    model.check(&back);
+    scribble(&mut model, &back, 600, 50);
+    back.flush().expect("a flush");
+    settle(&source);
+    model.check(&back);
+    restarted.stop();
+    source.stop();
+}
+
+/// A GiveUp of a layer resumed meanwhile is refused as one that takes writes
+/// here, a reason the worker reads as such and lets the volume go by a Drop.
+#[test]
+fn giving_up_a_resumed_layer_is_refused_as_one_that_takes_writes() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+    destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    destination.resume(&volume).expect("resumed");
+    assert!(matches!(
+        destination.give_up_volume(&volume),
+        Err(virtax_storage::engine::EngineError::TakesWrites(refused)) if refused == volume
+    ));
+    destination.stop();
+    source.stop();
 }

@@ -54,6 +54,9 @@ pub struct Refused {
     pub by: InUse,
 }
 
+/// A held live layer and its places that hold no header of it.
+type HeldStrays = (LayerName, Vec<(PoolName, u64)>);
+
 pub struct Engine {
     pub(super) shared: Arc<Shared>,
     volumes: Arc<Mutex<HashMap<VolumeName, Slot>>>,
@@ -61,6 +64,10 @@ pub struct Engine {
     followers: Mutex<HashMap<VolumeName, Arc<follow::Follower>>>,
     doors: Mutex<HashMap<LayerName, Arc<Mutex<()>>>>,
     pushing: Mutex<Vec<Arc<Layer>>>,
+    /// The places granted to a held live layer that hold no header of it, by
+    /// volume: given back once it is resumed, as the worker it came from may
+    /// still write them until then.
+    held_strays: Mutex<HashMap<VolumeName, HeldStrays>>,
     forgetting: RwLock<()>,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
     pub(super) keeping: Mutex<BTreeSet<PointId>>,
@@ -133,6 +140,7 @@ impl Engine {
             followers: Mutex::new(HashMap::new()),
             doors: Mutex::new(HashMap::new()),
             pushing: Mutex::new(Vec::new()),
+            held_strays: Mutex::default(),
             forgetting: RwLock::new(()),
             memory_work: Mutex::new(HashMap::new()),
             keeping: Mutex::new(BTreeSet::new()),
@@ -216,6 +224,18 @@ impl Engine {
     }
 
     pub fn warm(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
+        self.warm_as(volume, false)
+    }
+
+    /// Warms `volume` for a machine on its way here that has not run here: a
+    /// live layer this opens is held released until [`Engine::resume`], as
+    /// one taken over is, and nothing of it is given back. A volume warm here
+    /// already is answered as it is.
+    pub fn warm_until_resumed(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
+        self.warm_as(volume, true)
+    }
+
+    fn warm_as(&self, volume: &VolumeName, until_resumed: bool) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
@@ -253,7 +273,13 @@ impl Engine {
             frozen.push(self.frozen_layer(name, &segments)?);
         }
         let live = match &chain.live {
-            Some(name) => Some(self.live_layer(volume, name, record.left.as_ref(), &segments)?),
+            Some(name) => Some(self.live_layer(
+                volume,
+                name,
+                record.left.as_ref(),
+                &segments,
+                until_resumed,
+            )?),
             None => None,
         };
         let extents: usize = frozen
@@ -637,6 +663,31 @@ impl Engine {
     /// written, before a crash or because the write failed. Were they kept,
     /// sealing the layer would seal them for it, and a reader would find a
     /// place sealed for the layer that holds another.
+    /// Gives back the strays kept when `volume`'s live layer was opened held,
+    /// now that it is resumed here.
+    pub(super) fn give_back_held_strays(&self, volume: &VolumeName) {
+        let kept = self
+            .held_strays
+            .lock()
+            .ok()
+            .and_then(|mut held| held.remove(volume));
+        if let Some((layer, segments)) = kept {
+            tracing::warn!(%volume, %layer, places = ?segments, "places granted to a held layer hold no header of it; it is resumed here, so they are given back");
+            self.shared.tell(Told::GivenBack {
+                layer: AnyLayer::Disk(layer),
+                segments,
+            });
+        }
+    }
+
+    /// Forgets the strays kept for `volume`'s held live layer: it is given up
+    /// here, and they are the next writer's.
+    pub(super) fn forget_held_strays_of(&self, volume: &VolumeName) {
+        if let Ok(mut held) = self.held_strays.lock() {
+            held.remove(volume);
+        }
+    }
+
     fn give_back_strays(&self, name: &LayerName, found: &Found) {
         if found.strays.is_empty() {
             return;
@@ -732,6 +783,7 @@ impl Engine {
             failure: None,
             dropped: false,
             released: false,
+            held: false,
             quiet: false,
         };
         let layer = Layer::new(name.clone(), store, ExtentMap::from_extents(&extents), log);
@@ -799,6 +851,7 @@ impl Engine {
             failure: None,
             dropped: false,
             released: false,
+            held: false,
             quiet: false,
         };
         let from = replayed.from;
@@ -864,6 +917,7 @@ impl Engine {
             failure: None,
             dropped: false,
             released: false,
+            held: false,
             quiet: false,
         };
         let layer = Layer::new(name.clone(), store, replayed.map, log);
@@ -882,8 +936,11 @@ impl Engine {
         name: &LayerName,
         left: Option<&LiveLeft>,
         segments: &[Segment],
+        until_resumed: bool,
     ) -> Result<Arc<Layer>, EngineError> {
-        self.opening(name, || self.live_layer_once(volume, name, left, segments))
+        self.opening(name, || {
+            self.live_layer_once(volume, name, left, segments, until_resumed)
+        })
     }
 
     fn live_layer_once(
@@ -892,9 +949,13 @@ impl Engine {
         name: &LayerName,
         left: Option<&LiveLeft>,
         segments: &[Segment],
+        until_resumed: bool,
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
             short_of_left(volume, &layer, left)?;
+            if until_resumed && !layer.is_released() {
+                layer.hold_released();
+            }
             return Ok(layer);
         }
         self.refuse_while_held(volume, name)?;
@@ -949,7 +1010,17 @@ impl Engine {
         if let Some(refused) = refused {
             return Err(refused);
         }
-        self.give_back_strays(name, &found);
+        match until_resumed {
+            true => {
+                layer.hold_released();
+                if !found.strays.is_empty()
+                    && let Ok(mut held) = self.held_strays.lock()
+                {
+                    held.insert(volume.clone(), (name.clone(), found.strays.clone()));
+                }
+            }
+            false => self.give_back_strays(name, &found),
+        }
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
@@ -996,6 +1067,7 @@ impl Engine {
             failure: None,
             dropped: false,
             released: false,
+            held: false,
             quiet: false,
         };
         Ok(Layer::new(name.clone(), store, ExtentMap::default(), log))

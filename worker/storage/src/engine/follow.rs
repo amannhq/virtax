@@ -282,8 +282,16 @@ impl Engine {
     /// Opens `volume` here from where it was followed, its live layer still
     /// live: the log read on to the end the worker it left left it at, and
     /// written on from the next segment of the pool. Answered only when that
-    /// end and its batches are exactly what the pool has.
-    pub fn take_over(&self, volume: &VolumeName, tail: &Tail) -> Result<Arc<Disk>, EngineError> {
+    /// end and its batches are exactly what the pool has. `until_resumed`, the
+    /// live layer is held released: nothing of it is appended, relocated,
+    /// cleaned, checkpointed or given back until [`Engine::resume`], and a
+    /// write meanwhile waits.
+    pub fn take_over(
+        &self,
+        volume: &VolumeName,
+        tail: &Tail,
+        until_resumed: bool,
+    ) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
@@ -339,7 +347,7 @@ impl Engine {
             )));
         }
         let frozen: Vec<Arc<Layer>> = following.frozen.iter().flatten().cloned().collect();
-        let live = self.carried_on(&tail.live, following, tail.newest)?;
+        let live = self.carried_on(&tail.live, following, tail.newest, until_resumed)?;
         let extents: usize = frozen
             .iter()
             .chain(std::iter::once(&live))
@@ -421,24 +429,30 @@ impl Engine {
             live.resume();
             tracing::info!(%volume, live = %live.name, "a released volume is taken back and goes on here");
         }
+        self.give_back_held_strays(volume);
         Ok(())
     }
 
     /// Gives up a released volume once another worker has it: nothing of its
     /// live layer is pushed or given back from here any more, as the places
     /// it holds are that worker's now.
+    /// A volume not warm here is given up already: that is told at once.
     pub fn give_up_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
         let opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
-        let disk = self
-            .disk(volume)
-            .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
+        let Some(disk) = self.disk(volume) else {
+            drop(opening);
+            tracing::info!(%volume, "a volume to be given up is not warm here: it is given up already");
+            self.forget_held_strays_of(volume);
+            self.shared
+                .tell(super::super::cluster::Told::Dropped(volume.clone()));
+            return Ok(());
+        };
+        self.forget_held_strays_of(volume);
         let chain = disk.chain();
         if let Some(live) = &chain.live
             && !live.is_released()
         {
-            return Err(EngineError::Invalid(format!(
-                "volume {volume} is not released, and its live layer is not given up"
-            )));
+            return Err(EngineError::TakesWrites(volume.clone()));
         }
         let slot = self
             .volumes
@@ -603,6 +617,7 @@ impl Engine {
         live: &LayerName,
         following: &mut Following,
         newest: Option<NewestCheckpoint>,
+        until_resumed: bool,
     ) -> Result<Arc<Layer>, EngineError> {
         let segment = self.shared.segment;
         let layer_tag = tag(live.as_str());
@@ -644,12 +659,16 @@ impl Engine {
                 failure: None,
                 dropped: false,
                 released: false,
+                held: false,
                 quiet: false,
             };
             let layer = Layer::new(live.clone(), store, replay.map, log);
             layer.set_newest_checkpoint(&following.checkpoint, newest, replay.from);
             layer
         };
+        if until_resumed {
+            layer.hold_released();
+        }
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)

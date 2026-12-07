@@ -1103,13 +1103,21 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// refuse a later start here.
     fn prune_arriving(&self, state: &State) {
         let node = self.node();
+        let holding: BTreeSet<MachineId> = lock(&self.held)
+            .0
+            .iter()
+            .filter(|(_, held)| !held.volumes.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
         let stale: Vec<MachineId> = lock(&self.arriving)
             .iter()
             .filter(|id| {
-                !state.machines.get(*id).is_some_and(|machine| {
-                    (machine.on.as_ref() == Some(&node) || machine.moving.as_ref() == Some(&node))
-                        && machine.wanted != Phase::Stopped
-                })
+                !holding.contains(*id)
+                    && !state.machines.get(*id).is_some_and(|machine| {
+                        (machine.on.as_ref() == Some(&node)
+                            || machine.moving.as_ref() == Some(&node))
+                            && machine.wanted != Phase::Stopped
+                    })
             })
             .cloned()
             .collect();
@@ -1117,6 +1125,57 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             tracing::info!(%id, "a machine kept as arriving here is no longer on its way here: it is let go");
             self.arriving(&id, false);
         }
+    }
+
+    /// The order that lets `volume` go here. A volume of a machine that never
+    /// ran here (held since its takeover, as the storage server last said,
+    /// or held here for a machine still kept as arriving here, as this
+    /// worker's own files record across restarts of either program) is given
+    /// up as it was
+    /// taken, never frozen: the worker it came from may take it back. Any
+    /// other is dropped, and so is every volume beside a storage server of a
+    /// build before, which holds nothing until resumed and lets a volume go
+    /// by a Drop as before. None for one given up so already and not warm here
+    /// since: ordering it let go again could open it here and freeze it.
+    fn letting_go(&self, volume: &VolumeName) -> Option<Order> {
+        let (held, given_up, refused, server_holds) = self.parts.link.heard.read(|heard| {
+            (
+                heard.held.contains(volume),
+                heard.given_up.contains(volume) || heard.giving_up.contains(volume),
+                heard.give_up_refused.contains(volume),
+                heard.server_holds,
+            )
+        });
+        if given_up {
+            return None;
+        }
+        if refused {
+            return Some(Order::Drop(volume.clone()));
+        }
+        let arriving = !held && server_holds && {
+            let arriving = lock(&self.arriving).clone();
+            lock(&self.held)
+                .0
+                .iter()
+                .any(|(id, machine)| arriving.contains(id) && machine.volumes.contains(volume))
+        };
+        match held || arriving {
+            true => {
+                tracing::info!(%volume, held, arriving, "a disk of a machine that did not run here is given up as it was taken");
+                Some(Order::GiveUp(volume.clone()))
+            }
+            false => Some(Order::Drop(volume.clone())),
+        }
+    }
+
+    /// Whether this worker holds volumes for `id`: while it does, a machine
+    /// kept as arriving here stays so, and its disks are let go as one that
+    /// never ran here.
+    fn holds_volumes_for(&self, id: &MachineId) -> bool {
+        lock(&self.held)
+            .0
+            .get(id)
+            .is_some_and(|held| !held.volumes.is_empty())
     }
 
     /// Keeps `id` as arriving here, or no longer, across restarts.
@@ -2811,7 +2870,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .read(|heard| idle_volumes(&heard.warm, &heard.dropped, &used));
         for volume in idle {
             tracing::info!(%volume, "no machine here uses this warm volume; it is dropped");
-            self.shared.parts.link.order(Order::Drop(volume));
+            if let Some(order) = self.shared.letting_go(&volume) {
+                self.shared.parts.link.order(order);
+            }
         }
     }
 
@@ -3372,16 +3433,27 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     async fn warm(&self, disks: &[Disk]) -> anyhow::Result<()> {
+        self.warm_as(disks, false).await
+    }
+
+    /// Warms `disks`; `held` for a machine on its way here that has not run
+    /// here: what this opens takes no write until it is resumed.
+    async fn warm_as(&self, disks: &[Disk], held: bool) -> anyhow::Result<()> {
         let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
         let warm = self.parts.link.heard.read(|heard| heard.warm.clone());
         for volume in volumes.iter().filter(|volume| !warm.contains(*volume)) {
-            self.parts.link.order(Order::Warm(volume.clone()));
+            self.parts.link.order(match held {
+                true => Order::WarmHeld(volume.clone()),
+                false => Order::Warm(volume.clone()),
+            });
         }
         let warmed = self
             .until_heard(
                 WARMING,
                 "its disks to be ready",
-                |order| matches!(order, Order::Warm(volume) if volumes.contains(volume)),
+                |order| {
+                    matches!(order, Order::Warm(volume) | Order::WarmHeld(volume) if volumes.contains(volume))
+                },
                 |heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
             )
             .await;
@@ -3395,12 +3467,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// has: each one's live layer frozen, whole in the pool and given up.
     async fn drop_volumes(&self, volumes: &[VolumeName]) -> anyhow::Result<()> {
         for volume in volumes {
-            self.parts.link.order(Order::Drop(volume.clone()));
+            if let Some(order) = self.letting_go(volume) {
+                self.parts.link.order(order);
+            }
         }
         self.until_heard(
             DROPPING,
             "its disks to be let go",
-            |order| matches!(order, Order::Drop(volume) if volumes.contains(volume)),
+            |order| {
+                matches!(order, Order::Drop(volume) | Order::GiveUp(volume) if volumes.contains(volume))
+            },
             |heard| volumes.iter().all(|volume| heard.dropped.contains(volume)),
         )
         .await
@@ -4812,10 +4888,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<()> {
-        if wanted.wanted == Phase::Stopped {
+        if wanted.wanted == Phase::Stopped && !self.holds_volumes_for(id) {
             self.arriving(id, false);
         }
         let local = self.running.as_ref().map(|running| running.phase);
+        if local == Some(Phase::Running) && wanted.on.as_ref() == Some(&self.node()) {
+            self.resume_held(id).await;
+        }
         if local == Some(Phase::Paused)
             && matches!(
                 wanted.wanted,
@@ -5375,6 +5454,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         .running
                         .as_ref()
                         .is_some_and(|running| running.phase == Phase::Running);
+                    if ran {
+                        self.resume_held(id).await;
+                    }
                     runs::started(&self.shared.runs, id, ran);
                 }
                 // The vmm may have resumed the guest and lost its answer: never
@@ -5629,6 +5711,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .running
                 .as_ref()
                 .is_some_and(|running| running.phase == Phase::Running);
+        if ran {
+            self.resume_held(id).await;
+        }
         runs::started(&self.shared.runs, id, ran);
         started
     }
@@ -5721,7 +5806,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let taken_over = switched.is_some() && self.disks_left_here(&volumes);
         let disks_ready = match taken_over {
             true => self.take_over_disks(&volumes).await,
-            false => self.warm(&wanted.disks).await,
+            false => self.warm_as(&wanted.disks, wanted.arriving.is_some()).await,
         };
         if let Err(error) = disks_ready {
             if adopted.is_some() {
