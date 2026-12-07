@@ -308,10 +308,11 @@ pub struct Heard {
     pub given_up: BTreeSet<VolumeName>,
     /// The volumes ordered given up whose answer has not come.
     pub giving_up: BTreeSet<VolumeName>,
-    /// The storage server said, on this link, that it holds a volume taken
-    /// over until it is resumed: one of a build before does not, and never
-    /// sees a GiveUp for a volume it was not told held.
-    pub server_holds: bool,
+    /// Whether the storage server holds a volume taken over until it is
+    /// resumed, as it said on this link: one of a build before does not, and
+    /// never sees a GiveUp for a volume it was not told held. None until this
+    /// link's word of it.
+    pub server_holds: Option<bool>,
     /// The volumes whose GiveUp the storage server refused because their live
     /// layer takes writes here (resumed meanwhile): let go by a Drop. Any
     /// other failure of a GiveUp is retried as a GiveUp.
@@ -668,7 +669,7 @@ async fn talk<C: Cluster>(
         connected_before = true;
         heard.change(|heard| {
             heard.held.clear();
-            heard.server_holds = false;
+            heard.server_holds = None;
         });
         heard.heard_from();
         let lost: Vec<_> = heard
@@ -757,6 +758,16 @@ async fn send_again(
         }
     }
     true
+}
+
+/// A new link whose storage server has not said yet what it holds, as the
+/// instant after a reconnect: for tests.
+#[cfg(test)]
+pub fn not_said_yet_for_test(heard: &Hearing) {
+    heard.change(|heard| {
+        heard.held.clear();
+        heard.server_holds = None;
+    });
 }
 
 /// What the storage server says, as the link hears it: for tests that play a
@@ -983,7 +994,7 @@ async fn hear<C: Cluster>(
                     cached: disk.cached,
                 }),
                 T::Local(local) => {
-                    heard.change(|heard| heard.server_holds = local.holds_until_resumed);
+                    heard.change(|heard| heard.server_holds = Some(local.holds_until_resumed));
                     cluster.register(Change::Local {
                         kept: local
                             .layers

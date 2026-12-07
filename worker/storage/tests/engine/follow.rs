@@ -1689,3 +1689,74 @@ fn giving_up_a_resumed_layer_is_refused_as_one_that_takes_writes() {
     destination.stop();
     source.stop();
 }
+
+/// Staging's VIR-101 case, the storage server running: a volume only
+/// followed here, whose switch made the record say it is open here, is told
+/// dropped: unfollowed, not opened, not frozen; the pool is as it was, and
+/// the source goes on with it.
+#[test]
+fn a_volume_only_followed_here_is_dropped_unopened() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 61, 100);
+    source
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    settle(&source);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    scribble(&mut model, &disk, 62, 60);
+    disk.flush().expect("a flush");
+    let destination = place.worker("worker-1");
+    destination
+        .follow(&volume, Some(pushed(&place, "v-1")))
+        .expect("a follow");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-1", "worker-0", "worker-1");
+    left_at(&place, "v-1", released.tail.end, released.tail.seq);
+    assert!(
+        place.dir.path().join("worker-1/layers/v-0/layer").exists(),
+        "the follow left a frozen layer of the volume here"
+    );
+    let segments = place.record.state.lock().expect("record").segments.clone();
+    let pool = std::fs::read(place.dir.path().join("pool")).expect("the pool");
+    let since = place.record.state.lock().expect("record").told.len();
+    destination.drop_volume(&volume).expect("dropped");
+    let told: Vec<Told> = place.record.state.lock().expect("record").told[since..]
+        .iter()
+        .filter(|(by, _)| by.as_str() == "worker-1")
+        .map(|(_, told)| told.clone())
+        .collect();
+    assert_eq!(
+        told,
+        vec![Told::Dropped(volume.clone())],
+        "only dropped is told"
+    );
+    assert!(
+        place.record.state.lock().expect("record").segments == segments,
+        "no segment is taken or given back"
+    );
+    assert!(
+        std::fs::read(place.dir.path().join("pool")).expect("the pool") == pool,
+        "nothing is written into the pool"
+    );
+    destination.stop();
+    source.resume(&volume).expect("taken back");
+    scribble(&mut model, &disk, 63, 60);
+    disk.flush().expect("a flush");
+    settle(&source);
+    source.stop();
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-2"));
+    model.check(&place.worker("worker-2").warm(&volume).expect("warm whole"));
+}

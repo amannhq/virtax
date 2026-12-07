@@ -32,6 +32,9 @@ const BRINGING: Duration = Duration::from_secs(600);
 const LETTING_GO: Duration = Duration::from_secs(10);
 const WARMING: Duration = Duration::from_secs(120);
 const DROPPING: Duration = Duration::from_secs(60);
+/// How long letting disks go waits for the storage server to say, on a new
+/// link, whether it holds a volume until it is resumed.
+const SERVER_SAYS: Duration = Duration::from_secs(10);
 /// How long a moved machine's run waits for it to run here.
 const RUNNING_HERE: Duration = Duration::from_secs(10);
 /// How long a worker a machine's pages come to waits for the layers the
@@ -1152,19 +1155,23 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if refused {
             return Some(Order::Drop(volume.clone()));
         }
-        let arriving = !held && server_holds && {
+        let arriving = !held && {
             let arriving = lock(&self.arriving).clone();
             lock(&self.held)
                 .0
                 .iter()
                 .any(|(id, machine)| arriving.contains(id) && machine.volumes.contains(volume))
         };
-        match held || arriving {
-            true => {
+        match (held, arriving, server_holds) {
+            (true, _, _) | (false, true, Some(true)) => {
                 tracing::info!(%volume, held, arriving, "a disk of a machine that did not run here is given up as it was taken");
                 Some(Order::GiveUp(volume.clone()))
             }
-            false => Some(Order::Drop(volume.clone())),
+            (false, true, None) => {
+                tracing::info!(%volume, "a disk of a machine that did not run here waits for the storage server to say whether it holds it");
+                None
+            }
+            (false, true, Some(false)) | (false, false, _) => Some(Order::Drop(volume.clone())),
         }
     }
 
@@ -3431,6 +3438,26 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Orders the storage server to let `volumes` go and waits until it
     /// has: each one's live layer frozen, whole in the pool and given up.
     async fn drop_volumes(&self, volumes: &[VolumeName]) -> anyhow::Result<()> {
+        if self
+            .parts
+            .link
+            .heard
+            .read(|heard| heard.server_holds.is_none())
+        {
+            let said = self
+                .until_heard(
+                    SERVER_SAYS,
+                    "the storage server to say whether it holds a volume until it is resumed",
+                    |_| false,
+                    |heard| heard.server_holds.is_some(),
+                )
+                .await;
+            if said.is_err() {
+                bail!(
+                    "its disks are not let go yet: the storage server has not said, on its new link, whether it holds a volume until it is resumed, and a disk of a machine that never ran here is let go only once it has"
+                );
+            }
+        }
         for volume in volumes {
             if let Some(order) = self.letting_go(volume) {
                 self.parts.link.order(order);

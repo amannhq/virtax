@@ -1135,6 +1135,12 @@ impl Engine {
     }
 
     pub fn drop_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
+        if self.disk(volume).is_none() && self.is_followed(volume) {
+            tracing::info!(%volume, "a volume this worker only follows is let go as it is: it is not opened here, and nothing of it is frozen here");
+            self.unfollow(volume);
+            self.shared.tell(Told::Dropped(volume.clone()));
+            return Ok(());
+        }
         if self.disk(volume).is_none() {
             let (record, segments) = match self.shared.cluster.volume(volume) {
                 Ok(found) => found,
