@@ -91,6 +91,97 @@ say() {
     printf 'virtax-node[%s]: %s\n' "$role" "$*"
 }
 
+# What this worker itself still holds of any machine, from the host alone, one
+# line each: the machines its held.json names, the regions in the host module,
+# and the taps of machines (named with the worker's --taps; the worker's own
+# defaults when its unit names none). A "?" is a holding that could not be
+# read, which is never taken for nothing, as are held.json and the taps when
+# there is no worker unit to say where they are; regions "-" is a host module
+# too old to say how many it has, where held.json and the taps decide alone.
+# The installer runs this function on its own to wait for a drained worker to
+# give everything up.
+worker_holds() {
+    local argv held taps machines regions found name
+    argv=$(systemctl show -p ExecStart --value virtax-worker.service 2>/dev/null || true)
+    held=$(grep -o -- '--held [^ ;]*' <<<"$argv" | head -n 1 | cut -d' ' -f2 || true)
+    held=${held:-/var/lib/virtax/worker/held.json}
+    taps=$(grep -o -- '--taps [^ ;]*' <<<"$argv" | head -n 1 | cut -d' ' -f2 || true)
+    taps=${taps:-vx}
+    machines=$(python3 -c '
+import json, os, sys
+path = sys.argv[1]
+if not os.path.exists(path):
+    print("")
+    raise SystemExit
+held = json.load(open(path))
+print(" ".join(sorted(held)) if isinstance(held, dict) else "?")' "$held" 2>/dev/null) || machines="?"
+    regions=$(python3 -c '
+import errno, fcntl, os, struct
+try:
+    fd = os.open("/dev/virtax-control", os.O_RDWR)
+except FileNotFoundError:
+    print(0)
+    raise SystemExit
+buf = bytearray(40)
+try:
+    fcntl.ioctl(fd, (3 << 30) | (40 << 16) | (ord("x") << 8) | 12, buf, True)
+except OSError as error:
+    if error.errno == errno.ENOTTY:
+        print("-")
+        raise SystemExit
+    raise
+print(struct.unpack("<5Q", buf)[4])' 2>/dev/null) || regions="?"
+    found=""
+    for name in /sys/class/net/"$taps"*; do
+        [ -e "$name" ] && found+="${found:+ }${name##*/}"
+    done
+    if [ -z "$argv" ]; then
+        # No worker unit to say where its held.json is and how its taps are named: neither can be read.
+        machines="?"
+        found="?"
+    fi
+    printf 'held\t%s\n' "$machines"
+    printf 'regions\t%s\n' "${regions:-?}"
+    printf 'taps\t%s\n' "$found"
+}
+
+# What the host module holds that unloading it would destroy, as "put_away layers regions": its put-away pages, its
+# memory layers (a capture's or a hibernation's may not be in the pool yet) and its regions; "?" when it cannot say,
+# a module too old to answer included. Nothing ("0 0 0") when it is not loaded.
+module_holds() {
+    python3 -c '
+import fcntl, os, struct
+try:
+    fd = os.open("/dev/virtax-control", os.O_RDWR)
+except FileNotFoundError:
+    print("0 0 0")
+    raise SystemExit
+buf = bytearray(40)
+fcntl.ioctl(fd, (3 << 30) | (40 << 16) | (ord("x") << 8) | 12, buf, True)
+in_memory, put_away, room, layers, regions = struct.unpack("<5Q", buf)
+print(put_away, layers, regions)' 2>/dev/null || echo "?"
+}
+
+# Whether installing host module $1 must be refused: it differs from the one installed, the loaded module would be
+# unloaded for it, and that module holds something unloading destroys, or cannot say. Nothing is changed when it is.
+module_swap_refused() {
+    local dest held
+    dest="/lib/modules/$(uname -r)/extra/virtax_host.ko"
+    if [ -f "$dest" ] && cmp -s "$1" "$dest"; then
+        return 1
+    fi
+    grep -q '^virtax_host ' /proc/modules || return 1
+    held=$(module_holds)
+    [ "$held" = "0 0 0" ] && return 1
+    echo "the host module would be replaced, and the loaded one holds what unloading it destroys or cannot say (put-away pages, memory layers, regions: $held); nothing on the worker is changed" >&2
+    return 0
+}
+
+# Whether worker_holds said ($1) that the worker holds nothing of any machine.
+holds_nothing() {
+    [ "$(awk -F'\t' '($1 == "held" && $2 != "") || ($1 == "regions" && $2 != "0" && $2 != "-") || ($1 == "taps" && $2 != "") { n++ } END { print n + 0 }' <<<"$1")" = 0 ]
+}
+
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
@@ -211,12 +302,15 @@ install_server_bundle() {
         install_unit "$unpack/systemd/virtax-console.service" virtax-console.service
         ;;
     worker)
+        local module
+        module=$(host_module_for "$unpack" "$(uname -r)") || exit 1
+        if module_swap_refused "$module"; then
+            exit 1
+        fi
         install_binary "$unpack/bin/virtax-worker" virtax-worker
         install_binary "$unpack/bin/virtax-vmm" virtax-vmm
         install_unit "$unpack/systemd/virtax-storage.service" virtax-storage.service
         install_unit "$unpack/systemd/virtax-worker.service" virtax-worker.service
-        local module
-        module=$(host_module_for "$unpack" "$(uname -r)") || exit 1
         install_host_module "$module"
         ;;
     ingress)
@@ -498,6 +592,16 @@ ensure_intel_apicv() {
     fi
 }
 
+# A drained worker that still holds anything of a machine (a machine held still for a move another worker has not
+# run yet, a region, a tap) is refused before anything on it is stopped or changed.
+if [ "$role" = "worker" ] && [ "$drained" -eq 1 ]; then
+    holds=$(worker_holds)
+    if ! holds_nothing "$holds"; then
+        echo "the worker is drained but still holds something of a machine; nothing on it is changed: $(tr '\n\t' '; ' <<<"$holds")" >&2
+        exit 1
+    fi
+fi
+
 # A worker on a kernel this release has no host module for is refused before anything on it is changed.
 kernel_checked=0
 if [ "$role" = "worker" ]; then
@@ -539,6 +643,18 @@ if [ "$daemon_reload" -eq 1 ]; then
     systemctl daemon-reload
 fi
 
+# Ends the vmms left in the worker's unit, which on a drained worker are spare ones only: never while the worker
+# holds anything of a machine, whose vmm would be among them.
+end_spare_vmms() {
+    local holds
+    holds=$(worker_holds)
+    if holds_nothing "$holds"; then
+        systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service 2>/dev/null || true
+    else
+        say "the worker holds something of a machine, so no vmm is ended: $(tr '\n\t' '; ' <<<"$holds")"
+    fi
+}
+
 ensure_service() {
     local unit=$1 should_restart=$2
     systemctl enable "$unit" >/dev/null
@@ -565,7 +681,7 @@ worker)
             systemctl stop virtax-worker.service
         fi
         if [ "$drained" -eq 1 ] && [ "$vmm_changed" -eq 1 ]; then
-            systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service 2>/dev/null || true
+            end_spare_vmms
         fi
         if systemctl is-active --quiet virtax-storage.service; then
             systemctl restart virtax-storage.service
@@ -580,7 +696,7 @@ worker)
             if systemctl is-active --quiet virtax-worker.service; then
                 systemctl stop virtax-worker.service
             fi
-            systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service 2>/dev/null || true
+            end_spare_vmms
             systemctl start virtax-worker.service
             say "virtax-worker restarted (refreshed spare VMMs)"
         else
