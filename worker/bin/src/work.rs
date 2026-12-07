@@ -1133,14 +1133,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// worker's own files record across restarts of either program) is given
     /// up as it was
     /// taken, never frozen: the worker it came from may take it back. Any
-    /// other is dropped. None for one given up so already and not warm here
+    /// other is dropped, and so is every volume beside a storage server of a
+    /// build before, which holds nothing until resumed and lets a volume go
+    /// by a Drop as before. None for one given up so already and not warm here
     /// since: ordering it let go again could open it here and freeze it.
     fn letting_go(&self, volume: &VolumeName) -> Option<Order> {
-        let (held, given_up, refused) = self.parts.link.heard.read(|heard| {
+        let (held, given_up, refused, server_holds) = self.parts.link.heard.read(|heard| {
             (
                 heard.held.contains(volume),
                 heard.given_up.contains(volume) || heard.giving_up.contains(volume),
                 heard.give_up_refused.contains(volume),
+                heard.server_holds,
             )
         });
         if given_up {
@@ -1149,7 +1152,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if refused {
             return Some(Order::Drop(volume.clone()));
         }
-        let arriving = !held && {
+        let arriving = !held && server_holds && {
             let arriving = lock(&self.arriving).clone();
             lock(&self.held)
                 .0

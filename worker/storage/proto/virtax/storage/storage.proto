@@ -171,6 +171,10 @@ message TellDropped {
 
 message TellLocal {
   repeated AnyLayer layers = 1;
+  // This storage server holds a volume taken over or warmed until_resumed
+  // (TellWarm.held). Told on every link; false from a storage server of a
+  // build before, which takes such a volume over writable.
+  bool holds_until_resumed = 2;
 }
 
 message TellDisk {

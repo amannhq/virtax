@@ -308,6 +308,10 @@ pub struct Heard {
     pub given_up: BTreeSet<VolumeName>,
     /// The volumes ordered given up whose answer has not come.
     pub giving_up: BTreeSet<VolumeName>,
+    /// The storage server said, on this link, that it holds a volume taken
+    /// over until it is resumed: one of a build before does not, and never
+    /// sees a GiveUp for a volume it was not told held.
+    pub server_holds: bool,
     /// The volumes whose GiveUp the storage server refused because their live
     /// layer takes writes here (resumed meanwhile): let go by a Drop. Any
     /// other failure of a GiveUp is retried as a GiveUp.
@@ -662,7 +666,10 @@ async fn talk<C: Cluster>(
         };
         tracing::info!(again = connected_before, at = %at.display(), "talking with the storage server");
         connected_before = true;
-        heard.change(|heard| heard.held.clear());
+        heard.change(|heard| {
+            heard.held.clear();
+            heard.server_holds = false;
+        });
         heard.heard_from();
         let lost: Vec<_> = heard
             .still_unanswered(&in_flight)
@@ -750,6 +757,14 @@ async fn send_again(
         }
     }
     true
+}
+
+/// What the storage server says, as the link hears it: for tests that play a
+/// storage server's words to a worker.
+#[cfg(test)]
+pub async fn heard_for_test<C: Cluster>(cluster: &C, heard: &Hearing, told: wire::told::Told) {
+    let said = wire::talk_answer::Said::Told(wire::Told { told: Some(told) });
+    let _ = hear(cluster, heard, said).await;
 }
 
 async fn hear<C: Cluster>(
@@ -968,6 +983,7 @@ async fn hear<C: Cluster>(
                     cached: disk.cached,
                 }),
                 T::Local(local) => {
+                    heard.change(|heard| heard.server_holds = local.holds_until_resumed);
                     cluster.register(Change::Local {
                         kept: local
                             .layers

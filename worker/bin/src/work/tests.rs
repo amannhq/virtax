@@ -2019,6 +2019,7 @@ impl FakeStorage {
     fn local(&self) -> Told {
         told(wire::told::Told::Local(wire::TellLocal {
             layers: self.here.lock().unwrap().local.clone(),
+            holds_until_resumed: true,
         }))
     }
 }

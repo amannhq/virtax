@@ -803,3 +803,67 @@ async fn a_disk_of_a_machine_stopped_while_arriving_is_given_up_never_dropped() 
     );
     coming.end().await;
 }
+
+/// Beside a storage server of the build before (it says nothing of holding a
+/// volume until resumed, takes a volume over writable and tells no `held`),
+/// a disk of a machine that never ran here is let go by a Drop as before:
+/// never a GiveUp that server would refuse at every pass.
+#[tokio::test]
+async fn beside_a_storage_server_of_the_build_before_a_disk_is_let_go_by_a_drop() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    coming.switched(Phase::Running);
+    let volume = VolumeName::from("m.root");
+    lock(&coming.shared.held)
+        .0
+        .entry(MachineId::from("m"))
+        .or_default()
+        .volumes = vec![volume.clone()];
+    let heard = &coming.shared.parts.link.heard;
+    let cluster = coming.local.as_ref();
+    crate::link::heard_for_test(
+        cluster,
+        heard,
+        wire::told::Told::Local(wire::TellLocal {
+            layers: Vec::new(),
+            holds_until_resumed: false,
+        }),
+    )
+    .await;
+    crate::link::heard_for_test(
+        cluster,
+        heard,
+        wire::told::Told::Warm(wire::TellWarm {
+            volume: volume.0.clone(),
+            live: "m.root.live".into(),
+            held: false,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(coming.shared.letting_go(&volume), Some(Order::Drop(dropped)) if dropped == volume),
+        "let go by a Drop, as the build before did"
+    );
+    crate::link::heard_for_test(
+        cluster,
+        heard,
+        wire::told::Told::Local(wire::TellLocal {
+            layers: Vec::new(),
+            holds_until_resumed: true,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(coming.shared.letting_go(&volume), Some(Order::GiveUp(given)) if given == volume),
+        "a storage server that holds until resumed is asked to give it up"
+    );
+    coming.end().await;
+}

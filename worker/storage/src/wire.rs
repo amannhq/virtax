@@ -313,6 +313,7 @@ pub fn told(told: &Told) -> crate::Told {
             }),
             Told::Local(layers) => crate::told::Told::Local(crate::TellLocal {
                 layers: layers.iter().map(any_layer_out).collect(),
+                holds_until_resumed: true,
             }),
             Told::Waiting(volumes) => crate::told::Told::Waiting(crate::TellWaiting {
                 volumes: volumes
