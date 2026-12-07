@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -17,6 +17,10 @@ use crate::state::ClusterState;
 
 const INSTALL_NODE_SCRIPT: &str = include_str!("../node/install-node.sh");
 const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(120);
+/// How far apart two looks at a drained worker must both find it holding
+/// nothing of any machine before it is changed.
+const HOLDS_APART: Duration = Duration::from_secs(5);
+const HOLDS_POLL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReleaseManifest {
@@ -634,9 +638,17 @@ async fn reconcile_workers(
                 })
                 .is_some_and(|member| member.membership() == Membership::Serving);
 
+            let drain_began = Instant::now();
             session
                 .drain_and_wait(&node.name, DrainFor::Update, drain_timeout)
                 .await?;
+            wait_until_worker_holds_nothing(
+                &node.ssh,
+                &node.name,
+                drain_began + drain_timeout,
+                drain_timeout,
+            )
+            .await?;
 
             let restarts = write_worker_configs(&node.ssh, files).await?;
             run_node_installer(&node.ssh, "worker", base_url, version, &restarts, true).await?;
@@ -695,6 +707,134 @@ async fn reconcile_workers(
     }
 
     Ok(())
+}
+
+/// What a worker itself still holds of any machine, as install-node.sh's
+/// `worker_holds` reads it on the host.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorkerHolds {
+    pub machines: String,
+    pub regions: String,
+    pub taps: String,
+}
+
+impl WorkerHolds {
+    pub(crate) fn parse(said: &str) -> Result<Self> {
+        let mut holds = WorkerHolds::default();
+        let mut seen = BTreeSet::new();
+        for line in said.lines() {
+            let Some((what, value)) = line.split_once('\t') else {
+                continue;
+            };
+            let value = value.trim().to_owned();
+            match what {
+                "held" => holds.machines = value,
+                "regions" => holds.regions = value,
+                "taps" => holds.taps = value,
+                _ => continue,
+            }
+            seen.insert(what.to_owned());
+        }
+        if seen.len() != 3 {
+            bail!("the worker did not say what it holds: {}", said.trim());
+        }
+        Ok(holds)
+    }
+
+    /// Nothing of any machine: no machine in held.json, no region in the
+    /// host module, no tap of a machine. A holding that could not be read
+    /// ("?") is never nothing; regions "-" is a host module too old to say,
+    /// where held.json and the taps decide alone.
+    pub(crate) fn is_nothing(&self) -> bool {
+        self.machines.is_empty()
+            && matches!(self.regions.as_str(), "0" | "-")
+            && self.taps.is_empty()
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.machines.is_empty() {
+            parts.push(format!("machines in held.json: {}", self.machines));
+        }
+        if !matches!(self.regions.as_str(), "0" | "-") {
+            parts.push(format!("regions in the host module: {}", self.regions));
+        }
+        if !self.taps.is_empty() {
+            parts.push(format!("taps of machines: {}", self.taps));
+        }
+        parts.join("; ")
+    }
+}
+
+/// The script that reads what a worker holds: install-node.sh's own
+/// `worker_holds`, so that the installer and the node look at the same things.
+pub(crate) fn worker_holds_script() -> Result<String> {
+    let start = INSTALL_NODE_SCRIPT
+        .find("worker_holds() {")
+        .context("install-node.sh has no worker_holds")?;
+    let end = start
+        + INSTALL_NODE_SCRIPT[start..]
+            .find("\n}\n")
+            .context("install-node.sh's worker_holds has no end")?
+        + 3;
+    Ok(format!(
+        "set -uo pipefail\n{}worker_holds\n",
+        &INSTALL_NODE_SCRIPT[start..end]
+    ))
+}
+
+/// Waits until worker `name` itself holds nothing of any machine, seen twice
+/// [`HOLDS_APART`] apart, before anything of it is stopped or changed: the
+/// cluster calls a worker drained from the moment its last machine's move is
+/// agreed, while the worker may still hold that machine still and whole until
+/// the worker it moved to runs it. Not reached by `deadline`, the run stops
+/// and the worker stays draining and unchanged.
+async fn wait_until_worker_holds_nothing(
+    target: &str,
+    name: &str,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<()> {
+    let script = worker_holds_script()?;
+    let mut nothing_since: Option<Instant> = None;
+    let mut said: Option<String> = None;
+    loop {
+        let output = ssh::run_stdin(target, "sudo bash -s", script.as_bytes())
+            .await
+            .with_context(|| format!("reading what worker '{name}' holds"))?;
+        let holds = WorkerHolds::parse(&output.stdout)
+            .with_context(|| format!("reading what worker '{name}' holds"))?;
+        if holds.is_nothing() {
+            match nothing_since {
+                Some(since) if since.elapsed() >= HOLDS_APART => {
+                    println!("  worker '{name}' holds nothing of any machine");
+                    return Ok(());
+                }
+                Some(_) => {}
+                None => nothing_since = Some(Instant::now()),
+            }
+        } else {
+            nothing_since = None;
+            let summary = holds.summary();
+            if said.as_deref() != Some(summary.as_str()) {
+                println!(
+                    "  worker '{name}' is drained and still holds {summary}; waiting for it to give that up"
+                );
+                said = Some(summary);
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out after {}s waiting for worker '{name}' to drain: the cluster calls it drained, and it still holds {}; worker remains in draining state and unchanged (run 'vx node undrain {name}' to restore placement)",
+                timeout.as_secs(),
+                match holds.is_nothing() {
+                    true => String::from("nothing only since a moment ago, not yet seen twice"),
+                    false => holds.summary(),
+                }
+            );
+        }
+        tokio::time::sleep(HOLDS_POLL).await;
+    }
 }
 
 async fn write_worker_configs(target: &str, files: &RenderedWorker) -> Result<Vec<&'static str>> {

@@ -365,6 +365,42 @@ fn run_service_convergence_with_vmm(
     drained: bool,
     vmm_changed: bool,
 ) -> (bool, Vec<String>) {
+    run_service_convergence_holding(
+        role,
+        active_units,
+        restart_flags,
+        daemon_reload,
+        drained,
+        vmm_changed,
+        NOTHING_HELD,
+    )
+}
+
+/// What `worker_holds` says of a worker that holds nothing of any machine.
+const NOTHING_HELD: &str = "held\t\nregions\t0\ntaps\t\n";
+
+/// install-node.sh's function `name`, as its text.
+fn install_node_function(name: &str) -> &'static str {
+    let start = INSTALL_NODE
+        .find(&format!("{name}() {{"))
+        .unwrap_or_else(|| panic!("install-node.sh has {name}"));
+    let end = start
+        + INSTALL_NODE[start..]
+            .find("\n}\n")
+            .unwrap_or_else(|| panic!("{name} ends"))
+        + 3;
+    &INSTALL_NODE[start..end]
+}
+
+fn run_service_convergence_holding(
+    role: &str,
+    active_units: &[&str],
+    restart_flags: &[&str],
+    daemon_reload: bool,
+    drained: bool,
+    vmm_changed: bool,
+    holds: &str,
+) -> (bool, Vec<String>) {
     let mark_start = INSTALL_NODE
         .find("mark_restart() {")
         .expect("install-node.sh has mark_restart");
@@ -404,10 +440,12 @@ fn run_service_convergence_with_vmm(
     }
 
     let script = format!(
-        "set -euo pipefail\nrole='{role}'\ndrained={}\nvmm_changed={}\nrestart_control=0\nrestart_console=0\nrestart_storage=0\nrestart_worker=0\nrestart_ingress=0\ndaemon_reload={}\nsay() {{ :; }}\n{}\n{}\n{}",
+        "set -euo pipefail\nrole='{role}'\ndrained={}\nvmm_changed={}\nrestart_control=0\nrestart_console=0\nrestart_storage=0\nrestart_worker=0\nrestart_ingress=0\ndaemon_reload={}\nsay() {{ :; }}\nworker_holds() {{ printf '{}'; }}\n{}\n{}\n{}\n{}",
         usize::from(drained),
         usize::from(vmm_changed),
         usize::from(daemon_reload),
+        holds,
+        install_node_function("holds_nothing"),
         &INSTALL_NODE[mark_start..mark_end],
         restart_invocations,
         &INSTALL_NODE[tail_start..],
@@ -592,5 +630,154 @@ fn install_node_refreshes_spare_vmms_only_when_drained_and_vmm_changed() {
             "restart virtax-storage.service",
             "start virtax-worker.service",
         ]
+    );
+}
+
+#[test]
+fn install_node_ends_no_vmm_of_a_drained_worker_that_still_holds_a_machine() {
+    let (ok, calls) = run_service_convergence_holding(
+        "worker",
+        &["virtax-storage.service", "virtax-worker.service"],
+        &["virtax-storage.service"],
+        false,
+        true,
+        true,
+        "held\tmch_a\nregions\t1\ntaps\tvirtax-xa\n",
+    );
+    assert!(ok);
+    assert!(
+        !calls.iter().any(|c| c.starts_with("kill ")),
+        "a vmm of a machine the worker holds must never be signalled: {calls:?}"
+    );
+}
+
+/// What install-node.sh's `worker_holds` says on this host, with the worker
+/// unit's command line as `argv`, the host module's device at `device` and the
+/// files in `dir`.
+fn worker_holds_here(dir: &std::path::Path, argv: &str, device: &str) -> String {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin dir");
+    crate::stubs::executable(
+        &bin.join("systemctl"),
+        &format!("#!/bin/sh\n[ \"$1\" = show ] && echo '{argv}'\nexit 0\n"),
+    );
+    let script = crate::up::worker_holds_script()
+        .expect("install-node.sh's worker_holds")
+        .replace("/dev/virtax-control", device);
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .expect("bash runs");
+    assert!(output.status.success(), "worker_holds runs: {output:?}");
+    String::from_utf8(output.stdout).expect("worker_holds says text")
+}
+
+#[test]
+fn the_installer_reads_a_drained_worker_holding_a_machine_still_as_not_drained() {
+    let dir = TempDir::new().expect("temp dir");
+    let held = dir.path().join("held.json");
+    let argv = format!(
+        "{{ path=/usr/local/bin/virtax-worker ; argv[]=/usr/local/bin/virtax-worker --held {} --taps vxt-none- --network ; }}",
+        held.display()
+    );
+    let device = dir.path().join("no-module").display().to_string();
+
+    std::fs::write(&held, r#"{"mch_a":{"volumes":["v"]}}"#).expect("held.json");
+    let holds = crate::up::WorkerHolds::parse(&worker_holds_here(dir.path(), &argv, &device))
+        .expect("what the worker holds");
+    assert_eq!(holds.machines, "mch_a");
+    assert!(
+        !holds.is_nothing(),
+        "a machine held still is something: {holds:?}"
+    );
+    assert!(holds.summary().contains("mch_a"), "{}", holds.summary());
+
+    std::fs::write(&held, "{}").expect("held.json");
+    let holds = crate::up::WorkerHolds::parse(&worker_holds_here(dir.path(), &argv, &device))
+        .expect("what the worker holds");
+    assert!(
+        holds.is_nothing(),
+        "no machine, no region, no tap: {holds:?}"
+    );
+
+    std::fs::remove_file(&held).expect("no held.json");
+    let holds = crate::up::WorkerHolds::parse(&worker_holds_here(dir.path(), &argv, &device))
+        .expect("what the worker holds");
+    assert!(
+        holds.is_nothing(),
+        "a worker without held.json holds no machine: {holds:?}"
+    );
+
+    std::fs::write(&held, "not json").expect("held.json");
+    let holds = crate::up::WorkerHolds::parse(&worker_holds_here(dir.path(), &argv, &device))
+        .expect("what the worker holds");
+    assert_eq!(holds.machines, "?");
+    assert!(
+        !holds.is_nothing(),
+        "what cannot be read is never nothing: {holds:?}"
+    );
+
+    std::fs::write(&held, "{}").expect("held.json");
+    let with_taps = argv.replace("vxt-none-", "lo");
+    let holds = crate::up::WorkerHolds::parse(&worker_holds_here(dir.path(), &with_taps, &device))
+        .expect("what the worker holds");
+    assert_eq!(holds.taps, "lo");
+    assert!(
+        !holds.is_nothing(),
+        "a tap of a machine is something: {holds:?}"
+    );
+}
+
+#[test]
+fn install_node_refuses_a_drained_worker_that_still_holds_a_machine_before_changing_it() {
+    let start = INSTALL_NODE
+        .find("# A drained worker that still holds anything")
+        .expect("install-node.sh refuses a worker that still holds something");
+    let end = start
+        + INSTALL_NODE[start..]
+            .find("\nfi\n")
+            .expect("the refusal ends")
+        + 4;
+    let refusal = &INSTALL_NODE[start..end];
+    let run = |holds: &str| {
+        Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -euo pipefail\nrole=worker\ndrained=1\nworker_holds() {{ printf '{holds}'; }}\n{}\n{refusal}\necho CHANGED\n",
+                install_node_function("holds_nothing")
+            ))
+            .output()
+            .expect("bash runs")
+    };
+    let refused = run("held\\tmch_a\\nregions\\t2\\ntaps\\tvirtax-xa\\n");
+    assert!(!refused.status.success(), "{refused:?}");
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains("mch_a") && said.contains("nothing on it is changed"),
+        "{said}"
+    );
+    assert!(!String::from_utf8_lossy(&refused.stdout).contains("CHANGED"));
+
+    let went_on = run(NOTHING_HELD);
+    assert!(went_on.status.success(), "{went_on:?}");
+    assert!(String::from_utf8_lossy(&went_on.stdout).contains("CHANGED"));
+}
+
+#[test]
+fn what_a_worker_holds_is_read_only_when_it_says_all_three() {
+    assert!(crate::up::WorkerHolds::parse("held\t\nregions\t0\n").is_err());
+    let unreadable = crate::up::WorkerHolds::parse("held\t\nregions\t?\ntaps\t\n").expect("parsed");
+    assert!(
+        !unreadable.is_nothing(),
+        "regions that cannot be read are never nothing"
     );
 }
