@@ -479,6 +479,7 @@ impl Engine {
         drop(opening);
         let frozen: Vec<Arc<Layer>> = chain.frozen.iter().rev().cloned().collect();
         self.give_up_unused(&frozen)?;
+        self.whole_again_before_letting_go(volume, &frozen);
         tracing::info!(%volume, "a volume another worker has now is let go here, its live layer still live");
         self.shared
             .tell(super::super::cluster::Told::Dropped(volume.clone()));
