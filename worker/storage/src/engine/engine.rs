@@ -216,6 +216,18 @@ impl Engine {
     }
 
     pub fn warm(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
+        self.warm_as(volume, false)
+    }
+
+    /// Warms `volume` for a machine on its way here that has not run here: a
+    /// live layer this opens is held released until [`Engine::resume`], as
+    /// one taken over is, and nothing of it is given back. A volume warm here
+    /// already is answered as it is.
+    pub fn warm_until_resumed(&self, volume: &VolumeName) -> Result<Arc<Disk>, EngineError> {
+        self.warm_as(volume, true)
+    }
+
+    fn warm_as(&self, volume: &VolumeName, until_resumed: bool) -> Result<Arc<Disk>, EngineError> {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
@@ -253,7 +265,13 @@ impl Engine {
             frozen.push(self.frozen_layer(name, &segments)?);
         }
         let live = match &chain.live {
-            Some(name) => Some(self.live_layer(volume, name, record.left.as_ref(), &segments)?),
+            Some(name) => Some(self.live_layer(
+                volume,
+                name,
+                record.left.as_ref(),
+                &segments,
+                until_resumed,
+            )?),
             None => None,
         };
         let extents: usize = frozen
@@ -882,8 +900,11 @@ impl Engine {
         name: &LayerName,
         left: Option<&LiveLeft>,
         segments: &[Segment],
+        until_resumed: bool,
     ) -> Result<Arc<Layer>, EngineError> {
-        self.opening(name, || self.live_layer_once(volume, name, left, segments))
+        self.opening(name, || {
+            self.live_layer_once(volume, name, left, segments, until_resumed)
+        })
     }
 
     fn live_layer_once(
@@ -892,6 +913,7 @@ impl Engine {
         name: &LayerName,
         left: Option<&LiveLeft>,
         segments: &[Segment],
+        until_resumed: bool,
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
             short_of_left(volume, &layer, left)?;
@@ -949,7 +971,10 @@ impl Engine {
         if let Some(refused) = refused {
             return Err(refused);
         }
-        self.give_back_strays(name, &found);
+        match until_resumed {
+            true => layer.hold_released(),
+            false => self.give_back_strays(name, &found),
+        }
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
