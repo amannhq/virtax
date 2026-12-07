@@ -5,6 +5,7 @@ role=""
 base_url=""
 version=""
 drained=0
+holds_wait=0
 vmm_changed=0
 restart_control=0
 restart_console=0
@@ -14,7 +15,7 @@ restart_ingress=0
 daemon_reload=0
 
 usage() {
-    echo "usage: install-node.sh --role <control|worker|ingress> --base-url <url> --version <version> [--restart <service>] [--drained]" >&2
+    echo "usage: install-node.sh --role <control|worker|ingress> --base-url <url> --version <version> [--restart <service>] [--drained] [--holds-wait <seconds>]" >&2
     exit 2
 }
 
@@ -65,6 +66,10 @@ while [ $# -gt 0 ]; do
         drained=1
         shift
         ;;
+    --holds-wait)
+        holds_wait=${2:-}
+        shift 2
+        ;;
     *)
         usage
         ;;
@@ -78,6 +83,9 @@ esac
 
 [ -n "$base_url" ] || usage
 [ -n "$version" ] || usage
+case "$holds_wait" in
+'' | *[!0-9]*) usage ;;
+esac
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "install-node.sh must run as root" >&2
@@ -185,19 +193,48 @@ in_memory, put_away, room, layers, regions = struct.unpack("<5Q", buf)
 print(put_away, layers, regions)' 2>/dev/null || echo "?"
 }
 
-# Whether installing host module $1 must be refused: it differs from the one installed, the loaded module would be
-# unloaded for it, and that module holds something unloading destroys, or cannot say. Nothing is changed when it is.
-module_swap_refused() {
+# What the loaded host module holds that keeps host module $1 from being installed, as module_holds says it, or
+# nothing when it may be: the same module, none loaded, or a loaded one that holds nothing. Says so on its output.
+module_swap_holds() {
     local dest held
     dest="/lib/modules/$(uname -r)/extra/virtax_host.ko"
     if [ -f "$dest" ] && cmp -s "$1" "$dest"; then
-        return 1
+        return 0
     fi
-    grep -q '^virtax_host ' /proc/modules || return 1
+    grep -q '^virtax_host ' /proc/modules || return 0
     held=$(module_holds)
-    [ "$held" = "0 0 0" ] && return 1
+    [ "$held" = "0 0 0" ] || echo "$held"
+}
+
+# Whether installing host module $1 must be refused: it differs from the one installed, the loaded module would be
+# unloaded for it, and that module holds something unloading destroys, or cannot say. Nothing is changed when it is.
+module_swap_refused() {
+    local held
+    held=$(module_swap_holds "$1")
+    [ -n "$held" ] || return 1
     echo "the host module would be replaced, and the loaded one holds what unloading it destroys or cannot say (put-away pages, memory layers, regions: $held); nothing on the worker is changed" >&2
     return 0
+}
+
+# Waits up to $2 seconds for the loaded host module to hold nothing that keeps host module $1 from being installed,
+# as a drained worker gives up what it held; answers whether it may be installed. Nothing is changed meanwhile, and a
+# worker whose module still holds something at the end is left as it is, draining.
+module_swap_waited() {
+    local module=$1 seconds=$2 held said="" deadline
+    deadline=$((SECONDS + seconds))
+    while :; do
+        held=$(module_swap_holds "$module")
+        [ -n "$held" ] || return 0
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "the worker did not drain within ${seconds}s: the host module would be replaced, and the loaded one still holds what unloading it destroys or cannot say (put-away pages, memory layers, regions: $held); nothing on the worker is changed, and it stays draining" >&2
+            return 1
+        fi
+        if [ "$held" != "$said" ]; then
+            say "the host module still holds put-away pages, memory layers, regions: $held; waiting up to $((deadline - SECONDS))s for the drained worker to give them up"
+            said=$held
+        fi
+        sleep 2
+    done
 }
 
 # Whether worker_holds said ($1) that the worker holds nothing of any machine.
@@ -357,7 +394,7 @@ install_server_bundle() {
     worker)
         local module
         module=$(host_module_for "$unpack" "$(uname -r)") || exit 1
-        if module_swap_refused "$module"; then
+        if ! module_swap_waited "$module" "$holds_wait"; then
             exit 1
         fi
         install_host_module "$module"

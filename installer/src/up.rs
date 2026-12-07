@@ -511,7 +511,7 @@ async fn install_controls(
         if console_changed {
             restarts.push("virtax-console.service");
         }
-        run_node_installer(&node.ssh, "control", base_url, version, &restarts, false).await?;
+        run_node_installer(&node.ssh, "control", base_url, version, &restarts, None).await?;
         wait_for_tcp(&node.ssh, &node.at, virtax_control_api::PORT, &node.name).await?;
     }
     Ok(())
@@ -582,7 +582,7 @@ async fn reconcile_workers(
             node.name, node.ssh
         );
         let restarts = write_worker_configs(&node.ssh, files).await?;
-        run_node_installer(&node.ssh, "worker", base_url, version, &restarts, false).await?;
+        run_node_installer(&node.ssh, "worker", base_url, version, &restarts, None).await?;
         wait_for_tcp(
             &node.ssh,
             &node.at.to_string(),
@@ -651,7 +651,16 @@ async fn reconcile_workers(
             .await?;
 
             let restarts = write_worker_configs(&node.ssh, files).await?;
-            run_node_installer(&node.ssh, "worker", base_url, version, &restarts, true).await?;
+            let left = (drain_began + drain_timeout).saturating_duration_since(Instant::now());
+            run_node_installer(
+                &node.ssh,
+                "worker",
+                base_url,
+                version,
+                &restarts,
+                Some(left),
+            )
+            .await?;
             wait_for_tcp(
                 &node.ssh,
                 &node.at.to_string(),
@@ -679,7 +688,7 @@ async fn reconcile_workers(
                 node.ssh,
                 probe.summary()
             );
-            run_node_installer(&node.ssh, "worker", base_url, version, &[], false).await?;
+            run_node_installer(&node.ssh, "worker", base_url, version, &[], None).await?;
             wait_for_tcp(
                 &node.ssh,
                 &node.at.to_string(),
@@ -889,7 +898,7 @@ async fn reconcile_ingress(
             node.name, node.ssh
         );
         let restarts = write_ingress_configs(&node.ssh, files).await?;
-        run_node_installer(&node.ssh, "ingress", base_url, version, &restarts, false).await?;
+        run_node_installer(&node.ssh, "ingress", base_url, version, &restarts, None).await?;
 
         let joined = session.join_ingress(&node.name, &node.at).await?;
         if joined {
@@ -920,7 +929,7 @@ async fn reconcile_ingress(
             probe.summary()
         );
         let restarts = write_ingress_configs(&node.ssh, files).await?;
-        run_node_installer(&node.ssh, "ingress", base_url, version, &restarts, false).await?;
+        run_node_installer(&node.ssh, "ingress", base_url, version, &restarts, None).await?;
     }
 
     for name in &plan.ingress_to_remove {
@@ -963,7 +972,7 @@ async fn run_node_installer(
     base_url: &str,
     version: &str,
     restarts: &[&str],
-    drained: bool,
+    drained: Option<Duration>,
 ) -> Result<()> {
     let mut cmd = format!(
         "sudo bash -s -- --role {} --base-url {} --version {}",
@@ -975,8 +984,10 @@ async fn run_node_installer(
         cmd.push_str(" --restart ");
         cmd.push_str(&shell_quote(service));
     }
-    if drained {
-        cmd.push_str(" --drained");
+    if let Some(left) = drained {
+        // Drained: what is left of the drain timeout is how long the node may
+        // wait for its host module to hold nothing, when the module changes.
+        cmd.push_str(&format!(" --drained --holds-wait {}", left.as_secs()));
     }
     let output = ssh::run_stdin(target, &cmd, INSTALL_NODE_SCRIPT.as_bytes())
         .await
