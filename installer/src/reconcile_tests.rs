@@ -817,12 +817,16 @@ fn swap_refused(new: &[u8], installed: Option<&[u8]>, loaded: bool, holds: &str)
         },
     )
     .expect("the loaded modules");
-    let function = install_node_function("module_swap_refused")
-        .replace(
-            "/lib/modules/$(uname -r)/extra/virtax_host.ko",
-            &dest.display().to_string(),
-        )
-        .replace("/proc/modules", &modules.display().to_string());
+    let function = format!(
+        "{}\n{}",
+        install_node_function("module_swap_holds"),
+        install_node_function("module_swap_refused")
+    )
+    .replace(
+        "/lib/modules/$(uname -r)/extra/virtax_host.ko",
+        &dest.display().to_string(),
+    )
+    .replace("/proc/modules", &modules.display().to_string());
     let output = Command::new("bash")
         .arg("-c")
         .arg(format!(
@@ -880,7 +884,7 @@ fn install_node_decides_on_the_module_swap_before_it_installs_anything_of_the_wo
         .expect("install-node.sh has install_server_bundle");
     let bundle = &INSTALL_NODE[start..];
     let refused = bundle
-        .find("module_swap_refused \"$module\"")
+        .find("module_swap_waited \"$module\"")
         .expect("the bundle asks whether the module may be swapped");
     let first_worker_binary = bundle
         .find("install_binary \"$unpack/bin/virtax-worker\"")
@@ -979,12 +983,16 @@ fn module_swap(
     let put_back = install_node_function("swap_put_back")
         .replace("/sbin/", "")
         .replace("/proc/modules", &modules.display().to_string());
-    let refused = install_node_function("module_swap_refused")
-        .replace(
-            "/lib/modules/$(uname -r)/extra/virtax_host.ko",
-            &dest.display().to_string(),
-        )
-        .replace("/proc/modules", &modules.display().to_string());
+    let refused = format!(
+        "{}\n{}",
+        install_node_function("module_swap_holds"),
+        install_node_function("module_swap_refused")
+    )
+    .replace(
+        "/lib/modules/$(uname -r)/extra/virtax_host.ko",
+        &dest.display().to_string(),
+    )
+    .replace("/proc/modules", &modules.display().to_string());
     let script = format!(
         "set -euo pipefail\nscratch='{}'\nrestart_storage=0\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '{holds_when_stopped}'; }}\nvmms_left() {{ return 1; }}\nworker_program_files() {{ printf '%s\\n' \"$scratch/programs/virtax-worker\" \"$scratch/programs/virtax-worker.service\"; }}\n{}\n{}\n{}\n{}\n{refused}\n{put_back}\ntrap swap_put_back EXIT\n{function}\ninstall_host_module '{}'\n{then}\n",
         dir.path().display(),
@@ -1448,4 +1456,105 @@ fn uname_r() -> String {
     .expect("a kernel release")
     .trim()
     .to_owned()
+}
+
+/// Runs install-node.sh's `module_swap_waited` for `seconds`, with the module
+/// loaded or not and `module_holds` answering `holds` in turn (the last one
+/// from then on); answers whether the swap may go on, and what it said.
+fn swap_waited(loaded: bool, holds: &[&str], seconds: u64) -> (bool, String, String) {
+    let dir = TempDir::new().expect("temp dir");
+    let module = dir.path().join("new.ko");
+    std::fs::write(&module, b"new").expect("the new module");
+    let dest = dir.path().join("installed.ko");
+    std::fs::write(&dest, b"old").expect("the installed module");
+    let modules = dir.path().join("modules");
+    std::fs::write(
+        &modules,
+        if loaded {
+            "virtax_host 1 0 - Live 0x0\n"
+        } else {
+            "kvm 1 0 - Live 0x0\n"
+        },
+    )
+    .expect("the loaded modules");
+    let answers = dir.path().join("answers");
+    std::fs::write(&answers, holds.join("\n") + "\n").expect("what module_holds says");
+    let functions = format!(
+        "{}\n{}",
+        install_node_function("module_swap_holds"),
+        install_node_function("module_swap_waited")
+    )
+    .replace(
+        "/lib/modules/$(uname -r)/extra/virtax_host.ko",
+        &dest.display().to_string(),
+    )
+    .replace("/proc/modules", &modules.display().to_string())
+    .replace("sleep 2", "sleep 0.05");
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "set -euo pipefail\nsay() {{ echo \"$*\"; }}\nmodule_holds() {{ if [ \"$(wc -l < {answers})\" -gt 1 ]; then head -n 1 {answers}; sed -i 1d {answers}; else cat {answers}; fi; }}\n{functions}\nif module_swap_waited '{}' {seconds}; then echo SWAPS; else echo REFUSED; fi\n",
+            module.display(),
+            answers = answers.display()
+        ))
+        .output()
+        .expect("bash runs");
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    (
+        said.contains("SWAPS"),
+        said,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn a_drained_worker_s_host_module_is_waited_for_until_it_holds_nothing() {
+    let (swaps, said, _) = swap_waited(true, &["0 1 0", "0 1 0", "0 0 0"], 30);
+    assert!(swaps, "{said}");
+    assert!(
+        said.contains("still holds put-away pages, memory layers, regions: 0 1 0"),
+        "it says what is held while it waits: {said}"
+    );
+}
+
+#[test]
+fn a_host_module_that_still_holds_something_when_the_wait_ends_is_not_drained() {
+    let (swaps, said, refused) = swap_waited(true, &["2 0 0"], 0);
+    assert!(!swaps, "{said}");
+    assert!(
+        refused.contains("did not drain within 0s")
+            && refused.contains("2 0 0")
+            && refused.contains("nothing on the worker is changed, and it stays draining"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_new_worker_with_no_host_module_loaded_waits_for_nothing() {
+    let (swaps, said, _) = swap_waited(false, &["?"], 0);
+    assert!(swaps, "{said}");
+}
+
+#[test]
+fn a_drained_worker_is_given_what_is_left_of_the_drain_timeout_to_wait_for_its_host_module() {
+    let start = INSTALL_NODE
+        .find("install_server_bundle() {")
+        .expect("install-node.sh has install_server_bundle");
+    let bundle = &INSTALL_NODE[start..];
+    let waited = bundle
+        .find("module_swap_waited \"$module\" \"$holds_wait\"")
+        .expect("the bundle waits for the module");
+    let first_worker_binary = bundle
+        .find("install_binary \"$unpack/bin/virtax-worker\"")
+        .expect("the bundle installs the worker");
+    assert!(
+        waited < first_worker_binary,
+        "the wait comes before anything of the worker is changed"
+    );
+    let up = include_str!("up.rs");
+    assert!(
+        up.contains("--drained --holds-wait {}"),
+        "a drained worker is told how long it may wait"
+    );
 }
