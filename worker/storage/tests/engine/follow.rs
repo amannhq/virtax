@@ -331,6 +331,410 @@ fn a_worker_restarted_after_a_take_over_opens_the_disk_from_the_pool_only_with_a
     );
 }
 
+/// What `node` told the cluster of layer `live` since the `since`-th tell.
+fn told_of(place: &Place, node: &str, live: &str, since: usize) -> Vec<Told> {
+    let state = place.record.state.lock().expect("record");
+    let layer = AnyLayer::Disk(LayerName::from(live));
+    state.told[since..]
+        .iter()
+        .filter(|(by, _)| by.as_str() == node)
+        .map(|(_, told)| told.clone())
+        .filter(|told| match told {
+            Told::Pushed { layer: pushed, .. } => pushed.as_str() == live,
+            Told::GivenBack { layer: given, .. } => *given == layer,
+            _ => false,
+        })
+        .collect()
+}
+
+#[test]
+fn a_disk_refused_for_less_than_was_left_leaves_nothing_behind_and_stays_refused() {
+    let segment = 4 * MIB;
+    let size = 16 * MIB;
+    let place = Place::new(128 * MIB, segment, 2 * MIB);
+    place.record.state.lock().expect("record").segments.clear();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    let mut state = 13u64;
+    for _ in 0..256 {
+        state = next(state);
+        let at = (state >> 33) % (size / (256 << 10)) * (256 << 10);
+        model.write(&disk, at, &pattern(state, 256 << 10));
+    }
+    disk.flush().expect("a flush");
+    place.record.free("pool-a", 0, 128 * MIB, segment);
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    let log = source
+        .log_stats(&LayerName::from("v-0"))
+        .expect("the released layer");
+    let reached: u64 = log.live.values().sum();
+    assert!(
+        log.live.len() as u64 * segment > reached / 100 * LOG_BOUND_PERCENT + 2 * segment,
+        "the live layer is let go over its log's bound: {log:?}"
+    );
+    switched(&place, "v-0", "worker-0", "worker-1");
+    left_at(&place, "v-0", released.tail.end, released.tail.seq + 1);
+    let stray = held_stray(&place, "worker-1", "v-0");
+    let pool_file = place.dir.path().join("pool");
+    let before = std::fs::read(&pool_file).expect("the pool");
+    let segments_before = place.record.state.lock().expect("record").segments.clone();
+    let since = place.record.state.lock().expect("record").told.len();
+    let refused = place.worker("worker-1");
+    assert!(
+        refused.warm(&volume).is_err(),
+        "a disk the pool has less of than was left is not opened"
+    );
+    assert!(
+        refused.log_stats(&LayerName::from("v-0")).is_none(),
+        "nothing of a live layer that was refused is kept here"
+    );
+    assert!(
+        !place.dir.path().join("worker-1/layers/v-0").exists(),
+        "nothing of a live layer that was refused is on this worker's disk"
+    );
+    thread::sleep(Duration::from_secs(1));
+    assert!(
+        refused.warm(&volume).is_err(),
+        "a disk refused once is refused again while the pool has no more"
+    );
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        told_of(&place, "worker-1", "v-0", since),
+        Vec::new(),
+        "a worker refused a disk pushes and gives back nothing of its live layer"
+    );
+    assert!(
+        place.record.state.lock().expect("record").segments == segments_before,
+        "a worker refused a disk takes no segment of the pool"
+    );
+    assert!(
+        std::fs::read(&pool_file).expect("the pool") == before,
+        "a worker refused a disk writes nothing into the pool"
+    );
+    left_at(&place, "v-0", released.tail.end, released.tail.seq);
+    model.check(
+        &refused
+            .warm(&volume)
+            .expect("warm once the pool has all that was left"),
+    );
+    assert!(
+        told_of(&place, "worker-1", "v-0", since).contains(&Told::GivenBack {
+            layer: AnyLayer::Disk(LayerName::from("v-0")),
+            segments: vec![stray],
+        }),
+        "the stray place is given back once the layer is opened"
+    );
+}
+
+/// A free segment of the pool held by `node` for `live` whose header was
+/// never written, as a grant whose write did not happen.
+fn held_stray(place: &Place, node: &str, live: &str) -> (PoolName, u64) {
+    let mut state = place.record.state.lock().expect("record");
+    let free = state
+        .segments
+        .iter_mut()
+        .rev()
+        .find(|segment| segment.usage == Use::Free)
+        .expect("a free segment");
+    free.usage = Use::Held {
+        by: NodeName::from(node),
+        layer: AnyLayer::Disk(LayerName::from(live)),
+    };
+    (free.on.clone(), free.at)
+}
+
+/// Every file under `dir` with its bytes, by its path under `dir`.
+fn files_under(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(at) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let bytes = std::fs::read(&path).expect("a file");
+                files.push((path.strip_prefix(dir).expect("under").to_path_buf(), bytes));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The pool's place of the last segment of `live`'s log, and its header.
+fn last_log_header(place: &Place, live: &str) -> (u64, Vec<u8>) {
+    use std::os::unix::fs::FileExt;
+    let pool = std::fs::File::open(place.dir.path().join("pool")).expect("the pool's file");
+    let ats: Vec<u64> = place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .iter()
+        .filter(|segment| segment.layer() == Some(&AnyLayer::Disk(LayerName::from(live))))
+        .map(|segment| segment.at)
+        .collect();
+    ats.into_iter()
+        .filter_map(|at| {
+            let mut block = vec![0u8; 4096];
+            pool.read_exact_at(&mut block, at).ok()?;
+            let len = usize::from(u16::from_le_bytes([block[40], block[41]]));
+            let log =
+                &block[..4] == b"VXSG" && block[6] == 1 && &block[48..48 + len] == live.as_bytes();
+            let ordinal = u32::from_le_bytes([block[8], block[9], block[10], block[11]]);
+            log.then_some((ordinal, at, block))
+        })
+        .max_by_key(|(ordinal, _, _)| *ordinal)
+        .map(|(_, at, block)| (at, block))
+        .expect("a log segment")
+}
+
+fn write_pool(place: &Place, at: u64, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(place.dir.path().join("pool"))
+        .expect("the pool's file")
+        .write_all_at(bytes, at)
+        .expect("a write to the pool's file");
+}
+
+#[test]
+fn a_disk_the_pool_really_has_less_of_keeps_this_workers_own_copy_as_it_was() {
+    for own in ["a torn record", "no record"] {
+        let place = Place::small();
+        let volume = VolumeName::from("v");
+        place
+            .record
+            .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+        let mut model = Model::new(SIZE);
+        let source = place.worker("worker-0");
+        let disk = source.warm(&volume).expect("warm");
+        scribble(&mut model, &disk, 14, 300);
+        let released = source
+            .release(&volume, Duration::from_secs(30))
+            .expect("a release");
+        switched(&place, "v-0", "worker-0", "worker-1");
+        left_at(&place, "v-0", released.tail.end, released.tail.seq);
+        let copy = place.dir.path().join("worker-1/layers/v-0");
+        std::fs::create_dir_all(&copy).expect("a copy's directory");
+        std::fs::write(copy.join("7"), pattern(7, 64 << 10)).expect("a segment file");
+        if own == "a torn record" {
+            std::fs::write(copy.join("layer"), b"torn").expect("a record");
+        }
+        let kept = files_under(&copy);
+        let (at, header) = last_log_header(&place, "v-0");
+        write_pool(&place, at, &[0; 4096]);
+        let since = place.record.state.lock().expect("record").told.len();
+        let refused = place.worker("worker-1");
+        assert!(
+            refused.warm(&volume).is_err(),
+            "a disk the pool has less of than was left is not opened ({own})"
+        );
+        assert!(
+            refused.log_stats(&LayerName::from("v-0")).is_none(),
+            "nothing of a live layer that was refused is kept here ({own})"
+        );
+        assert!(
+            files_under(&copy) == kept,
+            "this worker's own copy is as it was ({own})"
+        );
+        assert!(
+            refused.warm(&volume).is_err(),
+            "a disk refused once is refused again while the pool has no more ({own})"
+        );
+        assert!(files_under(&copy) == kept, "and still as it was ({own})");
+        assert_eq!(
+            told_of(&place, "worker-1", "v-0", since),
+            Vec::new(),
+            "a worker refused a disk pushes and gives back nothing of its live layer ({own})"
+        );
+        write_pool(&place, at, &header);
+        model.check(
+            &refused
+                .warm(&volume)
+                .expect("warm once the pool has all that was left"),
+        );
+    }
+}
+
+#[test]
+fn a_copy_a_crashed_open_held_aside_never_replaces_what_was_written_after_it() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(SIZE);
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 11, 300);
+    let held = place.dir.path().join("worker-1/layers/%held/v-0");
+    std::fs::create_dir_all(&held).expect("a held copy's directory");
+    std::fs::write(held.join("layer"), b"torn").expect("a record");
+    std::fs::write(held.join("7"), pattern(7, 64 << 10)).expect("a segment file");
+    let destination = place.worker("worker-1");
+    destination.follow(&volume, None).expect("a follow");
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(&place, "v-0", "worker-0", "worker-1");
+    left_at(&place, "v-0", released.tail.end, released.tail.seq);
+    let taken = destination
+        .take_over(&volume, &released.tail)
+        .expect("a take over");
+    source.give_up_volume(&volume).expect("given up");
+    place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .retain(|segment| segment.usage != Use::Free);
+    scribble(&mut model, &taken, 15, 300);
+    taken.flush().expect("a flush");
+    destination.stop();
+    let again = place.worker("worker-1");
+    model.check(&again.warm(&volume).expect("warm again after a restart"));
+    assert!(
+        !held.exists(),
+        "no copy is held aside once the engine has started"
+    );
+}
+
+/// A live layer let go by worker-0 and switched to worker-1, as left.
+fn switched_to_worker_1(place: &Place, model: &mut Model) {
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(model, &disk, 16, 200);
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(place, "v-0", "worker-0", "worker-1");
+    left_at(place, "v-0", released.tail.end, released.tail.seq);
+    source.give_up_volume(&volume).expect("given up");
+    source.stop();
+}
+
+/// Writes to `disk` that reach the pool, then writes that stay on this
+/// worker's disk, as the pool has no free segment for them, and stops.
+fn written_and_stopped(place: &Place, model: &mut Model, engine: &Arc<Engine>, disk: &Disk) {
+    scribble(model, disk, 17, 50);
+    disk.flush().expect("a flush");
+    settle(engine);
+    place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .retain(|segment| segment.usage != Use::Free);
+    scribble(model, disk, 18, 300);
+    disk.flush().expect("a flush");
+    engine.stop();
+}
+
+#[test]
+fn a_live_layer_is_not_opened_while_a_copy_of_it_is_held_aside() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    switched_to_worker_1(&place, &mut model);
+    let engine = place.worker("worker-1");
+    let held = place.dir.path().join("worker-1/layers/%held/v-0");
+    std::fs::create_dir_all(&held).expect("a held copy's directory");
+    std::fs::write(held.join("layer"), b"torn").expect("a record");
+    std::fs::write(held.join("7"), pattern(7, 64 << 10)).expect("a segment file");
+    let kept = files_under(&held);
+    let (engine, disk) = match engine.warm(&volume) {
+        Ok(disk) => (engine, disk),
+        Err(_) => {
+            assert!(
+                files_under(&held) == kept,
+                "the held copy is kept while the layer is refused"
+            );
+            assert!(
+                !place.dir.path().join("worker-1/layers/v-0").exists(),
+                "nothing of the layer is made in its place"
+            );
+            engine.stop();
+            let started = place.worker("worker-1");
+            let disk = started
+                .warm(&volume)
+                .expect("warm once the engine started again and put the copy back");
+            (started, disk)
+        }
+    };
+    written_and_stopped(&place, &mut model, &engine, &disk);
+    let again = place.worker("worker-1");
+    model.check(&again.warm(&volume).expect("warm again after a restart"));
+}
+
+#[test]
+fn a_copy_that_cannot_be_set_aside_to_be_deleted_is_deleted_where_it_is() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    switched_to_worker_1(&place, &mut model);
+    let copy = place.dir.path().join("worker-1/layers/v-0");
+    std::fs::create_dir_all(&copy).expect("a copy's directory");
+    std::fs::write(copy.join("layer"), b"torn").expect("a record");
+    std::fs::write(copy.join("7"), pattern(7, 64 << 10)).expect("a segment file");
+    let engine = place.worker("worker-1");
+    let blocker = place.dir.path().join("worker-1/layers/%dropped");
+    std::fs::write(&blocker, b"").expect("a file where the dropped go");
+    let disk = engine
+        .warm(&volume)
+        .expect("warm, the copy deleted where it is");
+    assert!(
+        !place.dir.path().join("worker-1/layers/%held/v-0").exists(),
+        "no copy is left held aside"
+    );
+    std::fs::remove_file(&blocker).expect("the file gone");
+    written_and_stopped(&place, &mut model, &engine, &disk);
+    let again = place.worker("worker-1");
+    model.check(&again.warm(&volume).expect("warm again after a restart"));
+}
+
+#[test]
+fn a_live_layer_left_with_batches_the_pool_has_none_of_is_not_opened_fresh() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    left_at(&place, "v-0", 4096 * 3, 2);
+    let since = place.record.state.lock().expect("record").told.len();
+    let segments_before = place.record.state.lock().expect("record").segments.clone();
+    let refused = place.worker("worker-1");
+    assert!(
+        refused.warm(&volume).is_err(),
+        "a disk the pool has nothing of is not opened empty when batches were left"
+    );
+    assert!(refused.log_stats(&LayerName::from("v-0")).is_none());
+    assert!(!place.dir.path().join("worker-1/layers/v-0").exists());
+    thread::sleep(Duration::from_millis(500));
+    assert!(refused.warm(&volume).is_err());
+    assert_eq!(told_of(&place, "worker-1", "v-0", since), Vec::new());
+    assert!(place.record.state.lock().expect("record").segments == segments_before);
+}
+
 /// Writes one sector of zeros at every `stride`-th sector from `offset`, over
 /// `threads` threads at once, so that the writes are batched as a busy
 /// guest's are: one extent each.

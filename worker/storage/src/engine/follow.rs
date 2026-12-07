@@ -304,6 +304,7 @@ impl Engine {
                 "volume {volume} is open here already"
             )));
         }
+        self.refuse_while_held(volume, &tail.live)?;
         let follower =
             self.followers().get(volume).cloned().ok_or_else(|| {
                 EngineError::Invalid(format!("volume {volume} is not followed here"))

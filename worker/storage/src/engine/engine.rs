@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use super::cluster::{
-    AnyLayer, Asking, LayerName, LocalLayer, MemoryLayerName, PointId, PoolName, Segment, Told,
-    Use, VolumeName,
+    AnyLayer, Asking, LayerName, LiveLeft, LocalLayer, MemoryLayerName, PointId, PoolName, Segment,
+    Told, Use, VolumeName,
 };
 use super::disk::{Chain, Disk};
 use super::extents::ExtentMap;
@@ -158,6 +158,7 @@ impl Engine {
                 }
             });
         engine.clear_dropped();
+        engine.put_back_held()?;
         Engine::keep_room(&engine);
         Ok(engine)
     }
@@ -252,22 +253,9 @@ impl Engine {
             frozen.push(self.frozen_layer(name, &segments)?);
         }
         let live = match &chain.live {
-            Some(name) => Some(self.live_layer(name, &segments)?),
+            Some(name) => Some(self.live_layer(volume, name, record.left.as_ref(), &segments)?),
             None => None,
         };
-        if let (Some(live), Some(left)) = (&live, &record.left)
-            && live.name == left.layer
-            && live.next_seq() < left.sequence
-        {
-            tracing::error!(%volume, layer = %left.layer, read = live.next_seq(), left = left.sequence, end = left.end, "the pool has less of a live layer than the worker that had it left at a switch; the volume is not opened");
-            return Err(EngineError::Invalid(format!(
-                "the pool has live layer {} of volume {volume} up to batch {}, and the worker that had it left it at batch {} (at {})",
-                left.layer,
-                live.next_seq(),
-                left.sequence,
-                left.end
-            )));
-        }
         let extents: usize = frozen
             .iter()
             .chain(live.iter())
@@ -394,6 +382,123 @@ impl Engine {
             )),
             None => Ok(()),
         }
+    }
+
+    /// Moves this worker's copy of live layer `name`, which may not be read
+    /// as the layer, out of the way while the layer is read from the pool;
+    /// none when this worker has no copy.
+    fn hold(&self, name: &LayerName) -> Result<Option<std::path::PathBuf>, EngineError> {
+        let dir = self.shared.layers_root.join(escaped(name.as_str()));
+        if !dir.exists() {
+            return Ok(None);
+        }
+        let holding = self.shared.layers_root.join(HELD);
+        let held = holding.join(escaped(name.as_str()));
+        fs::create_dir_all(&holding)
+            .and_then(|()| fs::rename(&dir, &held))
+            .map_err(|source| EngineError::Io {
+                what: format!("holding {} aside", dir.display()),
+                source,
+            })?;
+        Ok(Some(held))
+    }
+
+    /// Puts this worker's copy of `name` back where it was, as no layer was
+    /// opened in its place.
+    fn put_held_back(&self, name: &LayerName, held: &Path) -> Result<(), EngineError> {
+        let dir = self.shared.layers_root.join(escaped(name.as_str()));
+        fs::rename(held, &dir).map_err(|source| EngineError::Io {
+            what: format!("putting {} back", dir.display()),
+            source,
+        })
+    }
+
+    /// Puts back, as this engine starts, every copy an open that a crash cut
+    /// short left held aside, in place of whatever that open made from the
+    /// pool: only an open holds a copy aside, and it puts it back or deletes
+    /// it before it ends, so nothing else can have been made in its place.
+    fn put_back_held(&self) -> Result<(), EngineError> {
+        let holding = self.shared.layers_root.join(HELD);
+        let entries = match fs::read_dir(&holding) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(EngineError::Io {
+                    what: format!("listing {}", holding.display()),
+                    source,
+                });
+            }
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let file = entry.file_name();
+            let Some(name) = file.to_str().and_then(unescaped).map(LayerName::from) else {
+                continue;
+            };
+            remove_dir(&self.shared.layers_root.join(&file), &name)?;
+            tracing::warn!(layer = %name, "this worker's copy of a layer, held aside by an open a crash cut short, is put back");
+            self.put_held_back(&name, &entry.path())?;
+        }
+        Ok(())
+    }
+
+    /// Deletes this worker's copy of `name` once the layer is opened from
+    /// the pool in its place.
+    fn drop_held(
+        &self,
+        name: &LayerName,
+        held: std::path::PathBuf,
+        why: Option<String>,
+    ) -> Result<(), EngineError> {
+        static DROPPED_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let aside = self.shared.layers_root.join(super::room::DROPPED);
+        let away = aside.join(format!(
+            "held-{}-{}",
+            DROPPED_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            escaped(name.as_str())
+        ));
+        tracing::warn!(layer = %name, why, "this worker's copy of a layer is set aside, and the layer is read from the pool");
+        match fs::create_dir_all(&aside).and_then(|()| fs::rename(&held, &away)) {
+            Ok(()) => {
+                super::room::deleted(&[away]);
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(layer = %name, %error, "this worker's copy of a layer cannot be set aside to be deleted; it is deleted where it is");
+                fs::remove_file(held.join("layer"))
+                    .or_else(|error| match error.kind() {
+                        std::io::ErrorKind::NotFound => Ok(()),
+                        _ => Err(error),
+                    })
+                    .and_then(|()| fs::remove_dir_all(&held))
+                    .map_err(|source| EngineError::Io {
+                        what: format!("deleting {}", held.display()),
+                        source,
+                    })
+            }
+        }
+    }
+
+    /// Refuses to make live layer `name` of `volume` here while a copy of it
+    /// is held aside: only an open whose last step failed leaves one while
+    /// the engine runs, and it is put back as the engine starts again, so
+    /// nothing may be made or written in its place before then.
+    pub(super) fn refuse_while_held(
+        &self,
+        volume: &VolumeName,
+        name: &LayerName,
+    ) -> Result<(), EngineError> {
+        let held = self
+            .shared
+            .layers_root
+            .join(HELD)
+            .join(escaped(name.as_str()));
+        if !held.exists() {
+            return Ok(());
+        }
+        tracing::error!(%volume, layer = %name, "this worker's copy of a live layer is held aside by an open that did not finish; the layer is not opened here until the storage server starts again");
+        Err(EngineError::Invalid(format!(
+            "this worker's copy of live layer {name} of volume {volume} is held aside by an open that did not finish; it is opened here again once the storage server has started again"
+        )))
     }
 
     /// Sets aside this worker's copy of `name` when it may not be read as the
@@ -729,7 +834,13 @@ impl Engine {
             tag(name.as_str()),
         )
         .filter(|checkpoint| checkpoint.at <= end + BLOCK_U64);
-        let replayed = replay(&store, tag(name.as_str()), newest.as_ref())?;
+        let replayed = match replay(&store, tag(name.as_str()), newest.as_ref()) {
+            Ok(replayed) => replayed,
+            Err(error) => {
+                store.fetches_ended();
+                return Err(error.into());
+            }
+        };
         tracing::info!(layer = %name, end = replayed.end, batches = replayed.seq, from = replayed.from, "a layer's log was read back from the pool");
         let from = replayed.from;
         let mut ends = replayed.ends;
@@ -761,25 +872,34 @@ impl Engine {
         Ok(layer)
     }
 
+    /// The live layer `name` of `volume`, opened here only when it has every
+    /// batch the worker that had it `left` at a switch: a layer that has
+    /// fewer is neither kept nor pushed nor cleaned here, so that nothing of
+    /// it is written before the volume is opened.
     fn live_layer(
         &self,
+        volume: &VolumeName,
         name: &LayerName,
+        left: Option<&LiveLeft>,
         segments: &[Segment],
     ) -> Result<Arc<Layer>, EngineError> {
-        self.opening(name, || self.live_layer_once(name, segments))
+        self.opening(name, || self.live_layer_once(volume, name, left, segments))
     }
 
     fn live_layer_once(
         &self,
+        volume: &VolumeName,
         name: &LayerName,
+        left: Option<&LiveLeft>,
         segments: &[Segment],
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
+            short_of_left(volume, &layer, left)?;
             return Ok(layer);
         }
+        self.refuse_while_held(volume, name)?;
         let any = AnyLayer::Disk(name.clone());
         let found = self.shared.pools.find(&any, segments)?;
-        self.give_back_strays(name, &found);
         if let Some(by) = found.map_writers.values().next() {
             tracing::error!(layer = %name, by, "a layer the volume's record has live is whole in the pool; it is not opened");
             return Err(EngineError::FrozenInPool {
@@ -792,13 +912,44 @@ impl Engine {
             .keys()
             .next_back()
             .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
-        let layer = if self.set_aside_unless_fits(name, &found, true)? {
-            self.recovered(name, &found, Phase::Live)?
-        } else if !found.log.is_empty() {
-            self.replayed(name, &found, end, Phase::Live)?
-        } else {
-            self.fresh(name)?
+        let fits = match LayerStore::exists(&self.shared.layers_root, name.as_str()) {
+            true => self.local_store_fits(name, &found, true),
+            false => Err("it has no record".to_owned()),
         };
+        let held = match &fits {
+            Ok(()) => None,
+            Err(_) => self.hold(name)?,
+        };
+        let opened = match fits {
+            Ok(()) => self.recovered(name, &found, Phase::Live),
+            Err(_) if !found.log.is_empty() => self.replayed(name, &found, end, Phase::Live),
+            Err(_) => self.fresh(name),
+        };
+        let refused = match &opened {
+            Ok(layer) => short_of_left(volume, layer, left).err(),
+            Err(_) => None,
+        };
+        let opened_from_pool = fits.is_err();
+        match (&opened, &refused, held) {
+            (Ok(_), None, Some(held)) => self.drop_held(name, held, fits.err())?,
+            (Ok(layer), Some(_), held) if opened_from_pool => {
+                layer.store.fetches_ended();
+                remove_layer_dir(layer)?;
+                if let Some(held) = held {
+                    self.put_held_back(name, &held)?;
+                }
+            }
+            (Err(_), _, Some(held)) => {
+                remove_dir(&self.shared.layers_root.join(escaped(name.as_str())), name)?;
+                self.put_held_back(name, &held)?;
+            }
+            _ => {}
+        }
+        let layer = opened?;
+        if let Some(refused) = refused {
+            return Err(refused);
+        }
+        self.give_back_strays(name, &found);
         self.remember(&layer);
         self.start_pushing(&layer);
         Ok(layer)
@@ -1251,6 +1402,9 @@ impl Engine {
 }
 
 const WRITING: &str = ".new";
+/// Where a copy of a live layer that may not be read as the layer waits while
+/// the layer is read from the pool, until the layer is opened in its place.
+const HELD: &str = "%held";
 
 fn kept_names(root: &Path) -> Result<Vec<String>, EngineError> {
     let entries = fs::read_dir(root).map_err(|source| EngineError::Io {
@@ -1277,6 +1431,27 @@ fn remove_dir(dir: &Path, name: &LayerName) -> Result<(), EngineError> {
             source,
         }),
     }
+}
+
+/// Refuses live layer `layer` of `volume` when it has fewer batches than the
+/// worker that had it `left` at a switch.
+fn short_of_left(
+    volume: &VolumeName,
+    layer: &Layer,
+    left: Option<&LiveLeft>,
+) -> Result<(), EngineError> {
+    let Some(left) = left.filter(|left| left.layer == layer.name) else {
+        return Ok(());
+    };
+    let read = layer.next_seq();
+    if read >= left.sequence {
+        return Ok(());
+    }
+    tracing::error!(%volume, layer = %left.layer, read, left = left.sequence, end = left.end, "the pool has less of a live layer than the worker that had it left at a switch; the volume is not opened");
+    Err(EngineError::Invalid(format!(
+        "the pool has live layer {} of volume {volume} up to batch {read}, and the worker that had it left it at batch {} (at {})",
+        left.layer, left.sequence, left.end
+    )))
 }
 
 fn fresh_live(volume: &VolumeName) -> LayerName {
