@@ -298,3 +298,63 @@ fn a_disk_whose_machine_is_arriving_or_whose_let_go_is_under_way_is_not_let_go()
         assert_eq!(not_let_go(&state, "d"), None, "{case}");
     }
 }
+
+/// A machine arriving on w1 and stopped there: the stop ends `arriving` at
+/// once, and its disk stays open on w1 until w1 has let it go and says the
+/// machine stopped. Until then a copy waits; a normal stop's copy goes
+/// through the moment it is done.
+#[test]
+fn a_disk_whose_machine_is_being_stopped_or_hibernated_is_not_let_go_yet() {
+    let stopping = |phase: Phase, wanted: Phase, open: Option<&str>| {
+        let mut state = with(
+            &[("l0", Is::Live)],
+            open,
+            open,
+            open.map(|on| vec![held(on, "l0")]).unwrap_or_default(),
+        );
+        let mut machine = arriving_machine("d", "w0");
+        machine.on = Some(String::from("w1"));
+        machine.set_wanted(wanted);
+        machine.set_phase(phase);
+        machine.arriving = None;
+        state.machines.push(machine);
+        state
+    };
+    let refused = Some(model::DiskNotLetGo {
+        disk: String::from("d"),
+        worker: String::from("w1"),
+    });
+    assert_eq!(
+        not_let_go(&stopping(Phase::Running, Phase::Stopped, Some("w1")), "d"),
+        refused,
+        "wanted stopped, still running, its disk open on w1"
+    );
+    assert_eq!(
+        not_let_go(
+            &stopping(Phase::Running, Phase::Hibernated, Some("w1")),
+            "d"
+        ),
+        refused,
+        "wanted hibernated, not hibernated yet"
+    );
+    assert_eq!(
+        not_let_go(&stopping(Phase::Stopped, Phase::Stopped, Some("w1")), "d"),
+        refused,
+        "said stopped while its disk is still open on w1"
+    );
+    assert_eq!(
+        not_let_go(&stopping(Phase::Stopped, Phase::Stopped, None), "d"),
+        None,
+        "stopped and let go: the copy goes through"
+    );
+    assert_eq!(
+        not_let_go(&stopping(Phase::Running, Phase::Running, Some("w1")), "d"),
+        None,
+        "running: copied as the machine's worker marks it"
+    );
+    assert_eq!(
+        not_let_go(&stopping(Phase::Hibernated, Phase::Hibernated, None), "d"),
+        None,
+        "hibernated and let go"
+    );
+}

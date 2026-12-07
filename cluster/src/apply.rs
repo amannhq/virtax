@@ -1348,14 +1348,23 @@ pub fn not_whole(state: &proto::State, disk: &str) -> Option<model::DiskNotWhole
 
 /// Whether `disk` is still being let go, or is nobody's to mark yet: the
 /// machine that has it is on its way between two workers (until it runs on
-/// one of them the worker it came from may still take it back), or a worker
-/// holds it, has it open no more, and has not yet made its live layer whole
-/// (its let-go is under way, and goes through or ends unfrozen). Asked again
-/// a moment later, the same call goes through.
+/// one of them the worker it came from may still take it back); it is being
+/// stopped or hibernated and has not stopped or hibernated yet, or its disk
+/// is still open on a worker while it is wanted stopped (its worker lets the
+/// disk go first, whole or, for a machine that never ran there, unfrozen);
+/// or a worker holds it, has it open no more, and has not yet made its live
+/// layer whole (its let-go is under way). Asked again a moment later, the
+/// same call goes through.
 pub fn not_let_go(state: &proto::State, disk: &str) -> Option<model::DiskNotLetGo> {
-    if let Some(machine) = state.machines.iter().find(|machine| {
-        machine.arriving.is_some() && blocks(machine.shape.as_ref()).any(|block| block.disk == disk)
-    }) {
+    let volume = volume_at(state, disk).map(|at| &state.volumes[at]);
+    let of_disk =
+        |machine: &&proto::Placed| blocks(machine.shape.as_ref()).any(|block| block.disk == disk);
+    if let Some(machine) = state
+        .machines
+        .iter()
+        .filter(of_disk)
+        .find(|machine| machine.arriving.is_some())
+    {
         return Some(model::DiskNotLetGo {
             disk: String::from(disk),
             worker: machine
@@ -1365,7 +1374,21 @@ pub fn not_let_go(state: &proto::State, disk: &str) -> Option<model::DiskNotLetG
                 .unwrap_or_default(),
         });
     }
-    let volume = volume_at(state, disk).map(|at| &state.volumes[at])?;
+    let open = volume.and_then(|volume| volume.open.clone());
+    if let Some(machine) = state.machines.iter().filter(of_disk).find(|machine| {
+        let leaving = matches!(machine.wanted(), Phase::Stopped | Phase::Hibernated);
+        let left = matches!(machine.phase(), Phase::Stopped | Phase::Hibernated);
+        leaving && (!left || (machine.wanted() == Phase::Stopped && open.is_some()))
+    }) {
+        return Some(model::DiskNotLetGo {
+            disk: String::from(disk),
+            worker: open
+                .clone()
+                .or_else(|| machine.on.clone())
+                .unwrap_or_default(),
+        });
+    }
+    let volume = volume?;
     let holder = volume.held.as_deref().filter(|_| volume.open.is_none())?;
     let live = volume
         .chain
