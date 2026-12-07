@@ -315,8 +315,12 @@ fn a_worker_restarted_after_a_take_over_opens_the_disk_from_the_pool_only_with_a
     destination.stop();
     let again = place.worker("worker-1");
     model.check(&again.warm(&volume).expect("warm again after a restart"));
+    let let_go = again
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release after the restart");
+    assert!(let_go.tail.seq >= released.tail.seq);
     again.stop();
-    left_at(&place, "v-0", released.tail.end, released.tail.seq + 1);
+    left_at(&place, "v-0", let_go.tail.end, let_go.tail.seq + 1);
     place
         .record
         .put_left_kept("v", SIZE, &[], Some("v-0"), Some("worker-2"));
