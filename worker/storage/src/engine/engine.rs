@@ -373,6 +373,77 @@ impl Engine {
         }
     }
 
+    /// Moves this worker's copy of live layer `name`, which may not be read
+    /// as the layer, out of the way while the layer is read from the pool;
+    /// none when this worker has no copy.
+    fn hold(&self, name: &LayerName) -> Result<Option<std::path::PathBuf>, EngineError> {
+        let dir = self.shared.layers_root.join(escaped(name.as_str()));
+        if !dir.exists() {
+            return Ok(None);
+        }
+        let holding = self.shared.layers_root.join(HELD);
+        let held = holding.join(escaped(name.as_str()));
+        fs::create_dir_all(&holding)
+            .and_then(|()| fs::rename(&dir, &held))
+            .map_err(|source| EngineError::Io {
+                what: format!("holding {} aside", dir.display()),
+                source,
+            })?;
+        Ok(Some(held))
+    }
+
+    /// Puts this worker's copy of `name` back where it was, as no layer was
+    /// opened in its place.
+    fn put_held_back(&self, name: &LayerName, held: &Path) -> Result<(), EngineError> {
+        let dir = self.shared.layers_root.join(escaped(name.as_str()));
+        fs::rename(held, &dir).map_err(|source| EngineError::Io {
+            what: format!("putting {} back", dir.display()),
+            source,
+        })
+    }
+
+    /// Puts back a copy of `name` that an open cut short by a stop left held
+    /// aside, in place of whatever that open made from the pool.
+    fn put_back_held(&self, name: &LayerName) -> Result<(), EngineError> {
+        let held = self
+            .shared
+            .layers_root
+            .join(HELD)
+            .join(escaped(name.as_str()));
+        if !held.exists() {
+            return Ok(());
+        }
+        remove_dir(&self.shared.layers_root.join(escaped(name.as_str())), name)?;
+        tracing::warn!(layer = %name, "this worker's copy of a layer, held aside by an open that did not finish, is put back");
+        self.put_held_back(name, &held)
+    }
+
+    /// Deletes this worker's copy of `name` once the layer is opened from
+    /// the pool in its place.
+    fn drop_held(
+        &self,
+        name: &LayerName,
+        held: std::path::PathBuf,
+        why: Option<String>,
+    ) -> Result<(), EngineError> {
+        static DROPPED_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let aside = self.shared.layers_root.join(super::room::DROPPED);
+        let away = aside.join(format!(
+            "held-{}-{}",
+            DROPPED_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            escaped(name.as_str())
+        ));
+        tracing::warn!(layer = %name, why, "this worker's copy of a layer is set aside, and the layer is read from the pool");
+        fs::create_dir_all(&aside)
+            .and_then(|()| fs::rename(&held, &away))
+            .map_err(|source| EngineError::Io {
+                what: format!("setting aside {}", held.display()),
+                source,
+            })?;
+        super::room::deleted(&[away]);
+        Ok(())
+    }
+
     /// Sets aside this worker's copy of `name` when it may not be read as the
     /// layer, so that the layer is opened from the pool.
     fn set_aside_unless_fits(
@@ -777,19 +848,43 @@ impl Engine {
             .keys()
             .next_back()
             .map_or(0, |last| (u64::from(*last) + 1) * self.shared.segment);
-        let kept_here = self.set_aside_unless_fits(name, &found, true)?;
-        let layer = if kept_here {
-            self.recovered(name, &found, Phase::Live)?
-        } else if !found.log.is_empty() {
-            self.replayed(name, &found, end, Phase::Live)?
-        } else {
-            self.fresh(name)?
+        self.put_back_held(name)?;
+        let fits = match LayerStore::exists(&self.shared.layers_root, name.as_str()) {
+            true => self.local_store_fits(name, &found, true),
+            false => Err("it has no record".to_owned()),
         };
-        if let Err(short) = short_of_left(volume, &layer, left) {
-            if !kept_here {
-                remove_layer_dir(&layer)?;
+        let held = match &fits {
+            Ok(()) => None,
+            Err(_) => self.hold(name)?,
+        };
+        let opened = match fits {
+            Ok(()) => self.recovered(name, &found, Phase::Live),
+            Err(_) if !found.log.is_empty() => self.replayed(name, &found, end, Phase::Live),
+            Err(_) => self.fresh(name),
+        };
+        let refused = match &opened {
+            Ok(layer) => short_of_left(volume, layer, left).err(),
+            Err(_) => None,
+        };
+        let opened_from_pool = fits.is_err();
+        match (&opened, &refused, held) {
+            (Ok(_), None, Some(held)) => self.drop_held(name, held, fits.err())?,
+            (Ok(layer), Some(_), held) if opened_from_pool => {
+                layer.store.fetches_ended();
+                remove_layer_dir(layer)?;
+                if let Some(held) = held {
+                    self.put_held_back(name, &held)?;
+                }
             }
-            return Err(short);
+            (Err(_), _, Some(held)) => {
+                remove_dir(&self.shared.layers_root.join(escaped(name.as_str())), name)?;
+                self.put_held_back(name, &held)?;
+            }
+            _ => {}
+        }
+        let layer = opened?;
+        if let Some(refused) = refused {
+            return Err(refused);
         }
         self.give_back_strays(name, &found);
         self.remember(&layer);
@@ -1241,6 +1336,9 @@ impl Engine {
 }
 
 const WRITING: &str = ".new";
+/// Where a copy of a live layer that may not be read as the layer waits while
+/// the layer is read from the pool, until the layer is opened in its place.
+const HELD: &str = "%held";
 
 fn kept_names(root: &Path) -> Result<Vec<String>, EngineError> {
     let entries = fs::read_dir(root).map_err(|source| EngineError::Io {
