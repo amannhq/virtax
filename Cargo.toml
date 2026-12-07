@@ -149,6 +149,7 @@ undocumented_unsafe_blocks = "deny"
 missing_safety_doc = "deny"
 unwrap_used = "warn"
 dbg_macro = "warn"
+significant_drop_in_scrutinee = "warn"
 
 [profile.release]
 lto = "fat"

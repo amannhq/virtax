@@ -115,7 +115,8 @@ impl Queues {
     }
 
     pub fn open(name: &str, wanted: usize) -> io::Result<Self> {
-        if let Some(queue) = held().remove(name) {
+        let kept = held().remove(name);
+        if let Some(queue) = kept {
             let mut queues = vec![queue];
             while queues.len() < wanted {
                 match attach(name, true) {

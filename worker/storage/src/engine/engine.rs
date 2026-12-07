@@ -308,8 +308,18 @@ impl Engine {
     }
 
     fn start_pushing(&self, layer: &Arc<Layer>) {
+        let before = self
+            .pushing
+            .lock()
+            .map(|pushing| pushing.clone())
+            .unwrap_or_default();
+        let whole: Vec<*const Layer> = before
+            .iter()
+            .filter(|held| held.phase() == Phase::Whole)
+            .map(Arc::as_ptr)
+            .collect();
         if let Ok(mut pushing) = self.pushing.lock() {
-            pushing.retain(|held| held.phase() != Phase::Whole);
+            pushing.retain(|held| !whole.contains(&Arc::as_ptr(held)));
             pushing.push(Arc::clone(layer));
         }
         let shared = Arc::clone(&self.shared);
@@ -1228,10 +1238,13 @@ impl Engine {
 
     pub fn stop(&self) {
         self.shared.halt();
-        if let Ok(pushing) = self.pushing.lock() {
-            for layer in pushing.iter() {
-                layer.wake();
-            }
+        let pushing = self
+            .pushing
+            .lock()
+            .map(|pushing| pushing.clone())
+            .unwrap_or_default();
+        for layer in &pushing {
+            layer.wake();
         }
         self.shared.join();
     }

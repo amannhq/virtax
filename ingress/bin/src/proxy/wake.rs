@@ -59,7 +59,8 @@ impl Wakes {
         let started = Instant::now();
         let woken = tokio::time::timeout(WAKING, async {
             loop {
-                if let Ok(at) = machine::reach(&learned.borrow_and_update(), Some(to)) {
+                let reached = machine::reach(&learned.borrow_and_update(), Some(to));
+                if let Ok(at) = reached {
                     return Some(at);
                 }
                 if learned.changed().await.is_err() {

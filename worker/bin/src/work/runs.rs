@@ -168,7 +168,8 @@ pub fn answer(runs: &Runs, id: &MachineId, at: Option<u64>, keep: bool) -> Answe
 /// Refuses whatever this worker would take of `id` (what is sent of it, or
 /// the call to run it) while it has promised not to run it.
 pub fn takes(runs: &Runs, id: &MachineId) -> Result<(), String> {
-    match lock(runs).promised.contains_key(id) {
+    let promised = lock(runs).promised.contains_key(id);
+    match promised {
         true => Err(format!(
             "this worker said it does not run machine {id}: it takes nothing more of it until the cluster places it here anew"
         )),

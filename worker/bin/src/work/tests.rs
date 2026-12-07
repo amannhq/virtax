@@ -583,7 +583,8 @@ impl Memory for FakeMemory {
     }
 
     fn receive(&self, layer: &MemoryLayerName, _: u64) -> anyhow::Result<crate::memory::Received> {
-        Ok(match self.0.lock().unwrap().layers.insert(layer.clone()) {
+        let made = self.0.lock().unwrap().layers.insert(layer.clone());
+        Ok(match made {
             true => crate::memory::Received::Made,
             false => crate::memory::Received::HeldAlready,
         })
@@ -1887,7 +1888,8 @@ impl FakeStorage {
                         .seen
                         .insert(keep.point.clone(), seen);
                 }
-                let state = match self.here.lock().unwrap().keeping_nothing {
+                let nothing = self.here.lock().unwrap().keeping_nothing;
+                let state = match nothing {
                     true => Vec::new(),
                     false => keep.state,
                 };

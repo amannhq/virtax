@@ -355,7 +355,8 @@ fn io_command(
         state.too_large.fetch_add(1, Ordering::SeqCst);
         return Ok(false);
     }
-    match lock(&state.troubles).remove(&n) {
+    let trouble = lock(&state.troubles).remove(&n);
+    match trouble {
         Some(Trouble::Kill) => {
             let _ = s.shutdown(Shutdown::Both);
             return Ok(false);

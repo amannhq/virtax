@@ -1908,7 +1908,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             if copy.on != on {
                 *copy = Copy::new(on.clone());
             }
-            if let Some(why) = lock(&copy.lost).take() {
+            let lost = lock(&copy.lost).take();
+            if let Some(why) = lost {
                 if copy.sent_again >= SENT_AGAIN_AT_MOST {
                     copy.refused.store(true, Ordering::Release);
                 }
@@ -1934,7 +1935,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .is_some_and(tokio::task::JoinHandle::is_finished)
             {
                 copy.back = None;
-                if let Some(back) = lock(&copy.back_said).take() {
+                let said = lock(&copy.back_said).take();
+                if let Some(back) = said {
                     copy.asked_back |= back.asked();
                     copy.back_tries += 1;
                     if let Some(why) = back.again() {
@@ -2776,11 +2778,11 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         if lock(&self.shared.routed).as_ref() == Some(&routes) {
             return;
         }
-        match network
+        let applied = network
             .lock()
             .expect("the network is not poisoned")
-            .apply(&routes)
-        {
+            .apply(&routes);
+        match applied {
             Ok(()) => *lock(&self.shared.routed) = Some(routes),
             Err(virtax_network::Error::NoTap(tap)) => {
                 let mut untapped = lock(&self.shared.untapped);
@@ -3157,7 +3159,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     fn keep_held(&self) {
-        if let Err(error) = lock(&self.held).store(&self.parts.paths.held) {
+        let kept = lock(&self.held).store(&self.parts.paths.held);
+        if let Err(error) = kept {
             tracing::error!("cannot keep what the worker holds: {error:#}");
         }
     }
@@ -4701,13 +4704,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 bringing.remove(layer);
             }
         }
-        if let (Some(network), Some(carried)) = (&self.parts.network, &expected.carried)
-            && let Err(error) = network
+        if let (Some(network), Some(carried)) = (&self.parts.network, &expected.carried) {
+            let undone = network
                 .lock()
                 .expect("the network is not poisoned")
-                .uncarry(carried)
-        {
-            tracing::warn!(%id, "what was carried here for it is not undone: {error:#}");
+                .uncarry(carried);
+            if let Err(error) = undone {
+                tracing::warn!(%id, "what was carried here for it is not undone: {error:#}");
+            }
         }
         let back = self.parts.cluster.worker_at(from);
         for (tap, address) in &expected.nets {
@@ -5708,13 +5712,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         };
         match taken {
             Ok(running) => {
+                let moment = match straight {
+                    true => None,
+                    false => crate::services::hooks::after_start(state, id, wanted.from.as_ref()),
+                };
                 if let Ok(mut after) = running.after.lock() {
-                    *after = match straight {
-                        true => None,
-                        false => {
-                            crate::services::hooks::after_start(state, id, wanted.from.as_ref())
-                        }
-                    };
+                    *after = moment;
                 }
                 self.sockets_insert(id, &running.socket);
                 self.running = Some(running);
@@ -5748,7 +5751,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 });
                 tracing::info!(%id, "the machine runs");
                 self.arriving(id, false);
-                if let Some(held) = lock(&self.held).0.get(id).cloned() {
+                let held = lock(&self.held).0.get(id).cloned();
+                if let Some(held) = held {
                     self.not_left_over(id, &held.regions);
                 }
                 drop(mapped.take());

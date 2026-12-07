@@ -178,17 +178,19 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
             .u64_observable_gauge(metric_names::REPLICATION_LAG)
             .with_unit("{entry}")
             .with_callback(move |observer| {
-                let m = rx.borrow_watched();
-                if m.state != ServerState::Leader {
-                    return;
-                }
-                let Some(replication) = &m.replication else {
-                    return;
+                let (me, head, replication) = {
+                    let m = rx.borrow_watched();
+                    if m.state != ServerState::Leader {
+                        return;
+                    }
+                    let Some(replication) = m.replication.clone() else {
+                        return;
+                    };
+                    (m.id, m.last_log_index.unwrap_or(0), replication)
                 };
-                let head = m.last_log_index.unwrap_or(0);
                 let (_, state) = repository.agreed();
-                for (&peer_id, matched) in replication {
-                    if peer_id == m.id {
+                for (&peer_id, matched) in &replication {
+                    if peer_id == me {
                         continue;
                     }
                     let peer_name = control_names.get(&peer_id).cloned().or_else(|| {

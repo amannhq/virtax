@@ -250,7 +250,8 @@ impl Command {
             tokio::select! {
                 sent = send.send(Ok(ending.clone())) => match sent {
                     Ok(()) => {
-                        if let Some(holder) = self.held().holder.take() {
+                        let holder = self.held().holder.take();
+                        if let Some(holder) = holder {
                             holder.typing.abort();
                         }
                         self.forget();
