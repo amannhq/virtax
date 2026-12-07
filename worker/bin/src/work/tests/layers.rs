@@ -268,3 +268,179 @@ async fn a_machine_that_moves_away_leaves_none_of_its_layers() {
     assert!(left.is_empty(), "none of its layers is left here: {left:?}");
     bench.end().await;
 }
+
+/// Every layer the host module holds, as a layer or in a region.
+fn all_held(bench: &Bench) -> BTreeSet<MemoryLayerName> {
+    let module = bench.memory.0.lock().unwrap();
+    module
+        .layers
+        .iter()
+        .cloned()
+        .chain(
+            module
+                .regions
+                .values()
+                .flat_map(|(under, own)| under.iter().chain(std::iter::once(own)).cloned()),
+        )
+        .collect()
+}
+
+/// Watches the host module until `stop` and answers each layer it let go of
+/// while a point had it and the pool did not have it whole: the module is
+/// read before the state, and a layer once whole stays whole, so a layer
+/// gone from the module that the state then still has not whole was not
+/// whole when it went.
+fn lost_while_unsaved(
+    bench: &Bench,
+    stop: CancellationToken,
+) -> tokio::task::JoinHandle<Vec<MemoryLayerName>> {
+    let (memory, local) = (bench.memory.clone(), bench.local.clone());
+    tokio::spawn(async move {
+        let mut seen: BTreeSet<MemoryLayerName> = BTreeSet::new();
+        let mut lost = Vec::new();
+        while !stop.is_cancelled() {
+            let held: BTreeSet<MemoryLayerName> =
+                {
+                    let module = memory.0.lock().unwrap();
+                    module
+                        .layers
+                        .iter()
+                        .cloned()
+                        .chain(module.regions.values().flat_map(|(under, own)| {
+                            under.iter().chain(std::iter::once(own)).cloned()
+                        }))
+                        .collect()
+                };
+            let state = local.state();
+            for layer in seen.difference(&held) {
+                let whole = state.memory.get(layer).is_some_and(|found| found.whole);
+                if state.in_points(layer) && !whole && !lost.contains(layer) {
+                    lost.push(layer.clone());
+                }
+            }
+            seen.extend(held);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        lost
+    })
+}
+
+/// A hibernating machine is given up only once its point is kept and every
+/// layer of the point is whole in the pool, so that giving its layers up
+/// here loses nothing; while the pool is still saving them, they stay.
+#[tokio::test]
+async fn a_hibernating_machine_is_given_up_only_once_its_point_is_whole() {
+    let bench = Bench::new().await;
+    bench.create("m-sleeps", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-sleeps", Phase::Running)).await;
+    let watching = CancellationToken::new();
+    let lost = lost_while_unsaved(&bench, watching.clone());
+    bench.here.lock().unwrap().saving_slowly = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-sleeps".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.here.lock().unwrap().saves == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the hibernation saves its memory to the pool");
+    let saving = all_held(&bench);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let id = MachineId::from("m-sleeps");
+    assert_ne!(
+        bench.local.state().machines[&id].phase,
+        Phase::Hibernated,
+        "the machine is not hibernated while the pool saves its memory"
+    );
+    let kept: Vec<MemoryLayerName> = saving.iter().cloned().collect();
+    assert_eq!(
+        still_held(&bench, &kept),
+        kept,
+        "nothing is given up while the pool saves the machine's memory"
+    );
+    bench.here.lock().unwrap().saving_slowly = false;
+    want(&bench.local, phase_of("m-sleeps", Phase::Hibernated)).await;
+    let state = bench.local.state();
+    let point = state.machines[&id]
+        .from
+        .clone()
+        .expect("the hibernated machine carries on from its point");
+    let in_point: Vec<MemoryLayerName> = state.points[&point].memory().cloned().collect();
+    assert!(
+        in_point
+            .iter()
+            .all(|layer| state.memory.get(layer).is_some_and(|found| found.whole)),
+        "every layer of the hibernated machine's point is whole in the pool"
+    );
+    let left = let_go(&bench, &in_point).await;
+    assert!(
+        left.is_empty(),
+        "once its point is whole, the hibernated machine's layers go: {left:?}"
+    );
+    watching.cancel();
+    let lost = lost.await.unwrap();
+    assert!(
+        lost.is_empty(),
+        "no layer a point had went from the host module before it was whole: {lost:?}"
+    );
+    bench.end().await;
+}
+
+/// A stop that cuts into a hibernation while the pool saves its memory
+/// keeps every layer still being saved, and gives up none a point has
+/// before it is whole.
+#[tokio::test]
+async fn a_stop_during_a_save_keeps_the_layers_being_saved() {
+    let bench = Bench::new().await;
+    bench.create("m-cut", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-cut", Phase::Running)).await;
+    let watching = CancellationToken::new();
+    let lost = lost_while_unsaved(&bench, watching.clone());
+    bench.here.lock().unwrap().saving_slowly = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-cut".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.here.lock().unwrap().saves == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the hibernation saves its memory to the pool");
+    stopped(&bench, "m-cut").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let state = bench.local.state();
+    let unsaved: Vec<MemoryLayerName> = all_held(&bench)
+        .into_iter()
+        .filter(|layer| !state.memory.get(layer).is_some_and(|found| found.whole))
+        .collect();
+    assert!(
+        !unsaved.is_empty(),
+        "the layers the pool was still saving are kept"
+    );
+    bench.here.lock().unwrap().saving_slowly = false;
+    let left = let_go(&bench, &unsaved).await;
+    assert!(
+        left.is_empty(),
+        "once the pool has them whole they go: {left:?}"
+    );
+    watching.cancel();
+    let lost = lost.await.unwrap();
+    assert!(
+        lost.is_empty(),
+        "no layer a point had went from the host module before it was whole: {lost:?}"
+    );
+    bench.end().await;
+}

@@ -3207,8 +3207,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let mut gone = Vec::new();
         for layer in layers.iter().filter(|layer| !used.contains(*layer)) {
             let found = state.memory.get(layer);
-            if state.in_points(layer) && !found.is_some_and(|found| found.whole) {
+            let whole = found.is_some_and(|found| found.whole);
+            if state.in_points(layer) && !whole {
                 tracing::info!(%layer, "a layer of memory a point has not yet whole in the pool is kept here: it is given up once the pool has it");
+                continue;
+            }
+            if !whole && lock(&self.saving).contains(layer) {
+                tracing::info!(%layer, "a layer of memory still being saved to the pool is kept here: it is given up once the pool has it");
                 continue;
             }
             match self.parts.memory.forget(layer) {
