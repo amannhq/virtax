@@ -212,24 +212,86 @@ swap_armed=0
 swap_dest=""
 swap_before=""
 swap_new_loaded=0
+# The worker's programs are stopped for the swap: from the stop until the service section has started them again.
+programs_down=0
 
-# When the run ends with a swap armed, whatever failed: the module before is installed and loaded again unless the
-# new one is loaded, then storage and the worker are started, so that the node is never left down. Each step is
-# tried on its own; none stops the others.
-swap_put_back() {
-    [ "$swap_armed" -eq 1 ] || return 0
-    set +e
-    if [ "$swap_new_loaded" -eq 0 ] && ! grep -q '^virtax_host ' /proc/modules; then
-        if [ -n "$swap_before" ]; then
-            install -m 0644 "$swap_before" "$swap_dest"
-        else
-            rm -f "$swap_dest"
+# The worker's programs and units, as a swap keeps them to put them back.
+worker_program_files() {
+    printf '%s\n' /usr/local/bin/virtax-worker /usr/local/bin/virtax-vmm \
+        /etc/systemd/system/virtax-storage.service /etc/systemd/system/virtax-worker.service
+}
+
+# Keeps the worker's programs and units as they are before a swap, in $scratch/before.
+keep_worker_programs() {
+    local file
+    mkdir -p "$scratch/before"
+    while read -r file; do
+        if [ -f "$file" ]; then
+            cp -p "$file" "$scratch/before/$(basename "$file")"
         fi
-        /sbin/depmod -a "$(uname -r)"
-        /sbin/modprobe virtax_host
+    done < <(worker_program_files)
+}
+
+# Puts back each of the worker's programs and units that a swap kept and that has changed since.
+put_back_worker_programs() {
+    local file kept
+    while read -r file; do
+        kept="$scratch/before/$(basename "$file")"
+        if [ -f "$kept" ] && ! cmp -s "$kept" "$file"; then
+            cp -p "$kept" "$file.before" && mv -f "$file.before" "$file"
+            case "$file" in
+            *.service) daemon_reload=1 ;;
+            esac
+        fi
+    done < <(worker_program_files)
+}
+
+# When the run ends with a swap armed, whatever failed: the worker's programs and units before and the module before
+# are installed and loaded again (the new module, if loaded, unloaded first: nothing can hold anything in it with the
+# programs stopped), so that the node is as it was. When it ends with the programs stopped after the swap finished,
+# they are started on the new module. Each step is tried on its own; none stops the others, and what happened is said.
+swap_put_back() {
+    [ "$swap_armed" -eq 1 ] || [ "$programs_down" -eq 1 ] || return 0
+    set +e
+    local said=()
+    if [ "$swap_armed" -eq 1 ]; then
+        put_back_worker_programs
+        if grep -q '^virtax_host ' /proc/modules && [ "$swap_new_loaded" -eq 1 ]; then
+            /sbin/rmmod virtax_host || said+=("the new host module could not be unloaded and stays loaded")
+        fi
+        if ! grep -q '^virtax_host ' /proc/modules; then
+            if [ -n "$swap_before" ]; then
+                install -m 0644 "$swap_before" "$swap_dest"
+            else
+                rm -f "$swap_dest"
+            fi
+            /sbin/depmod -a "$(uname -r)"
+            if /sbin/modprobe virtax_host; then
+                said+=("the host module before is loaded again")
+            else
+                said+=("the host module before did not load again")
+            fi
+        elif [ "$swap_new_loaded" -eq 0 ]; then
+            said+=("the host module before is still loaded")
+        fi
+    else
+        said+=("the new host module stays")
     fi
-    systemctl start virtax-storage.service virtax-worker.service
-    echo "the host module's swap did not finish: the module before is loaded again unless the new one was, and the worker's programs are started again" >&2
+    [ "$daemon_reload" -eq 0 ] || systemctl daemon-reload
+    if systemctl start virtax-storage.service virtax-worker.service; then
+        said+=("the worker's programs are started again")
+    else
+        said+=("the worker's programs did not start again")
+    fi
+    local message=${said[0]} part
+    for part in "${said[@]:1}"; do
+        message+="; $part"
+    done
+    if [ "$swap_armed" -eq 1 ]; then
+        echo "the host module's swap did not finish: $message" >&2
+    else
+        echo "the run stopped after the host module was swapped: $message" >&2
+    fi
 }
 
 on_exit() {
@@ -458,7 +520,9 @@ install_host_module() {
             cp -p "$dest" "$swap_before"
         fi
         say "stopping worker services to replace virtax_host.ko"
+        keep_worker_programs
         swap_armed=1
+        programs_down=1
         systemctl stop virtax-worker.service virtax-storage.service 2>/dev/null || true
         end_spare_vmms
         for _ in $(seq 50); do
@@ -767,6 +831,7 @@ worker)
             ensure_service virtax-worker.service "$restart_worker"
         fi
     fi
+    programs_down=0
     ;;
 ingress)
     ensure_service virtax-ingress.service "$restart_ingress"
