@@ -110,9 +110,12 @@ struct Kept {
 
 /// How many entries a node applies before it keeps its state again, at most.
 const KEEP_AFTER_ENTRIES: usize = 500;
-/// How many entries the kept state may pass the replay base before the base
-/// is moved up to it: the log always holds this many to twice as many entries
-/// after the base, for a replay of the node's own changes by another build.
+/// How many entries apart the replay bases are taken. The first keep takes
+/// the base; a kept state this far past the base becomes the next base, and
+/// one this far past the next base moves the next base to the base and
+/// becomes the next base itself. So from the second move on the log always
+/// holds this many to twice as many entries after the base, for a replay of
+/// the node's own changes by another build.
 const REPLAY_STRIDE: u64 = 20_000;
 
 /// How long a node goes on applying before it keeps its state again, at most.
@@ -175,6 +178,9 @@ pub struct Machine {
     /// Where the replay base, an older kept state, stands: the log is purged
     /// no further than it, so that every entry after it is still there.
     base: Option<u64>,
+    /// Where the next replay base stands, a kept state taken a stride after
+    /// the base, which becomes the base a stride later.
+    next: Option<u64>,
     replay_stride: u64,
     /// What the state as applied lacks: readers are handed the state itself
     /// when a batch is applied, and the copy they held before comes back to be
@@ -345,6 +351,12 @@ impl Machine {
                      membership TEXT NOT NULL,
                      state BLOB NOT NULL
                  );
+                 CREATE TABLE IF NOT EXISTS replay_next (
+                     one INTEGER PRIMARY KEY CHECK (one = 1),
+                     applied TEXT NOT NULL,
+                     membership TEXT NOT NULL,
+                     state BLOB NOT NULL
+                 );
                  CREATE TABLE IF NOT EXISTS set_aside (
                      one INTEGER PRIMARY KEY CHECK (one = 1),
                      meta TEXT NOT NULL,
@@ -404,17 +416,21 @@ impl Machine {
                 .last_purged_log_id
                 .map(|id| id.index)
         };
-        let base = connection
-            .query_row("SELECT applied FROM replay_base", [], |row| {
-                row.get::<_, String>(0)
-            })
-            .optional()
-            .map_err(io)?
-            .and_then(|applied| serde_json::from_str::<Option<LogIdOf<Types>>>(&applied).ok())
-            .flatten()
-            .map(|id| id.index)
-            .filter(|base| purged.is_none_or(|purged| purged <= *base))
-            .filter(|base| on_disk.is_some_and(|kept| *base <= kept.index));
+        let at = |table: &str| -> io::Result<Option<u64>> {
+            Ok(connection
+                .query_row(&format!("SELECT applied FROM {table}"), [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()
+                .map_err(io)?
+                .and_then(|applied| serde_json::from_str::<Option<LogIdOf<Types>>>(&applied).ok())
+                .flatten()
+                .map(|id| id.index)
+                .filter(|base| purged.is_none_or(|purged| purged <= *base))
+                .filter(|base| on_disk.is_some_and(|kept| *base <= kept.index)))
+        };
+        let base = at("replay_base")?;
+        let next = at("replay_next")?.filter(|next| base.is_some_and(|base| base < *next));
         let committed = log.read_committed().await?;
         let told = crate::told::Told::default();
         let mut replayed = 0;
@@ -479,6 +495,7 @@ impl Machine {
             held,
             set_aside,
             base,
+            next,
             replay_stride: REPLAY_STRIDE,
             behind: false,
             spares: Vec::new(),
@@ -527,19 +544,48 @@ impl Machine {
             )
             .map_err(io)?;
         let index = self.kept.applied.as_ref().map(|id| id.index);
-        if let Some(index) = index
-            && self
-                .base
-                .is_none_or(|base| index >= base + self.replay_stride)
-        {
+        let take = |table: &str| {
             connection
                 .execute(
-                    "INSERT INTO replay_base (one, applied, membership, state) VALUES (1, ?1, ?2, ?3)
-                     ON CONFLICT (one) DO UPDATE SET applied = ?1, membership = ?2, state = ?3",
+                    &format!(
+                        "INSERT INTO {table} (one, applied, membership, state) VALUES (1, ?1, ?2, ?3)
+                         ON CONFLICT (one) DO UPDATE SET applied = ?1, membership = ?2, state = ?3"
+                    ),
                     params![applied, membership, state],
                 )
-                .map_err(io)?;
-            self.base = Some(index);
+                .map_err(io)
+        };
+        if let Some(index) = index {
+            let stride = self.replay_stride;
+            match (self.base, self.next) {
+                (None, _) => {
+                    take("replay_base")?;
+                    connection
+                        .execute("DELETE FROM replay_next", [])
+                        .map_err(io)?;
+                    self.base = Some(index);
+                    self.next = None;
+                }
+                (Some(base), None) if index >= base + stride => {
+                    take("replay_next")?;
+                    self.next = Some(index);
+                }
+                (Some(_), Some(next)) if index >= next + stride => {
+                    connection
+                        .execute(
+                            "INSERT INTO replay_base (one, applied, membership, state)
+                             SELECT 1, applied, membership, state FROM replay_next WHERE one = 1
+                             ON CONFLICT (one) DO UPDATE SET applied = excluded.applied,
+                                 membership = excluded.membership, state = excluded.state",
+                            [],
+                        )
+                        .map_err(io)?;
+                    take("replay_next")?;
+                    self.base = Some(next);
+                    self.next = Some(index);
+                }
+                _ => {}
+            }
         }
         drop(connection);
         self.on_disk = self.kept.applied;
@@ -869,6 +915,7 @@ impl RaftStateMachine<Types> for Machine {
             state,
         };
         self.base = None;
+        self.next = None;
         self.behind = false;
         self.keep()?;
         self.publish();

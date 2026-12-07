@@ -81,11 +81,123 @@ async fn the_replay_base_moves_by_its_stride_and_the_log_is_purged_no_further_th
     );
     applied(&mut log, &mut machine, 13, 15).await;
     assert_eq!(
-        base_of(&state),
-        Some(15),
-        "past the stride the base moves up to the kept state"
+        (base_of(&state), next_of(&state)),
+        (Some(4), Some(15)),
+        "a stride past the base the kept state becomes the next base, and the base stays"
+    );
+    assert_eq!(machine.kept_at.load(Ordering::Acquire), 5);
+    applied(&mut log, &mut machine, 16, 24).await;
+    assert_eq!(
+        (base_of(&state), next_of(&state)),
+        (Some(4), Some(15)),
+        "less than a stride past the next base"
+    );
+    applied(&mut log, &mut machine, 25, 25).await;
+    assert_eq!(
+        (base_of(&state), next_of(&state)),
+        (Some(15), Some(25)),
+        "a stride past the next base it becomes the base, and the kept state the next"
     );
     assert_eq!(machine.kept_at.load(Ordering::Acquire), 16);
+    assert_eq!(
+        kept_state_of(&state, "replay_base"),
+        Some(15),
+        "the base keeps the state as it was at the next base"
+    );
+}
+
+/// The base's own state, by the position of the entries it holds.
+fn kept_state_of(path: &std::path::Path, table: &str) -> Option<u64> {
+    let state: Vec<u8> = Connection::open(path)
+        .expect("the state")
+        .query_row(&format!("SELECT state FROM {table}"), [], |row| row.get(0))
+        .optional()
+        .expect("read")?;
+    let state = State::decode(state.as_slice()).expect("a state");
+    state
+        .members
+        .iter()
+        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+            proto::learner::Kind::Worker(worker) => worker.name.strip_prefix('w')?.parse().ok(),
+            proto::learner::Kind::Ingress(_) => None,
+        })
+        .max()
+}
+
+fn next_of(path: &std::path::Path) -> Option<u64> {
+    Connection::open(path)
+        .expect("the state")
+        .query_row("SELECT applied FROM replay_next", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()
+        .expect("read")
+        .and_then(|applied| serde_json::from_str::<Option<LogIdOf<Types>>>(&applied).ok())
+        .flatten()
+        .map(|id| id.index)
+}
+
+/// Over a long run of batches of every size, kept after each and the node
+/// started again now and then, the log is never let go below a stride of
+/// entries after the base once the base has moved twice, nor ever above
+/// twice the stride and a batch.
+#[tokio::test]
+async fn after_the_first_two_moves_the_log_never_holds_fewer_than_the_stride() {
+    const STRIDE: u64 = 10;
+    let directory = tempfile::tempdir().expect("a directory");
+    let state = directory.path().join("state.sqlite");
+    let mut log = Log::open(&directory.path().join("log")).expect("the log opens");
+    let mut machine = Machine::open(&state, &mut log)
+        .await
+        .expect("the state opens");
+    machine.replay_stride = STRIDE;
+    let mut dice = 7u64;
+    let mut roll = |sides: u64| {
+        dice = dice
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (dice >> 33) % sides
+    };
+    let (mut last, mut moves, mut base, mut restarts) = (0, 0, None, 0);
+    while last < 400 {
+        let batch = 1 + roll(7);
+        applied(&mut log, &mut machine, last + 1, last + batch).await;
+        last += batch;
+        if machine.base != base {
+            moves += 1;
+            base = machine.base;
+        }
+        let held = last + 1 - machine.kept_at.load(Ordering::Acquire);
+        if moves > 2 {
+            assert!(
+                held >= STRIDE,
+                "at {last} the log may be purged to {} entries after the base",
+                held
+            );
+        }
+        assert!(
+            held <= 2 * STRIDE + 7,
+            "at {last} the log holds {held} entries"
+        );
+        assert_eq!(base_of(&state), machine.base, "the base on disk");
+        assert_eq!(next_of(&state), machine.next, "the next base on disk");
+        if roll(10) == 0 {
+            drop(machine);
+            machine = Machine::open(&state, &mut log)
+                .await
+                .expect("it starts again");
+            machine.replay_stride = STRIDE;
+            restarts += 1;
+            assert_eq!(
+                (machine.base, machine.next),
+                (base_of(&state), next_of(&state))
+            );
+        }
+    }
+    assert!(
+        moves > 20 && restarts > 3,
+        "{moves} moves, {restarts} restarts"
+    );
 }
 
 #[tokio::test]
