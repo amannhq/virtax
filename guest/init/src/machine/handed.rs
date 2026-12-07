@@ -1,0 +1,390 @@
+use std::future::Future;
+use std::io::{BufRead, BufReader, Read};
+use std::os::fd::{IntoRawFd, OwnedFd};
+use std::process::{ChildStdin, Command, Stdio as Piped};
+use std::time::{Duration, Instant};
+
+use virtax_init_proto::init::Run;
+
+use super::*;
+
+const DEADLINE: Duration = Duration::from_secs(10);
+const ALONE: Duration = Duration::from_secs(60);
+const ALONE_VARIABLE: &str = "VIRTAX_INIT_TEST_ALONE";
+const ROUNDS: usize = 20;
+
+fn passes_alone(test: &str) -> bool {
+    let mut child = Command::new(std::env::current_exe().expect("the test's own program"))
+        .args(["--exact", &format!("machine::handed::{test}"), "--ignored"])
+        .args(["--test-threads=1", "--nocapture"])
+        .env(ALONE_VARIABLE, "1")
+        .stdout(Piped::piped())
+        .spawn()
+        .expect("the test's own program runs");
+    let pid = child.id();
+    let mut output = child.stdout.take().expect("the child's output");
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        if finished.recv_timeout(ALONE).is_err() {
+            // SAFETY: kill takes plain numbers; the child is not waited for until this thread ends.
+            unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
+        }
+    });
+    let mut said = String::new();
+    let _ = output.read_to_string(&mut said);
+    let _ = done.send(());
+    let _ = watchdog.join();
+    let _ = child.wait();
+    said.contains("test result: ok. 1 passed")
+}
+
+fn alone() -> bool {
+    std::env::var_os(ALONE_VARIABLE).is_some()
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime")
+}
+
+async fn within<T>(what: &str, waited: impl Future<Output = T>) -> T {
+    tokio::time::timeout(DEADLINE, waited)
+        .await
+        .unwrap_or_else(|_| panic!("{what} is not answered within {DEADLINE:?}"))
+}
+
+fn begun() -> BeginRequest {
+    BeginRequest {
+        machine: "mch_test".into(),
+        run: Some(Run {
+            command: vec!["/bin/true".into()],
+            ..Run::default()
+        }),
+        ..BeginRequest::default()
+    }
+}
+
+fn pidfd(pid: i32) -> i32 {
+    // SAFETY: pidfd_open takes plain numbers and returns a new descriptor or -1.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    let pidfd = i32::try_from(pidfd).expect("a descriptor");
+    assert!(pidfd >= 0, "{}", io::Error::last_os_error());
+    pidfd
+}
+
+struct Held {
+    command: handoff::Command,
+    input: ChildStdin,
+}
+
+fn held(script: &str) -> (Held, std::process::ChildStdout) {
+    #[expect(
+        clippy::zombie_processes,
+        reason = "the machine's own reaper waits for it"
+    )]
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", script])
+        .stdin(Piped::piped())
+        .stdout(Piped::piped())
+        .stderr(Piped::piped())
+        .spawn()
+        .expect("sh runs");
+    let pid = i32::try_from(child.id()).expect("a pid");
+    let errors = OwnedFd::from(child.stderr.take().expect("the errors")).into_raw_fd();
+    let output = child.stdout.take().expect("the output");
+    let held = Held {
+        command: handoff::Command {
+            pid,
+            pidfd: pidfd(pid),
+            output: -1,
+            errors,
+            ended: None,
+        },
+        input: child.stdin.take().expect("the input"),
+    };
+    (held, output)
+}
+
+fn handed(command: handoff::Command) -> Handoff {
+    Handoff {
+        begun: Some(begun()),
+        runs: 1,
+        stopping: true,
+        command: Some(command),
+        ..Handoff::default()
+    }
+}
+
+fn exited(pid: i32) {
+    // SAFETY: waitid into a local, leaving the child waitable (WNOWAIT).
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid.cast_unsigned(),
+            &raw mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(waited, 0, "{}", io::Error::last_os_error());
+}
+
+fn ends_in_the_next_library(handoff: Handoff) {
+    runtime().block_on(async {
+        let machine = Machine::resume(handoff);
+        let mut ends = machine.ends.subscribe();
+        within("the end of the handed-over command", async {
+            while *ends.borrow_and_update() == 0 {
+                ends.changed().await.expect("the machine is kept");
+            }
+        })
+        .await;
+        assert!(machine.state().command.is_none());
+        let answer = within("stop", machine.stop(0.5)).await;
+        assert!(answer.stopped);
+    });
+}
+
+fn the_command_ends_after_the_hand_off() {
+    let (held, output) = held("read line; exit 3");
+    let Held { mut command, input } = held;
+    command.output = OwnedFd::from(output).into_raw_fd();
+    let first = runtime();
+    let handoff = first.block_on(async {
+        let machine = Machine::resume(handed(command.clone()));
+        let handoff = machine.hand_off().await;
+        drop(input);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        handoff
+    });
+    first.shutdown_timeout(Duration::from_secs(2));
+    ends_in_the_next_library(handoff);
+}
+
+fn the_command_ends_between_the_libraries() {
+    for _ in 0..ROUNDS {
+        let (held, output) = held("read line; exit 3");
+        let Held { mut command, input } = held;
+        command.output = OwnedFd::from(output).into_raw_fd();
+        let first = runtime();
+        let handoff = first.block_on(async {
+            let machine = Machine::resume(handed(command.clone()));
+            machine.hand_off().await
+        });
+        first.shutdown_timeout(Duration::from_secs(2));
+        drop(input);
+        exited(command.pid);
+        ends_in_the_next_library(handoff);
+    }
+}
+
+fn the_command_never_ends() {
+    let (held, output) = held("sleep 1000 & echo $!; read line");
+    let Held { mut command, input } = held;
+    let mut said = String::new();
+    let mut output = BufReader::new(output);
+    output.read_line(&mut said).expect("sh says the pid");
+    let pid: i32 = said.trim().parse().expect("a pid");
+    command.pid = pid;
+    command.pidfd = pidfd(pid);
+    command.output = OwnedFd::from(output.into_inner()).into_raw_fd();
+    runtime().block_on(async {
+        let machine = Machine::resume(Handoff {
+            stopping: false,
+            ..handed(command)
+        });
+        let started = Instant::now();
+        let answer = within("stop", machine.stop(0.5)).await;
+        assert!(answer.stopped);
+        assert!(started.elapsed() >= Duration::from_millis(500) + KILLED);
+        let line = format!(
+            "the command (pid {pid}) did not end within {}s of SIGKILL; the disks are let go without it",
+            KILLED.as_secs()
+        );
+        assert!(
+            machine.log.read(None).0.iter().any(|said| said.line == line),
+            "the machine's log says why"
+        );
+    });
+    drop(input);
+}
+
+fn exits(script: &str) -> (i32, ChildStdin) {
+    #[expect(
+        clippy::zombie_processes,
+        reason = "the test's own reaper waits for it"
+    )]
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", script])
+        .stdin(Piped::piped())
+        .spawn()
+        .expect("sh runs");
+    let input = child.stdin.take().expect("the input");
+    (i32::try_from(child.id()).expect("a pid"), input)
+}
+
+fn still_waitable(pid: i32) -> bool {
+    // SAFETY: waitid into a local, leaving the child waitable (WNOWAIT).
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid.cast_unsigned(),
+            &raw mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    // SAFETY: waitid filled the siginfo of an exited child.
+    waited == 0 && unsafe { info.si_pid() } == pid
+}
+
+fn a_child_ended_before_watching_began() {
+    let (pid, input) = exits("read line; exit 3");
+    drop(input);
+    exited(pid);
+    runtime().block_on(async {
+        let children = Children::start([(pid, None)]);
+        let status = within("the child's end", children.wait(pid)).await;
+        assert_eq!(Ending::of(status), Ending::Code(3));
+    });
+}
+
+fn a_child_ends_after_the_hand_off() {
+    let (pid, input) = exits("read line; exit 3");
+    runtime().block_on(async {
+        let children = Children::start([(pid, None)]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        children.hand_off();
+        drop(input);
+        exited(pid);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(children.ended(pid), None);
+        assert!(
+            still_waitable(pid),
+            "the child is left for the next library"
+        );
+    });
+}
+
+const NOBODY: &str = "virtax-test-no-such-user";
+
+fn restarted_as_nobody() -> Handoff {
+    Handoff {
+        begun: Some(BeginRequest {
+            run: Some(Run {
+                command: vec!["/bin/true".into()],
+                user: Some(NOBODY.into()),
+                when_it_ends: WhenItEnds::Restart.into(),
+                ..Run::default()
+            }),
+            ..begun()
+        }),
+        ..Handoff::default()
+    }
+}
+
+async fn waiting_to_try_again() -> Arc<Machine> {
+    let machine = Machine::resume(restarted_as_nobody());
+    within("the first run", async {
+        let _serial = machine.serial.lock().await;
+        machine.run().await;
+    })
+    .await;
+    tokio::time::sleep(AGAIN / 3).await;
+    machine
+}
+
+fn nothing_starts_after_the_hand_off() {
+    runtime().block_on(async {
+        let machine = waiting_to_try_again().await;
+        let handoff = machine.hand_off().await;
+        assert_eq!(handoff.runs, 1);
+        tokio::time::sleep(AGAIN * 2).await;
+        assert_eq!(
+            machine.state().runs,
+            1,
+            "the library that handed off starts nothing more"
+        );
+    });
+}
+
+fn the_next_library_tries_again() {
+    let first = runtime();
+    let handoff = first.block_on(async { waiting_to_try_again().await.hand_off().await });
+    first.shutdown_timeout(Duration::from_secs(2));
+    runtime().block_on(async {
+        let machine = Machine::resume(handoff);
+        let mut ends = machine.ends.subscribe();
+        within("the next try", async {
+            while *ends.borrow_and_update() < 2 {
+                ends.changed().await.expect("the machine is kept");
+            }
+        })
+        .await;
+        assert!(machine.state().runs >= 2);
+        let answer = within("stop", machine.stop(0.5)).await;
+        assert!(answer.stopped);
+    });
+}
+
+macro_rules! alone {
+    ($test:ident, $inside:ident, $scenario:ident) => {
+        #[test]
+        fn $test() {
+            assert!(
+                passes_alone(stringify!($inside)),
+                "{} failed in a process of its own",
+                stringify!($inside)
+            );
+        }
+
+        #[test]
+        #[ignore = "run in a process of its own: init's children are reaped with waitpid(-1)"]
+        fn $inside() {
+            if alone() {
+                $scenario();
+            }
+        }
+    };
+}
+
+alone!(
+    a_command_that_ends_after_the_hand_off_is_seen_to_end_by_the_next_library,
+    inside_the_command_ends_after_the_hand_off,
+    the_command_ends_after_the_hand_off
+);
+alone!(
+    a_command_that_ends_between_two_libraries_is_seen_to_end_by_the_next,
+    inside_the_command_ends_between_the_libraries,
+    the_command_ends_between_the_libraries
+);
+alone!(
+    stop_is_answered_when_the_command_does_not_end_after_sigkill,
+    inside_the_command_never_ends,
+    the_command_never_ends
+);
+alone!(
+    a_child_that_ended_before_watching_began_is_seen_to_have_ended,
+    inside_a_child_ended_before_watching_began,
+    a_child_ended_before_watching_began
+);
+alone!(
+    a_child_that_ends_after_the_hand_off_is_left_for_the_next_library,
+    inside_a_child_ends_after_the_hand_off,
+    a_child_ends_after_the_hand_off
+);
+alone!(
+    a_library_that_handed_off_starts_nothing_more,
+    inside_nothing_starts_after_the_hand_off,
+    nothing_starts_after_the_hand_off
+);
+alone!(
+    a_try_waiting_at_the_hand_off_is_made_by_the_next_library,
+    inside_the_next_library_tries_again,
+    the_next_library_tries_again
+);

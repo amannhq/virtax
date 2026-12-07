@@ -18,6 +18,8 @@ pub struct Handoff {
     pub runs: u32,
     #[prost(message, repeated, tag = "8")]
     pub services: Vec<Service>,
+    #[prost(int32, optional, tag = "9")]
+    pub unanswered: Option<i32>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -90,6 +92,7 @@ mod tests {
                 pid: Some(43),
                 ended: None,
             }],
+            unanswered: Some(127 << 8),
         };
         let bytes = handoff.encode_to_vec();
         assert_eq!(Handoff::decode(bytes.as_slice()).unwrap(), handoff);

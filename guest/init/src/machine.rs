@@ -20,7 +20,7 @@ use virtax_init_proto::init::{
 };
 use virtax_init_proto::init::{CallRequest, Hook, ToldAnswer, ToldRequest};
 
-use crate::children::Children;
+use crate::children::{Children, KILLED};
 use crate::disks::{self, Devices};
 use crate::environment;
 use crate::files;
@@ -51,6 +51,8 @@ struct State {
     stopping: bool,
     runs: u32,
     command: Option<Running>,
+    unanswered: Option<Ending>,
+    handed: bool,
 }
 
 struct Changed {
@@ -283,16 +285,25 @@ fn write_file(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<(
 
 impl Machine {
     pub fn resume(handoff: Handoff) -> Arc<Self> {
-        let children = Children::start();
+        let children = Children::start(
+            handoff
+                .command
+                .iter()
+                .map(|command| (command.pid, command.ended))
+                .chain(
+                    handoff
+                        .services
+                        .iter()
+                        .filter_map(|service| Some((service.pid?, service.ended))),
+                ),
+        );
         let command = handoff.command.and_then(|command| {
-            let running = Running {
+            Some(Running {
                 pid: command.pid,
                 pidfd: adopt(command.pidfd)?,
                 output: adopt(command.output)?,
                 errors: adopt(command.errors)?,
-            };
-            children.adopt(running.pid, command.ended);
-            Some(running)
+            })
         });
         let machine = Arc::new(Self {
             state: Mutex::new(State {
@@ -303,6 +314,8 @@ impl Machine {
                 stopping: handoff.stopping,
                 runs: handoff.runs,
                 command: None,
+                unanswered: None,
+                handed: false,
             }),
             services: Services::new(
                 Path::new(services::FILES),
@@ -318,8 +331,15 @@ impl Machine {
         if let Some(begun) = machine.state().begun.as_ref() {
             machine.services.resume(&handoff.services, &begun.machine);
         }
-        if let Some(running) = command {
-            machine.watch(running);
+        match (command, handoff.unanswered) {
+            (Some(running), _) => machine.watch(running),
+            (None, Some(status)) => {
+                let answering = Arc::clone(&machine);
+                tokio::spawn(async move {
+                    answering.ended(Ending::of(status)).await;
+                });
+            }
+            (None, None) => {}
         }
         machine
     }
@@ -333,7 +353,10 @@ impl Machine {
     }
 
     pub async fn hand_off(&self) -> Handoff {
+        let _serial = self.serial.lock().await;
+        self.children.hand_off();
         let mut state = self.state();
+        state.handed = true;
         let command = state.command.take().map(|running| handoff::Command {
             pid: running.pid,
             ended: self.children.ended(running.pid),
@@ -349,6 +372,7 @@ impl Machine {
             mounted: state.mounted.clone(),
             stopping: state.stopping,
             runs: state.runs,
+            unanswered: state.unanswered.map(Ending::status),
             services: self.services.hand_off(),
         }
     }
@@ -582,7 +606,11 @@ impl Machine {
     }
 
     async fn run(self: &Arc<Self>) {
-        let Some(begun) = self.state().begun.clone() else {
+        let begun = {
+            let state = self.state();
+            state.begun.clone().filter(|_| !state.handed)
+        };
+        let Some(begun) = begun else {
             return;
         };
         self.state().runs += 1;
@@ -655,7 +683,11 @@ impl Machine {
                 .and_then(|begun| begun.run.as_ref())
                 .and_then(|run| WhenItEnds::try_from(run.when_it_ends).ok())
                 .unwrap_or(WhenItEnds::Stop);
-            (!state.stopping).then_some(policy)
+            let policy = (!state.stopping).then_some(policy);
+            if policy.is_some() {
+                state.unanswered = Some(ending);
+            }
+            policy
         };
         self.ends.send_modify(|ends| *ends += 1);
         tracing::info!(?ending, "the command ended");
@@ -672,11 +704,26 @@ impl Machine {
             Ok(()) => {
                 tokio::time::sleep(AGAIN).await;
                 let _serial = self.serial.lock().await;
-                if !self.state().stopping {
+                let again = {
+                    let mut state = self.state();
+                    let again = !state.stopping && !state.handed;
+                    if again {
+                        state.unanswered = None;
+                    }
+                    again
+                };
+                if again {
                     Box::pin(self.run()).await;
                 }
             }
             Err(off) => {
+                let _serial = self.serial.lock().await;
+                {
+                    let state = self.state();
+                    if state.stopping || state.handed {
+                        return;
+                    }
+                }
                 tracing::info!(?off, "the machine goes off");
                 self.release().await;
                 disks::turn(off);
@@ -738,10 +785,21 @@ impl Machine {
             .await;
             if waited.is_err() {
                 let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
-                while !gone(self) {
-                    if ends.changed().await.is_err() {
-                        break;
+                let killed = tokio::time::timeout(KILLED, async {
+                    while !gone(self) {
+                        if ends.changed().await.is_err() {
+                            return;
+                        }
                     }
+                })
+                .await;
+                if killed.is_err() {
+                    let said = format!(
+                        "the command (pid {pid}) did not end within {}s of SIGKILL; the disks are let go without it",
+                        KILLED.as_secs()
+                    );
+                    tracing::warn!("{said}");
+                    self.log.write(Stream::Errors, said.as_bytes());
                 }
             }
         }
@@ -914,3 +972,6 @@ mod writing {
         assert_eq!(written.mode() & 0o777, 0o644);
     }
 }
+
+#[cfg(test)]
+mod handed;

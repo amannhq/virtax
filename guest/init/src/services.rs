@@ -20,7 +20,7 @@ use virtax_init_proto::init::{
     UsesService, Why,
 };
 
-use crate::children::Children;
+use crate::children::{Children, KILLED};
 use crate::handoff;
 
 pub const FILES: &str = "/virtax/services";
@@ -503,7 +503,9 @@ impl Keeper {
         let mut ended = Box::pin(ended);
         if tokio::time::timeout(STOP_GRACE, &mut ended).await.is_err() {
             let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
-            ended.await;
+            if tokio::time::timeout(KILLED, ended).await.is_err() {
+                tracing::warn!(service = %self.name, %pid, "a guest service did not end within {}s of SIGKILL; it is left as it is", KILLED.as_secs());
+            }
         }
         let _ = std::fs::remove_file(self.places.socket(&self.name));
         tracing::info!(service = %self.name, "a guest service stopped");
@@ -813,7 +815,7 @@ mod tests {
             serde_json::json!({ "command": ["/bin/missing"] }).to_string(),
         )
         .unwrap();
-        let services = Services::new(&files, &sockets, Children::start());
+        let services = Services::new(&files, &sockets, Children::start([]));
 
         services.keep(
             &[uses("fake", Some(r#"{"a":1}"#)), uses("quiet", None)],
