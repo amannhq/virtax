@@ -182,6 +182,15 @@ fn the_command_ends_between_the_libraries() {
     }
 }
 
+struct Sleeper(i32);
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        // SAFETY: kill takes plain numbers; the pid is the test's own sleep.
+        unsafe { libc::kill(self.0, libc::SIGKILL) };
+    }
+}
+
 fn the_command_never_ends() {
     let (held, output) = held("sleep 1000 & echo $!; read line");
     let Held { mut command, input } = held;
@@ -189,6 +198,7 @@ fn the_command_never_ends() {
     let mut output = BufReader::new(output);
     output.read_line(&mut said).expect("sh says the pid");
     let pid: i32 = said.trim().parse().expect("a pid");
+    let _sleeper = Sleeper(pid);
     command.pid = pid;
     command.pidfd = pidfd(pid);
     command.output = OwnedFd::from(output.into_inner()).into_raw_fd();
@@ -199,7 +209,7 @@ fn the_command_never_ends() {
         });
         let started = Instant::now();
         let answer = within("stop", machine.stop(0.5)).await;
-        assert!(answer.stopped);
+        assert!(!answer.stopped, "the machine did not stop whole");
         assert!(started.elapsed() >= Duration::from_millis(500) + KILLED);
         let line = format!(
             "the command (pid {pid}) did not end within {}s of SIGKILL; the disks are let go without it",
@@ -273,19 +283,23 @@ fn a_child_ends_after_the_hand_off() {
 
 const NOBODY: &str = "virtax-test-no-such-user";
 
-fn restarted_as_nobody() -> Handoff {
+fn as_nobody(policy: WhenItEnds) -> Handoff {
     Handoff {
         begun: Some(BeginRequest {
             run: Some(Run {
                 command: vec!["/bin/true".into()],
                 user: Some(NOBODY.into()),
-                when_it_ends: WhenItEnds::Restart.into(),
+                when_it_ends: policy.into(),
                 ..Run::default()
             }),
             ..begun()
         }),
         ..Handoff::default()
     }
+}
+
+fn restarted_as_nobody() -> Handoff {
+    as_nobody(WhenItEnds::Restart)
 }
 
 async fn waiting_to_try_again() -> Arc<Machine> {
@@ -330,6 +344,106 @@ fn the_next_library_tries_again() {
         let answer = within("stop", machine.stop(0.5)).await;
         assert!(answer.stopped);
     });
+}
+
+fn a_failed_start_is_unanswered_at_once() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+        .block_on(async {
+            let machine = Machine::resume(restarted_as_nobody());
+            {
+                let _serial = machine.serial.lock().await;
+                machine.run().await;
+            }
+            let handoff = machine.hand_off().await;
+            assert_eq!(handoff.command, None);
+            assert_eq!(handoff.unanswered, Some(Ending::Code(127).status()));
+        });
+}
+
+async fn handed_by_an_older_library(policy: WhenItEnds) -> Arc<Machine> {
+    Machine::resume(Handoff {
+        runs: 1,
+        ..as_nobody(policy)
+    })
+}
+
+fn an_older_library_said_nothing_of_the_end() {
+    runtime().block_on(async {
+        let restarted = handed_by_an_older_library(WhenItEnds::Restart).await;
+        let mut ends = restarted.ends.subscribe();
+        within("under restart, the next try", async {
+            while *ends.borrow_and_update() < 2 {
+                ends.changed().await.expect("the machine is kept");
+            }
+        })
+        .await;
+        assert!(restarted.state().runs >= 2);
+        assert!(within("stop", restarted.stop(0.5)).await.stopped);
+
+        let stopped = handed_by_an_older_library(WhenItEnds::Stop).await;
+        within("under stop, the machine going off", async {
+            while !stopped.state().stopping {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert_eq!(stopped.state().runs, 1);
+
+        let unsure = handed_by_an_older_library(WhenItEnds::RestartOnFailure).await;
+        tokio::time::sleep(AGAIN * 2).await;
+        let state = unsure.state();
+        assert_eq!(
+            (state.runs, state.stopping),
+            (1, false),
+            "under restart-on-failure the machine is left as it is: whether the command failed cannot be told"
+        );
+    });
+}
+
+fn a_guest_service_never_ends() {
+    #[expect(
+        clippy::zombie_processes,
+        reason = "the machine's own reaper waits for it"
+    )]
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "sleep 1000 & echo $!; read line"])
+        .stdin(Piped::piped())
+        .stdout(Piped::piped())
+        .spawn()
+        .expect("sh runs");
+    let input = child.stdin.take().expect("the input");
+    let mut output = BufReader::new(child.stdout.take().expect("the output"));
+    let mut said = String::new();
+    output.read_line(&mut said).expect("sh says the pid");
+    let service: i32 = said.trim().parse().expect("a pid");
+    let _sleeper = Sleeper(service);
+    runtime().block_on(async {
+        let machine = Machine::resume(Handoff {
+            begun: Some(begun()),
+            runs: 1,
+            services: vec![handoff::Service {
+                name: "stuck".into(),
+                config: "null".into(),
+                pid: Some(service),
+                ended: None,
+            }],
+            ..Handoff::default()
+        });
+        let answer = within("stop", machine.stop(0.5)).await;
+        assert!(!answer.stopped, "the machine did not stop whole");
+        let line = format!(
+            "the guest service stuck did not end within {}s of SIGKILL; the disks are let go without it",
+            KILLED.as_secs()
+        );
+        assert!(
+            machine.log.read(None).0.iter().any(|said| said.line == line),
+            "the machine's log says why"
+        );
+    });
+    drop(input);
 }
 
 macro_rules! alone {
@@ -387,4 +501,19 @@ alone!(
     a_try_waiting_at_the_hand_off_is_made_by_the_next_library,
     inside_the_next_library_tries_again,
     the_next_library_tries_again
+);
+alone!(
+    a_start_that_fails_is_handed_off_as_unanswered_before_its_end_runs,
+    inside_a_failed_start_is_unanswered_at_once,
+    a_failed_start_is_unanswered_at_once
+);
+alone!(
+    a_command_whose_end_an_older_library_did_not_hand_over_is_done_with_as_its_policy_says,
+    inside_an_older_library_said_nothing_of_the_end,
+    an_older_library_said_nothing_of_the_end
+);
+alone!(
+    stop_says_the_machine_did_not_stop_whole_when_a_guest_service_does_not_end_after_sigkill,
+    inside_a_guest_service_never_ends,
+    a_guest_service_never_ends
 );

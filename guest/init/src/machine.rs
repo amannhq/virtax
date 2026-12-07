@@ -122,6 +122,15 @@ pub struct Machine {
     waiting: Arc<Waiting>,
 }
 
+fn policy(state: &State) -> WhenItEnds {
+    state
+        .begun
+        .as_ref()
+        .and_then(|begun| begun.run.as_ref())
+        .and_then(|run| WhenItEnds::try_from(run.when_it_ends).ok())
+        .unwrap_or(WhenItEnds::Stop)
+}
+
 fn internal(why: impl std::fmt::Display) -> Status {
     Status::internal(why.to_string())
 }
@@ -339,7 +348,7 @@ impl Machine {
                     answering.ended(Ending::of(status)).await;
                 });
             }
-            (None, None) => {}
+            (None, None) => machine.ended_unsaid(),
         }
         machine
     }
@@ -599,6 +608,7 @@ impl Machine {
     }
 
     fn cannot_start(self: &Arc<Self>) {
+        self.state().unanswered = Some(Ending::Code(127));
         let machine = Arc::clone(self);
         tokio::spawn(async move {
             machine.ended(Ending::Code(127)).await;
@@ -673,16 +683,34 @@ impl Machine {
         })
     }
 
+    fn ended_unsaid(self: &Arc<Self>) {
+        let policy = {
+            let state = self.state();
+            (state.begun.is_some() && !state.stopping && state.runs > 0).then(|| policy(&state))
+        };
+        match policy {
+            Some(policy @ (WhenItEnds::Restart | WhenItEnds::Stop)) => {
+                tracing::info!(
+                    ?policy,
+                    "the previous library handed over a command that had ended without saying how"
+                );
+                let machine = Arc::clone(self);
+                tokio::spawn(async move {
+                    machine.ended(Ending::Code(0)).await;
+                });
+            }
+            Some(WhenItEnds::RestartOnFailure) => tracing::warn!(
+                "the previous library handed over a command that had ended without saying how; whether it failed cannot be told, so it is not started again"
+            ),
+            None => {}
+        }
+    }
+
     async fn ended(self: &Arc<Self>, ending: Ending) {
         let policy = {
             let mut state = self.state();
             state.command = None;
-            let policy = state
-                .begun
-                .as_ref()
-                .and_then(|begun| begun.run.as_ref())
-                .and_then(|run| WhenItEnds::try_from(run.when_it_ends).ok())
-                .unwrap_or(WhenItEnds::Stop);
+            let policy = policy(&state);
             let policy = (!state.stopping).then_some(policy);
             if policy.is_some() {
                 state.unanswered = Some(ending);
@@ -725,14 +753,21 @@ impl Machine {
                     }
                 }
                 tracing::info!(?off, "the machine goes off");
-                self.release().await;
+                let _ = self.release().await;
                 disks::turn(off);
             }
         }
     }
 
-    async fn release(&self) {
-        self.services.stop().await;
+    async fn release(&self) -> bool {
+        let left = self.services.stop().await;
+        for service in &left {
+            let said = format!(
+                "the guest service {service} did not end within {}s of SIGKILL; the disks are let go without it",
+                KILLED.as_secs()
+            );
+            self.log.write(Stream::Errors, said.as_bytes());
+        }
         let mounted: Vec<Mount> = {
             let mut state = self.state();
             state.stopping = true;
@@ -754,6 +789,7 @@ impl Machine {
         if let Err(error) = released {
             tracing::error!(%error, "cannot let go of the disks");
         }
+        left.is_empty()
     }
 
     async fn stop(&self, grace: f64) -> StopAnswer {
@@ -768,6 +804,7 @@ impl Machine {
                 .unwrap_or(StopSignal::TERM);
             (state.command.as_ref().map(|running| running.pid), signal)
         };
+        let mut whole = true;
         if let Some(pid) = pid {
             let mut ends = self.ends.subscribe();
             let gone = |machine: &Self| machine.state().command.is_none();
@@ -800,11 +837,12 @@ impl Machine {
                     );
                     tracing::warn!("{said}");
                     self.log.write(Stream::Errors, said.as_bytes());
+                    whole = false;
                 }
             }
         }
-        self.release().await;
-        StopAnswer { stopped: true }
+        whole &= self.release().await;
+        StopAnswer { stopped: whole }
     }
 
     fn logs(&self, request: &LogsRequest) -> BoxStream<Line> {

@@ -69,7 +69,7 @@ enum Order {
 struct Kept {
     orders: watch::Sender<Order>,
     pid: watch::Receiver<Option<i32>>,
-    keeper: JoinHandle<()>,
+    keeper: JoinHandle<bool>,
 }
 
 struct Places {
@@ -208,20 +208,24 @@ impl Services {
         }
     }
 
-    pub async fn stop(&self) {
-        let keepers: Vec<JoinHandle<()>> = {
+    pub async fn stop(&self) -> Vec<String> {
+        let keepers: Vec<(String, JoinHandle<bool>)> = {
             let mut kept = self.kept();
             std::mem::take(&mut *kept)
-                .into_values()
-                .map(|service| {
+                .into_iter()
+                .map(|(name, service)| {
                     let _ = service.orders.send(Order::Stop);
-                    service.keeper
+                    (name, service.keeper)
                 })
                 .collect()
         };
-        for keeper in keepers {
-            let _ = keeper.await;
+        let mut left = Vec::new();
+        for (name, keeper) in keepers {
+            if !keeper.await.unwrap_or(false) {
+                left.push(name);
+            }
         }
+        left
     }
 
     pub fn hand_off(&self) -> Vec<handoff::Service> {
@@ -360,7 +364,7 @@ struct Running {
 
 enum Outcome {
     Ended,
-    Stopped,
+    Stopped { whole: bool },
 }
 
 struct Keeper {
@@ -373,11 +377,17 @@ struct Keeper {
 }
 
 impl Keeper {
-    async fn keep(mut self, mut running: Option<Running>) {
+    async fn keep(mut self, mut running: Option<Running>) -> bool {
         let mut backoff = FIRST_BACKOFF;
         loop {
             if *self.orders.borrow() == Order::Stop {
-                return;
+                let Some(running) = running else {
+                    return true;
+                };
+                let children = Arc::clone(&self.children);
+                return self
+                    .end(running.pid, async move { children.wait(running.pid).await })
+                    .await;
             }
             let started = Instant::now();
             let current = match running.take() {
@@ -393,7 +403,7 @@ impl Keeper {
                     let outcome = self.watch(current).await;
                     self.pid.send_replace(None);
                     match outcome {
-                        Outcome::Stopped => return,
+                        Outcome::Stopped { whole } => return whole,
                         Outcome::Ended => {}
                     }
                 }
@@ -408,7 +418,7 @@ impl Keeper {
                 tokio::time::timeout(backoff, self.orders.wait_for(|order| *order == Order::Stop))
                     .await;
             if matches!(stopped, Ok(Ok(_)) | Ok(Err(_))) {
-                return;
+                return true;
             }
             backoff = (backoff * 2).min(LAST_BACKOFF);
         }
@@ -466,8 +476,9 @@ impl Keeper {
             let config = match order {
                 Order::Run { config } => config,
                 Order::Stop => {
-                    self.end(pid, ended).await;
-                    return Outcome::Stopped;
+                    return Outcome::Stopped {
+                        whole: self.end(pid, ended).await,
+                    };
                 }
             };
             if configured.as_ref() != Some(&config) {
@@ -490,25 +501,26 @@ impl Keeper {
                     return Outcome::Ended;
                 }
                 changed = self.orders.changed() => if changed.is_err() {
-                    self.end(pid, ended).await;
-                    return Outcome::Stopped;
+                    return Outcome::Stopped { whole: self.end(pid, ended).await };
                 },
             }
         }
     }
 
-    async fn end(&self, pid: i32, ended: impl Future<Output = i32>) {
+    async fn end(&self, pid: i32, ended: impl Future<Output = i32>) -> bool {
         let pid = nix::unistd::Pid::from_raw(pid);
         let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
         let mut ended = Box::pin(ended);
         if tokio::time::timeout(STOP_GRACE, &mut ended).await.is_err() {
             let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
             if tokio::time::timeout(KILLED, ended).await.is_err() {
-                tracing::warn!(service = %self.name, %pid, "a guest service did not end within {}s of SIGKILL; it is left as it is", KILLED.as_secs());
+                tracing::warn!(service = %self.name, %pid, "a guest service did not end within {}s of SIGKILL", KILLED.as_secs());
+                return false;
             }
         }
         let _ = std::fs::remove_file(self.places.socket(&self.name));
         tracing::info!(service = %self.name, "a guest service stopped");
+        true
     }
 }
 
