@@ -58,6 +58,15 @@ impl Shared {
         self.current.borrow().clone()
     }
 
+    /// Hands readers `state` as agreed at `at`, as the machine does, for tests.
+    #[cfg(test)]
+    pub(crate) fn hand(&self, at: u64, state: State) {
+        self.current.send_replace(Current {
+            at: Position(at),
+            state: Arc::new(state),
+        });
+    }
+
     pub fn watch(&self) -> watch::Receiver<Current> {
         self.current.subscribe()
     }
