@@ -1,0 +1,65 @@
+#!/bin/bash
+# rollout's outside_answers and compared_answers, tested with stand-in curl and openssl on the PATH and canned
+# lists of names and gateways, so that nothing here reaches a cluster or the internet: a name this machine's
+# resolver cannot resolve (curl exit 6) while a public resolver gives the node's address is not an answer of the
+# node that differs, and its probe line says exit 6; a node that answers otherwise is.
+#
+# usage: rollout-outside-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
+here=$(mktemp -d)
+trap 'rm -rf "$here"' EXIT
+mkdir -p "$here/bin"
+cat >"$here/bin/curl" <<'STUB'
+#!/bin/bash
+doh=""; four=""; for arg in "$@"; do [ "$arg" = --doh-url ] && doh=1; [ "$arg" = -4 ] && four=1; done
+case "$doh:$(cat "$STATE")" in
+1:public-resolver-fails) echo -n '000|6||0.004' ;;
+1:node-other) echo -n '502|0|10.0.0.5|0.010' ;;
+1:*) [ -n "$four" ] && echo -n '200|0|10.0.0.5|0.010' || echo -n '200|0|2001:db8::5|0.010' ;;
+:resolver-fails) echo -n '000|6|0.002' ;;
+:*) echo -n '200|0|0.012' ;;
+esac
+STUB
+cat >"$here/bin/openssl" <<'STUB'
+#!/bin/bash
+case "$1" in
+s_client) echo "-----BEGIN CERTIFICATE-----" ;;
+x509) echo "serial=ABC123" ;;
+esac
+STUB
+chmod 755 "$here/bin/curl" "$here/bin/openssl"
+export PATH="$here/bin:$PATH" STATE="$here/state"
+functions=$(python3 -I - "$tool" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+for name in ("outside_answers() {", "compared_answers() {", "untold_answers() {"):
+    start = text.index(name)
+    print(text[start:text.index("\n}\n", start) + 3])
+PY
+)
+eval "$functions"
+workers=(worker-0)
+vx_on_control() { case "$3" in host) echo '{"hosts":[{"hostname":"api.example.test"}]}' ;; gateway) echo '{"gateways":[]}' ;; esac; }
+control_record() { echo '{"own_names":[]}'; }
+failed=0
+check() {
+    if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; failed=1; fi
+}
+echo ok >"$STATE"; before=$(outside_answers sha)
+echo resolver-fails >"$STATE"; resolver_fails=$(outside_answers sha)
+echo node-other >"$STATE"; node_other=$(outside_answers sha)
+echo public-resolver-fails >"$STATE"; untold=$(outside_answers sha)
+check "the node's answer is compared, with its certificate read from the address a public resolver gives" \
+    '[ "$(compared_answers "$before")" = "host api.example.test answers 200, certificate ABC123" ]'
+check "this machine's resolver failing is not an answer that differs" \
+    '[ "$(compared_answers "$resolver_fails")" = "$(compared_answers "$before")" ]'
+check "the probe says the name did not resolve here (curl exit 6) and where the node answered" \
+    'grep -q "through this machine.s resolver: 000, curl exit 6" <<<"$resolver_fails" && grep -q "address 10.0.0.5" <<<"$resolver_fails"'
+check "a node that answers otherwise differs" \
+    '[ "$(compared_answers "$node_other")" != "$(compared_answers "$before")" ]'
+check "a host the public resolver gives no address for cannot tell, and is never an answer to compare" \
+    'grep -q "^host api.example.test cannot tell: no address from a public resolver (curl exit 6)" <<<"$untold" && untold_answers "$untold" && ! untold_answers "$before"'
+check "the node's address is asked for over IPv4, so the certificate is read from an address openssl takes" \
+    'grep -q "address 10.0.0.5" <<<"$before"'
+[ "$failed" = 0 ] && echo PASS || { echo FAIL; exit 1; }

@@ -55,7 +55,10 @@
 #               control's vx; PASS goes on, FAIL rolls the first worker back
 #               onto release/before's build one by one and stops, REFUSED
 #               stops and puts nothing back. It restarts a worker's program
-#               under its own test machines (see that script)
+#               under its own test machines (see that script); with
+#               XBUILD_RESTARTS=rolled in the environment only the rolled
+#               worker's, for a roll whose release/before lacks the fix that
+#               keeps a machine on its way to a restarted worker
 #   --through-points  go on with a roll one by one although the two builds'
 #               guest assets differ (moves between them go through a point)
 #   --put-away  roll workers whose [own] sets put_away (refused without it):
@@ -2635,25 +2638,63 @@ print("; ".join(busy))') || said="no answer from control"
 }
 
 # From outside the cluster (this machine): each of the cluster's own names'
-# and each host's HTTPS answer and
-# certificate serial, and each gateway's SSH banner, one line each, for
-# comparing before and after the ingress node's roll.
+# and each host's HTTPS answer and certificate serial, and each gateway's SSH
+# banner, for comparing before and after the ingress node's roll. Each name is
+# asked twice: with its address from a public resolver (DNS over HTTPS to
+# 1.1.1.1), which is the node's own answer and the one compared, its
+# certificate read from that address; and through this machine's resolver,
+# which only says whether the name resolves here. A "host" or "gateway" line is
+# what is compared, and a host the public resolver gave no address for "cannot
+# tell": it is never taken for an answer that is the same; each "probe" line
+# under it says, at the second it was
+# taken, curl's exit code (6: the name does not resolve, 7: no connection, 28:
+# no answer in time, 35: TLS), the address answered and how long it took.
 outside_answers() {
-    local sha=$1 hosts gateways name code serial address port banner
+    local sha=$1 hosts gateways name at node code exit ip took here here_code here_exit here_took serial connect address port banner
     hosts=$(vx_on_control "$sha" --json host list | python3 -c 'import json, sys; print("\n".join(h["hostname"] for h in json.load(sys.stdin).get("hosts", []) if h.get("hostname")))') || hosts=""
     hosts="$(control_record "${workers[0]}" | python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin).get("own_names", [])))' || :)
 $hosts"
     for name in $hosts; do
-        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://$name/" || :)
-        serial=$(timeout 10 openssl s_client -connect "$name:443" -servername "$name" </dev/null 2>/dev/null | openssl x509 -noout -serial 2>/dev/null | cut -d= -f2 || :)
-        printf 'host %s answers %s, certificate %s\n' "$name" "${code:-nothing}" "${serial:-none}"
+        at=$(date -u +%H:%M:%S.%3N)
+        node=$(curl -4 -s -o /dev/null --max-time 10 --doh-url https://1.1.1.1/dns-query \
+            -w '%{http_code}|%{exitcode}|%{remote_ip}|%{time_total}' "https://$name/" || :)
+        IFS='|' read -r code exit ip took <<<"$node"
+        here=$(curl -s -o /dev/null --max-time 10 -w '%{http_code}|%{exitcode}|%{time_total}' "https://$name/" || :)
+        IFS='|' read -r here_code here_exit here_took <<<"$here"
+        serial=""
+        if [ -n "$ip" ]; then
+            case "$ip" in
+            *:*) connect="[$ip]:443" ;;
+            *) connect="$ip:443" ;;
+            esac
+            serial=$(timeout 10 openssl s_client -connect "$connect" -servername "$name" </dev/null 2>/dev/null | openssl x509 -noout -serial 2>/dev/null | cut -d= -f2 || :)
+            printf 'host %s answers %s, certificate %s\n' "$name" "${code:-nothing}" "${serial:-none}"
+        else
+            printf 'host %s cannot tell: no address from a public resolver (curl exit %s)\n' "$name" "${exit:-?}"
+        fi
+        printf '  probe %s at %s: by its address from a public resolver: %s, curl exit %s, address %s, %ss; through this machine'"'"'s resolver: %s, curl exit %s, %ss\n' \
+            "$name" "$at" "${code:-nothing}" "${exit:-?}" "${ip:-none}" "${took:-?}" "${here_code:-nothing}" "${here_exit:-?}" "${here_took:-?}"
     done
     gateways=$(vx_on_control "$sha" --json gateway list | python3 -c 'import json, sys; print("\n".join("%s %s" % (g.get("address"), g.get("port", 22)) for g in json.load(sys.stdin).get("gateways", []) if g.get("address")))') || gateways=""
     while read -r address port; do
         [ -n "$address" ] || continue
+        at=$(date -u +%H:%M:%S.%3N)
         banner=$(timeout 5 bash -c "exec 3<>/dev/tcp/$address/$port && head -c 7 <&3" 2>/dev/null || :)
         printf 'gateway %s:%s says %s\n' "$address" "$port" "${banner:-nothing}"
+        printf '  probe %s:%s at %s\n' "$address" "$port" "$at"
     done <<<"$gateways"
+}
+
+# What of outside_answers' answer ($1) is compared: its host and gateway lines,
+# never the probes' times, exit codes or this machine's resolver.
+compared_answers() {
+    grep -E '^(host|gateway) ' <<<"$1" || :
+}
+
+# Whether outside_answers' answer ($1) has a host it cannot tell of: such an
+# answer is never compared, as it would be the same whatever the node does.
+untold_answers() {
+    grep -q ' cannot tell: ' <<<"$(compared_answers "$1")"
 }
 
 # Rolls SHA's build onto the nodes one at a time, the cluster serving all
@@ -2853,19 +2894,25 @@ roll_one_by_one() {
         else
             answers_before=$(outside_answers "$sha")
             printf '%s\n' "$answers_before" | sed 's/^/  before: /'
+            untold_answers "$answers_before" &&
+                fail "the ingress node's answers before its roll cannot be seen from here (a host above cannot tell): nothing could be compared after it, so the ingress node is not rolled"
         fi
         on "$control_host" "program_roll virtax-ingress $sha" || {
             on "$control_host" "program_restore virtax-ingress $sha" || :
             fail "the ingress node did not serve on ${sha:0:12}: it is put back on its old program"
         }
         if [ -z "$dry_run" ]; then
-            local same=""
+            local same="" untold=""
             for _ in $(seq 12); do
                 answers_after=$(outside_answers "$sha")
-                [ "$answers_after" = "$answers_before" ] && { same=1; break; }
+                untold=""
+                untold_answers "$answers_after" && untold=1
+                [ -z "$untold" ] && [ "$(compared_answers "$answers_after")" = "$(compared_answers "$answers_before")" ] && { same=1; break; }
                 sleep 5
             done
             printf '%s\n' "$answers_after" | sed 's/^/  after: /'
+            [ -n "$same" ] || [ -z "$untold" ] ||
+                fail "whether the ingress node answers from outside as before its roll cannot be told from here (a host above cannot tell): rollout step $sha $control_host 'program_restore virtax-ingress $sha' puts it back"
             [ -n "$same" ] || fail "the ingress node answers from outside otherwise than before its roll (above): rollout step $sha $control_host 'program_restore virtax-ingress $sha' puts it back"
             say "the ingress node answers from outside as before"
         fi
@@ -2917,14 +2964,14 @@ cross_build_gate() {
     gate=$(cross_build_checkout "$sha")
     before=$(head -n 1 "$gate/release/before" | tr -d '[:space:]')
     if [ -n "$dry_run" ]; then
-        printf '  the cross-build gate: VX=<vx of control on %s>%s worker/try/move-cross-build %s %s %s (from %s'"'"'s checkout)\n' \
-            "$control_host" "${through_points:+ XBUILD_POINTS=ok}" "$sha" "$rolled" "$other" "${sha:0:12}"
+        printf '  the cross-build gate: VX=<vx of control on %s>%s XBUILD_RESTARTS=%s worker/try/move-cross-build %s %s %s (from %s'"'"'s checkout)\n' \
+            "$control_host" "${through_points:+ XBUILD_POINTS=ok}" "${XBUILD_RESTARTS:-both}" "$sha" "$rolled" "$other" "${sha:0:12}"
         printf '  FAIL: rollout back %s %s --one-by-one, then stop; REFUSED: stop, nothing put back\n' "$before" "$rolled"
         rm -rf "${gate:?}"
         return 0
     fi
     say "--- the cross-build gate: $rolled on ${sha:0:12}, $other on release/before's ${before:0:12}"
-    if (cd "$gate" && VX="$gate/vx" XBUILD_POINTS="${through_points:+ok}" worker/try/move-cross-build "$sha" "$rolled" "$other"); then
+    if (cd "$gate" && VX="$gate/vx" XBUILD_POINTS="${through_points:+ok}" XBUILD_RESTARTS="${XBUILD_RESTARTS:-both}" worker/try/move-cross-build "$sha" "$rolled" "$other"); then
         code=0
     else
         code=$?

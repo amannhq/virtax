@@ -29,7 +29,9 @@
 # needs: vx (or VX=..., the vx of control's build), jq, python3, ssh with sudo -n to both workers (JUDGE_SSH), SHA
 # and release/before's build staged on both (/var/tmp/virtax-<sha>). XBUILD_ROUNDS (2), XBUILD_POINTS=ok,
 # XBUILD_TRIES (3: moves tried for each restart to stop the destination before the machine runs there), WAIT (300),
-# IMAGE, KEEP=1.
+# IMAGE, KEEP=1, XBUILD_RESTARTS (both, unless rolled: then only the rolled worker is restarted, for a roll whose
+# release/before's build lacks the fix that keeps a machine on its way to a restarted worker, VIR-101: restarting
+# that build's worker would only fail as it is known to).
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -238,6 +240,10 @@ HOST
 }
 
 # ---- the gate ----
+case "${XBUILD_RESTARTS:-both}" in
+both | rolled) ;;
+*) refuse "XBUILD_RESTARTS is both or rolled, not ${XBUILD_RESTARTS}" ;;
+esac
 [ -n "$before_sha" ] || refuse "release/before names no build"
 [ "$before_sha" != "$sha" ] || refuse "release/before names $sha itself: there is no build before to move against"
 runs_rolled=$(runs_build "$rolled")
@@ -288,7 +294,12 @@ done
 
 if [ ! -s "$state/failures" ]; then
     restart_during "${names[0]}" "$rolled"
-    [ -s "$state/failures" ] || restart_during "${names[1]}" "$before_worker"
+    if [ "${XBUILD_RESTARTS:-both}" = rolled ]; then
+        say "restart of $before_worker: skipped (XBUILD_RESTARTS=rolled): release/before's ${before_sha:0:12} lacks the fix that keeps a machine on its way to a restarted worker"
+        echo "${names[1]} restart of $before_worker: skipped, XBUILD_RESTARTS=rolled" >>"$state/restarts"
+    else
+        [ -s "$state/failures" ] || restart_during "${names[1]}" "$before_worker"
+    fi
 fi
 
 echo
