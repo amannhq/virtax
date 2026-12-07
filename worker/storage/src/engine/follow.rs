@@ -145,6 +145,11 @@ fn of_layer<'a>(layer: &'a AnyLayer, segments: &'a [Segment]) -> impl Iterator<I
 }
 
 impl Engine {
+    /// Whether `volume` is followed here.
+    pub(super) fn is_followed(&self, volume: &VolumeName) -> bool {
+        self.followers().contains_key(volume)
+    }
+
     fn followers(&self) -> MutexGuard<'_, std::collections::HashMap<VolumeName, Arc<Follower>>> {
         self.followers
             .lock()

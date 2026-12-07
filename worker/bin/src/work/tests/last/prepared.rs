@@ -738,12 +738,12 @@ async fn a_disk_of_a_machine_kept_as_arriving_is_given_up_whatever_the_storage_s
         "the storage server says nothing held of it"
     );
     assert!(
-        matches!(coming.shared.letting_go(&volume), Some(Order::GiveUp(given)) if given == volume),
+        matches!(coming.shared.letting_go(&volume), LettingGo::By(Order::GiveUp(given)) if given == volume),
         "kept as arriving here: given up as it was taken"
     );
     coming.shared.arriving(&MachineId::from("m"), false);
     assert!(
-        matches!(coming.shared.letting_go(&volume), Some(Order::Drop(dropped)) if dropped == volume),
+        matches!(coming.shared.letting_go(&volume), LettingGo::By(Order::Drop(dropped)) if dropped == volume),
         "no longer arriving here: dropped"
     );
     coming.end().await;
@@ -849,7 +849,7 @@ async fn beside_a_storage_server_of_the_build_before_a_disk_is_let_go_by_a_drop(
     )
     .await;
     assert!(
-        matches!(coming.shared.letting_go(&volume), Some(Order::Drop(dropped)) if dropped == volume),
+        matches!(coming.shared.letting_go(&volume), LettingGo::By(Order::Drop(dropped)) if dropped == volume),
         "let go by a Drop, as the build before did"
     );
     crate::link::heard_for_test(
@@ -862,8 +862,256 @@ async fn beside_a_storage_server_of_the_build_before_a_disk_is_let_go_by_a_drop(
     )
     .await;
     assert!(
-        matches!(coming.shared.letting_go(&volume), Some(Order::GiveUp(given)) if given == volume),
+        matches!(coming.shared.letting_go(&volume), LettingGo::By(Order::GiveUp(given)) if given == volume),
         "a storage server that holds until resumed is asked to give it up"
+    );
+    coming.end().await;
+}
+
+/// In the instant after a new link, before the storage server has said
+/// whether it holds a volume until it is resumed, a disk of a machine that
+/// never ran here is not let go at all: neither a Drop that could open it
+/// and freeze it, nor a GiveUp a server of the build before would refuse.
+#[tokio::test]
+async fn a_disk_of_a_machine_that_never_ran_here_waits_for_the_storage_servers_word_on_a_new_link()
+{
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    coming.switched(Phase::Running);
+    let volume = VolumeName::from("m.root");
+    lock(&coming.shared.held)
+        .0
+        .entry(MachineId::from("m"))
+        .or_default()
+        .volumes = vec![volume.clone()];
+    let heard = &coming.shared.parts.link.heard;
+    crate::link::not_said_yet_for_test(heard);
+    assert_eq!(
+        coming.shared.letting_go(&volume),
+        LettingGo::AwaitsWord,
+        "not let go before the storage server says what it holds"
+    );
+    let cluster = coming.local.as_ref();
+    crate::link::heard_for_test(
+        cluster,
+        heard,
+        wire::told::Told::Local(wire::TellLocal {
+            layers: Vec::new(),
+            holds_until_resumed: true,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(coming.shared.letting_go(&volume), LettingGo::By(Order::GiveUp(given)) if given == volume),
+        "given up once it says it holds"
+    );
+    crate::link::not_said_yet_for_test(heard);
+    crate::link::heard_for_test(
+        cluster,
+        heard,
+        wire::told::Told::Local(wire::TellLocal {
+            layers: Vec::new(),
+            holds_until_resumed: false,
+        }),
+    )
+    .await;
+    assert!(
+        matches!(coming.shared.letting_go(&volume), LettingGo::By(Order::Drop(dropped)) if dropped == volume),
+        "dropped, as before, beside a server of the build before"
+    );
+    coming.end().await;
+}
+
+/// Stopped while it arrives, in the instant after a new link: its disk is let
+/// go only once the storage server has said that it holds a volume until it
+/// is resumed, and then it is given up, never dropped.
+#[tokio::test]
+async fn a_disk_of_a_machine_stopped_while_arriving_waits_for_the_links_word_then_is_given_up() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    coming.switched(Phase::Running);
+    let volume = VolumeName::from("m.root");
+    lock(&coming.shared.held)
+        .0
+        .entry(MachineId::from("m"))
+        .or_default()
+        .volumes = vec![volume.clone()];
+    crate::link::not_said_yet_for_test(&coming.shared.parts.link.heard);
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Stopped;
+                m.phase = Phase::Stopped;
+            }
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let let_go = |here: &Here| {
+        here.dropped.contains(&String::from("m.root"))
+            || here.disks.contains(&("give up", String::from("m.root")))
+    };
+    assert!(
+        !let_go(&coming.here.lock().unwrap()),
+        "nothing is let go before the storage server says what it holds"
+    );
+    crate::link::heard_for_test(
+        coming.local.as_ref(),
+        &coming.shared.parts.link.heard,
+        wire::told::Told::Local(wire::TellLocal {
+            layers: Vec::new(),
+            holds_until_resumed: true,
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !let_go(&coming.here.lock().unwrap()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("let go once the storage server said it");
+    {
+        let here = coming.here.lock().unwrap();
+        assert!(
+            here.disks.contains(&("give up", String::from("m.root")))
+                && !here.dropped.contains(&String::from("m.root")),
+            "given up, never dropped: {:?} {:?}",
+            here.disks,
+            here.dropped
+        );
+    }
+    coming.end().await;
+}
+
+/// A storage server that says nothing of what it holds on a new link for
+/// longer than letting go waits: the disk of a machine that never ran here
+/// is held back, neither dropped nor given up; the worker asks the storage
+/// server again, and once it says it holds, the disk is given up.
+#[tokio::test]
+async fn a_disk_of_a_machine_stopped_while_arriving_is_held_back_while_the_link_says_nothing() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    coming.switched(Phase::Running);
+    let volume = VolumeName::from("m.root");
+    lock(&coming.shared.held)
+        .0
+        .entry(MachineId::from("m"))
+        .or_default()
+        .volumes = vec![volume.clone()];
+    crate::link::not_said_yet_for_test(&coming.shared.parts.link.heard);
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Stopped;
+                m.phase = Phase::Stopped;
+            }
+        })
+        .unwrap();
+    let let_go = |here: &Here| {
+        here.dropped.contains(&String::from("m.root"))
+            || here.disks.contains(&("give up", String::from("m.root")))
+    };
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !let_go(&coming.here.lock().unwrap()),
+        "held back while the storage server says nothing"
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !let_go(&coming.here.lock().unwrap()) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("let go once the storage server, asked again, said it holds");
+    {
+        let here = coming.here.lock().unwrap();
+        assert!(
+            here.disks.contains(&("give up", String::from("m.root")))
+                && !here.dropped.contains(&String::from("m.root")),
+            "given up, never dropped: {:?} {:?}",
+            here.disks,
+            here.dropped
+        );
+    }
+    coming.end().await;
+}
+
+/// A machine that ran here, stopped right after a new link whose storage
+/// server has not said yet what it holds: its disk is let go by a Drop at
+/// once, as before, without waiting for that word.
+#[tokio::test]
+async fn a_disk_of_a_machine_that_ran_here_is_dropped_at_once_after_a_new_link() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    coming.switched(Phase::Running);
+    let volume = VolumeName::from("m.root");
+    lock(&coming.shared.held)
+        .0
+        .entry(MachineId::from("m"))
+        .or_default()
+        .volumes = vec![volume.clone()];
+    coming.shared.arriving(&MachineId::from("m"), false);
+    crate::link::not_said_yet_for_test(&coming.shared.parts.link.heard);
+    let started = Instant::now();
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Stopped;
+                m.phase = Phase::Stopped;
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !coming
+            .here
+            .lock()
+            .unwrap()
+            .dropped
+            .contains(&String::from("m.root"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("dropped at once");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "not held for the storage server's word"
     );
     coming.end().await;
 }
