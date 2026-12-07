@@ -306,17 +306,27 @@ impl Stream for Changes {
 }
 
 impl Repository {
+    /// What `found` makes of the agreed state, as soon as it makes something
+    /// of it: asked now and again each time the state moves on. `found` is
+    /// handed the state after the watch on it is let go, so it may ask the
+    /// repository anything: while a reader holds the watch, the machine that
+    /// waits to hand over a newer state keeps every other reader out, and a
+    /// reader that asked again from inside would wait for itself.
     pub async fn until<T>(&self, mut found: impl FnMut(&State) -> Option<T>) -> Option<T> {
         let shared = self.shared.as_ref()?;
         let mut watch = shared.watch();
         loop {
-            if let Some(found) = found(&watch.borrow_and_update().state) {
+            let state = Arc::clone(&watch.borrow_and_update().state);
+            if let Some(found) = found(&state) {
                 return Some(found);
             }
             watch.changed().await.ok()?;
         }
     }
 }
+
+#[cfg(test)]
+mod until_tests;
 
 /// The agreed state with `overrides` on top, reading the overrides first: a
 /// change leaves them only once it is agreed, so what is read holds every
