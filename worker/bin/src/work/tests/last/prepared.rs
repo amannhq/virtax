@@ -703,3 +703,48 @@ async fn a_disk_taken_over_for_a_start_that_failed_stays_as_it_was_taken_until_a
     }
     coming.end().await;
 }
+
+/// Whether a disk belongs to a machine that never ran here is this worker's
+/// own record, not what the storage server last said: with nothing told held
+/// (as after the storage server started again), a disk of a machine kept as
+/// arriving here is given up as it was taken; once the machine is no longer
+/// arriving here, it is dropped.
+#[tokio::test]
+async fn a_disk_of_a_machine_kept_as_arriving_is_given_up_whatever_the_storage_server_last_said() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    coming.switched(Phase::Running);
+    let volume = VolumeName::from("m.root");
+    lock(&coming.shared.held)
+        .0
+        .entry(MachineId::from("m"))
+        .or_default()
+        .volumes = vec![volume.clone()];
+    assert!(
+        !coming
+            .shared
+            .parts
+            .link
+            .heard
+            .read(|heard| heard.held.contains(&volume)),
+        "the storage server says nothing held of it"
+    );
+    assert!(
+        matches!(coming.shared.letting_go(&volume), Some(Order::GiveUp(given)) if given == volume),
+        "kept as arriving here: given up as it was taken"
+    );
+    coming.shared.arriving(&MachineId::from("m"), false);
+    assert!(
+        matches!(coming.shared.letting_go(&volume), Some(Order::Drop(dropped)) if dropped == volume),
+        "no longer arriving here: dropped"
+    );
+    coming.end().await;
+}

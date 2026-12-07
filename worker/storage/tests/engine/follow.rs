@@ -1621,3 +1621,51 @@ fn strays_of_a_held_layer_are_given_back_only_once_it_is_resumed() {
     assert!(given_back(since), "given back once resumed");
     model.check(&disk);
 }
+
+/// A held takeover whose storage server starts again before the volume is let
+/// go: the worker, which knows the machine never ran there, orders it given
+/// up, and the restarted server, which has nothing of it warm, tells it
+/// dropped without opening it: nothing is frozen, sealed or written into the
+/// pool. (A drop here would open its copy writable and freeze it.)
+#[test]
+fn a_held_takeover_given_up_after_a_storage_restart_is_never_frozen() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+    let taken = destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    assert!(taken.held());
+    destination.stop();
+    let pool = std::fs::read(place.dir.path().join("pool")).expect("the pool");
+    let told = place.record.told().len();
+    let restarted = place.worker("worker-1");
+    restarted.give_up_volume(&volume).expect("given up");
+    assert!(restarted.disk(&volume).is_none(), "nothing is opened");
+    let after: Vec<Told> = place.record.told()[told..].to_vec();
+    assert!(after.contains(&Told::Dropped(volume.clone())), "{after:?}");
+    assert!(
+        !after.iter().any(|told| matches!(
+            told,
+            Told::Frozen { .. } | Told::Whole(_) | Told::Pushed { .. } | Told::GivenBack { .. }
+        )),
+        "nothing frozen, sealed, pushed or given back: {after:?}"
+    );
+    assert!(
+        std::fs::read(place.dir.path().join("pool")).expect("the pool") == pool,
+        "the pool is byte for byte as it was"
+    );
+    switched(&place, "v-0", "worker-1", "worker-0");
+    source
+        .resume(&volume)
+        .expect("taken back by the worker it came from");
+    let back = source.disk(&volume).expect("open there still");
+    model.check(&back);
+    scribble(&mut model, &back, 600, 50);
+    back.flush().expect("a flush");
+    settle(&source);
+    model.check(&back);
+    restarted.stop();
+    source.stop();
+}

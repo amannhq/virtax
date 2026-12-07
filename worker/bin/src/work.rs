@@ -365,30 +365,6 @@ impl HeldRegion {
     }
 }
 
-/// The order that lets `volume` go here: one taken over and held until its
-/// machine runs here is given up as it was taken, never frozen (its machine
-/// did not run here, and the worker it came from may take it back); any
-/// other is dropped.
-///
-/// None for one given up so already and not warm here since: ordering it let
-/// go again could open it here from the pool, and freeze it.
-fn letting_go(link: &crate::link::Link, volume: &VolumeName) -> Option<Order> {
-    let (held, given_up) = link.heard.read(|heard| {
-        (
-            heard.held.contains(volume),
-            heard.given_up.contains(volume) || heard.giving_up.contains(volume),
-        )
-    });
-    match (held, given_up) {
-        (_, true) => None,
-        (true, false) => {
-            tracing::info!(%volume, "a disk taken over for a machine that did not run here is given up as it was taken");
-            Some(Order::GiveUp(volume.clone()))
-        }
-        (false, false) => Some(Order::Drop(volume.clone())),
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldMachine {
     pub regions: Vec<HeldRegion>,
@@ -1127,19 +1103,65 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// refuse a later start here.
     fn prune_arriving(&self, state: &State) {
         let node = self.node();
+        let holding: BTreeSet<MachineId> = lock(&self.held)
+            .0
+            .iter()
+            .filter(|(_, held)| !held.volumes.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
         let stale: Vec<MachineId> = lock(&self.arriving)
             .iter()
             .filter(|id| {
-                !state.machines.get(*id).is_some_and(|machine| {
-                    (machine.on.as_ref() == Some(&node) || machine.moving.as_ref() == Some(&node))
-                        && machine.wanted != Phase::Stopped
-                })
+                !holding.contains(*id)
+                    && !state.machines.get(*id).is_some_and(|machine| {
+                        (machine.on.as_ref() == Some(&node)
+                            || machine.moving.as_ref() == Some(&node))
+                            && machine.wanted != Phase::Stopped
+                    })
             })
             .cloned()
             .collect();
         for id in stale {
             tracing::info!(%id, "a machine kept as arriving here is no longer on its way here: it is let go");
             self.arriving(&id, false);
+        }
+    }
+
+    /// The order that lets `volume` go here. A volume of a machine that never
+    /// ran here (held since its takeover, as the storage server last said,
+    /// or held here for a machine still kept as arriving here, as this
+    /// worker's own files record across restarts of either program) is given
+    /// up as it was
+    /// taken, never frozen: the worker it came from may take it back. Any
+    /// other is dropped. None for one given up so already and not warm here
+    /// since: ordering it let go again could open it here and freeze it.
+    fn letting_go(&self, volume: &VolumeName) -> Option<Order> {
+        let (held, given_up, refused) = self.parts.link.heard.read(|heard| {
+            (
+                heard.held.contains(volume),
+                heard.given_up.contains(volume) || heard.giving_up.contains(volume),
+                heard.give_up_refused.contains(volume),
+            )
+        });
+        if given_up {
+            return None;
+        }
+        if refused {
+            return Some(Order::Drop(volume.clone()));
+        }
+        let arriving = !held && {
+            let arriving = lock(&self.arriving).clone();
+            lock(&self.held)
+                .0
+                .iter()
+                .any(|(id, machine)| arriving.contains(id) && machine.volumes.contains(volume))
+        };
+        match held || arriving {
+            true => {
+                tracing::info!(%volume, held, arriving, "a disk of a machine that did not run here is given up as it was taken");
+                Some(Order::GiveUp(volume.clone()))
+            }
+            false => Some(Order::Drop(volume.clone())),
         }
     }
 
@@ -2800,7 +2822,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .read(|heard| idle_volumes(&heard.warm, &heard.dropped, &used));
         for volume in idle {
             tracing::info!(%volume, "no machine here uses this warm volume; it is dropped");
-            if let Some(order) = letting_go(&self.shared.parts.link, &volume) {
+            if let Some(order) = self.shared.letting_go(&volume) {
                 self.shared.parts.link.order(order);
             }
         }
@@ -3397,7 +3419,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// has: each one's live layer frozen, whole in the pool and given up.
     async fn drop_volumes(&self, volumes: &[VolumeName]) -> anyhow::Result<()> {
         for volume in volumes {
-            if let Some(order) = letting_go(&self.parts.link, volume) {
+            if let Some(order) = self.letting_go(volume) {
                 self.parts.link.order(order);
             }
         }

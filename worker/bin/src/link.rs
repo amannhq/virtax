@@ -308,6 +308,9 @@ pub struct Heard {
     pub given_up: BTreeSet<VolumeName>,
     /// The volumes ordered given up whose answer has not come.
     pub giving_up: BTreeSet<VolumeName>,
+    /// The volumes whose GiveUp the storage server refused (a layer that
+    /// takes writes, or a server of a build before): let go by a Drop.
+    pub give_up_refused: BTreeSet<VolumeName>,
     /// How far each volume open on another worker is followed here.
     pub followed: BTreeMap<VolumeName, crate::state::Followed>,
     /// How far each disk layer of this worker is in the pool, and the end of
@@ -777,6 +780,7 @@ async fn hear<C: Cluster>(
                     heard.change(|heard| {
                         if let Order::GiveUp(volume) = &order {
                             heard.giving_up.remove(volume);
+                            heard.give_up_refused.insert(volume.clone());
                         }
                         heard.failed.push((order, failed.why));
                     });
@@ -830,6 +834,7 @@ async fn hear<C: Cluster>(
                         };
                         heard.given_up.remove(&volume);
                         heard.giving_up.remove(&volume);
+                        heard.give_up_refused.remove(&volume);
                         match warm.live.is_empty() {
                             true => {
                                 heard.lives.remove(&volume);
@@ -857,6 +862,7 @@ async fn hear<C: Cluster>(
                         if heard.giving_up.remove(&volume) {
                             heard.given_up.insert(volume.clone());
                         }
+                        heard.give_up_refused.remove(&volume);
                         heard.dropped.insert(volume);
                     });
                     cluster.register(Change::Dropped {
@@ -1006,6 +1012,7 @@ async fn hear<C: Cluster>(
                         heard.held.remove(&volume);
                         heard.given_up.remove(&volume);
                         heard.giving_up.remove(&volume);
+                        heard.give_up_refused.remove(&volume);
                         heard.resumed.insert(volume);
                     });
                 }
