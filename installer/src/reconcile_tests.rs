@@ -899,6 +899,8 @@ fn module_swap(
     rmmod_works: bool,
     new_loads: bool,
     holds_when_stopped: &str,
+    depmod_fails_once: bool,
+    then: &str,
 ) -> (bool, Vec<String>, Vec<u8>) {
     let dir = TempDir::new().expect("temp dir");
     let bin = dir.path().join("bin");
@@ -913,7 +915,13 @@ fn module_swap(
     let log = calls.display().to_string();
     for (name, body) in [
         ("systemctl", format!("echo \"systemctl $*\" >> {log}\n")),
-        ("depmod", format!("echo \"depmod $*\" >> {log}\n")),
+        (
+            "depmod",
+            format!(
+                "echo \"depmod $*\" >> {log}\nif [ -e {once} ]; then rm -f {once}; exit 1; fi\n",
+                once = dir.path().join("depmod-fails").display()
+            ),
+        ),
         ("modinfo", "uname -r\n".to_owned()),
         (
             "rmmod",
@@ -948,6 +956,12 @@ fn module_swap(
             "/etc/modules-load.d/virtax.conf",
             &dir.path().join("virtax.conf").display().to_string(),
         );
+    if depmod_fails_once {
+        std::fs::write(dir.path().join("depmod-fails"), "").expect("depmod fails once");
+    }
+    let put_back = install_node_function("swap_put_back")
+        .replace("/sbin/", "")
+        .replace("/proc/modules", &modules.display().to_string());
     let refused = install_node_function("module_swap_refused")
         .replace(
             "/lib/modules/$(uname -r)/extra/virtax_host.ko",
@@ -955,7 +969,7 @@ fn module_swap(
         )
         .replace("/proc/modules", &modules.display().to_string());
     let script = format!(
-        "set -euo pipefail\nscratch='{}'\nrestart_storage=0\nrestart_worker=0\nsay() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '{holds_when_stopped}'; }}\nvmms_left() {{ return 1; }}\n{}\n{}\n{refused}\n{function}\ninstall_host_module '{}'\n",
+        "set -euo pipefail\nscratch='{}'\nrestart_storage=0\nrestart_worker=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_new_loaded=0\nsay() {{ :; }}\nworker_holds() {{ printf '{NOTHING_HELD}'; }}\nmodule_holds() {{ echo '{holds_when_stopped}'; }}\nvmms_left() {{ return 1; }}\n{}\n{}\n{refused}\n{put_back}\ntrap swap_put_back EXIT\n{function}\ninstall_host_module '{}'\n{then}\n",
         dir.path().display(),
         install_node_function("holds_nothing"),
         install_node_function("end_spare_vmms"),
@@ -988,7 +1002,7 @@ fn module_swap(
 
 #[test]
 fn a_host_module_that_cannot_be_unloaded_leaves_the_worker_running_as_it_was() {
-    let (ok, calls, installed) = module_swap(false, true, "0 0 0");
+    let (ok, calls, installed) = module_swap(false, true, "0 0 0", false, "swap_armed=0");
     assert!(!ok, "the run stops");
     assert_eq!(installed, b"old", "the module installed is the one before");
     assert_eq!(
@@ -1004,7 +1018,7 @@ fn a_host_module_that_cannot_be_unloaded_leaves_the_worker_running_as_it_was() {
 
 #[test]
 fn a_new_host_module_that_does_not_load_is_replaced_by_the_one_before_and_the_worker_runs_on() {
-    let (ok, calls, installed) = module_swap(true, false, "0 0 0");
+    let (ok, calls, installed) = module_swap(true, false, "0 0 0", false, "swap_armed=0");
     assert!(!ok, "the run stops");
     assert_eq!(installed, b"old", "the module before is put back");
     let after_rmmod: Vec<&str> = calls
@@ -1026,7 +1040,7 @@ fn a_new_host_module_that_does_not_load_is_replaced_by_the_one_before_and_the_wo
 
 #[test]
 fn a_host_module_is_swapped_with_the_spare_vmms_ended_first_and_loaded_at_once() {
-    let (ok, calls, installed) = module_swap(true, true, "0 0 0");
+    let (ok, calls, installed) = module_swap(true, true, "0 0 0", false, "swap_armed=0");
     assert!(ok, "{calls:?}");
     assert_eq!(installed, b"new");
     let calls: Vec<&str> = calls
@@ -1062,7 +1076,7 @@ fn install_node_swaps_the_host_module_before_it_installs_any_program_of_the_work
 
 #[test]
 fn a_host_module_that_holds_something_once_the_worker_is_stopped_is_not_unloaded() {
-    let (ok, calls, installed) = module_swap(true, true, "0 1 0");
+    let (ok, calls, installed) = module_swap(true, true, "0 1 0", false, "swap_armed=0");
     assert!(!ok, "the run stops");
     assert_eq!(installed, b"old", "the module installed is the one before");
     assert_eq!(
@@ -1116,4 +1130,59 @@ fn a_loaded_host_module_without_its_device_cannot_say_what_it_holds() {
         "?",
         "loaded, and no device to ask"
     );
+}
+
+#[test]
+fn a_host_module_swap_that_fails_after_the_unload_puts_the_module_before_back_and_the_worker_runs_on()
+ {
+    let (ok, calls, installed) = module_swap(true, true, "0 0 0", true, "swap_armed=0");
+    assert!(!ok, "the run stops");
+    assert_eq!(installed, b"old", "the module before is put back");
+    assert_eq!(
+        calls,
+        vec![
+            "systemctl stop virtax-worker.service virtax-storage.service",
+            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
+            "rmmod virtax_host",
+            format!("depmod -a {}", uname_r()).as_str(),
+            format!("depmod -a {}", uname_r()).as_str(),
+            "modprobe virtax_host old",
+            "systemctl start virtax-storage.service virtax-worker.service",
+        ]
+    );
+}
+
+#[test]
+fn a_failure_after_a_host_module_swap_still_starts_the_worker_on_the_new_module() {
+    let (ok, calls, installed) = module_swap(true, true, "0 0 0", false, "false");
+    assert!(!ok, "the run stops");
+    assert_eq!(installed, b"new", "the new module stays: it loaded");
+    let calls: Vec<&str> = calls
+        .iter()
+        .map(String::as_str)
+        .filter(|call| !call.starts_with("depmod "))
+        .collect();
+    assert_eq!(
+        calls,
+        vec![
+            "systemctl stop virtax-worker.service virtax-storage.service",
+            "systemctl kill --kill-who=all --signal=SIGTERM virtax-worker.service",
+            "rmmod virtax_host",
+            "modprobe virtax_host new",
+            "systemctl start virtax-storage.service virtax-worker.service",
+        ]
+    );
+}
+
+fn uname_r() -> String {
+    String::from_utf8(
+        Command::new("uname")
+            .arg("-r")
+            .output()
+            .expect("uname runs")
+            .stdout,
+    )
+    .expect("a kernel release")
+    .trim()
+    .to_owned()
 }

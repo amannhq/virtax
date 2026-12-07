@@ -206,7 +206,37 @@ holds_nothing() {
 }
 
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+
+# A swap of the host module under way: armed from the stop of the worker's programs until they are installed again.
+swap_armed=0
+swap_dest=""
+swap_before=""
+swap_new_loaded=0
+
+# When the run ends with a swap armed, whatever failed: the module before is installed and loaded again unless the
+# new one is loaded, then storage and the worker are started, so that the node is never left down. Each step is
+# tried on its own; none stops the others.
+swap_put_back() {
+    [ "$swap_armed" -eq 1 ] || return 0
+    set +e
+    if [ "$swap_new_loaded" -eq 0 ] && ! grep -q '^virtax_host ' /proc/modules; then
+        if [ -n "$swap_before" ]; then
+            install -m 0644 "$swap_before" "$swap_dest"
+        else
+            rm -f "$swap_dest"
+        fi
+        /sbin/depmod -a "$(uname -r)"
+        /sbin/modprobe virtax_host
+    fi
+    systemctl start virtax-storage.service virtax-worker.service
+    echo "the host module's swap did not finish: the module before is loaded again unless the new one was, and the worker's programs are started again" >&2
+}
+
+on_exit() {
+    swap_put_back
+    rm -rf "$scratch"
+}
+trap on_exit EXIT
 
 ensure_packages() {
     local packages=(ca-certificates curl)
@@ -335,6 +365,7 @@ install_server_bundle() {
         install_binary "$unpack/bin/virtax-vmm" virtax-vmm
         install_unit "$unpack/systemd/virtax-storage.service" virtax-storage.service
         install_unit "$unpack/systemd/virtax-worker.service" virtax-worker.service
+        swap_armed=0
         ;;
     ingress)
         install_binary "$unpack/bin/virtax-ingress" virtax-ingress
@@ -399,7 +430,7 @@ host_module_for() {
 
 install_host_module() {
     local module=$1
-    local running expected dest before="" unloaded=0
+    local running expected dest
     running=$(uname -r)
     expected=$(/sbin/modinfo -F vermagic "$module" | awk '{print $1}')
     if [ "$running" != "$expected" ]; then
@@ -418,10 +449,16 @@ install_host_module() {
         return 0
     fi
 
-    # The swap comes before any of the worker's programs is installed, so a swap that fails leaves the node as it
-    # was, its old programs running on its old module.
+    # The swap comes before any of the worker's programs is installed, and from the stop on whatever fails leaves the
+    # node running (swap_put_back).
     if grep -q '^virtax_host ' /proc/modules; then
+        swap_dest=$dest
+        if [ -f "$dest" ]; then
+            swap_before="$scratch/virtax_host.ko.before"
+            cp -p "$dest" "$swap_before"
+        fi
         say "stopping worker services to replace virtax_host.ko"
+        swap_armed=1
         systemctl stop virtax-worker.service virtax-storage.service 2>/dev/null || true
         end_spare_vmms
         for _ in $(seq 50); do
@@ -431,37 +468,20 @@ install_host_module() {
         # Asked again with the worker's programs stopped, when nothing can give the module anything more: an undrain
         # during the install included.
         if module_swap_refused "$module"; then
-            systemctl start virtax-storage.service virtax-worker.service || true
-            echo "the worker's programs are started again as they were, and nothing on the worker is changed" >&2
             exit 1
         fi
         if ! /sbin/rmmod virtax_host; then
-            systemctl start virtax-storage.service virtax-worker.service || true
-            echo "the host module could not be unloaded to be replaced: the worker's programs are started again as they were, and nothing on the worker is changed" >&2
+            echo "the host module could not be unloaded to be replaced" >&2
             exit 1
         fi
-        unloaded=1
-    fi
-    if [ -f "$dest" ]; then
-        before="$scratch/virtax_host.ko.before"
-        cp -p "$dest" "$before"
     fi
     install -m 0644 "$module" "$dest"
     /sbin/depmod -a "$running"
     if ! /sbin/modprobe virtax_host; then
-        if [ -n "$before" ]; then
-            install -m 0644 "$before" "$dest"
-        else
-            rm -f "$dest"
-        fi
-        /sbin/depmod -a "$running"
-        if [ "$unloaded" -eq 1 ]; then
-            /sbin/modprobe virtax_host || true
-            systemctl start virtax-storage.service virtax-worker.service || true
-        fi
-        echo "the new host module does not load: the one before is put back and loaded, the worker's programs are started again as they were, and nothing else on the worker is changed" >&2
+        echo "the new host module does not load" >&2
         exit 1
     fi
+    swap_new_loaded=1
     restart_storage=1
     restart_worker=1
 }
