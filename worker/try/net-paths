@@ -69,8 +69,9 @@
 # NET_OUTSIDE_RETRANS (judge; figure: an outside path's retransmits are said, not judged against the baseline),
 # NET_EGRESS_RETRANS (judge; figure: egress's bulk reply is judged only over NET_REPLY_RETRANS),
 # NET_RESOLVE_TIMES (25: how often a new host's name must resolve in a row before it is measured),
-# NET_FILE_BYTES (268435456: the size of each file sent each way), NET_LABEL (virtax.test=net-paths: the label of
-# everything it makes), NET_PASSES (2; 1: only the pass at home on NET_A),
+# NET_FILE_BYTES (268435456: the size of each file sent each way), NET_REPEATS (1: how often each bulk run at 8 and 64
+# connections is made, its median counting), NET_OMIT (0: the seconds of slow start iperf3 leaves out of a bulk run),
+# NET_LABEL (virtax.test=net-paths: the label of everything it makes), NET_PASSES (2; 1: only the pass at home on NET_A),
 # JUDGE_SSH ("worker-0=ubuntu@10.0.0.1 ...").
 set -uo pipefail
 
@@ -97,6 +98,8 @@ label=${NET_LABEL:-virtax.test=net-paths}
 passes=${NET_PASSES:-2}
 dns_rate=${NET_DNS_RATE:-${NET_DNS_OUTSIDE_RATE:-250}}
 big=${NET_FILE_BYTES:-268435456}
+repeats=${NET_REPEATS:-1}
+omit=${NET_OMIT:-0}
 probe_file=$here/net-paths.py
 probe=$(cat "$probe_file")
 if [ "${1:-}" = --sweep ]; then
@@ -231,24 +234,39 @@ iperf_run() {
     probe_here iperf "$out" 2>/dev/null || echo "error unreadable"
 }
 
-# Bulk both ways at 1, 8 and 64 connections from FROM to HOST:PORT. Leaves in the path's notes: per run its line,
-# and "best_fwd best_rev worst_retrans_ratio".
+# The best a direction DIR of NOTES' bulk lines gives: per number of connections the median of its repetitions, and
+# the greatest of those medians.
+best_of() {
+    grep "^bulk $2 " "$1" | awk '{ n = $3; v[n] = v[n] " " $5 } END {
+        best = 0
+        for (n in v) {
+            k = split(v[n], x, " "); for (i = 1; i <= k; i++) for (j = i + 1; j <= k; j++) if (x[j] + 0 < x[i] + 0) { t = x[i]; x[i] = x[j]; x[j] = t }
+            m = k % 2 ? x[(k + 1) / 2] : (x[k / 2] + x[k / 2 + 1]) / 2
+            if (m + 0 > best) best = m + 0
+        }
+        printf "%.0f", best }'
+}
+
+# Bulk both ways at 1, 8 and 64 connections from FROM to HOST:PORT, 8 and 64 each NET_REPEATS times (one connection
+# never gives a path's best, so it runs once), iperf3's first NET_OMIT seconds left out. Leaves in the path's notes:
+# per run its line with the times it began and ended, and "best_fwd best_rev worst_retrans_ratio", each direction's
+# best the greatest median of its repetitions.
 bulk() {
-    local from=$1 host=$2 port=$3 notes=$4 n dir line bps retrans segments best_f=0 best_r=0 worst=0
+    local from=$1 host=$2 port=$3 notes=$4 n dir r line began retrans segments worst=0
     for dir in fwd rev; do
         for n in 1 8 64; do
-            line=$(iperf_run "$from" "$host" "$port" -t "$seconds" -P "$n" $([ $dir = rev ] && echo -R))
-            echo "bulk $dir $n $line" >>"$notes"
-            bps=$(awk '{ for (i = 1; i < NF; i++) if ($i == "bps") print $(i + 1) }' <<<"$line")
-            retrans=$(awk '{ for (i = 1; i < NF; i++) if ($i == "retrans") print $(i + 1) }' <<<"$line")
-            segments=$(awk '{ for (i = 1; i < NF; i++) if ($i == "segments") print $(i + 1) }' <<<"$line")
-            [ -n "$bps" ] || continue
-            if [ $dir = fwd ]; then best_f=$(awk -v x="$best_f" -v y="$bps" 'BEGIN { print (y > x ? y : x) }')
-            else best_r=$(awk -v x="$best_r" -v y="$bps" 'BEGIN { print (y > x ? y : x) }'); fi
-            worst=$(awk -v w="$worst" -v r="${retrans:-0}" -v s="${segments:-1}" 'BEGIN { x = r / s; print (x > w ? x : w) }')
+            for r in $(seq 1 "$([ "$n" = 1 ] && echo 1 || echo "$repeats")"); do
+                began=$(date +%s.%N)
+                line=$(iperf_run "$from" "$host" "$port" -t "$seconds" -P "$n" $([ "$omit" != 0 ] && echo -O "$omit") $([ $dir = rev ] && echo -R))
+                echo "bulk $dir $n $line at $began $(date +%s.%N)" >>"$notes"
+                retrans=$(awk '{ for (i = 1; i < NF; i++) if ($i == "retrans") print $(i + 1) }' <<<"$line")
+                segments=$(awk '{ for (i = 1; i < NF; i++) if ($i == "segments") print $(i + 1) }' <<<"$line")
+                [ -n "$segments" ] || continue
+                worst=$(awk -v w="$worst" -v r="${retrans:-0}" -v s="${segments:-1}" 'BEGIN { x = r / s; print (x > w ? x : w) }')
+            done
         done
     done
-    echo "best $best_f $best_r $worst" >>"$notes"
+    echo "best $(best_of "$notes" fwd) $(best_of "$notes" rev) $worst" >>"$notes"
 }
 
 # Starts the kept connection of a path in the background: FROM to HOST:PORT for SECS; its line lands in NOTES.
@@ -334,10 +352,16 @@ def kv(f):
 parts, why = [], []
 if said.get("best"):
     bf, br, worst = map(float, said["best"][-1])
-    runs = {}
+    runs, seen = {}, {}
     for f in said["bulk"]:
         d = kv(f[2:])
-        runs[(f[0], f[1])] = (float(d.get("bps", 0)) / 1e6, d)
+        seen.setdefault((f[0], f[1]), []).append((float(d.get("bps", 0)) / 1e6, d))
+    for key, values in seen.items():
+        values.sort(key=lambda value: value[0])
+        runs[key] = values[len(values) // 2] if len(values) % 2 else ((values[len(values) // 2 - 1][0] + values[len(values) // 2][0]) / 2, values[-1][1])
+        failed = [value[1] for value in values if "error" in value[1]]
+        if failed:
+            runs[key] = (runs[key][0], failed[0])
     def row(dir):
         return "/".join(f"{runs.get((dir, n), (0,))[0]:.0f}" for n in ("1", "8", "64"))
     parts.append(f"bulk Mb/s fwd {row('fwd')} rev {row('rev')}")
@@ -620,15 +644,18 @@ for home in "${homes[@]}"; do
             truncate -s 100G "$state/zeros"
             for dir in fwd rev; do
                 for n in 1 8 64; do
-                    total=$(for _ in $(seq 1 $n); do
-                        if [ $dir = rev ]; then curl -s --max-time "$seconds" -o /dev/null -w '%{size_download}\n' "https://$NET_HOST/bytes/100000000000" &
-                        else curl -s --max-time "$seconds" -o /dev/null -T "$state/zeros" -w '%{size_upload}\n' "https://$NET_HOST/sink" & fi
-                    done; wait)
-                    echo "bulk $dir $n bps $(awk -v s="$seconds" '{ t += $1 } END { printf "%.0f", t * 8 / s }' <<<"$total") retrans 0 segments 1" >>"$notes"
+                    for r in $(seq 1 "$([ "$n" = 1 ] && echo 1 || echo "$repeats")"); do
+                        began=$(date +%s.%N)
+                        total=$(for _ in $(seq 1 $n); do
+                            if [ $dir = rev ]; then curl -s --max-time "$seconds" -o /dev/null -w '%{size_download}\n' "https://$NET_HOST/bytes/100000000000" &
+                            else curl -s --max-time "$seconds" -o /dev/null -T "$state/zeros" -w '%{size_upload}\n' "https://$NET_HOST/sink" & fi
+                        done; wait)
+                        echo "bulk $dir $n bps $(awk -v s="$seconds" '{ t += $1 } END { printf "%.0f", t * 8 / s }' <<<"$total") retrans 0 segments 1 at $began $(date +%s.%N)" >>"$notes"
+                    done
                 done
             done
             rm -f "$state/zeros"
-            echo "best $(grep '^bulk fwd' "$notes" | awk '{ if ($5 > m) m = $5 } END { print m + 0 }') $(grep '^bulk rev' "$notes" | awk '{ if ($5 > m) m = $5 } END { print m + 0 }') 0" >>"$notes"
+            echo "best $(best_of "$notes" fwd) $(best_of "$notes" rev) 0" >>"$notes"
             echo "cps $(probe_here hcps "https://$NET_HOST" "$seconds" 2>/dev/null || echo "cps 0 failed -")" >>"$notes"
             echo "guest $before $(tcp_of "$p-a")" >>"$notes"
         else
@@ -667,7 +694,7 @@ for home in "${homes[@]}"; do
         while [ $SECONDS -lt $end ]; do "${gssh[@]}" true && sessions=$((sessions + 1)) || failed=$((failed + 1)); done
         echo "cps cps $(awk -v n="$sessions" -v s="$seconds" 'BEGIN { printf "%.1f", n / s }') failed $failed" >>"$notes"
         echo "guest $before $(tcp_of "$p-a")" >>"$notes"
-        echo "best $(grep '^bulk fwd' "$notes" | awk '{ if ($5 > m) m = $5 } END { print m + 0 }') $(grep '^bulk rev' "$notes" | awk '{ if ($5 > m) m = $5 } END { print m + 0 }') 0" >>"$notes"
+        echo "best $(best_of "$notes" fwd) $(best_of "$notes" rev) 0" >>"$notes"
     else
         echo "fail the gateway is not made: $(tr '\n' ' ' <<<"$gw" | cut -c1-200)" >>"$notes"
     fi
