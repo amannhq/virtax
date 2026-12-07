@@ -444,3 +444,56 @@ async fn a_stop_during_a_save_keeps_the_layers_being_saved() {
     );
     bench.end().await;
 }
+
+/// A layer kept at a stop because the pool was still saving it, whose point
+/// and layer of memory are then deleted before the save ends, is given up
+/// once the save ends: nothing names it any more.
+#[tokio::test]
+async fn a_layer_saved_for_a_point_deleted_meanwhile_is_given_up_once_the_save_ends() {
+    let bench = Bench::new().await;
+    bench.create("m-gone-point", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-gone-point", Phase::Running)).await;
+    bench.here.lock().unwrap().saving_slowly = true;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-gone-point".into(),
+            phase: Phase::Hibernated,
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.here.lock().unwrap().saves == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the hibernation saves its memory to the pool");
+    stopped(&bench, "m-gone-point").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let kept: Vec<MemoryLayerName> = all_held(&bench).into_iter().collect();
+    assert!(
+        !kept.is_empty(),
+        "the layer being saved is kept at the stop"
+    );
+    bench
+        .local
+        .change(|state| {
+            state.points.clear();
+            state.memory.clear();
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        still_held(&bench, &kept),
+        kept,
+        "while its save is under way the layer stays"
+    );
+    bench.here.lock().unwrap().saving_slowly = false;
+    let left = let_go(&bench, &kept).await;
+    assert!(
+        left.is_empty(),
+        "once the save ends, the layer no point names any more goes: {left:?}"
+    );
+    bench.end().await;
+}

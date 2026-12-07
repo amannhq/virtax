@@ -3041,10 +3041,66 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 });
             }
         }
+        for layer in self.saved_for_nothing(&state) {
+            let outcome = self.shared.parts.memory.forget(&layer)?;
+            tracing::info!(%layer, ?outcome, "a layer of memory saved for a point that is gone is given up");
+            if outcome != Outcome::InUse {
+                lock(&self.shared.saving).remove(&layer);
+                gone.push(crate::link::LocalLayer::Memory(layer));
+            }
+        }
         if !gone.is_empty() {
             self.shared.parts.link.order(Order::Forget(gone));
         }
         Ok(())
+    }
+
+    /// The layers this worker saved or began to save to the pool whose save
+    /// is no longer under way and that nothing names any more: no point, no
+    /// layer of memory the cluster knows, and no region, here or in the
+    /// cluster. A point deleted while its layer was still being saved leaves
+    /// such a layer, which nothing else gives up.
+    fn saved_for_nothing(&self, state: &State) -> Vec<MemoryLayerName> {
+        let mut named: BTreeSet<MemoryLayerName> = lock(&self.shared.held)
+            .0
+            .values()
+            .flat_map(|held| &held.regions)
+            .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
+            .cloned()
+            .collect();
+        named.extend(
+            state
+                .machines
+                .values()
+                .flat_map(|machine| &machine.regions)
+                .flat_map(|region| region.layers.iter().cloned()),
+        );
+        named.extend(lock(&self.shared.using).keys().cloned());
+        named.extend(
+            lock(&self.shared.expecting)
+                .values()
+                .flat_map(|expected| expected.layers.iter().cloned()),
+        );
+        let candidates: Vec<MemoryLayerName> = lock(&self.shared.saving)
+            .iter()
+            .filter(|layer| {
+                !named.contains(*layer)
+                    && !state.memory.contains_key(*layer)
+                    && !state.in_points(layer)
+            })
+            .cloned()
+            .collect();
+        candidates
+            .into_iter()
+            .filter(|layer| {
+                self.shared
+                    .parts
+                    .link
+                    .heard
+                    .unanswered(&|order| matches!(order, Order::Save(saved) if saved == layer))
+                    .is_empty()
+            })
+            .collect()
     }
 
     fn forget_layers(&mut self, state: &State) {
