@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""The network stage's bandwidth measures repeated back to back in one session, to show how far each swings by
+itself and what differs between a fast and a slow repetition. It is called as a stage, by nightly/run.py with a suite
+that names it (run.py holds staging's lock), and makes what the network stage makes for these paths, labelled
+virtax.test=nightly-RUN, removed by id at the end: np-a and np-b on NIGHTLY_HOME (worker-0) and np-x on the other
+worker, on one network; a public port to np-a's iperf3; a host to np-a's HTTP, with a certificate issued for the run
+(NIGHTLY_SPREAD_HOST=0 leaves the host out); an iperf3 on the outside host (ctl-0's public address), ended at the end.
+
+Each round runs every measure once, in the same order: baseline (this host to the outside host, nothing of virtax
+between), public-port, host (HTTPS), across workers, same worker; each at NIGHTLY_SPREAD_STREAMS ("1 8 64")
+connections both ways, NIGHTLY_SPREAD_SECONDS (3) each, iperf3's first NIGHTLY_SPREAD_OMIT (0) seconds left out, for
+NIGHTLY_SPREAD_ROUNDS (10) rounds over NIGHTLY_SPREAD_PATHS ("baseline public-port host across same-worker"). Around
+each repetition it reads, read-only, what the network stage's conditions read (network.look): both workers' and
+ctl-0's CPU (busy, softirq, stolen), their cards' bytes per link (which link of the bond carried it), the cores that
+took the cards' interrupts, the machines' vmm threads (vCPUs, vhost) with their cores and busy share, and this host's
+CPU. Then NIGHTLY_SPREAD_RESOLVES (0) times the host's name is timed again as the stage times host_resolves_seconds,
+in parts. Every repetition is a line of DIR/repetitions.jsonl (DIR/resolves.jsonl for the names); DIR/spread.txt has
+per measure the median, range and spread, and the fastest and slowest repetitions' conditions side by side.
+
+    network-spread --out DIR --budget SECONDS --run RUN
+    network-spread --cleanup --run RUN
+"""
+
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nightly  # noqa: E402
+
+_loader = SourceFileLoader("network_stage", str(Path(__file__).resolve().parent / "network"))
+_spec = importlib.util.spec_from_loader("network_stage", _loader)
+network = importlib.util.module_from_spec(_spec)
+_loader.exec_module(network)
+
+IMAGE = "docker.io/nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a"
+OUTSIDE = os.environ.get("NET_OUTSIDE", "109.94.97.83")
+OUTSIDE_PORT = 17201
+ROUNDS = int(os.environ.get("NIGHTLY_SPREAD_ROUNDS", "10"))
+SECONDS = int(os.environ.get("NIGHTLY_SPREAD_SECONDS", "3"))
+OMIT = int(os.environ.get("NIGHTLY_SPREAD_OMIT", "0"))
+PATHS = os.environ.get("NIGHTLY_SPREAD_PATHS", "baseline public-port host across same-worker").split()
+STREAMS = [int(n) for n in os.environ.get("NIGHTLY_SPREAD_STREAMS", "1 8 64").split()]
+WITH_HOST = os.environ.get("NIGHTLY_SPREAD_HOST", "1") != "0"
+PROBE = (network.CHECKOUT / "worker/try/net-paths.py").read_text()
+SERVERS = 'iperf3 -s -D -p 5201; iperf3 -s -D -p 5202; python3 -c "$0" serve; exec sleep infinity'
+
+def iperf_line(text):
+    """iperf3's JSON: (Mbit/s as its receiver counts, retransmits, error)."""
+    try:
+        said = json.loads(text)
+    except ValueError:
+        return None, None, "unreadable: " + " ".join(text.split())[:200]
+    if "error" in said:
+        return None, None, said["error"]
+    end = said.get("end", {})
+    return (end.get("sum_received", {}).get("bits_per_second", 0) / 1e6,
+            end.get("sum_sent", {}).get("retransmits", 0), None)
+
+
+class Spread:
+    def __init__(self, stage):
+        self.stage = stage
+        self.iperf = network.iperf3(stage)
+        self.outside_dir = f"/tmp/net-spread-{re.sub(r'[^a-z0-9-]+', '-', stage.run.lower())[:40]}"
+        self.machines = {}
+        self.pids = {worker: set() for worker in nightly.WORKERS}
+        self.repetitions = stage.out / "repetitions.jsonl"
+        self.zeros = stage.out / "zeros"
+
+    def made_json(self, kind, *args, timeout=300):
+        args = list(args)
+        ok, answer, _ = self.stage.vx(*args, "--label", self.stage.label, timeout=timeout)
+        ident = answer.get("id") if ok and isinstance(answer, dict) else None
+        if not ident:
+            raise nightly.Failed(f"no {kind} from vx {' '.join(args[:2])}: {answer}")
+        self.stage.keep(kind, ident)
+        return answer
+
+    def machine(self, name, on, net, base):
+        before = network.vmm_pids(on)
+        disk = self.made_json("disk", "disk", "copy", "--name", f"{name}-disk", base)["id"]
+        self.stage.vx("disk", "wait", disk, timeout=600, as_json=False)
+        ident = self.made_json("machine", "machine", "create", "--name", name, "--on", on, "--cpus", "2",
+                               "--memory", "2G", "--net", f"eth0={net}", "--command", "sh", "--command=-c",
+                               "--command", SERVERS, "--command", PROBE, disk)["id"]
+        until = time.monotonic() + 900
+        while time.monotonic() < until:
+            ok, answer, _ = self.stage.vx("machine", "get", ident, timeout=60)
+            if ok and isinstance(answer, dict) and answer.get("on") == on:
+                up, _, _ = self.stage.inside(ident, "nc -z -w 2 127.0.0.1 5201 && nc -z -w 2 127.0.0.1 8080",
+                                             timeout=15)
+                if up:
+                    address = next((device.get("address") for device in answer.get("shape", {}).get("devices", [])
+                                    if device.get("kind") == "net" and device.get("address")), None)
+                    new = network.vmm_pids(on) - before
+                    self.pids[on] |= new
+                    self.machines[name] = {"id": ident, "on": on, "address": address, "vmm": sorted(new)}
+                    self.stage.say(f"{name} ({ident}) runs on {on} at {address}, vmm {sorted(new)}")
+                    return
+            time.sleep(3)
+        raise nightly.Failed(f"{name} is not up on {on} within 15 minutes")
+
+    def outside_up(self):
+        directory = shlex.quote(self.outside_dir)
+        status, _, err = nightly.ssh(nightly.CONTROL, f"mkdir -p {directory}")
+        if status != 0:
+            raise nightly.Failed(f"cannot make {self.outside_dir} on {nightly.CONTROL}: {err}")
+        copied = subprocess.run(["scp", "-q", "-o", "BatchMode=yes", str(self.iperf),
+                                 f"{nightly.CONTROL}:{self.outside_dir}/iperf3"], capture_output=True, text=True)
+        if copied.returncode != 0:
+            raise nightly.Failed(f"cannot copy iperf3 to {nightly.CONTROL}: {copied.stderr}")
+        nightly.ssh(nightly.CONTROL, f"cd {directory} && (setsid ./iperf3 -s -p {OUTSIDE_PORT} </dev/null "
+                                     f">iperf.log 2>&1 & echo $! >pid)")
+        self.stage.say(f"an iperf3 on {nightly.CONTROL} at {OUTSIDE}:{OUTSIDE_PORT} ({self.outside_dir})")
+
+    def outside_down(self):
+        directory = shlex.quote(self.outside_dir)
+        nightly.ssh(nightly.CONTROL, f"[ -f {directory}/pid ] && kill $(cat {directory}/pid) 2>/dev/null; "
+                                     f"rm -rf {directory}")
+
+    def setup(self):
+        self.outside_up()
+        net = self.made_json("network", "network", "create", "--name", "nspread-net")["id"]
+        base = self.made_json("disk", "disk", "from-image", IMAGE, "--name", "nspread-image")["id"]
+        self.stage.vx("disk", "wait", base, timeout=900, as_json=False)
+        home = network.HOME
+        other = next(worker for worker in nightly.WORKERS if worker != home)
+        self.machine("np-a", home, net, base)
+        self.machine("np-b", home, net, base)
+        self.machine("np-x", other, net, base)
+        a = self.machines["np-a"]["id"]
+        port = self.made_json("port", "port", "allocate", "public", "tcp", "--name", "nspread-iperf",
+                              "--to", f"{a}:eth0:5201")
+        self.public = (port["address"], port["port"])
+        self.stage.say(f"public port {port['address']}:{port['port']} to np-a's iperf3")
+        self.hostname = None
+        self.certificate = None
+        if WITH_HOST and "host" in PATHS:
+            hostname, cert = network.certificate(self.stage)
+            self.certificate = cert
+            if cert:
+                host = self.made_json("host", "host", "create", hostname, f"{a}:8080", "--name", "nspread-host",
+                                      "--certificate", cert)
+                self.host_id = host["id"]
+                self.stage.vx("host", "wait", host["id"], timeout=300, as_json=False)
+                for _ in range(120):
+                    code = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5",
+                                           f"https://{hostname}/bytes/1"], capture_output=True, text=True).stdout
+                    if code == "200":
+                        self.hostname = hostname
+                        break
+                    time.sleep(1)
+            self.stage.say(f"host: {self.hostname or 'none: the host path is left out'}")
+        subprocess.run(["truncate", "-s", "100G", str(self.zeros)], check=True)
+
+    def measures(self):
+        """(path, direction, streams, how) in a round's order."""
+        out = []
+        for path in PATHS:
+            for direction in ("fwd", "rev"):
+                for streams in STREAMS:
+                    out.append((path, direction, streams))
+        return out
+
+    def run_one(self, path, direction, streams):
+        reverse = direction == "rev"
+        flags = f"-J -t {SECONDS} -P {streams}" + (" -R" if reverse else "") + (f" -O {OMIT}" if OMIT else "")
+        timeout = SECONDS + OMIT + 60
+        if path in ("baseline", "public-port"):
+            host, port = (OUTSIDE, OUTSIDE_PORT) if path == "baseline" else self.public
+            try:
+                done = subprocess.run([str(self.iperf), "-c", host, "-p", str(port), *flags.split()],
+                                      capture_output=True, text=True, timeout=timeout)
+                return iperf_line(done.stdout)
+            except subprocess.TimeoutExpired:
+                return None, None, "timed out"
+        if path in ("across", "same-worker"):
+            client = self.machines["np-x" if path == "across" else "np-b"]["id"]
+            ok, out, err = self.stage.inside(client, f"iperf3 -c {self.machines['np-a']['address']} -p 5201 {flags}",
+                                             timeout=timeout)
+            return iperf_line(out) if out.strip() else (None, None, err or "no answer")
+        if path == "host":
+            if not self.hostname:
+                return None, None, "no host"
+            url = f"https://{self.hostname}"
+            seconds = SECONDS + OMIT
+            command = (["curl", "-s", "--max-time", str(seconds), "-o", "/dev/null", "-w", "%{size_download}\n",
+                        f"{url}/bytes/100000000000"] if reverse else
+                       ["curl", "-s", "--max-time", str(seconds), "-o", "/dev/null", "-T", str(self.zeros),
+                        "-w", "%{size_upload}\n", f"{url}/sink"])
+            processes = [subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                         for _ in range(streams)]
+            total = 0.0
+            for process in processes:
+                out, _ = process.communicate(timeout=seconds + 30)
+                try:
+                    total += float(out.strip() or 0)
+                except ValueError:
+                    pass
+            return total * 8 / seconds / 1e6, 0, None
+        return None, None, f"no such path {path}"
+
+    def looks(self):
+        hosts = ["here", nightly.CONTROL, *nightly.WORKERS]
+        with ThreadPoolExecutor(len(hosts)) as pool:
+            said = pool.map(lambda host: network.look(host, sorted(self.pids.get(host, ()))), hosts)
+            return dict(zip(hosts, said))
+
+    def rounds(self):
+        measures = self.measures()
+        each = SECONDS + OMIT + 8
+        for number in range(1, ROUNDS + 1):
+            if self.stage.left() < len(measures) * each + 60:
+                self.stage.say(f"round {number}: not begun, the budget is nearly spent")
+                break
+            for path, direction, streams in measures:
+                before = self.looks()
+                began = nightly.now()
+                mbit, retrans, error = self.run_one(path, direction, streams)
+                after = self.looks()
+                record = {"round": number, "measure": f"{path} {direction} {streams}", "path": path,
+                          "direction": direction, "streams": streams, "seconds": SECONDS, "omit": OMIT,
+                          "began": began, "mbit_s": round(mbit) if mbit is not None else None,
+                          "retransmits": retrans, "error": error,
+                          "hosts": {host: network.between(before[host], after[host]) for host in before}}
+                with open(self.repetitions, "a") as file:
+                    file.write(json.dumps(record) + "\n")
+                said = f"{mbit:.0f} Mbit/s, {retrans} retransmitted" if mbit is not None else f"no figure: {error}"
+                self.stage.say(f"round {number} {path} {direction} x{streams}: {said}")
+
+    def resolves(self, times):
+        """The stage's host_resolves_seconds measured TIMES more: the host removed, its name left unasked for longer
+        than its answer's TTL (so that no resolver keeps it), made again, and timed in parts: vx host create, vx host
+        wait, the first answer of the cluster's name server itself (asked every 50 ms), and the first of 25
+        lookups in a row through this host's resolver, 0.2 s apart, as net-paths times it."""
+        if not self.hostname or not getattr(self, "host_id", None):
+            return
+        a = self.machines["np-a"]["id"]
+        ttl = subprocess.run(["dig", f"@{OUTSIDE}", "+noall", "+answer", self.hostname, "A"], capture_output=True,
+                             text=True).stdout.split()
+        wait = (int(ttl[1]) if len(ttl) > 1 and ttl[1].isdigit() else 60) + 5
+        for number in range(1, times + 1):
+            if self.stage.left() < wait + 120:
+                break
+            self.stage.remove("host", self.host_id)
+            time.sleep(wait)
+            began = time.monotonic()
+            host = self.made_json("host", "host", "create", self.hostname, f"{a}:8080", "--name", "nspread-host",
+                                  "--certificate", self.certificate)
+            created = time.monotonic()
+            self.host_id = host["id"]
+            seen = {}
+
+            def authoritative():
+                while time.monotonic() - began < 60:
+                    out = subprocess.run(["dig", f"@{OUTSIDE}", "+short", "+time=1", "+tries=1", self.hostname, "A"],
+                                         capture_output=True, text=True).stdout.strip()
+                    if out and not out.startswith(";"):
+                        seen["authoritative"] = time.monotonic() - began
+                        return
+                    time.sleep(0.05)
+
+            with ThreadPoolExecutor(1) as pool:
+                pool.submit(authoritative)
+                self.stage.vx("host", "wait", self.host_id, timeout=300, as_json=False)
+                waited = time.monotonic()
+                streak, first = 0, None
+                while streak < 25 and time.monotonic() - began < 180:
+                    found = subprocess.run(["getent", "ahostsv4", self.hostname], capture_output=True).returncode == 0
+                    if found:
+                        first = first if streak else time.monotonic()
+                        streak += 1
+                    else:
+                        streak = 0
+                    time.sleep(0.2)
+            record = {"resolves": number, "create_s": round(created - began, 3), "wait_s": round(waited - created, 3),
+                      "authoritative_s": round(seen["authoritative"], 3) if "authoritative" in seen else None,
+                      "resolves_s": round(first - began, 3) if first and streak >= 25 else None}
+            with open(self.stage.out / "resolves.jsonl", "a") as file:
+                file.write(json.dumps(record) + "\n")
+            self.stage.say(f"resolves {number}: {record}")
+
+    def summary(self):
+        records = [json.loads(line) for line in self.repetitions.read_text().splitlines()] \
+            if self.repetitions.exists() else []
+        lines = [f"{len(records)} repetitions, {SECONDS} s each, {OMIT} s omitted; machines {self.machines}"]
+        measures = {}
+        for record in records:
+            if record["mbit_s"] is not None:
+                measures.setdefault(record["measure"], []).append(record)
+        for measure, recs in measures.items():
+            values = sorted(rec["mbit_s"] for rec in recs)
+            med = nightly.median(values)
+            spread = (values[-1] - values[0]) * 100 / med if med else 0
+            lines.append(f"{measure:24} n {len(values):2} median {med:6} min {values[0]:6} max {values[-1]:6} "
+                         f"p10 {nightly.percentile(values, 0.1):6} p90 {nightly.percentile(values, 0.9):6} "
+                         f"range/median {spread:5.1f}%")
+            key = measure.replace(" ", "_")
+            self.stage.figure(f"{key}_median_mbit_s", float(med), "Mbit/s", "higher")
+            self.stage.figure(f"{key}_range_percent", float(round(spread, 1)), "%", "lower")
+        for measure, recs in measures.items():
+            fast = max(recs, key=lambda rec: rec["mbit_s"])
+            slow = min(recs, key=lambda rec: rec["mbit_s"])
+            lines.append(f"\n== {measure}: fastest round {fast['round']} {fast['mbit_s']}, "
+                         f"slowest round {slow['round']} {slow['mbit_s']}")
+            for host in fast["hosts"]:
+                lines.append(f"  {host} fast: {json.dumps(fast['hosts'][host])}")
+                lines.append(f"  {host} slow: {json.dumps(slow['hosts'][host])}")
+        self.stage.write("spread.txt", "\n".join(lines) + "\n")
+
+
+def body(stage):
+    spread = Spread(stage)
+    try:
+        spread.setup()
+        spread.rounds()
+        spread.resolves(int(os.environ.get("NIGHTLY_SPREAD_RESOLVES", "0")))
+    finally:
+        spread.outside_down()
+        if spread.zeros.exists():
+            spread.zeros.unlink()
+        spread.summary()
+    stage.notes.append(f"{ROUNDS} rounds of {', '.join(PATHS)} at {STREAMS} connections, {SECONDS} s each.")
+    return None
+
+
+def cleanup(stage):
+    slug = re.sub(r"[^a-z0-9-]+", "-", stage.run.lower())[:40]
+    nightly.ssh(nightly.CONTROL, f"d=/tmp/net-spread-{slug}; [ -f $d/pid ] && kill $(cat $d/pid) 2>/dev/null; "
+                                 "rm -rf \"${d:?}\"")
+    return []
+
+
+if __name__ == "__main__":
+    nightly.main("network-spread", 240, body, cleanup)
