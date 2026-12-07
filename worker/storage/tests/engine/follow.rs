@@ -1951,3 +1951,122 @@ fn a_disk_stopped_normally_is_copied_as_before() {
     model.check(&other.warm(&volume).expect("and the disk"));
     other.stop();
 }
+
+/// The cluster as a worker's view gives it, losing the first whole told of
+/// `lose`, as one never agreed.
+struct LosesWhole {
+    inner: Arc<dyn Cluster>,
+    lose: Mutex<Option<LayerName>>,
+}
+
+impl Cluster for LosesWhole {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        if let Told::Whole(AnyLayer::Disk(layer)) = &told {
+            let mut lose = self.lose.lock().expect("lose");
+            if lose.as_ref() == Some(layer) {
+                *lose = None;
+                return;
+            }
+        }
+        self.inner.tell(told);
+    }
+}
+
+/// A layer frozen while the volume stays open, whose whole was told once and
+/// never agreed, is told whole again before the volume is let go: by the
+/// time it is told dropped no place of that layer is held for this worker,
+/// and another worker opens the disk whole.
+#[test]
+fn a_layer_whose_whole_was_lost_is_told_whole_again_before_the_volume_is_dropped() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let cluster = Arc::new(LosesWhole {
+        inner: place.record.view("worker-0"),
+        lose: Mutex::new(Some(LayerName::from("v-0"))),
+    });
+    let worker = Engine::new(EngineConfig {
+        node: NodeName::from("worker-0"),
+        local: place.dir.path().join("worker-0"),
+        pools: HashMap::from([(
+            PoolName::from("pool-a"),
+            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+        )]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::clone(&cluster) as Arc<dyn Cluster>,
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine");
+    let mut model = Model::new(SIZE);
+    let disk = worker.warm(&volume).expect("warm");
+    scribble(&mut model, &disk, 51, 100);
+    worker
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("a freeze");
+    settle(&worker);
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some("v-1"), Some("worker-0"));
+    assert!(
+        cluster.lose.lock().expect("lose").is_none(),
+        "the whole of v-0 was told once, and lost"
+    );
+    assert!(
+        !held_by(&place, "worker-0", "v-0").is_empty(),
+        "so its places are still held for worker-0"
+    );
+    scribble(&mut model, &disk, 52, 100);
+    disk.flush().expect("a flush");
+    let since = place.record.told().len();
+    worker.drop_volume(&volume).expect("its machine stops");
+    let told = place.record.told()[since..].to_vec();
+    let whole_v0 = told
+        .iter()
+        .position(|told| *told == Told::Whole(AnyLayer::Disk(LayerName::from("v-0"))));
+    let dropped = told
+        .iter()
+        .position(|told| *told == Told::Dropped(volume.clone()));
+    assert!(
+        matches!((whole_v0, dropped), (Some(whole), Some(dropped)) if whole < dropped),
+        "v-0 is told whole again before the volume is told dropped: {told:?}"
+    );
+    assert!(
+        held_by(&place, "worker-0", "v-0").is_empty(),
+        "no place of v-0 is held for worker-0 any more"
+    );
+    let fresh = told
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen { live, .. } => Some(live.clone()),
+            _ => None,
+        })
+        .expect("frozen at the stop");
+    worker.stop();
+    place.record.put(
+        "v",
+        SIZE,
+        &["v-0", "v-1"],
+        Some(fresh.as_str()),
+        Some("worker-2"),
+    );
+    model.check(&place.worker("worker-2").warm(&volume).expect("warm whole"));
+}

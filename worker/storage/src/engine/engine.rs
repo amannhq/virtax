@@ -658,6 +658,29 @@ impl Engine {
         self.shared.tell(Told::Whole(any));
     }
 
+    /// Tells again that each of `layers` that is whole here is whole, when
+    /// the cluster still holds places of it for this worker: its whole was
+    /// told once and never agreed (refused, or lost by the cluster), and
+    /// once `volume` is let go no other worker would seal it, so it would be
+    /// readable here only. Told before the volume is told dropped, so the
+    /// cluster agrees it first.
+    pub(super) fn whole_again_before_letting_go(&self, volume: &VolumeName, layers: &[Arc<Layer>]) {
+        let Ok((_, segments)) = self.shared.cluster.volume(volume) else {
+            return;
+        };
+        let here = &self.shared.pools.node;
+        for layer in layers.iter().filter(|layer| layer.phase() == Phase::Whole) {
+            let any = AnyLayer::Disk(layer.name.clone());
+            let held_here = segments.iter().any(|segment| {
+                matches!(&segment.usage, Use::Held { by, layer: held } if by == here && *held == any)
+            });
+            if held_here {
+                tracing::warn!(%volume, layer = %layer.name, "a layer this worker made whole still has places held for it as the volume is let go: it is told whole again");
+                self.shared.tell(Told::Whole(any));
+            }
+        }
+    }
+
     /// Gives back the places the cluster holds by this worker for layer
     /// `name` that hold no header of it: grants whose header was never
     /// written, before a crash or because the write failed. Were they kept,
@@ -1207,6 +1230,7 @@ impl Engine {
                 .cloned()
                 .collect();
             self.give_up_unused(&layers)?;
+            self.whole_again_before_letting_go(volume, &layers);
         }
         tracing::info!(%volume, "a volume is dropped from this worker");
         self.shared.tell(Told::Dropped(volume.clone()));
