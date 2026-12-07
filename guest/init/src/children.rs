@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
@@ -11,8 +11,13 @@ pub const KILLED: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub struct Children {
     watched: Mutex<HashMap<i32, Option<i32>>>,
+    spawning: Mutex<()>,
     changed: Notify,
     handed: AtomicBool,
+}
+
+fn refused() -> std::io::Error {
+    std::io::Error::other("init's library has handed off and starts nothing more")
 }
 
 impl Children {
@@ -42,6 +47,7 @@ impl Children {
 
     fn reap(&self) {
         loop {
+            let _spawning = self.spawning.lock().unwrap_or_else(PoisonError::into_inner);
             let mut watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
             if self.handed.load(Ordering::SeqCst) {
                 return;
@@ -63,13 +69,21 @@ impl Children {
         &self,
         start: impl FnOnce() -> std::io::Result<(i32, T)>,
     ) -> std::io::Result<(i32, T)> {
-        let mut watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.handed.load(Ordering::SeqCst) {
-            return Err(std::io::Error::other(
-                "init's library has handed off and starts nothing more",
-            ));
+        let _spawning = self.spawning.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.handed() {
+            return Err(refused());
         }
         let (pid, started) = start()?;
+        let mut watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.handed() {
+            // SAFETY: kill takes plain numbers; the child is not reaped, so its pid is still its own.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            tracing::warn!(
+                pid,
+                "a child that started as init's library handed off is ended"
+            );
+            return Err(refused());
+        }
         watched.insert(pid, None);
         Ok((pid, started))
     }
@@ -85,20 +99,14 @@ impl Children {
         self.changed.notify_waiters();
     }
 
-    pub async fn hand_off(&self, until: tokio::time::Instant) -> Option<HashMap<i32, Option<i32>>> {
+    pub fn handed(&self) -> bool {
+        self.handed.load(Ordering::SeqCst)
+    }
+
+    pub fn hand_off(&self) -> HashMap<i32, Option<i32>> {
+        let watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
         self.handed.store(true, Ordering::SeqCst);
-        loop {
-            match self.watched.try_lock() {
-                Ok(watched) => return Some(watched.clone()),
-                Err(TryLockError::Poisoned(poisoned)) => {
-                    return Some(poisoned.into_inner().clone());
-                }
-                Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < until => {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                Err(TryLockError::WouldBlock) => return None,
-            }
-        }
+        watched.clone()
     }
 
     pub async fn wait(&self, pid: i32) -> i32 {

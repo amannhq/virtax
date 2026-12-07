@@ -269,19 +269,11 @@ fn a_child_ends_after_the_hand_off() {
     runtime().block_on(async {
         let children = Children::start([(pid, None)]);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let soon = || tokio::time::Instant::now() + Duration::from_secs(1);
-        children
-            .hand_off(soon())
-            .await
-            .expect("the children are seen");
+        children.hand_off();
         drop(input);
         exited(pid);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let seen = children
-            .hand_off(soon())
-            .await
-            .expect("the children are seen");
-        assert_eq!(seen.get(&pid), Some(&None));
+        assert_eq!(children.hand_off().get(&pid), Some(&None));
         assert!(
             still_waitable(pid),
             "the child is left for the next library"
@@ -504,7 +496,7 @@ fn the_machine_stays_busy() {
         assert!(started.elapsed() >= HANDING);
         assert!(started.elapsed() < HANDING + Duration::from_secs(1));
         assert!(handoff.begun.is_some());
-        assert!(machine.state().handed);
+        assert!(machine.children.handed());
         assert!(
             machine.children.spawn(|| Ok((0, ()))).is_err(),
             "nothing is started once the library has handed off"
@@ -668,6 +660,76 @@ fn a_retry_carries_its_ending_across() {
     });
 }
 
+fn an_end_seen_before_a_hung_start() {
+    let (pid, input) = exits("read line; exit 3");
+    runtime().block_on(async {
+        let machine = Machine::booted(restarted_as_nobody());
+        machine.children.adopt(pid, None);
+        drop(input);
+        let status = within("the child's end", machine.children.wait(pid)).await;
+        let holding = Holding::children(&machine);
+        let started = Instant::now();
+        let seen = machine.children.hand_off();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(
+            seen.get(&pid),
+            Some(&Some(status)),
+            "an end already seen travels however long a start hangs"
+        );
+        holding.release();
+    });
+}
+
+fn a_start_finishes_across_the_hand_off() {
+    runtime().block_on(async {
+        let machine = Machine::booted(restarted_as_nobody());
+        let (held, holding) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (made, child) = std::sync::mpsc::channel();
+        let starting = Arc::clone(&machine);
+        let start = std::thread::spawn(move || {
+            starting.children.spawn(|| {
+                let _ = held.send(());
+                let _ = released.recv();
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "the next library's reaper waits for it"
+                )]
+                let sleeping = Command::new("/bin/sleep")
+                    .arg("1000")
+                    .spawn()
+                    .expect("sleep runs");
+                let pid = i32::try_from(sleeping.id()).expect("a pid");
+                let _ = made.send(pid);
+                Ok((pid, ()))
+            })
+        });
+        holding.recv().expect("the start is under way");
+        let _ = within("the hand-off", machine.hand_off()).await;
+        let _ = release.send(());
+        let started = start.join().expect("the start ends");
+        let pid = child.recv().expect("the start made a child");
+        let _sleeper = Sleeper(pid);
+        assert!(
+            started.is_err(),
+            "a start that finishes after the hand-off is refused"
+        );
+        assert!(
+            machine.children.hand_off().is_empty(),
+            "the child is not watched"
+        );
+        within("the child's end", async {
+            while !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| stat.contains(") Z "))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(strangers(&[]).is_empty(), "an ended child is no stranger");
+    });
+}
+
 macro_rules! alone {
     ($test:ident, $inside:ident, $scenario:ident) => {
         #[test]
@@ -768,4 +830,14 @@ alone!(
     a_retry_cut_off_by_the_hand_off_carries_its_ending_to_the_next_library,
     inside_a_retry_carries_its_ending_across,
     a_retry_carries_its_ending_across
+);
+alone!(
+    an_end_seen_before_a_start_hung_in_spawn_travels_with_the_hand_off,
+    inside_an_end_seen_before_a_hung_start,
+    an_end_seen_before_a_hung_start
+);
+alone!(
+    a_start_that_finishes_across_the_hand_off_is_ended_and_leaves_no_stranger,
+    inside_a_start_finishes_across_the_hand_off,
+    a_start_finishes_across_the_hand_off
 );

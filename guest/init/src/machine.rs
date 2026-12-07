@@ -59,7 +59,6 @@ struct State {
     runs: u32,
     command: Option<Running>,
     unanswered: Option<Ending>,
-    handed: bool,
 }
 
 struct Changed {
@@ -152,9 +151,12 @@ fn strangers(known: &[i32]) -> Vec<i32> {
                 .ok()
                 .and_then(|stat| {
                     let (_, after) = stat.rsplit_once(')')?;
-                    after.split_whitespace().nth(1)?.parse::<i32>().ok()
+                    let mut fields = after.split_whitespace();
+                    let living = fields.next()? != "Z";
+                    let child = fields.next()?.parse::<i32>().ok()? == parent;
+                    Some(living && child)
                 })
-                == Some(parent)
+                .unwrap_or(false)
         })
         .collect()
 }
@@ -352,7 +354,6 @@ impl Machine {
                 runs: handoff.runs,
                 command: None,
                 unanswered: None,
-                handed: false,
             }),
             services: Services::new(
                 Path::new(services::FILES),
@@ -418,18 +419,8 @@ impl Machine {
                 None
             }
         };
-        self.state().handed = true;
-        let seen = self.children.hand_off(until).await;
-        if seen.is_none() {
-            tracing::warn!(
-                "a start held init's children for {}s; init hands off without knowing which of them ended",
-                HANDING.as_secs()
-            );
-        }
-        let ended = |pid: i32| {
-            seen.as_ref()
-                .and_then(|seen| seen.get(&pid).copied().flatten())
-        };
+        let seen = self.children.hand_off();
+        let ended = |pid: i32| seen.get(&pid).copied().flatten();
         let mut state = self.state();
         let command = state.command.take().map(|running| handoff::Command {
             pid: running.pid,
@@ -580,10 +571,12 @@ impl Machine {
         {
             let mut state = self.state();
             if ran == Ran::Now {
-                if state.handed {
+                if self.children.handed() {
+                    // SAFETY: kill takes plain numbers; init no longer reaps, so the pid is still the command's.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
                     tracing::warn!(
                         pid,
-                        "the command started after init handed off; the next library is not told of it"
+                        "the command started as init handed off and is ended; the next library starts it"
                     );
                     return;
                 }
@@ -687,7 +680,7 @@ impl Machine {
     fn cannot_start(self: &Arc<Self>) {
         {
             let mut state = self.state();
-            if state.handed {
+            if self.children.handed() {
                 return;
             }
             state.runs += 1;
@@ -702,7 +695,7 @@ impl Machine {
     async fn run(self: &Arc<Self>) {
         let begun = {
             let state = self.state();
-            state.begun.clone().filter(|_| !state.handed)
+            state.begun.clone().filter(|_| !self.children.handed())
         };
         let Some(begun) = begun else {
             return;
@@ -718,7 +711,7 @@ impl Machine {
             .unwrap_or_else(|error| Err(io::Error::other(error)));
         match started {
             Ok(running) => self.watch(running, Ran::Now),
-            Err(_) if self.state().handed => {
+            Err(_) if self.children.handed() => {
                 tracing::info!("the start is left to the next library");
             }
             Err(error) => {
@@ -810,7 +803,7 @@ impl Machine {
                         let state = machine.state();
                         state.begun.is_some()
                             && !state.stopping
-                            && !state.handed
+                            && !machine.children.handed()
                             && state.runs == 0
                             && state.command.is_none()
                     };
@@ -859,7 +852,7 @@ impl Machine {
                 let _serial = self.serial.lock().await;
                 let again = {
                     let state = self.state();
-                    !state.stopping && !state.handed
+                    !state.stopping && !self.children.handed()
                 };
                 if again {
                     Box::pin(self.run()).await;
@@ -869,7 +862,7 @@ impl Machine {
                 let _serial = self.serial.lock().await;
                 {
                     let state = self.state();
-                    if state.stopping || state.handed {
+                    if state.stopping || self.children.handed() {
                         return;
                     }
                 }
