@@ -228,7 +228,7 @@ impl Services {
         left
     }
 
-    pub fn hand_off(&self) -> Vec<handoff::Service> {
+    pub fn hand_off(&self, ended: impl Fn(i32) -> Option<i32>) -> Vec<handoff::Service> {
         self.kept()
             .iter()
             .filter_map(|(name, service)| {
@@ -240,7 +240,7 @@ impl Services {
                     name: name.clone(),
                     config,
                     pid,
-                    ended: pid.and_then(|pid| self.children.ended(pid)),
+                    ended: pid.and_then(&ended),
                 })
             })
             .collect()
@@ -901,7 +901,7 @@ mod tests {
         let gone = call(&services, "quiet").await.unwrap_err();
         assert_eq!(gone.code(), Code::NotFound);
 
-        let handed = services.hand_off();
+        let handed = services.hand_off(|_| None);
         assert_eq!(handed.len(), 1);
         assert_eq!(handed[0].config, r#"{"a":2}"#);
 

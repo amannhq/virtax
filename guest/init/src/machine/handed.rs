@@ -269,11 +269,19 @@ fn a_child_ends_after_the_hand_off() {
     runtime().block_on(async {
         let children = Children::start([(pid, None)]);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        children.hand_off();
+        let soon = || tokio::time::Instant::now() + Duration::from_secs(1);
+        children
+            .hand_off(soon())
+            .await
+            .expect("the children are seen");
         drop(input);
         exited(pid);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(children.ended(pid), None);
+        let seen = children
+            .hand_off(soon())
+            .await
+            .expect("the children are seen");
+        assert_eq!(seen.get(&pid), Some(&None));
         assert!(
             still_waitable(pid),
             "the child is left for the next library"
@@ -303,7 +311,7 @@ fn restarted_as_nobody() -> Handoff {
 }
 
 async fn waiting_to_try_again() -> Arc<Machine> {
-    let machine = Machine::resume(restarted_as_nobody());
+    let machine = Machine::booted(restarted_as_nobody());
     within("the first run", async {
         let _serial = machine.serial.lock().await;
         machine.run().await;
@@ -352,7 +360,7 @@ fn a_failed_start_is_unanswered_at_once() {
         .build()
         .expect("a runtime")
         .block_on(async {
-            let machine = Machine::resume(restarted_as_nobody());
+            let machine = Machine::booted(restarted_as_nobody());
             {
                 let _serial = machine.serial.lock().await;
                 machine.run().await;
@@ -482,7 +490,7 @@ fn a_stranger_is_a_child_of_init() {
 
 fn the_machine_stays_busy() {
     runtime().block_on(async {
-        let machine = Machine::resume(restarted_as_nobody());
+        let machine = Machine::booted(restarted_as_nobody());
         let held = Arc::clone(&machine);
         let (taken, serial_taken) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
@@ -500,6 +508,162 @@ fn the_machine_stays_busy() {
         assert!(
             machine.children.spawn(|| Ok((0, ()))).is_err(),
             "nothing is started once the library has handed off"
+        );
+    });
+}
+
+const UNRUNNABLE: &str = "/nonexistent/virtax-test-command";
+
+fn unrunnable(policy: WhenItEnds) -> Handoff {
+    Handoff {
+        begun: Some(BeginRequest {
+            run: Some(Run {
+                command: vec![UNRUNNABLE.into()],
+                user: Some(nix::unistd::getuid().to_string()),
+                when_it_ends: policy.into(),
+                ..Run::default()
+            }),
+            ..begun()
+        }),
+        ..Handoff::default()
+    }
+}
+
+struct Holding {
+    release: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Holding {
+    fn children(machine: &Arc<Machine>) -> Self {
+        let (held, holding) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let machine = Arc::clone(machine);
+        let thread = std::thread::spawn(move || {
+            let _ = machine.children.spawn(|| {
+                let _ = held.send(());
+                let _ = released.recv();
+                Err::<(i32, ()), _>(io::Error::other("held by the test"))
+            });
+        });
+        holding.recv().expect("the children are held");
+        Self { release, thread }
+    }
+
+    fn release(self) {
+        let _ = self.release.send(());
+        self.thread.join().expect("the holder ends");
+    }
+}
+
+fn a_start_holds_the_children() {
+    runtime().block_on(async {
+        let machine = Machine::booted(restarted_as_nobody());
+        let holding = Holding::children(&machine);
+        let started = Instant::now();
+        let handoff = within("the hand-off", machine.hand_off()).await;
+        assert!(started.elapsed() < HANDING + Duration::from_secs(1));
+        assert!(handoff.begun.is_some());
+        holding.release();
+        assert!(
+            machine.children.spawn(|| Ok((0, ()))).is_err(),
+            "nothing is started once the library has handed off"
+        );
+    });
+}
+
+async fn mid_start(machine: &Arc<Machine>) -> Handoff {
+    let holding = Holding::children(machine);
+    let running = Arc::clone(machine);
+    let run = tokio::spawn(async move {
+        let _serial = running.serial.lock().await;
+        running.run().await;
+    });
+    let handoff = within("the hand-off", machine.hand_off()).await;
+    holding.release();
+    within("the start", run).await.expect("the run ends");
+    handoff
+}
+
+fn a_first_run_is_counted_once_it_ran() {
+    let first = runtime();
+    let handoff = first.block_on(async {
+        let machine = Machine::booted(unrunnable(WhenItEnds::Stop));
+        let handoff = mid_start(&machine).await;
+        assert_eq!((handoff.runs, handoff.unanswered), (0, None));
+        let state = machine.state();
+        assert_eq!(
+            (state.runs, state.unanswered, state.stopping),
+            (0, None, false),
+            "a start refused after the hand-off is left to the next library"
+        );
+        drop(state);
+        handoff
+    });
+    first.shutdown_timeout(Duration::from_secs(2));
+    runtime().block_on(async {
+        let machine = Machine::resume(handoff);
+        let mut ends = machine.ends.subscribe();
+        within("the first run in the next library", async {
+            while *ends.borrow_and_update() < 1 {
+                ends.changed().await.expect("the machine is kept");
+            }
+        })
+        .await;
+        assert_eq!(machine.state().runs, 1);
+    });
+}
+
+fn a_first_run_beside_a_stranger_is_not_made() {
+    #[expect(
+        clippy::zombie_processes,
+        reason = "the machine's own reaper waits for it"
+    )]
+    let stray = Command::new("/bin/sleep")
+        .arg("1000")
+        .spawn()
+        .expect("sleep runs");
+    let _sleeper = Sleeper(i32::try_from(stray.id()).expect("a pid"));
+    runtime().block_on(async {
+        let machine = Machine::resume(unrunnable(WhenItEnds::Restart));
+        tokio::time::sleep(AGAIN * 2).await;
+        assert_eq!(machine.state().runs, 0, "the command is not started");
+        assert!(
+            machine
+                .log
+                .read(None)
+                .0
+                .iter()
+                .any(|said| said.line.contains("init has children it was not told of")),
+            "the machine's log says why"
+        );
+    });
+}
+
+fn a_retry_carries_its_ending_across() {
+    runtime().block_on(async {
+        let machine = Machine::booted(unrunnable(WhenItEnds::RestartOnFailure));
+        let mut ends = machine.ends.subscribe();
+        within("the first run", async {
+            let _serial = machine.serial.lock().await;
+            machine.run().await;
+        })
+        .await;
+        within("the first end", async {
+            while *ends.borrow_and_update() < 1 {
+                ends.changed().await.expect("the machine is kept");
+            }
+        })
+        .await;
+        let holding = Holding::children(&machine);
+        tokio::time::sleep(AGAIN + AGAIN / 2).await;
+        let handoff = within("the hand-off", machine.hand_off()).await;
+        holding.release();
+        assert_eq!(handoff.runs, 1);
+        assert_eq!(
+            handoff.unanswered,
+            Some(Ending::Code(127).status()),
+            "the ending the retry answers travels to the next library"
         );
     });
 }
@@ -584,4 +748,24 @@ alone!(
     the_hand_off_does_not_wait_for_a_busy_machine_for_ever,
     inside_the_machine_stays_busy,
     the_machine_stays_busy
+);
+alone!(
+    the_hand_off_does_not_wait_for_ever_for_a_start_inside_spawn,
+    inside_a_start_holds_the_children,
+    a_start_holds_the_children
+);
+alone!(
+    a_first_run_cut_off_by_the_hand_off_is_made_by_the_next_library,
+    inside_a_first_run_is_counted_once_it_ran,
+    a_first_run_is_counted_once_it_ran
+);
+alone!(
+    a_first_run_cut_off_by_the_hand_off_is_not_made_beside_a_stranger,
+    inside_a_first_run_beside_a_stranger_is_not_made,
+    a_first_run_beside_a_stranger_is_not_made
+);
+alone!(
+    a_retry_cut_off_by_the_hand_off_carries_its_ending_to_the_next_library,
+    inside_a_retry_carries_its_ending_across,
+    a_retry_carries_its_ending_across
 );

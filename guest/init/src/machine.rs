@@ -36,6 +36,12 @@ const AGAIN: Duration = Duration::from_secs(1);
 const FIT: Duration = Duration::from_secs(2);
 const HANDING: Duration = Duration::from_secs(2);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ran {
+    Now,
+    Before,
+}
+
 struct Running {
     pid: i32,
     pidfd: OwnedFd,
@@ -363,14 +369,14 @@ impl Machine {
             machine.services.resume(&handoff.services, &begun.machine);
         }
         match (command, handoff.unanswered) {
-            (Some(running), _) => machine.watch(running),
+            (Some(running), _) => machine.watch(running, Ran::Before),
             (None, Some(status)) => {
                 let answering = Arc::clone(&machine);
                 tokio::spawn(async move {
                     answering.ended(Ending::of(status)).await;
                 });
             }
-            (None, None) => machine.ended_unsaid(
+            (None, None) => machine.unfinished(
                 &handoff
                     .services
                     .iter()
@@ -378,6 +384,17 @@ impl Machine {
                     .collect::<Vec<_>>(),
             ),
         }
+        machine
+    }
+
+    #[cfg(test)]
+    fn booted(handoff: Handoff) -> Arc<Self> {
+        let begun = handoff.begun.clone();
+        let machine = Self::resume(Handoff {
+            begun: None,
+            ..handoff
+        });
+        machine.state().begun = begun;
         machine
     }
 
@@ -390,7 +407,8 @@ impl Machine {
     }
 
     pub async fn hand_off(&self) -> Handoff {
-        let _serial = match tokio::time::timeout(HANDING, self.serial.lock()).await {
+        let until = tokio::time::Instant::now() + HANDING;
+        let _serial = match tokio::time::timeout_at(until, self.serial.lock()).await {
             Ok(serial) => Some(serial),
             Err(_) => {
                 tracing::warn!(
@@ -400,12 +418,22 @@ impl Machine {
                 None
             }
         };
-        self.children.hand_off();
+        self.state().handed = true;
+        let seen = self.children.hand_off(until).await;
+        if seen.is_none() {
+            tracing::warn!(
+                "a start held init's children for {}s; init hands off without knowing which of them ended",
+                HANDING.as_secs()
+            );
+        }
+        let ended = |pid: i32| {
+            seen.as_ref()
+                .and_then(|seen| seen.get(&pid).copied().flatten())
+        };
         let mut state = self.state();
-        state.handed = true;
         let command = state.command.take().map(|running| handoff::Command {
             pid: running.pid,
-            ended: self.children.ended(running.pid),
+            ended: ended(running.pid),
             pidfd: running.pidfd.into_raw_fd(),
             output: running.output.into_raw_fd(),
             errors: running.errors.into_raw_fd(),
@@ -419,7 +447,7 @@ impl Machine {
             stopping: state.stopping,
             runs: state.runs,
             unanswered: state.unanswered.map(Ending::status),
-            services: self.services.hand_off(),
+            services: self.services.hand_off(ended),
         }
     }
 
@@ -543,21 +571,33 @@ impl Machine {
             .unwrap_or_default()
     }
 
-    fn watch(self: &Arc<Self>, running: Running) {
+    fn watch(self: &Arc<Self>, running: Running, ran: Ran) {
         let pid = running.pid;
-        for (stream, read) in [
-            (Stream::Output, &running.output),
-            (Stream::Errors, &running.errors),
-        ] {
-            match read
-                .try_clone()
-                .and_then(|read| log::pump(Arc::clone(&self.log), stream, read))
-            {
+        let reads = [
+            (Stream::Output, running.output.try_clone()),
+            (Stream::Errors, running.errors.try_clone()),
+        ];
+        {
+            let mut state = self.state();
+            if ran == Ran::Now {
+                if state.handed {
+                    tracing::warn!(
+                        pid,
+                        "the command started after init handed off; the next library is not told of it"
+                    );
+                    return;
+                }
+                state.runs += 1;
+                state.unanswered = None;
+            }
+            state.command = Some(running);
+        }
+        for (stream, read) in reads {
+            match read.and_then(|read| log::pump(Arc::clone(&self.log), stream, read)) {
                 Ok(_) => {}
                 Err(error) => tracing::warn!(%error, "cannot read what the command writes"),
             }
         }
-        self.state().command = Some(running);
         let machine = Arc::clone(self);
         tokio::spawn(async move {
             let status = machine.children.wait(pid).await;
@@ -645,7 +685,14 @@ impl Machine {
     }
 
     fn cannot_start(self: &Arc<Self>) {
-        self.state().unanswered = Some(Ending::Code(127));
+        {
+            let mut state = self.state();
+            if state.handed {
+                return;
+            }
+            state.runs += 1;
+            state.unanswered = Some(Ending::Code(127));
+        }
         let machine = Arc::clone(self);
         tokio::spawn(async move {
             machine.ended(Ending::Code(127)).await;
@@ -660,7 +707,6 @@ impl Machine {
         let Some(begun) = begun else {
             return;
         };
-        self.state().runs += 1;
         match crate::locale::ensure(Path::new("/")) {
             Ok(crate::locale::Wrote::Nothing) => {}
             Ok(wrote) => tracing::info!(?wrote, "the image is given the locale C.UTF-8"),
@@ -671,7 +717,10 @@ impl Machine {
             .await
             .unwrap_or_else(|error| Err(io::Error::other(error)));
         match started {
-            Ok(running) => self.watch(running),
+            Ok(running) => self.watch(running, Ran::Now),
+            Err(_) if self.state().handed => {
+                tracing::info!("the start is left to the next library");
+            }
             Err(error) => {
                 self.log.write(
                     Stream::Errors,
@@ -720,37 +769,65 @@ impl Machine {
         })
     }
 
-    fn ended_unsaid(self: &Arc<Self>, known: &[i32]) {
-        let policy = {
+    fn unfinished(self: &Arc<Self>, known: &[i32]) {
+        let (runs, policy) = {
             let state = self.state();
-            (state.begun.is_some() && !state.stopping && state.runs > 0).then(|| policy(&state))
-        };
-        let strangers = match policy {
-            Some(WhenItEnds::Restart | WhenItEnds::Stop) => strangers(known),
-            _ => Vec::new(),
-        };
-        match policy {
-            Some(WhenItEnds::Restart | WhenItEnds::Stop) if !strangers.is_empty() => {
-                let said = format!(
-                    "the previous library handed over a command that had ended without saying how, and init has children it was not told of (pids {strangers:?}): the command may still be starting, so it is neither started again nor is the machine stopped"
-                );
-                tracing::warn!("{said}");
-                self.log.write(Stream::Errors, said.as_bytes());
+            if state.begun.is_none() || state.stopping {
+                return;
             }
-            Some(policy @ (WhenItEnds::Restart | WhenItEnds::Stop)) => {
+            (state.runs, policy(&state))
+        };
+        let first = runs == 0;
+        if !first && policy == WhenItEnds::RestartOnFailure {
+            tracing::warn!(
+                "the previous library handed over a command that had ended without saying how; whether it failed cannot be told, so it is not started again"
+            );
+            return;
+        }
+        let strangers = strangers(known);
+        if !strangers.is_empty() {
+            let said = match first {
+                true => format!(
+                    "the previous library handed over a machine whose first run had not finished, and init has children it was not told of (pids {strangers:?}): the command may still be starting, so it is not started"
+                ),
+                false => format!(
+                    "the previous library handed over a command that had ended without saying how, and init has children it was not told of (pids {strangers:?}): the command may still be starting, so it is neither started again nor is the machine stopped"
+                ),
+            };
+            tracing::warn!("{said}");
+            self.log.write(Stream::Errors, said.as_bytes());
+            return;
+        }
+        let machine = Arc::clone(self);
+        match first {
+            true => {
+                tracing::info!(
+                    "the previous library handed over a machine whose first run had not finished"
+                );
+                tokio::spawn(async move {
+                    let _serial = machine.serial.lock().await;
+                    let still = {
+                        let state = machine.state();
+                        state.begun.is_some()
+                            && !state.stopping
+                            && !state.handed
+                            && state.runs == 0
+                            && state.command.is_none()
+                    };
+                    if still {
+                        machine.run().await;
+                    }
+                });
+            }
+            false => {
                 tracing::info!(
                     ?policy,
                     "the previous library handed over a command that had ended without saying how"
                 );
-                let machine = Arc::clone(self);
                 tokio::spawn(async move {
                     machine.ended(Ending::Code(0)).await;
                 });
             }
-            Some(WhenItEnds::RestartOnFailure) => tracing::warn!(
-                "the previous library handed over a command that had ended without saying how; whether it failed cannot be told, so it is not started again"
-            ),
-            None => {}
         }
     }
 
@@ -781,12 +858,8 @@ impl Machine {
                 tokio::time::sleep(AGAIN).await;
                 let _serial = self.serial.lock().await;
                 let again = {
-                    let mut state = self.state();
-                    let again = !state.stopping && !state.handed;
-                    if again {
-                        state.unanswered = None;
-                    }
-                    again
+                    let state = self.state();
+                    !state.stopping && !state.handed
                 };
                 if again {
                     Box::pin(self.run()).await;

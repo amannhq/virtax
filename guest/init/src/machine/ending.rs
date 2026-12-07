@@ -96,7 +96,7 @@ async fn stops(machine: &Arc<Machine>) {
 }
 
 async fn first_run_cannot_start(policy: WhenItEnds) {
-    let machine = Machine::resume(Handoff {
+    let machine = Machine::booted(Handoff {
         begun: Some(begun(policy)),
         ..Handoff::default()
     });
@@ -166,7 +166,7 @@ async fn restart_cannot_start(policy: WhenItEnds) {
 }
 
 async fn first_run_cannot_start_and_stops(policy: WhenItEnds) {
-    let machine = Machine::resume(Handoff {
+    let machine = Machine::booted(Handoff {
         begun: Some(begun(policy)),
         ..Handoff::default()
     });

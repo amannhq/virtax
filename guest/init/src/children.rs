@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
@@ -43,7 +43,7 @@ impl Children {
     fn reap(&self) {
         loop {
             let mut watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.handed.load(Ordering::Relaxed) {
+            if self.handed.load(Ordering::SeqCst) {
                 return;
             }
             let mut status = 0;
@@ -64,7 +64,7 @@ impl Children {
         start: impl FnOnce() -> std::io::Result<(i32, T)>,
     ) -> std::io::Result<(i32, T)> {
         let mut watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.handed.load(Ordering::Relaxed) {
+        if self.handed.load(Ordering::SeqCst) {
             return Err(std::io::Error::other(
                 "init's library has handed off and starts nothing more",
             ));
@@ -85,18 +85,20 @@ impl Children {
         self.changed.notify_waiters();
     }
 
-    pub fn hand_off(&self) {
-        let _watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
-        self.handed.store(true, Ordering::Relaxed);
-    }
-
-    pub fn ended(&self, pid: i32) -> Option<i32> {
-        self.watched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&pid)
-            .copied()
-            .flatten()
+    pub async fn hand_off(&self, until: tokio::time::Instant) -> Option<HashMap<i32, Option<i32>>> {
+        self.handed.store(true, Ordering::SeqCst);
+        loop {
+            match self.watched.try_lock() {
+                Ok(watched) => return Some(watched.clone()),
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    return Some(poisoned.into_inner().clone());
+                }
+                Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < until => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(TryLockError::WouldBlock) => return None,
+            }
+        }
     }
 
     pub async fn wait(&self, pid: i32) -> i32 {
