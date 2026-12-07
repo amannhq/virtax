@@ -447,14 +447,48 @@ impl Engine {
             escaped(name.as_str())
         ));
         tracing::warn!(layer = %name, why, "this worker's copy of a layer is set aside, and the layer is read from the pool");
-        fs::create_dir_all(&aside)
-            .and_then(|()| fs::rename(&held, &away))
-            .map_err(|source| EngineError::Io {
-                what: format!("setting aside {}", held.display()),
-                source,
-            })?;
-        super::room::deleted(&[away]);
-        Ok(())
+        match fs::create_dir_all(&aside).and_then(|()| fs::rename(&held, &away)) {
+            Ok(()) => {
+                super::room::deleted(&[away]);
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(layer = %name, %error, "this worker's copy of a layer cannot be set aside to be deleted; it is deleted where it is");
+                fs::remove_file(held.join("layer"))
+                    .or_else(|error| match error.kind() {
+                        std::io::ErrorKind::NotFound => Ok(()),
+                        _ => Err(error),
+                    })
+                    .and_then(|()| fs::remove_dir_all(&held))
+                    .map_err(|source| EngineError::Io {
+                        what: format!("deleting {}", held.display()),
+                        source,
+                    })
+            }
+        }
+    }
+
+    /// Refuses to make live layer `name` of `volume` here while a copy of it
+    /// is held aside: only an open whose last step failed leaves one while
+    /// the engine runs, and it is put back as the engine starts again, so
+    /// nothing may be made or written in its place before then.
+    pub(super) fn refuse_while_held(
+        &self,
+        volume: &VolumeName,
+        name: &LayerName,
+    ) -> Result<(), EngineError> {
+        let held = self
+            .shared
+            .layers_root
+            .join(HELD)
+            .join(escaped(name.as_str()));
+        if !held.exists() {
+            return Ok(());
+        }
+        tracing::error!(%volume, layer = %name, "this worker's copy of a live layer is held aside by an open that did not finish; the layer is not opened here until the storage server starts again");
+        Err(EngineError::Invalid(format!(
+            "this worker's copy of live layer {name} of volume {volume} is held aside by an open that did not finish; it is opened here again once the storage server has started again"
+        )))
     }
 
     /// Sets aside this worker's copy of `name` when it may not be read as the
@@ -853,6 +887,7 @@ impl Engine {
             short_of_left(volume, &layer, left)?;
             return Ok(layer);
         }
+        self.refuse_while_held(volume, name)?;
         let any = AnyLayer::Disk(name.clone());
         let found = self.shared.pools.find(&any, segments)?;
         if let Some(by) = found.map_writers.values().next() {

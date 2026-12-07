@@ -614,6 +614,104 @@ fn a_copy_a_crashed_open_held_aside_never_replaces_what_was_written_after_it() {
     );
 }
 
+/// A live layer let go by worker-0 and switched to worker-1, as left.
+fn switched_to_worker_1(place: &Place, model: &mut Model) {
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-0"));
+    let source = place.worker("worker-0");
+    let disk = source.warm(&volume).expect("warm");
+    scribble(model, &disk, 16, 200);
+    let released = source
+        .release(&volume, Duration::from_secs(30))
+        .expect("a release");
+    switched(place, "v-0", "worker-0", "worker-1");
+    left_at(place, "v-0", released.tail.end, released.tail.seq);
+    source.give_up_volume(&volume).expect("given up");
+    source.stop();
+}
+
+/// Writes to `disk` that reach the pool, then writes that stay on this
+/// worker's disk, as the pool has no free segment for them, and stops.
+fn written_and_stopped(place: &Place, model: &mut Model, engine: &Arc<Engine>, disk: &Disk) {
+    scribble(model, disk, 17, 50);
+    disk.flush().expect("a flush");
+    settle(engine);
+    place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .segments
+        .retain(|segment| segment.usage != Use::Free);
+    scribble(model, disk, 18, 300);
+    disk.flush().expect("a flush");
+    engine.stop();
+}
+
+#[test]
+fn a_live_layer_is_not_opened_while_a_copy_of_it_is_held_aside() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    switched_to_worker_1(&place, &mut model);
+    let engine = place.worker("worker-1");
+    let held = place.dir.path().join("worker-1/layers/%held/v-0");
+    std::fs::create_dir_all(&held).expect("a held copy's directory");
+    std::fs::write(held.join("layer"), b"torn").expect("a record");
+    std::fs::write(held.join("7"), pattern(7, 64 << 10)).expect("a segment file");
+    let kept = files_under(&held);
+    let (engine, disk) = match engine.warm(&volume) {
+        Ok(disk) => (engine, disk),
+        Err(_) => {
+            assert!(
+                files_under(&held) == kept,
+                "the held copy is kept while the layer is refused"
+            );
+            assert!(
+                !place.dir.path().join("worker-1/layers/v-0").exists(),
+                "nothing of the layer is made in its place"
+            );
+            engine.stop();
+            let started = place.worker("worker-1");
+            let disk = started
+                .warm(&volume)
+                .expect("warm once the engine started again and put the copy back");
+            (started, disk)
+        }
+    };
+    written_and_stopped(&place, &mut model, &engine, &disk);
+    let again = place.worker("worker-1");
+    model.check(&again.warm(&volume).expect("warm again after a restart"));
+}
+
+#[test]
+fn a_copy_that_cannot_be_set_aside_to_be_deleted_is_deleted_where_it_is() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    switched_to_worker_1(&place, &mut model);
+    let copy = place.dir.path().join("worker-1/layers/v-0");
+    std::fs::create_dir_all(&copy).expect("a copy's directory");
+    std::fs::write(copy.join("layer"), b"torn").expect("a record");
+    std::fs::write(copy.join("7"), pattern(7, 64 << 10)).expect("a segment file");
+    let engine = place.worker("worker-1");
+    let blocker = place.dir.path().join("worker-1/layers/%dropped");
+    std::fs::write(&blocker, b"").expect("a file where the dropped go");
+    let disk = engine
+        .warm(&volume)
+        .expect("warm, the copy deleted where it is");
+    assert!(
+        !place.dir.path().join("worker-1/layers/%held/v-0").exists(),
+        "no copy is left held aside"
+    );
+    std::fs::remove_file(&blocker).expect("the file gone");
+    written_and_stopped(&place, &mut model, &engine, &disk);
+    let again = place.worker("worker-1");
+    model.check(&again.warm(&volume).expect("warm again after a restart"));
+}
+
 #[test]
 fn a_live_layer_left_with_batches_the_pool_has_none_of_is_not_opened_fresh() {
     let place = Place::small();
