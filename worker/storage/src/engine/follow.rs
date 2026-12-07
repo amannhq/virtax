@@ -429,17 +429,25 @@ impl Engine {
             live.resume();
             tracing::info!(%volume, live = %live.name, "a released volume is taken back and goes on here");
         }
+        self.give_back_held_strays(volume);
         Ok(())
     }
 
     /// Gives up a released volume once another worker has it: nothing of its
     /// live layer is pushed or given back from here any more, as the places
     /// it holds are that worker's now.
+    /// A volume not warm here is given up already: that is told at once.
     pub fn give_up_volume(&self, volume: &VolumeName) -> Result<(), EngineError> {
         let opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
-        let disk = self
-            .disk(volume)
-            .ok_or_else(|| EngineError::NotWarm(volume.clone()))?;
+        let Some(disk) = self.disk(volume) else {
+            drop(opening);
+            tracing::info!(%volume, "a volume to be given up is not warm here: it is given up already");
+            self.forget_held_strays_of(volume);
+            self.shared
+                .tell(super::super::cluster::Told::Dropped(volume.clone()));
+            return Ok(());
+        };
+        self.forget_held_strays_of(volume);
         let chain = disk.chain();
         if let Some(live) = &chain.live
             && !live.is_released()
@@ -653,6 +661,7 @@ impl Engine {
                 failure: None,
                 dropped: false,
                 released: false,
+                held: false,
                 quiet: false,
             };
             let layer = Layer::new(live.clone(), store, replay.map, log);

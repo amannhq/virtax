@@ -39,6 +39,9 @@ pub struct Log {
     /// Let go for a switch: the log takes no write, the cleaner moves nothing
     /// and no checkpoint is begun, until it is resumed or given up.
     pub released: bool,
+    /// Taken over and held until its machine runs here: released, and the
+    /// push thread pushes nothing further either, until it is resumed.
+    pub held: bool,
     /// The push thread has nothing left to do and waits: no push, checkpoint
     /// or give-back of it is under way.
     pub quiet: bool,
@@ -999,13 +1002,21 @@ impl Layer {
     /// Holds a layer taken over as released: it takes no write, is not
     /// cleaned and gives nothing back until it is resumed.
     pub fn hold_released(&self) {
-        self.log().released = true;
+        {
+            let mut log = self.log();
+            log.released = true;
+            log.held = true;
+        }
         self.changed.notify_all();
     }
 
     /// Lets a released layer take writes again, clean and checkpoint.
     pub fn resume(&self) {
-        self.log().released = false;
+        {
+            let mut log = self.log();
+            log.released = false;
+            log.held = false;
+        }
         self.changed.notify_all();
     }
 
@@ -1015,6 +1026,12 @@ impl Layer {
 
     pub fn is_dropped(&self) -> bool {
         self.log().dropped
+    }
+
+    /// Whether the layer was taken over and is held until its machine runs
+    /// here.
+    pub fn is_held(&self) -> bool {
+        self.log().held
     }
 
     /// Waits at most `within` while the layer is released and not dropped:
@@ -1498,6 +1515,17 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
             loop {
                 if shared.is_stopped() {
                     return;
+                }
+                if log.held && !log.dropped {
+                    if !log.quiet {
+                        log.quiet = true;
+                        layer.changed.notify_all();
+                    }
+                    log = match layer.changed.wait_timeout(log, Duration::from_secs(1)) {
+                        Ok((log, _)) => log,
+                        Err(poisoned) => poisoned.into_inner().0,
+                    };
+                    continue;
                 }
                 if log.pushed.is_multiple_of(segment) {
                     log.pushed += BLOCK_U64;

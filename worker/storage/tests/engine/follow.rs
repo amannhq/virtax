@@ -1466,3 +1466,158 @@ fn how_long_writes_wait_once_a_held_volume_is_resumed() {
         );
     }
 }
+
+/// Giving up a volume that is not warm here (this storage server lost it, or
+/// gave it up already) tells it dropped at once: whoever ordered it hears an
+/// answer, and nothing is opened.
+#[test]
+fn a_volume_given_up_that_is_not_warm_here_is_told_dropped() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    place
+        .record
+        .put("v", SIZE, &[], Some("v-0"), Some("worker-1"));
+    let engine = place.worker("worker-1");
+    let told = place.record.told().len();
+    engine.give_up_volume(&volume).expect("given up");
+    assert!(engine.disk(&volume).is_none(), "nothing is opened");
+    assert!(place.record.told()[told..].contains(&Told::Dropped(volume.clone())));
+}
+
+/// A layer taken over held, whose machine then runs here (resumed) without
+/// writing, is frozen and sealed when its volume is dropped, as any layer this
+/// worker had: a third worker opens the frozen layer whole.
+#[test]
+fn a_volume_resumed_here_and_dropped_unwritten_is_frozen_and_sealed() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+    destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    destination
+        .resume(&volume)
+        .expect("resumed: its machine runs here");
+    source.give_up_volume(&volume).expect("given up");
+    let told = place.record.told().len();
+    destination.drop_volume(&volume).expect("dropped");
+    let fresh = place.record.told()[told..]
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen {
+                volume: frozen,
+                live,
+            } if *frozen == volume => Some(live.clone()),
+            _ => None,
+        })
+        .expect("its live layer is frozen");
+    assert!(
+        place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
+        "and sealed whole"
+    );
+    destination.stop();
+    source.stop();
+    place
+        .record
+        .put("v", SIZE, &["v-0"], Some(fresh.as_str()), Some("worker-2"));
+    model.check(
+        &place
+            .worker("worker-2")
+            .warm(&volume)
+            .expect("warm on a third worker"),
+    );
+}
+
+/// A held open of a local copy that has batches the pool has not yet keeps
+/// them here until it is resumed: nothing of it is pushed further while held.
+#[test]
+fn a_held_open_pushes_nothing_further_until_it_is_resumed() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    switched_to_worker_1(&place, &mut model);
+    let engine = place.worker("worker-1");
+    let disk = engine.warm(&volume).expect("warm");
+    written_and_stopped(&place, &mut model, &engine, &disk);
+    place.record.free("pool-a", 0, 512 * MIB, place.segment);
+    let again = place.worker("worker-1");
+    let held = again.warm_until_resumed(&volume).expect("a held open");
+    assert!(held.held());
+    let before = stats(&again, "v-0");
+    assert!(
+        before.pushed < before.end,
+        "batches the pool has not: {before:?}"
+    );
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        stats(&again, "v-0").pushed,
+        before.pushed,
+        "nothing pushed while held"
+    );
+    again.resume(&volume).expect("resumed");
+    settle(&again);
+    let after = stats(&again, "v-0");
+    assert!(after.pushed >= before.end, "pushed once resumed: {after:?}");
+    model.check(&held);
+}
+
+/// A write waiting on a held layer ends at once when the layer is marked
+/// given up, before the volume is let go.
+#[test]
+fn a_write_waiting_on_a_held_layer_ends_when_it_is_given_up() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+    let taken = destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    let (done, written) = std::sync::mpsc::channel();
+    let writing = {
+        let taken = Arc::clone(&taken);
+        thread::spawn(move || {
+            let _ = done.send(taken.write(0, &pattern(79, 4096)).is_err());
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    let ended = Instant::now();
+    taken.end_waiting();
+    assert_eq!(
+        written.recv_timeout(Duration::from_secs(1)),
+        Ok(true),
+        "the waiting write fails at once"
+    );
+    assert!(ended.elapsed() < Duration::from_secs(1));
+    writing.join().expect("the writer");
+    destination.give_up_volume(&volume).expect("given up");
+    destination.stop();
+    source.stop();
+}
+
+/// The places granted to a held layer that hold no header of it are not
+/// given back while it is held, since the worker it came from may still
+/// write them; once resumed here they are.
+#[test]
+fn strays_of_a_held_layer_are_given_back_only_once_it_is_resumed() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    switched_to_worker_1(&place, &mut model);
+    let stray = held_stray(&place, "worker-1", "v-0");
+    let engine = place.worker("worker-1");
+    let since = place.record.told().len();
+    let disk = engine.warm_until_resumed(&volume).expect("a held open");
+    assert!(disk.held());
+    let given_back = |since: usize| {
+        place.record.told()[since..].contains(&Told::GivenBack {
+            layer: AnyLayer::Disk(LayerName::from("v-0")),
+            segments: vec![stray.clone()],
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    assert!(!given_back(since), "not given back while held");
+    engine.resume(&volume).expect("resumed");
+    assert!(given_back(since), "given back once resumed");
+    model.check(&disk);
+}

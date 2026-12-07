@@ -1726,3 +1726,38 @@ async fn how_long_a_held_volume_takes_to_resume() {
     }
     server.stop().await;
 }
+
+/// A volume warm here already and writable, warmed again for a machine on its
+/// way here that has not run here, while no vmm serves it, is held in place:
+/// told held, as a volume opened held is.
+#[tokio::test]
+async fn a_writable_volume_warmed_again_until_resumed_is_held_in_place() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-h".to_owned(),
+        until_resumed: false,
+    }));
+    worker.answer_volume("disk-h", 1 << 20).await;
+    loop {
+        if let told::Told::Warm(warm) = worker.told().await
+            && warm.volume == "disk-h"
+        {
+            assert!(!warm.held, "a plain warm takes writes");
+            break;
+        }
+    }
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-h".to_owned(),
+        until_resumed: true,
+    }));
+    loop {
+        if let told::Told::Warm(warm) = worker.told().await
+            && warm.volume == "disk-h"
+        {
+            assert!(warm.held, "warmed again until resumed, it is held in place");
+            break;
+        }
+    }
+    server.stop().await;
+}

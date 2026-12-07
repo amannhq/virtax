@@ -373,16 +373,18 @@ impl HeldRegion {
 /// None for one given up so already and not warm here since: ordering it let
 /// go again could open it here from the pool, and freeze it.
 fn letting_go(link: &crate::link::Link, volume: &VolumeName) -> Option<Order> {
-    let (held, given_up) = link
-        .heard
-        .read(|heard| (heard.held.contains(volume), heard.given_up.contains(volume)));
+    let (held, given_up) = link.heard.read(|heard| {
+        (
+            heard.held.contains(volume),
+            heard.given_up.contains(volume) || heard.giving_up.contains(volume),
+        )
+    });
     match (held, given_up) {
-        (true, _) => {
+        (_, true) => None,
+        (true, false) => {
             tracing::info!(%volume, "a disk taken over for a machine that did not run here is given up as it was taken");
-            link.heard.gave_up_held(volume);
             Some(Order::GiveUp(volume.clone()))
         }
-        (false, true) => None,
         (false, false) => Some(Order::Drop(volume.clone())),
     }
 }

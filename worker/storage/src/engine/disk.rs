@@ -189,13 +189,29 @@ impl Disk {
         }
     }
 
-    /// Whether the live layer takes no write here: let go for a switch, or
-    /// held since it was taken over.
+    /// Whether the live layer was taken over and is held until its machine
+    /// runs here (not one let go for a switch).
     pub fn held(&self) -> bool {
         self.chain()
             .live
             .as_ref()
-            .is_some_and(|live| live.is_released())
+            .is_some_and(|live| live.is_held())
+    }
+
+    /// Holds a live layer that takes writes as one taken over, until it is
+    /// resumed: for a volume warm here already when its machine comes.
+    pub fn hold(&self) {
+        if let Some(live) = &self.chain().live {
+            live.hold_released();
+        }
+    }
+
+    /// Marks a released live layer given up, so that a write waiting on it
+    /// ends at once.
+    pub fn end_waiting(&self) {
+        if let Some(live) = self.chain().live.as_ref().filter(|live| live.is_released()) {
+            live.dropped();
+        }
     }
 
     pub(super) fn chain(&self) -> Arc<Chain> {

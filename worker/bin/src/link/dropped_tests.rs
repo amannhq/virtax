@@ -103,3 +103,73 @@ async fn a_warm_that_names_its_live_layer_wins_over_an_older_freeze() {
         "a warm from a storage server that does not say forgets what one said"
     );
 }
+
+/// A volume ordered given up is taken as given up only once the storage
+/// server says it is dropped; a GiveUp it refuses leaves it to be let go
+/// again, as it was.
+#[tokio::test]
+async fn a_volume_is_given_up_only_once_the_storage_server_says_so() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 << 20, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let link = Link::open(directory.path().join("nobody.sock"), cluster.clone());
+    let told =
+        |told: wire::told::Told| wire::talk_answer::Said::Told(wire::Told { told: Some(told) });
+    let volume = VolumeName::from("dsk_a");
+    let state = |link: &Link| {
+        link.heard.read(|heard| {
+            (
+                heard.giving_up.contains(&volume),
+                heard.given_up.contains(&volume),
+            )
+        })
+    };
+    link.order(Order::GiveUp(volume.clone()));
+    assert_eq!(state(&link), (true, false), "ordered, not answered");
+    hear(
+        cluster.as_ref(),
+        &link.heard,
+        told(wire::told::Told::Failed(wire::TellFailed {
+            order: Some(wire::Ordered {
+                order: Some(wire::ordered::Order::GiveUp(wire::OrderGiveUp {
+                    volume: "dsk_a".into(),
+                })),
+                trace: None,
+            }),
+            why: "volume dsk_a is not released".into(),
+        })),
+    )
+    .await;
+    assert_eq!(state(&link), (false, false), "refused: not given up");
+    link.order(Order::GiveUp(volume.clone()));
+    hear(
+        cluster.as_ref(),
+        &link.heard,
+        told(wire::told::Told::Dropped(wire::TellDropped {
+            volume: "dsk_a".into(),
+        })),
+    )
+    .await;
+    assert_eq!(state(&link), (false, true), "given up once it says dropped");
+    hear(
+        cluster.as_ref(),
+        &link.heard,
+        told(wire::told::Told::Warm(wire::TellWarm {
+            volume: "dsk_a".into(),
+            live: "dsk_a.1".into(),
+            held: false,
+        })),
+    )
+    .await;
+    assert_eq!(
+        state(&link),
+        (false, false),
+        "warm again, it may be let go again"
+    );
+}

@@ -303,8 +303,11 @@ pub struct Heard {
     /// The volumes taken over here that the storage server holds released
     /// until they are resumed: their live layers take no write yet.
     pub held: BTreeSet<VolumeName>,
-    /// The volumes given up as they were taken over, not warm here since.
+    /// The volumes given up as they were taken over, not warm here since:
+    /// the storage server said so.
     pub given_up: BTreeSet<VolumeName>,
+    /// The volumes ordered given up whose answer has not come.
+    pub giving_up: BTreeSet<VolumeName>,
     /// How far each volume open on another worker is followed here.
     pub followed: BTreeMap<VolumeName, crate::state::Followed>,
     /// How far each disk layer of this worker is in the pool, and the end of
@@ -461,13 +464,6 @@ impl Hearing {
         answered
     }
 
-    /// `volume`, taken over and held, is given up as it was taken.
-    pub fn gave_up_held(&self, volume: &VolumeName) {
-        self.change(|heard| {
-            heard.given_up.insert(volume.clone());
-        });
-    }
-
     pub fn disk(&self) -> Option<Disk> {
         *self
             .disk
@@ -592,11 +588,15 @@ impl Link {
             | Order::Release(volume)
             | Order::GiveUp(volume)
             | Order::TakeOver { volume, .. } => {
+                let giving_up = matches!(order, Order::GiveUp(_));
                 self.heard.change(|heard| {
                     heard.warm.remove(volume);
                     heard.dropped.remove(volume);
                     heard.released.remove(volume);
                     heard.resumed.remove(volume);
+                    if giving_up {
+                        heard.giving_up.insert(volume.clone());
+                    }
                 });
             }
             Order::Resume(volume) => self.heard.change(|heard| {
@@ -658,6 +658,7 @@ async fn talk<C: Cluster>(
         };
         tracing::info!(again = connected_before, at = %at.display(), "talking with the storage server");
         connected_before = true;
+        heard.change(|heard| heard.held.clear());
         heard.heard_from();
         let lost: Vec<_> = heard
             .still_unanswered(&in_flight)
@@ -773,7 +774,12 @@ async fn hear<C: Cluster>(
                         "the storage server says an order failed"
                     );
                     let answered = order.clone();
-                    heard.change(|heard| heard.failed.push((order, failed.why)));
+                    heard.change(|heard| {
+                        if let Order::GiveUp(volume) = &order {
+                            heard.giving_up.remove(volume);
+                        }
+                        heard.failed.push((order, failed.why));
+                    });
                     heard.answered(|waiting| waiting.same(&answered));
                 }
                 _ if unknown => {
@@ -823,6 +829,7 @@ async fn hear<C: Cluster>(
                             false => heard.held.remove(&volume),
                         };
                         heard.given_up.remove(&volume);
+                        heard.giving_up.remove(&volume);
                         match warm.live.is_empty() {
                             true => {
                                 heard.lives.remove(&volume);
@@ -847,6 +854,9 @@ async fn hear<C: Cluster>(
                         heard.frozen.remove(&volume);
                         heard.lives.remove(&volume);
                         heard.held.remove(&volume);
+                        if heard.giving_up.remove(&volume) {
+                            heard.given_up.insert(volume.clone());
+                        }
                         heard.dropped.insert(volume);
                     });
                     cluster.register(Change::Dropped {
@@ -994,6 +1004,8 @@ async fn hear<C: Cluster>(
                         let volume = VolumeName::from(resumed.volume);
                         heard.released.remove(&volume);
                         heard.held.remove(&volume);
+                        heard.given_up.remove(&volume);
+                        heard.giving_up.remove(&volume);
                         heard.resumed.insert(volume);
                     });
                 }

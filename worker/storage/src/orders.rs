@@ -393,6 +393,17 @@ impl Orders {
                     true => self.engine.warm_until_resumed(volume)?,
                     false => self.engine.warm(volume)?,
                 };
+                if *until_resumed && !disk.held() {
+                    match self.blocks.rings(volume) {
+                        0 => disk.hold(),
+                        rings => {
+                            return Err(Failed::Serving {
+                                volume: volume.clone(),
+                                rings,
+                            });
+                        }
+                    }
+                }
                 self.link.tell(Told::Warm {
                     volume: volume.clone(),
                     live: self.engine.live_of(volume),
@@ -440,6 +451,9 @@ impl Orders {
                 self.link.tell(Told::Resumed(volume.clone()));
             }
             Job::GiveUp(volume) => {
+                if let Some(disk) = self.engine.disk(volume) {
+                    disk.end_waiting();
+                }
                 self.blocks.let_go(volume);
                 self.engine.give_up_volume(volume)?;
             }
