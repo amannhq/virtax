@@ -64,6 +64,11 @@ impl Children {
         start: impl FnOnce() -> std::io::Result<(i32, T)>,
     ) -> std::io::Result<(i32, T)> {
         let mut watched = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.handed.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other(
+                "init's library has handed off and starts nothing more",
+            ));
+        }
         let (pid, started) = start()?;
         watched.insert(pid, None);
         Ok((pid, started))

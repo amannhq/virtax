@@ -446,6 +446,64 @@ fn a_guest_service_never_ends() {
     drop(input);
 }
 
+fn a_stranger_is_a_child_of_init() {
+    #[expect(
+        clippy::zombie_processes,
+        reason = "the machine's own reaper waits for it"
+    )]
+    let stray = Command::new("/bin/sleep")
+        .arg("1000")
+        .spawn()
+        .expect("sleep runs");
+    let _sleeper = Sleeper(i32::try_from(stray.id()).expect("a pid"));
+    runtime().block_on(async {
+        for policy in [WhenItEnds::Restart, WhenItEnds::Stop] {
+            let machine = handed_by_an_older_library(policy).await;
+            tokio::time::sleep(AGAIN * 2).await;
+            let state = machine.state();
+            assert_eq!(
+                (state.runs, state.stopping),
+                (1, false),
+                "under {policy:?} the machine is left as it is"
+            );
+            drop(state);
+            assert!(
+                machine
+                    .log
+                    .read(None)
+                    .0
+                    .iter()
+                    .any(|said| said.line.contains("init has children it was not told of")),
+                "the machine's log says why"
+            );
+        }
+    });
+}
+
+fn the_machine_stays_busy() {
+    runtime().block_on(async {
+        let machine = Machine::resume(restarted_as_nobody());
+        let held = Arc::clone(&machine);
+        let (taken, serial_taken) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _serial = held.serial.lock().await;
+            let _ = taken.send(());
+            std::future::pending::<()>().await;
+        });
+        serial_taken.await.expect("the lock is taken");
+        let started = Instant::now();
+        let handoff = within("the hand-off", machine.hand_off()).await;
+        assert!(started.elapsed() >= HANDING);
+        assert!(started.elapsed() < HANDING + Duration::from_secs(1));
+        assert!(handoff.begun.is_some());
+        assert!(machine.state().handed);
+        assert!(
+            machine.children.spawn(|| Ok((0, ()))).is_err(),
+            "nothing is started once the library has handed off"
+        );
+    });
+}
+
 macro_rules! alone {
     ($test:ident, $inside:ident, $scenario:ident) => {
         #[test]
@@ -516,4 +574,14 @@ alone!(
     stop_says_the_machine_did_not_stop_whole_when_a_guest_service_does_not_end_after_sigkill,
     inside_a_guest_service_never_ends,
     a_guest_service_never_ends
+);
+alone!(
+    a_lost_end_is_not_acted_on_while_init_has_a_child_it_was_not_told_of,
+    inside_a_stranger_is_a_child_of_init,
+    a_stranger_is_a_child_of_init
+);
+alone!(
+    the_hand_off_does_not_wait_for_a_busy_machine_for_ever,
+    inside_the_machine_stays_busy,
+    the_machine_stays_busy
 );

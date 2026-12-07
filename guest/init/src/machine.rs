@@ -34,6 +34,7 @@ use crate::users::{self, User};
 
 const AGAIN: Duration = Duration::from_secs(1);
 const FIT: Duration = Duration::from_secs(2);
+const HANDING: Duration = Duration::from_secs(2);
 
 struct Running {
     pid: i32,
@@ -129,6 +130,27 @@ fn policy(state: &State) -> WhenItEnds {
         .and_then(|begun| begun.run.as_ref())
         .and_then(|run| WhenItEnds::try_from(run.when_it_ends).ok())
         .unwrap_or(WhenItEnds::Stop)
+}
+
+fn strangers(known: &[i32]) -> Vec<i32> {
+    let parent = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| !known.contains(pid))
+        .filter(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let (_, after) = stat.rsplit_once(')')?;
+                    after.split_whitespace().nth(1)?.parse::<i32>().ok()
+                })
+                == Some(parent)
+        })
+        .collect()
 }
 
 fn internal(why: impl std::fmt::Display) -> Status {
@@ -348,7 +370,13 @@ impl Machine {
                     answering.ended(Ending::of(status)).await;
                 });
             }
-            (None, None) => machine.ended_unsaid(),
+            (None, None) => machine.ended_unsaid(
+                &handoff
+                    .services
+                    .iter()
+                    .filter_map(|service| service.pid)
+                    .collect::<Vec<_>>(),
+            ),
         }
         machine
     }
@@ -362,7 +390,16 @@ impl Machine {
     }
 
     pub async fn hand_off(&self) -> Handoff {
-        let _serial = self.serial.lock().await;
+        let _serial = match tokio::time::timeout(HANDING, self.serial.lock()).await {
+            Ok(serial) => Some(serial),
+            Err(_) => {
+                tracing::warn!(
+                    "the machine stayed busy for {}s; init hands off without waiting for it",
+                    HANDING.as_secs()
+                );
+                None
+            }
+        };
         self.children.hand_off();
         let mut state = self.state();
         state.handed = true;
@@ -683,12 +720,23 @@ impl Machine {
         })
     }
 
-    fn ended_unsaid(self: &Arc<Self>) {
+    fn ended_unsaid(self: &Arc<Self>, known: &[i32]) {
         let policy = {
             let state = self.state();
             (state.begun.is_some() && !state.stopping && state.runs > 0).then(|| policy(&state))
         };
+        let strangers = match policy {
+            Some(WhenItEnds::Restart | WhenItEnds::Stop) => strangers(known),
+            _ => Vec::new(),
+        };
         match policy {
+            Some(WhenItEnds::Restart | WhenItEnds::Stop) if !strangers.is_empty() => {
+                let said = format!(
+                    "the previous library handed over a command that had ended without saying how, and init has children it was not told of (pids {strangers:?}): the command may still be starting, so it is neither started again nor is the machine stopped"
+                );
+                tracing::warn!("{said}");
+                self.log.write(Stream::Errors, said.as_bytes());
+            }
             Some(policy @ (WhenItEnds::Restart | WhenItEnds::Stop)) => {
                 tracing::info!(
                     ?policy,
