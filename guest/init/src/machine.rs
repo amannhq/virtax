@@ -574,6 +574,13 @@ impl Machine {
         })
     }
 
+    fn cannot_start(self: &Arc<Self>) {
+        let machine = Arc::clone(self);
+        tokio::spawn(async move {
+            machine.ended(Ending::Code(127)).await;
+        });
+    }
+
     async fn run(self: &Arc<Self>) {
         let Some(begun) = self.state().begun.clone() else {
             return;
@@ -593,7 +600,7 @@ impl Machine {
                     Stream::Errors,
                     format!("cannot run the command: {error}").as_bytes(),
                 );
-                Box::pin(self.ended(Ending::Code(127))).await;
+                self.cannot_start();
             }
             Err(error) => tracing::error!(%error, "cannot start the command"),
         }
@@ -847,6 +854,9 @@ impl Init for Service {
         Ok(Response::new(self.0.stop(request.get_ref().grace).await))
     }
 }
+
+#[cfg(test)]
+mod ending;
 
 #[cfg(test)]
 mod writing {
