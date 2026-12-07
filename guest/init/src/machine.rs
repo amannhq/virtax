@@ -366,8 +366,13 @@ impl Machine {
             ends: watch::channel(0).0,
             waiting: Waiting::new(),
         });
-        if let Some(begun) = machine.state().begun.as_ref() {
-            machine.services.resume(&handoff.services, &begun.machine);
+        let begun = machine
+            .state()
+            .begun
+            .as_ref()
+            .map(|begun| begun.machine.clone());
+        if let Some(name) = begun {
+            machine.services.resume(&handoff.services, &name);
         }
         match (command, handoff.unanswered) {
             (Some(running), _) => machine.watch(running, Ran::Before),

@@ -234,7 +234,8 @@ impl Repository {
             if current.borrow_and_update().at >= at {
                 return Ok(());
             }
-            if let Some(why) = held.borrow_and_update().clone() {
+            let why = held.borrow_and_update().clone();
+            if let Some(why) = why {
                 return Err(Held(why));
             }
             tokio::select! {

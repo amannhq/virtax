@@ -1046,7 +1046,8 @@ impl Worker {
 
     async fn give_up_machine(&self, id: &MachineId) -> anyhow::Result<Lines> {
         let mut lines = Vec::new();
-        if let Some(held) = self.local.lock().await.remove(id) {
+        let given = self.local.lock().await.remove(id);
+        if let Some(held) = given {
             let stopped = held
                 .vmm
                 .orders

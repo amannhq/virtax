@@ -138,7 +138,8 @@ impl Link {
                 deadline: Instant::now() + self.timeout,
             });
         }
-        if let Err(e) = lock(&self.writer).write_all(&capsule) {
+        let written = lock(&self.writer).write_all(&capsule);
+        if let Err(e) = written {
             self.kill(Fault::from(e));
         }
         Ok(())

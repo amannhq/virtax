@@ -68,12 +68,12 @@ impl PageSink for In {
     }
 
     fn finish(&self) -> io::Result<()> {
-        match self
+        let taken = self
             .layer
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
+            .take();
+        match taken {
             Some(layer) => layer.finish(),
             None => Err(io::Error::other("the layer of memory is finished already")),
         }

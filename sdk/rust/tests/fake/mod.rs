@@ -61,10 +61,12 @@ impl State {
 
     fn asked(&self, method: &str, request: &impl Message) -> Result<(), Status> {
         lock(&self.calls).push((method.to_owned(), request.encode_to_vec()));
-        if let Some(status) = lock(&self.failures).remove(method) {
+        let failure = lock(&self.failures).remove(method);
+        if let Some(status) = failure {
             return Err(status);
         }
-        match lock(&self.always).get(method) {
+        let always = lock(&self.always).get(method).copied();
+        match always {
             Some(status) => Err(status()),
             None => Ok(()),
         }

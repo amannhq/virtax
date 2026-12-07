@@ -147,7 +147,8 @@ impl Memory for Memories {
     }
 
     fn map(&self, region: &RegionName, _: &str, _: u64) -> anyhow::Result<()> {
-        match self.kept.lock().unwrap().regions.contains_key(region) {
+        let known = self.kept.lock().unwrap().regions.contains_key(region);
+        match known {
             true => Ok(()),
             false => bail!("no such region {region}"),
         }
@@ -228,7 +229,8 @@ impl Memory for Memories {
     }
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
-        Ok(match self.kept.lock().unwrap().regions.remove(region) {
+        let removed = self.kept.lock().unwrap().regions.remove(region);
+        Ok(match removed {
             Some(_) => Outcome::Done,
             None => Outcome::Missing,
         })
