@@ -537,3 +537,35 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         "only {renamed} states had a stuck image's volumes renamed"
     );
 }
+
+/// Whether a collection changed the state, as it says, and the state it
+/// was given and left.
+fn said_and_did(start: &proto::State) -> (bool, proto::State) {
+    let mut state = start.clone();
+    let said = collect(&mut state);
+    let differs = state != *start;
+    assert_eq!(
+        said == Collected::Something,
+        differs,
+        "it says it changed the state exactly when it did: {start:?}\nafter {state:?}"
+    );
+    (differs, state)
+}
+
+#[test]
+fn the_collection_says_it_changed_something_exactly_when_it_did() {
+    let mut dice = Dice(13);
+    let (mut changed, mut unchanged) = (0, 0);
+    for _ in 0..40_000 {
+        let (differs, collected) = said_and_did(&state(&mut dice));
+        let (again, _) = said_and_did(&collected);
+        for differs in [differs, again] {
+            changed += usize::from(differs);
+            unchanged += usize::from(!differs);
+        }
+    }
+    assert!(
+        changed > 1_000 && unchanged > 1_000,
+        "{changed} collections changed the state, {unchanged} did not"
+    );
+}

@@ -186,12 +186,12 @@ pub struct Machine {
     spares: Vec<(u64, Arc<State>)>,
     /// The batches applied after the oldest spare, each with the position it
     /// ended at, oldest first.
-    batches: std::collections::VecDeque<(u64, Vec<Change>)>,
+    batches: std::collections::VecDeque<(u64, Vec<(Change, apply::Collected)>)>,
     /// The changes applied since readers were last handed the state, the
     /// batch [`Machine::hand_over`] hands over next: kept across an apply
     /// that ended on an error, so that no change applied is ever left out of
     /// the batches a spare is brought up by.
-    unpublished: Vec<Change>,
+    unpublished: Vec<(Change, apply::Collected)>,
     /// How large the state was encoded when it was last kept, for
     /// [`compares`].
     kept_bytes: usize,
@@ -277,17 +277,27 @@ fn applied_one(
     told: &crate::told::Told,
     entry: EntryOf<Types>,
 ) -> io::Result<(Option<apply::Outcome>, Option<Agreed>)> {
+    applied_one_noting(kept, told, entry).map(|(outcome, agreed, _)| (outcome, agreed))
+}
+
+/// Applies one entry as [`applied_one`] does, and says whether the
+/// collection that ended its change changed anything.
+fn applied_one_noting(
+    kept: &mut Kept,
+    told: &crate::told::Told,
+    entry: EntryOf<Types>,
+) -> io::Result<(Option<apply::Outcome>, Option<Agreed>, apply::Collected)> {
     let at = entry.log_id.index;
     let applied = match entry.payload {
-        EntryPayload::Blank => (None, None),
+        EntryPayload::Blank => (None, None, apply::Collected::Nothing),
         EntryPayload::Membership(membership) => {
             kept.membership = StoredMembershipOf::<Types>::new(Some(entry.log_id), membership);
-            (None, None)
+            (None, None, apply::Collected::Nothing)
         }
         EntryPayload::Normal(proposal) => {
             let change = Change::decode(proposal.change.as_slice()).map_err(io)?;
             let repeats = crate::told::repeats(&kept.state, &change);
-            let outcome = apply::apply(&mut kept.state, change.clone());
+            let (outcome, collected) = apply::apply_noting(&mut kept.state, change.clone());
             (
                 Some(told.answered(&change, &repeats, outcome)),
                 Some(Agreed {
@@ -295,6 +305,7 @@ fn applied_one(
                     at: Position(at),
                     trace: proposal.trace.map(Into::into),
                 }),
+                collected,
             )
         }
     };
@@ -642,11 +653,14 @@ impl Machine {
 
     /// Makes the state as applied again, as [`Machine::hand_over`] says. A
     /// spare is brought up to date by applying the batches it lacks again,
-    /// with [`apply::apply`] alone and without a word. That function changes
-    /// nothing but the state it is handed (the record of told reports, the
-    /// agreed changes sent to watchers and the answers are made once, by the
-    /// first apply), and depends on nothing but the change, the state and the
-    /// rules, so the spare ends where the state did. One that does not,
+    /// with [`apply::apply_again`] alone and without a word, which runs a
+    /// change's collection only where it changed something the first time.
+    /// That function changes nothing but the state it is handed (the record
+    /// of told reports, the agreed changes sent to watchers and the answers
+    /// are made once, by the first apply), and depends on nothing but the
+    /// change, the state and the rules, so the spare ends where the state
+    /// did; a batch's notes go with it, and a snapshot installed drops both
+    /// with the spares. One that does not end there,
     /// compared as [`compares`] says, is an error and a counter, and is thrown
     /// away for a copy of what readers have, after which this node copies the
     /// state whole until it is started again; a spare is never handed to readers before it is
@@ -674,15 +688,15 @@ impl Machine {
             self.copy(&current);
             return;
         };
-        let lacking: Vec<Change> = self
+        let lacking: Vec<(Change, apply::Collected)> = self
             .batches
             .iter()
             .filter(|(ended, _)| *ended > from)
             .flat_map(|(_, batch)| batch.iter().cloned())
             .collect();
         tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::new(), || {
-            for change in lacking {
-                apply::apply(&mut state, change);
+            for (change, collected) in lacking {
+                apply::apply_again(&mut state, change, collected);
             }
         });
         self.brought_up += 1;
@@ -797,9 +811,10 @@ impl RaftStateMachine<Types> for Machine {
                 }
                 continue;
             }
-            let (outcome, told) = applied_one(&mut self.kept, &self.shared.told, entry)?;
+            let (outcome, told, collected) =
+                applied_one_noting(&mut self.kept, &self.shared.told, entry)?;
             if let Some(told) = &told {
-                self.unpublished.push(told.change.clone());
+                self.unpublished.push((told.change.clone(), collected));
             }
             agreed.extend(told);
             self.since_kept += 1;
