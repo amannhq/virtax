@@ -99,6 +99,13 @@ impl Service for Api {
 
     async fn copy(&self, request: Request<CopyRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
+        let state = self.state();
+        if let Some(not_let_go) = virtax_cluster::apply::not_let_go(&state, &request.disk) {
+            return Err(failure::refused(&not_let_go));
+        }
+        if let Some(not_whole) = virtax_cluster::apply::not_whole(&state, &request.disk) {
+            return Err(failure::refused(&not_whole));
+        }
         self.propose(Change::CopyDisk(CopyDisk {
             id: new_id(Kind::Disk),
             made: Some(now()),

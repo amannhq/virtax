@@ -679,6 +679,16 @@ pub enum Conflict {
         /// The worker that still has it open.
         worker: NodeName,
     },
+    /// The disk was let go by a move that did not finish, and its newest
+    /// writes were never made whole in the pool: start its machine and stop it
+    /// once, then ask again.
+    DiskNotWhole {
+        /// The disk.
+        disk: DiskId,
+        /// The one worker that can still make the disk whole, when only one
+        /// can: its machine has to run there for it.
+        worker: Option<NodeName>,
+    },
     /// It is still being made: wait with `ready()` on it, then ask again.
     NotReady {
         /// The disk or the point that is not ready yet.
@@ -834,6 +844,9 @@ impl Conflict {
             }
             Self::DiskHeld { .. } => "a point still has the disk",
             Self::DiskNotLetGo { .. } => "another worker has not let the disk go yet",
+            Self::DiskNotWhole { .. } => {
+                "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool"
+            }
             Self::NotReady { .. } => "it is still being made",
             Self::NeverReady { .. } => "the disk could not be made, and never becomes ready",
             Self::PointFailed { .. } => "the point could not be kept, and never becomes ready",
@@ -885,6 +898,13 @@ impl fmt::Display for Conflict {
             Self::DiskNotLetGo { disk, worker } => Said::new(self.reason())
                 .field("disk", disk)
                 .field("worker", worker),
+            Self::DiskNotWhole { disk, worker } => {
+                let said = Said::new(self.reason()).field("disk", disk);
+                match worker {
+                    Some(worker) => said.field("worker", worker),
+                    None => said,
+                }
+            }
             Self::NotReady { what } => match what {
                 Unready::Disk(disk) => Said::new(self.reason()).field("disk", disk),
                 Unready::Point(point) => Said::new(self.reason()).field("point", point),
@@ -1363,6 +1383,13 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             Error::Conflict(Conflict::DiskNotLetGo {
                 disk: it.disk.into(),
                 worker: it.worker.into(),
+            })
+        }
+        "virtax.machine.DiskNotWhole" => {
+            let it: model::DiskNotWhole = decoded(bytes)?;
+            Error::Conflict(Conflict::DiskNotWhole {
+                disk: it.disk.into(),
+                worker: it.worker.map(Into::into),
             })
         }
         "virtax.machine.NotReady" => {

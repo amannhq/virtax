@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -159,6 +159,7 @@ failures! {
     model::DiskFrozen => "virtax.machine.DiskFrozen", Conflict, "a frozen disk can be copied, and no machine can have it as a block";
     model::DiskHeld => "virtax.machine.DiskHeld", Conflict, "a point still has the disk";
     model::DiskNotLetGo => "virtax.machine.DiskNotLetGo", Conflict, "another worker has not let the disk go yet";
+    model::DiskNotWhole => "virtax.machine.DiskNotWhole", Conflict, "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool";
     model::NotReady => "virtax.machine.NotReady", Conflict, "it is still being made";
     model::NeverReady => "virtax.machine.NeverReady", Conflict, "the disk could not be made, and never becomes ready";
     model::NameTwice => "virtax.machine.NameTwice", Invalid, "two devices of a machine have the same name";
@@ -1291,6 +1292,120 @@ fn let_go(state: &proto::State, disk: &str) -> Result<(), Refusal> {
         .into()),
         _ => Ok(()),
     }
+}
+
+/// Whether `disk` holds a layer that was let go without being made whole:
+/// some place of a layer of its chain is held by a worker that neither has
+/// open nor holds any volume whose chain has that layer. A worker that writes
+/// a layer holds its places until it seals them; one that let its volume go
+/// as it was (a move agreed whose machine never ran where it went), or that
+/// froze a layer and stopped before its whole was agreed, leaves them held,
+/// and no other worker seals them. Marking such a disk for a copy or a point
+/// would share a layer readable nowhere. A live layer is made whole by a
+/// start and a stop; a frozen one only where its places are held.
+pub fn not_whole(state: &proto::State, disk: &str) -> Option<model::DiskNotWhole> {
+    let volume = volume_at(state, disk).map(|at| &state.volumes[at])?;
+    let mut broken = false;
+    let mut finishers: BTreeSet<&str> = BTreeSet::new();
+    for layer in &volume.chain {
+        let name = disk_layer(&layer.layer);
+        let writers: HashSet<&str> = state
+            .volumes
+            .iter()
+            .filter(|other| other.chain.iter().any(|known| known.layer == layer.layer))
+            .flat_map(|other| [other.open.as_deref(), other.held.as_deref()])
+            .flatten()
+            .collect();
+        let holders: BTreeSet<&str> = state
+            .segments
+            .iter()
+            .filter_map(|segment| match &segment.r#use {
+                Some(proto::segment::Use::Held(held))
+                    if held.layer.as_ref() == Some(&name)
+                        && !writers.contains(held.by.as_str()) =>
+                {
+                    Some(held.by.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        if holders.is_empty() {
+            continue;
+        }
+        broken = true;
+        if layer.is() == Is::Frozen {
+            finishers.extend(holders);
+        }
+    }
+    broken.then(|| model::DiskNotWhole {
+        disk: String::from(disk),
+        worker: match finishers.len() {
+            1 => finishers.first().map(|worker| String::from(*worker)),
+            _ => None,
+        },
+    })
+}
+
+/// Whether `disk` is still being let go, or is nobody's to mark yet: the
+/// machine that has it is on its way between two workers (until it runs on
+/// one of them the worker it came from may still take it back); it is being
+/// stopped or hibernated and has not stopped or hibernated yet, or its disk
+/// is still open on a worker while it is wanted stopped (its worker lets the
+/// disk go first, whole or, for a machine that never ran there, unfrozen);
+/// or a worker holds it, has it open no more, and has not yet made its live
+/// layer whole (its let-go is under way). Asked again a moment later, the
+/// same call goes through.
+pub fn not_let_go(state: &proto::State, disk: &str) -> Option<model::DiskNotLetGo> {
+    let volume = volume_at(state, disk).map(|at| &state.volumes[at]);
+    let of_disk =
+        |machine: &&proto::Placed| blocks(machine.shape.as_ref()).any(|block| block.disk == disk);
+    if let Some(machine) = state
+        .machines
+        .iter()
+        .filter(of_disk)
+        .find(|machine| machine.arriving.is_some())
+    {
+        return Some(model::DiskNotLetGo {
+            disk: String::from(disk),
+            worker: machine
+                .arriving
+                .as_ref()
+                .map(|arriving| arriving.from.clone())
+                .unwrap_or_default(),
+        });
+    }
+    let open = volume.and_then(|volume| volume.open.clone());
+    if let Some(machine) = state.machines.iter().filter(of_disk).find(|machine| {
+        let leaving = matches!(machine.wanted(), Phase::Stopped | Phase::Hibernated);
+        let left = matches!(machine.phase(), Phase::Stopped | Phase::Hibernated);
+        leaving && (!left || (machine.wanted() == Phase::Stopped && open.is_some()))
+    }) {
+        return Some(model::DiskNotLetGo {
+            disk: String::from(disk),
+            worker: open
+                .clone()
+                .or_else(|| machine.on.clone())
+                .unwrap_or_default(),
+        });
+    }
+    let volume = volume?;
+    let holder = volume.held.as_deref().filter(|_| volume.open.is_none())?;
+    let live = volume
+        .chain
+        .last()
+        .filter(|top| top.is() == Is::Live)
+        .map(|top| disk_layer(&top.layer))?;
+    state
+        .segments
+        .iter()
+        .any(|segment| {
+            matches!(&segment.r#use, Some(proto::segment::Use::Held(held))
+                if held.layer.as_ref() == Some(&live))
+        })
+        .then(|| model::DiskNotLetGo {
+            disk: String::from(disk),
+            worker: String::from(holder),
+        })
 }
 
 /// The volumes of a disk, those whose chain has a layer, or every volume
@@ -2638,6 +2753,8 @@ mod memory_given_back_tests;
 
 #[cfg(test)]
 mod held_tests;
+#[cfg(test)]
+mod not_whole_tests;
 
 #[cfg(test)]
 mod move_held_tests;
