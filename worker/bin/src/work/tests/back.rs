@@ -94,7 +94,9 @@ async fn a_machine_wanted_hibernated_when_brought_back_is_hibernated_here_from_i
 
 /// The worker it moved to says it does not run the machine, but runs it by
 /// the time the cluster decides: the cluster refuses to bring it back, and
-/// this worker gives up its copy once the other runs it.
+/// this worker gives up its copy once the other runs it. Until then it keeps
+/// the disks it let go, as they were let go, and writes nothing to them; it
+/// gives them up with its copy.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_the_cluster_does_not_bring_back_because_the_other_runs_it_is_given_up_here() {
     let name = "prepared-never-runs-said-not-but-runs";
@@ -104,6 +106,21 @@ async fn a_machine_the_cluster_does_not_bring_back_because_the_other_runs_it_is_
     assert!(
         kept.ended,
         "its copy here is given up once worker-1 runs it"
+    );
+    let volume = format!("{name}.root");
+    let here = handed.here.lock().unwrap();
+    assert!(
+        !here
+            .disks
+            .iter()
+            .any(|(what, of)| (*what == "give up" || *what == "resume") && *of == volume),
+        "its disks are neither given up nor taken back while worker-1 has not said it runs it: {:?}",
+        here.disks
+    );
+    assert!(
+        here.dropped.contains(&volume),
+        "its disks are given up here with its copy once worker-1 runs it: {:?}",
+        here.dropped
     );
 }
 
@@ -156,7 +173,9 @@ async fn under_the_first_rules_a_machine_is_never_asked_back_and_is_held_until_i
 
 /// The worker it moved to first cannot say whether it runs the machine, then
 /// says it does not: the machine is asked back again after a while, and
-/// brought back.
+/// brought back. Its disks are never given up meanwhile, though the switch
+/// was told to run there longer than a moving machine waits: they are taken
+/// back as they were let go, never opened again from the pool.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_back_that_could_not_be_settled_is_tried_again_and_brings_the_machine_back() {
     let name = "prepared-never-runs-back-tells-late";
@@ -170,6 +189,20 @@ async fn a_back_that_could_not_be_settled_is_tried_again_and_brings_the_machine_
     assert!(asked >= 2, "the other worker is asked again: {asked}");
     assert_eq!(asked_back(name), 1, "brought back on its second answer");
     assert_eq!(handed.phases, vec![i32::from(machine::Phase::Running)]);
+    let volume = format!("{name}.root");
+    let disks = handed.here.lock().unwrap().disks.clone();
+    assert!(
+        !disks
+            .iter()
+            .any(|(what, of)| *what == "give up" && *of == volume),
+        "its disks are never given up while it can still be brought back: {disks:?}"
+    );
+    assert!(
+        disks
+            .iter()
+            .any(|(what, of)| *what == "resume" && *of == volume),
+        "its disks are taken back as they were let go: {disks:?}"
+    );
 }
 
 /// Under the first rules, a machine the other worker refuses to run for a
