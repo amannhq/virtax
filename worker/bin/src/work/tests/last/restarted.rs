@@ -264,14 +264,20 @@ async fn the_gates_restart(found: Found) {
         .cloned()
         .collect();
     assert_eq!(regions, Vec::<RegionName>::new(), "nor its regions");
+    #[allow(
+        clippy::needless_update,
+        reason = "the request names only what this test means; fields added later stay at their defaults"
+    )]
+    let again = crate::proto::ExpectRequest {
+        attempt: "again".into(),
+        machine: "m".into(),
+        from: "worker-0".into(),
+        built: Some(built()),
+        ..Default::default()
+    };
     restarted
         .client
-        .expect(crate::proto::ExpectRequest {
-            attempt: "again".into(),
-            machine: "m".into(),
-            from: "worker-0".into(),
-            built: Some(built()),
-        })
+        .expect(again)
         .await
         .expect("sent again, it is expected again");
     restarted
