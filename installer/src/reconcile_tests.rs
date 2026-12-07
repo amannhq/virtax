@@ -781,3 +781,111 @@ fn what_a_worker_holds_is_read_only_when_it_says_all_three() {
         "regions that cannot be read are never nothing"
     );
 }
+
+#[test]
+fn a_host_without_a_worker_unit_is_never_read_as_holding_nothing() {
+    let dir = TempDir::new().expect("temp dir");
+    let device = dir.path().join("no-module").display().to_string();
+    let holds = crate::up::WorkerHolds::parse(&worker_holds_here(dir.path(), "", &device))
+        .expect("what the worker holds");
+    assert_eq!((holds.machines.as_str(), holds.taps.as_str()), ("?", "?"));
+    assert!(
+        !holds.is_nothing(),
+        "no unit to say where held.json and the taps are: {holds:?}"
+    );
+}
+
+/// Runs install-node.sh's `module_swap_refused` for a module whose bytes are
+/// `new`, with `installed` the bytes of the installed one (none: not there),
+/// the module loaded or not, and `module_holds` answering `holds`.
+fn swap_refused(new: &[u8], installed: Option<&[u8]>, loaded: bool, holds: &str) -> (bool, String) {
+    let dir = TempDir::new().expect("temp dir");
+    let module = dir.path().join("new.ko");
+    std::fs::write(&module, new).expect("the new module");
+    let dest = dir.path().join("installed.ko");
+    if let Some(bytes) = installed {
+        std::fs::write(&dest, bytes).expect("the installed module");
+    }
+    let modules = dir.path().join("modules");
+    std::fs::write(
+        &modules,
+        if loaded {
+            "virtax_host 1 0 - Live 0x0\n"
+        } else {
+            "kvm 1 0 - Live 0x0\n"
+        },
+    )
+    .expect("the loaded modules");
+    let function = install_node_function("module_swap_refused")
+        .replace(
+            "/lib/modules/$(uname -r)/extra/virtax_host.ko",
+            &dest.display().to_string(),
+        )
+        .replace("/proc/modules", &modules.display().to_string());
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "set -euo pipefail\nmodule_holds() {{ echo '{holds}'; }}\n{function}\nif module_swap_refused '{}'; then echo REFUSED; else echo SWAPS; fi\n",
+            module.display()
+        ))
+        .output()
+        .expect("bash runs");
+    assert!(output.status.success(), "{output:?}");
+    (
+        String::from_utf8_lossy(&output.stdout).contains("REFUSED"),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn the_host_module_is_replaced_only_when_the_loaded_one_holds_nothing_unloading_destroys() {
+    assert!(
+        !swap_refused(b"same", Some(b"same"), true, "3 2 1").0,
+        "the same module is no swap"
+    );
+    assert!(
+        !swap_refused(b"new", Some(b"old"), false, "?").0,
+        "nothing loaded, nothing to destroy"
+    );
+    assert!(!swap_refused(b"new", None, false, "?").0, "a first install");
+    assert!(
+        !swap_refused(b"new", Some(b"old"), true, "0 0 0").0,
+        "a loaded module that holds nothing"
+    );
+    let (refused, said) = swap_refused(b"new", Some(b"old"), true, "0 1 0");
+    assert!(refused, "a memory layer only the module may have");
+    assert!(
+        said.contains("0 1 0") && said.contains("nothing on the worker is changed"),
+        "{said}"
+    );
+    assert!(
+        swap_refused(b"new", Some(b"old"), true, "2 0 0").0,
+        "put-away pages"
+    );
+    assert!(
+        swap_refused(b"new", Some(b"old"), true, "0 0 1").0,
+        "a region"
+    );
+    assert!(
+        swap_refused(b"new", Some(b"old"), true, "?").0,
+        "a module that cannot say is never swapped"
+    );
+}
+
+#[test]
+fn install_node_decides_on_the_module_swap_before_it_installs_anything_of_the_worker() {
+    let start = INSTALL_NODE
+        .find("install_server_bundle() {")
+        .expect("install-node.sh has install_server_bundle");
+    let bundle = &INSTALL_NODE[start..];
+    let refused = bundle
+        .find("module_swap_refused \"$module\"")
+        .expect("the bundle asks whether the module may be swapped");
+    let first_worker_binary = bundle
+        .find("install_binary \"$unpack/bin/virtax-worker\"")
+        .expect("the bundle installs the worker");
+    assert!(
+        refused < first_worker_binary,
+        "the module swap is refused before any of the worker is installed"
+    );
+}
