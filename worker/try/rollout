@@ -2644,26 +2644,34 @@ print("; ".join(busy))') || said="no answer from control"
 # 1.1.1.1), which is the node's own answer and the one compared, its
 # certificate read from that address; and through this machine's resolver,
 # which only says whether the name resolves here. A "host" or "gateway" line is
-# what is compared; each "probe" line under it says, at the second it was
+# what is compared, and a host the public resolver gave no address for "cannot
+# tell": it is never taken for an answer that is the same; each "probe" line
+# under it says, at the second it was
 # taken, curl's exit code (6: the name does not resolve, 7: no connection, 28:
 # no answer in time, 35: TLS), the address answered and how long it took.
 outside_answers() {
-    local sha=$1 hosts gateways name at node code exit ip took here here_code here_exit here_took serial address port banner
+    local sha=$1 hosts gateways name at node code exit ip took here here_code here_exit here_took serial connect address port banner
     hosts=$(vx_on_control "$sha" --json host list | python3 -c 'import json, sys; print("\n".join(h["hostname"] for h in json.load(sys.stdin).get("hosts", []) if h.get("hostname")))') || hosts=""
     hosts="$(control_record "${workers[0]}" | python3 -c 'import json, sys; print("\n".join(json.load(sys.stdin).get("own_names", [])))' || :)
 $hosts"
     for name in $hosts; do
         at=$(date -u +%H:%M:%S.%3N)
-        node=$(curl -s -o /dev/null --max-time 10 --doh-url https://1.1.1.1/dns-query \
+        node=$(curl -4 -s -o /dev/null --max-time 10 --doh-url https://1.1.1.1/dns-query \
             -w '%{http_code}|%{exitcode}|%{remote_ip}|%{time_total}' "https://$name/" || :)
         IFS='|' read -r code exit ip took <<<"$node"
         here=$(curl -s -o /dev/null --max-time 10 -w '%{http_code}|%{exitcode}|%{time_total}' "https://$name/" || :)
         IFS='|' read -r here_code here_exit here_took <<<"$here"
         serial=""
         if [ -n "$ip" ]; then
-            serial=$(timeout 10 openssl s_client -connect "$ip:443" -servername "$name" </dev/null 2>/dev/null | openssl x509 -noout -serial 2>/dev/null | cut -d= -f2 || :)
+            case "$ip" in
+            *:*) connect="[$ip]:443" ;;
+            *) connect="$ip:443" ;;
+            esac
+            serial=$(timeout 10 openssl s_client -connect "$connect" -servername "$name" </dev/null 2>/dev/null | openssl x509 -noout -serial 2>/dev/null | cut -d= -f2 || :)
+            printf 'host %s answers %s, certificate %s\n' "$name" "${code:-nothing}" "${serial:-none}"
+        else
+            printf 'host %s cannot tell: no address from a public resolver (curl exit %s)\n' "$name" "${exit:-?}"
         fi
-        printf 'host %s answers %s, certificate %s\n' "$name" "${code:-nothing}" "${serial:-none}"
         printf '  probe %s at %s: by its address from a public resolver: %s, curl exit %s, address %s, %ss; through this machine'"'"'s resolver: %s, curl exit %s, %ss\n' \
             "$name" "$at" "${code:-nothing}" "${exit:-?}" "${ip:-none}" "${took:-?}" "${here_code:-nothing}" "${here_exit:-?}" "${here_took:-?}"
     done
@@ -2681,6 +2689,12 @@ $hosts"
 # never the probes' times, exit codes or this machine's resolver.
 compared_answers() {
     grep -E '^(host|gateway) ' <<<"$1" || :
+}
+
+# Whether outside_answers' answer ($1) has a host it cannot tell of: such an
+# answer is never compared, as it would be the same whatever the node does.
+untold_answers() {
+    grep -q ' cannot tell: ' <<<"$(compared_answers "$1")"
 }
 
 # Rolls SHA's build onto the nodes one at a time, the cluster serving all
@@ -2880,19 +2894,25 @@ roll_one_by_one() {
         else
             answers_before=$(outside_answers "$sha")
             printf '%s\n' "$answers_before" | sed 's/^/  before: /'
+            untold_answers "$answers_before" &&
+                fail "the ingress node's answers before its roll cannot be seen from here (a host above cannot tell): nothing could be compared after it, so the ingress node is not rolled"
         fi
         on "$control_host" "program_roll virtax-ingress $sha" || {
             on "$control_host" "program_restore virtax-ingress $sha" || :
             fail "the ingress node did not serve on ${sha:0:12}: it is put back on its old program"
         }
         if [ -z "$dry_run" ]; then
-            local same=""
+            local same="" untold=""
             for _ in $(seq 12); do
                 answers_after=$(outside_answers "$sha")
-                [ "$(compared_answers "$answers_after")" = "$(compared_answers "$answers_before")" ] && { same=1; break; }
+                untold=""
+                untold_answers "$answers_after" && untold=1
+                [ -z "$untold" ] && [ "$(compared_answers "$answers_after")" = "$(compared_answers "$answers_before")" ] && { same=1; break; }
                 sleep 5
             done
             printf '%s\n' "$answers_after" | sed 's/^/  after: /'
+            [ -n "$same" ] || [ -z "$untold" ] ||
+                fail "whether the ingress node answers from outside as before its roll cannot be told from here (a host above cannot tell): rollout step $sha $control_host 'program_restore virtax-ingress $sha' puts it back"
             [ -n "$same" ] || fail "the ingress node answers from outside otherwise than before its roll (above): rollout step $sha $control_host 'program_restore virtax-ingress $sha' puts it back"
             say "the ingress node answers from outside as before"
         fi

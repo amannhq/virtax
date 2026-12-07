@@ -12,10 +12,11 @@ trap 'rm -rf "$here"' EXIT
 mkdir -p "$here/bin"
 cat >"$here/bin/curl" <<'STUB'
 #!/bin/bash
-doh=""; for arg in "$@"; do [ "$arg" = --doh-url ] && doh=1; done
+doh=""; four=""; for arg in "$@"; do [ "$arg" = --doh-url ] && doh=1; [ "$arg" = -4 ] && four=1; done
 case "$doh:$(cat "$STATE")" in
+1:public-resolver-fails) echo -n '000|6||0.004' ;;
 1:node-other) echo -n '502|0|10.0.0.5|0.010' ;;
-1:*) echo -n '200|0|10.0.0.5|0.010' ;;
+1:*) [ -n "$four" ] && echo -n '200|0|10.0.0.5|0.010' || echo -n '200|0|2001:db8::5|0.010' ;;
 :resolver-fails) echo -n '000|6|0.002' ;;
 :*) echo -n '200|0|0.012' ;;
 esac
@@ -32,7 +33,7 @@ export PATH="$here/bin:$PATH" STATE="$here/state"
 functions=$(python3 -I - "$tool" <<'PY'
 import sys
 text = open(sys.argv[1]).read()
-for name in ("outside_answers() {", "compared_answers() {"):
+for name in ("outside_answers() {", "compared_answers() {", "untold_answers() {"):
     start = text.index(name)
     print(text[start:text.index("\n}\n", start) + 3])
 PY
@@ -48,6 +49,7 @@ check() {
 echo ok >"$STATE"; before=$(outside_answers sha)
 echo resolver-fails >"$STATE"; resolver_fails=$(outside_answers sha)
 echo node-other >"$STATE"; node_other=$(outside_answers sha)
+echo public-resolver-fails >"$STATE"; untold=$(outside_answers sha)
 check "the node's answer is compared, with its certificate read from the address a public resolver gives" \
     '[ "$(compared_answers "$before")" = "host api.example.test answers 200, certificate ABC123" ]'
 check "this machine's resolver failing is not an answer that differs" \
@@ -56,4 +58,8 @@ check "the probe says the name did not resolve here (curl exit 6) and where the 
     'grep -q "through this machine.s resolver: 000, curl exit 6" <<<"$resolver_fails" && grep -q "address 10.0.0.5" <<<"$resolver_fails"'
 check "a node that answers otherwise differs" \
     '[ "$(compared_answers "$node_other")" != "$(compared_answers "$before")" ]'
+check "a host the public resolver gives no address for cannot tell, and is never an answer to compare" \
+    'grep -q "^host api.example.test cannot tell: no address from a public resolver (curl exit 6)" <<<"$untold" && untold_answers "$untold" && ! untold_answers "$before"'
+check "the node's address is asked for over IPv4, so the certificate is read from an address openssl takes" \
+    'grep -q "address 10.0.0.5" <<<"$before"'
 [ "$failed" = 0 ] && echo PASS || { echo FAIL; exit 1; }
