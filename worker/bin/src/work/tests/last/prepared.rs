@@ -748,3 +748,58 @@ async fn a_disk_of_a_machine_kept_as_arriving_is_given_up_whatever_the_storage_s
     );
     coming.end().await;
 }
+
+/// A machine stopped while arriving here, with nothing told held of its disk
+/// (as after the storage server started again): the pass that stops it lets
+/// its disk go by a GiveUp, as a disk of a machine that never ran here, never
+/// by a Drop that could open it here and freeze it.
+#[tokio::test]
+async fn a_disk_of_a_machine_stopped_while_arriving_is_given_up_never_dropped() {
+    let mut coming = coming_built(Some(built())).await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    coming.switched(Phase::Running);
+    let volume = VolumeName::from("m.root");
+    lock(&coming.shared.held)
+        .0
+        .entry(MachineId::from("m"))
+        .or_default()
+        .volumes = vec![volume.clone()];
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Stopped;
+                m.phase = Phase::Stopped;
+            }
+        })
+        .unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            {
+                let here = coming.here.lock().unwrap();
+                if here.dropped.contains(&String::from("m.root")) {
+                    return "a Drop";
+                }
+                if here.disks.contains(&("give up", String::from("m.root"))) {
+                    return "a GiveUp";
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("its disk is let go");
+    assert_eq!(
+        outcome, "a GiveUp",
+        "the stopped machine's disk is let go by {outcome}"
+    );
+    coming.end().await;
+}

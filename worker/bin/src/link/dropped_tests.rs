@@ -143,10 +143,38 @@ async fn a_volume_is_given_up_only_once_the_storage_server_says_so() {
                 trace: None,
             }),
             why: "volume dsk_a is not released".into(),
+            ..Default::default()
         })),
     )
     .await;
     assert_eq!(state(&link), (false, false), "refused: not given up");
+    assert!(
+        !link
+            .heard
+            .read(|heard| heard.give_up_refused.contains(&volume)),
+        "a failure that does not say the layer takes writes is retried as a GiveUp"
+    );
+    link.order(Order::GiveUp(volume.clone()));
+    hear(
+        cluster.as_ref(),
+        &link.heard,
+        told(wire::told::Told::Failed(wire::TellFailed {
+            order: Some(wire::Ordered {
+                order: Some(wire::ordered::Order::GiveUp(wire::OrderGiveUp {
+                    volume: "dsk_a".into(),
+                })),
+                trace: None,
+            }),
+            why: "volume dsk_a is not released: its live layer takes writes here".into(),
+            takes_writes: true,
+        })),
+    )
+    .await;
+    assert!(
+        link.heard
+            .read(|heard| heard.give_up_refused.contains(&volume)),
+        "refused because the layer takes writes: let go by a Drop from then on"
+    );
     link.order(Order::GiveUp(volume.clone()));
     hear(
         cluster.as_ref(),

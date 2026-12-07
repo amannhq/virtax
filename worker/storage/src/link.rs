@@ -425,7 +425,13 @@ impl Link {
     }
 
     pub fn failed(&self, order: crate::Ordered, why: String) {
-        self.fail(order, why, Remembered::Yes);
+        self.fail(order, why, false, Remembered::Yes);
+    }
+
+    /// As [`Self::failed`], saying whether it failed because the volume's
+    /// live layer takes writes here.
+    pub fn failed_as(&self, order: crate::Ordered, why: String, takes_writes: bool) {
+        self.fail(order, why, takes_writes, Remembered::Yes);
     }
 
     #[cfg(test)]
@@ -439,14 +445,15 @@ impl Link {
     }
 
     pub fn refused(&self, order: crate::Ordered, why: String) {
-        self.fail(order, why, Remembered::No);
+        self.fail(order, why, false, Remembered::No);
     }
 
-    fn fail(&self, order: crate::Ordered, why: String, remembered: Remembered) {
-        tracing::warn!(?order, %why, "an order failed");
+    fn fail(&self, order: crate::Ordered, why: String, takes_writes: bool, remembered: Remembered) {
+        tracing::warn!(?order, %why, takes_writes, "an order failed");
         let failed = crate::TellFailed {
             order: Some(order),
             why,
+            takes_writes,
         };
         let mut state = self.state();
         let heard = state.talk.as_ref().is_some_and(|talk| {

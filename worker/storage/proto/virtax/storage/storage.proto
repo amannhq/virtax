@@ -183,6 +183,10 @@ message TellDisk {
 message TellFailed {
   Ordered order = 1;
   string why = 2;
+  // The order was refused because the volume's live layer takes writes here
+  // (a GiveUp of a layer resumed meanwhile). False for any other failure, and
+  // from a storage server of a build before.
+  bool takes_writes = 3;
 }
 
 message PoolSize {

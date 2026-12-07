@@ -452,9 +452,7 @@ impl Engine {
         if let Some(live) = &chain.live
             && !live.is_released()
         {
-            return Err(EngineError::Invalid(format!(
-                "volume {volume} is not released, and its live layer is not given up"
-            )));
+            return Err(EngineError::TakesWrites(volume.clone()));
         }
         let slot = self
             .volumes

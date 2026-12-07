@@ -360,7 +360,11 @@ impl Orders {
             let job = &queued.job;
             match std::panic::catch_unwind(AssertUnwindSafe(|| self.carry_out(job))) {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => self.link.failed(job.ordered(), causes(&error)),
+                Ok(Err(error)) => self.link.failed_as(
+                    job.ordered(),
+                    causes(&error),
+                    matches!(error, Failed::Engine(EngineError::TakesWrites(_))),
+                ),
                 Err(panic) => {
                     let why = panicked(panic.as_ref());
                     tracing::error!(?job, %why, "carrying out an order panicked; it is answered as failed and the next order goes on");

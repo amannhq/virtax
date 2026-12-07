@@ -1728,6 +1728,7 @@ impl FakeStorage {
                         trace: None,
                     }),
                     why: String::from("an order of no kind"),
+                    ..Default::default()
                 }))]
             }
             O::Release(release) if release.volume.starts_with("prepared-serving") => {
@@ -1740,6 +1741,7 @@ impl FakeStorage {
                         "volume {} still takes requests: 1 of its queues run, and it is let go only once its vmm has stopped them",
                         release.volume
                     ),
+                    ..Default::default()
                 }))]
             }
             O::Release(release) if release.volume.starts_with("prepared-unreleased") => {
@@ -1749,6 +1751,7 @@ impl FakeStorage {
                         trace: None,
                     }),
                     why: String::from("this storage server cannot let a volume go as it is"),
+                    ..Default::default()
                 }))]
             }
             O::Release(release) => {
@@ -1878,6 +1881,7 @@ impl FakeStorage {
                         trace: None,
                     }),
                     why: format!("no such point {}", keep.point),
+                    ..Default::default()
                 }))]
             }
             O::Keep(keep)
@@ -1895,6 +1899,7 @@ impl FakeStorage {
                         trace: None,
                     }),
                     why: format!("no such point {}", keep.point),
+                    ..Default::default()
                 }))]
             }
             O::Keep(keep) => {
@@ -1945,6 +1950,7 @@ impl FakeStorage {
                         trace: None,
                     }),
                     why: String::from("the layer is already a layer on this worker"),
+                    ..Default::default()
                 }))]
             }
             O::Freeze(freeze) => {
@@ -1976,6 +1982,7 @@ impl FakeStorage {
                         trace: None,
                     }),
                     why: String::from("the pool has no room"),
+                    ..Default::default()
                 }))]
             }
             O::Save(save) => vec![whole(wire::any_layer::Kind::Memory(save.layer))],

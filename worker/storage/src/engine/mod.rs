@@ -88,6 +88,8 @@ pub enum EngineError {
     NoSuchPool(PoolName),
     #[error("{0}")]
     Invalid(String),
+    #[error("volume {0} is not released: its live layer takes writes here and is not given up")]
+    TakesWrites(VolumeName),
     #[error("{0} in the pool is not readable: {1}")]
     Corrupt(AnyLayer, String),
     #[error(transparent)]

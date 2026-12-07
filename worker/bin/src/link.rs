@@ -308,8 +308,9 @@ pub struct Heard {
     pub given_up: BTreeSet<VolumeName>,
     /// The volumes ordered given up whose answer has not come.
     pub giving_up: BTreeSet<VolumeName>,
-    /// The volumes whose GiveUp the storage server refused (a layer that
-    /// takes writes, or a server of a build before): let go by a Drop.
+    /// The volumes whose GiveUp the storage server refused because their live
+    /// layer takes writes here (resumed meanwhile): let go by a Drop. Any
+    /// other failure of a GiveUp is retried as a GiveUp.
     pub give_up_refused: BTreeSet<VolumeName>,
     /// How far each volume open on another worker is followed here.
     pub followed: BTreeMap<VolumeName, crate::state::Followed>,
@@ -780,7 +781,9 @@ async fn hear<C: Cluster>(
                     heard.change(|heard| {
                         if let Order::GiveUp(volume) = &order {
                             heard.giving_up.remove(volume);
-                            heard.give_up_refused.insert(volume.clone());
+                            if failed.takes_writes {
+                                heard.give_up_refused.insert(volume.clone());
+                            }
                         }
                         heard.failed.push((order, failed.why));
                     });

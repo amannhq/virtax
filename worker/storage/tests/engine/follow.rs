@@ -1669,3 +1669,23 @@ fn a_held_takeover_given_up_after_a_storage_restart_is_never_frozen() {
     restarted.stop();
     source.stop();
 }
+
+/// A GiveUp of a layer resumed meanwhile is refused as one that takes writes
+/// here, a reason the worker reads as such and lets the volume go by a Drop.
+#[test]
+fn giving_up_a_resumed_layer_is_refused_as_one_that_takes_writes() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    let mut model = Model::new(SIZE);
+    let (source, destination, tail) = let_go_to_worker_1(&place, &mut model);
+    destination
+        .take_over(&volume, &tail, true)
+        .expect("a take over");
+    destination.resume(&volume).expect("resumed");
+    assert!(matches!(
+        destination.give_up_volume(&volume),
+        Err(virtax_storage::engine::EngineError::TakesWrites(refused)) if refused == volume
+    ));
+    destination.stop();
+    source.stop();
+}

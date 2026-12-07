@@ -1165,6 +1165,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
     }
 
+    /// Whether this worker holds volumes for `id`: while it does, a machine
+    /// kept as arriving here stays so, and its disks are let go as one that
+    /// never ran here.
+    fn holds_volumes_for(&self, id: &MachineId) -> bool {
+        lock(&self.held)
+            .0
+            .get(id)
+            .is_some_and(|held| !held.volumes.is_empty())
+    }
+
     /// Keeps `id` as arriving here, or no longer, across restarts.
     fn arriving(&self, id: &MachineId, arriving: bool) {
         let mut kept = lock(&self.arriving);
@@ -4840,7 +4850,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         id: &MachineId,
         wanted: &Machine,
     ) -> anyhow::Result<()> {
-        if wanted.wanted == Phase::Stopped {
+        if wanted.wanted == Phase::Stopped && !self.holds_volumes_for(id) {
             self.arriving(id, false);
         }
         let local = self.running.as_ref().map(|running| running.phase);
