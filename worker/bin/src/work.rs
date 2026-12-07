@@ -41,9 +41,15 @@ const RUNNING_HERE: Duration = Duration::from_secs(10);
 /// pool has of its memory to be brought before it makes its regions.
 /// How long a moved machine's carry-on is kept for its run's answer to tell.
 const ARRIVALS: Duration = Duration::from_secs(60);
+/// The longest a carry-on waits for the first word of the vmm kept for a
+/// coming machine being built ahead; a decision taken while it is still
+/// being built is that it failed.
+const FIRST_WORD: Duration = Duration::from_secs(2);
 /// The longest one call building the vmm kept for a coming machine ahead
-/// may take, and so the longest a carry-on waits for the first word of it.
-const BUILDING_AHEAD: Duration = Duration::from_secs(2);
+/// may take: only against a vmm that never answers, since the time a build
+/// takes follows the length of the machine's assets and the host's load,
+/// and no carry-on waits for it.
+const BUILDING_AHEAD: Duration = Duration::from_secs(30);
 const RECEIVING: Duration = Duration::from_secs(60);
 /// How long a call of a round's pages may bring no chunk before it fails,
 /// saying so.
@@ -4781,8 +4787,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             Arc::clone(&found.prepared)
         };
         let mut first = ahead.subscribe();
-        let _ = tokio::time::timeout(BUILDING_AHEAD, first.wait_for(|ahead| ahead.said.is_some()))
-            .await;
+        let _ =
+            tokio::time::timeout(FIRST_WORD, first.wait_for(|ahead| ahead.said.is_some())).await;
         let prepared = decide(&ahead);
         let machine = self.receive_lock(id);
         let receiving = machine.lock().await;

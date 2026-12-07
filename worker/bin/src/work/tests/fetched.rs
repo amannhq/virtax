@@ -827,8 +827,8 @@ async fn a_build_ahead_after_the_fetch_that_never_answers_holds_nothing_back() {
 
 /// A first build ahead that the vmm answers only after the carry-on was
 /// decided never leaves a vmm built ahead behind that decision: the carry-on
-/// is decided within the bound of one build, as failed, and the vmm that was
-/// being built is ended, as a failed one is.
+/// is decided within the bound of its wait for the first word, as failed,
+/// and the vmm that was being built is ended, as a failed one is.
 #[tokio::test]
 async fn a_first_build_ahead_answered_after_the_decision_leaves_nothing_built_ahead() {
     let gained = gained(Gain::Library);
@@ -856,7 +856,7 @@ async fn a_first_build_ahead_answered_after_the_decision_leaves_nothing_built_ah
     .expect("the first build ahead reaches the vmm");
     let (prepared, took) = arriving.last_decided().await;
     assert!(
-        took <= crate::work::BUILDING_AHEAD + Duration::from_millis(500),
+        took <= crate::work::FIRST_WORD + Duration::from_millis(500),
         "decided in {took:?}"
     );
     assert!(matches!(prepared, Prepared::Failed(_)), "{prepared:?}");
@@ -867,5 +867,49 @@ async fn a_first_build_ahead_answered_after_the_decision_leaves_nothing_built_ah
         !arriving.built_ahead(),
         "no vmm is left built ahead behind the decision"
     );
+    arriving.end().await;
+}
+
+/// A build ahead that takes longer than a carry-on would wait for, and ends
+/// before the switch, is used: the machine is restored into the vmm built
+/// ahead, as shortly as any other.
+#[tokio::test]
+async fn a_build_ahead_that_takes_seconds_and_ends_before_the_switch_is_used() {
+    let gained = gained(Gain::Library);
+    let mut arriving = arriving(&gained.name, Source::Shows(gained.file.clone())).await;
+    let kept = arriving.kept(&gained.name);
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::copy(&gained.file, &kept).unwrap();
+    *arriving.processes.starts.gate.at.lock().unwrap() = Some(super::overtaken::Step::Prepare);
+    arriving
+        .client
+        .pages(tokio_stream::iter(vec![crate::proto::PageChunk {
+            machine: "m".into(),
+            round: 0,
+            at: 0,
+            data: vec![0xab; 4096].into(),
+            ..Default::default()
+        }]))
+        .await
+        .expect("the pages are held");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        arriving.processes.starts.gate.reached.cancelled(),
+    )
+    .await
+    .expect("the build ahead reaches the vmm");
+    let building = crate::work::FIRST_WORD + Duration::from_secs(1);
+    tokio::time::sleep(building).await;
+    arriving.processes.starts.gate.released.cancel();
+    let said = arriving.first_said().await;
+    assert_eq!(
+        said,
+        Prepared::Ready,
+        "a build that takes {building:?} is not cut short"
+    );
+    let (prepared, took) = arriving.last_decided().await;
+    assert_eq!(prepared, Prepared::Ready);
+    assert!(took < Duration::from_millis(500), "decided in {took:?}");
+    assert!(arriving.built_ahead());
     arriving.end().await;
 }
