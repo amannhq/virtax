@@ -197,7 +197,7 @@ at = "192.0.2.10"
 # -----------------------------------------------------------------------------
 # Ubuntu 24.04 x86_64 hosts with KVM (/dev/kvm) running exactly one of the
 # kernels the release carries a prebuilt `virtax_host.ko` for (6.17 or later;
-# `uname -r` must match, checked in preflight). Release 0.1.3: 6.17.0-42-generic,
+# `uname -r` must match, checked in preflight). Release 0.1.4: 6.17.0-42-generic,
 # 7.0.0-44-generic (Ubuntu 24.04 packages) and 6.17.0-boxd+. No Debian kernel.
 # Runs `virtax-storage.service` and `virtax-worker.service` (spawns `virtax-vmm`
 # per VM).
