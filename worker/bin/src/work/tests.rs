@@ -721,6 +721,9 @@ struct FakeVmm(
     Starts,
     Option<Arc<States>>,
     Arc<FakeAssets>,
+    /// The vmm does not say that it holds a machine built ahead, as a vmm of
+    /// a build before.
+    Arc<std::sync::atomic::AtomicBool>,
 );
 
 /// The assets the stand-in vmms show: the ones this worker makes from its
@@ -888,7 +891,9 @@ impl FakeVmm {
                 .clone()
                 .or_else(|| held.prepared.as_ref().map(|(built, _)| built.clone()))
                 .map(Box::new),
-            ..Default::default()
+            prepared: held.prepared.is_some()
+                && held.restored.is_none()
+                && !self.9.load(std::sync::atomic::Ordering::SeqCst),
         }))
     }
 
@@ -1455,6 +1460,8 @@ struct FakeProcesses {
     starts: Starts,
     states: Option<Arc<States>>,
     assets: Arc<FakeAssets>,
+    /// Its vmms do not say that they hold a machine built ahead.
+    prepared_unsaid: Arc<std::sync::atomic::AtomicBool>,
     serving: Option<tokio::runtime::Handle>,
     ended_within: Arc<Mutex<Vec<Duration>>>,
     taps: Arc<Mutex<BTreeSet<String>>>,
@@ -1566,6 +1573,7 @@ impl Processes for FakeProcesses {
             self.starts.clone(),
             self.states.clone(),
             self.assets.clone(),
+            self.prepared_unsaid.clone(),
         );
         self.running
             .lock()

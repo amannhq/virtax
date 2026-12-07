@@ -4,6 +4,7 @@ mod prepared;
 mod promised;
 mod receiving;
 mod redirected;
+mod restarted;
 mod transport;
 mod unfrozen;
 mod unsaved;

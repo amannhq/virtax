@@ -1206,7 +1206,7 @@ async fn found_again<C: Cluster, P: Processes>(
         .cloned()?;
     let mut orders = crate::vmm::orders(&socket);
     match holding(&mut orders).await {
-        Ok(Holding::Machine(held, phase, has, boots, _)) if held == *id => {
+        Ok(Holding::Machine(held, phase, has, boots, ..)) if held == *id => {
             run_freely(&mut orders, id, &shared.maybe_slowed).await;
             Some(found_running(socket, orders, phase, has, boots))
         }
@@ -1295,7 +1295,9 @@ fn refused(what: &'static str) -> impl FnOnce(tonic::Status) -> anyhow::Error {
 
 enum Holding {
     Nothing,
-    Machine(MachineId, Phase, alter::Has, u64, Vec<String>),
+    /// The machine, its phase, what it has, its boots, the blocks it lost,
+    /// and whether the vmm holds it built ahead, waiting for its state.
+    Machine(MachineId, Phase, alter::Has, u64, Vec<String>, bool),
 }
 
 /// Shows the blocks of machine `id` its vmm cannot get back from the storage
@@ -1333,6 +1335,7 @@ async fn holding(orders: &mut Orders) -> anyhow::Result<Holding> {
                 alter::Has::from(&held),
                 busy.boots,
                 busy.lost,
+                busy.prepared,
             )
         }
         Some(vmm::holding_answer::Holding::Spare(_)) | None => Holding::Nothing,
@@ -2127,7 +2130,39 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 self.shared.attach_vmm_telemetry(&socket, orders);
                 lock(&self.shared.spares).push(socket);
             }
-            Ok(Holding::Machine(id, phase, has, boots, _)) => {
+            Ok(Holding::Machine(id, Phase::Stopped, has, _, _, true)) => {
+                tracing::warn!(%id, socket = %socket.display(), "found a vmm holding a machine built ahead for its move here and never run: what came of it went with this worker's restart, so the vmm is ended with its taps; the machine is neither reported stopped nor are its disks let go here");
+                if let Err(error) = self
+                    .shared
+                    .parts
+                    .processes
+                    .end(&socket, crate::vmm::ENDING)
+                    .await
+                {
+                    tracing::warn!(%id, socket = %socket.display(), "the vmm built ahead does not end; it is looked at again: {error:#}");
+                    self.unanswered.insert(socket);
+                    return;
+                }
+                for net in &has.nets {
+                    let tap =
+                        crate::vmm::tap_name(&self.shared.parts.paths.taps, &id.0, &net.name.0);
+                    match &self.shared.parts.network {
+                        Some(network) => {
+                            let untapped = tap.parse().and_then(|tap| {
+                                network
+                                    .lock()
+                                    .expect("the network is not poisoned")
+                                    .untap(&tap)
+                            });
+                            if let Err(error) = untapped {
+                                tracing::warn!(%id, %tap, "the tap of the vmm built ahead stays: {error:#}");
+                            }
+                        }
+                        None => self.shared.parts.processes.remove_tap(&tap),
+                    }
+                }
+            }
+            Ok(Holding::Machine(id, phase, has, boots, ..)) => {
                 tracing::info!(%id, %phase, socket = %socket.display(), "found a machine running");
                 runs::found(&self.shared.runs, &id, phase == Phase::Running);
                 run_freely(&mut orders, &id, &self.shared.maybe_slowed).await;
@@ -4432,7 +4467,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return Ok(());
         };
         match holding(&mut running.orders).await {
-            Ok(Holding::Machine(held, phase, has, boots, lost)) if held == *id => {
+            Ok(Holding::Machine(held, phase, has, boots, lost, _)) if held == *id => {
                 running.phase = phase;
                 running.has = has;
                 if phase == Phase::Paused {
@@ -4891,6 +4926,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             (None, Phase::Hibernated) => {
                 if matches!(wanted.phase, Phase::Running | Phase::Paused) {
                     self.no_vmm_to_hibernate(state, id, wanted).await?;
+                }
+            }
+            (Some(Phase::Stopped | Phase::Hibernated), _) if lock(&self.arriving).contains(id) => {
+                tracing::warn!(%id, "the vmm here holds a machine on its way here that never ran here: it is ended with its taps; the machine is neither reported stopped nor are its disks let go here");
+                self.give_up_machine(id, Leaving::Stays).await?;
+                for (tap, _) in self.nets_of(id, wanted) {
+                    self.untap(&tap);
                 }
             }
             (Some(Phase::Stopped | Phase::Hibernated), _) => {
@@ -7682,6 +7724,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     entry.regions.clear();
                     entry.taps.clear();
                 }
+            }
+            Leaving::Leaves if lock(&self.arriving).contains(id) => {
+                tracing::info!(%id, volumes = held.volumes.len(), "a machine on its way here that never ran here is let go: its disks are left as the worker it came from left them, never dropped here");
+                self.unfollow_disks(&held.volumes);
+                if let Some(machine) = self.parts.cluster.state().machines.get(id) {
+                    for (tap, _) in self.nets_of(id, machine) {
+                        self.untap(&tap);
+                    }
+                }
+                lock(&self.held).0.remove(id);
             }
             Leaving::Leaves => {
                 self.drop_volumes(&held.volumes).await?;
