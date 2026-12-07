@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -419,8 +419,55 @@ fn about(event: &Event, machine: Option<&str>, node: Option<&str>) -> bool {
         && node.is_none_or(|node| of_node.contains(&node))
 }
 
-fn by_id<T>(things: &[T], id: impl Fn(&T) -> &str) -> BTreeMap<&str, &T> {
-    things.iter().map(|thing| (id(thing), thing)).collect()
+/// What changed between two lists of things that each have an id no other
+/// thing of its list has, as the state's lists do.
+struct Paired<'a, T> {
+    /// What is new or no longer the same, with what it was if it was there,
+    /// in the order of its id.
+    changed: Vec<(&'a str, Option<&'a T>, &'a T)>,
+    /// What is gone, in the order of its id.
+    gone: Vec<(&'a str, &'a T)>,
+}
+
+/// Pairs `before` and `after`. Lists keep their order as changes are
+/// applied, so they are walked side by side while their ids match, and only
+/// what follows the first place they differ is matched by id.
+fn paired<'a, T: PartialEq>(
+    before: &'a [T],
+    after: &'a [T],
+    id: impl Fn(&T) -> &str,
+) -> Paired<'a, T> {
+    let mut changed = Vec::new();
+    let mut gone = Vec::new();
+    let side_by_side = before
+        .iter()
+        .zip(after)
+        .take_while(|(was, now)| id(was) == id(now))
+        .count();
+    for (was, now) in before.iter().zip(after).take(side_by_side) {
+        if was != now {
+            changed.push((id(now), Some(was), now));
+        }
+    }
+    let (before, after) = (&before[side_by_side..], &after[side_by_side..]);
+    if !before.is_empty() || !after.is_empty() {
+        let old: HashMap<&str, &T> = before.iter().map(|was| (id(was), was)).collect();
+        let new: HashMap<&str, &T> = after.iter().map(|now| (id(now), now)).collect();
+        for (name, now) in &new {
+            match old.get(name) {
+                Some(was) if was == now => {}
+                was => changed.push((*name, was.copied(), *now)),
+            }
+        }
+        gone.extend(
+            old.iter()
+                .filter(|(name, _)| !new.contains_key(*name))
+                .map(|(name, was)| (*name, *was)),
+        );
+    }
+    changed.sort_unstable_by_key(|(name, _, _)| *name);
+    gone.sort_unstable_by_key(|(name, _)| *name);
+    Paired { changed, gone }
 }
 
 fn changes<T: PartialEq>(
@@ -431,17 +478,15 @@ fn changes<T: PartialEq>(
     id: impl Fn(&T) -> &str,
 ) {
     use virtax_control_api::cluster::Changed;
-    let (old, new) = (by_id(before, &id), by_id(after, &id));
-    for (id, thing) in &new {
-        if old.get(id).is_none_or(|was| was != thing) {
-            events.push(event::What::Changed(Changed {
-                of: of as i32,
-                id: id.to_string(),
-                gone: false,
-            }));
-        }
+    let paired = paired(before, after, id);
+    for (id, _, _) in paired.changed {
+        events.push(event::What::Changed(Changed {
+            of: of as i32,
+            id: id.to_string(),
+            gone: false,
+        }));
     }
-    for id in old.keys().filter(|id| !new.contains_key(*id)) {
+    for (id, _) in paired.gone {
         events.push(event::What::Changed(Changed {
             of: of as i32,
             id: id.to_string(),
@@ -452,6 +497,8 @@ fn changes<T: PartialEq>(
 
 #[cfg(test)]
 mod differences_tests;
+#[cfg(test)]
+mod paired_tests;
 mod pool;
 #[cfg(test)]
 mod pool_tests;
@@ -467,12 +514,9 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
     };
     let mut events = Vec::new();
 
-    let (old, new) = (
-        by_id(&before.machines, |m| &m.id),
-        by_id(&after.machines, |m| &m.id),
-    );
-    for (id, machine) in &new {
-        match old.get(id) {
+    let machines = paired(&before.machines, &after.machines, |m| &m.id);
+    for &(id, was, machine) in &machines.changed {
+        match was {
             None => events.push(What::MachineCreated(MachineCreated {
                 machine: id.to_string(),
             })),
@@ -503,7 +547,7 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
             }
         }
     }
-    for id in old.keys().filter(|id| !new.contains_key(*id)) {
+    for &(id, _) in &machines.gone {
         events.push(What::MachineRemoved(MachineRemoved {
             machine: id.to_string(),
         }));
@@ -527,12 +571,9 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
         }
     }
 
-    let (old, new) = (
-        by_id(&before.disks, |d| &d.id),
-        by_id(&after.disks, |d| &d.id),
-    );
-    for (id, disk) in &new {
-        match old.get(id) {
+    let disks = paired(&before.disks, &after.disks, |d| &d.id);
+    for &(id, was, disk) in &disks.changed {
+        match was {
             None => events.push(What::DiskCreated(DiskCreated {
                 disk: id.to_string(),
             })),
@@ -547,18 +588,15 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
             Some(_) => {}
         }
     }
-    for id in old.keys().filter(|id| !new.contains_key(*id)) {
+    for &(id, _) in &disks.gone {
         events.push(What::DiskRemoved(DiskRemoved {
             disk: id.to_string(),
         }));
     }
 
-    let (old, new) = (
-        by_id(&before.points, |p| &p.id),
-        by_id(&after.points, |p| &p.id),
-    );
-    for (id, point) in &new {
-        match old.get(id) {
+    let points = paired(&before.points, &after.points, |p| &p.id);
+    for &(id, was, point) in &points.changed {
+        match was {
             None => events.push(What::PointCaptured(PointCaptured {
                 point: id.to_string(),
                 of: point.of.clone(),
@@ -582,19 +620,16 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
             Some(_) => {}
         }
     }
-    for (id, point) in old.iter().filter(|(id, _)| !new.contains_key(*id)) {
+    for &(id, point) in &points.gone {
         events.push(What::PointRemoved(PointRemoved {
             point: id.to_string(),
             of: point.of.clone(),
         }));
     }
 
-    let (old, new) = (
-        by_id(&before.networks, |n| &n.id),
-        by_id(&after.networks, |n| &n.id),
-    );
-    for (id, network) in &new {
-        match old.get(id) {
+    let networks = paired(&before.networks, &after.networks, |n| &n.id);
+    for &(id, was, network) in &networks.changed {
+        match was {
             None => events.push(What::NetworkCreated(NetworkCreated {
                 network: id.to_string(),
             })),
@@ -606,18 +641,15 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
             Some(_) => {}
         }
     }
-    for id in old.keys().filter(|id| !new.contains_key(*id)) {
+    for &(id, _) in &networks.gone {
         events.push(What::NetworkRemoved(NetworkRemoved {
             network: id.to_string(),
         }));
     }
 
-    let (old, new) = (
-        by_id(&before.members, member_name),
-        by_id(&after.members, member_name),
-    );
-    for (name, member) in &new {
-        match old.get(name) {
+    let members = paired(&before.members, &after.members, member_name);
+    for &(name, was, member) in &members.changed {
+        match was {
             None => events.push(What::NodeJoined(NodeJoined {
                 node: name.to_string(),
             })),
@@ -673,7 +705,7 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
             }
         }
     }
-    for name in old.keys().filter(|name| !new.contains_key(*name)) {
+    for &(name, _) in &members.gone {
         events.push(What::NodeLeft(NodeLeft {
             node: name.to_string(),
         }));
