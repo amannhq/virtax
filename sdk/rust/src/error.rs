@@ -685,6 +685,9 @@ pub enum Conflict {
     DiskNotWhole {
         /// The disk.
         disk: DiskId,
+        /// The one worker that can still make the disk whole, when only one
+        /// can: its machine has to run there for it.
+        worker: Option<NodeName>,
     },
     /// It is still being made: wait with `ready()` on it, then ask again.
     NotReady {
@@ -895,7 +898,13 @@ impl fmt::Display for Conflict {
             Self::DiskNotLetGo { disk, worker } => Said::new(self.reason())
                 .field("disk", disk)
                 .field("worker", worker),
-            Self::DiskNotWhole { disk } => Said::new(self.reason()).field("disk", disk),
+            Self::DiskNotWhole { disk, worker } => {
+                let said = Said::new(self.reason()).field("disk", disk);
+                match worker {
+                    Some(worker) => said.field("worker", worker),
+                    None => said,
+                }
+            }
             Self::NotReady { what } => match what {
                 Unready::Disk(disk) => Said::new(self.reason()).field("disk", disk),
                 Unready::Point(point) => Said::new(self.reason()).field("point", point),
@@ -1380,6 +1389,7 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             let it: model::DiskNotWhole = decoded(bytes)?;
             Error::Conflict(Conflict::DiskNotWhole {
                 disk: it.disk.into(),
+                worker: it.worker.map(Into::into),
             })
         }
         "virtax.machine.NotReady" => {

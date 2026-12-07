@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use prost::Message;
 use serde::{Deserialize, Serialize};
@@ -1305,7 +1305,9 @@ fn let_go(state: &proto::State, disk: &str) -> Result<(), Refusal> {
 /// start and a stop; a frozen one only where its places are held.
 pub fn not_whole(state: &proto::State, disk: &str) -> Option<model::DiskNotWhole> {
     let volume = volume_at(state, disk).map(|at| &state.volumes[at])?;
-    let broken = volume.chain.iter().any(|layer| {
+    let mut broken = false;
+    let mut finishers: BTreeSet<&str> = BTreeSet::new();
+    for layer in &volume.chain {
         let name = disk_layer(&layer.layer);
         let writers: HashSet<&str> = state
             .volumes
@@ -1314,13 +1316,33 @@ pub fn not_whole(state: &proto::State, disk: &str) -> Option<model::DiskNotWhole
             .flat_map(|other| [other.open.as_deref(), other.held.as_deref()])
             .flatten()
             .collect();
-        state.segments.iter().any(|segment| {
-            matches!(&segment.r#use, Some(proto::segment::Use::Held(held))
-                if held.layer.as_ref() == Some(&name) && !writers.contains(held.by.as_str()))
-        })
-    });
+        let holders: BTreeSet<&str> = state
+            .segments
+            .iter()
+            .filter_map(|segment| match &segment.r#use {
+                Some(proto::segment::Use::Held(held))
+                    if held.layer.as_ref() == Some(&name)
+                        && !writers.contains(held.by.as_str()) =>
+                {
+                    Some(held.by.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        if holders.is_empty() {
+            continue;
+        }
+        broken = true;
+        if layer.is() == Is::Frozen {
+            finishers.extend(holders);
+        }
+    }
     broken.then(|| model::DiskNotWhole {
         disk: String::from(disk),
+        worker: match finishers.len() {
+            1 => finishers.first().map(|worker| String::from(*worker)),
+            _ => None,
+        },
     })
 }
 

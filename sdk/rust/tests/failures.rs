@@ -382,9 +382,10 @@ fn table() -> Vec<Sent> {
             name: "virtax.machine.DiskNotWhole",
             detail: model::DiskNotWhole {
                 disk: "dsk_1".into(),
+                worker: Some("worker-1".into()),
             }
             .encode_to_vec(),
-            shown: &["disk dsk_1"],
+            shown: &["disk dsk_1", "worker worker-1"],
             class: Class::Conflict,
             is: |e| matches!(e, Error::Conflict(Conflict::DiskNotWhole { .. })),
         },

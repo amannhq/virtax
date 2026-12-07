@@ -61,9 +61,10 @@ fn a_disk_let_go_unfrozen_with_places_held_by_another_worker_is_not_whole() {
     assert_eq!(
         not_whole(&let_go, "d"),
         Some(model::DiskNotWhole {
-            disk: String::from("d")
+            disk: String::from("d"),
+            worker: None,
         }),
-        "open nowhere, held nowhere, its live layer's places held by w1"
+        "open nowhere, held nowhere, its live layer's places held by w1: any worker's start and stop makes it whole"
     );
     let held_elsewhere = with(
         &[("l0", Is::Live)],
@@ -181,9 +182,13 @@ fn a_frozen_layer_never_sealed_anywhere_in_the_chain_is_not_whole() {
         None,
         vec![sealed("l0"), held("w1", "l1")],
     );
-    assert!(
-        not_whole(&middle, "d").is_some(),
-        "a frozen layer in the middle whose places w1 holds, which has the disk no more"
+    assert_eq!(
+        not_whole(&middle, "d"),
+        Some(model::DiskNotWhole {
+            disk: String::from("d"),
+            worker: Some(String::from("w1")),
+        }),
+        "a frozen layer in the middle whose places w1 holds, which has the disk no more: only w1 can make it whole"
     );
 }
 

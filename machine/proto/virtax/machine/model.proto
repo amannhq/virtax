@@ -321,6 +321,11 @@ message DiskNotLetGo {
 // captured, until starting its machine and stopping it once makes it whole.
 message DiskNotWhole {
   string disk = 1;
+  // The one worker that can still make the disk whole, when only one can:
+  // what was never made whole lies under the disk's newest writes, and only
+  // the worker that still has it can finish it. The machine has to run on
+  // that worker for it.
+  optional string worker = 2;
 }
 
 message NeverReady {
