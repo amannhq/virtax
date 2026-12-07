@@ -3176,6 +3176,67 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         });
     }
 
+    /// Gives up, with regions just removed from the host module, every layer
+    /// of memory only they had, under them or as their own: one that no other
+    /// region held here names and that nothing here uses or expects. A layer
+    /// that is in a point and not yet whole in the pool is kept, the only copy
+    /// of what that point lacks, and given up by the pass once the pool has it
+    /// (give_up_layers). One the host module still has in use, under a region
+    /// this worker does not hold, is kept too, and said so.
+    fn give_up_layers_with(
+        &self,
+        regions: &BTreeSet<RegionName>,
+        layers: &BTreeSet<MemoryLayerName>,
+    ) {
+        let mut used: BTreeSet<MemoryLayerName> = lock(&self.held)
+            .0
+            .values()
+            .flat_map(|held| &held.regions)
+            .filter(|region| !regions.contains(&region.name))
+            .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
+            .cloned()
+            .collect();
+        used.extend(lock(&self.using).keys().cloned());
+        used.extend(
+            lock(&self.expecting)
+                .values()
+                .flat_map(|expected| expected.layers.iter().cloned()),
+        );
+        let state = self.parts.cluster.state();
+        let node = self.node();
+        let mut gone = Vec::new();
+        for layer in layers.iter().filter(|layer| !used.contains(*layer)) {
+            let found = state.memory.get(layer);
+            if state.in_points(layer) && !found.is_some_and(|found| found.whole) {
+                tracing::info!(%layer, "a layer of memory a point has not yet whole in the pool is kept here: it is given up once the pool has it");
+                continue;
+            }
+            match self.parts.memory.forget(layer) {
+                Ok(Outcome::Done) => {
+                    tracing::info!(%layer, "a layer of memory only a region given up here had is given up with it");
+                    lock(&self.saving).remove(layer);
+                    gone.push(LocalLayer::Memory(layer.clone()));
+                    if found.is_some_and(|found| found.here.contains(&node)) {
+                        self.parts.cluster.register(Change::Gone {
+                            layer: layer.clone(),
+                            on: node.clone(),
+                        });
+                    }
+                }
+                Ok(Outcome::Missing) => {}
+                Ok(Outcome::InUse) => {
+                    tracing::warn!(%layer, "a layer of memory a region given up here had is still in use in the host module, under a region this worker does not hold: it is kept");
+                }
+                Err(error) => {
+                    tracing::warn!(%layer, "a layer of memory a region given up here had is not given up: {error:#}");
+                }
+            }
+        }
+        if !gone.is_empty() {
+            self.parts.link.order(Order::Forget(gone));
+        }
+    }
+
     fn keep_held(&self) {
         let (kept, left) = {
             let held = lock(&self.held);
@@ -7673,6 +7734,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
             tracing::info!(%id, region = %region.name, ?outcome, "a region is given up");
         }
+        self.give_up_layers_with(
+            &held
+                .regions
+                .iter()
+                .map(|region| region.name.clone())
+                .collect(),
+            &held
+                .regions
+                .iter()
+                .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
+                .cloned()
+                .collect(),
+        );
         for tap in &held.taps {
             self.untap(tap);
         }

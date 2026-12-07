@@ -1,0 +1,270 @@
+use super::*;
+
+/// Hibernates and wakes machine `name` until its memory was made short, so
+/// that a layer of it was merged here; answers its region's layers then.
+async fn made_short(bench: &Bench, name: &str) -> Vec<MemoryLayerName> {
+    let id = MachineId::from(name);
+    let depth = |bench: &Bench| bench.local.state().machines[&id].regions[0].layers.len();
+    for _ in 0..12 {
+        want(
+            &bench.local,
+            Want::Want {
+                machine: name.into(),
+                phase: Phase::Hibernated,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(name, Phase::Hibernated)).await;
+        want(
+            &bench.local,
+            Want::Want {
+                machine: name.into(),
+                phase: Phase::Running,
+            },
+        )
+        .await;
+        want(&bench.local, phase_of(name, Phase::Running)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while depth(bench) > super::super::LONGEST {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("its memory is made short");
+    bench.local.state().machines[&id].regions[0].layers.clone()
+}
+
+/// The layers the host module still holds of those named.
+fn still_held(bench: &Bench, layers: &[MemoryLayerName]) -> Vec<MemoryLayerName> {
+    let module = bench.memory.0.lock().unwrap();
+    layers
+        .iter()
+        .filter(|layer| {
+            module.layers.contains(*layer)
+                || module
+                    .regions
+                    .values()
+                    .any(|(under, own)| own == *layer || under.contains(*layer))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Waits until the host module holds none of `layers`, or 10 s have passed;
+/// answers what it still holds.
+async fn let_go(bench: &Bench, layers: &[MemoryLayerName]) -> Vec<MemoryLayerName> {
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while !still_held(bench, layers).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    still_held(bench, layers)
+}
+
+/// A machine whose memory was merged here and that then stops leaves no
+/// layer of it in the host module: the merged layer, which only its region
+/// had and which the cluster forgets with the region, is given up with it.
+#[tokio::test]
+async fn a_merged_layer_is_given_up_when_its_machine_stops() {
+    let bench = Bench::new().await;
+    bench.create("m-merged-stops", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-merged-stops", Phase::Running)).await;
+    let layers = made_short(&bench, "m-merged-stops").await;
+    want(
+        &bench.local,
+        Want::Want {
+            machine: "m-merged-stops".into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("m-merged-stops", Phase::Stopped)).await;
+    let left = let_go(&bench, &layers).await;
+    assert!(
+        left.is_empty(),
+        "the stopped machine's layers are given up, the merged one too; still held: {left:?} of {layers:?}"
+    );
+    bench.end().await;
+}
+
+/// Captures machine `name` into point `point` and waits until the point is
+/// ready; answers the layers of memory the point has.
+async fn captured(bench: &Bench, name: &str, point: &str) -> Vec<MemoryLayerName> {
+    want(
+        &bench.local,
+        Want::Capture {
+            machine: name.into(),
+            point: point.into(),
+        },
+    )
+    .await;
+    want(
+        &bench.local,
+        until(Awaited::Ready {
+            point: point.into(),
+        }),
+    )
+    .await;
+    bench.local.state().points[&PointId::from(point)]
+        .memory()
+        .cloned()
+        .collect()
+}
+
+async fn stopped(bench: &Bench, name: &str) {
+    want(
+        &bench.local,
+        Want::Want {
+            machine: name.into(),
+            phase: Phase::Stopped,
+        },
+    )
+    .await;
+    want(&bench.local, phase_of(name, Phase::Stopped)).await;
+}
+
+/// A layer another machine's region here still has under it stays when the
+/// first machine stops, and goes once that one stops too.
+#[tokio::test]
+async fn a_layer_another_machines_region_has_stays_until_that_machine_stops() {
+    let bench = Bench::new().await;
+    bench.create("m-shared", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-shared", Phase::Running)).await;
+    let in_point = captured(&bench, "m-shared", "p-shared").await;
+    want(
+        &bench.local,
+        Want::CarryOn {
+            point: "p-shared".into(),
+            machine: "n-shared".into(),
+        },
+    )
+    .await;
+    want(&bench.local, phase_of("n-shared", Phase::Running)).await;
+    let id = MachineId::from("m-shared");
+    let mine = bench.local.state().machines[&id].regions[0].layers.clone();
+    let shared: Vec<MemoryLayerName> = in_point
+        .iter()
+        .filter(|layer| mine.contains(*layer))
+        .cloned()
+        .collect();
+    assert!(!shared.is_empty(), "the machines share the point's layers");
+    stopped(&bench, "m-shared").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        still_held(&bench, &shared),
+        shared,
+        "a layer the other machine's region has under it stays"
+    );
+    stopped(&bench, "n-shared").await;
+    let left = let_go(&bench, &shared).await;
+    assert!(left.is_empty(), "once no region has it, it goes: {left:?}");
+    bench.end().await;
+}
+
+/// A layer a region this worker does not hold still has under it in the host
+/// module is kept when its machine stops; the machine's other layers go.
+#[tokio::test]
+async fn a_layer_still_in_use_in_the_host_module_is_kept() {
+    let bench = Bench::new().await;
+    bench.create("m-foreign", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-foreign", Phase::Running)).await;
+    let in_point = captured(&bench, "m-foreign", "p-foreign").await;
+    let layers = bench.local.state().machines[&MachineId::from("m-foreign")].regions[0]
+        .layers
+        .clone();
+    let foreign = in_point[0].clone();
+    bench.memory.0.lock().unwrap().regions.insert(
+        RegionName::from("region-not-held"),
+        (vec![foreign.clone()], MemoryLayerName::from("not-held.own")),
+    );
+    stopped(&bench, "m-foreign").await;
+    let others: Vec<MemoryLayerName> = layers
+        .iter()
+        .filter(|layer| **layer != foreign)
+        .cloned()
+        .collect();
+    let left = let_go(&bench, &others).await;
+    assert!(left.is_empty(), "the machine's other layers go: {left:?}");
+    assert_eq!(
+        still_held(&bench, std::slice::from_ref(&foreign)),
+        vec![foreign],
+        "the layer the host module still has in use is kept"
+    );
+    bench.end().await;
+}
+
+/// A layer of a point not yet whole in the pool is kept when its machine
+/// stops, as the only copy of what the point lacks, and goes once the pool
+/// has it.
+#[tokio::test]
+async fn a_layer_a_point_has_not_whole_in_the_pool_stays_until_it_is_whole() {
+    let bench = Bench::new().await;
+    bench.create("m-unsaved", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-unsaved", Phase::Running)).await;
+    let in_point = captured(&bench, "m-unsaved", "p-unsaved").await;
+    bench
+        .local
+        .change(|state| {
+            for layer in &in_point {
+                if let Some(found) = state.memory.get_mut(layer) {
+                    found.whole = false;
+                }
+            }
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m-unsaved")) {
+                m.wanted = Phase::Stopped;
+            }
+        })
+        .unwrap();
+    want(&bench.local, phase_of("m-unsaved", Phase::Stopped)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        still_held(&bench, &in_point),
+        in_point,
+        "a point's layer not yet whole in the pool is kept"
+    );
+    bench
+        .local
+        .change(|state| {
+            for layer in &in_point {
+                if let Some(found) = state.memory.get_mut(layer) {
+                    found.whole = true;
+                    found.here.insert("worker-0".into());
+                }
+            }
+        })
+        .unwrap();
+    let left = let_go(&bench, &in_point).await;
+    assert!(left.is_empty(), "once whole in the pool it goes: {left:?}");
+    bench.end().await;
+}
+
+/// A machine that moves away leaves none of its layers in the host module
+/// here, the merged one included.
+#[tokio::test]
+async fn a_machine_that_moves_away_leaves_none_of_its_layers() {
+    let bench = Bench::new().await;
+    bench.create("m-away", "10.64.0.3").await;
+    want(&bench.local, phase_of("m-away", Phase::Running)).await;
+    let layers = made_short(&bench, "m-away").await;
+    let id = MachineId::from("m-away");
+    bench
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&id) {
+                m.moving = Some("worker-1".into());
+            }
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.local.state().machines[&id].on != Some("worker-1".into()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the machine moves away");
+    let left = let_go(&bench, &layers).await;
+    assert!(left.is_empty(), "none of its layers is left here: {left:?}");
+    bench.end().await;
+}

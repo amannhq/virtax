@@ -571,7 +571,9 @@ impl State {
             found.moving = None;
             found.from = None;
             found.arriving = Some(switch.from.clone());
+            found.regions.clear();
         }
+        self.forget_unreferenced_memory();
         Ok(())
     }
 
@@ -1464,7 +1466,25 @@ impl State {
                 self.volumes.remove(&disk.volume);
             }
         }
+        if matches!(to, Phase::Stopped | Phase::Hibernated) {
+            self.forget_unreferenced_memory();
+        }
         Ok(())
+    }
+
+    /// Forgets every layer of memory that no machine's region and no point
+    /// names any more, as the cluster's collection does in the same change
+    /// that lets go of the last thing naming it.
+    fn forget_unreferenced_memory(&mut self) {
+        let named: BTreeSet<MemoryLayerName> = self
+            .machines
+            .values()
+            .flat_map(|machine| &machine.regions)
+            .flat_map(|region| &region.layers)
+            .chain(self.points.values().flat_map(Point::memory))
+            .cloned()
+            .collect();
+        self.memory.retain(|layer, _| named.contains(layer));
     }
 
     fn taken(&mut self, id: &PointId, taken: &Taken) -> Result<(), Refused> {
