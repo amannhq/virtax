@@ -1320,6 +1320,123 @@ fn install_node_starts_the_workers_programs_before_it_lets_the_swap_go() {
     assert!(started < let_go, "the programs are started before");
 }
 
+/// Runs install-node.sh's `ensure_amd_avic` or `ensure_intel_apicv` (by
+/// `function`) on a host whose kvm module `module` has `param` off and whose
+/// CPU can have it, with the worker running, then `then`; answers whether the
+/// run succeeded, the calls the stand-ins saw, and what it said.
+fn kvm_reload(
+    function: &str,
+    module: &str,
+    param: &str,
+    cpu: &str,
+    then: &str,
+) -> (bool, Vec<String>, String) {
+    let dir = TempDir::new().expect("temp dir");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin dir");
+    let calls = dir.path().join("calls");
+    let log = calls.display().to_string();
+    let modules = dir.path().join("modules");
+    std::fs::write(&modules, format!("{module} 1 0 - Live 0x0\n")).expect("loaded modules");
+    let parameters = dir.path().join("parameters");
+    std::fs::create_dir_all(&parameters).expect("parameters dir");
+    std::fs::write(parameters.join(param), "N\n").expect("the parameter");
+    let cpuinfo = dir.path().join("cpuinfo");
+    std::fs::write(&cpuinfo, format!("flags\t\t: fpu {cpu}\n")).expect("cpuinfo");
+    for (name, body) in [
+        (
+            "systemctl",
+            format!("echo \"systemctl $*\" >> {log}\nif [ \"$1\" = is-active ]; then exit 0; fi\n"),
+        ),
+        ("rmmod", format!("echo \"rmmod $*\" >> {log}\n")),
+        (
+            "modprobe",
+            format!(
+                "echo \"modprobe $*\" >> {log}\necho Y > {}\n",
+                parameters.join(param).display()
+            ),
+        ),
+    ] {
+        crate::stubs::executable(&bin.join(name), &format!("#!/bin/sh\n{body}"));
+    }
+    let reload = install_node_function(function)
+        .replace("/sbin/", "")
+        .replace("/proc/modules", &modules.display().to_string())
+        .replace("/proc/cpuinfo", &cpuinfo.display().to_string())
+        .replace(
+            &format!("/sys/module/{module}/parameters"),
+            &parameters.display().to_string(),
+        )
+        .replace(
+            "/etc/modprobe.d",
+            &dir.path().join("modprobe.d").display().to_string(),
+        );
+    let script = format!(
+        "set -euo pipefail\nscratch='{}'\nrestart_worker=0\ndaemon_reload=0\nswap_armed=0\nswap_dest=''\nswap_before=''\nswap_new_loaded=0\nprograms_down=0\nsay() {{ :; }}\n{}\n{}\n{}\n{}\ntrap swap_put_back EXIT\n{reload}\n{function}\n{then}\n",
+        dir.path().display(),
+        install_node_function("is_module_param_enabled"),
+        install_node_function("worker_program_files"),
+        install_node_function("put_back_worker_programs"),
+        install_node_function("swap_put_back")
+            .replace("/proc/modules", &modules.display().to_string()),
+    );
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .expect("bash runs");
+    let seen = std::fs::read_to_string(&calls)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    (
+        output.status.success(),
+        seen,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn a_failure_after_the_worker_is_stopped_to_reload_kvm_starts_it_again() {
+    for (function, module, param, cpu) in [
+        ("ensure_amd_avic", "kvm_amd", "avic", "avic"),
+        ("ensure_intel_apicv", "kvm_intel", "enable_apicv", "apicv"),
+    ] {
+        let (ok, calls, said) = kvm_reload(function, module, param, cpu, "false");
+        assert!(!ok, "{function}: the run stops");
+        assert_eq!(
+            calls,
+            vec![
+                "systemctl is-active --quiet virtax-worker.service".to_owned(),
+                "systemctl stop virtax-worker.service".to_owned(),
+                format!("rmmod {module}"),
+                format!("modprobe {module}"),
+                "systemctl start virtax-storage.service virtax-worker.service".to_owned(),
+            ],
+            "{function}: the worker stopped to reload kvm is started again"
+        );
+        assert!(
+            said.contains("the run stopped with the worker's programs stopped: the worker's programs are started again"),
+            "{function}: {said}"
+        );
+        let (ok, calls, _) = kvm_reload(function, module, param, cpu, "programs_down=0");
+        assert!(ok, "{function}: {calls:?}");
+        assert!(
+            !calls.iter().any(|call| call.starts_with("systemctl start")),
+            "{function}: a run that goes on leaves the start to the service section: {calls:?}"
+        );
+    }
+}
+
 fn uname_r() -> String {
     String::from_utf8(
         Command::new("uname")

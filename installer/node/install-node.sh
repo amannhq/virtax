@@ -212,7 +212,8 @@ swap_armed=0
 swap_dest=""
 swap_before=""
 swap_new_loaded=0
-# The worker's programs are stopped for the swap: from the stop until the service section has started them again.
+# The worker's programs are stopped, for the swap or to reload kvm: from the stop until the service section has started
+# them again.
 programs_down=0
 
 # The worker's programs and units, as a swap keeps them to put them back.
@@ -248,8 +249,9 @@ put_back_worker_programs() {
 
 # When the run ends with a swap armed, whatever failed: the worker's programs and units before and the module before
 # are installed and loaded again (the new module, if loaded, unloaded first: nothing can hold anything in it with the
-# programs stopped), so that the node is as it was. When it ends with the programs stopped after the swap finished,
-# they are started on the new module. Each step is tried on its own; none stops the others, and what happened is said.
+# programs stopped), so that the node is as it was. When it ends with the programs stopped after the swap finished, or
+# stopped to reload kvm, they are started again. Each step is tried on its own; none stops the others, and what
+# happened is said.
 swap_put_back() {
     [ "$swap_armed" -eq 1 ] || [ "$programs_down" -eq 1 ] || return 0
     set +e
@@ -274,7 +276,7 @@ swap_put_back() {
         elif [ "$swap_new_loaded" -eq 0 ]; then
             said+=("the host module before is still loaded")
         fi
-    else
+    elif [ "$swap_new_loaded" -eq 1 ]; then
         said+=("the new host module stays")
     fi
     [ "$daemon_reload" -eq 0 ] || systemctl daemon-reload
@@ -289,8 +291,10 @@ swap_put_back() {
     done
     if [ "$swap_armed" -eq 1 ]; then
         echo "the host module's swap did not finish: $message" >&2
-    else
+    elif [ "$swap_new_loaded" -eq 1 ]; then
         echo "the run stopped after the host module was swapped: $message" >&2
+    else
+        echo "the run stopped with the worker's programs stopped: $message" >&2
     fi
 }
 
@@ -612,6 +616,7 @@ ensure_amd_avic() {
 
     if systemctl is-active --quiet virtax-worker.service 2>/dev/null; then
         say "stopping virtax-worker to reload kvm_amd with avic=1"
+        programs_down=1
         systemctl stop virtax-worker.service
         restart_worker=1
     fi
@@ -700,6 +705,7 @@ ensure_intel_apicv() {
 
     if systemctl is-active --quiet virtax-worker.service 2>/dev/null; then
         say "stopping virtax-worker to reload kvm_intel with APICv/IPIv enabled"
+        programs_down=1
         systemctl stop virtax-worker.service
         restart_worker=1
     fi
