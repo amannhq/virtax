@@ -1051,9 +1051,29 @@ fn a_follower_behind_the_grants_reads_on_from_the_places_the_writer_named() {
         .expect("a follow");
     overwrite(&mut model, &disk, 2, 3 * MIB);
     disk.flush().expect("a flush");
-    let released = source
+    let mut released = source
         .release(&volume, Duration::from_secs(30))
         .expect("a release");
+    if released
+        .tail
+        .newest
+        .is_some_and(|newest| newest.at >= released.tail.end)
+    {
+        source.resume(&volume).expect("taken back");
+        model.write(&disk, 0, &pattern(3, 4096));
+        disk.flush().expect("a flush");
+        released = source
+            .release(&volume, Duration::from_secs(30))
+            .expect("a release");
+    }
+    assert!(
+        released
+            .tail
+            .newest
+            .is_none_or(|newest| newest.at < released.tail.end),
+        "the log goes on past its newest checkpoint, which a follower reads from: {:?}",
+        released.tail
+    );
     let pool = std::fs::File::open(place.dir.path().join("pool")).expect("the pool's file");
     let log_ordinal = |at: u64| -> Option<u64> {
         use std::os::unix::fs::FileExt;
