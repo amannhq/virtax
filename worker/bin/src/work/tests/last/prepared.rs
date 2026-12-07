@@ -13,13 +13,13 @@ fn built() -> vmm::AsBuilt {
 
 /// What each vmm of the worker holds: how it was built ahead and with what
 /// memory, the state it was restored from, and the taps it held.
-type Vmms = Vec<(
+pub(super) type Vmms = Vec<(
     Option<(vmm::AsBuilt, Option<String>)>,
     Option<Vec<u8>>,
     Vec<String>,
 )>;
 
-fn vmms(processes: &FakeProcesses) -> Vmms {
+pub(super) fn vmms(processes: &FakeProcesses) -> Vmms {
     processes
         .running
         .lock()
@@ -36,7 +36,7 @@ fn vmms(processes: &FakeProcesses) -> Vmms {
         .collect()
 }
 
-async fn prepared(processes: &FakeProcesses) {
+pub(super) async fn prepared(processes: &FakeProcesses) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !vmms(processes)
             .iter()
