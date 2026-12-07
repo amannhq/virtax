@@ -1077,7 +1077,7 @@ impl Vmm for FakeVmm {
         }
         let request = request.into_inner();
         {
-            let mut held = self.0.lock().unwrap();
+            let held = self.0.lock().unwrap();
             if held.holding.is_some() {
                 return Err(Status::failed_precondition(
                     "this vmm already has a machine",
@@ -1101,6 +1101,10 @@ impl Vmm for FakeVmm {
                     },
                 ));
             }
+        }
+        self.6.gate.pass(overtaken::Step::Prepare).await;
+        {
+            let mut held = self.0.lock().unwrap();
             held.prepared = Some((
                 request.built.unwrap_or_default(),
                 request

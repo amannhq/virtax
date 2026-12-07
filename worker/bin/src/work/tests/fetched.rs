@@ -475,7 +475,7 @@ impl Arriving {
                     .lock()
                     .await
                     .get(&MachineId::from("m"))
-                    .and_then(|receiving| receiving.prepared.borrow().clone());
+                    .and_then(|receiving| receiving.prepared.borrow().said.clone());
                 match told {
                     Some(Prepared::Not(why)) if why.contains("being brought") => {}
                     Some(prepared) => return prepared,
@@ -520,7 +520,7 @@ impl Arriving {
                     .lock()
                     .await
                     .get(&MachineId::from("m"))
-                    .and_then(|receiving| receiving.prepared.borrow().clone());
+                    .and_then(|receiving| receiving.prepared.borrow().said.clone());
                 if let Some(prepared) = told {
                     return prepared;
                 }
@@ -793,4 +793,79 @@ fn what_a_fetch_left_when_the_worker_ended_is_removed_when_it_starts_again() {
     assert!(!earlier.exists());
     assert!(own.exists(), "a fetch of this run is its own");
     assert!(kept.exists(), "kept assets stay");
+}
+
+/// A vmm that never answers the build ahead that follows a fetch does not
+/// hold the carry-on back: it is decided at once, as failed, so that the
+/// vmm being built is ended and another takes the machine.
+#[tokio::test]
+async fn a_build_ahead_after_the_fetch_that_never_answers_holds_nothing_back() {
+    let gained = gained(Gain::Library);
+    let mut arriving = arriving(&gained.name, Source::Shows(gained.file.clone())).await;
+    *arriving.processes.starts.gate.at.lock().unwrap() = Some(super::overtaken::Step::Prepare);
+    arriving.first_said().await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        arriving.processes.starts.gate.reached.cancelled(),
+    )
+    .await
+    .expect("the build ahead after the fetch reaches the vmm");
+    let (prepared, took) = tokio::time::timeout(Duration::from_secs(5), arriving.last_decided())
+        .await
+        .expect("the carry-on is decided");
+    assert!(
+        took < Duration::from_secs(1),
+        "decided in {took:?}, without waiting for the build"
+    );
+    assert!(
+        matches!(&prepared, Prepared::Failed(why) if why.contains("being built ahead")),
+        "{prepared:?}"
+    );
+    arriving.processes.starts.gate.released.cancel();
+    arriving.end().await;
+}
+
+/// A first build ahead that the vmm answers only after the carry-on was
+/// decided never leaves a vmm built ahead behind that decision: the carry-on
+/// is decided within the bound of one build, as failed, and the vmm that was
+/// being built is ended, as a failed one is.
+#[tokio::test]
+async fn a_first_build_ahead_answered_after_the_decision_leaves_nothing_built_ahead() {
+    let gained = gained(Gain::Library);
+    let mut arriving = arriving(&gained.name, Source::Shows(gained.file.clone())).await;
+    let kept = arriving.kept(&gained.name);
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::copy(&gained.file, &kept).unwrap();
+    *arriving.processes.starts.gate.at.lock().unwrap() = Some(super::overtaken::Step::Prepare);
+    arriving
+        .client
+        .pages(tokio_stream::iter(vec![crate::proto::PageChunk {
+            machine: "m".into(),
+            round: 0,
+            at: 0,
+            data: vec![0xab; 4096].into(),
+            ..Default::default()
+        }]))
+        .await
+        .expect("the pages are held");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        arriving.processes.starts.gate.reached.cancelled(),
+    )
+    .await
+    .expect("the first build ahead reaches the vmm");
+    let (prepared, took) = arriving.last_decided().await;
+    assert!(
+        took <= crate::work::BUILDING_AHEAD + Duration::from_millis(500),
+        "decided in {took:?}"
+    );
+    assert!(matches!(prepared, Prepared::Failed(_)), "{prepared:?}");
+    arriving.shared.end_kept(&MachineId::from("m")).await;
+    arriving.processes.starts.gate.released.cancel();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !arriving.built_ahead(),
+        "no vmm is left built ahead behind the decision"
+    );
+    arriving.end().await;
 }
