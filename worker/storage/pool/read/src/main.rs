@@ -1,7 +1,8 @@
 //! Saves places of the shared pool into local files, read only, and reads a
 //! disk layer back out of them. Against the pool it connects one controller
 //! per pool volume it reads, sends Identify to find the volume by its NGUID,
-//! and Read to that volume; it sends no Write, Flush, Write Zeroes, Dataset
+//! and Read to that volume; `identify` also reads the asymmetric namespace
+//! access log (Get Log Page). It sends no Write, Flush, Write Zeroes, Dataset
 //! Management or reservation command to anything.
 
 mod controller;
@@ -65,8 +66,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Lists the namespaces the controller shows (Identify only).
-    Identify,
+    /// Lists what the controllers of `paths` paths, from `--addr` on, say of
+    /// themselves, their namespaces and their asymmetric access (Identify and
+    /// the asymmetric namespace access log only).
+    Identify {
+        #[arg(
+            long,
+            default_value_t = 1,
+            help = "how many paths, at consecutive addresses from --addr"
+        )]
+        paths: u8,
+    },
     /// Reads every place named in `places` ("POOL OFFSET" per line, in the
     /// order given) into `out`/POOL-OFFSET, skipping a place already saved
     /// whole, and records each in `out`/manifest.tsv.
@@ -186,23 +196,111 @@ impl Cli {
     }
 }
 
-fn identify(cli: &Cli) -> Result<()> {
-    let mut c = Controller::connect(cli.target(), &cli.subnqn, &cli.identity()?, cli.kato_ms)?;
-    for ns in c.namespaces()? {
-        let named = POOLS
-            .iter()
-            .find(|(_, nguid)| uuid(nguid).is_ok_and(|n| n == ns.nguid))
-            .map_or("-", |(name, _)| *name);
+fn pool_name(nguid: &[u8; 16]) -> &'static str {
+    POOLS
+        .iter()
+        .find(|(_, n)| uuid(n).is_ok_and(|n| n == *nguid))
+        .map_or("-", |(name, _)| *name)
+}
+
+fn ana_state(code: u8) -> &'static str {
+    match code & 0xf {
+        0x1 => "optimized",
+        0x2 => "non-optimized",
+        0x3 => "inaccessible",
+        0x4 => "persistent-loss",
+        0xf => "change",
+        _ => "reserved",
+    }
+}
+
+fn identify(cli: &Cli, paths: u8) -> Result<()> {
+    let identity = cli.identity()?;
+    for i in 0..paths {
+        let addr = Ipv4Addr::from(u32::from(cli.addr) + u32::from(i));
+        let target = SocketAddr::V4(SocketAddrV4::new(addr, cli.port));
+        let mut c = match Controller::connect(target, &cli.subnqn, &identity, cli.kato_ms) {
+            Ok(c) => c,
+            Err(e) => {
+                println!("path {target}: no controller: {e}");
+                continue;
+            }
+        };
+        let shown = identify_path(&mut c, target);
+        let _ = c.shutdown();
+        if let Err(e) = shown {
+            println!("path {target}: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+fn identify_path(c: &mut Controller, target: SocketAddr) -> Result<()> {
+    let id = c.identify(0, 1, 0)?;
+    let text = |r: std::ops::Range<usize>| String::from_utf8_lossy(&id[r]).trim().to_owned();
+    let ana = id[76] & (1 << 3) != 0;
+    println!(
+        "path {target}: cntlid {} model {:?} firmware {:?} cmic {:#04x} ana {} anatt {} s anacap {:#04x} anagrpmax {} nanagrpid {}",
+        c.cntlid,
+        text(24..64),
+        text(64..72),
+        id[76],
+        if ana { "reported" } else { "not reported" },
+        id[342],
+        id[343],
+        pdu::le32(&id, 344),
+        pdu::le32(&id, 348),
+    );
+    let namespaces = c.namespaces()?;
+    for ns in &namespaces {
         println!(
-            "nsid {} nguid {} {} GiB {}-byte blocks {}",
+            "path {target}: nsid {} nguid {} {} GiB {}-byte blocks group {} {}",
             ns.nsid,
             hex(&ns.nguid),
             (ns.blocks << ns.lba_shift) >> 30,
             1u64 << ns.lba_shift,
-            named
+            ns.ana_group,
+            pool_name(&ns.nguid),
         );
     }
-    let _ = c.shutdown();
+    if !ana {
+        return Ok(());
+    }
+    let log = c.ana_log()?;
+    let groups = usize::from(pdu::le16(&log, 8));
+    println!(
+        "path {target}: ana log change {} groups {groups}",
+        pdu::le64(&log, 0)
+    );
+    let mut at = 16;
+    for _ in 0..groups {
+        if at + 32 > log.len() {
+            break;
+        }
+        let group = pdu::le32(&log, at);
+        let count = pdu::le32(&log, at + 4) as usize;
+        let state = ana_state(log[at + 16]);
+        let nsids: Vec<u32> = (0..count)
+            .map(|k| at + 32 + k * 4)
+            .take_while(|&o| o + 4 <= log.len())
+            .map(|o| pdu::le32(&log, o))
+            .collect();
+        let named: Vec<String> = nsids
+            .iter()
+            .map(|n| {
+                let name = namespaces
+                    .iter()
+                    .find(|ns| ns.nsid == *n)
+                    .map_or("-", |ns| pool_name(&ns.nguid));
+                format!("{n}({name})")
+            })
+            .collect();
+        println!(
+            "path {target}: group {group} {state} nsids {}",
+            named.join(" ")
+        );
+        at += 32 + count * 4;
+    }
     Ok(())
 }
 
@@ -504,7 +602,7 @@ fn read_out(args: &LayerArgs, offset: u64, len: u64, out: &Path) -> Result<()> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
-        Command::Identify => identify(&cli),
+        Command::Identify { paths } => identify(&cli, *paths),
         Command::Dump {
             places,
             out,

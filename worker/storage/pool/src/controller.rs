@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use crate::Target;
 use crate::error::{Fault, Step};
 use crate::pdu::{
-    self, ANY_CONTROLLER, Cns, ControllerIdentity, IDENTIFY_DATA, NamespaceIdentity, Property, Sqe,
+    self, ANA_DESCRIPTOR, ANA_HEADER, ANY_CONTROLLER, AnaLog, Cns, ControllerIdentity,
+    IDENTIFY_DATA, NamespaceIdentity, Property, Sqe,
 };
 use crate::wire::Wire;
 
@@ -15,6 +16,8 @@ const SHUTDOWN: u64 = ENABLE | (1 << 14);
 const READY: u64 = 1;
 const FATAL: u64 = 1 << 1;
 const AUTHENTICATION: u64 = 0x3 << 16;
+/// The most one command reads of the asymmetric access log.
+const ANA_LARGEST: usize = 64 << 10;
 
 pub(crate) struct Controller {
     wire: Wire,
@@ -154,6 +157,58 @@ impl Controller {
 
     pub fn find(&mut self, nguid: &[u8; 16]) -> Result<Option<NamespaceIdentity>, Fault> {
         Ok(self.namespaces()?.into_iter().find(|n| n.nguid == *nguid))
+    }
+
+    /// The asymmetric access log's change count and how many groups it
+    /// describes, from its header alone.
+    pub fn ana_change(&mut self) -> Result<(u64, usize), Fault> {
+        let mut b = vec![0u8; ANA_HEADER];
+        self.read_ana(&mut b, 0)?;
+        Ok((AnaLog::change_of(&b), AnaLog::described(&b)))
+    }
+
+    fn read_ana(&mut self, into: &mut [u8], offset: u64) -> Result<(), Fault> {
+        self.wire
+            .command(
+                Step::AnaLog,
+                Sqe::ana_log(into.len(), true, offset),
+                &[],
+                Some(into),
+            )
+            .map(|_| ())
+    }
+
+    /// The asymmetric access log's groups and their states, without their
+    /// namespaces: as many commands as the log needs, none larger than the
+    /// controller takes, read again whole when its header changed meanwhile
+    /// (at most three times; the last read is taken).
+    pub fn ana_groups(&mut self, described: usize) -> Result<AnaLog, Fault> {
+        let largest = self
+            .largest_transfer()
+            .map_or(ANA_LARGEST, |t| (t as usize).min(ANA_LARGEST))
+            .max(ANA_HEADER)
+            / 4
+            * 4;
+        let mut described = described;
+        let mut read = Vec::new();
+        for _ in 0..3 {
+            let total = ANA_HEADER + described * ANA_DESCRIPTOR;
+            read = vec![0u8; total];
+            let mut at = 0;
+            while at < total {
+                let len = (total - at).min(largest);
+                self.read_ana(&mut read[at..at + len], at as u64)?;
+                at += len;
+            }
+            let now = AnaLog::described(&read);
+            let first = AnaLog::change_of(&read);
+            let whole = now <= described && (total <= largest || self.ana_change()?.0 == first);
+            if whole {
+                break;
+            }
+            described = now.max(described);
+        }
+        Ok(AnaLog::parse_groups(&read))
     }
 
     pub fn keep_alive(&mut self) -> Result<(), Fault> {

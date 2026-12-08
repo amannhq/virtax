@@ -76,6 +76,31 @@ impl<T> Queues<T> {
         self.of(class).push_front(item);
     }
 
+    /// Sends again what was answered with a refusal for its path's sake:
+    /// ahead of the rest of its class, and never ahead of the other class's
+    /// turn.
+    pub fn push_again(&mut self, class: Class, item: T) {
+        self.of(class).push_front(item);
+    }
+
+    /// Takes the next command as [`Queues::pop`] does, with whose turn it was
+    /// before, to give to [`Queues::put_back`] when it cannot be sent yet.
+    pub fn pop_turn(&mut self) -> Option<(Class, T, u32)> {
+        let before = self.streak;
+        self.pop().map(|(class, item)| (class, item, before))
+    }
+
+    /// Puts back, where it was, a command taken with [`Queues::pop_turn`]
+    /// that could not be sent: the turns stand exactly as they were before it
+    /// was taken. A turn not spent is not counted: neither does a background
+    /// command taken only because nothing waited go ahead of waited work that
+    /// comes meanwhile, nor do waited commands that could not be sent make
+    /// background work due.
+    pub fn put_back(&mut self, class: Class, item: T, before: u32) {
+        self.streak = before;
+        self.of(class).push_front(item);
+    }
+
     pub fn pop(&mut self) -> Option<(Class, T)> {
         let background_due = self.streak >= BACKGROUND_EVERY;
         if !self.background.is_empty() && (self.waited.is_empty() || background_due) {
@@ -174,5 +199,64 @@ mod tests {
         assert_eq!(queues.pop(), Some((Class::Background, 2)));
         assert_eq!(queues.pop(), Some((Class::Waited, 1)));
         assert!(queues.is_empty());
+    }
+
+    #[test]
+    fn background_work_sent_again_waits_for_its_turn_behind_waited_work() {
+        let mut queues = Queues::default();
+        for index in 0..4 {
+            queues.push_back(Class::Waited, ("waited", index));
+        }
+        for index in 0..4 {
+            queues.push_again(Class::Background, ("again", index));
+        }
+        let first: Vec<&str> = std::iter::from_fn(|| queues.pop())
+            .take(4)
+            .map(|(_, (what, _))| what)
+            .collect();
+        assert_eq!(first, ["waited"; 4]);
+        let mut queues = Queues::default();
+        queues.push_back(Class::Background, ("background", 0));
+        queues.push_again(Class::Background, ("again", 1));
+        assert_eq!(queues.pop().map(|(_, (what, _))| what), Some("again"));
+    }
+
+    #[test]
+    fn a_command_put_back_after_its_turn_leaves_the_turns_as_they_were() {
+        let mut queues = Queues::default();
+        queues.push_back(Class::Background, 1);
+        let (class, item, before) = queues.pop_turn().expect("one waits");
+        queues.push_back(Class::Waited, 2);
+        queues.put_back(class, item, before);
+        assert_eq!(queues.pop(), Some((Class::Waited, 2)));
+        let mut queues = Queues::default();
+        for index in 0..BACKGROUND_EVERY {
+            queues.push_back(Class::Waited, index);
+        }
+        queues.push_back(Class::Background, 100);
+        queues.push_back(Class::Waited, 200);
+        for _ in 0..BACKGROUND_EVERY {
+            queues.pop();
+        }
+        let (class, item, before) = queues.pop_turn().expect("the background's turn");
+        assert_eq!(item, 100);
+        queues.put_back(class, item, before);
+        assert_eq!(
+            queues.pop(),
+            Some((Class::Background, 100)),
+            "a due turn stays due"
+        );
+        let mut queues = Queues::default();
+        queues.push_back(Class::Background, 1);
+        queues.push_back(Class::Waited, 2);
+        for _ in 0..2 * BACKGROUND_EVERY {
+            let (class, item, before) = queues.pop_turn().expect("waits");
+            queues.put_back(class, item, before);
+        }
+        assert_eq!(
+            queues.pop(),
+            Some((Class::Waited, 2)),
+            "turns not spent are not counted"
+        );
     }
 }

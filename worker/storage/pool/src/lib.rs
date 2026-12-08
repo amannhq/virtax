@@ -3,6 +3,7 @@ mod command;
 mod controller;
 mod error;
 mod link;
+mod path;
 mod pdu;
 mod volume;
 mod wire;
@@ -25,11 +26,13 @@ use bytes::{Bytes, BytesMut};
 
 use crate::command::{Finish, Op, Work};
 use crate::controller::Controller;
-use crate::volume::{KATO, Limits, Namespace, QUEUES, Shared, Zeroes};
+use crate::path::Paths;
+use crate::volume::{Held, KATO, Limits, Namespace, QUEUES, Reader, Shared, Zeroes};
 
 pub use crate::class::{BACKGROUND_EVERY, Class, Queues, class, in_background};
 pub use crate::error::{ConfigError, Fault, PoolError, Step};
-pub use crate::pdu::{ControllerIdentity, NamespaceIdentity, PduKind, Protocol, Status};
+pub use crate::path::Access;
+pub use crate::pdu::{AnaState, ControllerIdentity, NamespaceIdentity, PduKind, Protocol, Status};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -107,6 +110,44 @@ fn wait<T: Send + 'static>(
 
 type Tried = Result<(Controller, Option<NamespaceIdentity>), Fault>;
 
+/// Sets up a controller on each of `paths` at once, and looks in each for the
+/// namespace with the volume's NGUID.
+fn try_paths(config: &Config, paths: &[usize]) -> Vec<(usize, Tried)> {
+    let target = &config.target;
+    thread::scope(|s| {
+        let running: Vec<_> = paths
+            .iter()
+            .map(|&at| {
+                let path = target.paths[at];
+                let handle = s.spawn(move || {
+                    let mut c = Controller::connect(target, path, KATO, config.timeout, QUEUES)?;
+                    let found = c.find(&config.nguid)?;
+                    Ok((c, found))
+                });
+                (at, handle)
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|(at, h)| {
+                (
+                    at,
+                    h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                )
+            })
+            .collect()
+    })
+}
+
+/// One controller set up at connect, with what its path is to the volume.
+struct Found {
+    path: usize,
+    controller: Controller,
+    identity: Option<NamespaceIdentity>,
+    reader: Option<Reader>,
+    access: Access,
+}
+
 struct Piece {
     lba: u64,
     blocks: u32,
@@ -116,67 +157,56 @@ struct Piece {
 
 impl PoolVolume {
     /// # Errors
-    /// `Config` for a config that cannot work, `NoNamespace` when the subsystem lacks the NGUID,
-    /// `Unreachable` when no controller could be set up. Controllers that fail here are retried in the background.
+    /// `Config` for a config that cannot work, `NoNamespace` when no path of
+    /// the subsystem shows the NGUID, `Unreachable` when no controller could be
+    /// set up. Controllers that fail here are retried in the background.
+    ///
+    /// On a target with asymmetric access every path is read: the volume is
+    /// connected once a connection is up on a path that serves it, waited for
+    /// as long as the timeout when one serves already and as long as the
+    /// target's transition time when the NGUID is known but no path serves it
+    /// yet; past that it is `Unreachable` with [`Fault::NotServed`].
     pub fn connect(config: &Config) -> Result<Self, PoolError> {
         validate(config)?;
         let target = &config.target;
-        let tries: Vec<(SocketAddr, Tried)> = thread::scope(|s| {
-            let running: Vec<_> = (0..config.connections)
-                .map(|i| {
-                    let path = target.paths[i % target.paths.len()];
-                    let handle = s.spawn(move || {
-                        let mut c =
-                            Controller::connect(target, path, KATO, config.timeout, QUEUES)?;
-                        let found = c.find(&config.nguid)?;
-                        Ok((c, found))
-                    });
-                    (path, handle)
-                })
-                .collect();
-            running
-                .into_iter()
-                .map(|(path, h)| {
-                    (
-                        path,
-                        h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
-                    )
-                })
-                .collect()
-        });
-        let mut first: Option<Namespace> = None;
+        let n = target.paths.len();
+        let first: Vec<usize> = (0..config.connections).map(|i| i % n).collect();
+        let mut tries = try_paths(config, &first);
+        let ana = tries
+            .iter()
+            .any(|(_, t)| matches!(t, Ok((c, _)) if c.identity.reports_ana));
+        let watched: Vec<usize> = match ana {
+            true => (0..n).filter(|p| !first.contains(p)).collect(),
+            false => Vec::new(),
+        };
+        let io = tries.len();
+        tries.extend(try_paths(config, &watched));
         let mut last: Option<(SocketAddr, Fault)> = None;
         let mut missing = false;
-        let controllers: Vec<Result<Controller, Fault>> = tries
-            .into_iter()
-            .map(|(path, tried)| {
-                let outcome = match tried {
-                    Ok((c, Some(found))) => match &first {
-                        None => {
-                            first = Some(Namespace {
-                                nsid: found.nsid,
-                                nguid: found.nguid,
-                                shift: found.block_shift,
-                                size: found.bytes(),
-                            });
-                            Ok(c)
-                        }
-                        Some(want) => volume::check_namespace(want, &found).map(|()| c),
-                    },
-                    Ok((_, None)) => {
-                        missing = true;
-                        Err(Fault::NoNamespace)
-                    }
-                    Err(fault) => Err(fault),
-                };
-                if let Err(fault) = &outcome {
-                    tracing::warn!(%path, %fault, "pool controller did not come up");
-                    last = Some((path, fault.clone()));
+        let mut found: Vec<Option<Found>> = Vec::with_capacity(tries.len());
+        let mut faults: Vec<Option<Fault>> = Vec::with_capacity(tries.len());
+        for (path, tried) in tries {
+            match tried {
+                Ok((controller, identity)) => {
+                    missing |= identity.is_none();
+                    found.push(Some(Found {
+                        path,
+                        controller,
+                        identity,
+                        reader: None,
+                        access: Access::Unread,
+                    }));
+                    faults.push(None);
                 }
-                outcome
-            })
-            .collect();
-        let Some(namespace) = first else {
+                Err(fault) => {
+                    tracing::warn!(path = %target.paths[path], %fault, "pool controller did not come up");
+                    last = Some((target.paths[path], fault.clone()));
+                    found.push(None);
+                    faults.push(Some(fault));
+                }
+            }
+        }
+        let Some(named) = found.iter().flatten().find_map(|f| f.identity.clone()) else {
             return Err(match (missing, last) {
                 (true, _) => PoolError::NoNamespace(config.nguid),
                 (false, Some((path, fault))) => PoolError::Unreachable { path, fault },
@@ -186,25 +216,160 @@ impl PoolVolume {
                 },
             });
         };
-        let limits = Limits::of(
-            &controllers.iter().flatten().collect::<Vec<_>>(),
-            namespace.shift,
-        );
+        let mut namespace = Namespace {
+            nsid: named.nsid,
+            nguid: named.nguid,
+            shift: named.block_shift,
+            size: named.bytes(),
+        };
+        let mut anatt = 0u8;
+        if ana {
+            for (i, slot) in found.iter_mut().enumerate() {
+                let Some(f) = slot.as_mut() else { continue };
+                anatt = anatt.max(f.controller.identity.anatt);
+                let mut reader = Reader::new(f.path, &namespace, f.identity.as_ref());
+                match reader.read(&mut f.controller, true, 0, false) {
+                    Ok(access) => {
+                        f.access = access.map_or(Access::Unattached, |read| read.access);
+                        f.reader = Some(reader);
+                    }
+                    Err(fault) => {
+                        tracing::warn!(path = %target.paths[f.path], %fault, "pool controller did not come up");
+                        faults[i] = Some(fault);
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        let mut states = vec![Access::Unread; n];
+        for f in found.iter().flatten() {
+            if states[f.path] == Access::Unread {
+                states[f.path] = f.access;
+            }
+        }
+        let transition = Duration::from_secs(u64::from(anatt)).max(config.timeout);
+        let paths = Paths::new(ana, transition, states.clone());
+        let serving = |f: &Found| paths.serves(f.path);
+        if let Some(from) = found
+            .iter()
+            .flatten()
+            .filter(|f| serving(f))
+            .find_map(|f| f.identity.clone())
+        {
+            namespace.shift = from.block_shift;
+            namespace.size = found
+                .iter()
+                .flatten()
+                .filter(|f| serving(f))
+                .filter_map(|f| f.identity.as_ref())
+                .filter(|i| i.nguid == namespace.nguid && i.block_shift == namespace.shift)
+                .map(NamespaceIdentity::bytes)
+                .max()
+                .unwrap_or(from.bytes());
+        } else if ana {
+            namespace.size = 0;
+        }
+        if ana {
+            for f in found.iter_mut().flatten() {
+                let disagrees = serving(f)
+                    && f.identity
+                        .as_ref()
+                        .is_some_and(|i| volume::check_namespace(&namespace, i).is_err());
+                if disagrees {
+                    tracing::warn!(path = %target.paths[f.path], "a path of the pool volume tells it otherwise; it is not used");
+                    f.access = Access::Disagrees;
+                    paths.observe(f.path, Access::Disagrees, paths.ticket());
+                }
+            }
+        }
+        let usable: Vec<&Controller> = found
+            .iter()
+            .flatten()
+            .filter(|f| {
+                ana || f
+                    .identity
+                    .as_ref()
+                    .is_some_and(|i| volume::check_namespace(&namespace, i).is_ok())
+            })
+            .map(|f| &f.controller)
+            .collect();
+        let limits = Limits::of(&usable, namespace.shift);
+        if usable
+            .iter()
+            .any(|c| Limits::of(&[c], namespace.shift) != limits)
+        {
+            tracing::info!(
+                largest = limits.transfer,
+                "the paths of the pool volume take commands of different sizes; it works by the smallest"
+            );
+        }
+        if ana {
+            for (path, access) in paths.states().iter().enumerate() {
+                tracing::info!(nsid = namespace.nsid, path = %target.paths[path], state = %access, "a path of the pool volume");
+            }
+        }
+        let mut held: Vec<Option<Held>> = (0..n).map(|_| None).collect();
+        let mut controllers: Vec<Result<(Controller, Reader), Fault>> = Vec::with_capacity(io);
+        for (i, (slot, fault)) in found.into_iter().zip(faults).enumerate() {
+            let outcome = match slot {
+                None => Err(fault.unwrap_or(Fault::Closed)),
+                Some(f) if !ana => match &f.identity {
+                    None => {
+                        tracing::warn!(path = %target.paths[f.path], fault = %Fault::NoNamespace, "pool controller did not come up");
+                        Err(Fault::NoNamespace)
+                    }
+                    Some(identity) => match volume::check_namespace(&namespace, identity) {
+                        Ok(()) => Ok((
+                            f.controller,
+                            Reader::new(f.path, &namespace, Some(identity)),
+                        )),
+                        Err(fault) => {
+                            tracing::warn!(path = %target.paths[f.path], %fault, "pool controller did not come up");
+                            Err(fault)
+                        }
+                    },
+                },
+                Some(f) => {
+                    let reader = f
+                        .reader
+                        .unwrap_or_else(|| Reader::new(f.path, &namespace, None));
+                    match (i < io, paths.serves(f.path)) {
+                        (true, true) => Ok((f.controller, reader)),
+                        (_, serves) => {
+                            if held[f.path].is_none() {
+                                held[f.path] = Some(Held {
+                                    controller: f.controller,
+                                    reader,
+                                });
+                            }
+                            match serves {
+                                true => Err(Fault::Closed),
+                                false => Err(Fault::NotServed(f.access)),
+                            }
+                        }
+                    }
+                }
+            };
+            if i < io {
+                controllers.push(outcome);
+            }
+        }
         let shared = Shared::new(
             target.clone(),
             config.timeout,
             namespace,
             limits,
             config.connections,
+            paths,
         )
         .map_err(|e| PoolError::Unreachable {
             path: target.paths[0],
             fault: Fault::from(e),
         })?;
-        volume::start(&shared, controllers)?;
+        volume::start(&shared, controllers, held)?;
         tracing::info!(
             nsid = namespace.nsid,
-            size = namespace.size,
+            size = shared.size(),
             block = 1u32 << namespace.shift,
             connections = shared.lanes_up(),
             largest = limits.transfer,

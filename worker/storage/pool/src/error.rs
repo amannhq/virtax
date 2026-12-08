@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::path::Access;
 use crate::pdu::{Protocol, Status};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +16,7 @@ pub enum Step {
     SetQueues,
     KeepAlive,
     QueueConnect,
+    AnaLog,
 }
 
 impl std::fmt::Display for Step {
@@ -28,6 +30,7 @@ impl std::fmt::Display for Step {
             Self::SetQueues => "setting the number of queues",
             Self::KeepAlive => "keep alive",
             Self::QueueConnect => "I/O queue connect",
+            Self::AnaLog => "reading the asymmetric namespace access log",
         })
     }
 }
@@ -68,6 +71,8 @@ pub enum Fault {
     Stalled,
     #[error("the volume is closing")]
     Closing,
+    #[error("the target does not serve the volume on this path: it is {0}")]
+    NotServed(Access),
 }
 
 impl From<io::Error> for Fault {

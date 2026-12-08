@@ -464,3 +464,5 @@ fn a_connection_that_comes_back_to_a_larger_volume_is_taken_again() {
     v.write(20 << 20, &[9u8; 4096])
         .expect("the new room takes writes");
 }
+
+mod ana;
