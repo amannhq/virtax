@@ -8,7 +8,11 @@
 # one the cluster said was stopped, one on neither worker, and one whose disk's places a switch refused. The source's
 # line that a switch is agreed is found for that machine only; and with a stand-in vx, the copy step boots the copy of
 # a killed move's disk with EXPECT_DISK=1 and passes it only once every block was read, failing a copy whose pattern
-# file is gone; the pool comparison fails on a "flag" line, says "suspect" lines, and fails a comparer that did not run.
+# file is gone; the pool comparison runs last, after the gate's cleanup, on a worker that serves no machine (none placed
+# on it, beside machines counted, and no vmm running), is skipped and said when both serve one, carries the worker and
+# POOLREAD to its command, fails on a "flag" line, says "suspect" and "leak" lines, ends the run REFUSED when its
+# command refuses before reading (exit 2), and fails a comparer that did not run; and an XBUILD_COMPARE without
+# POOLREAD or the workers' host ids is refused before anything is made.
 #
 # usage: move-cross-build-test [GATE]     prints one line per case, then PASS or FAIL
 set -uo pipefail
@@ -22,7 +26,8 @@ import sys
 text = open(sys.argv[1]).read()
 for name in ("host_stop_at_last() {", "host_kill_and_start() {", "host_made_since() {",
              "host_places_refused_since() {", "host_switch_agreed_since() {", "restart_verdict() {",
-             "disk_read_whole() {", "copies_after_kills() {", "compare_pool() {"):
+             "disk_read_whole() {", "copies_after_kills() {", "hostid_of() {", "compare_ready() {",
+             "machines_on() {", "vmms_on() {", "reader_worker() {", "compare_pool() {"):
     start = text.index(name)
     print(text[start:text.index("\n}\n", start) + 3])
 common = open(sys.argv[1].rsplit("/", 1)[0] + "/move-common.sh").read()
@@ -157,6 +162,7 @@ json() {
         if [ -s "$state/refusals" ]; then sed -i 1d "$state/refusals"; echo "Conflict: DiskNotLetGo"; return 1; fi
         echo "{\"id\":\"dsk_copy_$5\"}" ;;
     "machine create") printf '%s\n' "$@" >"$state/created"; echo '{"id":"mch_booted"}' ;;
+    "machine list") cat "$state/list" ;;
     *) echo "unexpected json $*" >&2; return 1 ;;
     esac
 }
@@ -198,20 +204,142 @@ printf '%s\n' r r r r r r r r >"$state/refusals"
 COPYING=1 copies_after_kills
 check "a disk not let go within COPYING fails, naming it" 'grep -q "no copy of its disk dsk_m-disk-1 within 1 s" "$state/failures"'
 
+# The pool comparison, last, on a worker that serves no machine. The stand-ins: the cluster's machine list in
+# $state/list, each worker's running vmms in $state/vmms.WORKER, refuse ending a subshell as the gate's does.
+a=w0 b=w1
+JUDGE_SSH="w0=root@w0.example w1=root@w1.example"
+ssh_to() { local pair; for pair in $JUDGE_SSH; do [ "${pair%%=*}" = "$1" ] && { echo "${pair#*=}"; return; }; done; echo "$1"; }
+on_worker() { cat >/dev/null; cat "$state/vmms.$1" 2>/dev/null || echo 0; }
+refuse() { echo "REFUSED: $*"; exit 2; }
+serving() { # serving W0_MACHINES W1_MACHINES W0_VMMS W1_VMMS: machine names placed on each, comma-separated
+    python3 -c '
+import json, sys
+machines = []
+for worker, names in (("w0", sys.argv[1]), ("w1", sys.argv[2])):
+    for name in filter(None, names.split(",")):
+        machines.append({"id": "mch_" + name, "name": name, "on": worker, "phase": "stopped" if name.startswith("stopped") else "running"})
+print(json.dumps({"machines": machines}))' "$1" "$2" >"$state/list"
+    echo "$3" >"$state/vmms.w0"
+    echo "$4" >"$state/vmms.w1"
+}
+report='printf "%s\n" "{\"applied\": 812}" "{\"FLAGGED\": 0, \"headers\": 40}"'
+env_seen="echo \"\$XBUILD_READER \$XBUILD_READER_NODE \$XBUILD_READER_HOSTID \$POOLREAD\" >$state/ran; $report"
+XBUILD_HOSTIDS="w0=host-w0 w1=host-w1"
+POOLREAD="$here/bin/virtax-poolread"
+printf '#!/bin/sh\n' >"$POOLREAD"
+chmod 755 "$POOLREAD"
+printf '#!/bin/sh\n' >"$here/bin/not-executable"
+chmod 644 "$here/bin/not-executable"
+
 fresh
 unset XBUILD_COMPARE
+serving "" "" 0 0
 compare_pool
-check "with no XBUILD_COMPARE the comparison is skipped and said" 'grep -q skipped "$state/said" && grep -q "skipped" "$state/restarts" && [ ! -s "$state/failures" ]'
+check "with no XBUILD_COMPARE the comparison is skipped and said, on no worker" \
+    'grep -q skipped "$state/said" && grep -q "skipped (XBUILD_COMPARE unset)" "$state/compared" && [ ! -s "$state/failures" ] && [ ! -e "$state/ran" ]'
+
 fresh
+serving "beside-a" "gate-left" 0 0
+XBUILD_COMPARE="$env_seen" compare_pool
+check "when both workers hold a machine (a beside one counted) the comparison is skipped and said, never run" \
+    '[ ! -e "$state/ran" ] && [ ! -s "$state/failures" ] && grep -q "skipped, both workers serve a machine" "$state/compared" && grep -q "beside-a(mch_beside-a)" "$state/compared" && grep -q "gate-left(mch_gate-left)" "$state/compared"'
+
+fresh
+serving "stopped-one" "" 0 0
+XBUILD_COMPARE="$env_seen" compare_pool
+check "it reads on the worker with no machine, with its ssh destination, node, host id and POOLREAD; a stopped machine counts" \
+    '[ "$(cat "$state/ran")" = "root@w1.example w1 host-w1 $POOLREAD" ] && grep -q "pool comparison on w1: nothing flagged" "$state/compared" && [ ! -s "$state/failures" ]'
+
+fresh
+serving "" "" 2 0
+XBUILD_COMPARE="$env_seen" compare_pool
+check "a worker the cluster places nothing on but where a vmm runs is not read on" '[ "$(cut -d" " -f2 "$state/ran")" = w1 ]'
+
+fresh
+serving "" "" 1 ""
+XBUILD_COMPARE="$env_seen" compare_pool
+check "a worker whose vmms cannot be counted is taken to serve one" \
+    '[ ! -e "$state/ran" ] && grep -q "an unknown number of vmms" "$state/compared"'
+
+fresh
+serving "" "" 0 0
 XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"suspect\": \"a log segment\", \"at\": 4}' '{\"held_places_of\": \"lyr_1\", \"places\": []}' '{\"FLAGGED\": 0, \"SUSPECT\": 1, \"headers\": 40}'" compare_pool
-check "suspect lines are said and do not fail" '[ ! -s "$state/failures" ] && grep -q "not a failure: {\"suspect\"" "$state/said" && grep -q "nothing flagged" "$state/restarts"'
+check "suspect lines are said and do not fail" '[ ! -s "$state/failures" ] && grep -q "not a failure: {\"suspect\"" "$state/said" && grep -q "nothing flagged" "$state/compared"'
 fresh
+serving "" "" 0 0
 XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"flag\": \"log segment 9 past every log segment\", \"at\": 4}' '{\"FLAGGED\": 1, \"headers\": 40}'" compare_pool
 check "a flag line fails, and is named" 'grep -q "1 flagged" "$state/failures" && grep -q "log segment 9 past" "$state/failures"'
 fresh
+serving "" "" 0 0
 XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"FLAGGED\": 0, \"headers\": 40}'; exit 3" compare_pool
-check "a comparer that exits non-zero did not run" 'grep -q "did not run (exit 3" "$state/failures"'
+check "a comparer that exits non-zero did not run, and fails" 'grep -q "on w0 did not run (exit 3" "$state/failures"'
 fresh
+serving "" "" 0 0
 XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}'" compare_pool
-check "a report with no counts line last did not run" 'grep -q "no counts line last" "$state/failures"'
+check "a report with no counts line last did not run, and fails" 'grep -q "no counts line last" "$state/failures"'
+
+fresh
+serving "" "" 0 0
+XBUILD_COMPARE="echo 'REFUSED: worker-1 runs 2 virtax-vmm processes' >&2; exit 2" compare_pool
+check "a comparer that refuses before reading (exit 2) fails nothing, and its reason is kept for REFUSED" \
+    '[ ! -s "$state/failures" ] && grep -q "runs 2 virtax-vmm processes" "$state/compare-refused" && grep -q "refused before reading" "$state/compared"'
+fresh
+serving "" "" 0 0
+XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"leak\": \"held, no header\", \"at\": 1}' '{\"leak\": \"held, no header\", \"at\": 2}' '{\"leak\": \"sealed, another layer header\", \"at\": 3}' '{\"leak\": \"held, no header\", \"at\": 4}' '{\"FLAGGED\": 0, \"headers\": 40}'" compare_pool
+check "leak lines are said with their count and the first three, and do not fail" \
+    '[ ! -s "$state/failures" ] && grep -q "4 leaked places" "$state/said" && grep -q "\"at\": 3\|\"at\":3" "$state/said" && ! grep -q "\"at\":4" "$state/said" && grep -q "4 leaked, said above" "$state/compared"'
+fresh
+serving "" "" 0 0
+XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"leak\": \"held, no header\", \"at\": 1}' '{\"flag\": \"a header where control holds no place\", \"at\": 2}' '{\"FLAGGED\": 1, \"headers\": 40}'" compare_pool
+check "a flag line fails beside leak lines" 'grep -q "1 flagged" "$state/failures"'
+
+# The gate's own ending, run as it is: a comparison refused before reading ends the run REFUSED (exit 2), naming it;
+# one that flagged ends it FAIL (exit 1); one with nothing flagged, PASS.
+python3 -I - "$gate" >"$here/ending" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+print(text[text.index("# Last, with nothing of the gate's left"):])
+PY
+ending() { # ending REFUSED_REASON|"" FAILURE|"": the gate's ending, with compare_pool standing in
+    (
+        rm -f "$state/compare-refused" "$state/failures" "$state/compared" "$state/beside-skips" "$state/not-exercised"
+        refused_with=$1 failed_with=$2
+        compare_pool() {
+            [ -z "$refused_with" ] || echo "$refused_with" >>"$state/compare-refused"
+            [ -z "$failed_with" ] || echo "$failed_with" >>"$state/failures"
+            return 0
+        }
+        tries=3
+        . "$here/ending"
+    )
+}
+out=$(ending "the pool's comparison on w1: too little room on ctl-0" "")
+code=$?
+check "a comparison refused before reading ends the gate REFUSED (exit 2), naming it" \
+    '[ "$code" = 2 ] && [[ "$out" == *"REFUSED: all else passed, but"*"the pool'"'"'s comparison was refused before it read anything: the pool'"'"'s comparison on w1: too little room on ctl-0"* ]]'
+out=$(ending "" "the pool's places differ from control's record: 1 flagged")
+code=$?
+check "a comparison that flagged ends the gate FAIL (exit 1)" '[ "$code" = 1 ] && [[ "$out" == FAIL* ]]'
+out=$(ending "" "")
+code=$?
+check "a comparison with nothing flagged ends the gate PASS" '[ "$code" = 0 ] && [ "$out" = PASS ]'
+
+# Refused before anything is made: an XBUILD_COMPARE without an executable POOLREAD or a host id for each worker.
+check "XBUILD_COMPARE without POOLREAD is refused at once" \
+    '[[ "$(XBUILD_COMPARE=x POOLREAD= compare_ready)" == "REFUSED: XBUILD_COMPARE needs POOLREAD"* ]]'
+check "XBUILD_COMPARE with a POOLREAD that is not executable is refused at once" \
+    '[[ "$(XBUILD_COMPARE=x POOLREAD="$here/bin/not-executable" compare_ready)" == "REFUSED: XBUILD_COMPARE needs POOLREAD"* ]]'
+check "XBUILD_COMPARE without a worker's host id is refused at once, naming the worker" \
+    '[[ "$(XBUILD_COMPARE=x XBUILD_HOSTIDS="w0=host-w0" compare_ready)" == *"needs w1'"'"'s NVMe host id"* ]]'
+check "XBUILD_COMPARE with POOLREAD and both host ids, or none at all, goes on" \
+    '[ -z "$(XBUILD_COMPARE=x compare_ready)" ] && [ -z "$(XBUILD_COMPARE= compare_ready)" ]'
+
+# The order, in the gate itself: the comparison runs once, after its cleanup and the check that nothing of its machines
+# is left, and the gate refuses an XBUILD_COMPARE before it makes anything.
+order=$(awk '/^compare_pool$/ { print "compare " NR } /^cleanup$/ { print "cleanup " NR } /left behind once removed/ { print "left " NR }
+    /^compare_ready$/ { print "ready " NR } /^network=\$\(json network create/ { print "made " NR }' "$gate")
+check "in the gate the comparison comes once, after the cleanup and the leftover check, and its readiness before anything is made" \
+    '[ "$(grep -c "^compare " <<<"$order")" = 1 ] && [ "$(awk "/^compare /{print \$2}" <<<"$order")" -gt "$(awk "/^left /{print \$2}" <<<"$order" | tail -1)" ] &&
+     [ "$(awk "/^compare /{print \$2}" <<<"$order")" -gt "$(awk "/^cleanup /{print \$2}" <<<"$order" | tail -1)" ] &&
+     [ "$(awk "/^ready /{print \$2}" <<<"$order")" -lt "$(awk "/^made /{print \$2}" <<<"$order")" ]'
 [ "$failed" = 0 ] && echo PASS || { echo FAIL; exit 1; }
