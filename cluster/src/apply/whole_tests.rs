@@ -1,0 +1,404 @@
+//! A whole that names its places, under the fourth rules beside the third:
+//! the record is made to agree with the layer when the places fit it, and a
+//! whole whose places do not fit frees nothing, seals as before and is never
+//! refused.
+
+use super::*;
+use proto::segment::Use;
+
+const LAYER: &str = "l0";
+
+fn change(change: Change) -> proto::Change {
+    proto::Change {
+        change: Some(change),
+    }
+}
+
+fn place(at: u64, used: Option<Use>) -> proto::Segment {
+    proto::Segment {
+        on: String::from("pool"),
+        at,
+        r#use: used,
+    }
+}
+
+fn held(by: &str, layer: &str) -> Option<Use> {
+    Some(Use::Held(proto::segment::Held {
+        by: String::from(by),
+        layer: Some(disk_layer(layer)),
+        ..Default::default()
+    }))
+}
+
+fn sealed(layer: &str) -> Option<Use> {
+    Some(Use::Sealed(proto::segment::Sealed {
+        layer: Some(disk_layer(layer)),
+    }))
+}
+
+fn free() -> Option<Use> {
+    Some(Use::Free(proto::segment::Free {}))
+}
+
+/// Disk d1 whose frozen layer l0 has the places `segments`, and its live
+/// layer l1, open on `open`.
+fn with(open: &str, segments: Vec<proto::Segment>) -> proto::State {
+    proto::State {
+        volumes: vec![proto::Volume {
+            name: String::from("d1"),
+            size: 1 << 30,
+            chain: vec![chain_layer(LAYER, Is::Frozen), chain_layer("l1", Is::Live)],
+            open: Some(String::from(open)),
+            held: Some(String::from(open)),
+            left: None,
+        }],
+        layers: vec![proto::StoredLayer {
+            layer: Some(disk_layer(LAYER)),
+            ..Default::default()
+        }],
+        segments,
+        ..Default::default()
+    }
+}
+
+fn whole(by: &str, of: Option<&[u64]>) -> proto::Change {
+    change(Change::Reported(proto::Reported {
+        reported: Some(Reported::Whole(disk_layer(LAYER))),
+        by: String::from(by),
+        incarnation: 1,
+        sequence: 1,
+        whole_of: of.map(|places| proto::Places {
+            places: places
+                .iter()
+                .map(|at| proto::SegmentAt {
+                    on: String::from("pool"),
+                    at: *at,
+                })
+                .collect(),
+        }),
+    }))
+}
+
+fn uses(state: &proto::State) -> Vec<(u64, Option<Use>)> {
+    let mut uses: Vec<_> = state
+        .segments
+        .iter()
+        .map(|segment| (segment.at, segment.r#use.clone()))
+        .collect();
+    uses.sort_by_key(|(at, _)| *at);
+    uses
+}
+
+fn is_whole(state: &proto::State) -> bool {
+    state
+        .layers
+        .iter()
+        .any(|known| known.whole && known.layer == Some(disk_layer(LAYER)))
+}
+
+/// Applies `report` at the third rules and at the fourth, both done and the
+/// layer whole by both, and answers the two states.
+fn third_and_fourth(state: &proto::State, report: &proto::Change) -> (proto::State, proto::State) {
+    let mut third = proto::State {
+        rules: 3,
+        ..state.clone()
+    };
+    assert!(matches!(
+        apply(&mut third, report.clone()),
+        Outcome::Done(_)
+    ));
+    let mut fourth = proto::State {
+        rules: 4,
+        ..state.clone()
+    };
+    let outcome = apply(&mut fourth, report.clone());
+    assert!(
+        matches!(outcome, Outcome::Done(_)),
+        "never refused: {outcome:?}"
+    );
+    assert!(is_whole(&third) && is_whole(&fourth));
+    (third, fourth)
+}
+
+#[test]
+fn under_the_third_rules_the_places_change_nothing() {
+    let state = with(
+        "w1",
+        vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
+    );
+    let mut named = proto::State {
+        rules: 3,
+        ..state.clone()
+    };
+    let mut plain = named.clone();
+    apply(&mut named, whole("w1", Some(&[1])));
+    apply(&mut plain, whole("w1", None));
+    assert!(named == plain);
+    assert_eq!(uses(&named), [(1, sealed(LAYER)), (2, sealed(LAYER))]);
+}
+
+#[test]
+fn places_held_by_the_reporter_and_not_named_are_free_again() {
+    let state = with(
+        "w1",
+        vec![
+            place(1, held("w1", LAYER)),
+            place(2, held("w1", LAYER)),
+            place(3, held("w1", LAYER)),
+        ],
+    );
+    let (third, fourth) = third_and_fourth(&state, &whole("w1", Some(&[1, 2])));
+    assert_eq!(
+        uses(&third),
+        [(1, sealed(LAYER)), (2, sealed(LAYER)), (3, sealed(LAYER))]
+    );
+    assert_eq!(
+        uses(&fourth),
+        [(1, sealed(LAYER)), (2, sealed(LAYER)), (3, free())],
+        "a place handed out for the layer and never written is not held for good"
+    );
+}
+
+#[test]
+fn a_layer_frozen_on_one_worker_and_told_whole_by_another_seals_the_first_ones_places() {
+    let state = with(
+        "w2",
+        vec![
+            place(1, held("w1", LAYER)),
+            place(2, held("w1", LAYER)),
+            place(3, held("w1", LAYER)),
+            place(4, held("w2", LAYER)),
+        ],
+    );
+    let (_, fourth) = third_and_fourth(&state, &whole("w2", Some(&[1, 2])));
+    assert_eq!(
+        uses(&fourth),
+        [
+            (1, sealed(LAYER)),
+            (2, sealed(LAYER)),
+            (3, held("w1", LAYER)),
+            (4, free()),
+        ],
+        "named places are sealed whoever held them; w1's unnamed one is left; w2's is free"
+    );
+}
+
+#[test]
+fn a_named_place_the_cluster_has_as_free_is_sealed_and_the_report_frees_nothing() {
+    let state = with(
+        "w1",
+        vec![
+            place(1, held("w1", LAYER)),
+            place(2, free()),
+            place(3, held("w1", LAYER)),
+        ],
+    );
+    let (third, fourth) = third_and_fourth(&state, &whole("w1", Some(&[1, 2, 9])));
+    assert_eq!(
+        uses(&third),
+        [(1, sealed(LAYER)), (2, free()), (3, sealed(LAYER))]
+    );
+    assert_eq!(
+        uses(&fourth),
+        [
+            (1, sealed(LAYER)),
+            (2, sealed(LAYER)),
+            (3, sealed(LAYER)),
+            (9, sealed(LAYER)),
+        ],
+        "the free places named are sealed for it, whether the record had them or not, and nothing is freed"
+    );
+}
+
+#[test]
+fn a_named_place_of_another_layer_stays_that_layers_and_the_report_frees_nothing() {
+    let state = with(
+        "w1",
+        vec![
+            place(1, held("w1", LAYER)),
+            place(2, sealed("other")),
+            place(3, held("w1", "another")),
+            place(4, held("w1", LAYER)),
+        ],
+    );
+    let mut state = state;
+    state.volumes.push(proto::Volume {
+        name: String::from("d2"),
+        size: 1 << 30,
+        chain: vec![
+            chain_layer("other", Is::Frozen),
+            chain_layer("another", Is::Live),
+        ],
+        open: Some(String::from("w1")),
+        held: Some(String::from("w1")),
+        left: None,
+    });
+    let (third, fourth) = third_and_fourth(&state, &whole("w1", Some(&[1, 2, 3])));
+    assert!(
+        third
+            == proto::State {
+                rules: 3,
+                ..fourth.clone()
+            }
+    );
+    assert_eq!(
+        uses(&fourth),
+        [
+            (1, sealed(LAYER)),
+            (2, sealed("other")),
+            (3, held("w1", "another")),
+            (4, sealed(LAYER)),
+        ]
+    );
+}
+
+#[test]
+fn no_places_named_or_none_said_or_no_reporter_seal_as_before() {
+    let state = with(
+        "w1",
+        vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
+    );
+    for report in [
+        whole("w1", None),
+        whole("w1", Some(&[])),
+        whole("", Some(&[1])),
+    ] {
+        let (third, fourth) = third_and_fourth(&state, &report);
+        assert!(third == proto::State { rules: 3, ..fourth });
+    }
+}
+
+#[test]
+fn a_whole_told_twice_frees_only_what_was_granted_since_and_unnamed() {
+    let state = with(
+        "w1",
+        vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
+    );
+    let mut fourth = proto::State { rules: 4, ..state };
+    apply(&mut fourth, whole("w1", Some(&[1, 2])));
+    fourth.segments.push(place(3, held("w1", LAYER)));
+    let again = change(Change::Reported(proto::Reported {
+        sequence: 2,
+        ..match whole("w1", Some(&[1, 2])).change {
+            Some(Change::Reported(reported)) => reported,
+            _ => unreachable!(),
+        }
+    }));
+    assert!(matches!(apply(&mut fourth, again), Outcome::Done(_)));
+    assert_eq!(
+        uses(&fourth),
+        [(1, sealed(LAYER)), (2, sealed(LAYER)), (3, free())],
+        "the second finds its places sealed; a grant agreed after the list was gathered is unused and freed"
+    );
+}
+
+#[test]
+fn a_live_layer_written_by_two_workers_in_turn_is_sealed_whole_when_the_second_names_every_place() {
+    let mut state = proto::State {
+        rules: 4,
+        volumes: vec![proto::Volume {
+            name: String::from("d1"),
+            size: 1 << 30,
+            chain: vec![chain_layer(LAYER, Is::Live)],
+            open: Some(String::from("w1")),
+            held: Some(String::from("w1")),
+            left: None,
+        }],
+        layers: vec![proto::StoredLayer {
+            layer: Some(disk_layer(LAYER)),
+            ..Default::default()
+        }],
+        segments: vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
+        ..Default::default()
+    };
+    state.volumes[0].open = Some(String::from("w2"));
+    state.volumes[0].held = Some(String::from("w2"));
+    for segment in &mut state.segments {
+        segment.r#use = held("w2", LAYER);
+    }
+    state.segments.push(place(3, held("w2", LAYER)));
+    done_whole(&mut state, "w2", "d1-next");
+    assert!(matches!(
+        apply(&mut state, whole("w2", Some(&[1, 2, 3]))),
+        Outcome::Done(_)
+    ));
+    assert_eq!(
+        uses(&state),
+        [(1, sealed(LAYER)), (2, sealed(LAYER)), (3, sealed(LAYER))]
+    );
+}
+
+fn done_whole(state: &mut proto::State, by: &str, live: &str) {
+    let frozen = change(Change::Reported(proto::Reported {
+        reported: Some(Reported::Frozen(proto::reported::Frozen {
+            frozen: String::from("d1"),
+            live: String::from(live),
+        })),
+        by: String::from(by),
+        incarnation: 1,
+        sequence: 0,
+        whole_of: None,
+    }));
+    assert!(matches!(apply(state, frozen), Outcome::Done(_)));
+}
+
+#[test]
+fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones() {
+    let layer = memory_layer("m1.0");
+    let mut state = proto::State {
+        rules: 4,
+        layers: vec![proto::StoredLayer {
+            layer: Some(layer.clone()),
+            ..Default::default()
+        }],
+        regions: vec![proto::MachineRegion {
+            machine: String::from("m1"),
+            layers: vec![String::from("m1.0")],
+            ..Default::default()
+        }],
+        segments: vec![
+            proto::Segment {
+                on: String::from("pool"),
+                at: 1,
+                r#use: Some(Use::Held(proto::segment::Held {
+                    by: String::from("w1"),
+                    layer: Some(layer.clone()),
+                    ..Default::default()
+                })),
+            },
+            proto::Segment {
+                on: String::from("pool"),
+                at: 2,
+                r#use: Some(Use::Held(proto::segment::Held {
+                    by: String::from("w1"),
+                    layer: Some(layer.clone()),
+                    ..Default::default()
+                })),
+            },
+        ],
+        ..Default::default()
+    };
+    let report = change(Change::Reported(proto::Reported {
+        reported: Some(Reported::Whole(layer.clone())),
+        by: String::from("w1"),
+        incarnation: 1,
+        sequence: 1,
+        whole_of: Some(proto::Places {
+            places: vec![proto::SegmentAt {
+                on: String::from("pool"),
+                at: 1,
+            }],
+        }),
+    }));
+    assert!(matches!(apply(&mut state, report), Outcome::Done(_)));
+    assert_eq!(
+        uses(&state),
+        [
+            (
+                1,
+                Some(Use::Sealed(proto::segment::Sealed { layer: Some(layer) }))
+            ),
+            (2, free()),
+        ]
+    );
+}

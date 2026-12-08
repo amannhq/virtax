@@ -1,7 +1,9 @@
 //! A generated log that exercises what the fourth rules change: copies and
 //! captures crossed by a switch or by a disk let go without being made whole,
-//! and words that a point was taken crossed by the point's failing, each
-//! sometimes crossed and sometimes not.
+//! words that a point was taken crossed by the point's failing, each
+//! sometimes crossed and sometimes not, and wholes that name their places,
+//! with a place granted after and unwritten, or a place the cluster has as
+//! free, or none named.
 //!
 //! Under the third rules this build must end exactly where the build before
 //! the fourth rules ended. `rules-four/log` is the log, and `rules-four/third`
@@ -36,6 +38,7 @@ impl Dice {
 struct Log {
     changes: Vec<Change>,
     places: u64,
+    sequence: u64,
 }
 
 impl Log {
@@ -70,6 +73,42 @@ impl Log {
             also: Vec::new(),
         }));
         granted
+    }
+
+    /// w1 tells `layer` whole, of the places `written`, as the dice say: with
+    /// a place granted after and never written, with its places named or
+    /// not, and now and then naming a place the cluster has as free.
+    fn whole(
+        &mut self,
+        layer: proto::StoredLayerName,
+        written: &[proto::Segment],
+        dice: &mut Dice,
+    ) {
+        if dice.chance() {
+            self.grant(layer.clone(), "w1");
+        }
+        let mut named: Vec<proto::SegmentAt> = written
+            .iter()
+            .map(|place| proto::SegmentAt {
+                on: place.on.clone(),
+                at: place.at,
+            })
+            .collect();
+        if dice.roll(8) == 0 {
+            let stray = self.place();
+            named.push(proto::SegmentAt {
+                on: stray.on,
+                at: stray.at,
+            });
+        }
+        self.sequence += 1;
+        self.push(C::Reported(proto::Reported {
+            reported: Some(Reported::Whole(layer)),
+            by: String::from("w1"),
+            incarnation: 1,
+            sequence: self.sequence,
+            whole_of: (dice.roll(4) != 0).then_some(proto::Places { places: named }),
+        }));
     }
 
     fn transition(&mut self, machine: &str, to: model::Phase, on: &str) {
@@ -202,7 +241,7 @@ impl Log {
     /// A copy or a capture crossed by the disk's let-go without its frozen
     /// layer being made whole, or not.
     fn racing_a_let_go(&mut self, i: u64, dice: &mut Dice) {
-        self.running(i);
+        let written = self.running(i);
         let disk = format!("d{i}");
         self.report(Reported::Frozen(proto::reported::Frozen {
             frozen: disk.clone(),
@@ -217,9 +256,8 @@ impl Log {
         } else {
             self.stop(i);
         }
-        let whole = dice.chance();
-        if whole {
-            self.report(Reported::Whole(layer(&format!("{disk}-live"))));
+        if dice.chance() {
+            self.whole(layer(&format!("{disk}-live")), &written, dice);
         }
         self.push(C::Reported(proto::Reported {
             reported: Some(Reported::Dropped(proto::reported::Dropped {
@@ -237,7 +275,7 @@ impl Log {
     /// A point whose word that it was taken is crossed by its failing, or
     /// not, then kept and its disk's layers made whole.
     fn racing_a_failure(&mut self, i: u64, dice: &mut Dice) {
-        self.running(i);
+        let written = self.running(i);
         self.capture(i, 1);
         let point = format!("p{i}-1");
         let fails = dice.chance();
@@ -249,7 +287,7 @@ impl Log {
             of: Some(proto::Taken::default()),
             machine: String::new(),
         }));
-        self.report(Reported::Whole(layer(&format!("d{i}-live"))));
+        self.whole(layer(&format!("d{i}-live")), &written, dice);
         self.grant(
             proto::StoredLayerName {
                 name: Some(proto::stored_layer_name::Name::State(point.clone())),
@@ -273,6 +311,7 @@ fn generated() -> Vec<Change> {
     let mut log = Log {
         changes: Vec::new(),
         places: 0,
+        sequence: 0,
     };
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
         log.push(C::Join(proto::JoinNode {
@@ -389,7 +428,7 @@ fn marked_unready(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>,
 }
 
 #[test]
-fn under_the_fourth_rules_the_same_log_marks_no_disk_that_is_not_let_go_or_whole_and_readies_no_failed_point()
+fn under_the_fourth_rules_the_same_log_marks_no_disk_not_let_go_or_whole_readies_no_failed_point_and_frees_unwritten_places()
  {
     let changes = generated();
     let (third, third_said, third_marked) = marked_unready(3, &changes);
@@ -411,6 +450,17 @@ fn under_the_fourth_rules_the_same_log_marks_no_disk_that_is_not_let_go_or_whole
             .points
             .iter()
             .all(|point| point.failed.is_none() || !point.ready)
+    );
+    let free = |state: &proto::State| {
+        state
+            .segments
+            .iter()
+            .filter(|segment| matches!(segment.r#use, Some(proto::segment::Use::Free(_))))
+            .count()
+    };
+    assert!(
+        free(&fourth) > free(&third),
+        "places granted for a layer told whole and never written are free again under the fourth rules"
     );
     for (at, (third, fourth)) in third_said.iter().zip(&fourth_said).enumerate() {
         if third == fourth {

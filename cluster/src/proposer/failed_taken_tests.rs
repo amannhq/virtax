@@ -12,6 +12,7 @@ fn report(reported: reported::Reported, sequence: u64) -> proto::Reported {
         by: String::from("worker-0"),
         incarnation: 1,
         sequence,
+        whole_of: None,
     }
 }
 

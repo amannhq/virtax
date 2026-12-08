@@ -519,6 +519,14 @@ message Reported {
   string by = 100;
   uint64 incarnation = 101;
   uint64 sequence = 102;
+  // With `whole`: every place of the pool the layer is made of, said only
+  // when the reporter's storage server knows them all and the agreed rules
+  // are 4 or newer. Absent, the whole is applied as under the rules before.
+  Places whole_of = 103;
+}
+
+message Places {
+  repeated SegmentAt places = 1;
 }
 
 message ReportsUpTo {

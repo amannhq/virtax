@@ -12,6 +12,7 @@ fn waiting(sequence: u64, why: &str) -> Change {
             by: String::from("worker-0"),
             incarnation: 1,
             sequence,
+            whole_of: None,
         })),
     }
 }

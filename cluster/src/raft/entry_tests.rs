@@ -35,6 +35,7 @@ fn transition(n: u64) -> proto::Reported {
         by: String::from("worker-1"),
         incarnation: 1_733_000_000_000_000_000,
         sequence: 41_000 + n,
+        whole_of: None,
     }
 }
 

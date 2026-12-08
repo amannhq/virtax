@@ -3574,6 +3574,7 @@ fn noted() -> Applied {
 fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
     let by = reported.by;
     let at = (reported.incarnation, reported.sequence);
+    let whole_of = reported.whole_of;
     match reported.reported {
         Some(Reported::DiskWaiting(report)) => disk_waiting(state, report),
         Some(Reported::RoomWanted(report)) => room::wanted(state, report),
@@ -3662,20 +3663,13 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             if !segments {
                 return Err(malformed("a layer that has segments granted to it"));
             }
+            let sealing = whole::sealing(state, &layer, &by, whole_of.as_ref());
             if point_state(&layer).is_none() {
                 stored(state, layer.clone()).whole = true;
             }
-            for segment in &mut state.segments {
-                if let Some(proto::segment::Use::Held(held)) = &segment.r#use
-                    && held.layer.as_ref() == Some(&layer)
-                {
-                    segment.r#use = Some(proto::segment::Use::Sealed(proto::segment::Sealed {
-                        layer: Some(layer.clone()),
-                    }));
-                }
-            }
+            whole::seal(state, &layer, sealing);
             match point_state(&layer) {
-                Some(point) => kept(state, String::from(point)),
+                Some(point) => kept_sealed(state, String::from(point)),
                 None => {
                     settle_points(state);
                     noted()
@@ -3868,6 +3862,11 @@ fn kept(state: &mut proto::State, point: String) -> Applied {
         return Err(malformed("a point whose state has segments granted to it"));
     }
     pool::seal(state, &layer);
+    kept_sealed(state, point)
+}
+
+/// A known point's state kept, its places sealed already.
+fn kept_sealed(state: &mut proto::State, point: String) -> Applied {
     let taken = state.taken.iter_mut().find(|taken| taken.point == point);
     let judged = taken.is_some();
     if let Some(taken) = taken {
@@ -4326,6 +4325,9 @@ pub(crate) mod unchanged;
 #[cfg(test)]
 mod unchanged_tests;
 mod waiting;
+mod whole;
+#[cfg(test)]
+mod whole_tests;
 
 pub use public::proof_name;
 
