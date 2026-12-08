@@ -4971,9 +4971,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         failed = true;
                     }
                 }
-                // What waits of the machine's captures is said once all of this
-                // pass's are tried, all of them together: one capture going
-                // through never hides another that still fails.
                 let mut failures: Vec<(PointId, String)> = Vec::new();
                 let mut cut_short = false;
                 for (point, found) in captures {
@@ -8666,10 +8663,6 @@ fn held_steps(
     through
 }
 
-/// The layers to freeze a volume to, in turn, its storage server writing to
-/// `here` and the state naming `frozen` below `named`: each layer after
-/// `here` in the chain, then `named`; only `named` when `here` is not in the
-/// chain or not known; none when `here` is `named`.
 /// Says on machine `id` what of its captures this pass did not get through,
 /// all of them together, or that none waits when every one tried went
 /// through; when the pass was cut short before it tried them all, and none it
@@ -8699,6 +8692,10 @@ fn say_captures(id: &MachineId, failures: &[(PointId, String)], cut_short: bool)
     }
 }
 
+/// The layers to freeze a volume to, in turn, its storage server writing to
+/// `here` and the state naming `frozen` below `named`: each layer after
+/// `here` in the chain, then `named`; only `named` when `here` is not in the
+/// chain or not known; none when `here` is `named`.
 fn steps(frozen: &[LayerName], here: Option<&LayerName>, named: &LayerName) -> Vec<LayerName> {
     if here == Some(named) {
         return Vec::new();
