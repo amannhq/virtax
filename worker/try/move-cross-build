@@ -66,7 +66,9 @@
 # REFUSED (exit 2): the workers do not run the two builds, release/before names no build, a machine it does not know
 # is on either worker, or XBUILD_COMPARE lacks POOLREAD or a worker's host id; or, once everything else has run and
 # passed, a worker's kills were skipped because a machine labelled virtax.beside=yes runs there, a kill was not
-# exercised, or the pool's comparison was refused before it read anything (its command's exit 2).
+# exercised, or the pool's comparison was refused before it read anything (its command's exit 2) or stopped while
+# reading because the storage server reported a lost pool connection (its exit 3): neither is the build's doing, so
+# neither is a FAIL, which would roll the build back.
 # PASS (exit 0). It removes only its own ids, from its own list.
 #
 # usage: move-cross-build SHA WORKER_ROLLED WORKER_BEFORE
@@ -680,7 +682,9 @@ reader_worker() {
 # read), a "suspect" line for each a layer's map must tell (and a "held_places_of" line for those layers), and last
 # the counts ("headers" and the rest). A "flag" line fails; "suspect" and "leak" lines are said and do not. Exit 2 is
 # the command refusing before it read anything: said with its reason, in $state/compare-refused, and the run ends
-# REFUSED. Any other non-zero exit, or no counts line last, is a comparison that did not run, and fails. It needs the
+# REFUSED. Exit 3 is its reader stopped while reading because the reader's worker's storage server reported a lost
+# pool connection: said, in $state/compare-stopped, and the run ends REFUSED too, as the pool is to be looked at
+# before a roll goes on. Any other non-zero exit, or no counts line last, is a comparison that did not run, and fails. It needs the
 # storage agent's go-ahead on staging each time, so it is skipped and said unless asked for. What came of it is in
 # $state/compared.
 compare_pool() {
@@ -705,6 +709,13 @@ compare_pool() {
         say "the pool's comparison on $reader was refused before it read anything: ${why:-it said no reason}"
         echo "pool comparison on $reader: refused before reading: ${why:-no reason said}" >>"$state/compared"
         echo "the pool's comparison on $reader: ${why:-no reason said}" >>"$state/compare-refused"
+        return 0
+    fi
+    if [ "$status" = 3 ]; then
+        why=$(grep -v '^[[:space:]]*$' "$state/compare.err" | tail -n 3 | tr '\n' ' ' | sed 's/ *$//' | cut -c1-500)
+        say "the pool's comparison on $reader stopped while reading: the storage server reported a lost pool connection: ${why:-it said no more}"
+        echo "pool comparison on $reader: stopped while reading, a lost pool connection: ${why:-no more said}" >>"$state/compared"
+        echo "on $reader${why:+ ($why)}" >>"$state/compare-stopped"
         return 0
     fi
     objects=$(jq -Rc 'fromjson? | select(type == "object")' <<<"$said")
@@ -842,8 +853,8 @@ if [ -s "$state/failures" ]; then
     cat "$state/failures"
     exit 1
 fi
-if [ -s "$state/beside-skips" ] || [ -s "$state/not-exercised" ] || [ -s "$state/compare-refused" ]; then
-    echo "REFUSED: all else passed, but$([ -s "$state/beside-skips" ] && echo " the kills toward these workers were skipped, as machines labelled virtax.beside=yes run there (moved by hand before a roll, never by the gate): $(sort -u "$state/beside-skips" | tr '\n' ';' | sed 's/;$//');")$([ -s "$state/not-exercised" ] && echo " these kills were not exercised (the switch was never agreed around the kill in $tries tries): $(sort -u "$state/not-exercised" | tr '\n' ';' | sed 's/;$//');")$([ -s "$state/compare-refused" ] && echo " the pool's comparison was refused before it read anything: $(tr '\n' ';' <"$state/compare-refused" | sed 's/;$//')")"
+if [ -s "$state/beside-skips" ] || [ -s "$state/not-exercised" ] || [ -s "$state/compare-refused" ] || [ -s "$state/compare-stopped" ]; then
+    echo "REFUSED: all else passed, but$([ -s "$state/beside-skips" ] && echo " the kills toward these workers were skipped, as machines labelled virtax.beside=yes run there (moved by hand before a roll, never by the gate): $(sort -u "$state/beside-skips" | tr '\n' ';' | sed 's/;$//');")$([ -s "$state/not-exercised" ] && echo " these kills were not exercised (the switch was never agreed around the kill in $tries tries): $(sort -u "$state/not-exercised" | tr '\n' ';' | sed 's/;$//');")$([ -s "$state/compare-refused" ] && echo " the pool's comparison was refused before it read anything: $(tr '\n' ';' <"$state/compare-refused" | sed 's/;$//');")$([ -s "$state/compare-stopped" ] && echo " the pool's comparison stopped while reading: the storage server reported a lost pool connection: look at the pool before the roll goes on ($(tr '\n' ';' <"$state/compare-stopped" | sed 's/;$//'))")"
     exit 2
 fi
 echo "PASS"
