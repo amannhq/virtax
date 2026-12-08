@@ -26,7 +26,8 @@ const SUBNQN: &str = "nqn.2024-08.com.vastdata:67d8742a-30d3-5c08-80df-405e43fae
 const HOSTNQN: &str = "nqn.2014-08.sh.latitude:id:sv-ogXka9ZxM0JdB";
 
 /// The only volumes this tool reads, by the names the storage servers give
-/// them: any other name, or any other namespace, is refused.
+/// them: any other name is refused, and any other namespace is identified
+/// once, to compare its NGUID, and never read.
 const POOLS: [(&str, &str); 2] = [
     ("storage-1", "ce523a37-6d45-4c82-8c87-26be7a23ffe0"),
     ("storage-2", "91cfa70d-b9f2-45d5-8c87-26d8c80e4e54"),
