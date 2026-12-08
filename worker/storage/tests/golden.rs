@@ -320,8 +320,8 @@ impl Cluster for View {
 
     fn tell(&self, told: Told) {
         let sealing = match &told {
-            Told::Whole(layer) => Some(layer.clone()),
-            Told::Kept(point) => Some(AnyLayer::State(point.clone())),
+            Told::Whole { layer, .. } => Some(layer.clone()),
+            Told::Kept { point, .. } => Some(AnyLayer::State(point.clone())),
             _ => None,
         };
         if let Some(layer) = sealing {

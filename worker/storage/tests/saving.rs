@@ -98,8 +98,8 @@ impl Cluster for View {
 
     fn tell(&self, told: Told) {
         let sealed = match &told {
-            Told::Whole(layer) => Some(layer.clone()),
-            Told::Kept(point) => Some(AnyLayer::State(point.clone())),
+            Told::Whole { layer, .. } => Some(layer.clone()),
+            Told::Kept { point, .. } => Some(AnyLayer::State(point.clone())),
             _ => None,
         };
         if let Some(layer) = sealed {
@@ -213,7 +213,7 @@ fn a_save_of_memory_says_how_far_it_has_come_until_the_layer_is_whole() {
     assert!(saving.iter().all(|(saved, of)| saved <= of && *of == size));
     let whole_after = told
         .iter()
-        .rposition(|told| *told == Told::Whole(AnyLayer::Memory(layer.clone())))
+        .rposition(|told| matches!(told, Told::Whole { layer: whole, .. } if *whole == AnyLayer::Memory(layer.clone())))
         .expect("the layer is whole");
     let last_saving = told
         .iter()
@@ -269,12 +269,16 @@ fn held_or_sealed(record: &Record, layer: &AnyLayer) -> (usize, usize) {
 
 /// Where in `told` the place given back for `layer` beyond those the writing
 /// used was said, and where the layer was said whole (or kept).
-fn given_back_then_done(told: &[Told], layer: &AnyLayer, done: &Told) -> (Option<usize>, usize) {
+fn given_back_then_done(
+    told: &[Told],
+    layer: &AnyLayer,
+    done: impl Fn(&Told) -> bool,
+) -> (Option<usize>, usize) {
     (
         told.iter()
             .position(|told| matches!(told, Told::GivenBack { layer: of, segments } if of == layer && segments.len() == 1)),
         told.iter()
-            .rposition(|told| told == done)
+            .rposition(done)
             .expect("the layer is done"),
     )
 }
@@ -304,7 +308,11 @@ fn a_place_held_for_a_layer_of_memory_its_save_never_had_is_given_back_before_it
         )
         .expect("the layer is saved");
     let told = record.told.lock().expect("record").clone();
-    let (given_back, whole) = given_back_then_done(&told, &any, &Told::Whole(any.clone()));
+    let (given_back, whole) = given_back_then_done(
+        &told,
+        &any,
+        |told| matches!(told, Told::Whole { layer, .. } if *layer == any),
+    );
     let given_back = given_back.expect("the place the save never had is given back");
     assert!(given_back < whole, "given back before the layer is whole");
     let (held, sealed) = held_or_sealed(&record, &any);
@@ -313,6 +321,26 @@ fn a_place_held_for_a_layer_of_memory_its_save_never_had_is_given_back_before_it
         sealed as u64,
         (size + 4096).div_ceil(SEGMENT),
         "the whole seals only the places the save wrote"
+    );
+    let named: Vec<(PoolName, u64)> = told
+        .iter()
+        .find_map(|told| match told {
+            Told::Whole { layer, of } if *layer == any => of.clone(),
+            _ => None,
+        })
+        .expect("a save begun here names the places it wrote");
+    let lost: Vec<(PoolName, u64)> = told
+        .iter()
+        .filter_map(|told| match told {
+            Told::GivenBack { layer, segments } if *layer == any => Some(segments.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(named.len() as u64, (size + 4096).div_ceil(SEGMENT));
+    assert!(
+        lost.iter().all(|place| !named.contains(place)),
+        "the place it never had is not named"
     );
     engine.stop();
 }
@@ -332,11 +360,32 @@ fn a_place_held_for_a_points_state_its_writing_never_had_is_given_back_before_it
         .keep_state(&point, &[7u8; 10_000])
         .expect("the state is kept");
     let told = record.told.lock().expect("record").clone();
-    let (given_back, kept) = given_back_then_done(&told, &any, &Told::Kept(point.clone()));
+    let (given_back, kept) = given_back_then_done(
+        &told,
+        &any,
+        |told| matches!(told, Told::Kept { point: kept, .. } if *kept == point),
+    );
     let given_back = given_back.expect("the place the writing never had is given back");
     assert!(given_back < kept, "given back before the state is kept");
     let (held, sealed) = held_or_sealed(&record, &any);
     assert_eq!(held, 0, "nothing is left held for the state");
     assert_eq!(sealed, 1, "the state's own place alone is sealed");
+    let named = told
+        .iter()
+        .find_map(|told| match told {
+            Told::Kept { point: kept, of } if *kept == point => of.clone(),
+            _ => None,
+        })
+        .expect("a state written here from its first names its places");
+    let lost: Vec<(PoolName, u64)> = told
+        .iter()
+        .filter_map(|told| match told {
+            Told::GivenBack { layer, segments } if *layer == any => Some(segments.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(named.len(), 1, "it names its one place");
+    assert!(lost.iter().all(|place| !named.contains(place)));
     engine.stop();
 }

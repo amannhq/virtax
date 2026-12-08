@@ -79,8 +79,10 @@ impl FakeCluster {
 
     fn heard(&self, told: &told::Told) {
         let whole = match told {
-            told::Told::Whole(virtax_storage::TellWhole { layer: Some(whole) }) => whole.clone(),
-            told::Told::Kept(virtax_storage::TellKept { point }) => state(point),
+            told::Told::Whole(virtax_storage::TellWhole {
+                layer: Some(whole), ..
+            }) => whole.clone(),
+            told::Told::Kept(virtax_storage::TellKept { point, .. }) => state(point),
             _ => return,
         };
         let whole = &whole;
@@ -653,12 +655,7 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
     );
     let to = worker.cluster.answer(asked.ask.expect("a question"), 0);
     worker.answer(asked.question, to);
-    assert_eq!(
-        worker.told().await,
-        told::Told::Whole(virtax_storage::TellWhole {
-            layer: Some(memory("point-1")),
-        })
-    );
+    assert_eq!(whole_named(worker.told().await), Some(memory("point-1")));
 
     worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
         layers: vec!["point-1".to_owned()],
@@ -712,11 +709,14 @@ async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool_a
             file: file.display().to_string(),
         }),
     }));
+    let told::Told::Kept(kept) = worker.told().await else {
+        panic!("the state is kept");
+    };
+    assert_eq!(kept.point, "p1");
     assert_eq!(
-        worker.told().await,
-        told::Told::Kept(virtax_storage::TellKept {
-            point: "p1".to_owned(),
-        })
+        kept.of.map(|of| of.places.len()),
+        Some(1),
+        "a state written here from its first names its one place"
     );
     assert_eq!(worker.cluster.holding(&state("p1")).len(), 1);
 
@@ -1226,10 +1226,8 @@ async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_mo
         layer: shared.as_str().to_owned(),
     }));
     assert_eq!(
-        worker.told().await,
-        told::Told::Whole(virtax_storage::TellWhole {
-            layer: Some(memory(shared.as_str())),
-        })
+        whole_named(worker.told().await),
+        Some(memory(shared.as_str()))
     );
     drop(mapped);
     control.remove(&region.name).unwrap().unwrap();
@@ -1402,10 +1400,8 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
                 layer: layer.clone(),
             }));
             assert_eq!(
-                worker.told().await,
-                told::Told::Whole(virtax_storage::TellWhole {
-                    layer: Some(memory(&layer)),
-                })
+                whole_named(worker.told().await),
+                Some(memory(&layer))
             );
             let saved = started.elapsed();
             let started = tokio::time::Instant::now();
@@ -1445,6 +1441,7 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
                             Some(AnyLayer {
                                 kind: Some(any_layer::Kind::Disk(done)),
                             }),
+                        ..
                     }) if done == format!("{volume}-live") => whole = true,
                     _ => {}
                 }
@@ -1763,6 +1760,18 @@ async fn a_writable_volume_warmed_again_until_resumed_is_held_in_place() {
         }
     }
     server.stop().await;
+}
+
+/// The layer a told whole names, when it names its places: a layer this
+/// storage server saved from its first knows them all.
+fn whole_named(told: told::Told) -> Option<AnyLayer> {
+    match told {
+        told::Told::Whole(virtax_storage::TellWhole {
+            layer,
+            of: Some(of),
+        }) if !of.places.is_empty() => layer,
+        other => panic!("not a whole naming its places: {other:?}"),
+    }
 }
 
 /// An open whose question the worker has not answered yet, as a worker just

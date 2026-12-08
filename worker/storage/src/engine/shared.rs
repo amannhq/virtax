@@ -90,7 +90,10 @@ impl Shared {
     }
 
     pub fn tell(&self, told: Told) {
-        if let Told::Whole(AnyLayer::Disk(layer)) = &told
+        if let Told::Whole {
+            layer: AnyLayer::Disk(layer),
+            ..
+        } = &told
             && let Ok(mut whole) = self.whole.lock()
         {
             whole.insert(layer.clone());

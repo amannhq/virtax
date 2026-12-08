@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use prost::Message;
-use tonic::{Code, Status};
+use tonic::Status;
 use virtax_cluster::Cluster;
 use virtax_cluster::apply::Outcome;
 use virtax_cluster::proto::{Change, State, change};
@@ -66,12 +66,7 @@ impl Api {
             Some(Outcome::Done(answer)) => answer
                 .decode::<A>()
                 .map_err(|error| Status::internal(error.to_string())),
-            Some(Outcome::Refused(refusal)) => Err(failure::encoded(
-                Code::from_i32(refusal.code),
-                &refusal.reason,
-                &refusal.detail_type,
-                refusal.detail,
-            )),
+            Some(Outcome::Refused(refusal)) => Err(failure::of_refusal(refusal)),
             None => Err(Status::internal("the change was agreed without an answer")),
         }
     }

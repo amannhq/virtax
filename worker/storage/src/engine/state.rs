@@ -48,7 +48,10 @@ impl Engine {
         if found.sealed > 0 || found.held_elsewhere > 0 {
             return match self.read_state(point, &found.state) {
                 Ok(kept) if kept == state => {
-                    self.shared.tell(Told::Kept(point.clone()));
+                    self.shared.tell(Told::Kept {
+                        point: point.clone(),
+                        of: None,
+                    });
                     Ok(())
                 }
                 Ok(_) | Err(_) => Err(EngineError::Invalid(format!(
@@ -61,6 +64,7 @@ impl Engine {
         let assets_bytes = assets.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64);
         let layout = self.state_layout();
         let mut strays = found.stray_places(&self.shared.pools)?;
+        let knows_all = found.state.is_empty();
         let mut places = found.state;
         for ordinal in 0..layout.segments_for(BLOCK_U64 + state_bytes + assets_bytes) {
             if let Entry::Vacant(vacant) = places.entry(ordinal) {
@@ -135,7 +139,16 @@ impl Engine {
             }
         };
         self.give_back_unwritten(&any, asked, &places, &strays);
-        self.shared.tell(Told::Kept(point.clone()));
+        let of = knows_all.then(|| {
+            places
+                .values()
+                .map(|place| (place.name.clone(), place.at))
+                .collect()
+        });
+        self.shared.tell(Told::Kept {
+            point: point.clone(),
+            of,
+        });
         Ok(())
     }
 

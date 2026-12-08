@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -121,7 +121,34 @@ impl Record {
     }
 
     fn whole(&self, layer: &AnyLayer) -> bool {
-        self.told().contains(&Told::Whole(layer.clone()))
+        self.told()
+            .iter()
+            .any(|told| matches!(told, Told::Whole { layer: whole, .. } if whole == layer))
+    }
+
+    /// The places each whole told of `layer` names, in order: none for a
+    /// whole that names none.
+    fn wholes_of(&self, layer: &AnyLayer) -> Vec<Option<BTreeSet<(PoolName, u64)>>> {
+        self.told()
+            .into_iter()
+            .filter_map(|told| match told {
+                Told::Whole { layer: whole, of } if whole == *layer => {
+                    Some(of.map(|of| of.into_iter().collect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The places the record has for `layer`, held or sealed.
+    fn places_of(&self, layer: &AnyLayer) -> BTreeSet<(PoolName, u64)> {
+        let state = self.state.lock().expect("record");
+        state
+            .segments
+            .iter()
+            .filter(|segment| segment.layer() == Some(layer))
+            .map(|segment| (segment.on.clone(), segment.at))
+            .collect()
     }
 
     fn sealed(&self, layer: &AnyLayer) -> usize {
@@ -206,8 +233,8 @@ impl Cluster for View {
     fn tell(&self, told: Told) {
         let mut state = self.record.state.lock().expect("record");
         let sealing = match &told {
-            Told::Whole(layer) => Some(layer.clone()),
-            Told::Kept(point) => Some(AnyLayer::State(point.clone())),
+            Told::Whole { layer, .. } => Some(layer.clone()),
+            Told::Kept { point, .. } => Some(AnyLayer::State(point.clone())),
             _ => None,
         };
         if let Some(layer) = &sealing {
@@ -1550,6 +1577,13 @@ fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
         "{:?}",
         place.record.told()
     );
+    assert_eq!(
+        place
+            .record
+            .wholes_of(&AnyLayer::Disk(LayerName::from("v-0"))),
+        [None],
+        "a layer finished by a storage server started again after its writing names no place: it does not know them all"
+    );
     place
         .record
         .put("copy-2", size, &["v-0"], Some("copy-2-0"), Some("worker-1"));
@@ -1722,7 +1756,13 @@ fn a_kept_state_is_fetched_whole_on_another_worker_and_kept_only_once() {
     let state = pattern(61, 9 * MIB as usize + 77);
     let engine = place.worker("worker-0");
     engine.keep_state(&point, &state).expect("keep");
-    assert!(place.record.told().contains(&Told::Kept(point.clone())));
+    assert!(
+        place
+            .record
+            .told()
+            .iter()
+            .any(|told| matches!(told, Told::Kept { point: kept, .. } if *kept == point))
+    );
     assert_eq!(place.record.sealed(&AnyLayer::State(point.clone())), 3);
     engine
         .keep_state(&point, &state)
@@ -3969,7 +4009,13 @@ fn a_state_whose_keeping_crashed_at_a_header_writes_the_place_as_its_own_and_is_
     engine
         .keep_state(&point, &state)
         .expect("the keeping carries on");
-    assert!(place.record.told().contains(&Told::Kept(point.clone())));
+    assert!(
+        place
+            .record
+            .told()
+            .iter()
+            .any(|told| matches!(told, Told::Kept { point: kept, .. } if *kept == point))
+    );
     assert_eq!(
         held_unsealed(&place, &any),
         0,
@@ -4403,10 +4449,16 @@ fn a_layer_whole_in_the_pool_whose_whole_was_never_agreed_is_told_whole_again_wh
             .record
             .told()
             .iter()
-            .filter(|told| **told == Told::Whole(frozen.clone()))
+            .filter(|told| matches!(told, Told::Whole { layer, .. } if *layer == frozen))
             .count()
     };
     assert_eq!(wholes(&place), 1, "the drop made the frozen layer whole");
+    let every = place.record.places_of(&frozen);
+    assert_eq!(
+        place.record.wholes_of(&frozen),
+        [None],
+        "a live layer an open found nothing of names no place: the view that answered the open may have lagged"
+    );
     engine.stop();
     {
         let mut state = place.record.state.lock().expect("record");
@@ -4432,6 +4484,11 @@ fn a_layer_whole_in_the_pool_whose_whole_was_never_agreed_is_told_whole_again_wh
         2,
         "the layer is told whole again while its places are held"
     );
+    assert_eq!(
+        place.record.wholes_of(&frozen)[1],
+        Some(every),
+        "opened again from the pool, it names every place whose header is the layer's"
+    );
     let held = place
         .record
         .state
@@ -4443,4 +4500,119 @@ fn a_layer_whole_in_the_pool_whose_whole_was_never_agreed_is_told_whole_again_wh
         .count();
     assert_eq!(held, 0, "no place stays held for a whole layer");
     engine.stop();
+}
+
+/// A layer is told whole with its places only when this storage server began
+/// it at a freeze: a live layer opened while the view had no place of it
+/// names none when it is whole, and the live layer the freeze began names
+/// every place of it, its log, its checkpoints and its map.
+#[test]
+fn only_a_layer_begun_at_a_freeze_names_its_places_when_it_is_whole() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let mut model = Model::new(size);
+    open_on(&place, "worker-0");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    scribble(&mut model, &disk, 51, 200);
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("the first freeze");
+    scribble(&mut model, &disk, 52, 200);
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-2"))
+        .expect("the second freeze");
+    settle(&engine);
+    model.check(&disk);
+    let opened = AnyLayer::Disk(LayerName::from("v-0"));
+    let begun = AnyLayer::Disk(LayerName::from("v-1"));
+    assert!(place.record.whole(&opened) && place.record.whole(&begun));
+    assert_eq!(
+        place.record.wholes_of(&opened),
+        [None],
+        "opened with no place in the view: no place named"
+    );
+    assert_eq!(
+        place.record.wholes_of(&begun),
+        [Some(place.record.places_of(&begun))],
+        "begun at the freeze: every place named"
+    );
+    engine.stop();
+}
+
+/// Whether the segment of the pool at `at` holds a segment of a layer's log,
+/// as its header says.
+fn holds_log(place: &Place, at: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut pool = std::fs::File::open(place.dir.path().join("pool")).expect("the pool file");
+    pool.seek(SeekFrom::Start(at + 6)).expect("a seek");
+    let mut kind = [0u8; 1];
+    pool.read_exact(&mut kind).expect("a read");
+    kind[0] == 1
+}
+
+/// A whole layer reopened from the pool names its places only when every
+/// segment of its log that its map reaches is among the places the view
+/// names for it: from a view that lacks them, as one behind would, it names
+/// none, so its whole frees nothing; from one that has them, it names every
+/// place found.
+#[test]
+fn a_reopened_layer_names_its_places_only_when_the_view_has_every_segment_its_map_reaches() {
+    for lacking in [true, false] {
+        let place = Place::small();
+        let size = 8 * MIB;
+        let mut model = Model::new(size);
+        open_on(&place, "worker-0");
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+        scribble(&mut model, &disk, 61, 200);
+        disk.flush().expect("a flush");
+        let told_before = place.record.told().len();
+        engine
+            .drop_volume(&VolumeName::from("v"))
+            .expect("the drop");
+        let live = place.record.told()[told_before..]
+            .iter()
+            .find_map(|told| match told {
+                Told::Frozen { live, .. } => Some(live.clone()),
+                _ => None,
+            })
+            .expect("the drop froze the live layer under a new one");
+        engine.stop();
+        let frozen = AnyLayer::Disk(LayerName::from("v-0"));
+        {
+            let mut state = place.record.state.lock().expect("record");
+            for segment in &mut state.segments {
+                if segment.layer() == Some(&frozen) {
+                    let hidden = lacking && holds_log(&place, segment.at);
+                    segment.usage = Use::Held {
+                        by: NodeName::from("worker-0"),
+                        layer: match hidden {
+                            true => AnyLayer::Disk(LayerName::from("not-in-the-view")),
+                            false => frozen.clone(),
+                        },
+                    };
+                }
+            }
+        }
+        let named = place.record.places_of(&frozen);
+        place
+            .record
+            .put("v", size, &["v-0"], Some(live.as_str()), Some("worker-0"));
+        let engine = place.worker("worker-0");
+        let warmed = engine.warm(&VolumeName::from("v"));
+        if !lacking {
+            model.check(&warmed.expect("warm after the restart"));
+        }
+        let wholes = place.record.wholes_of(&frozen);
+        assert_eq!(wholes.len(), 2, "told whole again as it is reopened");
+        match lacking {
+            true => assert_eq!(
+                wholes[1], None,
+                "a view without the log segments the map reaches: no place named, nothing freed"
+            ),
+            false => assert_eq!(wholes[1], Some(named), "every place found is named"),
+        }
+        engine.stop();
+    }
 }

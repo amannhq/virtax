@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use super::EngineError;
-use super::cluster::{AnyLayer, LayerName, Segment, Told};
+use super::cluster::{AnyLayer, LayerName, PoolName, Segment, Told};
 use super::extents::{ExtentMap, Piece, Place};
 use super::format::{
     BLOCK, BLOCK_U64, Descriptor, EXTENT_BYTES, Entry, EntryKind, Extent, MAX_ENTRIES, MapHeader,
@@ -67,6 +67,13 @@ pub struct Layer {
     escapes: std::sync::atomic::AtomicU64,
     waiting_since: std::sync::atomic::AtomicU64,
     queued: Mutex<Vec<Arc<Queued>>>,
+    /// Whether this storage server has known every place of the layer from
+    /// its first: it began the layer, was not started again since, and never
+    /// let it go to another worker.
+    knows_all: std::sync::atomic::AtomicBool,
+    /// Every place the layer is made of once it is whole, when this storage
+    /// server knows them all.
+    whole_places: Mutex<Option<Vec<(PoolName, u64)>>>,
 }
 
 /// A guest's writes that wait for the thread that holds the log to append
@@ -341,7 +348,36 @@ impl Layer {
             escapes: std::sync::atomic::AtomicU64::new(0),
             waiting_since: std::sync::atomic::AtomicU64::new(0),
             queued: Mutex::new(Vec::new()),
+            knows_all: std::sync::atomic::AtomicBool::new(false),
+            whole_places: Mutex::new(None),
         })
+    }
+
+    /// Says that this storage server began the layer, and so knows every
+    /// place it is ever given: only a freeze's new live layer and an import,
+    /// never a layer an open finds nothing of, since the view that answered
+    /// the open may lag behind places already written for it.
+    pub fn began_here(&self) {
+        self.knows_all
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Every place of the layer, whole, when this storage server knows them
+    /// all: none at all when it does not, never a part of them.
+    pub fn whole_places(&self) -> Option<Vec<(PoolName, u64)>> {
+        self.whole_places
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Records the places a layer whole in the pool was found to be made of,
+    /// by reading the header of every place the cluster has for it.
+    pub fn found_whole_at(&self, places: Vec<(PoolName, u64)>) {
+        *self
+            .whole_places
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(places);
     }
 
     /// When a read last went into the layer, in milliseconds of this process.
@@ -956,6 +992,8 @@ impl Layer {
             log.released = true;
             log.quiet = false;
         }
+        self.knows_all
+            .store(false, std::sync::atomic::Ordering::Release);
         self.changed.notify_all();
         let mut log = self.log();
         loop {
@@ -2053,6 +2091,25 @@ fn push_range(
     Ok(())
 }
 
+/// Every place a frozen layer this storage server wrote from its first is
+/// made of: each segment its log still holds, each place of both checkpoint
+/// slots, and the map's places just written. The same as a switch names
+/// for a live layer, with the map.
+fn made_of(layer: &Layer, map: &BTreeMap<u32, PoolPlace>) -> Vec<(PoolName, u64)> {
+    let checkpoints = layer.checkpoints();
+    let mut places: Vec<(PoolName, u64)> = layer
+        .store
+        .places()
+        .iter()
+        .chain(checkpoints.places.iter().flat_map(|slot| slot.values()))
+        .chain(map.values())
+        .map(|place| (place.name.clone(), place.at))
+        .collect();
+    places.sort();
+    places.dedup();
+    places
+}
+
 fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     let mark = shared.pools.mark();
     let (end, seq) = {
@@ -2090,8 +2147,15 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     layout.write(&places, 0, &stream)?;
     let all: Vec<&PoolPlace> = places.values().collect();
     flush_all(&all, mark)?;
-    tracing::info!(layer = %layer.name, extents = extents.len(), end, "a frozen layer is whole in the pool");
-    shared.tell(Told::Whole(any));
+    let of = layer
+        .knows_all
+        .load(std::sync::atomic::Ordering::Acquire)
+        .then(|| made_of(layer, &places));
+    if let Some(of) = &of {
+        layer.found_whole_at(of.clone());
+    }
+    tracing::info!(layer = %layer.name, extents = extents.len(), end, places = of.as_ref().map(Vec::len), "a frozen layer is whole in the pool");
+    shared.tell(Told::Whole { layer: any, of });
     layer.log().phase = Phase::Whole;
     layer.changed.notify_all();
     Ok(())

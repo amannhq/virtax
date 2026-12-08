@@ -80,6 +80,17 @@ fn decoded(status: &Status) -> Option<RpcStatus> {
     RpcStatus::decode(status.details()).ok()
 }
 
+/// The cluster's refusal as the caller is answered it, the same whether it
+/// was found before proposing or by applying the change.
+pub fn of_refusal(refusal: virtax_cluster::apply::Refusal) -> Status {
+    encoded(
+        Code::from_i32(refusal.code),
+        &refusal.reason,
+        &refusal.detail_type,
+        refusal.detail,
+    )
+}
+
 pub fn detail_name(status: &Status) -> Option<String> {
     let decoded = decoded(status)?;
     let detail = decoded.details.first()?;

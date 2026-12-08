@@ -303,7 +303,10 @@ impl Engine {
                 tracing::info!(%layer, "a layer of memory is whole in the pool already; it is not saved again");
                 let any = AnyLayer::Memory(layer.clone());
                 self.give_back_unused(&any, &strays);
-                self.shared.tell(Told::Whole(any));
+                self.shared.tell(Told::Whole {
+                    layer: any,
+                    of: None,
+                });
                 return Ok(());
             }
             InThePool::Begun(places, strays) => (places, strays),
@@ -406,9 +409,9 @@ impl Engine {
             segment: self.shared.segment,
         };
         let any = AnyLayer::Memory(layer.clone());
-        let (mut done, mut places) = self
-            .saving(layer, sum)
-            .unwrap_or_else(|| (0, begun.clone()));
+        let resumed = self.saving(layer, sum);
+        let knows_all = resumed.is_none() && begun.is_empty();
+        let (mut done, mut places) = resumed.unwrap_or_else(|| (0, begun.clone()));
         done = done.min(runs.total) / PIECE * PIECE;
         for ordinal in 0..layout.segments_for(data_at + runs.total) {
             if let std::collections::btree_map::Entry::Vacant(vacant) = places.entry(ordinal) {
@@ -596,7 +599,13 @@ impl Engine {
             }
         };
         self.give_back_unwritten(&any, asked, &places, &std::mem::take(strays));
-        self.shared.tell(Told::Whole(any));
+        let of = knows_all.then(|| {
+            places
+                .values()
+                .map(|place| (place.name.clone(), place.at))
+                .collect()
+        });
+        self.shared.tell(Told::Whole { layer: any, of });
         Ok(())
     }
 

@@ -107,8 +107,10 @@ impl<C: Cluster> Hooks for ClusterHooks<C> {
     }
 
     fn whole(&self, layer: &LayerName) {
-        self.cluster
-            .register(Change::Whole(AnyLayer::Disk(layer.clone())));
+        self.cluster.register(Change::Whole {
+            layer: AnyLayer::Disk(layer.clone()),
+            of: None,
+        });
     }
 }
 

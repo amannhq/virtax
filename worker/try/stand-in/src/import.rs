@@ -214,9 +214,9 @@ impl engine::Cluster for RecordCluster {
                 layer: layer.as_str().into(),
                 through,
             },
-            engine::Told::Whole(layer) => Change::Whole(disk_layer(&layer)),
+            engine::Told::Whole { layer, .. } => Change::Whole(disk_layer(&layer)),
             engine::Told::Here(layer) => Change::Here(layer.as_str().into()),
-            engine::Told::Kept(point) => Change::Kept(point.as_str().into()),
+            engine::Told::Kept { point, .. } => Change::Kept(point.as_str().into()),
             engine::Told::Warm { .. }
             | engine::Told::Fetched { .. }
             | engine::Told::Dropped(_)

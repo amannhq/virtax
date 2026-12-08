@@ -179,9 +179,19 @@ pub enum Told {
         volume: VolumeName,
         followed: super::engine::Followed,
     },
-    Whole(AnyLayer),
+    /// A layer whole in the pool, with every place it is made of when this
+    /// storage server knows them all, and none at all when it does not.
+    Whole {
+        layer: AnyLayer,
+        of: Option<Vec<(PoolName, u64)>>,
+    },
     Here(MemoryLayerName),
-    Kept(PointId),
+    /// A point's state in the pool, with every place it is made of when this
+    /// storage server knows them all, and none at all when it does not.
+    Kept {
+        point: PointId,
+        of: Option<Vec<(PoolName, u64)>>,
+    },
     Fetched {
         point: PointId,
         state: Vec<u8>,

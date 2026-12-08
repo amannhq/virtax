@@ -10,6 +10,7 @@ fn waiting(by: &str, incarnation: u64, sequence: u64, why: &str) -> proto::Chang
             by: String::from(by),
             incarnation,
             sequence,
+            made_of: None,
         })),
     }
 }
@@ -60,6 +61,7 @@ fn a_refused_report_still_counts_as_applied() {
             by: String::from("w1"),
             incarnation: 1,
             sequence: 5,
+            made_of: None,
         })),
     };
     assert!(matches!(apply(&mut state, unknown), Outcome::Refused(_)));

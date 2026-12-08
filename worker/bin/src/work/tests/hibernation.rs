@@ -2354,6 +2354,7 @@ fn local_report(incarnation: u64) -> cluster::change::Change {
         by: String::from("worker-0"),
         incarnation,
         sequence: 1,
+        made_of: None,
         reported: Some(cluster::reported::Reported::Local(
             cluster::reported::Local {
                 layers: Vec::new(),

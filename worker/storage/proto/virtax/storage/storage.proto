@@ -135,6 +135,14 @@ message TellPushed {
 
 message TellWhole {
   AnyLayer layer = 1;
+  // Every place of the pool the layer is made of, and no other; absent when
+  // this storage server does not know them all, as after it was started
+  // again, and from a storage server of a build before.
+  Places of = 2;
+}
+
+message Places {
+  repeated Segment places = 1;
 }
 
 message TellHere {
@@ -159,6 +167,9 @@ message TellWarm {
 
 message TellKept {
   string point = 1;
+  // Every place of the pool the state is made of, and no other; absent as
+  // TellWhole's is.
+  Places of = 2;
 }
 
 message TellFetched {

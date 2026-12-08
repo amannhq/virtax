@@ -618,7 +618,7 @@ impl Engine {
                 )));
             }
             if layer.phase() == Phase::Whole {
-                self.tell_whole_unless_agreed(name, segments);
+                self.tell_whole_unless_agreed(&layer, segments);
             }
             return Ok(layer);
         }
@@ -634,7 +634,7 @@ impl Engine {
             && let Some(layer) = self.whole_layer(name, &found, end)?
         {
             self.remember(&layer);
-            self.tell_whole_unless_agreed(name, segments);
+            self.tell_whole_unless_agreed(&layer, segments);
             return Ok(layer);
         }
         found.refuse_overwritten(&any)?;
@@ -654,11 +654,12 @@ impl Engine {
         Err(EngineError::NotWhole(any))
     }
 
-    /// Tells that layer `name`, whole in the pool, is whole when this storage
+    /// Tells that `layer`, whole in the pool, is whole when this storage
     /// server has not told it since it started and the cluster still has
     /// places held for it: its whole was told before and never agreed (the
     /// worker told stopped first), and nothing else lets go of those places.
-    fn tell_whole_unless_agreed(&self, name: &LayerName, segments: &[Segment]) {
+    fn tell_whole_unless_agreed(&self, layer: &Layer, segments: &[Segment]) {
+        let name = &layer.name;
         if self.shared.told_whole(name) {
             return;
         }
@@ -672,7 +673,10 @@ impl Engine {
             return;
         }
         tracing::warn!(layer = %name, ?held, "a layer whole in the pool still has places held for it: it is told whole again");
-        self.shared.tell(Told::Whole(any));
+        self.shared.tell(Told::Whole {
+            layer: any,
+            of: layer.whole_places(),
+        });
     }
 
     /// Tells again that each of `layers` that is whole here is whole, when
@@ -693,7 +697,10 @@ impl Engine {
             });
             if held_here {
                 tracing::warn!(%volume, layer = %layer.name, "a layer this worker made whole still has places held for it as the volume is let go: it is told whole again");
-                self.shared.tell(Told::Whole(any));
+                self.shared.tell(Told::Whole {
+                    layer: any,
+                    of: layer.whole_places(),
+                });
             }
         }
     }
@@ -871,6 +878,18 @@ impl Engine {
         };
         let layer = Layer::new(name.clone(), store, ExtentMap::from_extents(&extents), log);
         layer.set_map_places(found.map.clone());
+        let unfound = referenced(&extents, self.shared.segment)
+            .into_iter()
+            .filter(|ordinal| !found.log.contains_key(ordinal))
+            .count();
+        match unfound {
+            0 => layer.found_whole_at(found_places(found)),
+            unfound => tracing::warn!(
+                layer = %name,
+                unfound,
+                "segments of the log a whole layer's map reaches are not among the places the cluster names for it (a view behind, or a damaged layer): its whole names no place"
+            ),
+        }
         Ok(Some(layer))
     }
 
@@ -1133,7 +1152,9 @@ impl Engine {
     }
 
     pub(super) fn fresh_layer(&self, name: &LayerName) -> Result<Arc<Layer>, EngineError> {
-        self.fresh(name)
+        let layer = self.fresh(name)?;
+        layer.began_here();
+        Ok(layer)
     }
 
     pub(super) fn keep(&self, layer: &Arc<Layer>) {
@@ -1194,6 +1215,7 @@ impl Engine {
             )));
         }
         let fresh = self.fresh(&live)?;
+        fresh.began_here();
         let started = Instant::now();
         let mut frozen = chain.frozen.clone();
         frozen.push(Arc::clone(&old));
@@ -1684,4 +1706,19 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Every place a whole disk layer was found to be made of: each place the
+/// cluster has for it whose header is the layer's, log, map and checkpoint.
+fn found_places(found: &Found) -> Vec<(PoolName, u64)> {
+    let mut places: Vec<(PoolName, u64)> = found
+        .log
+        .values()
+        .chain(found.map.values())
+        .chain(found.checkpoint.values())
+        .map(|place| (place.name.clone(), place.at))
+        .collect();
+    places.sort();
+    places.dedup();
+    places
 }

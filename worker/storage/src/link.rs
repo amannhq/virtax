@@ -32,11 +32,11 @@ struct Said {
     /// was warmed; a freeze since is in `frozen`.
     warm: BTreeMap<VolumeName, Option<LayerName>>,
     unheard_drops: BTreeSet<VolumeName>,
-    kept: BTreeSet<PointId>,
+    kept: BTreeMap<PointId, Option<Vec<(PoolName, u64)>>>,
     fetched: BTreeMap<PointId, (Vec<u8>, Option<SeenFile>)>,
     frozen: BTreeMap<VolumeName, LayerName>,
     pushed: BTreeMap<LayerName, u64>,
-    whole: HashSet<AnyLayer>,
+    whole: HashMap<AnyLayer, Option<Vec<(PoolName, u64)>>>,
     here: HashSet<MemoryLayerName>,
     saving: HashMap<MemoryLayerName, (u64, u64)>,
     given_back: HashMap<AnyLayer, BTreeSet<(PoolName, u64)>>,
@@ -91,8 +91,8 @@ impl Said {
                 self.held.remove(volume);
             }
             Told::Followed { .. } => {}
-            Told::Kept(point) => {
-                self.kept.insert(point.clone());
+            Told::Kept { point, of } => {
+                self.kept.insert(point.clone(), of.clone());
             }
             Told::Fetched { point, .. } if heard => {
                 self.fetched.remove(point);
@@ -114,12 +114,11 @@ impl Said {
             Told::Saving { layer, saved, of } => {
                 self.saving.insert(layer.clone(), (*saved, *of));
             }
-            Told::Whole(AnyLayer::Memory(memory)) => {
-                self.saving.remove(memory);
-                self.whole.insert(AnyLayer::Memory(memory.clone()));
-            }
-            Told::Whole(layer) => {
-                self.whole.insert(layer.clone());
+            Told::Whole { layer, of } => {
+                if let AnyLayer::Memory(memory) = layer {
+                    self.saving.remove(memory);
+                }
+                self.whole.insert(layer.clone(), of.clone());
             }
             Told::Here(layer) if heard => {
                 self.here.remove(layer);
@@ -152,7 +151,10 @@ impl Said {
             end: *through,
         });
         let released = self.released.values().cloned().map(Told::Released);
-        let whole = self.whole.iter().cloned().map(Told::Whole);
+        let whole = self.whole.iter().map(|(layer, of)| Told::Whole {
+            layer: layer.clone(),
+            of: of.clone(),
+        });
         let here = self.here.iter().cloned().map(Told::Here);
         let saving = self.saving.iter().map(|(layer, (saved, of))| Told::Saving {
             layer: layer.clone(),
@@ -168,7 +170,10 @@ impl Said {
                 held: self.held.contains(volume),
             })
             .chain(self.unheard_drops.iter().cloned().map(Told::Dropped));
-        let kept = self.kept.iter().cloned().map(Told::Kept);
+        let kept = self.kept.iter().map(|(point, of)| Told::Kept {
+            point: point.clone(),
+            of: of.clone(),
+        });
         let fetched = self
             .fetched
             .iter()

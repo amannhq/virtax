@@ -26,6 +26,14 @@ pub fn second(state: &proto::State) -> bool {
     crate::rules_of(state) >= 2
 }
 
+/// Whether `state` applies changes by the fourth rules or newer: a whole
+/// layer's report may name its places and the places held for it are made to
+/// agree, a copy or a capture is refused at its own change for a disk that is
+/// not whole or not let go, and a failed point is never taken nor ready.
+pub fn fourth(state: &proto::State) -> bool {
+    crate::rules_of(state) >= 4
+}
+
 fn can(applies: Option<Applies>, rules: u32) -> bool {
     applies.is_some_and(|applies| applies.from <= rules && rules <= applies.to)
 }

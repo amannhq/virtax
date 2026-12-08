@@ -251,8 +251,9 @@ pub fn told(told: &Told) -> crate::Told {
                     .unwrap_or_default(),
                 held: *held,
             }),
-            Told::Kept(point) => crate::told::Told::Kept(crate::TellKept {
+            Told::Kept { point, of } => crate::told::Told::Kept(crate::TellKept {
                 point: point.as_str().to_owned(),
+                of: places_out(of.as_deref()),
             }),
             Told::Fetched { point, state, seen } => {
                 crate::told::Told::Fetched(crate::TellFetched {
@@ -305,8 +306,9 @@ pub fn told(told: &Told) -> crate::Told {
                     ready: followed.ready,
                 })
             }
-            Told::Whole(layer) => crate::told::Told::Whole(crate::TellWhole {
+            Told::Whole { layer, of } => crate::told::Told::Whole(crate::TellWhole {
                 layer: Some(any_layer_out(layer)),
+                of: places_out(of.as_deref()),
             }),
             Told::Here(layer) => crate::told::Told::Here(crate::TellHere {
                 layer: layer.as_str().to_owned(),
@@ -489,6 +491,19 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         }
         None => Err(Unreadable("an order of no kind")),
     }
+}
+
+fn places_out(places: Option<&[(PoolName, u64)]>) -> Option<crate::Places> {
+    places.map(|places| crate::Places {
+        places: places
+            .iter()
+            .map(|(on, at)| crate::Segment {
+                on: on.as_str().to_owned(),
+                at: *at,
+                r#use: None,
+            })
+            .collect(),
+    })
 }
 
 #[cfg(test)]

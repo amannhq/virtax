@@ -19,6 +19,7 @@ fn report(by: &str, sequence: u64, reported: Reported) -> proto::Change {
         by: String::from(by),
         incarnation: 1,
         sequence,
+        made_of: None,
     }))
 }
 
@@ -1266,6 +1267,7 @@ fn a_mixed_roll_in_either_order_leaves_a_switched_machine_as_it_was() {
         by: String::from("w2"),
         incarnation: 1,
         sequence: 1,
+        made_of: None,
     };
     let waiting = proto::Reported {
         reported: Some(Reported::Waiting(proto::reported::Waiting {

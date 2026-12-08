@@ -115,6 +115,7 @@ fn stamped(sequence: u64, reported: Reported) -> proto::Reported {
         by: String::from("w1"),
         incarnation: 7,
         sequence,
+        made_of: None,
     }
 }
 

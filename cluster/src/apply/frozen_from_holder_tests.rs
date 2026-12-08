@@ -19,6 +19,7 @@ fn frozen(by: &str, incarnation: u64, sequence: u64, volume: &str, live: &str) -
         by: String::from(by),
         incarnation,
         sequence,
+        made_of: None,
     }))
 }
 

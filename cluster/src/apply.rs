@@ -1408,6 +1408,50 @@ pub fn not_let_go(state: &proto::State, disk: &str) -> Option<model::DiskNotLetG
         })
 }
 
+/// Why a copy of `disk` is refused for the cluster's state as `state` has
+/// it: the disk is still being let go ([`not_let_go`]), or it holds a layer
+/// let go without being made whole ([`not_whole`]). Control's API asks it
+/// before it proposes a copy, and from the fourth rules on the copy's own
+/// change asks it again of the state it lands on.
+pub fn copy_refused(state: &proto::State, disk: &str) -> Option<Refusal> {
+    not_let_go(state, disk)
+        .map(Refusal::from)
+        .or_else(|| not_whole(state, disk).map(Refusal::from))
+}
+
+/// Why a capture of `machine` is refused for the cluster's state as `state`
+/// has it: the machine is on its way between two workers, a disk of it is
+/// still being let go, or one holds a layer let go without being made whole;
+/// none for a machine `state` does not have. Asked as [`copy_refused`] is.
+pub fn capture_refused(state: &proto::State, machine: &str) -> Option<Refusal> {
+    let machine = state.machines.iter().find(|placed| placed.id == machine)?;
+    let disks: Vec<&str> = blocks(machine.shape.as_ref())
+        .map(|block| block.disk.as_str())
+        .collect();
+    if let Some(arriving) = &machine.arriving {
+        return Some(
+            model::DiskNotLetGo {
+                disk: disks
+                    .first()
+                    .map(|disk| String::from(*disk))
+                    .unwrap_or_default(),
+                worker: arriving.from.clone(),
+            }
+            .into(),
+        );
+    }
+    disks
+        .iter()
+        .find_map(|disk| not_let_go(state, disk))
+        .map(Refusal::from)
+        .or_else(|| {
+            disks
+                .iter()
+                .find_map(|disk| not_whole(state, disk))
+                .map(Refusal::from)
+        })
+}
+
 /// The volumes of a disk, those whose chain has a layer, or every volume
 /// when neither is given, as `state` has them: who has each open or still holds it, and each layer of its chain,
 /// live or frozen, whole or not, and how many segments it has.
@@ -1784,6 +1828,11 @@ fn settle_copies(state: &mut proto::State) {
 mod copy_tests;
 
 fn copy_disk(state: &mut proto::State, change: proto::CopyDisk) -> Applied {
+    if crate::rules::fourth(state)
+        && let Some(refusal) = copy_refused(state, &change.disk)
+    {
+        return Err(refusal);
+    }
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     let at = disk_at(state, &change.disk)?;
@@ -2743,6 +2792,9 @@ mod point_carried_tests;
 mod rules_tests;
 
 #[cfg(test)]
+mod fourth_tests;
+
+#[cfg(test)]
 mod point_failed_tests;
 
 #[cfg(test)]
@@ -3150,6 +3202,11 @@ fn services(state: &mut proto::State, change: proto::SetServices) -> Applied {
 }
 
 fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
+    if crate::rules::fourth(state)
+        && let Some(refusal) = capture_refused(state, &change.machine)
+    {
+        return Err(refusal);
+    }
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     let at = machine_at(state, &change.machine)?;
@@ -3517,6 +3574,7 @@ fn noted() -> Applied {
 fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
     let by = reported.by;
     let at = (reported.incarnation, reported.sequence);
+    let made_of = reported.made_of;
     match reported.reported {
         Some(Reported::DiskWaiting(report)) => disk_waiting(state, report),
         Some(Reported::RoomWanted(report)) => room::wanted(state, report),
@@ -3605,20 +3663,13 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             if !segments {
                 return Err(malformed("a layer that has segments granted to it"));
             }
+            let sealing = whole::sealing(state, &layer, &by, made_of.as_ref());
             if point_state(&layer).is_none() {
                 stored(state, layer.clone()).whole = true;
             }
-            for segment in &mut state.segments {
-                if let Some(proto::segment::Use::Held(held)) = &segment.r#use
-                    && held.layer.as_ref() == Some(&layer)
-                {
-                    segment.r#use = Some(proto::segment::Use::Sealed(proto::segment::Sealed {
-                        layer: Some(layer.clone()),
-                    }));
-                }
-            }
+            whole::seal(state, &layer, sealing);
             match point_state(&layer) {
-                Some(point) => kept(state, String::from(point)),
+                Some(point) => kept_sealed(state, String::from(point)),
                 None => {
                     settle_points(state);
                     noted()
@@ -3668,7 +3719,7 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             }
             noted()
         }
-        Some(Reported::Kept(point)) => kept(state, point),
+        Some(Reported::Kept(point)) => kept(state, point, &by, made_of.as_ref()),
         Some(Reported::Ready(ready)) => images::disk_ready(state, ready),
         Some(Reported::Failed(failed)) => images::disk_failed(state, failed),
         Some(Reported::Resolved(resolved)) => images::resolved(state, resolved),
@@ -3678,6 +3729,11 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
         Some(Reported::Empty(layer)) => empty(state, &layer),
         Some(Reported::Waiting(report)) => waiting(state, report),
         Some(Reported::Taken(taken)) => {
+            if crate::rules::fourth(state)
+                && let Some(refusal) = taken_of_failed(state, &taken.point)
+            {
+                return Err(refusal);
+            }
             given(&taken.point, "the point that was taken")?;
             let of = taken
                 .of
@@ -3775,7 +3831,26 @@ fn segment_taken(segment: &proto::Segment) -> Refusal {
     .into()
 }
 
-fn kept(state: &mut proto::State, point: String) -> Applied {
+/// Why a worker's word that it took `point` changes nothing: the cluster has
+/// the point as failed, and a failed point never becomes ready. The leader
+/// asks it before it proposes such a word, and from the fourth rules on the
+/// word's own change asks it again of the state it lands on.
+pub fn taken_of_failed(state: &proto::State, point: &str) -> Option<Refusal> {
+    let point = state.points.iter().find(|known| known.id == point)?;
+    let why = point.failed.clone()?;
+    Some(
+        model::PointFailed {
+            point: point.id.clone(),
+            why,
+        }
+        .into(),
+    )
+}
+
+/// `by` reported `point`'s state kept, naming the places it is made of
+/// when its storage server knows them all: they are sealed as a whole
+/// layer's are ([`whole`]).
+fn kept(state: &mut proto::State, point: String, by: &str, of: Option<&proto::Places>) -> Applied {
     let layer = proto::StoredLayerName {
         name: Some(proto::stored_layer_name::Name::State(point.clone())),
     };
@@ -3789,13 +3864,23 @@ fn kept(state: &mut proto::State, point: String) -> Applied {
     if !pool::has_segments(state, &layer) {
         return Err(malformed("a point whose state has segments granted to it"));
     }
-    pool::seal(state, &layer);
+    let sealing = whole::sealing(state, &layer, by, of);
+    whole::seal(state, &layer, sealing);
+    kept_sealed(state, point)
+}
+
+/// A known point's state kept, its places sealed already.
+fn kept_sealed(state: &mut proto::State, point: String) -> Applied {
     let taken = state.taken.iter_mut().find(|taken| taken.point == point);
     let judged = taken.is_some();
     if let Some(taken) = taken {
         taken.kept = true;
     }
-    if !judged && let Some(known) = state.points.iter_mut().find(|known| known.id == point) {
+    let fourth = crate::rules::fourth(state);
+    if !judged
+        && let Some(known) = state.points.iter_mut().find(|known| known.id == point)
+        && !(fourth && known.failed.is_some())
+    {
         known.ready = true;
     }
     settle_points(state);
@@ -3956,6 +4041,7 @@ fn settle_points(state: &mut proto::State) {
             })
         })
     };
+    let fourth = crate::rules::fourth(state);
     let mut ready_points = Vec::new();
     for taken in &state.taken {
         let memory = taken.taken.as_ref().is_none_or(|made| {
@@ -3964,7 +4050,12 @@ fn settle_points(state: &mut proto::State) {
                 .flat_map(|region| region.layers.iter())
                 .all(|layer| whole.contains(&memory_layer(layer)))
         });
-        if let Some(point) = state.points.iter().find(|point| point.id == taken.point) {
+        if let Some(point) = state
+            .points
+            .iter()
+            .find(|point| point.id == taken.point)
+            .filter(|point| !(fourth && point.failed.is_some()))
+        {
             let ready = taken.kept && memory && disks_whole(state, point);
             ready_points.push((point.id.clone(), ready));
         }
@@ -4238,6 +4329,9 @@ pub(crate) mod unchanged;
 #[cfg(test)]
 mod unchanged_tests;
 mod waiting;
+mod whole;
+#[cfg(test)]
+mod whole_tests;
 
 pub use public::proof_name;
 

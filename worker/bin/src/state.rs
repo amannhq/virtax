@@ -452,7 +452,12 @@ pub enum Change {
         machine: MachineId,
         taken: Taken,
     },
-    Kept(PointId),
+    /// A point's state in the pool, with every place it is made of when the
+    /// storage server knows them all.
+    Kept {
+        point: PointId,
+        of: Option<Vec<(PoolVolumeName, u64)>>,
+    },
     Regions {
         machine: MachineId,
         regions: Vec<Region>,
@@ -483,7 +488,12 @@ pub enum Change {
         volumes: Vec<VolumeName>,
         by: NodeName,
     },
-    Whole(AnyLayer),
+    /// A layer whole in the pool, with every place it is made of when the
+    /// storage server knows them all.
+    Whole {
+        layer: AnyLayer,
+        of: Option<Vec<(PoolVolumeName, u64)>>,
+    },
     Here {
         layer: MemoryLayerName,
         on: NodeName,
@@ -1179,7 +1189,11 @@ impl State {
         match change {
             Change::Transition { machine, to, on } => self.transition(machine, *to, on),
             Change::Taken { point, taken, .. } => self.taken(point, taken),
-            Change::Kept(point) | Change::Whole(AnyLayer::State(point)) => {
+            Change::Kept { point, .. }
+            | Change::Whole {
+                layer: AnyLayer::State(point),
+                ..
+            } => {
                 self.points
                     .get_mut(point)
                     .ok_or_else(|| Refused::NoSuchPoint(point.clone()))?
@@ -1275,14 +1289,20 @@ impl State {
                 }
                 Ok(())
             }
-            Change::Whole(AnyLayer::Disk(layer)) => {
+            Change::Whole {
+                layer: AnyLayer::Disk(layer),
+                ..
+            } => {
                 self.layers
                     .get_mut(layer)
                     .ok_or_else(|| Refused::NoSuchLayer(layer.clone()))?
                     .is = LayerIs::Frozen { whole: true };
                 Ok(())
             }
-            Change::Whole(AnyLayer::Memory(layer)) => {
+            Change::Whole {
+                layer: AnyLayer::Memory(layer),
+                ..
+            } => {
                 self.memory
                     .get_mut(layer)
                     .ok_or_else(|| Refused::NoSuchMemoryLayer(layer.clone()))?
@@ -2141,9 +2161,18 @@ mod tests {
         let point = state.points[&PointId::from("p")].clone();
         assert!(!state.is_whole(&point));
         for change in [
-            Change::Whole(AnyLayer::Memory("m.1".into())),
-            Change::Whole(AnyLayer::Disk("base".into())),
-            Change::Whole(AnyLayer::Disk(first)),
+            Change::Whole {
+                layer: AnyLayer::Memory("m.1".into()),
+                of: None,
+            },
+            Change::Whole {
+                layer: AnyLayer::Disk("base".into()),
+                of: None,
+            },
+            Change::Whole {
+                layer: AnyLayer::Disk(first),
+                of: None,
+            },
         ] {
             state.apply(&change).unwrap();
         }

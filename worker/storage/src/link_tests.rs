@@ -251,9 +251,10 @@ fn a_disk_layer_whole_a_worker_heard_is_told_on_every_link_until_it_is_forgotten
     let link = Link::new();
     let (out, _listening) = unbounded_channel();
     link.open(out);
-    link.tell(Told::Whole(crate::engine::AnyLayer::Disk(LayerName::from(
-        "frozen.1",
-    ))));
+    link.tell(Told::Whole {
+        layer: crate::engine::AnyLayer::Disk(LayerName::from("frozen.1")),
+        of: None,
+    });
     assert_eq!(
         wholes_on_open(&link),
         1,
@@ -300,12 +301,15 @@ fn a_finished_layers_give_back_is_told_before_its_whole_to_the_next_worker() {
         layer: crate::engine::AnyLayer::Memory(memory.clone()),
         segments: vec![(crate::engine::PoolName::from("pool-a"), 0)],
     });
-    link.tell(Told::Whole(crate::engine::AnyLayer::Memory(memory)));
+    link.tell(Told::Whole {
+        layer: crate::engine::AnyLayer::Memory(memory),
+        of: None,
+    });
     link.tell(Told::GivenBack {
         layer: crate::engine::AnyLayer::State(point.clone()),
         segments: vec![(crate::engine::PoolName::from("pool-a"), 1 << 26)],
     });
-    link.tell(Told::Kept(point));
+    link.tell(Told::Kept { point, of: None });
     assert_eq!(
         order_on_open(&link),
         vec!["given back", "given back", "whole", "kept"]
@@ -326,7 +330,10 @@ fn a_finished_layers_give_back_heard_is_told_again_until_the_layer_is_forgotten(
         layer: crate::engine::AnyLayer::Memory(memory.clone()),
         segments: vec![(crate::engine::PoolName::from("pool-a"), 0)],
     });
-    link.tell(Told::Whole(crate::engine::AnyLayer::Memory(memory.clone())));
+    link.tell(Told::Whole {
+        layer: crate::engine::AnyLayer::Memory(memory.clone()),
+        of: None,
+    });
     link.tell(Told::GivenBack {
         layer: crate::engine::AnyLayer::Disk(LayerName::from("live.1")),
         segments: vec![(crate::engine::PoolName::from("pool-a"), 1 << 26)],
