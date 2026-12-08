@@ -245,3 +245,19 @@ async fn a_held_source_does_not_ask_a_machine_back() {
         "the other worker is not asked"
     );
 }
+
+/// The worker a machine moved to lost what was sent of it, and every sending
+/// again fails there (as against a worker of the build before, which cannot
+/// make the machine's regions after its switch): the machine is asked back,
+/// brought back, and runs on here from its own copy, never lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_sending_again_fails_each_time_is_brought_back_and_runs_on_here() {
+    let name = "prepared-never-runs-forgot-always-back";
+    let handed = hand_over_ending(name, Some(built()), "worker-0").await;
+    assert_eq!(asked_back(name), 1, "asked back once");
+    assert_eq!(
+        handed.phases,
+        vec![i32::from(machine::Phase::Running)],
+        "it runs on here"
+    );
+}

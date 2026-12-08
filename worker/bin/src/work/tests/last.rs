@@ -976,3 +976,255 @@ async fn a_machine_stopped_before_it_ran_here_leaves_nothing_of_its_coming() {
     assert!(processes.taken_states().is_empty(), "it was never started");
     coming.end().await;
 }
+
+/// The worker a machine moves to, started again after the machine's last
+/// came: a client of its new program, how to stop it, and its work.
+struct Restarted {
+    client: crate::proto::workers_client::WorkersClient<tonic::transport::Channel>,
+    stop: CancellationToken,
+    working: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+async fn restart(coming: &mut Coming) -> Restarted {
+    coming.stop.cancel();
+    (&mut coming.working).await.unwrap().unwrap();
+    let directory = coming._directory.path().to_owned();
+    let stop = CancellationToken::new();
+    {
+        let storage = FakeStorage {
+            cluster: coming.local.clone(),
+            kept: Arc::default(),
+            here: coming.here.clone(),
+            lives: Arc::default(),
+        };
+        let (at, stop) = (directory.join("link-again.sock"), stop.clone());
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        });
+    }
+    let (peers, asked) = crate::peers::peers();
+    let at = directory.join("workers-again.sock");
+    {
+        let (at, stop) = (at.clone(), stop.clone());
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder()
+                    .add_service(crate::proto::workers_server::WorkersServer::new(peers)),
+                &at,
+                stop,
+            )
+            .await
+        });
+    }
+    let worker = Worker::new(Parts {
+        cluster: coming.local.clone(),
+        link: Link::open(directory.join("link-again.sock"), coming.local.clone()),
+        memory: Arc::new(coming.memory.clone()),
+        processes: coming.processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.join("vmm"),
+            blocks: directory.join("blocks.sock"),
+            held: directory.join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap()
+    .answering(asked);
+    let working = tokio::spawn(worker.work(stop.clone()));
+    Restarted {
+        client: crate::proto::workers_client::WorkersClient::new(virtax_program::unix_channel(at)),
+        stop,
+        working,
+    }
+}
+
+/// The machine's switch to worker-1 agreed, as the cluster agrees it: the
+/// machine on worker-1, and its regions let go. Answers the regions it had.
+fn switched_without_regions(coming: &Coming) -> Vec<Region> {
+    let mut had = Vec::new();
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.on = Some("worker-1".into());
+                m.moving = None;
+                m.from = None;
+                m.wanted = Phase::Running;
+                m.phase = Phase::Running;
+                had = std::mem::take(&mut m.regions);
+            }
+        })
+        .unwrap();
+    had
+}
+
+async fn sent_again(
+    client: &mut crate::proto::workers_client::WorkersClient<tonic::transport::Channel>,
+    attempt: &str,
+    state: &[u8],
+) -> Result<(), tonic::Status> {
+    client
+        .expect(crate::proto::ExpectRequest {
+            assets: false,
+            attempt: attempt.into(),
+            machine: "m".into(),
+            from: "worker-0".into(),
+            built: None,
+        })
+        .await?;
+    let mut round = page(0, 0xab);
+    round.attempt = attempt.into();
+    client.pages(tokio_stream::iter(vec![round])).await?;
+    let mut sent = last(state, 4096, 0xcd);
+    sent[0].attempt = attempt.into();
+    client.last(tokio_stream::iter(sent)).await?;
+    Ok(())
+}
+
+/// Started again after a machine's last came, and the switch agreed (which
+/// lets go of the machine's regions in the cluster's state): the worker it
+/// moved from tells its regions again and sends it again, and the machine
+/// runs here from what was sent, carried on, never booted.
+#[tokio::test]
+async fn a_machine_sent_again_after_its_switch_runs_from_what_was_sent() {
+    let mut coming = coming().await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    let mut restarted = restart(&mut coming).await;
+    let regions = switched_without_regions(&coming);
+    assert!(!regions.is_empty(), "the machine had regions");
+    let lost = restarted
+        .client
+        .run(crate::proto::RunRequest {
+            machine: "m".into(),
+            at: coming.local.position(),
+            sends_again: true,
+        })
+        .await
+        .expect_err("it does not run what it lost");
+    assert_eq!(lost.code(), tonic::Code::NotFound, "{}", lost.message());
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.regions = regions.clone();
+            }
+        })
+        .unwrap();
+    sent_again(&mut restarted.client, "again", &[7, 7])
+        .await
+        .expect("the machine sent again is taken");
+    let ran = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let told = restarted
+                .client
+                .run(crate::proto::RunRequest {
+                    machine: "m".into(),
+                    at: coming.local.position(),
+                    ..Default::default()
+                })
+                .await;
+            if told.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(ran.is_ok(), "it runs the machine sent again");
+    assert_eq!(
+        coming.processes.taken_states(),
+        vec![vec![7, 7]],
+        "carried on from the state sent again, never booted"
+    );
+    restarted.stop.cancel();
+    let _ = restarted.working.await;
+}
+
+/// Started again after a machine's last came, the switch agreed, and the
+/// machine sent again by a worker that does not tell its regions again (a
+/// build before): neither sending can be held here. However often the
+/// machine's start is tried again, it is never started from its disks: it
+/// is not run here, and the worker it moved from keeps it.
+#[tokio::test]
+async fn a_machine_whose_sending_again_cannot_be_held_is_never_started_from_its_disks() {
+    let mut coming = coming().await;
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    coming.sent().await;
+    let mut restarted = restart(&mut coming).await;
+    switched_without_regions(&coming);
+    let lost = restarted
+        .client
+        .run(crate::proto::RunRequest {
+            machine: "m".into(),
+            at: coming.local.position(),
+            sends_again: true,
+        })
+        .await
+        .expect_err("it does not run what it lost");
+    assert_eq!(lost.code(), tonic::Code::NotFound, "{}", lost.message());
+    for attempt in ["again-1", "again-2"] {
+        assert!(
+            sent_again(&mut restarted.client, attempt, &[7, 7])
+                .await
+                .is_err(),
+            "{attempt}: what was sent cannot be held without the machine's regions"
+        );
+    }
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(
+        coming
+            .processes
+            .starts
+            .asked
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the machine is never started from its disks"
+    );
+    assert!(
+        coming.processes.taken_states().is_empty(),
+        "nor taken from a state"
+    );
+    let refused = restarted
+        .client
+        .run(crate::proto::RunRequest {
+            machine: "m".into(),
+            at: coming.local.position(),
+            sends_again: true,
+        })
+        .await
+        .expect_err("it does not run the machine");
+    assert_eq!(
+        refused.code(),
+        tonic::Code::NotFound,
+        "{}",
+        refused.message()
+    );
+    restarted.stop.cancel();
+    let _ = restarted.working.await;
+}

@@ -5278,7 +5278,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     async fn forget_coming(&mut self, id: &MachineId, from: &NodeName) {
         lock(&self.landing).remove(id);
-        self.arriving(id, false);
+        // A machine the cluster has switched here stays arriving: what was
+        // sent of it is forgotten, never that it moved here and did not run
+        // here, so it is never started here from its disks.
+        let switched_here = self
+            .parts
+            .cluster
+            .state()
+            .machines
+            .get(id)
+            .is_some_and(|machine| {
+                machine.on.as_ref() == Some(&self.node()) && machine.moving.is_none()
+            });
+        if !switched_here {
+            self.arriving(id, false);
+        }
         lock(&self.last_parts).retain(|(machine, _), _| machine != id);
         if let Err(error) = self.expect_attempt(id, None).await {
             tracing::warn!(%id, %from, "a coming machine's move is forgotten while its attempt is not: {error:#}");

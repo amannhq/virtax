@@ -707,6 +707,23 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             format!("it is sent again to {to}, which lost what was sent ({why})"),
         );
         let started = Instant::now();
+        // The switch let go of the machine's regions in the cluster's state;
+        // the worker it moved to makes its regions for the pages from them.
+        let regions: Vec<crate::state::Region> = lock(&self.held)
+            .0
+            .get(id)
+            .map(|held| held.regions.iter().map(super::HeldRegion::region).collect())
+            .unwrap_or_default();
+        if !regions.is_empty() {
+            self.parts
+                .cluster
+                .decide(crate::state::Change::Regions {
+                    machine: id.clone(),
+                    regions,
+                })
+                .await
+                .map_err(|why| anyhow!("its regions are not told to the cluster again: {why}"))?;
+        }
         self.attempt = fresh(&id.0);
         self.again = 0;
         let mut peer = self
