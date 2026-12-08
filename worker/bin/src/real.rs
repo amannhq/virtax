@@ -1291,6 +1291,20 @@ impl Real {
         }
     }
 
+    /// Takes back a place this worker granted to `layer` whose grant the
+    /// cluster did not agree: it is never given, and may be granted again.
+    fn not_granted(&self, placed: &Placed, layer: &AnyLayer) {
+        let mut granted = self.granted.lock().expect("the grants are not poisoned");
+        granted
+            .places
+            .retain(|on, at| !(*on == placed.on && at == placed.at));
+        if let Some(places) = granted.to.get_mut(layer) {
+            places.retain(|(on, at)| !(*on == placed.on && *at == placed.at));
+        }
+        granted.to.retain(|_, places| !places.is_empty());
+        granted.checked = None;
+    }
+
     /// Proposes `reported` and waits until the cluster has taken or refused it.
     async fn report_and_wait(&self, reported: cluster::Reported) -> Result<(), String> {
         self.report_and_wait_answered(reported).await.0
@@ -1687,7 +1701,7 @@ impl Cluster for Real {
         if self.agreed().writes_of_an_existing_disk(layer) {
             self.while_reports_pile_up(layer).await;
         }
-        let _turn = self.granting.lock().await;
+        let turn = self.granting.lock().await;
         // A place is free for a grant only if the AGREED state does not hold
         // it and this worker has not granted it. A place this worker granted
         // is kept here until the agreed state holds it, never because a
@@ -1746,8 +1760,27 @@ impl Cluster for Real {
                 by: self.node.clone(),
             }
         };
+        drop(turn);
         match reported::granted(&placed, layer) {
-            Reporting::Reported(reported) => self.propose(reported),
+            Reporting::Reported(reported) => {
+                // Answered only once the cluster agreed it: a worker stopped
+                // before that has given its storage server nothing, so nothing
+                // is ever written to a place the cluster has as free. Proposed
+                // at once, past this worker's reports on their way, so that what
+                // a machine waits on never waits behind them.
+                let decided = match self.report_now(reported).await {
+                    Err(why) if why.starts_with(AGREED_WHILE_HELD) => Ok(()),
+                    decided => decided,
+                };
+                if let Err(why) = decided {
+                    self.not_granted(&placed, layer);
+                    tracing::warn!(%layer, on = %placed.on, at = placed.at, %why, "a grant the cluster did not agree is not given");
+                    return Err(Refused::Wrong(format!(
+                        "the cluster did not agree the grant of {}:{}: {why}",
+                        placed.on, placed.at
+                    )));
+                }
+            }
             Reporting::Lacking(what) => tracing::warn!(what, "a grant the cluster cannot hold"),
             Reporting::Unreported => {}
         }
