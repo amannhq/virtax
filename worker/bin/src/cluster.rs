@@ -132,6 +132,15 @@ pub trait Cluster: Send + Sync + 'static {
         async {}
     }
 
+    /// Waits until this worker's view has caught up ([`Cluster::caught_up`])
+    /// and the worker is not held up: a view that may lack what the cluster
+    /// agreed, as a held worker's does for good, answers no storage server's
+    /// question about a volume, since it would open that volume's live layer
+    /// from it. Once that is so, at once.
+    fn follows(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
     /// The incarnation and sequence of this worker's last report the cluster
     /// has agreed; nothing before it has agreed one.
     fn agreed_reports(&self) -> (u64, u64) {

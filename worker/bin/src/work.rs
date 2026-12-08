@@ -3869,25 +3869,26 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             |heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
         );
         let saying = async {
-            let mut said = false;
+            let mut said: Option<String> = None;
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                let behind = self
-                    .parts
-                    .link
-                    .heard
-                    .volume_question_waits()
-                    .is_some_and(|waited| waited >= VIEW_SAID_AFTER);
-                if behind && !said {
-                    waiting::says(
-                        id,
-                        waiting::Source::View,
+                let waits = self.parts.link.heard.volume_question_waits();
+                let why = match (waits, self.parts.cluster.held()) {
+                    (Some(_), Some(held)) => Some(format!(
+                        "its disks wait for its worker, which cannot follow the cluster: {held}"
+                    )),
+                    (Some(waited), None) if waited >= VIEW_SAID_AFTER => Some(String::from(
                         "its disks wait for this worker's view of the cluster to catch up",
-                    );
-                } else if !behind && said {
-                    waiting::over(id, waiting::Source::View);
+                    )),
+                    _ => None,
+                };
+                if why != said {
+                    match &why {
+                        Some(why) => waiting::says(id, waiting::Source::View, why.clone()),
+                        None => waiting::over(id, waiting::Source::View),
+                    }
+                    said = why;
                 }
-                said = behind;
             }
         };
         let warmed = tokio::select! {

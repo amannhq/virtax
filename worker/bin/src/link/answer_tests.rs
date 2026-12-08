@@ -281,6 +281,7 @@ async fn a_layer_whose_only_trace_is_a_grant_of_this_worker_on_its_way_is_answer
 struct Behind {
     local: Local,
     caught: watch::Receiver<bool>,
+    held: watch::Receiver<Option<String>>,
 }
 
 impl Cluster for Behind {
@@ -320,36 +321,46 @@ impl Cluster for Behind {
         self.local.usage(usage).await;
     }
 
+    fn held(&self) -> Option<String> {
+        self.held.borrow().clone()
+    }
+
     fn caught_up(&self) -> impl std::future::Future<Output = ()> + Send {
         let mut caught = self.caught.clone();
         async move {
             let _ = caught.wait_for(|caught| *caught).await;
         }
     }
+
+    fn follows(&self) -> impl std::future::Future<Output = ()> + Send {
+        let (mut caught, mut held) = (self.caught.clone(), self.held.clone());
+        async move {
+            loop {
+                let _ = caught.wait_for(|caught| *caught).await;
+                if held.borrow().is_none() {
+                    return;
+                }
+                let _ = held.changed().await;
+            }
+        }
+    }
 }
 
-/// A storage server opening a volume, asked of a view that lacks the
-/// segments an earlier run of this worker granted its live layer, is not
-/// answered until the view has caught up, and then with those segments: it
-/// never opens the layer fresh while the cluster has segments for it.
-#[tokio::test]
-async fn a_volume_is_answered_only_once_this_workers_view_has_caught_up_and_then_with_its_segments()
-{
-    let directory = tempfile::tempdir().unwrap();
-    let local = Local::open(
-        "worker-0".into(),
-        directory.path().join("record.json"),
-        || {
-            State::new(
-                64 << 20,
-                vec![crate::state::Stretch {
-                    on: PoolVolumeName::from("storage-1"),
-                    from: 0,
-                    to: 1 << 30,
-                }],
-            )
-        },
-    )
+type Behinds = (Behind, watch::Sender<bool>, watch::Sender<Option<String>>);
+
+/// A worker's cluster behind, not caught up and not held, with a volume
+/// `dsk_a`.
+async fn behind(directory: &std::path::Path) -> Behinds {
+    let local = Local::open("worker-0".into(), directory.join("record.json"), || {
+        State::new(
+            64 << 20,
+            vec![crate::state::Stretch {
+                on: PoolVolumeName::from("storage-1"),
+                from: 0,
+                to: 1 << 30,
+            }],
+        )
+    })
     .unwrap();
     crate::control::answer(
         &local,
@@ -361,19 +372,42 @@ async fn a_volume_is_answered_only_once_this_workers_view_has_caught_up_and_then
     )
     .await
     .unwrap();
-    let live = local.state().volumes[&VolumeName::from("dsk_a")]
+    let (catch_up, caught) = watch::channel(false);
+    let (hold, held) = watch::channel(None);
+    (
+        Behind {
+            local,
+            caught,
+            held,
+        },
+        catch_up,
+        hold,
+    )
+}
+
+fn volume_asked(volume: &str) -> wire::Asked {
+    wire::Asked {
+        question: 9,
+        ask: Some(wire::asked::Ask::Volume(wire::AskVolume {
+            volume: volume.to_owned(),
+        })),
+    }
+}
+
+/// A storage server opening a volume, asked of a view that lacks the
+/// segments an earlier run of this worker granted its live layer, is not
+/// answered until the view has caught up, and then with those segments: it
+/// never opens the layer fresh while the cluster has segments for it.
+#[tokio::test]
+async fn a_volume_is_answered_only_once_this_workers_view_has_caught_up_and_then_with_its_segments()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let (cluster, catch_up, _hold) = behind(directory.path()).await;
+    let live = cluster.local.state().volumes[&VolumeName::from("dsk_a")]
         .live
         .clone()
         .expect("a new volume has a live layer");
-    let (catch_up, caught) = watch::channel(false);
-    let cluster = Behind { local, caught };
-    let asked = wire::Asked {
-        question: 9,
-        ask: Some(wire::asked::Ask::Volume(wire::AskVolume {
-            volume: "dsk_a".into(),
-        })),
-    };
-    let answering = answer_when_known(&cluster, asked);
+    let answering = answer_when_known(&cluster, volume_asked("dsk_a"));
     tokio::pin!(answering);
     assert!(
         tokio::time::timeout(Duration::from_millis(300), &mut answering)
@@ -400,4 +434,31 @@ async fn a_volume_is_answered_only_once_this_workers_view_has_caught_up_and_then
             .any(|segment| segment.on == placed.on.0 && segment.at == placed.at),
         "the answer has the live layer's segment the view lacked before"
     );
+}
+
+/// A held worker, whose view lacks for good what the cluster agreed after it,
+/// answers no volume's question, however caught up it was: the open waits
+/// until the worker follows the cluster again.
+#[tokio::test]
+async fn a_held_worker_answers_no_volumes_question_until_it_follows_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let (cluster, catch_up, hold) = behind(directory.path()).await;
+    catch_up.send(true).unwrap();
+    hold.send(Some(String::from(
+        "a change of a kind its build does not know",
+    )))
+    .unwrap();
+    let answering = answer_when_known(&cluster, volume_asked("dsk_a"));
+    tokio::pin!(answering);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut answering)
+            .await
+            .is_err(),
+        "a held worker answers no volume's question"
+    );
+    hold.send(None).unwrap();
+    let answered = tokio::time::timeout(Duration::from_secs(5), answering)
+        .await
+        .expect("answered once the worker follows the cluster again");
+    assert!(matches!(answered.to, Some(wire::answered::To::Volume(_))));
 }

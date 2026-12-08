@@ -45,7 +45,8 @@ pub enum Source {
     /// storage server says, on its new link, whether it holds such a disk.
     LinkWord,
     /// The machine's disks wait to be opened until this worker's view of the
-    /// cluster has caught up, as it does right after the worker started.
+    /// cluster has caught up, as it does right after the worker started, or
+    /// until the worker can follow the cluster again.
     View,
 }
 
