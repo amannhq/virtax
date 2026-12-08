@@ -1,0 +1,110 @@
+#!/bin/bash
+# compare-on, tested here with stand-ins for ssh (the command runs on this machine), sudo, systemctl and
+# virtax-poolread, so that nothing reaches a cluster: a run compares the two copies of the state with the headers
+# read and keeps headers.tsv and compared.jsonl, and a run whose storage server says a pool connection failed while
+# the reader reads stops it and compares nothing; either way no copy of the state and nothing of the reader is left.
+#
+# usage: compare-on-test     prints one line per case, then PASS or FAIL
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/bin" "$work/control" "$work/run/worker" "$work/keep"
+failed=0
+case_() { if [ "$2" = 0 ]; then echo "PASS $1"; else echo "FAIL $1"; failed=1; fi; }
+
+cat >"$work/bin/ssh" <<'SH'
+#!/bin/bash
+while [ $# -gt 0 ]; do
+    case $1 in
+    -n) shift ;;
+    -o) shift 2 ;;
+    *) break ;;
+    esac
+done
+shift
+exec bash -c "$*"
+SH
+cat >"$work/bin/sudo" <<'SH'
+#!/bin/bash
+[ "$1" = -n ] && shift
+exec "$@"
+SH
+cat >"$work/bin/systemctl" <<SH
+#!/bin/bash
+echo "{ path=/x ; argv[]=/x/virtax-worker --config $work/run/worker/node.toml --library abc ; ignore_errors=no }"
+SH
+cat >"$work/poolread" <<SH
+#!/bin/bash
+out=""
+while [ \$# -gt 0 ]; do [ "\$1" = --out ] && out=\$2; shift; done
+[ -n "\${BREAK_POOL:-}" ] && echo "2026-12-08T10:00:00Z WARN pool controller lost controller=0" >>"$work/run/storage.log"
+sleep 3
+printf 'pool\tat\theader\tkind\tordinal\tsize\tplace\tlayer\tnode\n' >"\$out"
+printf 'storage-1\t0\tsegment\tlog\t0\t67108864\t0\tlyr-live\tworker-1\n' >>"\$out"
+printf 'storage-1\t67108864\tnone\tNoMagic\t\t\t\t\t\n' >>"\$out"
+echo "storage-1: 2 segments read in 0 s" >&2
+SH
+chmod 755 "$work/bin/"* "$work/poolread"
+: >"$work/run/storage.log"
+
+python3 -I - "$work/control/state.sqlite" <<'PY'
+import json, sqlite3, sys
+def varint(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        out.append(b | 0x80 if v else b)
+        if not v:
+            return bytes(out)
+def field(n, v):
+    if isinstance(v, int):
+        return varint(n << 3) + varint(v)
+    v = v.encode() if isinstance(v, str) else v
+    return varint(n << 3 | 2) + varint(len(v)) + v
+def held(at):
+    return field(16, field(1, "storage-1") + field(2, at) + field(4, field(1, "worker-1") + field(2, field(1, "lyr-live"))))
+blob = held(0) + held(64 << 20) + field(15, field(3, field(1, "lyr-live") + field(2, 1)))
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE kept (applied TEXT, state BLOB)")
+c.execute("INSERT INTO kept VALUES (?, ?)", (json.dumps({"index": 7}), blob))
+c.commit()
+c.close()
+PY
+
+run() {
+    PATH="$work/bin:$PATH" POOLREAD="$work/poolread" STATE="$work/control/state.sqlite" KEEP="$work/keep" \
+        "$here/compare-on" ctl-0 worker-1 00000000-0000-0000-0000-000000000000 worker-1 >"$work/out" 2>"$work/err"
+}
+
+left_before=$(ls -d /tmp/lost-grants-* 2>/dev/null | sort)
+run
+code=$?
+case_ "a run compares and exits 0" "$code"
+grep -q '"applied": 7' "$work/out"
+case_ "the report starts with the applied index" $?
+grep -q '"flag": "control has this place held for the layer, and the pool holds no segment header there"' "$work/out"
+case_ "a place held and never written is flagged" $?
+kept=$(ls -d "$work/keep"/*/ | head -1)
+[ -f "$kept/headers.tsv" ] && [ -f "$kept/compared.jsonl" ]
+case_ "headers.tsv and compared.jsonl are kept" $?
+! ls "$kept"/*.sqlite >/dev/null 2>&1
+case_ "no copy of the state is left" $?
+[ "$(ls -d /tmp/lost-grants-* 2>/dev/null | sort)" = "$left_before" ]
+case_ "nothing of the reader is left" $?
+
+rm -rf "${work:?}/keep"/*
+BREAK_POOL=1 run
+code=$?
+[ "$code" != 0 ]
+case_ "a run whose storage server loses a pool connection while reading fails" $?
+grep -q "says a pool connection failed" "$work/err"
+case_ "it says why" $?
+! grep -q '"applied"' "$work/out"
+case_ "it compares nothing" $?
+! ls "$work/keep"/*/*.sqlite >/dev/null 2>&1
+case_ "no copy of the state is left after it" $?
+
+[ "$failed" = 0 ] && echo PASS || { echo FAIL; cat "$work/err"; }
+exit "$failed"
