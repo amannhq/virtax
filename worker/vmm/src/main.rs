@@ -9,6 +9,7 @@ use virtax_program::telemetry::grpc::{GrpcServerLayer, GrpcTrust, orders_trace_m
 use virtax_vmm::orders::Orders;
 use virtax_vmm::storage::Storage;
 use virtax_vmm::vmm_server::VmmServer;
+use virtax_vmm::{CLOSING, ENDING, SHUTTING};
 
 #[derive(Parser)]
 struct Flags {
@@ -19,13 +20,6 @@ struct Flags {
     #[arg(long, default_value = virtax_vmm::assets::CACHE)]
     assets: PathBuf,
 }
-
-/// The longest the vmm waits, once it stops serving, for its last telemetry to be flushed and closed.
-const CLOSING: Duration = Duration::from_secs(5);
-
-/// The longest the runtime's end waits for work still running: a blocking task that never ends (a flush whose
-/// answer needed the runtime's own workers) must not keep the process from exiting.
-const ENDING: Duration = Duration::from_secs(2);
 
 /// For tests: how long the closing waits before it closes the telemetry (VIRTAX_VMM_TEST_CLOSE_DELAY_MS), so that
 /// a test can hold the close open while the vmm ends.
@@ -50,7 +44,7 @@ fn main() -> ExitCode {
     };
     let code = runtime.block_on(async {
         let telemetry = virtax_program::telemetry::init_vmm();
-        let ran = run(Flags::parse(), telemetry.clone()).await;
+        let (ran, closing) = run(Flags::parse(), telemetry.clone()).await;
         let code = match ran {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -58,19 +52,35 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
-        telemetry.shutdown();
+        if closing == Closing::Closed {
+            let shutting = tokio::task::spawn_blocking(move || telemetry.shutdown());
+            if tokio::time::timeout(SHUTTING, shutting).await.is_err() {
+                tracing::warn!(after = ?SHUTTING, "the vmm's telemetry did not shut down in time; it ends without it");
+            }
+        }
         code
     });
     runtime.shutdown_timeout(ENDING);
     code
 }
 
+/// Whether the vmm's last telemetry was closed in time once it stopped serving.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    Closed,
+    LeftOpen,
+}
+
+/// Serves until stopped, then closes: answers how serving ended, and how its last telemetry's close ended.
 async fn run(
     flags: Flags,
     telemetry: virtax_program::telemetry::VmmTelemetry,
-) -> anyhow::Result<()> {
+) -> (anyhow::Result<()>, Closing) {
+    let stop = match virtax_program::stop_on_signals() {
+        Ok(stop) => stop,
+        Err(error) => return (Err(error.into()), Closing::Closed),
+    };
     let storage = Storage::new(&flags.storage, tokio::runtime::Handle::current());
-    let stop = virtax_program::stop_on_signals()?;
     let orders =
         Orders::with_telemetry(storage, flags.assets, stop.clone(), Some(telemetry.sink()));
     let layer = GrpcServerLayer::new(
@@ -104,10 +114,13 @@ async fn run(
     // waited for, never cut off: its flush is answered by the runtime's own tasks, which a runtime that ends while
     // it waits never runs again.
     stop.cancel();
-    if tokio::time::timeout(CLOSING, closing).await.is_err() {
-        tracing::warn!(after = ?CLOSING, "the vmm's last telemetry was not closed in time; it ends without it");
-    }
+    let closed = match tokio::time::timeout(CLOSING, closing).await {
+        Ok(_) => Closing::Closed,
+        Err(_) => {
+            tracing::warn!(after = ?CLOSING, "the vmm's last telemetry was not closed in time; it ends without it");
+            Closing::LeftOpen
+        }
+    };
     orders.finish().await;
-    served?;
-    Ok(())
+    (served.map_err(Into::into), closed)
 }

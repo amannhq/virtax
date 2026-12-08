@@ -16,6 +16,10 @@ use virtax_vmm::vmm_client::VmmClient;
 const STARTING: Duration = Duration::from_secs(20);
 /// How long a vmm is given to exit once it is told to, before it is killed.
 pub const ENDING: Duration = Duration::from_secs(10);
+const _: () = assert!(
+    virtax_vmm::STOPS_WITHIN.as_secs() < ENDING.as_secs(),
+    "a vmm must end by itself before the worker kills it"
+);
 /// How long a vmm whose machine is stopped is given to exit: it has nothing
 /// left to do, and exits at once.
 pub const STOPPED: Duration = Duration::from_secs(1);
