@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Tests worker/try/move-judge-disk.py's verify on this machine, with a file for the disk and a stand-in writer.
+
+A writer that said its count and keeps it is paused, whatever its state reads: caught awake (here it spins, so it
+reads R throughout), its disk is read back and judged on its chunks. A writer whose count moves is not paused: verify
+exits 3 and reads nothing. Uses the judge's fixed paths in /tmp (/tmp/judge-disk-pause, -paused, -verified), so it
+refuses to run where a judge's writer runs; the disk file goes in a new directory under /var/tmp (O_DIRECT needs a
+filesystem that has it, which tmpfs has not), removed at the end.
+
+  worker/try/move-judge-disk-test
+"""
+
+import importlib.util
+import json
+import os
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROGRAM = os.path.join(HERE, "move-judge-disk.py")
+spec = importlib.util.spec_from_file_location("judge_disk", PROGRAM)
+judge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(judge)
+
+SEED, GIB, RATE, REWRITES = 51, 1, 4.0, 6
+FIXED = [judge.PAUSE, judge.PAUSED, judge.VERIFIED, judge.VERIFIED + ".older", judge.VERIFIED + ".new"]
+
+# The stand-in writer: found by verify as the judge's (argv holds "run" and "judge-disk-writes"). It answers the
+# pause as the real one does, with COUNT, then spins until the pause goes (state R), or, with MOVING, says a new count
+# every 10 ms as a writer that did not stop would.
+WRITER = r"""
+import os, sys, time
+pause, paused, count, moving = sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6] == "moving"
+deadline = time.time() + 60
+while not os.path.exists(pause) and time.time() < deadline:
+    time.sleep(0.005)
+def say(n):
+    with open(paused + ".new", "w") as out:
+        out.write(str(n))
+    os.replace(paused + ".new", paused)
+say(count)
+while os.path.exists(pause) and time.time() < deadline:
+    if moving:
+        count += 1
+        say(count)
+        time.sleep(0.01)
+if os.path.exists(paused):
+    os.remove(paused)
+"""
+
+
+def disk(directory):
+    """A disk of GIB GiB as the writer leaves it after REWRITES rewrites: unread chunks sparse, each rewritten chunk
+    at its generation and its table entry with it, chosen as the writer's picker chooses."""
+    chunks = GIB * 1024
+    path = os.path.join(directory, "disk")
+    with open(path, "wb") as out:
+        out.truncate(judge.table_at(chunks) + 8 * chunks)
+    fd = os.open(path, os.O_RDWR)
+    generations = [0] * chunks
+    picker = random.Random(SEED)
+    for _ in range(REWRITES):
+        index = picker.randrange(chunks)
+        generations[index] += 1
+        os.pwrite(fd, judge.chunk(SEED, index, generations[index]), index * judge.CHUNK)
+        os.pwrite(fd, struct.pack("<Q", generations[index]), judge.table_at(chunks) + 8 * index)
+    os.fsync(fd)
+    os.close(fd)
+    return path, sum(1 for generation in generations if generation)
+
+
+def verify(path, count, moving):
+    for fixed in FIXED:
+        if os.path.exists(fixed):
+            os.remove(fixed)
+    writer = subprocess.Popen([sys.executable, "-c", WRITER, "run", "judge-disk-writes", judge.PAUSE, judge.PAUSED,
+                               str(count), "moving" if moving else "still"])
+    try:
+        said = subprocess.run([sys.executable, PROGRAM, "verify", path, str(SEED), str(GIB), str(RATE)],
+                              capture_output=True, text=True, timeout=120)
+    finally:
+        writer.wait(timeout=60)
+    lines = [line for line in said.stdout.splitlines() if line.strip()]
+    return said.returncode, json.loads(lines[-1]), said
+
+
+def main():
+    if os.path.exists(judge.PAUSE) or judge.writer() is not None:
+        raise SystemExit("a judge's writer, or its pause, is on this machine: not tested here")
+    directory = tempfile.mkdtemp(prefix="move-judge-disk-test.", dir="/var/tmp")
+    failures = []
+    try:
+        path, rewritten = disk(directory)
+
+        code, last, said = verify(path, REWRITES, moving=False)
+        if code != 0 or last.get("paused") is not True:
+            failures.append("a writer caught awake with its count kept was not taken as paused: exit %d, %s; %s"
+                            % (code, last, said.stderr.strip()[-300:]))
+        elif last.get("state") != "R":
+            failures.append("the stand-in writer was not caught in state R, so the case is not shown: %s" % last)
+        elif last.get("checked") != rewritten or last.get("bad") != 0:
+            failures.append("a writer caught awake with its count kept: its %d rewritten chunks were not all read "
+                            "back as written: %s" % (rewritten, last))
+        else:
+            print("ok: a writer caught in state R with its count kept is read back and judged on its chunks: %s" % last)
+
+        code, last, said = verify(path, REWRITES, moving=True)
+        if code != 3 or last.get("paused") is not False or last.get("checked") != 0:
+            failures.append("a writer whose count moved was taken as paused: exit %d, %s" % (code, last))
+        else:
+            print("ok: a writer whose count moves is not paused and nothing is read: %s" % last)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+        for fixed in FIXED:
+            if os.path.exists(fixed):
+                os.remove(fixed)
+    for failure in failures:
+        print("FAIL: " + failure)
+    print("FAIL" if failures else "PASS")
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()
