@@ -411,6 +411,23 @@ judge_move() {
         differs=$(awk '{ print $1 }' <<<"$after")
         gen_before=$(grep -o 'cpu=[0-9]*' <<<"$before" | cut -d= -f2)
         gen_after=$(grep -o 'cpu=[0-9]*' <<<"$after" | cut -d= -f2)
+        # The writer says where it is only every 5 s or so, and a guest busy after a move may say it later: a pass
+        # not past the one before is read again every 2 s, for up to JUDGE_ALIVE_WAIT (60) s; the wait is said.
+        if [ "$differs" = 0 ] && [[ "$gen_before" =~ ^[0-9]+$ ]] && [[ "$gen_after" =~ ^[0-9]+$ ]] &&
+            [ "$gen_after" -le "$gen_before" ]; then
+            local began=$SECONDS again
+            while [ $SECONDS -lt $((began + ${JUDGE_ALIVE_WAIT:-60})) ]; do
+                sleep 2
+                again=$(inside_says "$id")
+                [[ "$(awk '{ print $1 }' <<<"$again")" =~ ^[0-9]+$ ]] || continue
+                after=$again
+                differs=$(awk '{ print $1 }' <<<"$after")
+                gen_after=$(grep -o 'cpu=[0-9]*' <<<"$after" | cut -d= -f2)
+                [ "$differs" = 0 ] || break
+                [[ "$gen_after" =~ ^[0-9]+$ ]] && [ "$gen_after" -gt "$gen_before" ] && break
+            done
+            say "$name after move $n: its writer said where it is again after $((SECONDS - began)) s more (pass $gen_before before, ${gen_after:-?} now)"
+        fi
     fi
     if [ "$differs" = - ]; then
         :
