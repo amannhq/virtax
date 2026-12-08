@@ -1,6 +1,8 @@
 //! Prints every report that a layer is whole or a point's state kept in a
 //! COPY of a node's log, from index FROM (else the start) to what it has
-//! committed, alone or in a batch: one line each, with its index, who
+//! committed, alone or in a batch. The first line is the window it read,
+//! "from INDEX to INDEX", where a FROM below what the log has purged is
+//! raised to its first entry. Then one line each, with its index, who
 //! reported it, what it names, and its places ("places N") or "places
 //! absent". The places are the report's `made_of`, part of the same decode
 //! as the rest of the change, so a reader built at a commit before them sees
@@ -43,15 +45,20 @@ async fn main() -> std::io::Result<()> {
         .transpose()?
         .unwrap_or(0);
     let mut log = virtax_cluster::raft::Log::open(std::path::Path::new(&log))?;
+    let first = log
+        .get_log_state()
+        .await?
+        .last_purged_log_id
+        .map_or(0, |id| id.index + 1);
+    let mut at = from.max(first);
     let Some(committed) = log.read_committed().await?.map(|id| id.index) else {
+        println!("from {at} to nothing: the log has committed nothing");
         return Ok(());
     };
-    let mut at = from.max(
-        log.get_log_state()
-            .await?
-            .last_purged_log_id
-            .map_or(0, |id| id.index + 1),
-    );
+    match at <= committed {
+        true => println!("from {at} to {committed}"),
+        false => println!("from {at} to {committed}: nothing to read"),
+    }
     while at <= committed {
         let to = (at + 256).min(committed + 1);
         let entries = log.try_get_log_entries(at..to).await?;
