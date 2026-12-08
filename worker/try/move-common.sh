@@ -18,8 +18,20 @@ say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 json() { "$vx" --json "$@"; }
 failed() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >>"$state/failures"; say "FAILURE: $*"; }
 id_of() { cat "$state/$1.id"; }
-on_of() { json machine get "$1" 2>/dev/null | jq -r '.on // "-"'; }
-phase_of() { json machine get "$1" 2>/dev/null | jq -r '(.phase // "-") | ascii_downcase | sub("^phase_"; "")'; }
+# Machine ID's record from vx, asked up to five times while the read fails; fails when it never answers a record.
+record_of() {
+    local said try
+    for try in 1 2 3 4 5; do
+        said=$(json machine get "$1" 2>/dev/null) && jq -e 'type == "object"' <<<"$said" >/dev/null 2>&1 &&
+            { printf '%s\n' "$said"; return 0; }
+        [ "$try" = 5 ] || sleep "${MOVE_READ_PAUSE:-1}"
+    done
+    return 1
+}
+# Where machine ID is ("-": placed nowhere), and its phase; "?" and a failure when its record cannot be read, which is
+# never taken for an answer.
+on_of() { local r; r=$(record_of "$1") || { echo "?"; return 1; }; jq -r '.on // "-"' <<<"$r"; }
+phase_of() { local r; r=$(record_of "$1") || { echo "?"; return 1; }; jq -r '(.phase // "-") | ascii_downcase | sub("^phase_"; "")' <<<"$r"; }
 field() { grep -o "$1=[^ ]*" <<<"$2" | head -1 | cut -d= -f2- | tr -d '"'; }
 ssh_to() {
     local pair
@@ -150,7 +162,10 @@ move_once() {
     answer=$(timeout "${WAIT:-300}" "$vx" --json machine move "$id" --to "$to" --wait 2>&1)
     status=$?
     on=$(on_of "$id")
-    if [ "$on" = "$to" ]; then
+    if [ "$from" = "?" ] || [ "$on" = "?" ]; then
+        outcome=unread
+        echo "$name move $n: where it is could not be read (before: $from, after: $on; vx said $status)" >>"$state/unread"
+    elif [ "$on" = "$to" ]; then
         outcome=moved
     elif [ "$on" = "$from" ]; then
         outcome=called-off

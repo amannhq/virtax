@@ -12,7 +12,9 @@
 # on it, beside machines counted, and no vmm running), is skipped and said when both serve one, carries the worker and
 # POOLREAD to its command, fails on a "flag" line, says "suspect" and "leak" lines, ends the run REFUSED when its
 # command refuses before reading (exit 2) or is stopped by a lost pool connection (exit 3), and fails a comparer that
-# did not run; and an XBUILD_COMPARE without
+# did not run; and every reading the judgment needs refuses when it comes back empty or unreadable, never passing or
+# failing a kill: a worker's clock (through the gate's own on_worker), a moment that is no time, a worker.log or vmm
+# log not there, what a worker holds, the cluster's machine list, where a machine is; and an XBUILD_COMPARE without
 # POOLREAD or the workers' host ids is refused before anything is made.
 #
 # usage: move-cross-build-test [GATE]     prints one line per case, then PASS or FAIL
@@ -28,13 +30,21 @@ text = open(sys.argv[1]).read()
 for name in ("host_stop_at_last() {", "host_kill_and_start() {", "host_made_since() {",
              "host_places_refused_since() {", "host_switch_agreed_since() {", "restart_verdict() {",
              "disk_read_whole() {", "copies_after_kills() {", "hostid_of() {", "compare_ready() {",
-             "machines_on() {", "vmms_on() {", "reader_worker() {", "compare_pool() {"):
-    start = text.index(name)
+             "machines_on() {", "vmms_on() {", "reader_worker() {", "compare_pool() {", "compare_words() {",
+             "machines_json() {", "others_on() {", "known_only() {", "beside_on() {", "holds_of() {",
+             "regions_on() {", "clock_of() {", "on_host() {"):
+    start = text.index("\n" + name) + 1
     print(text[start:text.index("\n}\n", start) + 3])
+# The gate's own on_worker, kept as real_on_worker: the tests below go through it with a stand-in ssh.
+start = text.index("\non_worker() {") + 1
+print("real_" + text[start:text.index("\n", start)])
 common = open(sys.argv[1].rsplit("/", 1)[0] + "/move-common.sh").read()
-for name in ("pattern_of() {", "judge_inside() {"):
+for name in ("pattern_of() {", "judge_inside() {", "record_of() {", "move_once() {"):
     start = common.index(name)
     print(common[start:common.index("\n}\n", start) + 3])
+for name in ("on_of() {", "phase_of() {"):
+    start = common.index("\n" + name) + 1
+    print("real_" + common[start:common.index("\n", start)])
 PY
 )"
 # The stand-in systemctl: the worker unit's command line names the config in $here/worker and the vmms in $here/vmm;
@@ -42,7 +52,7 @@ PY
 cat >"$here/bin/systemctl" <<STUB
 #!/bin/bash
 case "\$*" in
-"show -p ExecStart --value virtax-worker-"*) echo "{ path=/bin/virtax-worker ; argv[]=/bin/virtax-worker --config $here/worker/node.toml --vmms $here/vmm ; }" ;;
+"show -p ExecStart --value virtax-worker-"*) echo "{ path=/bin/virtax-worker ; argv[]=/bin/virtax-worker --config $here/worker/node.toml --held $here/worker/held.json --vmms $here/vmm ; }" ;;
 "show -p MainPID --value virtax-worker-"*) cat "$here/worker.pid" ;;
 "show -p MainPID --value virtax-storage-"*) echo 4242 ;;
 "restart virtax-worker-"*) echo 9999 >"$here/worker.pid"; echo "\$*" >>"$here/restarts" ;;
@@ -163,7 +173,8 @@ json() {
         if [ -s "$state/refusals" ]; then sed -i 1d "$state/refusals"; echo "Conflict: DiskNotLetGo"; return 1; fi
         echo "{\"id\":\"dsk_copy_$5\"}" ;;
     "machine create") printf '%s\n' "$@" >"$state/created"; echo '{"id":"mch_booted"}' ;;
-    "machine list") cat "$state/list" ;;
+    "machine list") [ -f "$state/list" ] && [ ! -e "$state/list-fails" ] && cat "$state/list" ;;
+    "machine get") [ -f "$state/get.$3" ] && cat "$state/get.$3" ;;
     *) echo "unexpected json $*" >&2; return 1 ;;
     esac
 }
@@ -308,8 +319,9 @@ print(text[text.index("# Last, with nothing of the gate's left"):])
 PY
 ending() { # ending REFUSED_REASON|"" FAILURE|"": the gate's ending, with compare_pool standing in
     (
-        rm -f "$state/compare-refused" "$state/compare-stopped" "$state/failures" "$state/compared" "$state/beside-skips" "$state/not-exercised"
+        rm -f "$state/compare-refused" "$state/compare-stopped" "$state/failures" "$state/compared" "$state/beside-skips" "$state/not-exercised" "$state/unread"
         refused_with=$1 failed_with=$2 stopped_with=${3:-}
+        [ -z "${4:-}" ] || echo "$4" >"$state/unread"
         compare_pool() {
             [ -z "$refused_with" ] || echo "$refused_with" >>"$state/compare-refused"
             [ -z "$stopped_with" ] || echo "$stopped_with" >>"$state/compare-stopped"
@@ -353,4 +365,111 @@ check "in the gate the comparison comes once, after the cleanup and the leftover
     '[ "$(grep -c "^compare " <<<"$order")" = 1 ] && [ "$(awk "/^compare /{print \$2}" <<<"$order")" -gt "$(awk "/^left /{print \$2}" <<<"$order" | tail -1)" ] &&
      [ "$(awk "/^compare /{print \$2}" <<<"$order")" -gt "$(awk "/^cleanup /{print \$2}" <<<"$order" | tail -1)" ] &&
      [ "$(awk "/^ready /{print \$2}" <<<"$order")" -lt "$(awk "/^made /{print \$2}" <<<"$order")" ]'
+out=$(ending "" "" "" "m-disk-1 move kill-after-1: where it is could not be read (before: w0, after: ?; vx said 0)")
+code=$?
+check "a move whose machine could not be found afterwards ends the gate REFUSED, never FAIL" \
+    '[ "$code" = 2 ] && [[ "$out" == *"where a machine is could not be read around these moves"*"m-disk-1 move kill-after-1"* ]] && [[ "$out" != *FAIL* ]]'
+
+# Readings that come back empty refuse; they never pass or fail a kill.
+# A worker's clock, through the gate's own on_worker, with a stand-in ssh that runs the remote command here.
+cat >"$here/bin/sudo" <<'STUB'
+#!/bin/bash
+[ "$1" = -n ] && shift
+[ -e "${SUDO_SAYS_NOT_A_TIME:-/nonexistent}" ] && { echo "not a time"; exit 0; }
+exec "$@"
+STUB
+chmod 755 "$here/bin/sudo"
+ssh() { [ -e "$here/ssh-fails" ] && return 255; local command=${*: -1}; bash -c "$command"; }
+on_worker() { real_on_worker "$@"; }
+said=$(clock_of w1)
+check "a worker's clock answers a time through the gate's own on_worker (its command is the script on standard input)" \
+    '[[ "$said" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}$ ]]'
+check "the old shape, the command given as words with no script, answers nothing: the fault this guards" \
+    '[ -z "$(real_on_worker w1 date -u +%Y </dev/null)" ]'
+touch "$here/ssh-fails"
+check "a clock that does not answer fails, and is never taken as a moment" '! clock_of w1 2>/dev/null && [ -z "$(clock_of w1 2>/dev/null)" ]'
+rm -f "$here/ssh-fails"
+touch "$here/not-a-time"
+check "a clock that answers something that is no time fails" '! SUDO_SAYS_NOT_A_TIME=$here/not-a-time clock_of w1 2>/dev/null'
+rm -f "$here/not-a-time"
+
+# The host functions refuse (3) an empty or unparsable moment, and a log or vmm log that is not there.
+for moment in "" "yesterday" "2026-12-08"; do
+    check "host_made_since refuses the moment [$moment]" '( host_made_since node-1 "$moment" >/dev/null 2>&1; [ $? = 3 ] )'
+    check "host_places_refused_since refuses the moment [$moment]" '( host_places_refused_since node-1 "$moment" >/dev/null 2>&1; [ $? = 3 ] )'
+    check "host_switch_agreed_since refuses the moment [$moment]" '( host_switch_agreed_since node-1 mch_old "$moment" >/dev/null 2>&1; [ $? = 3 ] )'
+done
+mv "$log" "$log.away"
+check "with no worker.log the two log readings refuse" \
+    '( host_places_refused_since node-1 2026-12-08T01:00:00 >/dev/null 2>&1; [ $? = 3 ] ) && ( host_switch_agreed_since node-1 mch_old 2026-12-08T01:00:00 >/dev/null 2>&1; [ $? = 3 ] )'
+mv "$log.away" "$log"
+mkdir -p "$here/vmm.away" && mv "$here"/vmm/*.log "$here/vmm.away/"
+check "with no vmm log at all (there is always the spare's) host_made_since refuses" '( host_made_since node-1 2026-12-08T01:00:00 >/dev/null 2>&1; [ $? = 3 ] )'
+mv "$here"/vmm.away/*.log "$here/vmm/"
+
+# What a worker holds: the gate's own host script, run here (a stand-in on_worker), against stand-in files.
+sha=mcbtest-$$
+look_dir=/var/tmp/virtax-$sha
+mkdir -p "$look_dir"
+trap '[ -n "$sleeper" ] && kill -KILL "$sleeper" 2>/dev/null; rm -rf "$here" "${look_dir:?}"' EXIT
+cat >"$look_dir/virtax-module-look" <<STUB
+#!/bin/bash
+[ -e "$here/look-fails" ] && { echo "the module is not loaded" >&2; exit 1; }
+cat "$here/regions.json"
+STUB
+chmod 755 "$look_dir/virtax-module-look"
+on_worker() { shift; bash -s -- "$@"; }
+echo '{"regions": [{"machine": "mch_a"}, {"own": "mch_a.18ef"}]}' >"$here/regions.json"
+echo '{"mch_a": {}}' >"$here/worker/held.json"
+rm -f "$here/worker/arriving.json" "$here/worker/left-over.json"
+check "what a worker holds is read: held, arriving and left-over (not there: none), and its regions" \
+    '[ "$(holds_of w0 mch_a mch_b)" = "mch_a 1 0 0 2
+mch_b 0 0 0 0" ]'
+check "the regions of a machine are counted from what its worker holds" '[ "$(regions_on a w0)" = 2 ]'
+mv "$here/worker/held.json" "$here/worker/held.away"
+check "a held.json that is not there is never taken as holding nothing" '! holds_of w0 mch_a >/dev/null 2>&1'
+mv "$here/worker/held.away" "$here/worker/held.json"
+touch "$here/look-fails"
+check "a module that does not tell its regions is never taken as holding none" '! holds_of w0 mch_a >/dev/null 2>&1'
+id_of() { cat "$state/$1.id" 2>/dev/null || echo "mch_$1"; }
+check "regions_on fails, not answers nothing, when its worker's holdings cannot be read" '! regions_on a w0 >/dev/null 2>&1'
+rm -f "$here/look-fails"
+echo 'not json' >"$here/worker/arriving.json"
+check "an arriving.json that is there but unreadable is never taken as empty" '! holds_of w0 mch_a >/dev/null 2>&1'
+rm -f "$here/worker/arriving.json"
+on_worker() { echo "mch_a 1 0 0 2"; }
+check "an answer short of one line for each machine asked is not taken" '! holds_of w0 mch_a mch_b >/dev/null 2>&1'
+
+# The cluster's machine list: an answer that cannot be read refuses, never stands for no machine.
+XBUILD_READ_PAUSE=0
+fresh
+touch "$state/list-fails"
+check "a machine list vx cannot give fails, and the machines on a worker are not taken as none" \
+    '! machines_json >/dev/null 2>&1 && ! others_on w0 >/dev/null 2>&1 && ! beside_on w0 >/dev/null 2>&1 && ! machines_on w0 >/dev/null 2>&1'
+check "known_only refuses when the machines on a worker cannot be read" '[[ "$(known_only w0 2>/dev/null)" == "REFUSED: the machines on w0 cannot be read"* ]]'
+on_worker() { cat >/dev/null; echo 0; }
+XBUILD_COMPARE="echo ran >$state/ran" compare_pool 2>/dev/null
+check "the comparison is refused, never run, when no worker can be shown to serve no machine" \
+    '[ ! -e "$state/ran" ] && grep -q "machine list cannot be read" "$state/compare-refused" && [ ! -s "$state/failures" ]'
+rm -f "$state/list-fails"
+echo 'not json' >"$state/list"
+check "a machine list that is not vx's JSON fails too" '! machines_json >/dev/null 2>&1'
+
+# Where a machine is: a record that cannot be read is "?", never "-" (placed nowhere) nor empty, and a move around
+# such a reading is unread, not lost or called off.
+MOVE_READ_PAUSE=0
+fresh
+check "where a machine is that cannot be read is said as ?, and fails" '[ "$(real_on_of mch_gone)" = "?" ] && ! real_on_of mch_gone >/dev/null'
+echo '{"id": "mch_x", "on": "w1", "phase": "PHASE_RUNNING"}' >"$state/get.mch_x"
+check "a record read answers where the machine is and its phase" '[ "$(real_on_of mch_x)" = w1 ] && [ "$(real_phase_of mch_x)" = running ]'
+echo mch_x >"$state/m-disk-1.id"
+move_said() { printf -- '-\t-\t-\t-'; }
+line=$( on_of() { echo "?"; }; move_once m-disk-1 w1 9 )
+check "a move whose machine cannot be found afterwards is unread, said so, and fails nothing" \
+    '[ "$(cut -f4 <<<"$line")" = unread ] && grep -q "m-disk-1 move 9: where it is could not be read" "$state/unread" && [ ! -s "$state/failures" ]'
+
+# The comparison's own words are kept whole when it refuses or stops.
+printf 'progress\nSTOPPED: the storage server of w1 reported a lost pool connection; %s\nlast\n' "$(printf 'x%.0s' $(seq 700))" >"$state/compare.err"
+check "the comparison's STOPPED line is kept whole, beyond 500 characters" '[ "$(compare_words STOPPED | wc -c)" -gt 700 ] && [[ "$(compare_words STOPPED)" == "the storage server of w1"* ]]'
+
 [ "$failed" = 0 ] && echo PASS || { echo FAIL; exit 1; }
