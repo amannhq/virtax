@@ -27,6 +27,9 @@ use crate::waiting;
 const TICK: Duration = Duration::from_secs(5);
 const ASKING: Duration = Duration::from_secs(2);
 const FREEZING: Duration = Duration::from_secs(30);
+/// How long a held machine's freezes wait for the storage server to say its
+/// disks are warm, as it does to a worker that opens the link.
+const TOLD_WARM: Duration = Duration::from_secs(10);
 const SAVING: Duration = Duration::from_secs(600);
 const BRINGING: Duration = Duration::from_secs(600);
 const LETTING_GO: Duration = Duration::from_secs(10);
@@ -6823,6 +6826,31 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 return Err(error);
             }
         };
+        // When a worker opens the link, its storage server tells every volume
+        // it has warm and the layer it writes to: a worker started again
+        // waits for that before it reckons the steps, or, the layer not known
+        // yet, it would freeze to the state's live layer at once and step
+        // over a layer the state names between the two, which would then
+        // never be made. A storage server that names no layer is stepped
+        // past as before.
+        let told = tokio::time::timeout(TOLD_WARM, async {
+            let mut changes = self.parts.link.heard.changes();
+            loop {
+                changes.mark_unchanged();
+                let all = self
+                    .parts
+                    .link
+                    .heard
+                    .read(|heard| lives.iter().all(|(volume, _)| heard.warm.contains(volume)));
+                if all || changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+        if told.is_err() {
+            tracing::warn!(%id, "its storage server did not say its disks are warm within {TOLD_WARM:?}; their freezes are reckoned from the state");
+        }
         let now = self.parts.cluster.state();
         let mut ordered: Vec<LayerName> = Vec::new();
         for (volume, live) in &lives {

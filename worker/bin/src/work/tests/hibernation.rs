@@ -412,6 +412,9 @@ struct Between {
     to: PathBuf,
     refusing: Arc<AtomicUsize>,
     tampering: Arc<AtomicUsize>,
+    /// For the next link opened: the storage server's word that a volume is
+    /// warm, and what it writes, reaches the worker only 2 s late.
+    warm_late: Arc<AtomicUsize>,
 }
 
 fn take_one(count: &AtomicUsize) -> bool {
@@ -470,8 +473,29 @@ impl StorageLink for Between {
                 }
             }
         });
+        let late =
+            take_one(&self.warm_late).then(|| tokio::time::Instant::now() + Duration::from_secs(2));
         tokio::spawn(async move {
             while let Some(answer) = server.next().await {
+                let warm = matches!(
+                    &answer,
+                    Ok(wire::TalkAnswer {
+                        said: Some(wire::talk_answer::Said::Told(wire::Told {
+                            told: Some(wire::told::Told::Warm(_))
+                        }))
+                    })
+                );
+                if let Some(until) = late
+                    && warm
+                    && tokio::time::Instant::now() < until
+                {
+                    let to_worker = to_worker.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep_until(until).await;
+                        let _ = to_worker.send(answer).await;
+                    });
+                    continue;
+                }
                 if to_worker.send(answer).await.is_err() {
                     return;
                 }
@@ -612,6 +636,7 @@ impl Staged {
             to: sockets.link.clone(),
             refusing: Arc::default(),
             tampering: Arc::default(),
+            warm_late: Arc::default(),
         };
         {
             let (between, at, stop) = (
@@ -1956,6 +1981,49 @@ async fn a_hibernation_asked_for_while_the_worker_is_two_layers_behind_leaves_ev
     .await;
     assert!(ready.is_ok(), "both copies are ready");
     staged.wake_and_compare("mch-sleepy").await;
+    staged.down().await;
+}
+
+/// The same, with the storage server's word of what it writes to reaching
+/// the worker started again only after the hibernation is under way: the
+/// hibernation waits for it, and still steps through both layers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hibernation_asked_for_while_two_layers_behind_waits_to_hear_what_its_storage_server_writes()
+ {
+    let mut staged = Staged::up(37).await;
+    staged.machine("mch-told-late", SMALL).await;
+    staged.stop_worker().await;
+    for copy in ["dsk-told-late-1", "dsk-told-late-2"] {
+        staged
+            .propose(cluster::change::Change::CopyDisk(cluster::CopyDisk {
+                id: copy.into(),
+                made: None,
+                disk: "dsk-mch-told-late".into(),
+                described: None,
+                live: format!("{copy}-live"),
+                source_live: format!("{copy}-source-live"),
+            }))
+            .await;
+    }
+    staged.hibernate("mch-told-late").await;
+    staged.between.warm_late.store(1, Ordering::SeqCst);
+    staged.start_worker();
+    staged
+        .until_phase("mch-told-late", model::Phase::Hibernated)
+        .await;
+    let ready = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let (_, agreed) = staged.control.repository().agreed();
+            let disk = |id: &str| agreed.disks.iter().any(|disk| disk.id == id && disk.ready);
+            if disk("dsk-told-late-1") && disk("dsk-told-late-2") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(ready.is_ok(), "both copies are ready");
+    staged.wake_and_compare("mch-told-late").await;
     staged.down().await;
 }
 
