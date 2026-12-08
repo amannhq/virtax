@@ -33,7 +33,7 @@ for name in ("host_stop_at_last() {", "host_kill_and_start() {", "host_made_sinc
              "machines_on() {", "vmms_on() {", "reader_worker() {", "compare_pool() {", "compare_words() {",
              "machines_json() {", "others_on() {", "known_only() {", "beside_on() {", "holds_of() {",
              "regions_on() {", "clock_of() {", "on_host() {", "judge_line() {", "storage_stayed() {",
-             "one_copy() {", "record_kill() {", "token_of() {"):
+             "one_copy() {", "record_kill() {", "token_of() {", "builds_checked() {", "expected_toward() {"):
     start = text.index("\n" + name) + 1
     print(text[start:text.index("\n}\n", start) + 3])
 # The gate's own refuse, kept as real_refuse, and its on_worker, kept as real_on_worker: the tests below go through
@@ -404,6 +404,45 @@ out=$(ending "" "" "" "m-disk-1 move kill-after-1: where it is could not be read
 code=$?
 check "a move whose machine could not be found afterwards ends the gate REFUSED, never FAIL" \
     '[ "$code" = 2 ] && [[ "$out" == *"where a machine is could not be read around these moves"*"m-disk-1 move kill-after-1"* ]] && [[ "$out" != *FAIL* ]]'
+
+# The builds the two workers run. A cross-build run: ROLLED on SHA and the other on release/before's build, anything
+# else refused; a same-build run (XBUILD_SAME_BUILD=1): both on SHA, said first, release/before not read, and the kills
+# toward either worker expect what they expect toward SHA's; another value refused.
+builds() { # builds SAME RUNS_W1 RUNS_W0 BEFORE: runs builds_checked as the gate does, then says what it set
+    (
+        rm -f "$state/failures" "$state/said" "$state/refused"
+        sha=SHA rolled=w1 before_worker=w0 before_sha=$4
+        unset XBUILD_BEFORE_ASKS_BACK XBUILD_BEFORE_RETELLS
+        [ -z "$1" ] && unset XBUILD_SAME_BUILD || XBUILD_SAME_BUILD=$1
+        runs_build() { case "$1" in w1) echo "$runs_w1" ;; w0) echo "$runs_w0" ;; esac; }
+        runs_w1=$2 runs_w0=$3
+        refuse() { real_refuse "$@"; }
+        builds_checked 2>/dev/null
+        echo "ok before=$before_sha asks=${XBUILD_BEFORE_ASKS_BACK:-unset} retells=${XBUILD_BEFORE_RETELLS:-unset} toward-w1=$(expected_toward w1) toward-w0=$(expected_toward w0)"
+    )
+}
+out=$(builds "" SHA OLD OLD); code=$?
+check "a cross-build run goes on with ROLLED on SHA and the other on release/before's build, and says no same-build line" \
+    '[ "$code" = 0 ] && [[ "$out" == "ok before=OLD asks=unset retells=unset"* ]] && ! grep -q "SAME-BUILD" "$state/said" 2>/dev/null'
+out=$(builds "" SHA SHA OLD); code=$?
+check "a cross-build run with both workers on SHA is refused, naming release/before's build" \
+    '[ "$code" = 2 ] && [[ "$(cat "$state/refused")" == "REFUSED: w0 runs SHA, not release/before'"'"'s OLD" ]]'
+out=$(builds 1 SHA SHA OLD); code=$?
+check "a same-build run goes on with both workers on SHA, says so first, and expects of either worker what SHA does" \
+    '[ "$code" = 0 ] && [[ "$(head -n 1 "$state/said")" == "A SAME-BUILD RUN (XBUILD_SAME_BUILD=1), not a cross-build gate"* ]] &&
+     [[ "$out" == "ok before=SHA asks=yes retells=yes toward-w1=sent again and running on w1, or brought back, or called off toward-w0=sent again and running on w0, or brought back, or called off" ]]'
+out=$(builds 1 SHA SHA ""); code=$?
+check "a same-build run reads no release/before: one that names no build does not stop it" '[ "$code" = 0 ] && [[ "$out" == "ok before=SHA"* ]]'
+out=$(builds 1 SHA OLD OLD); code=$?
+check "a same-build run with a worker on another build is refused, naming it" \
+    '[ "$code" = 2 ] && [[ "$(cat "$state/refused")" == "REFUSED: w0 runs OLD, not SHA (a same-build run)" ]]'
+out=$(builds 2 SHA SHA OLD); code=$?
+check "XBUILD_SAME_BUILD other than 1 or unset is refused" '[ "$code" = 2 ] && [[ "$(cat "$state/refused")" == "REFUSED: XBUILD_SAME_BUILD is 1 or unset, not 2" ]]'
+check "a same-build run does not read release/before" \
+    'grep -qx "\[ \"\${XBUILD_SAME_BUILD:-}\" = 1 \] || before_sha=\$(head -n 1 \"\$here/../../release/before\".*" "$gate"'
+order=$(awk '/^builds_checked$/ { print "checked " NR } /^network=\$\(json network create/ { print "made " NR }' "$gate")
+check "in the gate the builds are checked before anything is made" \
+    '[ "$(awk "/^checked /{print \$2}" <<<"$order")" -lt "$(awk "/^made /{print \$2}" <<<"$order")" ]'
 
 # Readings that come back empty refuse; they never pass or fail a kill.
 # A worker's clock, through the gate's own on_worker, with a stand-in ssh that runs the remote command here.
