@@ -1,0 +1,116 @@
+#!/bin/bash
+# move-cross-build's kill of a destination while a machine arrives, tested here with a stand-in systemctl and a
+# sleeping process in place of the worker, so that nothing reaches a cluster: the worker is stopped (SIGSTOP) at the
+# line that says the machine's last is there and at no other line, killed (SIGKILL) and its unit started again with
+# its storage server's pid said before and after, and never killed when its pid is not the one stopped; the vmms'
+# logs say how each machine was made since a moment; a refused switch for a disk's places is found; and the verdict
+# passes a machine sent again or brought back with its memory token, and fails one booted afresh, one a vmm booted,
+# one the cluster said was stopped, one on neither worker, and one whose disk's places a switch refused.
+#
+# usage: move-cross-build-test [GATE]     prints one line per case, then PASS or FAIL
+set -uo pipefail
+gate=${1:-$(cd "$(dirname "$0")" && pwd)/move-cross-build}
+here=$(mktemp -d)
+sleeper=""
+trap '[ -n "$sleeper" ] && kill -KILL "$sleeper" 2>/dev/null; rm -rf "$here"' EXIT
+mkdir -p "$here/bin" "$here/worker" "$here/vmm"
+eval "$(python3 -I - "$gate" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+for name in ("host_stop_at_last() {", "host_kill_and_start() {", "host_made_since() {",
+             "host_places_refused_since() {", "restart_verdict() {"):
+    start = text.index(name)
+    print(text[start:text.index("\n}\n", start) + 3])
+PY
+)"
+# The stand-in systemctl: the worker unit's command line names the config in $here/worker and the vmms in $here/vmm;
+# MainPID is the pid in $here/worker.pid (the storage server's is 4242); restart writes a new one and says so.
+cat >"$here/bin/systemctl" <<STUB
+#!/bin/bash
+case "\$*" in
+"show -p ExecStart --value virtax-worker-"*) echo "{ path=/bin/virtax-worker ; argv[]=/bin/virtax-worker --config $here/worker/node.toml --vmms $here/vmm ; }" ;;
+"show -p MainPID --value virtax-worker-"*) cat "$here/worker.pid" ;;
+"show -p MainPID --value virtax-storage-"*) echo 4242 ;;
+"restart virtax-worker-"*) echo 9999 >"$here/worker.pid"; echo "\$*" >>"$here/restarts" ;;
+*) echo "unexpected systemctl \$*" >&2; exit 1 ;;
+esac
+STUB
+chmod 755 "$here/bin/systemctl"
+export PATH="$here/bin:$PATH"
+failed=0
+check() {
+    if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; failed=1; fi
+}
+log="$here/worker/worker.log"
+state_of() { awk '{ print $3 }' "/proc/$1/stat" 2>/dev/null; }
+
+# Stopped at the machine's last, and at nothing else.
+: >"$log"
+sleep 300 &
+sleeper=$!
+disown "$sleeper"
+echo "$sleeper" >"$here/worker.pid"
+host_stop_at_last node-1 mch_moving 20 >"$here/stopped" &
+watching=$!
+sleep 1
+echo "2026-12-08T01:00:00.1Z INFO the last of a moving machine is here: it is ready to run id=mch_other bytes=1" >>"$log"
+echo "2026-12-08T01:00:00.2Z INFO a part of the last of a moving machine is laid id=mch_moving part=1" >>"$log"
+sleep 1
+check "a line of another machine, or another line of this one, stops nothing" '[ "$(state_of "$sleeper")" != T ]'
+echo "2026-12-08T01:00:00.3Z INFO the last of a moving machine is here: it is ready to run id=mch_moving bytes=8" >>"$log"
+wait "$watching"
+check "the worker is stopped the moment the machine's last is there" \
+    '[ "$(state_of "$sleeper")" = T ] && grep -q "^stopped $sleeper at " "$here/stopped"'
+check "no last within the wait stops nothing and says so" \
+    '[ "$(host_stop_at_last node-1 mch_never 1)" = "no last came for mch_never within 1 s" ]'
+
+# Killed only when it is the process stopped; then its unit is started again and the storage server stays.
+echo 1234567 >"$here/worker.pid"
+refused=$(host_kill_and_start node-1 "$sleeper")
+check "a worker whose pid is not the one stopped is not killed, and the stopped one goes on" \
+    '[[ "$refused" == *"nothing is killed"* ]] && [ "$(state_of "$sleeper")" != T ] && [ -e "/proc/$sleeper" ] && [ ! -s "$here/restarts" ]'
+kill -STOP "$sleeper"
+echo "$sleeper" >"$here/worker.pid"
+killed=$(host_kill_and_start node-1 "$sleeper")
+check "the stopped worker is killed and its unit started again" \
+    '[ ! -e "/proc/$sleeper" ] && grep -q "^killed $sleeper at " <<<"$killed" && grep -q "^started at .* as pid 9999$" <<<"$killed" && grep -qx "restart virtax-worker-node-1" "$here/restarts"'
+sleeper=""
+check "the storage server's pid is said before and after" \
+    'grep -qx "storage server pid 4242 before, 4242 after" <<<"$killed"'
+
+# How the vmms made machines since a moment, from their logs, colours and all.
+printf '\033[2m2026-12-08T00:59:59.9Z\033[0m  INFO the machine is made how="booted" total_us=1\n' >"$here/vmm/a.log"
+printf '2026-12-08T01:00:05.0Z  INFO the machine is made how="carried on" total_us=2\n' >>"$here/vmm/a.log"
+printf '2026-12-08T01:00:06.0Z  INFO the machine is made how="restored" total_us=3\n' >"$here/vmm/b.log"
+printf '2026-12-08T01:00:07.0Z  INFO the machine is prepared took_us=4\n' >>"$here/vmm/b.log"
+check "the vmms say how each machine was made since the moment, and only since" \
+    '[ "$(host_made_since node-1 2026-12-08T01:00:00 | sort | tr "\n" " ")" = "carried restored " ]'
+
+# A switch refused for a disk's places, since the moment.
+echo "2026-12-08T00:59:00Z WARN the places held for a volume's live layer are not the ones the switch names old" >>"$log"
+echo "2026-12-08T01:00:09Z WARN the switch is refused: the places held for a volume's live layer are not the ones the switch names v=1" >>"$log"
+check "a switch refused for a disk's places since the moment is found, and one before it is not" \
+    '[ "$(host_places_refused_since node-1 2026-12-08T01:00:00 | wc -l)" = 1 ]'
+
+# The verdict.
+verdict() { restart_verdict m w0 w1 "$@"; }
+check "sent again: it runs on the destination, carried on, with its memory token" \
+    '[ "$(verdict w1 abc abc carried running "")" = "pass: sent again: it runs on w1" ]'
+check "brought back: it runs on at the worker it left, made by no vmm" \
+    '[ "$(verdict w0 abc abc "" "running" "")" = "pass: brought back: it runs on at w0" ]'
+check "booted afresh: another memory token fails, though its pattern would pass" \
+    '! verdict w1 abc def restored running "" >/dev/null && [[ "$(verdict w1 abc def restored running "")" == *"booted afresh, its memory lost"* ]]'
+check "a vmm that booted a machine since the kill fails" \
+    '[[ "$(verdict w1 abc abc "restored
+booted" running "")" == fail:*"a vmm booted a machine"* ]]'
+check "running on the destination with no vmm there that restored it or carried it on fails" \
+    '[[ "$(verdict w1 abc abc "" running "")" == fail:*"restored it or carried it on"* ]]'
+check "the cluster saying it was stopped meanwhile fails" \
+    '[[ "$(verdict w1 abc abc restored "running
+stopped" "")" == fail:*"stopped meanwhile"* ]]'
+check "on neither worker fails" '[[ "$(verdict w9 abc abc restored running "")" == fail:*"neither w0 nor w1"* ]]'
+refusal="the places held for a volume's live layer are not the ones the switch names"
+check "a switch refused for its disk's places fails" \
+    '[[ "$(verdict w1 abc abc restored running "$refusal")" == fail:*"refused for its disk"* ]]'
+check "an unreadable memory token is never taken for the same" '[[ "$(verdict w1 "" "" restored running "")" == fail:*"unreadable"* ]]'
+[ "$failed" = 0 ] && echo PASS || { echo FAIL; exit 1; }

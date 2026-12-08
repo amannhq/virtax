@@ -213,7 +213,10 @@ if NET:
     threads.append(threading.Thread(target=net_receiver, daemon=True))
 for t in threads:
     t.start()
-kmsg(5, "started who=%s seed=%d cpu_pages=%d disk=%s net=%s" % (WHO, SEED, CPU_PAGES, DISK, NET))
+# Random at each start and held only in memory (this process and the kernel's log): a machine carried on keeps it,
+# one booted afresh has another.
+TOKEN = os.urandom(8).hex()
+kmsg(5, "started who=%s seed=%d cpu_pages=%d disk=%s net=%s token=%s" % (WHO, SEED, CPU_PAGES, DISK, NET, TOKEN))
 while True:
     time.sleep(5)
-    kmsg(6, "alive who=%s %s reports=%d" % (WHO, " ".join("%s=%s" % kv for kv in sorted(STATS.items())), REPORTS[0]))
+    kmsg(6, "alive who=%s %s reports=%d token=%s" % (WHO, " ".join("%s=%s" % kv for kv in sorted(STATS.items())), REPORTS[0], TOKEN))

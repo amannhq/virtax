@@ -5,22 +5,34 @@
 # It is run in a one-by-one roll of staging right after the first worker is rolled, while the two builds are mixed;
 # `rollout roll --one-by-one` never runs it by itself.
 #
-# IT RESTARTS A WORKER'S PROGRAM UNDER TEST MACHINES: once each way, the worker unit of the destination of a move
-# (virtax-worker-NODE, KillMode=process: its storage server and its vmms stay) is stopped the moment that move's last
-# came there, before the machine runs, and started again. Before each restart, every machine on that worker that is
-# not the gate's own and is labelled virtax.beside=yes is moved to the other worker by a live move (its path and hold
-# printed); any other machine there that is not its own is a refusal, not a move.
+# IT KILLS A WORKER'S PROGRAM UNDER TEST MACHINES: while a machine with a disk moves to it, the destination's worker
+# (virtax-worker-NODE, KillMode=process: its storage server and its vmms stay) is stopped (SIGSTOP) the moment its log
+# says the machine's last is there, so that it neither runs the machine nor ends anything gracefully, then killed
+# (SIGKILL) and started again, in two orders: "after" (held stopped until the cluster has agreed the switch) and
+# "before" (killed at once, the switch agreed while it is dead or starting). Before each kill, every machine on that
+# worker that is not the gate's own and is labelled virtax.beside=yes is moved to the other worker by a live move
+# (its path and hold printed); it is never stopped, killed or removed. Any other machine there that is not its own is
+# a refusal, not a move.
+#
+# A kill passes when the machine ends sent again and running on the destination, or brought back and running on at
+# the worker it left (said as such), and: its memory token (random at its writer's start, held only in memory) is the
+# one it had, so it was never booted afresh; no vmm of either worker booted a machine since; on the destination a vmm
+# restored it or carried it on; the cluster never said it was stopped; no switch was refused for its disk's places,
+# and its next move is over; it runs on exactly one worker with its pattern whole. A kill is a crash of that worker,
+# so the gate's other machines there must run on as they were (the same token, their patterns whole, one copy) and
+# its storage server must keep its pid. Toward a worker of release/before whose build lacks the fix that keeps a
+# machine on its way to a restarted worker the kills are skipped and said (XBUILD_RESTARTS=rolled).
 #
 # What it does: four pattern machines (move-judge-inside.py: a memory writer, and on two of them a disk writer), two
 # on each worker; XBUILD_ROUNDS (2) rounds in which each moves to the other worker, so that every round moves two
-# machines each way between the builds; then the restart, once with each worker as the destination.
+# machines each way between the builds; then the kills, both orders with each worker as the destination.
 # FAIL (exit 1): a move refused, called off (but for a clean refusal by the saved state's version, the machine
 # running on where it was, which rule carried allows and the summary counts) or not over in WAIT (300 s); a move
 # between the builds that goes through a point (unless XBUILD_POINTS=ok, as the roll's --through-points says); a
 # page or block that DIFFERS or a writer that does not go on; after a move or a restart, a machine not running on
 # exactly one worker (vx, both workers' held.json and the host modules' regions), or one still named in a worker's
-# arriving.json or left-over.json; and once everything is removed, anything of its machines left on either worker. A
-# failure keeps and pauses what it made.
+# arriving.json or left-over.json; a kill that does not pass as above; and once everything is removed, anything of
+# its machines left on either worker. A failure keeps and pauses what it made and lists it in its last line.
 # REFUSED (exit 2): the workers do not run the two builds, release/before names no build, a machine it does not know
 # is on either worker, or a machine labelled virtax.beside=yes cannot be moved off a worker before its restart.
 # PASS (exit 0). It removes only its own ids, from its own list.
@@ -28,7 +40,7 @@
 # usage: move-cross-build SHA WORKER_ROLLED WORKER_BEFORE
 # needs: vx (or VX=..., the vx of control's build), jq, python3, ssh with sudo -n to both workers (JUDGE_SSH), SHA
 # and release/before's build staged on both (/var/tmp/virtax-<sha>). XBUILD_ROUNDS (2), XBUILD_POINTS=ok,
-# XBUILD_TRIES (3: moves tried for each restart to stop the destination before the machine runs there), WAIT (300),
+# XBUILD_TRIES (3: moves tried for each order of a kill until the switch is agreed around it), WAIT (300),
 # IMAGE, KEEP=1, XBUILD_RESTARTS (both, unless rolled: then only the rolled worker is restarted, for a roll whose
 # release/before's build lacks the fix that keeps a machine on its way to a restarted worker, VIR-101: restarting
 # that build's worker would only fail as it is known to).
@@ -50,7 +62,8 @@ network=""
 base=""
 before_sha=$(head -n 1 "$here/../../release/before" 2>/dev/null | tr -d '[:space:]')
 . "$here/move-common.sh"
-trap cleanup EXIT
+stopped_worker=""
+trap 'release_stopped; cleanup' EXIT
 
 refuse() { say "REFUSED: $*"; echo "REFUSED: $*" >"$state/refused"; exit 2; }
 on_worker() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "sudo -n bash -s -- $(printf '%q ' "${@:2}")"; }
@@ -186,57 +199,243 @@ judge_line() {
         failed "$name move $(cut -f2 <<<"$line") $(cut -f3 <<<"$line"): through a point between the builds: $path"
 }
 
-# Moves NAME (on FROM) to TO, with TO's worker stopped the moment the move's last came there and started again;
-# up to XBUILD_TRIES moves until the stop came before the machine ran on TO. Then judges where it runs.
+# ---- a destination killed while a machine arrives ----
+# On WORKER (as root): the moment its log says machine ID's last is here, its worker's main process is stopped
+# (SIGSTOP), so that it neither runs the machine nor ends anything gracefully; says "stopped PID at TIME" or why not.
+host_stop_at_last() {
+    local node=$1 id=$2 wait=$3 argv log pid line found=""
+    argv=$(systemctl show -p ExecStart --value "virtax-worker-$node")
+    log=$(dirname "$(grep -o -- '--config [^ ;]*' <<<"$argv" | head -1 | cut -d' ' -f2)")/worker.log
+    pid=$(systemctl show -p MainPID --value "virtax-worker-$node")
+    while IFS= read -r line; do
+        case "$line" in *"$id"*) case "$line" in *"the last of a moving machine is here"*) found=1; break ;; esac ;; esac
+    done < <(timeout "$wait" tail -n 0 -F "$log" 2>/dev/null)
+    if [ -n "$found" ] && kill -STOP "$pid"; then
+        echo "stopped $pid at $(date -u +%H:%M:%S.%N)"
+    else
+        echo "no last came for $id within $wait s"
+    fi
+}
+
+# On WORKER (as root): kills its stopped worker process PID (SIGKILL: no graceful end of anything) and starts the
+# unit again; its storage server and vmms stay. Says the times and the storage server's pid before and after.
+host_kill_and_start() {
+    local node=$1 pid=$2 now storage_before storage_after
+    now=$(systemctl show -p MainPID --value "virtax-worker-$node")
+    if [ "$now" != "$pid" ]; then
+        echo "the worker's pid is $now, not the $pid stopped: nothing is killed"
+        kill -CONT "$pid" 2>/dev/null
+        return 1
+    fi
+    storage_before=$(systemctl show -p MainPID --value "virtax-storage-$node")
+    kill -KILL "$pid" && echo "killed $pid at $(date -u +%H:%M:%S.%N)"
+    for _ in $(seq 100); do
+        [ -e "/proc/$pid" ] || break
+        sleep 0.05
+    done
+    systemctl restart "virtax-worker-$node" &&
+        echo "started at $(date -u +%H:%M:%S.%N) as pid $(systemctl show -p MainPID --value "virtax-worker-$node")"
+    storage_after=$(systemctl show -p MainPID --value "virtax-storage-$node")
+    echo "storage server pid $storage_before before, $storage_after after"
+}
+
+# On WORKER (as root): how each machine its vmms made from SINCE (UTC, 2026-12-08T01:02:03) on came to run, one
+# word a line: booted, carried, restored.
+host_made_since() {
+    local node=$1 since=$2 argv vmms file
+    argv=$(systemctl show -p ExecStart --value "virtax-worker-$node")
+    vmms=$(grep -o -- '--vmms [^ ;]*' <<<"$argv" | head -1 | cut -d' ' -f2)
+    for file in "${vmms:-/run/virtax/vmm}"/*.log; do
+        [ -f "$file" ] || continue
+        sed -E 's/\x1b\[[0-9;]*m//g' "$file" | awk -v s="$since" '$1 >= s && /the machine is made/' |
+            grep -o 'how="[^"]*"' | sed -E 's/how="(booted|carried on|restored)"/\1/; s/carried on/carried/'
+    done
+}
+
+# On WORKER (as root): the lines of its log from SINCE on that say a switch named other places than the cluster
+# holds for a volume's live layer.
+host_places_refused_since() {
+    local node=$1 since=$2 argv log
+    argv=$(systemctl show -p ExecStart --value "virtax-worker-$node")
+    log=$(dirname "$(grep -o -- '--config [^ ;]*' <<<"$argv" | head -1 | cut -d' ' -f2)")/worker.log
+    sed -E 's/\x1b\[[0-9;]*m//g' "$log" | awk -v s="$since" '$1 >= s' |
+        grep -a "are not the ones the switch names" | cut -c1-300
+}
+
+# A worker this run stopped and has not killed yet ("WORKER PID") is never left stopped: killed and started again.
+release_stopped() {
+    [ -n "$stopped_worker" ] || return 0
+    local worker=${stopped_worker% *} pid=${stopped_worker#* }
+    say "the run ends with $worker's worker stopped (pid $pid): it is killed and started again"
+    on_host "$worker" host_kill_and_start "$worker" "$pid" >&2 || say "$worker's worker could not be killed and started again: look at it"
+    stopped_worker=""
+}
+
+# Runs host function FN on WORKER with ARGS.
+on_host() {
+    local worker=$1 fn=$2
+    shift 2
+    on_worker "$worker" "$@" <<<"$(declare -f "$fn"); $fn \"\$@\""
+}
+
+# The memory token of NAME's pattern writer (random at its start, held only in memory), asked for up to 60 s; empty
+# when it cannot be read.
+token_of() {
+    local id said until=$((SECONDS + 60))
+    id=$(id_of "$1")
+    while [ $SECONDS -lt $until ]; do
+        said=$(inside_says "$id")
+        if [[ "$said" == *token=* ]]; then
+            grep -o 'token=[0-9a-f]*' <<<"$said" | cut -d= -f2
+            return
+        fi
+        sleep 3
+    done
+}
+
+# The verdict on one kill of TO's worker while NAME moved there from FROM: ON, the worker it runs on once settled;
+# BEFORE and AFTER, its memory tokens; HOWS, how the vmms of either worker made machines since the kill; PHASES, the
+# phases the cluster said it was in meanwhile; REFUSED, any switch refused for its disk's places. Says "pass: how it
+# ended" (sent again and runs on TO, or brought back and runs on at FROM) or "fail: why" (and returns 1).
+restart_verdict() {
+    local name=$1 from=$2 to=$3 on=$4 before=$5 after=$6 hows=$7 phases=$8 refused=$9 wrong="" ended=""
+    case "$on" in
+    "$to") ended="sent again: it runs on $to" ;;
+    "$from") ended="brought back: it runs on at $from" ;;
+    *) wrong+=" it is on ${on:-nothing}, neither $from nor $to;" ;;
+    esac
+    if [ -z "$before" ] || [ "$before" != "$after" ]; then
+        wrong+=" its memory token is ${after:-unreadable} where it was ${before:-unreadable}: it was booted afresh, its memory lost;"
+    fi
+    if grep -qw booted <<<"$hows"; then
+        wrong+=" a vmm booted a machine since the kill ($(tr '\n' ' ' <<<"$hows" | sed 's/ *$//'));"
+    fi
+    if [ "$on" = "$to" ] && ! grep -qwE 'restored|carried' <<<"$hows"; then
+        wrong+=" no vmm on $to says it restored it or carried it on;"
+    fi
+    if grep -qw stopped <<<"$phases"; then
+        wrong+=" the cluster said it was stopped meanwhile (phases: $(tr '\n' ' ' <<<"$phases" | sed 's/ *$//'));"
+    fi
+    if [ -n "$refused" ]; then
+        wrong+=" a switch was refused for its disk's places: $(head -n 1 <<<"$refused");"
+    fi
+    if [ -z "$wrong" ]; then
+        echo "pass: $ended"
+    else
+        echo "fail:$wrong"
+        return 1
+    fi
+}
+
+# Kills TO's worker while NAME (a machine with a disk) moves there, in ORDER: "after" (the worker is held stopped
+# from "the last … is here" until the cluster has agreed the switch, then killed) or "before" (killed at once, the
+# switch agreed while it is dead or starting again). Up to XBUILD_TRIES moves until the order is hit; each one is
+# judged, and so are the gate's other machines on TO, which a worker's crash must leave as they were.
 restart_during() {
-    local name=$1 to=$2 id from try since watched line caught="" before
+    local name=$1 to=$2 order=$3 id from try since watch kill verdict hit="" others other on phase phases seen_on
+    local tokens_before=() line pid moved until token
     id=$(id_of "$name")
     for try in $(seq 1 "$tries"); do
         from=$(on_of "$id")
-        [ "$from" != "$to" ] || { move_once "$name" "$(other_of "$to")" "reset-$try" >/dev/null; from=$(on_of "$id"); }
+        [ "$from" != "$to" ] || { move_once "$name" "$(other_of "$to")" "reset-$order-$try" >/dev/null; from=$(on_of "$id"); }
         clear_worker "$to" "$from"
-        before=$(pattern_of "$name")
-        since=$(date -u +%Y-%m-%dT%H:%M:%S)
-        # On TO itself: the moment its log says the move's last is here, the worker is stopped (SIGSTOP to its
-        # main pid alone), then its unit is restarted; what it saw is written for the gate to read.
-        on_worker "$to" "$to" "$id" "${WAIT:-300}" >"$state/watch.$try" 2>&1 <<'HOST' &
-node=$1 id=$2 wait=$3
-argv=$(systemctl show -p ExecStart --value "virtax-worker-$node")
-log=$(dirname "$(grep -o -- '--config [^ ;]*' <<<"$argv" | head -1 | cut -d' ' -f2)")/worker.log
-pid=$(systemctl show -p MainPID --value "virtax-worker-$node")
-found=""
-while IFS= read -r line; do
-    case "$line" in *"$id"*) case "$line" in *"the last of a moving machine is here"*) found=1; break ;; esac ;; esac
-done < <(timeout "$wait" tail -n 0 -F "$log" 2>/dev/null)
-if [ -n "$found" ]; then
-    kill -STOP "$pid" && echo "stopped $pid at $(date -u +%H:%M:%S.%N)"
-    systemctl restart "virtax-worker-$node" && echo "restarted at $(date -u +%H:%M:%S.%N)"
-else
-    echo "no last came for $id within $wait s"
-fi
-HOST
-        watched=$!
-        sleep 2
-        line=$(move_once "$name" "$to" "restart-$to-$try")
-        wait "$watched"
-        say "restart of $to during $name's move (try $try): $(tr '\n' ' ' <"$state/watch.$try")"
-        local until=$((SECONDS + ${WAIT:-300}))
-        until [ "$(json machine get "$id" | jq -r '.moving // empty')" = "" ] && [ "$(phase_of "$id")" = running ]; do
-            [ $SECONDS -lt $until ] || { failed "$name: not running and settled within ${WAIT:-300} s after $to's restart"; return; }
-            sleep 2
+        others=()
+        tokens_before=()
+        for other in "${names[@]}"; do
+            [ "$other" != "$name" ] && [ "$(on_of "$(id_of "$other")")" = "$to" ] || continue
+            others+=("$other")
+            tokens_before+=("$(token_of "$other") $(pattern_of "$other")")
         done
-        grep -q "^restarted" "$state/watch.$try" || { failed "$name: $to was not restarted during its move: $(tr '\n' ' ' <"$state/watch.$try")"; return; }
-        one_copy "$name" "$to's restart (try $try)"
-        judge_inside "$name" "$before" "$to's restart (try $try)"
-        if grep -qE "lost what was sent|is sent again" < <(lines_of "$from" "$id" "$since"); then
-            caught=1
-            say "restart of $to: the stop came before $name ran there; $from sent it again, and it runs on $(on_of "$id")"
+        local before token_before
+        before=$(pattern_of "$name")
+        token_before=$(token_of "$name")
+        since=$(date -u +%Y-%m-%dT%H:%M:%S)
+        on_host "$to" host_stop_at_last "$to" "$id" "${WAIT:-300}" >"$state/stop.$order.$try" 2>&1 &
+        watch=$!
+        sleep 2
+        move_once "$name" "$to" "kill-$order-$try" >"$state/move.$order.$try" 2>/dev/null &
+        moved=$!
+        while kill -0 "$watch" 2>/dev/null && kill -0 "$moved" 2>/dev/null; do sleep 0.2; done
+        if kill -0 "$watch" 2>/dev/null; then
+            kill "$watch" 2>/dev/null
+            wait "$watch" 2>/dev/null
+            wait "$moved"
+            line=$(head -n 1 "$state/move.$order.$try")
+            say "kill of $to's worker ($order, try $try): the move ended before its last came there, nothing is killed: $line"
+            judge_line "$line"
+            [ -s "$state/failures" ] && return
+            continue
+        fi
+        wait "$watch"
+        line=$(head -n 1 "$state/stop.$order.$try")
+        pid=$(awk '$1 == "stopped" { print $2 }' <<<"$line")
+        if [ -z "$pid" ]; then
+            wait "$moved"
+            say "kill of $to's worker ($order, try $try): $line"
+            failed "$name: $to's worker was not stopped at its last ($order, try $try): $line"
+            return
+        fi
+        stopped_worker="$to $pid"
+        seen_on=""
+        if [ "$order" = after ]; then
+            until=$((SECONDS + 30))
+            while [ $SECONDS -lt $until ]; do
+                [ "$(on_of "$id")" = "$to" ] && [ -z "$(json machine get "$id" | jq -r '.moving // empty')" ] && { seen_on=1; break; }
+                sleep 0.5
+            done
+        fi
+        kill=$(on_host "$to" host_kill_and_start "$to" "$pid" 2>&1)
+        stopped_worker=""
+        say "kill of $to's worker ($order, try $try): $line; $(tr '\n' ' ' <<<"$kill")"
+        phases=""
+        until=$((SECONDS + ${WAIT:-300}))
+        while :; do
+            on=$(on_of "$id")
+            phase=$(phase_of "$id")
+            phases+="$phase"$'\n'
+            [ "$on" = "$to" ] && seen_on=1
+            [ "$phase" = running ] && [ -z "$(json machine get "$id" | jq -r '.moving // empty')" ] && break
+            [ $SECONDS -lt $until ] || { failed "$name: not running and settled within ${WAIT:-300} s after $to's worker was killed ($order, try $try)"; wait "$moved"; return; }
+            sleep 1
+        done
+        wait "$moved"
+        token=$(token_of "$name")
+        verdict=$(restart_verdict "$name" "$from" "$to" "$(on_of "$id")" "$token_before" "$token" \
+            "$(on_host "$a" host_made_since "$a" "$since"; on_host "$b" host_made_since "$b" "$since")" \
+            "$(sort -u <<<"$phases" | sed '/^$/d')" \
+            "$(on_host "$a" host_places_refused_since "$a" "$since"; on_host "$b" host_places_refused_since "$b" "$since")")
+        grep -q "storage server pid \([0-9]*\) before, \1 after" <<<"$kill" ||
+            failed "$name: $to's storage server did not stay through its worker's kill ($order, try $try): $(grep 'storage server' <<<"$kill")"
+        case "$verdict" in
+        pass:*) say "kill of $to's worker ($order, try $try): $name ${verdict#pass: }" ;;
+        *) failed "$name after $to's worker was killed ($order, try $try):${verdict#fail:}" ;;
+        esac
+        one_copy "$name" "$to's kill ($order, try $try)"
+        judge_inside "$name" "$before" "$to's kill ($order, try $try)"
+        local i
+        for i in "${!others[@]}"; do
+            other=${others[$i]}
+            read -r token_before _ <<<"${tokens_before[$i]}"
+            token=$(token_of "$other")
+            [ -n "$token" ] && [ "$token" = "$token_before" ] ||
+                failed "$other, on $to beside the kill ($order, try $try): its memory token is ${token:-unreadable} where it was ${token_before:-unreadable}"
+            [ "$(phase_of "$(id_of "$other")")" = running ] || failed "$other, on $to beside the kill ($order, try $try): it is $(phase_of "$(id_of "$other")")"
+            one_copy "$other" "the kill of $to's worker beside it ($order, try $try)"
+            judge_inside "$other" "$(cut -d' ' -f2- <<<"${tokens_before[$i]}")" "the kill of $to's worker beside it ($order, try $try)"
+        done
+        [ -s "$state/failures" ] && { echo "$name $order kill of $to: FAILED (try $try): ${verdict#*: }" >>"$state/restarts"; return; }
+        line=$(move_once "$name" "$(other_of "$(on_of "$id")")" "after-kill-$order-$try")
+        echo "$line"
+        judge_line "$line"
+        [ "$(cut -f4 <<<"$line")" = moved ] || failed "$name: its next move after $to's kill was not over: $line"
+        if [ -n "$seen_on" ]; then
+            hit=1
+            echo "$name $order kill of $to: $([ "$order" = after ] && echo "killed once the switch was agreed" || echo "killed at once, the switch agreed around the kill"); ${verdict#pass: }; its next move: $(cut -f5 <<<"$line")" >>"$state/restarts"
             break
         fi
-        say "restart of $to: $name ran there before the stop, or the move was settled otherwise (try $try of $tries)"
+        say "kill of $to's worker ($order, try $try): the switch was never agreed (the stop came before $to answered the last); ${verdict#pass: }"
     done
-    [ -n "$caught" ] || say "restart of $to: in $tries tries the stop never came between the last and the run; only a restart beside a machine that runs was judged"
-    echo "$name restart of $to: $([ -n "$caught" ] && echo "lost and sent again" || echo "not caught between the last and the run")" >>"$state/restarts"
+    [ -n "$hit" ] || echo "$name $order kill of $to: in $tries tries the switch was never agreed around the kill; each try was judged and passed" >>"$state/restarts"
 }
 
 # ---- the gate ----
@@ -292,13 +491,23 @@ for r in $(seq 1 "$rounds"); do
     [ -s "$state/failures" ] && { say "the gate stops at its first failure"; break; }
 done
 
+# The kills: TO's worker killed while a machine with a disk moves there, in both orders. Toward the rolled worker
+# (release/before's build sends, SHA's takes); toward release/before's worker only when it has the fix that keeps a
+# machine on its way to a restarted worker (XBUILD_RESTARTS=both). Every pair expects the same: the machine sent again
+# and running on TO, or brought back and running on at the worker it left; never booted, never stopped.
 if [ ! -s "$state/failures" ]; then
-    restart_during "${names[0]}" "$rolled"
+    say "kills toward $rolled (${before_sha:0:12} -> ${sha:0:12}): expected sent again and running there, or brought back"
+    for order in after before; do
+        [ -s "$state/failures" ] || restart_during "${names[1]}" "$rolled" "$order"
+    done
     if [ "${XBUILD_RESTARTS:-both}" = rolled ]; then
-        say "restart of $before_worker: skipped (XBUILD_RESTARTS=rolled): release/before's ${before_sha:0:12} lacks the fix that keeps a machine on its way to a restarted worker"
-        echo "${names[1]} restart of $before_worker: skipped, XBUILD_RESTARTS=rolled" >>"$state/restarts"
+        say "kills toward $before_worker: skipped (XBUILD_RESTARTS=rolled): release/before's ${before_sha:0:12} lacks the fix that keeps a machine on its way to a restarted worker"
+        echo "${names[3]} kills toward $before_worker: skipped, XBUILD_RESTARTS=rolled" >>"$state/restarts"
     else
-        [ -s "$state/failures" ] || restart_during "${names[1]}" "$before_worker"
+        say "kills toward $before_worker (${sha:0:12} -> ${before_sha:0:12}): expected sent again and running there, or brought back"
+        for order in after before; do
+            [ -s "$state/failures" ] || restart_during "${names[3]}" "$before_worker" "$order"
+        done
     fi
 fi
 
@@ -309,11 +518,16 @@ echo "refused by version: $(wc -l <"$state/refused-by-version" 2>/dev/null || ec
 if [ -s "$state/failures" ]; then
     echo "FAIL"
     cat "$state/failures"
+    release_stopped
+    cleanup
+    trap - EXIT
+    echo "kept and paused, for reading: $(awk '{ printf "%s %s; ", $1, $2 }' "$state/made")image disk ${base:-none}; network ${network:-none}"
     exit 1
 fi
 
 # Once its machines are removed, nothing of them may be left on either worker.
 ids=$(awk '$1 == "machine" { print $2 }' "$state/made" | tr '\n' ' ')
+release_stopped
 cleanup
 trap - EXIT
 until=$((SECONDS + 90))
