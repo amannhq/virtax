@@ -228,7 +228,7 @@ impl PoolVolume {
                 let Some(f) = slot.as_mut() else { continue };
                 anatt = anatt.max(f.controller.identity.anatt);
                 let mut reader = Reader::new(f.path, &namespace, f.identity.as_ref());
-                match reader.read(&mut f.controller, true, 0) {
+                match reader.read(&mut f.controller, true, 0, false) {
                     Ok(access) => {
                         f.access = access.map_or(Access::Unattached, |read| read.access);
                         f.reader = Some(reader);

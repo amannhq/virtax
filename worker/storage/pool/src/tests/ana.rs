@@ -5,6 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{config, fake, pattern, until};
+use crate::command::lock;
 use crate::fake::{Fake, NGUID, NGUID_2, Options, Trouble};
 use crate::pdu::AnaState::{Change, Inaccessible, NonOptimized, Optimized};
 use crate::{Access, Fault, PoolError, PoolVolume};
@@ -397,15 +398,8 @@ fn paths_that_take_different_largest_commands_leave_the_volume_with_the_smaller(
 
 #[test]
 fn a_path_that_stops_serving_and_serves_again_between_two_reads_has_what_it_took_written_again() {
-    for counts in [true, false] {
-        let f = fake(
-            Options {
-                ana: Some(5),
-                no_group_counts: !counts,
-                ..Options::default()
-            },
-            1,
-        );
+    {
+        let f = fake(ana(5), 1);
         let v = connect(&f, 1, Duration::from_secs(2));
         v.write(0, &pattern(20, 4096)).expect("writes");
         v.flush().expect("flushes");
@@ -418,7 +412,7 @@ fn a_path_that_stops_serving_and_serves_again_between_two_reads_has_what_it_took
         thread::sleep(Duration::from_millis(200));
         assert!(
             matches!(v.flush(), Err(PoolError::Unflushed)),
-            "the write the path took before it stopped serving is not safe (group counts kept: {counts})"
+            "the write the path took before it stopped serving is not safe"
         );
         v.write(0, &pattern(21, 4096)).expect("writes again");
         assert!(until(SEEN, || v.flush().is_ok()));
@@ -576,4 +570,201 @@ fn a_log_the_target_refuses_to_give_keeps_the_path_and_its_controller() {
         "no controller was set up again"
     );
     f.state.refuse_log.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn another_group_changing_never_keeps_this_volume_from_flushing_whatever_counts_the_target_keeps() {
+    for (no_group_counts, shared_counts) in [(false, false), (true, false), (false, true)] {
+        let f = fake(
+            Options {
+                ana: Some(5),
+                second: true,
+                no_group_counts,
+                shared_counts,
+                ..Options::default()
+            },
+            1,
+        );
+        let v = connect(&f, 1, Duration::from_secs(2));
+        write_pieces(&v, 30, 0, 4);
+        v.flush().expect("flushes");
+        let admins = f.state.admins.load(Ordering::SeqCst);
+        let toggling = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let toggler = {
+            let (state, paths, toggling) = (f.state.clone(), f.paths.clone(), toggling.clone());
+            thread::spawn(move || {
+                let f = Fake { state, paths };
+                let mut inaccessible = false;
+                while toggling.load(Ordering::SeqCst) {
+                    inaccessible = !inaccessible;
+                    let state = if inaccessible {
+                        Inaccessible
+                    } else {
+                        Optimized
+                    };
+                    f.set_access(0, 2, state);
+                    thread::sleep(Duration::from_millis(300));
+                }
+            })
+        };
+        let start = Instant::now();
+        let mut flushes = 0;
+        while start.elapsed() < Duration::from_secs(4) {
+            write_pieces(&v, 30, 0, 4);
+            v.flush().unwrap_or_else(|e| {
+                panic!("flush {flushes} (no counts {no_group_counts}, shared {shared_counts}): {e}")
+            });
+            flushes += 1;
+            thread::sleep(Duration::from_millis(200));
+        }
+        toggling.store(false, Ordering::SeqCst);
+        toggler.join().expect("joins");
+        assert_eq!(
+            f.state.admins.load(Ordering::SeqCst),
+            admins,
+            "no controller set up again (no counts {no_group_counts}, shared {shared_counts})"
+        );
+    }
+}
+
+#[test]
+fn one_controller_lost_on_a_path_that_answers_starts_again_alone() {
+    let f = fake(ana(5), 2);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 31, 0, 8);
+    v.flush().expect("flushes");
+    let admins = f.state.admins.load(Ordering::SeqCst);
+    f.kill_one_admin();
+    assert!(until(SEEN, || f.state.admins.load(Ordering::SeqCst) > admins));
+    thread::sleep(Duration::from_secs(3));
+    write_pieces(&v, 31, 0, 8);
+    assert_eq!(
+        f.state.admins.load(Ordering::SeqCst),
+        admins + 1,
+        "only the lost controller is set up again"
+    );
+}
+
+#[test]
+fn a_volume_moving_often_between_paths_follows_each_move_at_once() {
+    let f = fake(ana(30), 2);
+    f.set_access(1, 1, Inaccessible);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 32, 0, 4);
+    let writing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let writer = {
+        let (v, writing) = (v.clone(), writing.clone());
+        thread::spawn(move || {
+            let mut last = Instant::now();
+            let mut longest = Duration::ZERO;
+            let mut n = 0u64;
+            while writing.load(Ordering::SeqCst) {
+                v.write((n % 64) * PIECE as u64, &pattern(33 + n, PIECE))
+                    .expect("no write fails for a move");
+                longest = longest.max(last.elapsed());
+                last = Instant::now();
+                n += 1;
+            }
+            longest
+        })
+    };
+    for round in 0..6 {
+        thread::sleep(Duration::from_millis(1200));
+        let (to, from) = if round % 2 == 0 { (1, 0) } else { (0, 1) };
+        f.set_access(to, 1, Optimized);
+        f.set_access(from, 1, Inaccessible);
+    }
+    thread::sleep(Duration::from_millis(600));
+    writing.store(false, Ordering::SeqCst);
+    let longest = writer.join().expect("joins");
+    assert!(
+        longest < Duration::from_millis(1500),
+        "the longest pause between two writes was {longest:?}: a controller leaving a path follows at once"
+    );
+}
+
+#[test]
+fn when_no_path_answers_work_fails_after_the_timeout_not_the_transition_time() {
+    let f = fake(ana(8), 2);
+    let v = connect(&f, 2, Duration::from_secs(1));
+    write_pieces(&v, 34, 0, 4);
+    f.set_path_down(0, true);
+    f.set_path_down(1, true);
+    let start = Instant::now();
+    match v.write(0, &pattern(35, PIECE)) {
+        Err(PoolError::Unavailable(_) | PoolError::Lost(_)) => {}
+        other => panic!("expected the write to fail, got {other:?}"),
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "failed after {:?}: nothing says a change is under way",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn background_work_sent_again_after_a_refusal_never_goes_ahead_of_waited_work() {
+    let f = fake(ana(10), 1);
+    let v = connect(&f, 1, Duration::from_secs(5));
+    write_pieces(&v, 36, 0, 1);
+    f.set_access(0, 1, Change);
+    let (tx, rx) = std::sync::mpsc::channel();
+    for i in 0..8u64 {
+        let tx = tx.clone();
+        crate::in_background(|| {
+            v.write_then(i * 4096, Arc::from(pattern(37 + i, 4096)), move |r| {
+                let _ = tx.send(r);
+            });
+        });
+    }
+    assert!(
+        until(SEEN, || f.refused(0, 1) >= 1),
+        "a background write was refused"
+    );
+    thread::sleep(Duration::from_millis(200));
+    for i in 0..8u64 {
+        let tx = tx.clone();
+        v.write_then(
+            (64 + i) * 4096,
+            Arc::from(pattern(47 + i, 4096)),
+            move |r| {
+                let _ = tx.send(r);
+            },
+        );
+    }
+    thread::sleep(Duration::from_millis(300));
+    let taken = lock(&f.state.order).len();
+    f.set_access(0, 1, Optimized);
+    for _ in 0..16 {
+        rx.recv_timeout(SEEN)
+            .expect("every write finishes")
+            .expect("every write succeeds");
+    }
+    let order: Vec<u64> = lock(&f.state.order)[taken..].iter().map(|o| o.2).collect();
+    let first_background = order
+        .iter()
+        .position(|&lba| lba < 64 * 8)
+        .expect("the background writes were taken");
+    assert!(
+        first_background >= 4,
+        "background work sent again went ahead of waited work: {order:?}"
+    );
+}
+
+#[test]
+fn a_log_that_grows_between_its_header_and_its_groups_is_read_again_whole() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            extra_groups: 2,
+            ..Options::default()
+        },
+        1,
+    );
+    f.move_group(1, 1000);
+    f.state.grow.store(3, Ordering::SeqCst);
+    let v = connect(&f, 1, Duration::from_secs(2));
+    write_pieces(&v, 38, 0, 4);
+    assert_eq!(f.state.grow.load(Ordering::SeqCst), 0, "the log grew");
+    v.flush().expect("flushes");
 }

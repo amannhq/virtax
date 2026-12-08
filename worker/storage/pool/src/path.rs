@@ -77,7 +77,12 @@ pub(crate) struct Paths {
     /// The paths whose namespace is to be looked for again, not only its
     /// group's state, after a command found it missing there.
     pub relook: Vec<AtomicBool>,
+    /// The paths whose watcher is to take over at once: a controller left
+    /// them, or could not be set up there. A path left by a controller that
+    /// was lost waits for that controller to come back first.
+    pub handover: Vec<AtomicBool>,
     changes: AtomicU64,
+    own_counts: Mutex<Option<bool>>,
     tickets: AtomicU64,
     applied: Vec<AtomicU64>,
     unserved_since: Mutex<Option<Instant>>,
@@ -97,7 +102,9 @@ impl Paths {
             reread: (0..n).map(|_| AtomicBool::new(false)).collect(),
             unchecked: (0..n).map(|_| AtomicBool::new(false)).collect(),
             relook: (0..n).map(|_| AtomicBool::new(false)).collect(),
+            handover: (0..n).map(|_| AtomicBool::new(false)).collect(),
             changes: AtomicU64::new(0),
+            own_counts: Mutex::new(None),
             tickets: AtomicU64::new(0),
             applied: (0..n).map(|_| AtomicU64::new(0)).collect(),
             unserved_since: Mutex::new(None),
@@ -145,9 +152,11 @@ impl Paths {
         self.changes.load(Ordering::SeqCst)
     }
 
-    /// Since when no path has served, on a target with asymmetric access: a
-    /// change may be under way then, which the target says ends within its
-    /// transition time.
+    /// Since when no path has served while some path that answers says the
+    /// volume is inaccessible or changing there, on a target with asymmetric
+    /// access: a change may be under way then, which the target says ends
+    /// within its transition time. When no path answers at all, nothing says
+    /// so.
     pub fn unserved_since(&self) -> Option<Instant> {
         *lock(&self.unserved_since)
     }
@@ -180,7 +189,11 @@ impl Paths {
         if !started.is_empty() {
             *lock(&self.served_at) = Some(Instant::now());
         }
-        let unserved = self.ana && best.is_none();
+        let unserved = self.ana
+            && best.is_none()
+            && states
+                .iter()
+                .any(|a| matches!(a, Access::Ana(AnaState::Change | AnaState::Inaccessible)));
         let mut since = lock(&self.unserved_since);
         *since = match (unserved, *since) {
             (true, None) => Some(Instant::now()),
@@ -188,6 +201,19 @@ impl Paths {
             (false, _) => None,
         };
         (started, stopped)
+    }
+
+    /// Whether the target keeps a change count per ANA group, as far as its
+    /// logs have shown: once one does, it is taken to for good.
+    pub fn own_counts(&self) -> Option<bool> {
+        *lock(&self.own_counts)
+    }
+
+    pub fn set_own_counts(&self, own: bool) {
+        let mut known = lock(&self.own_counts);
+        if *known != Some(true) {
+            *known = Some(own);
+        }
     }
 
     /// A ticket for something about to be learnt of a path, taken before it
@@ -252,7 +278,7 @@ impl Paths {
     /// serving path with the fewest controllers, the nearest after `from`
     /// among equals; none while no path serves. A path no controller could be
     /// set up on is unreachable, and serves no more until it is read again.
-    pub fn next(&self, from: usize) -> Option<usize> {
+    pub fn next(&self, from: usize, avoid: Option<usize>) -> Option<usize> {
         let n = self.len();
         if !self.ana {
             return Some(from % n);
@@ -260,7 +286,7 @@ impl Paths {
         (0..n)
             .map(|i| (from + i) % n)
             .filter(|&p| self.serves(p))
-            .min_by_key(|&p| self.hosted[p].load(Ordering::SeqCst))
+            .min_by_key(|&p| (Some(p) == avoid, self.hosted[p].load(Ordering::SeqCst)))
     }
 }
 
@@ -296,7 +322,7 @@ mod tests {
         assert!((0..3).all(|i| p.serves(i)));
         assert!(p.observe(1, INACCESSIBLE, p.ticket()).is_none());
         assert!(p.serves(1));
-        assert_eq!(p.next(4), Some(1));
+        assert_eq!(p.next(4, None), Some(1));
     }
 
     #[test]
@@ -325,11 +351,11 @@ mod tests {
     fn a_controller_goes_to_the_serving_path_with_the_fewest_controllers() {
         let p = paths(vec![OPTIMIZED, INACCESSIBLE, OPTIMIZED]);
         p.hosted[0].store(2, Ordering::SeqCst);
-        assert_eq!(p.next(0), Some(2));
+        assert_eq!(p.next(0, None), Some(2));
         p.hosted[2].store(2, Ordering::SeqCst);
-        assert_eq!(p.next(1), Some(2));
+        assert_eq!(p.next(1, None), Some(2));
         p.observe(0, INACCESSIBLE, p.ticket());
         p.observe(2, CHANGE, p.ticket());
-        assert_eq!(p.next(0), None);
+        assert_eq!(p.next(0, None), None);
     }
 }

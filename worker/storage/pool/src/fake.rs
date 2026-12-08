@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -43,6 +43,8 @@ pub(crate) struct Options {
     pub extra_groups: u32,
     /// Keeps no change count of its own for each group (0 in the log).
     pub no_group_counts: bool,
+    /// Writes the whole log's change count into every group.
+    pub shared_counts: bool,
 }
 
 impl Default for Options {
@@ -58,6 +60,7 @@ impl Default for Options {
             mdts_of: Vec::new(),
             extra_groups: 0,
             no_group_counts: false,
+            shared_counts: false,
         }
     }
 }
@@ -78,6 +81,12 @@ pub(crate) struct State {
     pub log_reads: AtomicU64,
     /// Refuses every Get Log Page.
     pub refuse_log: AtomicBool,
+    /// Other hosts' groups added to the log right after the next read of its
+    /// header alone, as a log that grows between two reads.
+    pub grow: AtomicU32,
+    extra: AtomicU32,
+    /// I/O commands taken, in the order they came: path, NSID, first block.
+    pub order: Mutex<Vec<(usize, u32, u64)>>,
     /// I/O commands taken (not refused), by path and NSID.
     pub taken: Mutex<HashMap<(usize, u32), u64>>,
     /// I/O commands refused for their path's sake.
@@ -117,6 +126,9 @@ impl Fake {
             change: AtomicU64::new(0),
             log_reads: AtomicU64::new(0),
             refuse_log: AtomicBool::new(false),
+            grow: AtomicU32::new(0),
+            extra: AtomicU32::new(options.extra_groups),
+            order: Mutex::new(Vec::new()),
             taken: Mutex::new(HashMap::new()),
             refused: AtomicU64::new(0),
             options,
@@ -238,6 +250,16 @@ impl Fake {
         lock(&self.state.troubles).insert(now + nth, trouble);
     }
 
+    /// Ends the admin connection of the controller set up first, alone.
+    pub fn kill_one_admin(&self) {
+        if let Some((_, _, s)) = lock(&self.state.streams)
+            .iter()
+            .find(|(_, admin, _)| *admin)
+        {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+
     pub fn kill_admins(&self) {
         for (_, admin, s) in lock(&self.state.streams).iter() {
             if *admin {
@@ -315,9 +337,10 @@ impl State {
     /// groups, in ascending order; `len` bytes of it from `offset`.
     fn ana_log(&self, path: usize, groups_only: bool, offset: usize, len: usize) -> Vec<u8> {
         let attached = self.attached_to(path);
-        let mut groups: std::collections::BTreeMap<u32, Vec<u32>> = (0..self.options.extra_groups)
-            .map(|i| (100 + i, Vec::new()))
-            .collect();
+        let mut groups: std::collections::BTreeMap<u32, Vec<u32>> =
+            (0..self.extra.load(Ordering::SeqCst))
+                .map(|i| (100 + i, Vec::new()))
+                .collect();
         for nsid in attached {
             groups.entry(self.group_of(nsid)).or_default().push(nsid);
         }
@@ -331,9 +354,10 @@ impl State {
             d[0..4].copy_from_slice(&group.to_le_bytes());
             let listed = if groups_only { 0 } else { nsids.len() as u32 };
             d[4..8].copy_from_slice(&listed.to_le_bytes());
-            let count = match self.options.no_group_counts {
-                true => 0,
-                false => lock(&self.group_changes)
+            let count = match (self.options.no_group_counts, self.options.shared_counts) {
+                (true, _) => 0,
+                (false, true) => change,
+                (false, false) => lock(&self.group_changes)
                     .get(&(path, group))
                     .copied()
                     .unwrap_or(1),
@@ -578,6 +602,10 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
                                     as usize;
                                 let log =
                                     state.ana_log(path, cdw10 & (1 << 8) != 0, offset, dwords * 4);
+                                if dwords * 4 == pdu::ANA_HEADER {
+                                    let more = state.grow.swap(0, Ordering::SeqCst);
+                                    state.extra.fetch_add(more, Ordering::SeqCst);
+                                }
                                 send_data(&mut s, cid, &log, false)?;
                                 respond(&mut s, cid, 0, 0)?;
                             }
@@ -668,6 +696,7 @@ fn io_command(
         return Ok(true);
     }
     *lock(&state.taken).entry((path, nsid)).or_default() += 1;
+    lock(&state.order).push((path, nsid, lba as u64));
     let disk = nsid as usize - 1;
     match op {
         0x02 => {
