@@ -1,0 +1,192 @@
+//! The places the cluster holds by this worker for a live layer that its
+//! storage server does not name when it lets the layer go as it is: each way
+//! a place gets there is found, and a place the storage server names, one
+//! whose give-back is on its way, or one whose grant is being made never is.
+
+use super::*;
+use crate::names::{LayerName, PoolVolumeName};
+
+const LIVE: &str = "dsk-u-live";
+
+fn live() -> AnyLayer {
+    AnyLayer::Disk(LayerName::from(LIVE))
+}
+
+fn held_for(agreed: &cluster::State, place: &(PoolVolumeName, u64)) -> bool {
+    agreed.segments.iter().any(|segment| {
+        segment.on == place.0.0
+            && segment.at == place.1
+            && matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
+                if held.by == "worker-1"
+                    && matches!(held.layer.as_ref().and_then(|name| name.name.as_ref()),
+                        Some(cluster::stored_layer_name::Name::Disk(name)) if name == LIVE))
+    })
+}
+
+/// The pool on this test's own addresses (`place`), with a disk whose live
+/// layer the places are granted to.
+async fn up(place: u8) -> (Pool, Arc<crate::real::Real>) {
+    let pool = Pool::up(place).await;
+    pool.propose(cluster::change::Change::CreateDisk(cluster::CreateDisk {
+        id: "dsk-u".into(),
+        made: None,
+        size: 8 << 30,
+        described: None,
+        live: LIVE.into(),
+        base: "dsk-u-base".into(),
+    }))
+    .await;
+    pool.until("the disk is made", |pool| {
+        let agreed = pool.agreed();
+        !agreed.making.iter().any(|making| making.disk == "dsk-u")
+            && agreed.volumes.iter().any(|volume| volume.name == "dsk-u")
+    })
+    .await;
+    pool.until(
+        "worker-1, started with nothing, is handed a piece",
+        |pool| pool.held("worker-1") == PIECE && pool.sees_its_room(1),
+    )
+    .await;
+    let writer = Arc::clone(&pool.workers[1]);
+    (pool, writer)
+}
+
+async fn granted(writer: &crate::real::Real) -> (PoolVolumeName, u64) {
+    let placed = writer.grant(&live()).await.expect("a place for the layer");
+    (placed.on, placed.at)
+}
+
+/// A grant the cluster agreed and the storage server never had (its answer
+/// lost with a worker stopped before it was sent), and a place the storage
+/// server gave back whose give-back the cluster never had: neither is named,
+/// both are found; a place it names is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_place_the_storage_server_does_not_name_is_found_and_one_it_names_is_not() {
+    let (pool, writer) = up(11).await;
+    let named = granted(&writer).await;
+    let never_had = granted(&writer).await;
+    let given_back_unheard = granted(&writer).await;
+    let layer = LayerName::from(LIVE);
+    let mut found = writer.unnamed(&layer, std::slice::from_ref(&named));
+    found.sort();
+    let mut wanted = vec![never_had, given_back_unheard];
+    wanted.sort();
+    assert_eq!(found, wanted, "the places not named, and only those");
+    assert!(
+        writer
+            .unnamed(&layer, &[named, wanted[0].clone(), wanted[1].clone()])
+            .is_empty(),
+        "nothing is found when every place is named"
+    );
+    pool.down().await;
+}
+
+/// A place whose give-back is on its way is not found again, so it is never
+/// given back twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_whose_give_back_is_on_its_way_is_not_found_again() {
+    let (pool, writer) = up(12).await;
+    let named = granted(&writer).await;
+    let unnamed = granted(&writer).await;
+    let layer = LayerName::from(LIVE);
+    writer.hold_reports_back(true);
+    writer.register(Change::GivenBack {
+        layer: live(),
+        segments: vec![unnamed.clone()],
+        by: "worker-1".into(),
+    });
+    assert!(
+        held_for(&pool.agreed(), &unnamed),
+        "the give-back is held back"
+    );
+    assert!(
+        writer
+            .unnamed(&layer, std::slice::from_ref(&named))
+            .is_empty(),
+        "a place whose give-back is on its way is not found again"
+    );
+    writer.hold_reports_back(false);
+    pool.until("the give-back is agreed", |pool| {
+        !held_for(&pool.agreed(), &unnamed)
+    })
+    .await;
+    pool.down().await;
+}
+
+/// A place left unsure that the cluster holds for the layer is found; once
+/// given back it is never handed to the storage server, though the agreed
+/// state still holds it while the give-back is on its way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_left_unsure_is_found_and_once_given_back_never_given() {
+    let (pool, writer) = up(13).await;
+    writer.leave_the_next_grant_unsure();
+    writer
+        .grant(&live())
+        .await
+        .expect_err("a grant left unsure is not given");
+    let layer = LayerName::from(LIVE);
+    let found = writer.unnamed(&layer, &[]);
+    let [unsure] = found.as_slice() else {
+        panic!("the place left unsure is found: {found:?}");
+    };
+    assert!(
+        held_for(&pool.agreed(), unsure),
+        "the cluster holds it for the layer"
+    );
+    writer.hold_reports_back(true);
+    writer.register(Change::GivenBack {
+        layer: live(),
+        segments: vec![unsure.clone()],
+        by: "worker-1".into(),
+    });
+    assert!(
+        held_for(&pool.agreed(), unsure),
+        "the give-back is held back"
+    );
+    let next = granted(&writer).await;
+    assert_ne!(
+        &next, unsure,
+        "a place given back is never given, though the agreed state still holds it"
+    );
+    writer.hold_reports_back(false);
+    pool.until("the give-back is agreed", |pool| {
+        !held_for(&pool.agreed(), unsure)
+    })
+    .await;
+    pool.down().await;
+}
+
+/// A place whose grant is being made (agreed, not answered yet) is never
+/// found, though the agreed state holds it and no one names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_whose_grant_is_being_made_is_never_found() {
+    let (pool, writer) = up(14).await;
+    let held = Arc::new(tokio::sync::Notify::new());
+    writer.hold_answers(Some(Arc::clone(&held)));
+    let granting = {
+        let writer = Arc::clone(&writer);
+        tokio::spawn(async move { writer.grant(&live()).await })
+    };
+    pool.until("the grant is agreed", |pool| {
+        pool.agreed().segments.iter().any(|segment| {
+            matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
+                if held.by == "worker-1"
+                    && matches!(held.layer.as_ref().and_then(|name| name.name.as_ref()),
+                        Some(cluster::stored_layer_name::Name::Disk(name)) if name == LIVE))
+        })
+    })
+    .await;
+    let layer = LayerName::from(LIVE);
+    assert!(
+        writer.unnamed(&layer, &[]).is_empty(),
+        "a place whose grant is being made is not found"
+    );
+    writer.hold_answers(None);
+    held.notify_one();
+    let placed = granting
+        .await
+        .expect("the task ends")
+        .expect("the place is given");
+    assert!(held_for(&pool.agreed(), &(placed.on, placed.at)));
+    pool.down().await;
+}

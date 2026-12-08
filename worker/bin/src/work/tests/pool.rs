@@ -26,6 +26,7 @@ mod held_back;
 mod pile;
 mod questions;
 mod switch_barrier;
+mod unnamed;
 
 const PATIENCE: Duration = Duration::from_secs(120);
 const P0: u64 = 4 * PIECE;

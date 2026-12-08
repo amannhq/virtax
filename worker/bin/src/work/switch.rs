@@ -247,6 +247,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 )
             })
             .collect();
+        self.give_back_unnamed(id, &ready.released);
         let switch = Switch {
             machine: id.clone(),
             from: self.node(),
@@ -587,6 +588,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             released_at,
             handed,
         })
+    }
+
+    /// Gives back, for each disk `released` lets go as it is, every place the
+    /// cluster holds by this worker for its live layer that the storage
+    /// server does not name and whose grant this worker is not making: a
+    /// released layer takes no place and gives none back until it is resumed,
+    /// so nothing here writes them, and the switch, which follows once every
+    /// report before it is decided, finds held exactly the places it names.
+    fn give_back_unnamed(&self, id: &MachineId, released: &[Released]) {
+        for released in released {
+            let unnamed = self.parts.cluster.unnamed(&released.live, &released.held);
+            if unnamed.is_empty() {
+                continue;
+            }
+            tracing::warn!(%id, volume = %released.volume, layer = %released.live, places = ?unnamed, "places held by this worker for the live layer that its storage server does not name are given back before the switch");
+            self.parts.cluster.register(Change::GivenBack {
+                layer: crate::state::AnyLayer::Disk(released.live.clone()),
+                segments: unnamed,
+                by: self.node(),
+            });
+        }
     }
 
     /// Tells `to` that the switch is agreed at `at`, again until it answers

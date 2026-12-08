@@ -85,6 +85,33 @@ pub trait Cluster: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The places this worker's view holds by this worker for disk layer
+    /// `layer` that are not in `named` (the places its storage server holds
+    /// for the layer, let go as it is) and whose grant this worker is not
+    /// making now: places nothing here writes, such as a grant agreed whose
+    /// answer the storage server never had, a give-back the cluster never
+    /// had, or a place left unsure. A switch would find them held beyond the
+    /// places it names.
+    fn unnamed(
+        &self,
+        layer: &crate::names::LayerName,
+        named: &[(crate::names::PoolVolumeName, u64)],
+    ) -> Vec<(crate::names::PoolVolumeName, u64)> {
+        self.state()
+            .layers
+            .get(layer)
+            .map(|found| {
+                found
+                    .segments
+                    .iter()
+                    .filter(|placed| placed.by == *self.node())
+                    .map(|placed| (placed.on.clone(), placed.at))
+                    .filter(|place| !named.contains(place))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The state as the cluster has agreed it, without this node's own
     /// reports that are still on their way. What another program is told
     /// to rely on, such as a point the storage server is to keep, is taken
