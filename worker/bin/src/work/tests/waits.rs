@@ -129,3 +129,42 @@ async fn a_wait_for_what_the_storage_server_says_makes_no_view_of_the_cluster() 
     stop.cancel();
     let _ = serving.await;
 }
+
+/// Two captures of one machine in one pass: what waits is said of every one
+/// that failed, together, and a capture going through never clears the word
+/// while another of the same pass still fails; once none fails it is gone,
+/// and a pass cut short before it tried them all leaves what was said.
+#[test]
+fn two_captures_of_one_machine_say_together_what_waits_and_one_going_through_hides_none() {
+    let id = MachineId::from("mch-two-captures");
+    let says = || crate::waiting::reason(&id, crate::waiting::Source::Capture);
+    let a = PointId::from("pnt-a");
+    let b = PointId::from("pnt-b");
+    say_captures(
+        &id,
+        &[
+            (a.clone(), "a freeze timed out".into()),
+            (b.clone(), "the storage server refused".into()),
+        ],
+        false,
+    );
+    assert_eq!(
+        says().as_deref(),
+        Some(
+            "its captures as points pnt-a (a freeze timed out), pnt-b (the storage server refused) have not gone through yet, and are tried again"
+        ),
+        "both are said"
+    );
+    say_captures(&id, &[(a.clone(), "a freeze timed out".into())], false);
+    assert_eq!(
+        says().as_deref(),
+        Some(
+            "its capture as point pnt-a has not gone through yet, and is tried again: a freeze timed out"
+        ),
+        "b went through in this pass, and a, which still fails, is still said"
+    );
+    say_captures(&id, &[], true);
+    assert!(says().is_some(), "a pass cut short leaves what was said");
+    say_captures(&id, &[], false);
+    assert_eq!(says(), None, "none fails any more: nothing waits");
+}

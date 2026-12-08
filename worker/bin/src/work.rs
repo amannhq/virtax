@@ -4971,12 +4971,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         failed = true;
                     }
                 }
-                if captures.is_empty() {
-                    waiting::over(id, waiting::Source::Capture);
-                }
+                // What waits of the machine's captures is said once all of this
+                // pass's are tried, all of them together: one capture going
+                // through never hides another that still fails.
+                let mut failures: Vec<(PointId, String)> = Vec::new();
+                let mut cut_short = false;
                 for (point, found) in captures {
                     use tracing::Instrument;
                     if self.running.is_none() {
+                        cut_short = true;
                         break;
                     }
                     let triggered = self
@@ -5006,21 +5009,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     match outcome {
                         Ok(_) => {
                             tracing::info!(%point, machine = %found.of, "captured");
-                            waiting::over(&found.of, waiting::Source::Capture);
                             captured.push(point);
                         }
                         Err(error) => {
                             tracing::error!(%point, "{error:#}");
-                            waiting::says(
-                                &found.of,
-                                waiting::Source::Capture,
-                                format!(
-                                    "its capture as point {point} has not gone through yet, and is tried again: {error:#}"
-                                ),
-                            );
+                            failures.push((point, format!("{error:#}")));
                         }
                     }
                 }
+                say_captures(id, &failures, cut_short);
             }
         }
         Back {
@@ -8673,6 +8670,35 @@ fn held_steps(
 /// `here` and the state naming `frozen` below `named`: each layer after
 /// `here` in the chain, then `named`; only `named` when `here` is not in the
 /// chain or not known; none when `here` is `named`.
+/// Says on machine `id` what of its captures this pass did not get through,
+/// all of them together, or that none waits when every one tried went
+/// through; when the pass was cut short before it tried them all, and none it
+/// tried failed, what was said before stands.
+fn say_captures(id: &MachineId, failures: &[(PointId, String)], cut_short: bool) {
+    match failures {
+        [] if cut_short => {}
+        [] => waiting::over(id, waiting::Source::Capture),
+        [(point, why)] => waiting::says(
+            id,
+            waiting::Source::Capture,
+            format!(
+                "its capture as point {point} has not gone through yet, and is tried again: {why}"
+            ),
+        ),
+        many => waiting::says(
+            id,
+            waiting::Source::Capture,
+            format!(
+                "its captures as points {} have not gone through yet, and are tried again",
+                many.iter()
+                    .map(|(point, why)| format!("{point} ({why})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ),
+    }
+}
+
 fn steps(frozen: &[LayerName], here: Option<&LayerName>, named: &LayerName) -> Vec<LayerName> {
     if here == Some(named) {
         return Vec::new();
