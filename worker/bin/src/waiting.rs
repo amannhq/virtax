@@ -9,6 +9,9 @@ use crate::names::MachineId;
 pub enum Source {
     /// The worker cannot make the machine as the state wants it.
     Worker,
+    /// A capture of the machine asked for has not gone through on this
+    /// worker yet: it is tried again on a later pass.
+    Capture,
     /// A block of the machine cannot be had back from the storage server.
     Lost,
     /// A guest service of the machine cannot be started.

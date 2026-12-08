@@ -2098,6 +2098,52 @@ async fn a_hibernation_whose_storage_server_says_too_late_what_it_writes_holds_n
     staged.down().await;
 }
 
+/// A capture whose attempt does not go through on the worker (here, its
+/// storage server not saying in time what it writes the disk to) says so on
+/// the machine, the point named, while it waits; the word is gone once the
+/// capture goes through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_not_gone_through_yet_says_so_on_the_machine_until_it_does() {
+    let mut staged = Staged::up(39).await;
+    staged.machine("mch-cap-says", SMALL).await;
+    staged.stop_worker().await;
+    let late = crate::work::TOLD_WARM + Duration::from_secs(4);
+    staged
+        .between
+        .warm_late_ms
+        .store(u64::try_from(late.as_millis()).unwrap(), Ordering::SeqCst);
+    staged.between.warm_late.store(1, Ordering::SeqCst);
+    staged.start_worker();
+    let started = Instant::now();
+    let id = MachineId::from("mch-cap-says");
+    let says = || crate::waiting::reason(&id, crate::waiting::Source::Capture);
+    let capturing = staged.capture("mch-cap-says", "pnt-cap-says");
+    let watching = async {
+        let mut said = None;
+        while started.elapsed() < late {
+            if let Some(why) = says() {
+                said = Some(why);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        said
+    };
+    let ((), said) = tokio::join!(capturing, watching);
+    let said = said.expect("the machine says its capture waits");
+    assert!(
+        said.contains("its capture as point pnt-cap-says has not gone through yet")
+            && said.contains("has not said what it writes"),
+        "it says which capture waits and why: {said}"
+    );
+    assert_eq!(
+        says(),
+        None,
+        "the word is gone once the capture went through"
+    );
+    staged.down().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_point_captured_while_its_machine_was_hibernated_outlives_the_machine_stopped() {
     let staged = Staged::up(32).await;

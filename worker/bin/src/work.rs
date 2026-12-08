@@ -4971,9 +4971,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         failed = true;
                     }
                 }
-                for (point, found) in captures {
+                let mut failures: Vec<(PointId, String)> = Vec::new();
+                let mut captures = captures.into_iter();
+                while let Some((point, found)) = captures.next() {
                     use tracing::Instrument;
                     if self.running.is_none() {
+                        failures.extend(
+                            std::iter::once(point)
+                                .chain(captures.by_ref().map(|(point, _)| point))
+                                .map(|point| (point, String::from(NOT_TRIED))),
+                        );
                         break;
                     }
                     let triggered = self
@@ -5005,9 +5012,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                             tracing::info!(%point, machine = %found.of, "captured");
                             captured.push(point);
                         }
-                        Err(error) => tracing::error!(%point, "{error:#}"),
+                        Err(error) => {
+                            tracing::error!(%point, "{error:#}");
+                            failures.push((point, format!("{error:#}")));
+                        }
                     }
                 }
+                say_captures(id, &failures);
             }
         }
         Back {
@@ -8654,6 +8665,37 @@ fn held_steps(
         through.push(own.clone());
     }
     through
+}
+
+/// Why a capture is not tried in a pass: its machine's vmm left before it.
+const NOT_TRIED: &str = "not tried, as the machine does not run on this worker any more";
+
+/// Says on machine `id` what of its captures this pass did not get through,
+/// each with why (one failed, or was not tried as the machine no longer runs
+/// here), all of them together; or that none waits, when every one went
+/// through. It is made from this pass alone, so it says what waits now.
+fn say_captures(id: &MachineId, failures: &[(PointId, String)]) {
+    match failures {
+        [] => waiting::over(id, waiting::Source::Capture),
+        [(point, why)] => waiting::says(
+            id,
+            waiting::Source::Capture,
+            format!(
+                "its capture as point {point} has not gone through yet, and is tried again: {why}"
+            ),
+        ),
+        many => waiting::says(
+            id,
+            waiting::Source::Capture,
+            format!(
+                "its captures as points {} have not gone through yet, and are tried again",
+                many.iter()
+                    .map(|(point, why)| format!("{point} ({why})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ),
+    }
 }
 
 /// The layers to freeze a volume to, in turn, its storage server writing to
