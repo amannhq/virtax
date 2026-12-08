@@ -70,10 +70,19 @@ exec_in() {
     return $status
 }
 
-# What the machine's kernel log says of its pattern: "differs alive-line".
+# What the machine's kernel log says of its pattern: "differs alive-line". Fails (1) when the exec fails while the
+# cluster still answers for the machine: the guest does not answer. Fails (3) when the exec fails and the machine's
+# record cannot be had either: the reading itself failed (vx or the cluster), which is no word on the guest.
 inside_says() {
-    exec_in --timeout 30s "$1" -- sh -c \
-        'echo "$(dmesg | grep -c "vxpat: DIFFERS") $(dmesg | grep "vxpat: alive who=w0" | tail -n 1 | sed "s/.*vxpat: //")"' 2>/dev/null | tail -n 1
+    local said
+    if said=$(exec_in --timeout 30s "$1" -- sh -c \
+        'echo "$(dmesg | grep -c "vxpat: DIFFERS") $(dmesg | grep "vxpat: alive who=w0" | tail -n 1 | sed "s/.*vxpat: //")"' 2>/dev/null); then
+        tail -n 1 <<<"$said"
+        return 0
+    fi
+    [ -z "$said" ] || tail -n 1 <<<"$said"
+    record_of "$1" >/dev/null 2>&1 && return 1
+    return 3
 }
 
 # Makes a pattern machine NAME on ON with MEMORY and the environment pairs that follow (move-judge-inside.py).
@@ -111,16 +120,23 @@ address_of() {
 
 # The writer's pass and the DIFFERS count of NAME, for judge_inside: "differs pass".
 pattern_of() {
-    local said
+    local said status
     said=$(inside_says "$(id_of "$1")")
+    status=$?
     echo "$(awk '{ print $1 }' <<<"$said") $(grep -o 'cpu=[0-9]*' <<<"$said" | cut -d= -f2)"
+    return "$status"
 }
+
+# What a script does with a reading that could not be made (inside_says' 3): fails, unless the script says otherwise
+# (the cross-build gate refuses).
+unread_reading() { failed "$@"; }
 
 # Judges NAME's pattern after a move: no DIFFERS line, and its writer went on past BEFORE (a "differs pass" of
 # pattern_of); WHAT names the move in a failure.
 judge_inside() {
     local name=$1 before=$2 what=$3 after differs pass_before pass_after
     after=$(pattern_of "$name")
+    [ $? != 3 ] || { unread_reading "$name after $what: its kernel log cannot be read: neither the exec nor its record answered"; return; }
     read -r differs pass_after <<<"$after"
     pass_before=$(awk '{ print $2 }' <<<"$before")
     if ! [[ "$differs" =~ ^[0-9]+$ ]]; then

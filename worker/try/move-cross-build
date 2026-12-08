@@ -70,7 +70,9 @@
 # reading because the storage server reported a lost pool connection (its exit 3), or where a machine is could not be
 # read around a move: none is the build's doing, so none is a FAIL, which would roll the build back. A reading the
 # judgment needs that comes back empty or unreadable (a worker's clock, what it holds, its logs, the cluster's machine
-# list) is REFUSED at once, said, and never passes or fails a kill.
+# list, a machine's memory token or kernel log when neither the exec nor the machine's record answers) is REFUSED at
+# once, said, and never passes or fails a kill; a machine the cluster answers for whose guest does not answer still
+# fails.
 # PASS (exit 0). It removes only its own ids, from its own list.
 #
 # usage: move-cross-build SHA WORKER_ROLLED WORKER_BEFORE
@@ -105,6 +107,8 @@ trap 'release_stopped; cleanup' EXIT
 MOVE_UNREAD=refuse
 # A move's window in the source worker's log starts at that worker's own clock, never the caller's.
 move_since() { clock_of "$1" 2>/dev/null || echo "?"; }
+# A machine's kernel log that cannot be read (neither the exec nor its record answers) is no word on the guest.
+unread_reading() { refuse "$@"; }
 
 # Ends the run REFUSED (2) for a reason that is not the build's; but when a failure was recorded before, the run ends
 # FAIL (1) with those failures and then the refusal's reason, so that no failure is hidden behind a refusal.
@@ -443,18 +447,22 @@ on_host() {
 }
 
 # The memory token of NAME's pattern writer (random at its start, held only in memory), asked for up to SECONDS (60);
-# empty when it cannot be read: the machine does not answer.
+# empty when it cannot be read: fails (1) when the machine does not answer, (3) when the last asking failed as a
+# reading (neither the exec nor the machine's record answered), which is no word on the guest.
 token_of() {
-    local id said until=$((SECONDS + ${2:-60}))
+    local id said status=1 until=$((SECONDS + ${2:-60}))
     id=$(id_of "$1")
     while [ $SECONDS -lt $until ]; do
         said=$(inside_says "$id")
+        status=$?
         if [[ "$said" == *token=* ]]; then
             grep -o 'token=[0-9a-f]*' <<<"$said" | cut -d= -f2
-            return
+            return 0
         fi
-        sleep 3
+        sleep "${XBUILD_TOKEN_PAUSE:-3}"
     done
+    [ "$status" = 3 ] && return 3
+    return 1
 }
 
 # The verdict on one kill of TO's worker while NAME moved there from FROM: ON, the worker it runs on once settled;
@@ -551,12 +559,19 @@ restart_during() {
             where=$(on_of "$(id_of "$other")") || refuse "where $other is cannot be read before the kill ($order, try $try)"
             [ "$where" = "$to" ] || continue
             others+=("$other")
-            tokens_before+=("$(token_of "$other") $(pattern_of "$other")")
+            local other_token other_pattern
+            other_token=$(token_of "$other")
+            [ $? != 3 ] || refuse "the memory token of $other cannot be read before the kill: neither the exec nor its record answered ($order, try $try)"
+            other_pattern=$(pattern_of "$other")
+            [ $? != 3 ] || refuse "the kernel log of $other cannot be read before the kill: neither the exec nor its record answered ($order, try $try)"
+            tokens_before+=("$other_token $other_pattern")
             counted=$(regions_on "$other" "$to") || refuse "the regions of $other on $to cannot be read before the kill ($order, try $try)"
             regions_before+=("$counted")
         done
         before=$(pattern_of "$name")
+        [ $? != 3 ] || refuse "the kernel log of $name cannot be read before the kill: neither the exec nor its record answered ($order, try $try)"
         token_before=$(token_of "$name")
+        [ $? != 3 ] || refuse "the memory token of $name cannot be read before the kill: neither the exec nor its record answered ($order, try $try)"
         regions=$(regions_on "$name" "$from") || refuse "the regions of $name on $from cannot be read before the kill ($order, try $try)"
         since_a=$(clock_of "$a") || refuse "$a's clock cannot be read: no kill is judged from an unknown moment ($order, try $try)"
         since_b=$(clock_of "$b") || refuse "$b's clock cannot be read: no kill is judged from an unknown moment ($order, try $try)"
@@ -612,6 +627,7 @@ restart_during() {
         # back. A machine that does not answer within WAIT is said so, apart from one that answers as another.
         phases=""
         token=""
+        local token_status=1
         until=$((SECONDS + ${WAIT:-300}))
         while [ $SECONDS -lt $until ]; do
             on=$(on_of "$id")
@@ -619,10 +635,15 @@ restart_during() {
             phases+="$phase"$'\n'
             if [ "$phase" = running ] && [ -z "$(json machine get "$id" | jq -r '.moving // empty')" ]; then
                 token=$(token_of "$name" 10)
+                token_status=$?
                 [ -n "$token" ] && break
             fi
             sleep 2
         done
+        # A token not read because the asking itself failed (neither the exec nor the machine's record answered) is no
+        # word on the machine: refused, never judged as one that does not answer.
+        [ -n "$token" ] || [ "$token_status" != 3 ] ||
+            refuse "the memory token of $name cannot be read after the kill: neither the exec nor its record answered ($order, try $try)"
         wait "$moved"
         on=$(on_of "$id") || refuse "where $name is cannot be read after the kill ($order, try $try)"
         agreed=$agreed_before
@@ -649,6 +670,7 @@ restart_during() {
             other=${others[$i]}
             read -r token_before _ <<<"${tokens_before[$i]}"
             token=$(token_of "$other")
+            [ $? != 3 ] || refuse "the memory token of $other, on $to beside the kill, cannot be read: neither the exec nor its record answered ($order, try $try)"
             [ -n "$token" ] && [ "$token" = "$token_before" ] ||
                 failed "$other, on $to beside the kill ($order, try $try): its memory token is ${token:-unreadable} where it was ${token_before:-unreadable}"
             phase=$(phase_of "$(id_of "$other")") || refuse "the phase of $other, on $to beside the kill, cannot be read ($order, try $try)"
@@ -688,14 +710,15 @@ restart_during() {
 # alive line says disk=17 or more (4096 blocks, 256 a cycle, each cycle checking the one before), or a DIFFERS line
 # came first. Says the last alive line when it does not.
 disk_read_whole() {
-    local id said cycles until=$((SECONDS + ${2:-300}))
+    local id said status cycles until=$((SECONDS + ${2:-300}))
     id=$(id_of "$1")
     while :; do
         said=$(inside_says "$id")
+        status=$?
         cycles=$(grep -o ' disk=[0-9]*' <<<"$said" | cut -d= -f2)
         [ "${cycles:-0}" -ge 17 ] && return 0
         [[ "${said%% *}" =~ ^[1-9][0-9]*$ ]] && return 0
-        [ $SECONDS -lt $until ] || { echo "${said:-nothing}"; return 1; }
+        [ $SECONDS -lt $until ] || { echo "${said:-nothing}"; [ "$status" = 3 ] && return 3; return 1; }
         sleep 3
     done
 }
@@ -747,11 +770,18 @@ copies_after_kills() {
             echo "machine $(id_of "$machine")" >>"$state/made"
             if ! alive "$machine"; then
                 failed "$name: the machine booted from the copy of its disk on $other does not say it is alive within 15 minutes"
-            elif ! said=$(disk_read_whole "$machine"); then
-                failed "$name: the machine booted from the copy of its disk on $other did not read its whole disk pattern within 300 s: $said"
             else
-                judge_inside "$machine" "" "a boot from the copy of $name's disk on $other"
-                [ -s "$state/failures" ] || say "copy of $name's disk: booted on $other, every block of its disk pattern read and checked"
+                local read_status
+                said=$(disk_read_whole "$machine")
+                read_status=$?
+                case "$read_status" in
+                0)
+                    judge_inside "$machine" "" "a boot from the copy of $name's disk on $other"
+                    [ -s "$state/failures" ] || say "copy of $name's disk: booted on $other, every block of its disk pattern read and checked"
+                    ;;
+                3) refuse "$name: the kernel log of the machine booted from the copy of its disk on $other cannot be read (neither the exec nor its record answered)" ;;
+                *) failed "$name: the machine booted from the copy of its disk on $other did not read its whole disk pattern within 300 s: $said" ;;
+                esac
             fi
         fi
     done
@@ -937,6 +967,7 @@ printf 'machine\tmove\tway\toutcome\tpath\tstill_ms\theld_ms\twhy\n'
 for r in $(seq 1 "$rounds"); do
     for name in "${names[@]}"; do
         before=$(pattern_of "$name")
+        [ $? != 3 ] || refuse "the kernel log of $name cannot be read before move $r: neither the exec nor its record answered"
         line=$(move_once "$name" "$(other_of "$(on_of "$(id_of "$name")")")" "$r")
         echo "$line"
         judge_line "$line"

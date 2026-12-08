@@ -33,7 +33,7 @@ for name in ("host_stop_at_last() {", "host_kill_and_start() {", "host_made_sinc
              "machines_on() {", "vmms_on() {", "reader_worker() {", "compare_pool() {", "compare_words() {",
              "machines_json() {", "others_on() {", "known_only() {", "beside_on() {", "holds_of() {",
              "regions_on() {", "clock_of() {", "on_host() {", "judge_line() {", "storage_stayed() {",
-             "one_copy() {", "record_kill() {"):
+             "one_copy() {", "record_kill() {", "token_of() {"):
     start = text.index("\n" + name) + 1
     print(text[start:text.index("\n}\n", start) + 3])
 # The gate's own refuse, kept as real_refuse, and its on_worker, kept as real_on_worker: the tests below go through
@@ -46,9 +46,13 @@ common = open(sys.argv[1].rsplit("/", 1)[0] + "/move-common.sh").read()
 for name in ("pattern_of() {", "judge_inside() {", "record_of() {", "move_once() {"):
     start = common.index(name)
     print(common[start:common.index("\n}\n", start) + 3])
-for name in ("on_of() {", "phase_of() {"):
+for name in ("on_of() {", "phase_of() {", "unread_reading() {"):
     start = common.index("\n" + name) + 1
     print("real_" + common[start:common.index("\n", start)])
+start = common.index("\ninside_says() {") + 1
+print("real_" + common[start:common.index("\n}\n", start) + 3])
+start = text.index("\nunread_reading() {") + 1
+print("gate_" + text[start:text.index("\n", start)])
 start = common.index("\nmove_since() {") + 1
 print(common[start:common.index("\n", start)])
 PY
@@ -542,6 +546,41 @@ mv "$log" "$log.away"
 check "with no worker.log the stop at the last says so and fails (3), stopping nothing" \
     '[[ "$(host_stop_at_last node-1 mch_x 1)" == "no worker.log at "* ]] && ( host_stop_at_last node-1 mch_x 1 >/dev/null; [ $? = 3 ] )'
 mv "$log.away" "$log"
+
+# A machine's kernel log: an exec that fails while the cluster answers for the machine is a guest that does not answer
+# (1); one that fails with the machine's record unreadable too is a reading that failed (3), no word on the guest.
+fresh
+MOVE_READ_PAUSE=0
+echo '{"id": "mch_x", "on": "w1", "phase": "PHASE_RUNNING"}' >"$state/get.mch_x"
+exec_in() { [ -e "$state/exec-fails" ] && return 125; echo "noise"; echo "0 alive who=w0 cpu=7 disk=18 reports=0 token=abc"; }
+said=$(real_inside_says mch_x); code=$?
+check "an exec that runs answers the kernel log's last line (0)" '[ "$code" = 0 ] && [ "$said" = "0 alive who=w0 cpu=7 disk=18 reports=0 token=abc" ]'
+touch "$state/exec-fails"
+( real_inside_says mch_x >/dev/null; echo $? >"$state/code" )
+check "an exec that fails while the cluster answers for the machine: the guest does not answer (1)" '[ "$(cat "$state/code")" = 1 ]'
+( real_inside_says mch_gone >/dev/null; echo $? >"$state/code" )
+check "an exec that fails with the machine's record unreadable too: the reading failed (3)" '[ "$(cat "$state/code")" = 3 ]'
+rm -f "$state/exec-fails"
+
+# The memory token: read (0), a guest that never answers (1, empty), a reading that kept failing (3, empty).
+XBUILD_TOKEN_PAUSE=0
+said=$( inside_says() { echo "0 alive who=w0 cpu=7 reports=0 token=abc"; }; token_of m-disk-1 2 ); code=$?
+check "a token read is answered (0)" '[ "$code" = 0 ] && [ "$said" = abc ]'
+said=$( inside_says() { return 1; }; token_of m-disk-1 1 ); code=$?
+check "a guest that never answers gives no token (1), as before: judged as one that does not answer" '[ "$code" = 1 ] && [ -z "$said" ]'
+said=$( inside_says() { return 3; }; token_of m-disk-1 1 ); code=$?
+check "a token whose asking kept failing as a reading is said so (3), never taken for a guest that does not answer" '[ "$code" = 3 ] && [ -z "$said" ]'
+
+# judge_inside on a kernel log that cannot be read: other scripts fail as before; the gate refuses.
+fresh
+( pattern_of() { echo " "; return 3; }; unread_reading() { real_unread_reading "$@"; }; judge_inside m-disk-1 "0 5" "a test" )
+check "for other scripts an unreadable kernel log still fails" 'grep -q "m-disk-1 after a test: its kernel log cannot be read" "$state/failures"'
+fresh
+out=$( pattern_of() { echo " "; return 3; }; unread_reading() { gate_unread_reading "$@"; }; judge_inside m-disk-1 "0 5" "a test" 2>/dev/null ); code=$?
+check "for the gate an unreadable kernel log refuses" '[ "$code" = 2 ] && [[ "$out" == "REFUSED: m-disk-1 after a test: its kernel log cannot be read"* ]] && [ ! -s "$state/failures" ]'
+fresh
+( pattern_of() { echo "0 9"; return 0; }; judge_inside m-disk-1 "0 5" "a test" )
+check "a kernel log read with no DIFFERS and the writer gone on passes" '[ ! -s "$state/failures" ]'
 
 # The comparison's own words are kept whole when it refuses or stops.
 printf 'progress\nSTOPPED: the storage server of w1 reported a lost pool connection; %s\nlast\n' "$(printf 'x%.0s' $(seq 700))" >"$state/compare.err"
