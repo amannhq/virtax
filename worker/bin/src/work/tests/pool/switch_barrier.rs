@@ -25,7 +25,10 @@ async fn a_switch_waits_for_every_report_before_it_and_is_not_proposed_when_they
     let writer = Arc::clone(&pool.workers[1]);
     let layer = AnyLayer::Memory(MemoryLayerName::from("mch_barrier.0"));
     writer.hold_reports_back(true);
-    writer.grant(&layer).await.expect("a place is granted");
+    writer.register(crate::state::Change::Here {
+        layer: MemoryLayerName::from("mch_barrier.here.0"),
+        on: "worker-1".into(),
+    });
     let started = std::time::Instant::now();
     let unproposed = writer
         .switch(switch_of_nothing(), started + Duration::from_millis(300))
@@ -37,7 +40,10 @@ async fn a_switch_waits_for_every_report_before_it_and_is_not_proposed_when_they
     assert!(started.elapsed() < Duration::from_secs(2));
     writer.hold_reports_back(false);
     let before = writer.agreed_reports();
-    writer.grant(&layer).await.expect("a place is granted");
+    writer.register(crate::state::Change::Here {
+        layer: MemoryLayerName::from("mch_barrier.here.1"),
+        on: "worker-1".into(),
+    });
     let refused = writer
         .switch(switch_of_nothing(), std::time::Instant::now() + PATIENCE)
         .await;

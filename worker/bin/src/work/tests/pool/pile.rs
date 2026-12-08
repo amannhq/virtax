@@ -28,17 +28,26 @@ async fn while_reports_pile_up_a_disk_s_writes_wait_and_a_machine_s_memory_does_
     .await;
     let writer = Arc::clone(&pool.workers[1]);
     writer.hold_reports_back(true);
-    let memory = AnyLayer::Memory(MemoryLayerName::from("mch_pile.1"));
-    let mut granted = 0;
-    while granted <= crate::real::PILE {
-        match writer.grant(&memory).await {
-            Ok(_) => granted += 1,
-            Err(crate::state::Refused::PoolFull) => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(why) => panic!("a machine's memory is not held back: {why}"),
-        }
+    for at in 0..=crate::real::PILE {
+        writer.register(crate::state::Change::Here {
+            layer: MemoryLayerName::from(format!("mch_pile.here.{at}")),
+            on: "worker-1".into(),
+        });
     }
+    let memory = AnyLayer::Memory(MemoryLayerName::from("mch_pile.1"));
+    let placed = tokio::time::timeout(Duration::from_secs(30), writer.grant(&memory))
+        .await
+        .expect("a machine's memory is not held back behind the reports")
+        .expect("a place for a machine's memory");
+    assert!(
+        pool.agreed()
+            .segments
+            .iter()
+            .any(|segment| segment.on == placed.on.0
+                && segment.at == placed.at
+                && matches!(segment.r#use, Some(cluster::segment::Use::Held(_)))),
+        "given only once the cluster holds it"
+    );
     let disk = AnyLayer::Disk(LayerName::from("dsk-p-live"));
     let waiting = {
         let writer = Arc::clone(&writer);

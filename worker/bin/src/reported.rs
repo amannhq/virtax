@@ -22,7 +22,7 @@ fn phase(phase: Phase) -> Wire {
     }
 }
 
-fn layer(layer: &AnyLayer) -> Option<cluster::StoredLayerName> {
+pub(crate) fn layer(layer: &AnyLayer) -> Option<cluster::StoredLayerName> {
     use cluster::stored_layer_name::Name;
     Some(cluster::StoredLayerName {
         name: Some(match layer {

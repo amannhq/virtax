@@ -21,6 +21,7 @@ use super::*;
 use crate::real::{Fitted, Real};
 use crate::state::{AnyLayer, PIECE, Stretch};
 
+mod answered;
 mod held_back;
 mod pile;
 mod questions;
