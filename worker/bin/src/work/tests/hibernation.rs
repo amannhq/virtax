@@ -2145,9 +2145,11 @@ async fn a_capture_not_gone_through_yet_says_so_on_the_machine_until_it_does() {
 }
 
 /// A point asked of a running machine that stops before its worker took the
-/// capture is failed by the cluster; the machine is started again here, and
-/// the failed point is never taken: nothing is held still or reported taken
-/// for it, and nothing about it is said on the machine.
+/// capture is failed by the cluster; once the worker's own view has it failed
+/// (a view still behind it would rightly try the capture), the machine is
+/// started again here, and the failed point is never taken: nothing is held
+/// still or reported taken for it, and nothing about it is said on the
+/// machine.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_point_failed_by_its_machines_stop_is_never_taken_when_the_machine_runs_again() {
     let mut staged = Staged::up(40).await;
@@ -2197,6 +2199,20 @@ async fn a_point_failed_by_its_machines_stop_is_never_taken_when_the_machine_run
         "the cluster failed the point: {:?}",
         failed(&staged)
     );
+    let point = crate::names::PointId::from("pnt-failed");
+    tokio::time::timeout(PATIENCE, async {
+        while !staged
+            .real
+            .state()
+            .points
+            .get(&point)
+            .is_some_and(|known| known.failed)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker's view has the point failed");
     staged.start_worker();
     staged
         .until_phase("mch-failed-point", model::Phase::Stopped)
