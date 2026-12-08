@@ -374,6 +374,7 @@ impl PoolVolume {
                 into: whole.split_to(p.len),
             })
             .collect();
+        drop(whole);
         self.run(works, Finish::Read(Box::new(done)));
     }
 
