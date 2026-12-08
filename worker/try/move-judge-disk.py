@@ -9,8 +9,9 @@ chunks of 1 MiB that can be made again from a seed, then rewritten one chunk at 
                              with what their generation makes; prints JSON
   verify SERIAL SEED GIB RATE [all]   pauses the writer (it stops between two whole rewrites while /tmp/judge-disk-pause
                              is there, and says so in /tmp/judge-disk-paused with its count: a signal would not do,
-                             as a machine's main command is its PID 1 and ignores SIGSTOP) and reads the pause and the
-                             writer's state (else exits 3), then
+                             as a machine's main command is its PID 1 and ignores SIGSTOP) and reads the pause: the
+                             count said and unchanged 0.2 s later (else exits 3; the writer's state is printed, not
+                             judged), then
                              checks every chunk whose table entry changed since the verify before the last one (a
                              move's loss may lie in the writes just before it), 512 others drawn afresh (the first
                              time: every rewritten chunk; with all: every chunk), and a table entry that went backwards, read
@@ -289,7 +290,10 @@ def verify(serial, seed, gib, rate, everything):
                 break
             time.sleep(0.02)
         time.sleep(0.2)
-        if count is None or paused_count() != count or state_of(pid) not in ("S", "T", "t"):
+        # The count is the proof: the writer looks for the pause only between two whole rewrites, says its count
+        # once it has stopped, and writes nothing while the pause is there. Its state is said, never judged: a
+        # paused writer polls every 20 ms, and a sample that catches it awake, or waiting for its vCPU, reads R.
+        if count is None or paused_count() != count:
             print(json.dumps({"writer": pid, "paused": False, "acknowledged": count, "state": state_of(pid),
                               "checked": 0, "bad": 0}))
             sys.exit(3)
