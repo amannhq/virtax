@@ -201,3 +201,68 @@ async fn a_volume_is_given_up_only_once_the_storage_server_says_so() {
         "warm again, it may be let go again"
     );
 }
+
+/// A volume let go as it is and taken back (a straight move called off, or a
+/// machine brought back) is no longer warm as this worker heard it, as the
+/// storage server answers a release and a resume with neither: what it writes
+/// the volume to stays known, so a capture after it does not wait.
+#[tokio::test]
+async fn what_the_storage_server_writes_a_volume_to_stays_known_across_a_release_and_a_resume() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 << 20, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let link = Link::open(directory.path().join("nobody.sock"), cluster.clone());
+    let told =
+        |told: wire::told::Told| wire::talk_answer::Said::Told(wire::Told { told: Some(told) });
+    let volume = VolumeName::from("dsk_a");
+    let known = |link: &Link| link.heard.read(|heard| heard.says_what_it_writes(&volume));
+    assert!(
+        !known(&link),
+        "nothing is known before the storage server says"
+    );
+    hear(
+        cluster.as_ref(),
+        &link.heard,
+        told(wire::told::Told::Warm(wire::TellWarm {
+            volume: "dsk_a".into(),
+            live: "dsk_a.1".into(),
+            held: false,
+        })),
+    )
+    .await;
+    assert!(known(&link), "told warm, with the layer it writes to");
+    link.order(Order::Release(volume.clone()));
+    hear(
+        cluster.as_ref(),
+        &link.heard,
+        told(wire::told::Told::Released(wire::TellReleased {
+            volume: "dsk_a".into(),
+            live: "dsk_a.1".into(),
+            ..Default::default()
+        })),
+    )
+    .await;
+    link.order(Order::Resume(volume.clone()));
+    hear(
+        cluster.as_ref(),
+        &link.heard,
+        told(wire::told::Told::Resumed(wire::TellResumed {
+            volume: "dsk_a".into(),
+        })),
+    )
+    .await;
+    assert!(
+        !link.heard.read(|heard| heard.warm.contains(&volume)),
+        "no longer warm as heard: neither answer says so"
+    );
+    assert!(
+        known(&link),
+        "but what it writes the volume to is still known"
+    );
+}

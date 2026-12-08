@@ -617,27 +617,6 @@ pub(super) async fn hand_over_shaped(
         })
         .await;
     }
-    if ends_on == "worker-1" && name.starts_with("prepared") {
-        let volume = format!("{name}.root");
-        let _ = tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let let_go = {
-                    let here = here.lock().unwrap();
-                    here.dropped.contains(&volume)
-                        || here
-                            .disks
-                            .iter()
-                            .any(|(what, of)| *what == "give up" && *of == volume)
-                };
-                if let_go {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-    }
-
     let held_here = |processes: &FakeProcesses| -> Vec<i32> {
         processes
             .running
@@ -654,6 +633,30 @@ pub(super) async fn hand_over_shaped(
             })
             .collect()
     };
+    // Once the machine runs on worker-1, worker-0 gives its disk up and then
+    // ends its still copy: both are waited for (a machine that never runs
+    // there is waited for below), since the move is over only then.
+    if ends_on == "worker-1" && name.starts_with("prepared") {
+        let volume = format!("{name}.root");
+        let waits_for_its_vmm = !name.contains("never-runs");
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let let_go = {
+                    let here = here.lock().unwrap();
+                    here.dropped.contains(&volume)
+                        || here
+                            .disks
+                            .iter()
+                            .any(|(what, of)| *what == "give up" && *of == volume)
+                };
+                if let_go && (!waits_for_its_vmm || held_here(&processes).is_empty()) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
     let mut kept = None;
     if name.contains("never-runs") {
         tokio::time::sleep(crate::work::MOVING_ON + Duration::from_secs(4)).await;

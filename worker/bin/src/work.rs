@@ -27,6 +27,10 @@ use crate::waiting;
 const TICK: Duration = Duration::from_secs(5);
 const ASKING: Duration = Duration::from_secs(2);
 const FREEZING: Duration = Duration::from_secs(30);
+/// How long a capture, a hibernation or a move through a point waits, before
+/// it holds the machine, for the storage server to say what it writes each
+/// of the machine's disks to, as it does to a worker that opens the link.
+pub(crate) const TOLD_WARM: Duration = Duration::from_secs(10);
 const SAVING: Duration = Duration::from_secs(600);
 const BRINGING: Duration = Duration::from_secs(600);
 const LETTING_GO: Duration = Duration::from_secs(10);
@@ -6753,6 +6757,46 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 )
             })
             .collect();
+        // The freezes step from the layer the storage server writes each disk
+        // to through the layers the state names past it; a worker started
+        // again hears that layer only when the storage server tells it the
+        // volume is warm, as it does when the link opens. Until it is heard,
+        // reckoning from the state would freeze to the state's live layer and
+        // step over a layer it names between the two, which would then never
+        // be made: so it is waited for before the machine is held, and the
+        // machine runs on, untouched, when it is not heard in time.
+        let told = tokio::time::timeout(TOLD_WARM, async {
+            let mut changes = self.parts.link.heard.changes();
+            loop {
+                changes.mark_unchanged();
+                let unsaid = self.parts.link.heard.read(|heard| {
+                    lives
+                        .iter()
+                        .find(|(volume, _)| !heard.says_what_it_writes(volume))
+                        .map(|(volume, _)| volume.clone())
+                });
+                let unsaid = unsaid?;
+                if changes.changed().await.is_err() {
+                    return Some(unsaid);
+                }
+            }
+        })
+        .await;
+        let unsaid = match told {
+            Ok(unsaid) => unsaid,
+            Err(_) => self.parts.link.heard.read(|heard| {
+                lives
+                    .iter()
+                    .find(|(volume, _)| !heard.says_what_it_writes(volume))
+                    .map(|(volume, _)| volume.clone())
+            }),
+        };
+        if let Some(volume) = unsaid {
+            bail!(
+                "its storage server has not said what it writes {volume} to on this link within {} s: the machine runs on here, untouched",
+                TOLD_WARM.as_secs()
+            );
+        }
         if self.still.is_none() {
             self.still = Some(self.shared.gate.hold(id)?);
         }
