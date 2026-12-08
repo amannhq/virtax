@@ -1,7 +1,8 @@
 //! A generated log that exercises what the fourth rules change: copies and
 //! captures crossed by a switch or by a disk let go without being made whole,
 //! words that a point was taken crossed by the point's failing, each
-//! sometimes crossed and sometimes not, and wholes that name their places,
+//! sometimes crossed and sometimes not, and wholes and kept states that
+//! name their places,
 //! with a place granted after and unwritten, or a place the cluster has as
 //! free, or none named.
 //!
@@ -84,6 +85,18 @@ impl Log {
         written: &[proto::Segment],
         dice: &mut Dice,
     ) {
+        self.told(Reported::Whole(layer.clone()), layer, written, dice);
+    }
+
+    /// w1 tells `told` of `layer`, of the places `written`, as [`Log::whole`]
+    /// says.
+    fn told(
+        &mut self,
+        told: Reported,
+        layer: proto::StoredLayerName,
+        written: &[proto::Segment],
+        dice: &mut Dice,
+    ) {
         if dice.chance() {
             self.grant(layer.clone(), "w1");
         }
@@ -103,11 +116,11 @@ impl Log {
         }
         self.sequence += 1;
         self.push(C::Reported(proto::Reported {
-            reported: Some(Reported::Whole(layer)),
+            reported: Some(told),
             by: String::from("w1"),
             incarnation: 1,
             sequence: self.sequence,
-            whole_of: (dice.roll(4) != 0).then_some(proto::Places { places: named }),
+            made_of: (dice.roll(4) != 0).then_some(proto::Places { places: named }),
         }));
     }
 
@@ -288,13 +301,11 @@ impl Log {
             machine: String::new(),
         }));
         self.whole(layer(&format!("d{i}-live")), &written, dice);
-        self.grant(
-            proto::StoredLayerName {
-                name: Some(proto::stored_layer_name::Name::State(point.clone())),
-            },
-            "w1",
-        );
-        self.report(Reported::Kept(point));
+        let state = proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::State(point.clone())),
+        };
+        let written = self.grant(state.clone(), "w1");
+        self.told(Reported::Kept(point), state, &[written], dice);
         if !fails {
             self.stop(i);
         }

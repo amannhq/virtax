@@ -82,7 +82,7 @@ impl FakeCluster {
             told::Told::Whole(virtax_storage::TellWhole {
                 layer: Some(whole), ..
             }) => whole.clone(),
-            told::Told::Kept(virtax_storage::TellKept { point }) => state(point),
+            told::Told::Kept(virtax_storage::TellKept { point, .. }) => state(point),
             _ => return,
         };
         let whole = &whole;
@@ -709,11 +709,14 @@ async fn a_kept_state_is_told_kept_and_another_worker_fetches_it_from_the_pool_a
             file: file.display().to_string(),
         }),
     }));
+    let told::Told::Kept(kept) = worker.told().await else {
+        panic!("the state is kept");
+    };
+    assert_eq!(kept.point, "p1");
     assert_eq!(
-        worker.told().await,
-        told::Told::Kept(virtax_storage::TellKept {
-            point: "p1".to_owned(),
-        })
+        kept.of.map(|of| of.places.len()),
+        Some(1),
+        "a state written here from its first names its one place"
     );
     assert_eq!(worker.cluster.holding(&state("p1")).len(), 1);
 

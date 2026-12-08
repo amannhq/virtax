@@ -111,7 +111,7 @@ fn report(by: &str, reported: Reported) -> proto::Reported {
         by: String::from(by),
         incarnation: 1,
         sequence: 1,
-        whole_of: None,
+        made_of: None,
     }
 }
 

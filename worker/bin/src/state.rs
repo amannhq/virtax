@@ -452,7 +452,12 @@ pub enum Change {
         machine: MachineId,
         taken: Taken,
     },
-    Kept(PointId),
+    /// A point's state in the pool, with every place it is made of when the
+    /// storage server knows them all.
+    Kept {
+        point: PointId,
+        of: Option<Vec<(PoolVolumeName, u64)>>,
+    },
     Regions {
         machine: MachineId,
         regions: Vec<Region>,
@@ -1184,7 +1189,7 @@ impl State {
         match change {
             Change::Transition { machine, to, on } => self.transition(machine, *to, on),
             Change::Taken { point, taken, .. } => self.taken(point, taken),
-            Change::Kept(point)
+            Change::Kept { point, .. }
             | Change::Whole {
                 layer: AnyLayer::State(point),
                 ..

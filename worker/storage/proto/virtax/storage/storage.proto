@@ -167,6 +167,9 @@ message TellWarm {
 
 message TellKept {
   string point = 1;
+  // Every place of the pool the state is made of, and no other; absent as
+  // TellWhole's is.
+  Places of = 2;
 }
 
 message TellFetched {

@@ -79,6 +79,7 @@ async fn what_the_cluster_shows_already_is_not_reported_again_when_it_is_told_ag
             &heard,
             told(wire::told::Told::Kept(wire::TellKept {
                 point: format!("kept-{at}"),
+                of: None,
             })),
         )
         .await;
@@ -119,12 +120,16 @@ async fn what_the_cluster_shows_already_is_not_reported_again_when_it_is_told_ag
         &heard,
         told(wire::told::Told::Kept(wire::TellKept {
             point: "new".into(),
+            of: None,
         })),
     )
     .await;
     assert_eq!(
         cluster.registered(),
-        vec![Change::Kept(PointId::from("new"))],
+        vec![Change::Kept {
+            point: PointId::from("new"),
+            of: None,
+        }],
         "only what the state does not show is reported"
     );
     assert_eq!(

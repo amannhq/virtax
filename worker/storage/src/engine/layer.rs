@@ -68,7 +68,8 @@ pub struct Layer {
     waiting_since: std::sync::atomic::AtomicU64,
     queued: Mutex<Vec<Arc<Queued>>>,
     /// Whether this storage server has known every place of the layer from
-    /// its first: it began the layer, and was not started again since.
+    /// its first: it began the layer, was not started again since, and never
+    /// let it go to another worker.
     knows_all: std::sync::atomic::AtomicBool,
     /// Every place the layer is made of once it is whole, when this storage
     /// server knows them all.
@@ -989,6 +990,8 @@ impl Layer {
             log.released = true;
             log.quiet = false;
         }
+        self.knows_all
+            .store(false, std::sync::atomic::Ordering::Release);
         self.changed.notify_all();
         let mut log = self.log();
         loop {

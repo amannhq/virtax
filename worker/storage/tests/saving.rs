@@ -99,7 +99,7 @@ impl Cluster for View {
     fn tell(&self, told: Told) {
         let sealed = match &told {
             Told::Whole { layer, .. } => Some(layer.clone()),
-            Told::Kept(point) => Some(AnyLayer::State(point.clone())),
+            Told::Kept { point, .. } => Some(AnyLayer::State(point.clone())),
             _ => None,
         };
         if let Some(layer) = sealed {
@@ -360,12 +360,32 @@ fn a_place_held_for_a_points_state_its_writing_never_had_is_given_back_before_it
         .keep_state(&point, &[7u8; 10_000])
         .expect("the state is kept");
     let told = record.told.lock().expect("record").clone();
-    let (given_back, kept) =
-        given_back_then_done(&told, &any, |told| *told == Told::Kept(point.clone()));
+    let (given_back, kept) = given_back_then_done(
+        &told,
+        &any,
+        |told| matches!(told, Told::Kept { point: kept, .. } if *kept == point),
+    );
     let given_back = given_back.expect("the place the writing never had is given back");
     assert!(given_back < kept, "given back before the state is kept");
     let (held, sealed) = held_or_sealed(&record, &any);
     assert_eq!(held, 0, "nothing is left held for the state");
     assert_eq!(sealed, 1, "the state's own place alone is sealed");
+    let named = told
+        .iter()
+        .find_map(|told| match told {
+            Told::Kept { point: kept, of } if *kept == point => of.clone(),
+            _ => None,
+        })
+        .expect("a state written here from its first names its places");
+    let lost: Vec<(PoolName, u64)> = told
+        .iter()
+        .filter_map(|told| match told {
+            Told::GivenBack { layer, segments } if *layer == any => Some(segments.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(named.len(), 1, "it names its one place");
+    assert!(lost.iter().all(|place| !named.contains(place)));
     engine.stop();
 }

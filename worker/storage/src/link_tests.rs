@@ -309,7 +309,7 @@ fn a_finished_layers_give_back_is_told_before_its_whole_to_the_next_worker() {
         layer: crate::engine::AnyLayer::State(point.clone()),
         segments: vec![(crate::engine::PoolName::from("pool-a"), 1 << 26)],
     });
-    link.tell(Told::Kept(point));
+    link.tell(Told::Kept { point, of: None });
     assert_eq!(
         order_on_open(&link),
         vec!["given back", "given back", "whole", "kept"]

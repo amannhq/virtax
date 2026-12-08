@@ -12,7 +12,7 @@ fn waiting(sequence: u64, machine: &str) -> proto::Reported {
         by: "worker-0".to_owned(),
         incarnation: 1,
         sequence,
-        whole_of: None,
+        made_of: None,
     }
 }
 

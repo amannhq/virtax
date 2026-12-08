@@ -3574,7 +3574,7 @@ fn noted() -> Applied {
 fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
     let by = reported.by;
     let at = (reported.incarnation, reported.sequence);
-    let whole_of = reported.whole_of;
+    let made_of = reported.made_of;
     match reported.reported {
         Some(Reported::DiskWaiting(report)) => disk_waiting(state, report),
         Some(Reported::RoomWanted(report)) => room::wanted(state, report),
@@ -3663,7 +3663,7 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             if !segments {
                 return Err(malformed("a layer that has segments granted to it"));
             }
-            let sealing = whole::sealing(state, &layer, &by, whole_of.as_ref());
+            let sealing = whole::sealing(state, &layer, &by, made_of.as_ref());
             if point_state(&layer).is_none() {
                 stored(state, layer.clone()).whole = true;
             }
@@ -3719,7 +3719,7 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
             }
             noted()
         }
-        Some(Reported::Kept(point)) => kept(state, point),
+        Some(Reported::Kept(point)) => kept(state, point, &by, made_of.as_ref()),
         Some(Reported::Ready(ready)) => images::disk_ready(state, ready),
         Some(Reported::Failed(failed)) => images::disk_failed(state, failed),
         Some(Reported::Resolved(resolved)) => images::resolved(state, resolved),
@@ -3847,7 +3847,10 @@ pub fn taken_of_failed(state: &proto::State, point: &str) -> Option<Refusal> {
     )
 }
 
-fn kept(state: &mut proto::State, point: String) -> Applied {
+/// `by` reported `point`'s state kept, naming the places it is made of
+/// when its storage server knows them all: they are sealed as a whole
+/// layer's are ([`whole`]).
+fn kept(state: &mut proto::State, point: String, by: &str, of: Option<&proto::Places>) -> Applied {
     let layer = proto::StoredLayerName {
         name: Some(proto::stored_layer_name::Name::State(point.clone())),
     };
@@ -3861,7 +3864,8 @@ fn kept(state: &mut proto::State, point: String) -> Applied {
     if !pool::has_segments(state, &layer) {
         return Err(malformed("a point whose state has segments granted to it"));
     }
-    pool::seal(state, &layer);
+    let sealing = whole::sealing(state, &layer, by, of);
+    whole::seal(state, &layer, sealing);
     kept_sealed(state, point)
 }
 

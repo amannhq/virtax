@@ -186,7 +186,12 @@ pub enum Told {
         of: Option<Vec<(PoolName, u64)>>,
     },
     Here(MemoryLayerName),
-    Kept(PointId),
+    /// A point's state in the pool, with every place it is made of when this
+    /// storage server knows them all, and none at all when it does not.
+    Kept {
+        point: PointId,
+        of: Option<Vec<(PoolName, u64)>>,
+    },
     Fetched {
         point: PointId,
         state: Vec<u8>,

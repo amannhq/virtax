@@ -93,7 +93,7 @@ pub fn reporting(change: &Change) -> Reporting {
             gone: layer.0.clone(),
             on: on.0.clone(),
         }),
-        Change::Kept(point) => R::Kept(point.0.clone()),
+        Change::Kept { point, .. } => R::Kept(point.0.clone()),
         Change::Local { kept, agreed } => R::Local(cluster::reported::Local {
             layers: kept.iter().filter_map(layer).collect(),
             incarnation: agreed.0,
@@ -192,21 +192,23 @@ pub fn reporting(change: &Change) -> Reporting {
         }),
         Change::Pushed { .. } => return Reporting::Unreported,
     };
-    let whole_of = match change {
-        Change::Whole { of: Some(of), .. } => Some(cluster::Places {
-            places: of
-                .iter()
-                .map(|(on, at)| cluster::SegmentAt {
-                    on: on.0.clone(),
-                    at: *at,
-                })
-                .collect(),
-        }),
+    let made_of = match change {
+        Change::Whole { of: Some(of), .. } | Change::Kept { of: Some(of), .. } => {
+            Some(cluster::Places {
+                places: of
+                    .iter()
+                    .map(|(on, at)| cluster::SegmentAt {
+                        on: on.0.clone(),
+                        at: *at,
+                    })
+                    .collect(),
+            })
+        }
         _ => None,
     };
     Reporting::Reported(cluster::Reported {
         reported: Some(reported),
-        whole_of,
+        made_of,
         ..Default::default()
     })
 }
@@ -216,7 +218,7 @@ pub fn reporting(change: &Change) -> Reporting {
 /// before them would drop them without a word.
 pub fn under(rules: u32, mut reported: cluster::Reported) -> cluster::Reported {
     if rules < 4 {
-        reported.whole_of = None;
+        reported.made_of = None;
     }
     reported
 }
@@ -252,14 +254,26 @@ mod tests {
                 },
             ],
         });
-        assert_eq!(under(4, named.clone()).whole_of, places);
-        assert_eq!(under(3, named.clone()).whole_of, None);
+        assert_eq!(under(4, named.clone()).made_of, places);
+        assert_eq!(under(3, named.clone()).made_of, None);
         assert_eq!(under(3, named.clone()).reported, named.reported);
         assert_eq!(
-            under(4, whole(None)).whole_of,
+            under(4, whole(None)).made_of,
             None,
             "a storage server that does not know them all names none"
         );
+        let Reporting::Reported(kept) = reporting(&Change::Kept {
+            point: "p".into(),
+            of: Some(vec![("storage-1".into(), 0)]),
+        }) else {
+            panic!("a kept state is reported");
+        };
+        assert_eq!(
+            under(4, kept.clone()).made_of.map(|of| of.places.len()),
+            Some(1),
+            "a point's kept state names its places as a whole layer does"
+        );
+        assert_eq!(under(3, kept).made_of, None);
     }
 
     #[test]

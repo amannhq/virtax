@@ -1984,6 +1984,7 @@ impl FakeStorage {
                 self.kept.lock().unwrap().insert(keep.point.clone(), state);
                 vec![told(wire::told::Told::Kept(wire::TellKept {
                     point: keep.point,
+                    of: None,
                 }))]
             }
             O::Fetch(fetch) => {

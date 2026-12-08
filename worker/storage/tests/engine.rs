@@ -231,7 +231,7 @@ impl Cluster for View {
         let mut state = self.record.state.lock().expect("record");
         let sealing = match &told {
             Told::Whole { layer, .. } => Some(layer.clone()),
-            Told::Kept(point) => Some(AnyLayer::State(point.clone())),
+            Told::Kept { point, .. } => Some(AnyLayer::State(point.clone())),
             _ => None,
         };
         if let Some(layer) = &sealing {
@@ -1729,7 +1729,13 @@ fn a_kept_state_is_fetched_whole_on_another_worker_and_kept_only_once() {
     let state = pattern(61, 9 * MIB as usize + 77);
     let engine = place.worker("worker-0");
     engine.keep_state(&point, &state).expect("keep");
-    assert!(place.record.told().contains(&Told::Kept(point.clone())));
+    assert!(
+        place
+            .record
+            .told()
+            .iter()
+            .any(|told| matches!(told, Told::Kept { point: kept, .. } if *kept == point))
+    );
     assert_eq!(place.record.sealed(&AnyLayer::State(point.clone())), 3);
     engine
         .keep_state(&point, &state)
@@ -3976,7 +3982,13 @@ fn a_state_whose_keeping_crashed_at_a_header_writes_the_place_as_its_own_and_is_
     engine
         .keep_state(&point, &state)
         .expect("the keeping carries on");
-    assert!(place.record.told().contains(&Told::Kept(point.clone())));
+    assert!(
+        place
+            .record
+            .told()
+            .iter()
+            .any(|told| matches!(told, Told::Kept { point: kept, .. } if *kept == point))
+    );
     assert_eq!(
         held_unsealed(&place, &any),
         0,

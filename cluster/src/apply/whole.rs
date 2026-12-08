@@ -1,4 +1,5 @@
-//! A layer told whole with the places it is made of. From the fourth rules on
+//! A layer told whole, or a point's state told kept, with the places it is
+//! made of. From the fourth rules on
 //! the cluster's record is made to agree with them: the named places are
 //! sealed for the layer, whichever worker held them for it, and every other
 //! place the reporter still holds for it is free again. A whole is never
@@ -60,14 +61,14 @@ pub(super) fn sealing(
         tracing::warn!(
             layer = shown,
             by,
-            "a whole names no place of the layer: every place held for it is sealed"
+            "a whole or kept report names no place: every place held for the layer is sealed"
         );
         return Sealing::AsBefore;
     }
     if by.is_empty() {
         tracing::warn!(
             layer = shown,
-            "a whole names its places without saying who reports it: every place held for it is sealed"
+            "a whole or kept report names its places without saying who reports it: every place held for the layer is sealed"
         );
         return Sealing::AsBefore;
     }
@@ -91,7 +92,7 @@ pub(super) fn sealing(
                     by,
                     on = place.on,
                     at = place.at,
-                    "a whole names a place the cluster has as free: it is sealed for the layer, and the report frees nothing"
+                    "a whole or kept report names a place the cluster has as free: it is sealed for the layer, and the report frees nothing"
                 );
                 free.push(place.clone());
                 fits = false;
@@ -104,7 +105,7 @@ pub(super) fn sealing(
             on = place.on,
             at = place.at,
             other = layer_shown(other),
-            "a whole names a place the cluster has for another layer: it stays that layer's, and the report frees nothing"
+            "a whole or kept report names a place the cluster has for another layer: it stays that layer's, and the report frees nothing"
         );
         fits = false;
     }
@@ -123,7 +124,7 @@ pub(super) fn sealing(
                 holder = held.by,
                 on = segment.on,
                 at = segment.at,
-                "a place another worker holds for a layer told whole is not named by its whole: it is left as it is"
+                "a place another worker holds for a layer told whole or kept is not named by the report: it is left as it is"
             );
         }
     }

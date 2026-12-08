@@ -32,7 +32,7 @@ struct Said {
     /// was warmed; a freeze since is in `frozen`.
     warm: BTreeMap<VolumeName, Option<LayerName>>,
     unheard_drops: BTreeSet<VolumeName>,
-    kept: BTreeSet<PointId>,
+    kept: BTreeMap<PointId, Option<Vec<(PoolName, u64)>>>,
     fetched: BTreeMap<PointId, (Vec<u8>, Option<SeenFile>)>,
     frozen: BTreeMap<VolumeName, LayerName>,
     pushed: BTreeMap<LayerName, u64>,
@@ -91,8 +91,8 @@ impl Said {
                 self.held.remove(volume);
             }
             Told::Followed { .. } => {}
-            Told::Kept(point) => {
-                self.kept.insert(point.clone());
+            Told::Kept { point, of } => {
+                self.kept.insert(point.clone(), of.clone());
             }
             Told::Fetched { point, .. } if heard => {
                 self.fetched.remove(point);
@@ -170,7 +170,10 @@ impl Said {
                 held: self.held.contains(volume),
             })
             .chain(self.unheard_drops.iter().cloned().map(Told::Dropped));
-        let kept = self.kept.iter().cloned().map(Told::Kept);
+        let kept = self.kept.iter().map(|(point, of)| Told::Kept {
+            point: point.clone(),
+            of: of.clone(),
+        });
         let fetched = self
             .fetched
             .iter()

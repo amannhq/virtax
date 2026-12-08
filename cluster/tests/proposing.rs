@@ -284,7 +284,7 @@ fn unknown_machine_waits(sequence: u64) -> Change {
             by: String::from("worker-0"),
             incarnation: 1,
             sequence,
-            whole_of: None,
+            made_of: None,
         })),
     }
 }

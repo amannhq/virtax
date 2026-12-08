@@ -1087,7 +1087,13 @@ async fn hear<C: Cluster>(
                 T::Kept(kept) => {
                     let point = PointId::from(kept.point);
                     heard.answered(|order| matches!(order, Order::Keep { point: ordered, .. } if *ordered == point));
-                    register_unless_known(cluster, Change::Kept(point.clone()));
+                    register_unless_known(
+                        cluster,
+                        Change::Kept {
+                            point: point.clone(),
+                            of: places_in(kept.of),
+                        },
+                    );
                     heard.change(|heard| {
                         heard.kept.insert(point);
                     });
@@ -1163,7 +1169,7 @@ fn register_unless_known<C: Cluster>(cluster: &C, change: Change) {
 /// own report of it may not be applied here yet.
 fn known(state: &crate::state::State, change: &Change) -> bool {
     match change {
-        Change::Kept(point)
+        Change::Kept { point, .. }
         | Change::Whole {
             layer: AnyLayer::State(point),
             ..
@@ -1194,6 +1200,17 @@ fn known(state: &crate::state::State, change: &Change) -> bool {
     }
 }
 
+/// The places a storage server names for a layer or a point's state, when
+/// it names them.
+fn places_in(of: Option<wire::Places>) -> Option<Vec<(PoolVolumeName, u64)>> {
+    of.map(|of| {
+        of.places
+            .into_iter()
+            .map(|place| (place.on.into(), place.at))
+            .collect()
+    })
+}
+
 fn layer(layer: Option<wire::AnyLayer>) -> Option<AnyLayer> {
     match layer?.kind? {
         wire::any_layer::Kind::Disk(name) => Some(AnyLayer::Disk(name.into())),
@@ -1215,18 +1232,16 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
         },
         T::Whole(whole) => Change::Whole {
             layer: layer(whole.layer)?,
-            of: whole.of.map(|of| {
-                of.places
-                    .into_iter()
-                    .map(|place| (place.on.into(), place.at))
-                    .collect()
-            }),
+            of: places_in(whole.of),
         },
         T::Here(here) => Change::Here {
             layer: here.layer.into(),
             on: node.clone(),
         },
-        T::Kept(kept) => Change::Kept(kept.point.into()),
+        T::Kept(kept) => Change::Kept {
+            point: kept.point.into(),
+            of: places_in(kept.of),
+        },
         T::GivenBack(given) => Change::GivenBack {
             layer: layer(given.layer).unwrap_or_else(|| AnyLayer::Disk(given.disk.into())),
             segments: given
@@ -1574,7 +1589,7 @@ mod tests {
 
         fn register(&self, change: Change) {
             let heard_first = self.heard.read(|heard| match &change {
-                Change::Kept(point) => heard.kept.contains(point),
+                Change::Kept { point, .. } => heard.kept.contains(point),
                 Change::Frozen { volume, .. } => heard.frozen.contains_key(volume),
                 _ => false,
             });
@@ -1618,6 +1633,7 @@ mod tests {
             &heard,
             told(wire::told::Told::Kept(wire::TellKept {
                 point: "mch_a.18ed".into(),
+                of: None,
             })),
         )
         .await;

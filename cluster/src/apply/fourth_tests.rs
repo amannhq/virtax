@@ -39,7 +39,7 @@ fn by(by: &str, sequence: u64, reported: Reported) -> proto::Change {
         by: String::from(by),
         incarnation: 1,
         sequence,
-        whole_of: None,
+        made_of: None,
     }))
 }
 
