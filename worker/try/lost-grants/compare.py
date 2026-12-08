@@ -12,6 +12,9 @@
 #   refuses the layer as given twice ("flag"). Judged only against STATE_BEFORE, a copy taken before the headers were
 #   read: a place held for the same layer in both copies was granted before the read, and its header is written as
 #   it is granted. Without STATE_BEFORE such places are "suspect".
+# - two places held or sealed for one layer that both carry its own header for the same kind and ordinal, which a
+#   reader of the layer refuses as corrupt: "flag" when one is sealed, "suspect" when both are held (a give-back after
+#   a failed take may be on its way).
 # The applied index of STATE comes first and the counts last. Nothing is written anywhere but standard output.
 # Field numbers are cluster/proto/virtax/cluster/{cluster,storage}.proto's and machine/proto's model.proto: State
 # points 5, volumes 15, segments 16, layers 17, taken 18, regions 19, images 22, carried 31 (a map: value 2);
@@ -249,4 +252,31 @@ for (on, at), record in sorted(places.items()):
     counts["FLAGGED" if kind == "flag" else "LEAKED" if kind == "leak" else "UNWRITTEN"] += 1
     print(json.dumps({kind: why, "pool": on, "at": at, "layer": record["layer"][1], "kind": record["layer"][0],
                       "control": record["use"], "by": record["by"]}, sort_keys=True))
+# Two places held or sealed for one layer that both carry that layer's own header for the same kind and ordinal: a
+# reader opening the layer refuses it as corrupt ("two segments are its <kind> segment N"). With a sealed one among
+# them the layer is finished and that refusal is for good ("flag"); held only, the layer is live and one of them may
+# be on its way back to the pool after a take that failed, but the layer's next open refuses it unless one is given
+# back first ("suspect"). Judged, as above, only on places held for the same layer in both copies.
+owned = defaultdict(list)
+for (on, at), record in sorted(places.items()):
+    if record["use"] not in ("held", "sealed") or not record["layer"]:
+        continue
+    if before is not None:
+        earlier = before.get((on, at))
+        if earlier is None or earlier["use"] not in ("held", "sealed") or earlier["layer"] != record["layer"]:
+            continue
+    h = read.get((on, at))
+    if h is not None and h["layer"] == record["layer"] and h["place"] == at:
+        owned[(record["layer"], h["kind"], h["ordinal"])].append((on, at, record["use"]))
+for (layer, kind, ordinal), twice in sorted(owned.items()):
+    if len(twice) < 2:
+        continue
+    sealed = any(use == "sealed" for _, _, use in twice)
+    word = "flag" if sealed and before is not None else "suspect"
+    counts["TWICE"] += 1
+    print(json.dumps({word: f"{len(twice)} places of the layer carry its own {kind} segment {ordinal}: a reader "
+                            "opening the layer refuses it as corrupt" + ("" if sealed else
+                            ", unless one is given back before its next open"),
+                      "layer": layer[1], "kind": layer[0], "places": [[on, at, use] for on, at, use in twice]},
+                     sort_keys=True))
 print(json.dumps({"headers": len(headers), **counts}, sort_keys=True))

@@ -105,6 +105,10 @@ with tempfile.TemporaryDirectory() as directory:
         field(19, field(1, "mch_ref") + field(4, "mch_ref.1")),
         place(10 * SEG, "free"),                           # written for a point's state a taken point names
         field(18, field(1, "pnt_taken") + field(2, field(2, field(3, "mch_taken.1")))),
+        place(11 * SEG, "sealed", ("memory", "mch_twice.1")),  # a whole layer's memory segment 0 ...
+        place(12 * SEG, "sealed", ("memory", "mch_twice.1")),  # ... and another place with it too
+        place(13 * SEG, "held", live),                     # a live layer's log segment 3 ...
+        place(14 * SEG, "held", live),                     # ... twice
     ]
     state(before, common, 10)
     state(after, common + [place(3 * SEG, "held", live)], 12)  # granted after the headers were read
@@ -120,6 +124,10 @@ with tempfile.TemporaryDirectory() as directory:
         (8 * SEG, ("log", 2, 0 * SEG, "lyr-live")),
         (9 * SEG, ("memory", 0, 9 * SEG, "mch_ref.1")),
         (10 * SEG, ("state", 0, 10 * SEG, "pnt_taken")),
+        (11 * SEG, ("memory", 0, 11 * SEG, "mch_twice.1")),
+        (12 * SEG, ("memory", 0, 12 * SEG, "mch_twice.1")),
+        (13 * SEG, ("log", 3, 13 * SEG, "lyr-live")),
+        (14 * SEG, ("log", 3, 14 * SEG, "lyr-live")),
     ])
 
     both = run(after, tsv, before)
@@ -127,7 +135,7 @@ with tempfile.TemporaryDirectory() as directory:
     leaks = [line for line in both if "leak" in line]
     at = lambda lines, where: [line for line in lines if line.get("at") == where]
     case("the applied index of the newer copy comes first", both[0] == {"applied": 12})
-    case("the counts come last", "headers" in both[-1] and both[-1]["headers"] == 8)
+    case("the counts come last", "headers" in both[-1] and both[-1]["headers"] == 12)
     case("a place written for its layer is neither flagged nor a leak", not at(flags + leaks, 0 * SEG))
     case("a held place with no header is a leak, not a flag",
          not at(flags, 1 * SEG) and len(at(leaks, 1 * SEG)) == 1
@@ -149,8 +157,15 @@ with tempfile.TemporaryDirectory() as directory:
     case("a header of a layer a machine's region refers to, where control has the place free, is flagged",
          len(at(flags, 9 * SEG)) == 1)
     case("so is one of a point's state a taken point names", len(at(flags, 10 * SEG)) == 1)
+    twice = [line for line in both if "places" in line]
+    case("two sealed places carrying a whole layer's own memory segment 0 are flagged",
+         [line for line in twice if line.get("layer") == "mch_twice.1" and "flag" in line
+          and "memory segment 0" in line["flag"] and len(line["places"]) == 2])
+    case("two held places carrying a live layer's own log segment 3 are suspect, not flagged",
+         [line for line in twice if line.get("layer") == "lyr-live" and "suspect" in line
+          and "log segment 3" in line["suspect"] and "given back" in line["suspect"]])
     case("the leaks and the flags are counted",
-         both[-1].get("LEAKED") == 3 and both[-1].get("FLAGGED") == 5)
+         both[-1].get("LEAKED") == 3 and both[-1].get("FLAGGED") == 5 and both[-1].get("TWICE") == 2)
 
     alone = run(after, tsv)
     case("without the copy before, a held place with no header is only suspect",
