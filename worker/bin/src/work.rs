@@ -27,9 +27,10 @@ use crate::waiting;
 const TICK: Duration = Duration::from_secs(5);
 const ASKING: Duration = Duration::from_secs(2);
 const FREEZING: Duration = Duration::from_secs(30);
-/// How long a held machine's freezes wait for the storage server to say its
-/// disks are warm, as it does to a worker that opens the link.
-const TOLD_WARM: Duration = Duration::from_secs(10);
+/// How long a capture, a hibernation or a move through a point waits, before
+/// it holds the machine, for the storage server to say what it writes each
+/// of the machine's disks to, as it does to a worker that opens the link.
+pub(crate) const TOLD_WARM: Duration = Duration::from_secs(10);
 const SAVING: Duration = Duration::from_secs(600);
 const BRINGING: Duration = Duration::from_secs(600);
 const LETTING_GO: Duration = Duration::from_secs(10);
@@ -6756,6 +6757,46 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 )
             })
             .collect();
+        // The freezes step from the layer the storage server writes each disk
+        // to through the layers the state names past it; a worker started
+        // again hears that layer only when the storage server tells it the
+        // volume is warm, as it does when the link opens. Until it is heard,
+        // reckoning from the state would freeze to the state's live layer and
+        // step over a layer it names between the two, which would then never
+        // be made: so it is waited for before the machine is held, and the
+        // machine runs on, untouched, when it is not heard in time.
+        let told = tokio::time::timeout(TOLD_WARM, async {
+            let mut changes = self.parts.link.heard.changes();
+            loop {
+                changes.mark_unchanged();
+                let unsaid = self.parts.link.heard.read(|heard| {
+                    lives
+                        .iter()
+                        .find(|(volume, _)| !heard.says_what_it_writes(volume))
+                        .map(|(volume, _)| volume.clone())
+                });
+                let unsaid = unsaid?;
+                if changes.changed().await.is_err() {
+                    return Some(unsaid);
+                }
+            }
+        })
+        .await;
+        let unsaid = match told {
+            Ok(unsaid) => unsaid,
+            Err(_) => self.parts.link.heard.read(|heard| {
+                lives
+                    .iter()
+                    .find(|(volume, _)| !heard.says_what_it_writes(volume))
+                    .map(|(volume, _)| volume.clone())
+            }),
+        };
+        if let Some(volume) = unsaid {
+            bail!(
+                "its storage server has not said what it writes {volume} to on this link within {} s: the machine runs on here, untouched",
+                TOLD_WARM.as_secs()
+            );
+        }
         if self.still.is_none() {
             self.still = Some(self.shared.gate.hold(id)?);
         }
@@ -6826,31 +6867,6 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 return Err(error);
             }
         };
-        // When a worker opens the link, its storage server tells every volume
-        // it has warm and the layer it writes to: a worker started again
-        // waits for that before it reckons the steps, or, the layer not known
-        // yet, it would freeze to the state's live layer at once and step
-        // over a layer the state names between the two, which would then
-        // never be made. A storage server that names no layer is stepped
-        // past as before.
-        let told = tokio::time::timeout(TOLD_WARM, async {
-            let mut changes = self.parts.link.heard.changes();
-            loop {
-                changes.mark_unchanged();
-                let all = self
-                    .parts
-                    .link
-                    .heard
-                    .read(|heard| lives.iter().all(|(volume, _)| heard.warm.contains(volume)));
-                if all || changes.changed().await.is_err() {
-                    return;
-                }
-            }
-        })
-        .await;
-        if told.is_err() {
-            tracing::warn!(%id, "its storage server did not say its disks are warm within {TOLD_WARM:?}; their freezes are reckoned from the state");
-        }
         let now = self.parts.cluster.state();
         let mut ordered: Vec<LayerName> = Vec::new();
         for (volume, live) in &lives {

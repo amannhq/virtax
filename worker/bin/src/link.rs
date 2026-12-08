@@ -337,6 +337,22 @@ pub struct Heard {
     pub saved: BTreeSet<MemoryLayerName>,
 }
 
+impl Heard {
+    /// Whether the storage server has said, on this link or an earlier one of
+    /// this worker's program, which layer it writes `volume`'s writes to: the
+    /// layer of its last freeze, or the one it named with the volume warm, or
+    /// that it has the volume warm and names no layer (a build before, which
+    /// does not say). A release and a resume take the volume out of `warm`
+    /// but leave what it writes known. After the storage server starts again
+    /// this may be the earlier link's word until the volume is told warm
+    /// again; that does no harm, since it opens the same live layer again.
+    pub fn says_what_it_writes(&self, volume: &VolumeName) -> bool {
+        self.frozen.contains_key(volume)
+            || self.lives.contains_key(volume)
+            || self.warm.contains(volume)
+    }
+}
+
 pub struct Hearing {
     heard: Mutex<Heard>,
     changed: watch::Sender<u64>,

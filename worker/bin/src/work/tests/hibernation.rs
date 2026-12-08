@@ -413,8 +413,10 @@ struct Between {
     refusing: Arc<AtomicUsize>,
     tampering: Arc<AtomicUsize>,
     /// For the next link opened: the storage server's word that a volume is
-    /// warm, and what it writes, reaches the worker only 2 s late.
+    /// warm, and what it writes, reaches the worker only `warm_late_ms` (2 s
+    /// when 0) late.
     warm_late: Arc<AtomicUsize>,
+    warm_late_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 fn take_one(count: &AtomicUsize) -> bool {
@@ -473,8 +475,12 @@ impl StorageLink for Between {
                 }
             }
         });
-        let late =
-            take_one(&self.warm_late).then(|| tokio::time::Instant::now() + Duration::from_secs(2));
+        let late_ms = match self.warm_late_ms.load(Ordering::SeqCst) {
+            0 => 2000,
+            ms => ms,
+        };
+        let late = take_one(&self.warm_late)
+            .then(|| tokio::time::Instant::now() + Duration::from_millis(late_ms));
         tokio::spawn(async move {
             while let Some(answer) = server.next().await {
                 let warm = matches!(
@@ -637,6 +643,7 @@ impl Staged {
             refusing: Arc::default(),
             tampering: Arc::default(),
             warm_late: Arc::default(),
+            warm_late_ms: Arc::default(),
         };
         {
             let (between, at, stop) = (
@@ -2024,6 +2031,70 @@ async fn a_hibernation_asked_for_while_two_layers_behind_waits_to_hear_what_its_
     .await;
     assert!(ready.is_ok(), "both copies are ready");
     staged.wake_and_compare("mch-told-late").await;
+    staged.down().await;
+}
+
+/// A storage server that does not say what it writes the machine's disk to
+/// in time, after the worker started again: the hibernation is refused before
+/// anything is held, the machine runs on untouched, and once the storage
+/// server says it, the hibernation goes through with every layer whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hibernation_whose_storage_server_says_too_late_what_it_writes_holds_nothing_until_it_does()
+ {
+    let mut staged = Staged::up(38).await;
+    staged.machine("mch-unsaid", SMALL).await;
+    staged.stop_worker().await;
+    for copy in ["dsk-unsaid-1", "dsk-unsaid-2"] {
+        staged
+            .propose(cluster::change::Change::CopyDisk(cluster::CopyDisk {
+                id: copy.into(),
+                made: None,
+                disk: "dsk-mch-unsaid".into(),
+                described: None,
+                live: format!("{copy}-live"),
+                source_live: format!("{copy}-source-live"),
+            }))
+            .await;
+    }
+    staged.hibernate("mch-unsaid").await;
+    let late = crate::work::TOLD_WARM + Duration::from_secs(4);
+    staged
+        .between
+        .warm_late_ms
+        .store(u64::try_from(late.as_millis()).unwrap(), Ordering::SeqCst);
+    staged.between.warm_late.store(1, Ordering::SeqCst);
+    staged.start_worker();
+    let started = Instant::now();
+    let mut seen = BTreeSet::new();
+    while started.elapsed() < late - Duration::from_secs(1) {
+        for (_, vmm) in staged.processes.running.lock().unwrap().values() {
+            if let Some((_, phase)) = vmm.0.lock().unwrap().holding.as_ref() {
+                seen.insert(*phase);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        seen,
+        BTreeSet::from([i32::from(machine::Phase::Running)]),
+        "the machine runs on, never held, while its storage server has not said what it writes"
+    );
+    staged
+        .until_phase("mch-unsaid", model::Phase::Hibernated)
+        .await;
+    let ready = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let (_, agreed) = staged.control.repository().agreed();
+            let disk = |id: &str| agreed.disks.iter().any(|disk| disk.id == id && disk.ready);
+            if disk("dsk-unsaid-1") && disk("dsk-unsaid-2") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(ready.is_ok(), "both copies are ready");
+    staged.wake_and_compare("mch-unsaid").await;
     staged.down().await;
 }
 
