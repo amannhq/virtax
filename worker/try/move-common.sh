@@ -71,6 +71,8 @@ make_machine() {
     disk=$(json disk copy --name "$name-disk" "$base" | jq -r '.id // empty')
     [ -n "$disk" ] || { failed "$name: no copy of the image disk"; return 1; }
     echo "disk $disk" >>"$state/made"
+    echo "$disk" >"$state/$name.disk"
+    printf '%s\n' "$@" >"$state/$name.env"
     "$vx" disk wait "$disk" >/dev/null || { failed "$name: its disk is not ready"; return 1; }
     for pair in "$@"; do envs+=(--env "$pair"); done
     made=$(json machine create --name "$name" --on "$on" --memory "$memory" --net "eth0=$network" "${envs[@]}" \

@@ -108,7 +108,20 @@ def disk_reader():
             return len(head) == UNIT.size and UNIT.unpack(head)[1] == SEED + 1
         except OSError:
             return False
-    if not os.path.exists(path) or os.path.getsize(path) != blocks * PAGE or not ours():
+    # EXPECT_DISK=1 (a machine booted from a copy of a pattern disk): the file must be there, whole and ours; it is
+    # never written again, so a copy that lost it, or its head, says DIFFERS and reads nothing.
+    if os.environ.get("EXPECT_DISK", "") == "1":
+        size = os.path.getsize(path) if os.path.exists(path) else -1
+        if size != blocks * PAGE or not ours():
+            with open(path, "rb") if size >= 0 else open(os.devnull, "rb") as f:
+                head = bytearray(f.read(PAGE).ljust(PAGE, b"\0"))
+            with LOCK:
+                REPORTS[0] += 1
+            kmsg(3, "DIFFERS disk who=%s file %s %s, wanted %d bytes of seed %d: %s" % (
+                WHO, path, "is missing" if size < 0 else "has %d bytes" % size, blocks * PAGE, SEED + 1,
+                "nothing" if size < 0 else "first block " + describe(head)))
+            return
+    elif not os.path.exists(path) or os.path.getsize(path) != blocks * PAGE or not ours():
         with open(path, "wb") as f:
             for b in range(blocks):
                 f.write(record(b, b, 2, SEED + 1))
@@ -213,7 +226,10 @@ if NET:
     threads.append(threading.Thread(target=net_receiver, daemon=True))
 for t in threads:
     t.start()
-kmsg(5, "started who=%s seed=%d cpu_pages=%d disk=%s net=%s" % (WHO, SEED, CPU_PAGES, DISK, NET))
+# Random at each start and held only in memory (this process and the kernel's log): a machine carried on keeps it,
+# one booted afresh has another.
+TOKEN = os.urandom(8).hex()
+kmsg(5, "started who=%s seed=%d cpu_pages=%d disk=%s net=%s token=%s" % (WHO, SEED, CPU_PAGES, DISK, NET, TOKEN))
 while True:
     time.sleep(5)
-    kmsg(6, "alive who=%s %s reports=%d" % (WHO, " ".join("%s=%s" % kv for kv in sorted(STATS.items())), REPORTS[0]))
+    kmsg(6, "alive who=%s %s reports=%d token=%s" % (WHO, " ".join("%s=%s" % kv for kv in sorted(STATS.items())), REPORTS[0], TOKEN))

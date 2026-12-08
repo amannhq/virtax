@@ -2971,7 +2971,16 @@ cross_build_gate() {
         return 0
     fi
     say "--- the cross-build gate: $rolled on ${sha:0:12}, $other on release/before's ${before:0:12}"
-    if (cd "$gate" && VX="$gate/vx" XBUILD_POINTS="${through_points:+ok}" XBUILD_RESTARTS="${XBUILD_RESTARTS:-both}" worker/try/move-cross-build "$sha" "$rolled" "$other"); then
+    # What release/before's build has, from its source: c70a2a5c (it asks a machine back after sending again twice)
+    # and #954 (it tells the cluster the machine's regions again before it sends again); unset when not known here.
+    local asks_back="" retells=""
+    if git -C "$src" cat-file -e "$before^{commit}" 2>/dev/null; then
+        git -C "$src" merge-base --is-ancestor c70a2a5c "$before" 2>/dev/null && asks_back=yes || asks_back=no
+        git -C "$src" grep -q "its regions are not told to the cluster again" "$before" -- worker/bin/src/work/switch.rs && retells=yes || retells=no
+    fi
+    say "release/before's ${before:0:12}: asks a machine back (c70a2a5c): ${asks_back:-not known}; tells its regions again (#954): ${retells:-not known}"
+    if (cd "$gate" && VX="$gate/vx" XBUILD_POINTS="${through_points:+ok}" XBUILD_RESTARTS="${XBUILD_RESTARTS:-both}" \
+        XBUILD_BEFORE_ASKS_BACK="$asks_back" XBUILD_BEFORE_RETELLS="$retells" worker/try/move-cross-build "$sha" "$rolled" "$other"); then
         code=0
     else
         code=$?
