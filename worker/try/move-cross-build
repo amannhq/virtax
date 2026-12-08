@@ -64,6 +64,11 @@
 # exactly one worker (vx, both workers' held.json and the host modules' regions), or one still named in a worker's
 # arriving.json or left-over.json; a kill that does not pass as above; and once everything is removed, anything of
 # its machines left on either worker. A failure keeps and pauses what it made and lists it in its last line.
+# XBUILD_SAME_BUILD=1 makes it a same-build run, for a cluster where every node runs SHA (after a raise of the rules):
+# both workers must run SHA, release/before is not read, nothing is compared between two builds, both workers are
+# taken to ask a machine back and retell its regions as SHA does, and it says so in its first lines and above its
+# summary; the rounds, the kills (and the beside rule), the copies and the verdict's words are those of the gate.
+#
 # REFUSED (exit 2): the workers do not run the two builds, release/before names no build, a machine it does not know
 # is on either worker, or XBUILD_COMPARE lacks POOLREAD or a worker's host id; or, once everything else has run and
 # passed, a worker's kills were skipped because a machine labelled virtax.beside=yes runs there, a kill was not
@@ -101,7 +106,8 @@ prefix=xbuild
 state=$(mktemp -d /tmp/xbuild.XXXXXX)
 network=""
 base=""
-before_sha=$(head -n 1 "$here/../../release/before" 2>/dev/null | tr -d '[:space:]')
+before_sha=
+[ "${XBUILD_SAME_BUILD:-}" = 1 ] || before_sha=$(head -n 1 "$here/../../release/before" 2>/dev/null | tr -d '[:space:]')
 . "$here/move-common.sh"
 stopped_worker=""
 trap 'release_stopped; cleanup' EXIT
@@ -921,25 +927,52 @@ compare_pool() {
     fi
 }
 
+# The builds the two workers run, checked before anything is made. A cross-build run (XBUILD_SAME_BUILD unset): ROLLED
+# runs SHA and the other release/before's build. A same-build run (XBUILD_SAME_BUILD=1, as after a raise of the rules,
+# once every node runs SHA): both run SHA; it says so first, reads no release/before and compares nothing between two
+# builds, and takes both workers to have what SHA has (they ask a machine back and retell its regions), so its kills
+# toward either worker expect what they expect toward SHA's.
+builds_checked() {
+    case "${XBUILD_SAME_BUILD:-}" in
+    "")
+        [ -n "$before_sha" ] || refuse "release/before names no build"
+        [ "$before_sha" != "$sha" ] || refuse "release/before names $sha itself: there is no build before to move against"
+        runs_rolled=$(runs_build "$rolled")
+        runs_before=$(runs_build "$before_worker")
+        [ "$runs_rolled" = "$sha" ] || refuse "$rolled runs ${runs_rolled:-a build staged nowhere}, not $sha"
+        [ "$runs_before" = "$before_sha" ] || refuse "$before_worker runs ${runs_before:-a build staged nowhere}, not release/before's $before_sha"
+        ;;
+    1)
+        say "A SAME-BUILD RUN (XBUILD_SAME_BUILD=1), not a cross-build gate: both workers must run ${sha:0:12}; release/before is not read and nothing is compared between two builds; XBUILD_BEFORE_ASKS_BACK and XBUILD_BEFORE_RETELLS are not used: both workers run ${sha:0:12}, which asks a machine back and retells its regions"
+        before_sha=$sha
+        XBUILD_BEFORE_ASKS_BACK=yes
+        XBUILD_BEFORE_RETELLS=yes
+        runs_rolled=$(runs_build "$rolled")
+        runs_before=$(runs_build "$before_worker")
+        [ "$runs_rolled" = "$sha" ] || refuse "$rolled runs ${runs_rolled:-a build staged nowhere}, not $sha (a same-build run)"
+        [ "$runs_before" = "$sha" ] || refuse "$before_worker runs ${runs_before:-a build staged nowhere}, not $sha (a same-build run)"
+        ;;
+    *) refuse "XBUILD_SAME_BUILD is 1 or unset, not ${XBUILD_SAME_BUILD}" ;;
+    esac
+}
+
 # ---- the gate ----
 case "${XBUILD_RESTARTS:-both}" in
 both | rolled) ;;
 *) refuse "XBUILD_RESTARTS is both or rolled, not ${XBUILD_RESTARTS}" ;;
 esac
 compare_ready
-[ -n "$before_sha" ] || refuse "release/before names no build"
-[ "$before_sha" != "$sha" ] || refuse "release/before names $sha itself: there is no build before to move against"
-runs_rolled=$(runs_build "$rolled")
-runs_before=$(runs_build "$before_worker")
-[ "$runs_rolled" = "$sha" ] || refuse "$rolled runs ${runs_rolled:-a build staged nowhere}, not $sha"
-[ "$runs_before" = "$before_sha" ] || refuse "$before_worker runs ${runs_before:-a build staged nowhere}, not release/before's $before_sha"
+builds_checked
 for worker in "$a" "$b"; do
     # This runs no command on the worker (on_worker's script is its standard input, here empty; "true" is only an
     # argument): it proves ssh and sudo -n alone. Never copy it to run something: give the command as the script.
     on_worker "$worker" true </dev/null >/dev/null 2>&1 || refuse "no ssh with sudo -n to $worker (JUDGE_SSH)"
     known_only "$worker"
 done
-say "the cross-build gate: $before_worker runs release/before's ${before_sha:0:12}, $rolled runs ${sha:0:12}; notes in $state"
+case "${XBUILD_SAME_BUILD:-}" in
+1) say "the gate, a same-build run: $before_worker and $rolled both run ${sha:0:12}; notes in $state" ;;
+*) say "the cross-build gate: $before_worker runs release/before's ${before_sha:0:12}, $rolled runs ${sha:0:12}; notes in $state" ;;
+esac
 
 network=$(json network create --name "$prefix-net" | jq -r '.id // empty')
 [ -n "$network" ] || refuse "the network $prefix-net is not made"
@@ -988,7 +1021,10 @@ if [ ! -s "$state/failures" ]; then
         [ -s "$state/failures" ] || restart_during "${names[1]}" "$rolled" "$order"
     done
     if [ "${XBUILD_RESTARTS:-both}" = rolled ]; then
-        say "kills toward $before_worker: skipped (XBUILD_RESTARTS=rolled): release/before's ${before_sha:0:12} lacks the fix that keeps a machine on its way to a restarted worker"
+        case "${XBUILD_SAME_BUILD:-}" in
+        1) say "kills toward $before_worker: skipped (XBUILD_RESTARTS=rolled)" ;;
+        *) say "kills toward $before_worker: skipped (XBUILD_RESTARTS=rolled): release/before's ${before_sha:0:12} lacks the fix that keeps a machine on its way to a restarted worker" ;;
+        esac
         echo "${names[3]} kills toward $before_worker: skipped, XBUILD_RESTARTS=rolled" >>"$state/restarts"
     elif [ "${XBUILD_BEFORE_RETELLS:-}" = no ]; then
         say "kills toward $before_worker: skipped: release/before's ${before_sha:0:12} lacks #954, so a machine on its way to it would be started from its disks after a restart"
@@ -1003,6 +1039,7 @@ fi
 [ -s "$state/failures" ] || copies_after_kills
 
 echo
+[ "${XBUILD_SAME_BUILD:-}" = 1 ] && echo "a same-build run: both workers ran ${sha:0:12}; release/before was not read and nothing was compared between two builds"
 summary
 echo "refused by version: $([ -f "$state/refused-by-version" ] && wc -l <"$state/refused-by-version" || echo 0)"
 [ -s "$state/restarts" ] && cat "$state/restarts"
