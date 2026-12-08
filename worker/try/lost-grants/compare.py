@@ -1,17 +1,23 @@
 # Compares the segment headers the pool holds (virtax-poolread headers, run on a worker) with control's record
 # (copies of a control node's state.sqlite, opened read-only), both ways, and prints one JSON object a line:
-# - every place whose header names a layer control still knows while control does not hold that place for it: the
-#   places a storage server wrote that control has as free, or holds for another layer ("flag"; "suspect" for a log
-#   segment of a live layer inside the ordinals control holds for it, with "held_places_of" for its layer);
-# - every place control holds or has sealed for a layer whose header is absent or not of that layer: a place given
-#   to a layer and never written for it (a grant whose answer was lost), or sealed with another layer's old header
-#   ("flag"). Judged only against STATE_BEFORE, a copy taken before the headers were read: a place held for the same
-#   layer in both copies was granted before the read, and its header is written as it is granted. Without
-#   STATE_BEFORE such places are "suspect".
+# - every place whose header names a layer something in control's record refers to (a volume's chain, an image, a
+#   machine's region, a point, a point taken or carried) while control does not hold that place for it: the places a
+#   storage server wrote that control has as free, or holds for another layer ("flag"; "suspect" for a log segment
+#   of a live layer inside the ordinals control holds for it, with "held_places_of" for its layer). A header of a
+#   layer nothing refers to any more is counted: what is left of it waits to be collected, and no reader reaches it;
+# - every place control holds or has sealed for a layer whose header is absent or not that layer's at that place:
+#   held, or sealed with no header at all, it is a place given to the layer and never written for it, as a grant
+#   whose answer was lost, or a give-back the cluster never had: room the pool lost, which no reader is harmed by
+#   ("leak"); sealed with another layer's header or another place's, a reader of the layer meets that header and
+#   refuses the layer as given twice ("flag"). Judged only against STATE_BEFORE, a copy taken before the headers were
+#   read: a place held for the same layer in both copies was granted before the read, and its header is written as
+#   it is granted. Without STATE_BEFORE such places are "suspect".
 # The applied index of STATE comes first and the counts last. Nothing is written anywhere but standard output.
-# Field numbers are cluster/proto/virtax/cluster/{cluster,storage}.proto's: State.volumes 15, segments 16,
-# layers 17; Volume.chain 3, ChainLayer.layer 1; Segment on 1, at 2, free 3, held 4 (by 1, layer 2), sealed 5
-# (layer 1); StoredLayer.layer 1; StoredLayerName disk 1, memory 2, state 3.
+# Field numbers are cluster/proto/virtax/cluster/{cluster,storage}.proto's and machine/proto's model.proto: State
+# points 5, volumes 15, segments 16, layers 17, taken 18, regions 19, images 22, carried 31 (a map: value 2);
+# Volume.chain 3, ChainLayer.layer 1, ChainLayer.is 2; Segment on 1, at 2, free 3, held 4 (by 1, layer 2), sealed 5
+# (layer 1); StoredLayer.layer 1; StoredLayerName disk 1, memory 2, state 3; Point.id 1; PointTaken.point 1,
+# PointTaken.taken 2; Taken.memory 2; MemoryRegion.layers 3; MachineRegion.layers 4; ImageLayer.layer 3.
 # usage: python3 compare.py STATE_SQLITE HEADERS_TSV [STATE_BEFORE_SQLITE]
 import json
 import sqlite3
@@ -92,14 +98,12 @@ def load(path):
     applied, state = connection.execute("SELECT applied, state FROM kept").fetchone()
     connection.close()
     places = {}
-    known = set()
+    referenced = set()
     live = set()
     for number, value in fields(state):
         if number == 16:
             record = segment(value)
             places[(record["on"], record["at"])] = record
-            if record["layer"]:
-                known.add(record["layer"])
         elif number == 15:
             for n, v in fields(value):
                 if n == 3:
@@ -110,19 +114,39 @@ def load(path):
                         elif m == 2:
                             is_live = w
                     if name:
-                        known.add(("disk", name))
+                        referenced.add(("disk", name))
                         if is_live == 1:
                             live.add(("disk", name))
-        elif number == 17:
+        elif number == 22:
+            for n, v in fields(value):
+                if n == 3:
+                    referenced.add(("disk", v.decode()))
+        elif number == 19:
+            for n, v in fields(value):
+                if n == 4:
+                    referenced.add(("memory", v.decode()))
+        elif number == 18:
             for n, v in fields(value):
                 if n == 1:
-                    name = layer_name(v)
-                    if name:
-                        known.add(name)
-    return (json.loads(applied) or {}).get("index"), places, known, live
+                    referenced.add(("state", v.decode()))
+                elif n == 2:
+                    for m, w in fields(v):
+                        if m == 2:
+                            for k, x in fields(w):
+                                if k == 3:
+                                    referenced.add(("memory", x.decode()))
+        elif number == 5:
+            for n, v in fields(value):
+                if n == 1:
+                    referenced.add(("state", v.decode()))
+        elif number == 31:
+            for n, v in fields(value):
+                if n == 2:
+                    referenced.add(("state", v.decode()))
+    return (json.loads(applied) or {}).get("index"), places, referenced, live
 
 
-applied, places, known, live = load(sys.argv[1])
+applied, places, referenced, live = load(sys.argv[1])
 before = load(sys.argv[3])[1] if len(sys.argv) > 3 else None
 print(json.dumps({"applied": applied}))
 
@@ -158,8 +182,8 @@ for h in headers:
     if h["place"] != h["at"]:
         counts["header of another place"] += 1
         continue
-    if h["layer"] not in known:
-        counts["layer control no longer knows"] += 1
+    if h["layer"] not in referenced:
+        counts["header of a layer nothing refers to"] += 1
         continue
     same = [o for o in held_by_layer[h["layer"]] if o["kind"] == h["kind"] and o["ordinal"] == h["ordinal"]]
     if same:
@@ -214,8 +238,15 @@ for (on, at), record in sorted(places.items()):
     else:
         why = (f"control has this place {record['use']} for the layer, and the pool's header there is of another "
                f"layer, {h['layer'][0]} {h['layer'][1]} ({h['kind']} {h['ordinal']}, by {h['node']})")
-    counts["UNWRITTEN"] += 1
-    print(json.dumps({"flag" if before is not None else "suspect": why, "pool": on, "at": at,
-                      "layer": record["layer"][1], "kind": record["layer"][0], "control": record["use"],
-                      "by": record["by"]}, sort_keys=True))
+    refused = record["use"] == "sealed" and h is not None
+    if before is None:
+        kind = "suspect"
+    elif refused:
+        kind = "flag"
+        why += ": a reader of the layer refuses it as given twice"
+    else:
+        kind = "leak"
+    counts["FLAGGED" if kind == "flag" else "LEAKED" if kind == "leak" else "UNWRITTEN"] += 1
+    print(json.dumps({kind: why, "pool": on, "at": at, "layer": record["layer"][1], "kind": record["layer"][0],
+                      "control": record["use"], "by": record["by"]}, sort_keys=True))
 print(json.dumps({"headers": len(headers), **counts}, sort_keys=True))

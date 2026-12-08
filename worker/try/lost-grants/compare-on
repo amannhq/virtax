@@ -47,15 +47,21 @@ fi
 [ -x "$poolread" ] || { say "REFUSED: no virtax-poolread at $poolread"; exit 2; }
 say "virtax-poolread $(sha256sum "$poolread" | cut -c1-16); kept on $control in $kept"
 
-# The machines' vmms on READER, by their process name (/proc/PID/comm), not by a pattern over command lines.
-vmms=$(on "$reader" 'n=0; for f in '"${PROC_ROOT:-/proc}"'/[0-9]*/comm; do [ "$(cat "$f" 2>/dev/null)" = virtax-vmm ] && n=$((n + 1)); done; echo $n')
-if [ "${vmms:-1}" != 0 ] && [ "${COMPARE_BESIDE_MACHINES:-}" != 1 ]; then
-    say "REFUSED: $reader runs ${vmms:-an unknown number of} virtax-vmm processes: read from a worker that runs no machine, or set COMPARE_BESIDE_MACHINES=1"
+# The machines' vmms on READER, by their process name (/proc/PID/comm), not by a pattern over command lines, as
+# root, so that a /proc mounted with hidepid hides none of them; not counted at all when /proc/1/comm cannot be read.
+vmms=$(on "$reader" "sudo -n bash -c 'root=${PROC_ROOT:-/proc}; [ -r \$root/1/comm ] || exit 3; n=0; for f in \$root/[0-9]*/comm; do [ \"\$(cat \$f 2>/dev/null)\" = virtax-vmm ] && n=\$((n + 1)); done; echo \$n'" || true)
+if ! [[ "$vmms" =~ ^[0-9]+$ ]]; then
+    say "REFUSED: the virtax-vmm processes on $reader could not be counted as root (sudo -n, and /proc/1/comm readable)"
+    exit 2
+fi
+if [ "$vmms" != 0 ] && [ "${COMPARE_BESIDE_MACHINES:-}" != 1 ]; then
+    say "REFUSED: $reader runs $vmms virtax-vmm processes: read from a worker that runs no machine, or set COMPARE_BESIDE_MACHINES=1"
     exit 2
 fi
 
-# Room on CONTROL for both copies of the state and the headers, five times over, on KEEP's filesystem.
-room=$(on "$control" "mkdir -p '$keep' && size=\$(stat -c %s '$state' 2>/dev/null || sudo -n stat -c %s '$state') && free=\$(df -B1 --output=avail '$keep' | tail -1 | tr -d ' ') && echo \$size \$free")
+# Room on CONTROL for both copies of the state (with what its write-ahead log still holds, which a copy carries)
+# and the headers, five times over, on KEEP's filesystem.
+room=$(on "$control" "mkdir -p '$keep' && size=0 && for f in '$state' '$state-wal'; do [ -e \$f ] || sudo -n test -e \$f || continue; n=\$(stat -c %s \$f 2>/dev/null || sudo -n stat -c %s \$f) && size=\$((size + n)); done && [ -e '$state' -o \$size -gt 0 ] && free=\$(df -B1 --output=avail '$keep' | tail -1 | tr -d ' ') && echo \$size \$free")
 read -r size free <<<"$room"
 need=$((5 * (2 * ${size:-0} + (64 << 20))))
 if [ -z "${size:-}" ] || [ -z "${free:-}" ] || [ "$free" -lt "$need" ]; then

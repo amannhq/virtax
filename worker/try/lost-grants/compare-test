@@ -98,6 +98,13 @@ with tempfile.TemporaryDirectory() as directory:
         place(2 * SEG, "sealed", ("memory", "mch_a.1")),   # sealed with another layer's old header
         place(4 * SEG, "free"),                            # written while control has it free
         place(5 * SEG, "held", live),                      # a copy of another place's header
+        place(6 * SEG, "sealed", live),                    # sealed and never written: no header
+        place(7 * SEG, "free"),                            # a header of a layer nothing refers to any more
+        place(8 * SEG, "sealed", live),                    # sealed with a copy of another place's header
+        place(9 * SEG, "free"),                            # written for a layer a machine's region refers to
+        field(19, field(1, "mch_ref") + field(4, "mch_ref.1")),
+        place(10 * SEG, "free"),                           # written for a point's state a taken point names
+        field(18, field(1, "pnt_taken") + field(2, field(2, field(3, "mch_taken.1")))),
     ]
     state(before, common, 10)
     state(after, common + [place(3 * SEG, "held", live)], 12)  # granted after the headers were read
@@ -108,30 +115,46 @@ with tempfile.TemporaryDirectory() as directory:
         (3 * SEG, None),
         (4 * SEG, ("log", 9, 4 * SEG, "lyr-live")),
         (5 * SEG, ("log", 1, 0 * SEG, "lyr-live")),
+        (6 * SEG, None),
+        (7 * SEG, ("memory", 0, 7 * SEG, "mch_gone.1")),
+        (8 * SEG, ("log", 2, 0 * SEG, "lyr-live")),
+        (9 * SEG, ("memory", 0, 9 * SEG, "mch_ref.1")),
+        (10 * SEG, ("state", 0, 10 * SEG, "pnt_taken")),
     ])
 
     both = run(after, tsv, before)
     flags = [line for line in both if "flag" in line]
+    leaks = [line for line in both if "leak" in line]
     at = lambda lines, where: [line for line in lines if line.get("at") == where]
     case("the applied index of the newer copy comes first", both[0] == {"applied": 12})
-    case("the counts come last", "headers" in both[-1] and both[-1]["headers"] == 4)
-    case("a place written for its layer is not flagged", not at(flags, 0 * SEG))
-    case("a held place with no header is flagged",
-         len(at(flags, 1 * SEG)) == 1 and "no segment header" in at(flags, 1 * SEG)[0]["flag"])
+    case("the counts come last", "headers" in both[-1] and both[-1]["headers"] == 8)
+    case("a place written for its layer is neither flagged nor a leak", not at(flags + leaks, 0 * SEG))
+    case("a held place with no header is a leak, not a flag",
+         not at(flags, 1 * SEG) and len(at(leaks, 1 * SEG)) == 1
+         and "no segment header" in at(leaks, 1 * SEG)[0]["leak"])
     case("a sealed place with another layer's header is flagged, naming that layer",
          len(at(flags, 2 * SEG)) == 1 and "lyr-other" in at(flags, 2 * SEG)[0]["flag"]
-         and at(flags, 2 * SEG)[0]["control"] == "sealed")
+         and at(flags, 2 * SEG)[0]["control"] == "sealed" and "given twice" in at(flags, 2 * SEG)[0]["flag"])
     case("a place granted after the headers were read is not judged",
          not at(both, 3 * SEG) and both[-1].get("held place granted since the headers were read") == 1)
     case("a header written where control has the place free is still flagged",
          len(at(flags, 4 * SEG)) == 1 and "past every log segment" in at(flags, 4 * SEG)[0]["flag"])
-    case("a held place carrying a copy of another place's header is flagged",
-         len(at(flags, 5 * SEG)) == 1 and "copy of the one at 0" in at(flags, 5 * SEG)[0]["flag"])
-    case("the places never written are counted", both[-1].get("UNWRITTEN") == 3)
+    case("a held place carrying a copy of another place's header is a leak",
+         not at(flags, 5 * SEG) and len(at(leaks, 5 * SEG)) == 1 and "copy of the one at 0" in at(leaks, 5 * SEG)[0]["leak"])
+    case("a sealed place with no header is a leak", not at(flags, 6 * SEG) and len(at(leaks, 6 * SEG)) == 1)
+    case("a header of a layer nothing refers to is counted, not flagged",
+         not at(both, 7 * SEG) and both[-1].get("header of a layer nothing refers to") == 2)  # and lyr-other's
+    case("a sealed place with a copy of another place's header is flagged",
+         len(at(flags, 8 * SEG)) == 1 and "copy of the one at 0" in at(flags, 8 * SEG)[0]["flag"])
+    case("a header of a layer a machine's region refers to, where control has the place free, is flagged",
+         len(at(flags, 9 * SEG)) == 1)
+    case("so is one of a point's state a taken point names", len(at(flags, 10 * SEG)) == 1)
+    case("the leaks and the flags are counted",
+         both[-1].get("LEAKED") == 3 and both[-1].get("FLAGGED") == 5)
 
     alone = run(after, tsv)
     case("without the copy before, a held place with no header is only suspect",
-         not [line for line in at(alone, 1 * SEG) if "flag" in line]
+         not [line for line in at(alone, 1 * SEG) if "flag" in line or "leak" in line]
          and [line for line in at(alone, 1 * SEG) if "suspect" in line])
     case("without the copy before, a place granted after the read is suspect too",
          [line for line in at(alone, 3 * SEG) if "suspect" in line])
