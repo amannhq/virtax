@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use crate::Target;
 use crate::error::{Fault, Step};
 use crate::pdu::{
-    self, ANY_CONTROLLER, Cns, ControllerIdentity, IDENTIFY_DATA, NamespaceIdentity, Property, Sqe,
+    self, ANA_DESCRIPTOR, ANA_HEADER, ANY_CONTROLLER, AnaLog, Cns, ControllerIdentity,
+    IDENTIFY_DATA, NamespaceIdentity, Property, Sqe,
 };
 use crate::wire::Wire;
 
@@ -154,6 +155,28 @@ impl Controller {
 
     pub fn find(&mut self, nguid: &[u8; 16]) -> Result<Option<NamespaceIdentity>, Fault> {
         Ok(self.namespaces()?.into_iter().find(|n| n.nguid == *nguid))
+    }
+
+    /// The asymmetric access log's change count and how many groups it
+    /// describes, from its header alone.
+    pub fn ana_change(&mut self) -> Result<(u64, usize), Fault> {
+        let mut b = vec![0u8; ANA_HEADER];
+        self.wire.command(
+            Step::AnaLog,
+            Sqe::ana_log(ANA_HEADER, true),
+            &[],
+            Some(&mut b),
+        )?;
+        Ok((AnaLog::change_of(&b), AnaLog::described(&b)))
+    }
+
+    /// The asymmetric access log's groups and their states, without their
+    /// namespaces.
+    pub fn ana_groups(&mut self, described: usize) -> Result<AnaLog, Fault> {
+        let mut b = vec![0u8; ANA_HEADER + described.clamp(1, 1024) * ANA_DESCRIPTOR];
+        self.wire
+            .command(Step::AnaLog, Sqe::ana_log(b.len(), true), &[], Some(&mut b))?;
+        Ok(AnaLog::parse_groups(&b))
     }
 
     pub fn keep_alive(&mut self) -> Result<(), Fault> {

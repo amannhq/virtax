@@ -221,6 +221,7 @@ pub(crate) enum Opcode {
     Read,
     WriteZeroes,
     Identify,
+    GetLogPage,
     SetFeatures,
     KeepAlive,
     Fabrics,
@@ -232,6 +233,7 @@ impl Opcode {
             Self::Flush => 0x00,
             Self::Write => 0x01,
             Self::Read => 0x02,
+            Self::GetLogPage => 0x02,
             Self::Identify => 0x06,
             Self::WriteZeroes => 0x08,
             Self::SetFeatures => 0x09,
@@ -288,6 +290,11 @@ impl Cns {
 }
 
 const FEATURE_QUEUES: u32 = 0x07;
+const LOG_ANA: u32 = 0x0c;
+const LOG_ANA_GROUPS_ONLY: u32 = 1 << 8;
+const EVERY_NAMESPACE: u32 = 0xffff_ffff;
+pub(crate) const ANA_HEADER: usize = 16;
+pub(crate) const ANA_DESCRIPTOR: usize = 32;
 const FABRICS_CONNECT: u8 = 0x01;
 const FABRICS_PROPERTY_SET: u8 = 0x00;
 const FABRICS_PROPERTY_GET: u8 = 0x04;
@@ -377,6 +384,17 @@ impl Sqe {
 
     pub fn keep_alive() -> Self {
         Self::new(Opcode::KeepAlive)
+    }
+
+    /// The asymmetric namespace access log, `len` bytes of it, its groups
+    /// alone (without their namespaces) when `groups_only`.
+    pub fn ana_log(len: usize, groups_only: bool) -> Self {
+        let dwords = u32::try_from(len / 4).unwrap_or(u32::MAX).max(1) - 1;
+        let rgo = if groups_only { LOG_ANA_GROUPS_ONLY } else { 0 };
+        Self::new(Opcode::GetLogPage)
+            .nsid(EVERY_NAMESPACE)
+            .dword(10, LOG_ANA | rgo | ((dwords & 0xffff) << 16))
+            .dword(11, dwords >> 16)
     }
 
     pub fn read(nsid: u32, lba: u64, blocks: u32) -> Self {
@@ -545,6 +563,20 @@ impl Status {
     pub const fn is_path_related(self) -> bool {
         self.kind() == Self::PATH_RELATED
     }
+
+    /// The state a refusal for the asymmetric access of its path says that
+    /// path is in, for the three path related codes that say so.
+    pub const fn ana(self) -> Option<AnaState> {
+        if !self.is_path_related() {
+            return None;
+        }
+        match self.code() {
+            0x01 => Some(AnaState::PersistentLoss),
+            0x02 => Some(AnaState::Inaccessible),
+            0x03 => Some(AnaState::Change),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Debug for Status {
@@ -586,10 +618,14 @@ pub struct ControllerIdentity {
     pub subsystem: String,
     pub ioccsz: u32,
     pub maxcmd: u16,
+    pub reports_ana: bool,
+    pub anatt: u8,
+    pub ana_groups: u32,
 }
 
 impl ControllerIdentity {
     const ONCS_WRITE_ZEROES: u16 = 1 << 3;
+    const CMIC_ANA: u8 = 1 << 3;
 
     pub fn parse(b: &[u8]) -> Self {
         Self {
@@ -606,6 +642,9 @@ impl ControllerIdentity {
             sgls: le32(b, 536),
             subsystem: text(&b[768..1024]),
             ioccsz: le32(b, 1792),
+            reports_ana: b[76] & Self::CMIC_ANA != 0,
+            anatt: b[342],
+            ana_groups: le32(b, 348),
         }
     }
 
@@ -624,6 +663,7 @@ pub struct NamespaceIdentity {
     pub nguid: [u8; 16],
     pub blocks: u64,
     pub block_shift: u8,
+    pub ana_group: u32,
 }
 
 impl NamespaceIdentity {
@@ -637,11 +677,82 @@ impl NamespaceIdentity {
             nguid,
             blocks: le64(b, 0),
             block_shift: b[at + 2],
+            ana_group: le32(b, 92),
         }
     }
 
     pub fn bytes(&self) -> u64 {
         self.blocks << self.block_shift
+    }
+}
+
+/// A state of asymmetric namespace access, as the log and the path related
+/// refusals give it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnaState {
+    Optimized,
+    NonOptimized,
+    Inaccessible,
+    PersistentLoss,
+    Change,
+}
+
+impl AnaState {
+    pub const fn from_code(code: u8) -> Self {
+        match code & 0xf {
+            0x1 => Self::Optimized,
+            0x2 => Self::NonOptimized,
+            0x4 => Self::PersistentLoss,
+            0xf => Self::Change,
+            _ => Self::Inaccessible,
+        }
+    }
+
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Optimized => 0x1,
+            Self::NonOptimized => 0x2,
+            Self::Inaccessible => 0x3,
+            Self::PersistentLoss => 0x4,
+            Self::Change => 0xf,
+        }
+    }
+}
+
+/// The asymmetric namespace access log, read with its groups alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AnaLog {
+    pub change: u64,
+    pub groups: Vec<(u32, AnaState)>,
+}
+
+impl AnaLog {
+    pub fn change_of(b: &[u8]) -> u64 {
+        le64(b, 0)
+    }
+
+    pub fn described(b: &[u8]) -> usize {
+        usize::from(le16(b, 8))
+    }
+
+    /// Reads a log asked for with its groups alone: as many groups as the
+    /// header names and `b` holds.
+    pub fn parse_groups(b: &[u8]) -> Self {
+        let groups = (0..Self::described(b))
+            .map(|i| ANA_HEADER + i * ANA_DESCRIPTOR)
+            .take_while(|at| at + ANA_DESCRIPTOR <= b.len())
+            .map(|at| (le32(b, at), AnaState::from_code(b[at + 16])))
+            .collect();
+        Self {
+            change: Self::change_of(b),
+            groups,
+        }
+    }
+
+    pub fn state_of(&self, group: u32) -> Option<AnaState> {
+        self.groups
+            .iter()
+            .find_map(|&(g, state)| (g == group).then_some(state))
     }
 }
 

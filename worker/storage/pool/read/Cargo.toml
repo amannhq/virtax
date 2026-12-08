@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Reads places of the shared NVMe over TCP pool into local files, and nothing else: Identify and Read are the only commands it sends to a namespace; it has no write path."
+description = "Reads places of the shared NVMe over TCP pool into local files, and nothing else: Identify, the asymmetric access log (Get Log Page) and Read are the only commands it sends; it has no write path."
 
 [[bin]]
 name = "virtax-poolread"

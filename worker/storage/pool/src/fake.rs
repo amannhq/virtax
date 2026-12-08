@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -6,9 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::command::lock;
-use crate::pdu::{self, COMMON_HEADER, Header, IC_LEN, PduKind};
+use crate::pdu::{self, AnaState, COMMON_HEADER, Header, IC_LEN, PduKind};
 
 pub(crate) const NGUID: [u8; 16] = [0x91; 16];
+/// The second namespace's, when there is one; its NSID is 2.
+pub(crate) const NGUID_2: [u8; 16] = [0x92; 16];
+const INVALID_NAMESPACE: u16 = 0x0b | (1 << 14);
 pub(crate) const SHIFT: u8 = 9;
 const H2C_LARGEST: u32 = 64 << 10;
 const C2H_PIECE: usize = 128 << 10;
@@ -26,6 +29,15 @@ pub(crate) struct Options {
     pub mdts: u8,
     pub zeroes: bool,
     pub largest: usize,
+    /// Reports asymmetric access with this transition time, in seconds.
+    pub ana: Option<u8>,
+    /// Sets do-not-retry on its refusals for a path's sake.
+    pub ana_dnr: bool,
+    /// Has a second namespace, NSID 2, as large as the first.
+    pub second: bool,
+    /// The largest transfer of the controllers on each path, where it is not
+    /// `mdts`.
+    pub mdts_of: Vec<u8>,
 }
 
 impl Default for Options {
@@ -35,13 +47,25 @@ impl Default for Options {
             mdts: 0,
             zeroes: true,
             largest: 1 << 20,
+            ana: None,
+            ana_dnr: false,
+            second: false,
+            mdts_of: Vec::new(),
         }
     }
 }
 
 pub(crate) struct State {
     options: Options,
-    disk: Mutex<Vec<u8>>,
+    disks: Mutex<Vec<Vec<u8>>>,
+    access: Mutex<HashMap<(usize, u32), AnaState>>,
+    detached: Mutex<HashSet<(usize, u32)>>,
+    change: AtomicU64,
+    pub log_reads: AtomicU64,
+    /// I/O commands taken (not refused), by path and NSID.
+    pub taken: Mutex<HashMap<(usize, u32), u64>>,
+    /// I/O commands refused for their path's sake.
+    pub refused: AtomicU64,
     commands: AtomicU64,
     troubles: Mutex<HashMap<u64, Trouble>>,
     pub largest_seen: AtomicUsize,
@@ -62,8 +86,15 @@ pub(crate) struct Fake {
 
 impl Fake {
     pub fn start(options: Options, paths: usize) -> io::Result<Self> {
+        let namespaces = if options.second { 2 } else { 1 };
         let state = Arc::new(State {
-            disk: Mutex::new(vec![0u8; options.size]),
+            disks: Mutex::new(vec![vec![0u8; options.size]; namespaces]),
+            access: Mutex::new(HashMap::new()),
+            detached: Mutex::new(HashSet::new()),
+            change: AtomicU64::new(0),
+            log_reads: AtomicU64::new(0),
+            taken: Mutex::new(HashMap::new()),
+            refused: AtomicU64::new(0),
             options,
             commands: AtomicU64::new(0),
             troubles: Mutex::new(HashMap::new()),
@@ -78,7 +109,7 @@ impl Fake {
             streams: Mutex::new(Vec::new()),
         });
         let mut addrs = Vec::new();
-        for _ in 0..paths {
+        for path in 0..paths {
             let listener = TcpListener::bind("127.0.0.1:0")?;
             addrs.push(listener.local_addr()?);
             let state = state.clone();
@@ -90,7 +121,7 @@ impl Fake {
                     }
                     let state = state.clone();
                     thread::spawn(move || {
-                        let _ = serve(&state, stream);
+                        let _ = serve(&state, path, stream);
                     });
                 }
             });
@@ -104,11 +135,29 @@ impl Fake {
     /// Makes the namespace this many bytes, as a target does when a volume is
     /// made larger, or smaller.
     pub fn resize(&self, size: usize) {
-        self.state
-            .disk
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .resize(size, 0);
+        lock(&self.state.disks)[0].resize(size, 0);
+    }
+
+    /// Says namespace `nsid` is in `state` through the controllers of `path`.
+    pub fn set_access(&self, path: usize, nsid: u32, state: AnaState) {
+        lock(&self.state.access).insert((path, nsid), state);
+        self.state.change.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Attaches namespace `nsid` to the controllers of `path`, or detaches it.
+    pub fn attach(&self, path: usize, nsid: u32, attached: bool) {
+        match attached {
+            true => lock(&self.state.detached).remove(&(path, nsid)),
+            false => lock(&self.state.detached).insert((path, nsid)),
+        };
+        self.state.change.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn taken(&self, path: usize, nsid: u32) -> u64 {
+        lock(&self.state.taken)
+            .get(&(path, nsid))
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn trouble(&self, nth: u64, trouble: Trouble) {
@@ -134,11 +183,76 @@ impl Fake {
     }
 
     pub fn disk(&self, at: usize, len: usize) -> Vec<u8> {
-        lock(&self.state.disk)[at..at + len].to_vec()
+        self.disk_of(1, at, len)
+    }
+
+    pub fn disk_of(&self, nsid: u32, at: usize, len: usize) -> Vec<u8> {
+        lock(&self.state.disks)[nsid as usize - 1][at..at + len].to_vec()
+    }
+}
+
+impl State {
+    fn state_of(&self, path: usize, nsid: u32) -> AnaState {
+        lock(&self.access)
+            .get(&(path, nsid))
+            .copied()
+            .unwrap_or(AnaState::Optimized)
+    }
+
+    fn attached(&self, path: usize, nsid: u32) -> bool {
+        let namespaces = lock(&self.disks).len() as u32;
+        (1..=namespaces).contains(&nsid) && !lock(&self.detached).contains(&(path, nsid))
+    }
+
+    fn attached_to(&self, path: usize) -> Vec<u32> {
+        let namespaces = lock(&self.disks).len() as u32;
+        (1..=namespaces)
+            .filter(|&nsid| self.attached(path, nsid))
+            .collect()
+    }
+
+    /// The asymmetric access log as `path`'s controllers give it, one group
+    /// per namespace, numbered as the namespace is.
+    fn ana_log(&self, path: usize, groups_only: bool, len: usize) -> Vec<u8> {
+        let attached = self.attached_to(path);
+        let mut b = Vec::new();
+        b.extend_from_slice(&self.change.load(Ordering::SeqCst).to_le_bytes());
+        b.extend_from_slice(&(attached.len() as u16).to_le_bytes());
+        b.resize(pdu::ANA_HEADER, 0);
+        for nsid in attached {
+            let mut d = vec![0u8; pdu::ANA_DESCRIPTOR];
+            d[0..4].copy_from_slice(&nsid.to_le_bytes());
+            d[4..8].copy_from_slice(&u32::from(!groups_only).to_le_bytes());
+            d[16] = self.state_of(path, nsid).code();
+            b.extend_from_slice(&d);
+            if !groups_only {
+                b.extend_from_slice(&nsid.to_le_bytes());
+            }
+        }
+        b.resize(len, 0);
+        b
+    }
+
+    /// The refusal a command on `nsid` through `path` gets for the path's
+    /// sake, if any.
+    fn refusal(&self, path: usize, nsid: u32) -> Option<u16> {
+        if !self.attached(path, nsid) {
+            return Some(INVALID_NAMESPACE);
+        }
+        self.options.ana?;
+        let code = match self.state_of(path, nsid) {
+            AnaState::Optimized | AnaState::NonOptimized => return None,
+            AnaState::PersistentLoss => 0x01,
+            AnaState::Inaccessible => 0x02,
+            AnaState::Change => 0x03,
+        };
+        let dnr = if self.options.ana_dnr { 1 << 14 } else { 0 };
+        Some((0x3 << 8) | code | dnr)
     }
 }
 
 struct Pending {
+    nsid: u32,
     at: usize,
     data: Vec<u8>,
     got: usize,
@@ -203,25 +317,50 @@ fn r2t(s: &mut TcpStream, cid: u16, len: usize) -> io::Result<()> {
     s.write_all(&b)
 }
 
-fn controller_identity(o: &Options) -> Vec<u8> {
+fn controller_identity(o: &Options, path: usize) -> Vec<u8> {
     let mut b = vec![0u8; pdu::IDENTIFY_DATA];
     b[24..34].copy_from_slice(b"virtaxfake");
-    b[77] = o.mdts;
+    b[77] = o.mdts_of.get(path).copied().unwrap_or(o.mdts);
+    if let Some(anatt) = o.ana {
+        let groups: u32 = if o.second { 2 } else { 1 };
+        b[76] |= 1 << 3;
+        b[342] = anatt;
+        b[343] = 0x1f;
+        b[344..348].copy_from_slice(&groups.to_le_bytes());
+        b[348..352].copy_from_slice(&groups.to_le_bytes());
+    }
     let oncs: u16 = if o.zeroes { 1 << 3 } else { 0 };
     b[520..522].copy_from_slice(&oncs.to_le_bytes());
     b[1792..1796].copy_from_slice(&(((4096 + 64) / 16) as u32).to_le_bytes());
     b
 }
 
-fn namespace_identity(size: usize) -> Vec<u8> {
+/// A namespace's identity through `path`: none where it is not attached, and,
+/// with asymmetric access, its group and no size where the path does not
+/// serve it.
+fn namespace_identity(state: &State, path: usize, nsid: u32) -> Vec<u8> {
     let mut b = vec![0u8; pdu::IDENTIFY_DATA];
-    b[0..8].copy_from_slice(&((size >> SHIFT) as u64).to_le_bytes());
-    b[104..120].copy_from_slice(&NGUID);
+    if !state.attached(path, nsid) {
+        return b;
+    }
+    let size = lock(&state.disks)[nsid as usize - 1].len();
+    let serves = matches!(
+        state.state_of(path, nsid),
+        AnaState::Optimized | AnaState::NonOptimized
+    );
+    if state.options.ana.is_none() || serves {
+        b[0..8].copy_from_slice(&((size >> SHIFT) as u64).to_le_bytes());
+    }
+    if state.options.ana.is_some() {
+        b[92..96].copy_from_slice(&nsid.to_le_bytes());
+    }
+    let nguid = if nsid == 1 { NGUID } else { NGUID_2 };
+    b[104..120].copy_from_slice(&nguid);
     b[128 + 2] = SHIFT;
     b
 }
 
-fn serve(state: &Arc<State>, mut s: TcpStream) -> io::Result<()> {
+fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
     s.set_nodelay(true)?;
     let mut ic = [0u8; IC_LEN];
     s.read_exact(&mut ic)?;
@@ -279,28 +418,38 @@ fn serve(state: &Arc<State>, mut s: TcpStream) -> io::Result<()> {
                     },
                     (0x06, true) => {
                         let data = match pdu::le32(sqe, 40) {
-                            0x01 => controller_identity(&state.options),
+                            0x01 => controller_identity(&state.options, path),
                             0x02 => {
                                 let mut l = vec![0u8; pdu::IDENTIFY_DATA];
-                                l[0..4].copy_from_slice(&1u32.to_le_bytes());
+                                for (i, nsid) in state.attached_to(path).into_iter().enumerate() {
+                                    l[i * 4..i * 4 + 4].copy_from_slice(&nsid.to_le_bytes());
+                                }
                                 l
                             }
-                            0x00 => namespace_identity(
-                                state
-                                    .disk
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .len(),
-                            ),
+                            0x00 => namespace_identity(state, path, pdu::le32(sqe, 4)),
                             _ => vec![0u8; pdu::IDENTIFY_DATA],
                         };
                         send_data(&mut s, cid, &data, false)?;
                         respond(&mut s, cid, 0, 0)?;
                     }
+                    (0x02, true) => {
+                        let cdw10 = pdu::le32(sqe, 40);
+                        let cdw11 = pdu::le32(sqe, 44);
+                        let dwords = ((cdw10 >> 16) | ((cdw11 & 0xffff) << 16)) as usize + 1;
+                        state.log_reads.fetch_add(1, Ordering::SeqCst);
+                        match (cdw10 & 0xff, state.options.ana) {
+                            (0x0c, Some(_)) => {
+                                let log = state.ana_log(path, cdw10 & (1 << 8) != 0, dwords * 4);
+                                send_data(&mut s, cid, &log, false)?;
+                                respond(&mut s, cid, 0, 0)?;
+                            }
+                            _ => respond(&mut s, cid, 0, 0x02 | (1 << 14))?,
+                        }
+                    }
                     (0x09, true) => respond(&mut s, cid, 0x0001_0001, 0)?,
                     (0x18, true) => respond(&mut s, cid, 0, 0)?,
                     (op, _) => {
-                        if !io_command(state, &mut s, &mut pending, op, sqe, inline)? {
+                        if !io_command(state, path, &mut s, &mut pending, op, sqe, inline)? {
                             return Ok(());
                         }
                     }
@@ -320,7 +469,8 @@ fn serve(state: &Arc<State>, mut s: TcpStream) -> io::Result<()> {
                     p.got == p.data.len()
                 };
                 if done && let Some(p) = pending.remove(&cid) {
-                    lock(&state.disk)[p.at..p.at + p.data.len()].copy_from_slice(&p.data);
+                    lock(&state.disks)[p.nsid as usize - 1][p.at..p.at + p.data.len()]
+                        .copy_from_slice(&p.data);
                     respond(&mut s, cid, 0, 0)?;
                 }
             }
@@ -329,8 +479,10 @@ fn serve(state: &Arc<State>, mut s: TcpStream) -> io::Result<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "a test target's one dispatch")]
 fn io_command(
     state: &Arc<State>,
+    path: usize,
     s: &mut TcpStream,
     pending: &mut HashMap<u16, Pending>,
     op: u8,
@@ -338,6 +490,7 @@ fn io_command(
     inline: &[u8],
 ) -> io::Result<bool> {
     let cid = pdu::le16(sqe, 2);
+    let nsid = pdu::le32(sqe, 4);
     let n = state.commands.fetch_add(1, Ordering::SeqCst) + 1;
     let lba = pdu::le64(sqe, 40) as usize;
     let blocks = (pdu::le32(sqe, 48) & 0xffff) as usize + 1;
@@ -368,9 +521,18 @@ fn io_command(
         }
         None => {}
     }
+    if let Some(status) = state.refusal(path, nsid) {
+        if status & 0x700 == 0x300 {
+            state.refused.fetch_add(1, Ordering::SeqCst);
+        }
+        respond(s, cid, 0, status)?;
+        return Ok(true);
+    }
+    *lock(&state.taken).entry((path, nsid)).or_default() += 1;
+    let disk = nsid as usize - 1;
     match op {
         0x02 => {
-            let data = lock(&state.disk)[at..at + len].to_vec();
+            let data = lock(&state.disks)[disk][at..at + len].to_vec();
             let success = n.is_multiple_of(2);
             send_data(s, cid, &data, success)?;
             if !success {
@@ -378,13 +540,14 @@ fn io_command(
             }
         }
         0x01 if inline.len() == len => {
-            lock(&state.disk)[at..at + len].copy_from_slice(inline);
+            lock(&state.disks)[disk][at..at + len].copy_from_slice(inline);
             respond(s, cid, 0, 0)?;
         }
         0x01 => {
             pending.insert(
                 cid,
                 Pending {
+                    nsid,
                     at,
                     data: vec![0u8; len],
                     got: 0,
@@ -394,7 +557,7 @@ fn io_command(
         }
         0x08 => {
             state.zeroes.fetch_add(1, Ordering::SeqCst);
-            lock(&state.disk)[at..at + len].fill(0);
+            lock(&state.disks)[disk][at..at + len].fill(0);
             respond(s, cid, 0, 0)?;
         }
         0x00 => {

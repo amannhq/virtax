@@ -1,0 +1,318 @@
+use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::{config, fake, pattern, until};
+use crate::fake::{Fake, NGUID, NGUID_2, Options, Trouble};
+use crate::pdu::AnaState::{Change, Inaccessible, NonOptimized, Optimized};
+use crate::{Access, Fault, PoolError, PoolVolume};
+
+const SEEN: Duration = Duration::from_secs(8);
+const PIECE: usize = 16 << 10;
+
+fn ana(anatt: u8) -> Options {
+    Options {
+        ana: Some(anatt),
+        ..Options::default()
+    }
+}
+
+fn connect(f: &Fake, connections: usize, timeout: Duration) -> PoolVolume {
+    PoolVolume::connect(&config(f.paths.clone(), connections, timeout)).expect("connects")
+}
+
+fn connect_to(f: &Fake, nguid: [u8; 16]) -> PoolVolume {
+    let mut c = config(f.paths.clone(), 2, Duration::from_secs(2));
+    c.nguid = nguid;
+    PoolVolume::connect(&c).expect("connects")
+}
+
+fn write_pieces(v: &PoolVolume, seed: u64, from: u64, count: u64) {
+    for i in from..from + count {
+        v.write(i * PIECE as u64, &pattern(seed + i, PIECE))
+            .expect("every write succeeds");
+    }
+}
+
+fn reads_back(v: &PoolVolume, seed: u64, count: u64) {
+    for i in 0..count {
+        let mut back = vec![0u8; PIECE];
+        v.read(i * PIECE as u64, &mut back).expect("reads");
+        assert!(back == pattern(seed + i, PIECE), "piece {i} reads back");
+    }
+}
+
+#[test]
+fn only_paths_that_serve_are_sent_to_and_non_optimized_ones_only_while_none_is_optimized() {
+    let f = fake(ana(5), 3);
+    f.set_access(0, 1, Inaccessible);
+    f.set_access(1, 1, NonOptimized);
+    let v = connect(&f, 3, Duration::from_secs(2));
+    assert_eq!(
+        v.size(),
+        16 << 20,
+        "the size is a serving path's, not the standby's zero"
+    );
+    write_pieces(&v, 1, 0, 64);
+    v.flush().expect("flushes");
+    reads_back(&v, 1, 64);
+    assert_eq!((f.taken(0, 1), f.taken(1, 1)), (0, 0));
+    assert!(f.taken(2, 1) > 0);
+
+    f.set_access(2, 1, Inaccessible);
+    let n = Cell::new(64);
+    assert!(until(SEEN, || {
+        write_pieces(&v, 1, n.get(), 4);
+        n.set(n.get() + 4);
+        f.taken(1, 1) > 0
+    }));
+    let before = (f.taken(0, 1), f.taken(2, 1));
+    write_pieces(&v, 1, n.get(), 64);
+    assert_eq!(
+        (f.taken(0, 1), f.taken(2, 1)),
+        before,
+        "nothing more to paths that do not serve"
+    );
+    assert_eq!(f.taken(0, 1), 0, "an inaccessible path is never sent I/O");
+}
+
+#[test]
+fn a_command_refused_for_its_path_is_sent_again_without_counting_a_try_whatever_dnr_says() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            ana_dnr: true,
+            ..Options::default()
+        },
+        1,
+    );
+    let v = connect(&f, 1, Duration::from_secs(2));
+    let reads = f.state.log_reads.load(Ordering::SeqCst);
+    for nth in 1..=7 {
+        f.trouble(nth, Trouble::Refuse(0x0303 | (1 << 14)));
+    }
+    let data = pattern(5, 4096);
+    v.write(0, &data)
+        .expect("seven refusals for the path's sake are not five tries");
+    assert!(f.disk(0, 4096) == data);
+    assert!(
+        f.state.log_reads.load(Ordering::SeqCst) >= reads + 7,
+        "each refusal has the path read again"
+    );
+}
+
+#[test]
+fn a_target_without_asymmetric_access_treats_a_path_refusal_as_before() {
+    let f = fake(Options::default(), 2);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    f.trouble(1, Trouble::Refuse(0x0302 | (1 << 14)));
+    match v.write(0, &pattern(6, 4096)) {
+        Err(PoolError::Refused(status)) => assert_eq!(status.ana(), Some(Inaccessible)),
+        other => panic!("expected the refusal, got {other:?}"),
+    }
+    f.trouble(1, Trouble::Refuse(0x0302));
+    v.write(0, &pattern(6, 4096))
+        .expect("retried as any refusal that may be");
+    assert_eq!(
+        f.state.log_reads.load(Ordering::SeqCst),
+        0,
+        "the log is never asked for"
+    );
+    write_pieces(&v, 2, 0, 32);
+    assert!(f.taken(0, 1) > 0 && f.taken(1, 1) > 0, "every path is used");
+}
+
+#[test]
+fn a_change_mid_write_goes_on_through_the_path_that_serves_now_and_unflushed_writes_are_said() {
+    let f = fake(ana(5), 2);
+    f.set_access(1, 1, Inaccessible);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 3, 0, 16);
+    let writers: Vec<_> = (0..4u64)
+        .map(|w| {
+            let v = v.clone();
+            thread::spawn(move || {
+                for i in 0..60 {
+                    let at = 16 + w * 60 + i;
+                    v.write(at * PIECE as u64, &pattern(3 + at, PIECE))
+                        .expect("no write fails for the change");
+                }
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(
+        f.taken(1, 1),
+        0,
+        "the standby took nothing before the change"
+    );
+    f.set_access(0, 1, Inaccessible);
+    f.set_access(1, 1, Optimized);
+    for w in writers {
+        w.join().expect("the writers finish");
+    }
+    assert!(
+        matches!(v.flush(), Err(PoolError::Unflushed)),
+        "writes the path that stopped serving took unflushed are not safe"
+    );
+    write_pieces(&v, 3, 0, 256);
+    assert!(until(SEEN, || v.flush().is_ok()));
+    reads_back(&v, 3, 256);
+    assert!(f.taken(1, 1) > 0);
+}
+
+#[test]
+fn a_change_with_no_path_serving_waits_for_the_transition_time_and_then_fails() {
+    let f = fake(ana(3), 2);
+    let v = connect(&f, 2, Duration::from_secs(1));
+    write_pieces(&v, 4, 0, 4);
+
+    f.set_access(0, 1, Change);
+    f.set_access(1, 1, Change);
+    let writer = {
+        let v = v.clone();
+        thread::spawn(move || v.write(0, &pattern(40, PIECE)))
+    };
+    thread::sleep(Duration::from_millis(1500));
+    f.set_access(1, 1, Optimized);
+    writer
+        .join()
+        .expect("joins")
+        .expect("a change shorter than its transition time fails nothing, past the timeout too");
+
+    f.set_access(1, 1, Change);
+    let start = Instant::now();
+    match v.write(0, &pattern(41, PIECE)) {
+        Err(PoolError::Unavailable(_)) => {}
+        other => panic!("expected the volume to be lost, got {other:?}"),
+    }
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_millis(2500) && took < Duration::from_secs(7),
+        "failed after {took:?}, not at the one second timeout but near the three second transition time"
+    );
+
+    f.set_access(0, 1, Optimized);
+    assert!(until(SEEN, || v.write(0, &pattern(42, PIECE)).is_ok()));
+}
+
+#[test]
+fn a_path_without_the_volume_is_kept_and_used_once_the_volume_is_attached_there() {
+    let f = fake(ana(5), 2);
+    f.attach(1, 1, false);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 5, 0, 32);
+    assert_eq!(f.taken(1, 1), 0);
+    f.attach(1, 1, true);
+    f.set_access(0, 1, Inaccessible);
+    let n = Cell::new(32);
+    assert!(until(SEEN, || {
+        write_pieces(&v, 5, n.get(), 4);
+        n.set(n.get() + 4);
+        f.taken(1, 1) > 0
+    }));
+}
+
+#[test]
+fn two_namespaces_on_one_target_are_each_served_by_their_own_paths() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            second: true,
+            ..Options::default()
+        },
+        2,
+    );
+    f.set_access(1, 1, Inaccessible);
+    f.set_access(0, 2, Inaccessible);
+    let one = connect_to(&f, NGUID);
+    let two = connect_to(&f, NGUID_2);
+    write_pieces(&one, 6, 0, 32);
+    write_pieces(&two, 7, 0, 32);
+    one.flush().expect("flushes");
+    two.flush().expect("flushes");
+    assert!(f.disk_of(1, 0, PIECE) == pattern(6, PIECE));
+    assert!(f.disk_of(2, 0, PIECE) == pattern(7, PIECE));
+    assert!(f.taken(0, 1) > 0 && f.taken(1, 2) > 0);
+    assert_eq!((f.taken(1, 1), f.taken(0, 2)), (0, 0));
+
+    f.set_access(1, 1, Optimized);
+    f.set_access(0, 1, Inaccessible);
+    f.set_access(0, 2, Optimized);
+    f.set_access(1, 2, Inaccessible);
+    let n = Cell::new(32);
+    assert!(until(SEEN, || {
+        write_pieces(&one, 6, n.get(), 2);
+        write_pieces(&two, 7, n.get(), 2);
+        n.set(n.get() + 2);
+        f.taken(1, 1) > 0 && f.taken(0, 2) > 0
+    }));
+    reads_back(&one, 6, n.get());
+    reads_back(&two, 7, n.get());
+}
+
+#[test]
+fn connect_waits_for_a_path_to_serve_for_the_transition_time() {
+    let f = fake(ana(6), 2);
+    f.set_access(0, 1, Inaccessible);
+    f.set_access(1, 1, Change);
+    let state = f.state.clone();
+    let paths = f.paths.clone();
+    let later = {
+        let f = Fake {
+            state,
+            paths: paths.clone(),
+        };
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(1));
+            f.set_access(1, 1, Optimized);
+        })
+    };
+    let start = Instant::now();
+    let v = connect(&f, 2, Duration::from_secs(1));
+    later.join().expect("joins");
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(v.size(), 16 << 20);
+    v.write(0, &pattern(8, PIECE)).expect("writes");
+
+    let never = fake(ana(2), 2);
+    never.set_access(0, 1, Inaccessible);
+    never.set_access(1, 1, Change);
+    let start = Instant::now();
+    match PoolVolume::connect(&config(never.paths.clone(), 2, Duration::from_secs(1))) {
+        Err(PoolError::Unreachable {
+            fault: Fault::NotServed(Access::Ana(_)),
+            ..
+        }) => {}
+        other => panic!("expected no serving path, got {other:?}"),
+    }
+    assert!(start.elapsed() >= Duration::from_secs(2));
+
+    let nowhere = fake(ana(2), 2);
+    nowhere.attach(0, 1, false);
+    nowhere.attach(1, 1, false);
+    assert!(matches!(
+        PoolVolume::connect(&config(nowhere.paths.clone(), 2, Duration::from_secs(1))),
+        Err(PoolError::NoNamespace(_))
+    ));
+}
+
+#[test]
+fn paths_that_take_different_largest_commands_leave_the_volume_with_the_smaller() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            mdts_of: vec![0, 2],
+            ..Options::default()
+        },
+        2,
+    );
+    f.set_access(1, 1, Inaccessible);
+    let v = connect(&f, 1, Duration::from_secs(2));
+    assert_eq!(v.largest_command(), 16 << 10);
+    let data = Arc::<[u8]>::from(pattern(9, 256 << 10));
+    v.write(0, &data).expect("writes");
+    assert_eq!(f.state.largest_seen.load(Ordering::SeqCst), 16 << 10);
+}

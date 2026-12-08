@@ -42,6 +42,7 @@ pub struct Namespace {
     pub nguid: [u8; 16],
     pub blocks: u64,
     pub lba_shift: u8,
+    pub ana_group: u32,
 }
 
 pub struct Controller {
@@ -188,6 +189,25 @@ impl Controller {
         }
     }
 
+    /// The asymmetric namespace access log, with the namespaces of each group
+    /// (Get Log Page, which only reads).
+    pub fn ana_log(&mut self) -> Result<Vec<u8>, Error> {
+        let len = 4096usize;
+        let dwords = (len / 4 - 1) as u32;
+        let sqe = Sqe::new(0x02)
+            .nsid(0xffff_ffff)
+            .cdw(10, 0x0c | ((dwords & 0xffff) << 16))
+            .cdw(11, dwords >> 16);
+        match self.checked(
+            "get log page: asymmetric namespace access",
+            sqe,
+            Data::Read(vec![0u8; len]),
+        )? {
+            (_, Data::Read(b)) => Ok(b),
+            _ => Err(Error::Target("get log page returned no data".into())),
+        }
+    }
+
     pub fn namespaces(&mut self) -> Result<Vec<Namespace>, Error> {
         let list = self.identify(0, 2, 0)?;
         let ids: Vec<u32> = list
@@ -209,6 +229,7 @@ impl Controller {
             nguid,
             blocks: pdu::le64(&b, 0),
             lba_shift: lbaf[2],
+            ana_group: pdu::le32(&b, 92),
         })
     }
 

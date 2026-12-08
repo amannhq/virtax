@@ -12,7 +12,8 @@ use crate::command::{Command, Job, Op, Session, Work, completions, lock};
 use crate::controller::Controller;
 use crate::error::{Fault, PoolError};
 use crate::link::{Link, Outcome};
-use crate::pdu::NamespaceIdentity;
+use crate::path::{Access, Paths, Turned};
+use crate::pdu::{AnaState, NamespaceIdentity};
 
 pub(crate) const QUEUES: u16 = 2;
 pub(crate) const DEPTH: u16 = 32;
@@ -26,6 +27,9 @@ const BACKOFF_FIRST: Duration = Duration::from_millis(100);
 const BACKOFF_MOST: Duration = Duration::from_secs(5);
 const ZEROES_MOST_BLOCKS: u64 = 1 << 16;
 const COMPLETION_THREADS: usize = 4;
+/// How often a path without the volume attached is looked at again, besides
+/// whenever any path's state changes.
+const LOOK_AGAIN: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Namespace {
@@ -35,13 +39,13 @@ pub(crate) struct Namespace {
     pub size: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Zeroes {
     Command { largest: u64 },
     Written,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Limits {
     pub transfer: u64,
     pub zeroes: Zeroes,
@@ -70,6 +74,102 @@ impl Limits {
             transfer: floor(transfer),
             zeroes,
         }
+    }
+
+    /// Whether a command cut by these limits is one `controller` takes.
+    pub fn allow(&self, controller: &Controller, shift: u8) -> bool {
+        let its = Self::of(&[controller], shift);
+        its.transfer >= self.transfer
+            && match (self.zeroes, its.zeroes) {
+                (Zeroes::Written, _) => true,
+                (Zeroes::Command { largest }, Zeroes::Command { largest: its }) => its >= largest,
+                (Zeroes::Command { .. }, Zeroes::Written) => false,
+            }
+    }
+}
+
+/// How one controller reads what its path is to the volume: the log's header
+/// with each keep-alive, its groups only when the header's count moves, and
+/// the namespace itself, where it is not attached, at a slower pace.
+pub(crate) struct Reader {
+    pub path: usize,
+    nsid: u32,
+    nguid: [u8; 16],
+    group: Option<u32>,
+    change: Option<u64>,
+    look_at: Instant,
+    seen: u64,
+}
+
+impl Reader {
+    pub fn new(path: usize, namespace: &Namespace, found: Option<&NamespaceIdentity>) -> Self {
+        Self {
+            path,
+            nsid: namespace.nsid,
+            nguid: namespace.nguid,
+            group: found
+                .filter(|f| f.nsid == namespace.nsid && f.nguid == namespace.nguid)
+                .map(|f| f.ana_group),
+            change: None,
+            look_at: Instant::now(),
+            seen: 0,
+        }
+    }
+
+    /// Whether the volume is attached to `c` now; its identity if so.
+    fn attached(&mut self, c: &mut Controller) -> Result<Option<NamespaceIdentity>, Fault> {
+        let found = c.namespace(self.nsid)?;
+        Ok((found.nguid == self.nguid).then_some(found))
+    }
+
+    /// What the path is to the volume, when that may have changed since the
+    /// last read: always when `forced`; otherwise when the log's count moved,
+    /// or, for a path without the volume, after [`LOOK_AGAIN`] or a change of
+    /// any path (`changes`).
+    pub fn read(
+        &mut self,
+        c: &mut Controller,
+        forced: bool,
+        changes: u64,
+    ) -> Result<Option<Access>, Fault> {
+        let (change, described) = c.ana_change()?;
+        let mut moved = self.change != Some(change);
+        let group = match self.group {
+            Some(group) => group,
+            None => {
+                let now = Instant::now();
+                if !(forced || moved || now >= self.look_at || changes != self.seen) {
+                    return Ok(None);
+                }
+                self.look_at = now + LOOK_AGAIN;
+                self.seen = changes;
+                self.change = Some(change);
+                match self.attached(c)? {
+                    None => return Ok(Some(Access::Unattached)),
+                    Some(found) => {
+                        self.group = Some(found.ana_group);
+                        moved = true;
+                        found.ana_group
+                    }
+                }
+            }
+        };
+        if !(forced || moved) && self.change.is_some() {
+            return Ok(None);
+        }
+        if group == 0 {
+            self.change = Some(change);
+            return Ok(Some(Access::Ana(AnaState::Optimized)));
+        }
+        let log = c.ana_groups(described)?;
+        self.change = Some(log.change);
+        Ok(Some(match log.state_of(group) {
+            Some(state) => Access::Ana(state),
+            None => {
+                self.group = None;
+                Access::Unattached
+            }
+        }))
     }
 }
 
@@ -141,14 +241,24 @@ pub(crate) struct Shared {
     closing: AtomicBool,
     wakes: Vec<Wake>,
     sessions: AtomicU64,
+    pub paths: Paths,
+    path_wakes: Vec<Wake>,
 }
 
 pub(crate) struct Up {
     controller: Controller,
+    reader: Reader,
     session: Arc<Session>,
     path: usize,
     keep_alive_at: Instant,
+    read_at: Instant,
     failures: u32,
+}
+
+/// A controller held on a path only to read what the path is to the volume.
+pub(crate) struct Held {
+    pub controller: Controller,
+    pub reader: Reader,
 }
 
 enum State {
@@ -173,6 +283,7 @@ impl Shared {
         namespace: Namespace,
         limits: Limits,
         controllers: usize,
+        paths: Paths,
     ) -> std::io::Result<Arc<Self>> {
         let zeroes = match limits.zeroes {
             Zeroes::Written => Bytes::from(vec![0u8; limits.transfer as usize]),
@@ -199,6 +310,8 @@ impl Shared {
             closing: AtomicBool::new(false),
             wakes: (0..controllers).map(|_| Wake::default()).collect(),
             sessions: AtomicU64::new(0),
+            path_wakes: (0..paths.len()).map(|_| Wake::default()).collect(),
+            paths,
         }))
     }
 
@@ -256,6 +369,9 @@ impl Shared {
             let lane = &self.lanes[range.start + (start + i) % n];
             let Some(link) = lane.get() else { continue };
             if session.is_some_and(|id| id != link.session.id) {
+                continue;
+            }
+            if session.is_none() && !self.paths.serves(link.session.at) {
                 continue;
             }
             match link.try_send(command) {
@@ -322,6 +438,12 @@ impl Shared {
                 let (op, index, piece) = command.into_piece();
                 op.settle(index, Ok(piece));
             }
+            Outcome::Refused(status) if self.paths.ana && status.ana().is_some() => {
+                let state = status.ana().unwrap_or(AnaState::Inaccessible);
+                tracing::debug!(%status, path = %session.path, "pool command refused for its path's sake, sending it again");
+                self.refused_for_path(session, state);
+                self.resend(command);
+            }
             Outcome::Refused(status) if status.do_not_retry() => {
                 self.fail(command, PoolError::Refused(status));
             }
@@ -330,11 +452,134 @@ impl Shared {
                 retry(command, PoolError::Refused(status));
             }
             Outcome::Broken(Fault::Closing) => self.fail(command, PoolError::Closed),
+            Outcome::Broken(Fault::NotServed(_)) => self.resend(command),
             Outcome::Broken(Fault::Stalled) => {
                 retry(command, PoolError::TimedOut(self.timeout));
             }
             Outcome::Broken(fault) => retry(command, PoolError::Lost(fault)),
         }
+    }
+
+    /// Sends a command again without counting a try, ahead of the rest of its
+    /// class.
+    fn resend(&self, command: Command) {
+        if self.is_closing() {
+            return self.fail(command, PoolError::Closed);
+        }
+        lock(&self.backlog).push_front(command.class, command);
+        self.drain();
+    }
+
+    fn refused_for_path(&self, session: &Arc<Session>, state: AnaState) {
+        let path = session.at;
+        self.take(path, Access::Ana(state));
+        self.paths.reread[path].store(true, Ordering::SeqCst);
+        self.wake_path(path);
+    }
+
+    /// Wakes whatever reads `path`: its I/O controllers and its watcher.
+    fn wake_path(&self, path: usize) {
+        for lane in &self.lanes {
+            if let Some(link) = lane.get()
+                && link.session.at == path
+            {
+                self.wake(link.session.controller);
+            }
+        }
+        if let Some(w) = self.path_wakes.get(path) {
+            w.notify();
+        }
+    }
+
+    /// Takes what the target said `path` is to the volume, logs a change once,
+    /// and ends the sessions of every path that stopped serving with it, so
+    /// that what they took and did not flush is written again.
+    pub fn take(&self, path: usize, access: Access) -> Option<Turned> {
+        let turned = self.paths.observe(path, access)?;
+        let address = self.target.paths[path];
+        match access {
+            Access::Ana(AnaState::PersistentLoss) | Access::Disagrees => {
+                tracing::warn!(nsid = self.namespace.nsid, path = %address, from = %turned.was, to = %access, "a path of the pool volume changed");
+            }
+            _ => {
+                tracing::info!(nsid = self.namespace.nsid, path = %address, from = %turned.was, to = %access, "a path of the pool volume changed");
+            }
+        }
+        if !turned.stopped.is_empty() {
+            for other in (0..self.paths.len()).filter(|&p| p != path) {
+                self.paths.reread[other].store(true, Ordering::SeqCst);
+                self.wake_path(other);
+            }
+        }
+        for &stopped in &turned.stopped {
+            for lane in &self.lanes {
+                if let Some(link) = lane.get()
+                    && link.session.at == stopped
+                {
+                    link.session.end();
+                    self.wake(link.session.controller);
+                }
+            }
+        }
+        for &started in &turned.started {
+            if started != path {
+                self.paths.reread[started].store(true, Ordering::SeqCst);
+                self.wake_path(started);
+            }
+        }
+        if !turned.started.is_empty() {
+            for w in &self.wakes {
+                w.notify();
+            }
+        }
+        Some(turned)
+    }
+
+    /// Reads what `path` is to the volume through `c` and takes it. A path
+    /// that starts serving is asked for the volume's size and block again; one
+    /// whose answers disagree with the volume's is not used.
+    fn read_path(
+        &self,
+        reader: &mut Reader,
+        c: &mut Controller,
+        forced: bool,
+    ) -> Result<(), Fault> {
+        if !self.paths.ana {
+            return Ok(());
+        }
+        let path = reader.path;
+        let forced = forced || self.paths.reread[path].swap(false, Ordering::SeqCst);
+        if let Some(access) = reader.read(c, forced, self.paths.changes())? {
+            self.take(path, access);
+        }
+        if self.paths.to_check(path) {
+            self.check_serving(path, c)?;
+        }
+        Ok(())
+    }
+
+    /// Takes the volume's size from a path that serves and refuses the path
+    /// when it tells another block size or takes smaller commands.
+    fn check_serving(&self, path: usize, c: &mut Controller) -> Result<(), Fault> {
+        let found = c.namespace(self.namespace.nsid)?;
+        let address = self.target.paths[path];
+        match check_namespace(&self.namespace, &found) {
+            Ok(()) if self.limits.allow(c, self.namespace.shift) => {
+                self.grown(found.bytes());
+            }
+            Ok(()) => {
+                tracing::warn!(path = %address, "a path of the pool volume takes smaller commands than the volume was connected with; it is not used");
+                self.take(path, Access::Disagrees);
+            }
+            Err(Fault::NoNamespace) => {
+                self.take(path, Access::Unattached);
+            }
+            Err(fault) => {
+                tracing::warn!(path = %address, %fault, "a path of the pool volume tells it otherwise; it is not used");
+                self.take(path, Access::Disagrees);
+            }
+        }
+        Ok(())
     }
 
     pub fn submit(&self, op: &Arc<Op>, works: Vec<Work>) {
@@ -375,6 +620,15 @@ impl Shared {
         }
     }
 
+    /// How many connections are up on paths that serve the volume.
+    pub fn lanes_serving(&self) -> usize {
+        self.lanes
+            .iter()
+            .filter_map(Lane::get)
+            .filter(|l| !l.is_broken() && self.paths.serves(l.session.at))
+            .count()
+    }
+
     pub fn lanes_up(&self) -> usize {
         self.lanes
             .iter()
@@ -390,29 +644,59 @@ impl Shared {
                 link.kill(Fault::Closing);
             }
         }
-        for w in &self.wakes {
+        for w in self.wakes.iter().chain(&self.path_wakes) {
             w.notify();
         }
+        self.paths.stir();
         self.drain();
     }
 
-    fn new_session(&self, index: usize, controller: &Controller) -> Arc<Session> {
+    fn new_session(&self, index: usize, controller: &Controller, at: usize) -> Arc<Session> {
         Session::new(
             self.sessions.fetch_add(1, Ordering::Relaxed),
             index,
             controller.cntlid,
             controller.path(),
+            at,
         )
     }
 
-    fn connect_controller(&self, path: usize) -> Result<Controller, Fault> {
-        let paths = &self.target.paths;
-        let path = paths[path % paths.len()];
-        let mut controller = Controller::connect(&self.target, path, KATO, self.timeout, QUEUES)?;
+    /// Sets up an I/O controller on `path`. On a target with asymmetric access
+    /// the path is read first, and one that does not serve is refused with
+    /// [`Fault::NotServed`], its state taken.
+    fn connect_controller(&self, path: usize) -> Result<(Controller, Reader), Fault> {
+        let at = path % self.paths.len();
+        let address = self.target.paths[at];
+        let connected = Controller::connect(&self.target, address, KATO, self.timeout, QUEUES);
+        self.paths.reached(at, connected.is_ok());
+        let mut controller = connected?;
         let found = controller.namespace(self.namespace.nsid)?;
-        check_namespace(&self.namespace, &found)?;
-        self.grown(found.bytes());
-        Ok(controller)
+        let mut reader = Reader::new(at, &self.namespace, Some(&found));
+        if !self.paths.ana {
+            check_namespace(&self.namespace, &found)?;
+            self.grown(found.bytes());
+            return Ok((controller, reader));
+        }
+        self.read_path(&mut reader, &mut controller, true)?;
+        if self.paths.serves(at) {
+            self.check_serving(at, &mut controller)?;
+        }
+        match self.paths.serves(at) {
+            true => Ok((controller, reader)),
+            false => Err(Fault::NotServed(self.paths.state(at))),
+        }
+    }
+
+    /// Sets up a controller on `path` only to read what the path is to the
+    /// volume.
+    fn hold(&self, path: usize) -> Result<Held, Fault> {
+        let address = self.target.paths[path];
+        let mut controller =
+            Controller::connect(&self.target, address, KATO, self.timeout, QUEUES)?;
+        let found = controller.namespace(self.namespace.nsid)?;
+        let mut reader = Reader::new(path, &self.namespace, Some(&found));
+        self.read_path(&mut reader, &mut controller, true)?;
+        Ok(Held { controller, reader })
     }
 
     pub fn size(&self) -> u64 {
@@ -457,6 +741,9 @@ impl Shared {
     }
 
     fn answer_asked(&self, up: &mut Up) -> Result<(), Fault> {
+        if !self.paths.serves(up.path) {
+            return Ok(());
+        }
         let asked: Vec<_> = lock(&self.asked).drain(..).collect();
         if asked.is_empty() {
             return Ok(());
@@ -504,13 +791,17 @@ impl Shared {
         index: usize,
         path: usize,
         controller: Controller,
+        reader: Reader,
     ) -> (Box<Up>, Option<Fault>) {
-        let session = self.new_session(index, &controller);
+        let session = self.new_session(index, &controller, path);
+        self.paths.hosted[path].fetch_add(1, Ordering::SeqCst);
         let mut up = Box::new(Up {
             controller,
+            reader,
             session,
             path,
             keep_alive_at: Instant::now() + KEEP_ALIVE_EVERY,
+            read_at: Instant::now(),
             failures: 0,
         });
         let mut last = None;
@@ -527,9 +818,17 @@ impl Shared {
     fn tend(self: &Arc<Self>, up: &mut Up) -> Result<(), Fault> {
         self.answer_asked(up)?;
         let now = Instant::now();
-        if now >= up.keep_alive_at {
+        let due = now >= up.keep_alive_at;
+        if due {
             up.controller.keep_alive()?;
             up.keep_alive_at = now + KEEP_ALIVE_EVERY;
+        }
+        if self.to_read(up.path, due, up.read_at, now) {
+            up.read_at = now;
+            self.read_path(&mut up.reader, &mut up.controller, false)?;
+        }
+        if !self.paths.serves(up.path) {
+            return Ok(());
         }
         let lanes = Self::lanes_of(up.session.controller);
         for queue in 0..up.controller.queues {
@@ -553,11 +852,13 @@ impl Shared {
 
     fn teardown(&self, up: &Up, why: &Fault) {
         up.session.end();
+        self.paths.hosted[up.path].fetch_sub(1, Ordering::SeqCst);
         for lane in Self::lanes_of(up.session.controller) {
             if let Some(link) = self.lanes[lane].set(None) {
                 link.kill(why.clone());
             }
         }
+        self.wake_path(up.path);
         self.drain();
     }
 
@@ -573,22 +874,49 @@ impl Shared {
             let now = Instant::now();
             state = match state {
                 State::Down { attempt, at, path } if now < at => State::Down { attempt, at, path },
-                State::Down { attempt, path, .. } => match self.connect_controller(path) {
-                    Ok(controller) => {
-                        tracing::info!(controller = index, path = %controller.path(), cntlid = controller.cntlid, "pool controller up");
-                        State::Up(self.adopt(index, path, controller).0)
-                    }
-                    Err(fault) => {
-                        tracing::warn!(controller = index, attempt, %fault, "pool controller did not come up");
-                        State::Down {
-                            attempt: attempt + 1,
-                            at: now + backoff(attempt),
-                            path: path + 1,
+                State::Down { attempt, path, .. } => match self.paths.next(path) {
+                    None => State::Down {
+                        attempt,
+                        at: now + TICK,
+                        path,
+                    },
+                    Some(path) => match self.connect_controller(path) {
+                        Ok((controller, reader)) => {
+                            tracing::info!(controller = index, path = %controller.path(), cntlid = controller.cntlid, "pool controller up");
+                            let at = reader.path;
+                            State::Up(self.adopt(index, at, controller, reader).0)
                         }
-                    }
+                        Err(fault @ Fault::NotServed(_)) => {
+                            tracing::debug!(controller = index, path = %self.target.paths[path % self.paths.len()], %fault, "pool controller looks for another path");
+                            State::Down {
+                                attempt,
+                                at: now,
+                                path: path + 1,
+                            }
+                        }
+                        Err(fault) => {
+                            tracing::warn!(controller = index, attempt, %fault, "pool controller did not come up");
+                            State::Down {
+                                attempt: attempt + 1,
+                                at: now + backoff(attempt),
+                                path: path + 1,
+                            }
+                        }
+                    },
                 },
                 State::Up(mut up) => match self.tend(&mut up) {
-                    Ok(()) => State::Up(up),
+                    Ok(()) if self.paths.serves(up.path) => State::Up(up),
+                    Ok(()) => {
+                        let fault = Fault::NotServed(self.paths.state(up.path));
+                        tracing::info!(controller = index, path = %up.session.path, %fault, "pool controller leaves a path that no longer serves the volume");
+                        self.teardown(&up, &fault);
+                        up.controller.shut_down();
+                        State::Down {
+                            attempt: 0,
+                            at: now,
+                            path: up.path + 1,
+                        }
+                    }
                     Err(fault) => {
                         tracing::warn!(controller = index, path = %up.session.path, %fault, "pool controller lost");
                         self.teardown(&up, &fault);
@@ -604,6 +932,90 @@ impl Shared {
         }
     }
 
+    /// Keeps a controller on `path` that reads what the path is to the volume
+    /// while no I/O controller is up there, on a target with asymmetric access.
+    fn keep_path(self: Arc<Self>, path: usize, mut held: Option<Held>) {
+        let address = self.target.paths[path];
+        let mut attempt = 0u32;
+        let mut next_try = Instant::now();
+        let mut keep_alive_at = Instant::now() + KEEP_ALIVE_EVERY;
+        let mut read_at = Instant::now();
+        while !self.is_closing() {
+            let now = Instant::now();
+            if self.paths.hosted[path].load(Ordering::SeqCst) > 0 {
+                if let Some(mut h) = held.take() {
+                    h.controller.shut_down();
+                }
+            } else if let Some(h) = held.as_mut() {
+                let due = now >= keep_alive_at;
+                if self.to_read(path, due, read_at, now) {
+                    read_at = now;
+                    let read = match due {
+                        true => h.controller.keep_alive(),
+                        false => Ok(()),
+                    }
+                    .and_then(|()| self.read_path(&mut h.reader, &mut h.controller, false));
+                    if due {
+                        keep_alive_at = now + KEEP_ALIVE_EVERY;
+                    }
+                    if let Err(fault) = read {
+                        tracing::warn!(path = %address, %fault, "the pool controller watching a path was lost");
+                        held = None;
+                        next_try = now + BACKOFF_FIRST;
+                    }
+                }
+            } else if now >= next_try {
+                match self.hold(path) {
+                    Ok(h) => {
+                        held = Some(h);
+                        attempt = 0;
+                        keep_alive_at = now + KEEP_ALIVE_EVERY;
+                    }
+                    Err(fault) => {
+                        match attempt {
+                            0 => {
+                                tracing::warn!(path = %address, %fault, "a path of the pool volume cannot be watched")
+                            }
+                            _ => {
+                                tracing::debug!(path = %address, %fault, attempt, "a path of the pool volume cannot be watched")
+                            }
+                        }
+                        next_try = now + backoff(attempt);
+                        attempt += 1;
+                    }
+                }
+            }
+            self.path_wakes[path].wait(TICK);
+        }
+        if let Some(mut h) = held {
+            h.controller.shut_down();
+        }
+    }
+
+    /// When the queued work fails for want of a path: once no connection on a
+    /// serving path has been up for the timeout, or, while no path serves,
+    /// once the target's transition time has passed too.
+    fn deadline(&self, down_since: Instant) -> Instant {
+        let plain = match self.paths.served_at() {
+            Some(served) => down_since.max(served) + self.timeout,
+            None => down_since + self.timeout,
+        };
+        match self.paths.unserved_since() {
+            Some(unserved) => plain.max(unserved + self.paths.transition),
+            None => plain,
+        }
+    }
+
+    /// Whether a reader of `path` last read at `read_at` reads again now:
+    /// with each keep-alive, at once after a refusal, and more often while
+    /// no path serves.
+    fn to_read(&self, path: usize, due: bool, read_at: Instant, now: Instant) -> bool {
+        due || self.paths.reread[path].load(Ordering::SeqCst)
+            || (self.paths.ana
+                && !self.paths.any_serves()
+                && now >= read_at + self.paths.unserved_every(KEEP_ALIVE_EVERY))
+    }
+
     fn watch(self: Arc<Self>) {
         let mut down_since: Option<Instant> = None;
         while !self.is_closing() {
@@ -615,7 +1027,7 @@ impl Shared {
                 if link.is_broken() {
                     continue;
                 }
-                any = true;
+                any |= self.paths.serves(link.session.at);
                 if link.overdue(now) {
                     tracing::warn!(lane = link.lane, path = %link.session.path, "pool command overdue, dropping its connection");
                     link.kill(Fault::Stalled);
@@ -626,10 +1038,16 @@ impl Shared {
                 (false, None) => Some(now),
                 (false, Some(since)) => Some(since),
             };
-            if down_since.is_some_and(|since| now - since >= self.timeout) {
+            if let Some(since) = down_since
+                && now >= self.deadline(since)
+            {
                 let waiting: Vec<Command> = lock(&self.backlog).take_all();
+                let waited = match self.paths.unserved_since() {
+                    Some(_) => now - since,
+                    None => self.timeout,
+                };
                 for command in waiting {
-                    self.fail(command, PoolError::Unavailable(self.timeout));
+                    self.fail(command, PoolError::Unavailable(waited));
                 }
             }
             self.drain();
@@ -655,31 +1073,44 @@ pub(crate) fn check_namespace(want: &Namespace, got: &NamespaceIdentity) -> Resu
     }
 }
 
+/// Starts the volume's controllers: each of `controllers` up on its path or
+/// to be tried on the next, and on a target with asymmetric access one watcher
+/// per path, with the controller in `held` for it if there is one. On such a
+/// target it waits for a connection on a serving path: for the timeout when a
+/// path serves already, for the transition time when none does yet.
 pub(crate) fn start(
     shared: &Arc<Shared>,
-    controllers: Vec<Result<Controller, Fault>>,
+    controllers: Vec<Result<(Controller, Reader), Fault>>,
+    held: Vec<Option<Held>>,
 ) -> Result<(), PoolError> {
     let now = Instant::now();
-    let mut threads = Vec::with_capacity(controllers.len() + 1);
+    let mut threads = Vec::with_capacity(controllers.len() + held.len() + 1);
     let mut last = None;
     let mut states = Vec::with_capacity(controllers.len());
     for (index, controller) in controllers.into_iter().enumerate() {
         states.push(match controller {
-            Ok(controller) => {
-                let (up, fault) = shared.adopt(index, index, controller);
+            Ok((controller, reader)) => {
+                let at = reader.path;
+                let (up, fault) = shared.adopt(index, at, controller, reader);
                 if let Some(fault) = fault {
                     last = Some((up.session.path, fault));
                 }
                 State::Up(up)
             }
-            Err(_) => State::Down {
-                attempt: 0,
-                at: now + BACKOFF_FIRST,
-                path: index + 1,
-            },
+            Err(fault) => {
+                let path = index % shared.paths.len();
+                if shared.paths.ana && !matches!(fault, Fault::NotServed(_)) {
+                    last = Some((shared.target.paths[path], fault));
+                }
+                State::Down {
+                    attempt: 0,
+                    at: now + BACKOFF_FIRST,
+                    path: path + 1,
+                }
+            }
         });
     }
-    if shared.lanes_up() == 0 {
+    if !shared.paths.ana && shared.lanes_up() == 0 {
         shared.close();
         let (path, fault) = last.unwrap_or((shared.target.paths[0], Fault::NoQueues));
         return Err(PoolError::Unreachable { path, fault });
@@ -691,6 +1122,16 @@ pub(crate) fn start(
                 .name(format!("virtax-pool-c{index}"))
                 .spawn(move || shared.supervise(index, state)),
         );
+    }
+    if shared.paths.ana {
+        for (path, held) in held.into_iter().enumerate() {
+            let shared = shared.clone();
+            threads.push(
+                thread::Builder::new()
+                    .name(format!("virtax-pool-p{path}"))
+                    .spawn(move || shared.keep_path(path, held)),
+            );
+        }
     }
     let watcher = shared.clone();
     threads.push(
@@ -705,6 +1146,30 @@ pub(crate) fn start(
                 path: shared.target.paths[0],
                 fault: Fault::from(e),
             });
+        }
+    }
+    if shared.paths.ana {
+        let wait = match shared.paths.any_serves() {
+            true => shared.timeout,
+            false => shared.paths.transition,
+        };
+        let until = now + wait;
+        while shared.lanes_serving() == 0 && Instant::now() < until {
+            shared.paths.wait_serving(until, || false);
+            thread::sleep(TICK.min(until.saturating_duration_since(Instant::now())));
+        }
+        if shared.lanes_serving() == 0 {
+            shared.close();
+            let states = shared.paths.states();
+            let fault = match states
+                .iter()
+                .find(|a| !matches!(a, Access::Unread | Access::Unattached))
+            {
+                Some(&access) if !shared.paths.any_serves() => Fault::NotServed(access),
+                _ => last.as_ref().map_or(Fault::NoQueues, |(_, f)| f.clone()),
+            };
+            let path = last.map_or(shared.target.paths[0], |(path, _)| path);
+            return Err(PoolError::Unreachable { path, fault });
         }
     }
     Ok(())
