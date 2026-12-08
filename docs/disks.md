@@ -56,6 +56,13 @@ A disk that cannot be made, because its image or its address cannot be read, sho
 
 A copy of a disk that a running machine is writing to holds what was on the disk at that instant, as if the power had been cut. Most file systems and databases recover from that, but programs that keep state in memory lose it. When you need a machine's disks and its memory of the same instant, take a point instead: see [Points](points.md).
 
+## When a copy is refused
+
+A copy is made only of what is in the pool for certain. In two cases it is refused, nothing is made, and `vx` exits with 4:
+
+- `another worker has not let the disk go yet`: the machine that has the disk is on its way between two workers, or has just stopped or hibernated and its worker has not let the disk go yet. The answer names that worker. Ask again a moment later, and the same call goes through.
+- `the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool`: a move of the disk's machine was agreed, and the machine never came to run on the worker it moved to. Nothing of the disk is lost. Start the machine and stop it once, and the same call then goes through. When the answer names a worker, the machine has to run on that worker to make the disk whole; started on another, it may not start, and then says that its disk is not whole in the pool.
+
 ## Growing
 
 ```text

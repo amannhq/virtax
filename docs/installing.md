@@ -12,7 +12,7 @@ The script downloads `vx` for your system (Linux or macOS), checks it against th
 
 | Variable | What it does |
 |---|---|
-| `VIRTAX_VERSION` | install this version, such as `0.1.4`, in place of the newest |
+| `VIRTAX_VERSION` | install this version, such as `0.1.5`, in place of the newest |
 | `VIRTAX_INSTALL_DIR` | install into this directory in place of `~/.local/bin` |
 | `VIRTAX_BASE_URL` | download from another bucket |
 
@@ -32,7 +32,7 @@ mv virtax-install-linux-x86_64 virtax-install
 
 - Ubuntu 24.04 LTS on x86-64, with systemd. It is the system virtax is built on and runs on, and the one that works today: the server programs are built against its C library (glibc 2.39), so an older system such as Ubuntu 22.04 or Debian 12 cannot run `virtax-worker` or `virtax-ingress`.
 - SSH from your computer that needs no password (your `~/.ssh/config`, ssh-agent and `ProxyJump` are used), and `sudo` that needs no password: `ssh <target> 'sudo -n true'` must work.
-- Workers also need `/dev/kvm`, and to run a kernel the release carries virtax's host module for, exactly: `uname -r` must print one of the release's kernels. The module needs Linux 6.17 or later. Release 0.1.4 carries it for `6.17.0-42-generic` and `7.0.0-44-generic`, Ubuntu 24.04's own kernels (packages `linux-image-6.17.0-42-generic` and `linux-image-7.0.0-44-generic`; `linux-generic-hwe-24.04` installs the second today), and for `6.17.0-boxd+`, the kernel boxd's own workers run. Ubuntu 24.04's first kernel, 6.8, is too old, and no release carries the module for a Debian kernel. A kernel update that changes `uname -r` leaves the worker without its module until a release carries it, so hold the kernel package on workers. `manifest.json` lists a release's kernels, and `virtax-install up` prints them.
+- Workers also need `/dev/kvm`, and to run a kernel the release carries virtax's host module for, exactly: `uname -r` must print one of the release's kernels. The module needs Linux 6.17 or later. Release 0.1.5 carries it for `6.17.0-42-generic` and `7.0.0-44-generic`, Ubuntu 24.04's own kernels (packages `linux-image-6.17.0-42-generic` and `linux-image-7.0.0-44-generic`; `linux-generic-hwe-24.04` installs the second today), and for `6.17.0-boxd+`, the kernel boxd's own workers run. Ubuntu 24.04's first kernel, 6.8, is too old, and no release carries the module for a Debian kernel. A kernel update that changes `uname -r` leaves the worker without its module until a release carries it, so hold the kernel package on workers. `manifest.json` lists a release's kernels, and `virtax-install up` prints them.
 - Shared block storage for the pool that every worker reaches, such as an NVMe over TCP target. A file on the worker can be the pool only in a cluster of one worker, such as one that tries virtax out (see [file pools](#a-file-pool)).
 
 Before it changes any server, `virtax-install up` checks every one of them over SSH and refuses the whole rollout, naming each server that is not fit and why, in the words the check says on that server:
@@ -42,7 +42,7 @@ Before it changes any server, `virtax-install up` checks every one of them over 
 | a system other than Ubuntu or Debian | `unsupported OS: fedora (need ubuntu or debian)` |
 | a machine that is not x86-64 | `unsupported architecture: aarch64 (need x86_64)` |
 | a worker without KVM | `/dev/kvm is missing on worker host` |
-| a worker on a kernel the release has no module for, a Debian worker among them | `this host runs kernel 6.12.48+deb13-amd64, and release 0.1.4 has the host module only for kernels 6.17.0-42-generic, 7.0.0-44-generic, 6.17.0-boxd+` |
+| a worker on a kernel the release has no module for, a Debian worker among them | `this host runs kernel 6.12.48+deb13-amd64, and release 0.1.5 has the host module only for kernels 6.17.0-42-generic, 7.0.0-44-generic, 6.17.0-boxd+` |
 
 The check lets Debian through for control and ingress nodes, but they are not tried there, and Debian 12 cannot run `virtax-ingress`.
 
@@ -57,7 +57,7 @@ writes a starter `cluster.toml` with every setting explained in comments (`init 
 ```toml
 [release]
 url = "https://storage.googleapis.com/virtax-releases"
-version = "0.1.4"                       # or "latest"
+version = "0.1.5"                       # or "latest"
 
 [cluster]
 name_servers = ["1.1.1.1", "8.8.8.8"]
@@ -121,8 +121,16 @@ dns = { address = "203.0.113.11", name = "ns1.example.com" }
 - `[[cluster.issuers]]` are where certificates come from: `kind = "acme"` (with `directory`, `email`, `challenges`, and an `account` for external account binding) or `kind = "ca"`; `default_issuer` names the one used unless a caller says. Without any, `virtax-install` makes a certificate authority of its own named `default`, so that TLS works from the start.
 - `[[cluster.host_services]]` and `[[cluster.guest_services]]` add [services](overview.md#inside-an-oci-machine) from OCI images, and `[cluster.telemetry]` sends telemetry to a collector: see [Monitoring](monitoring.md). Every program `virtax-install` starts is given it: `virtax-control`, the `virtax-console` beside it, `virtax-worker` (which sends on its machine monitors' traces and logs), its storage server and `virtax-ingress`. Without it, none of them sends anything.
 - `[[control]]` are the control nodes: one, three so that the cluster keeps working while one is down, or five so that it keeps working while two are. `virtax-install` refuses an even number and more than five. `ssh` is how your computer reaches the server, `at` where the other nodes reach it. `listen` and `console_listen` change where the API (port 7400) and the console (port 7480) listen.
-- `[[worker]]` are the workers. `outside` is the card with the default route, which machines' traffic to the outside leaves by. `[worker.storage]` names the local directory a worker keeps writes in before they reach the pool, the NVMe over TCP target with this worker's own `host_nqn` and `host_id` (make one with `uuidgen`), and the pool's volumes by their NGUID, or a [file pool](#a-file-pool) (`file` and `size`). A worker takes its share of the pool from the cluster as it needs it. The rest of a worker's settings, such as how far its memory is overcommitted and putting memory away to a file, are in [The cluster](cluster.md#a-workers-settings).
+- `[[worker]]` are the workers. `outside` is the card with the default route, which machines' traffic to the outside leaves by. `[worker.storage]` names the local directory a worker keeps writes in before they reach the pool, the NVMe over TCP target with every address it serves the pool at (see [a target with several paths](#a-target-with-several-paths)) and this worker's own `host_nqn` and `host_id` (make one with `uuidgen`), and the pool's volumes by their NGUID, or a [file pool](#a-file-pool) (`file` and `size`). A worker takes its share of the pool from the cluster as it needs it. The rest of a worker's settings, such as how far its memory is overcommitted and putting memory away to a file, are in [The cluster](cluster.md#a-workers-settings).
 - `[[ingress]]` are the ingress nodes. `addresses` are the outside addresses the server already has, and `dns` the address and name of its DNS server for the cluster's [zones](reaching-machines.md#zones). `virtax-install` does not add addresses to cards.
+
+#### A target with several paths
+
+A target's `paths` lists every address, with its port, that the target can serve the pool at. A worker reaches the target on all of them and finds by itself which serve each volume. Some targets serve a volume from every path at once. Others serve it through one of their nodes at a time and keep the rest ready, and say which path serves it through NVMe asymmetric namespace access (ANA). The worker works a volume only through the paths that serve it, keeps the others to hand, and follows the target when that changes: what it was doing with the volume goes on through the path that serves it now, and what the target had taken through the old one and not made safe is written again. There is nothing to set for it. A target that reports no ANA serves every volume from every path, and the worker uses them all.
+
+A path that only stands ready, and a node of the target that does not have a volume, are not faults, and the worker does not log them as faults: its storage server's log says at `info` what each path is to each volume (`a path of the pool volume`) and when that changes (`a path of the pool volume changed`). While the target says such a change is under way and no path serves a volume, work on the volume waits, for as long as the target says a change may take; past that it fails, as when none of the volume's paths answers.
+
+When the target gains an address, add it to `paths` and run `virtax-install up`, which updates each worker as for any other change.
 
 #### A file pool
 
@@ -176,11 +184,27 @@ worker 'worker-1' cannot be updated: it has 2 machine(s) on it (mch_a, mch_b), a
 
 Stop or hibernate the machines (a stopped or hibernated machine is on no worker), run `up` again, and start or wake them when it is done. The control nodes `up` updated before it refused stay updated, as in any upgrade still under way. Taking out the last worker that has machines is refused the same way, with `cannot be removed`.
 
+The cluster calls a worker drained as soon as the move of its last machine is agreed, but the worker keeps a machine that moved off it still and whole until the worker it moved to runs it. So before `up` changes a drained worker, it waits until the worker itself holds nothing of any machine: no machine it keeps, no region in its host module and no machine's tap, seen twice five seconds apart. When the release brings another host module for the worker's kernel, it also waits until the loaded module holds nothing that unloading it would lose (pages put away, memory layers, regions), and it swaps the module before any of the worker's programs; a swap that fails puts the worker's programs and module back as they were, and the worker runs on. All of it waits within `--drain-timeout`, counted from the drain. When that runs out, `up` stops and leaves the worker draining and unchanged:
+
+```
+timed out after 600s waiting for worker 'worker-1' to drain: the cluster calls it drained, and it still holds machines in held.json: mch_a; worker remains in draining state and unchanged (run 'vx node undrain worker-1' to restore placement)
+```
+
+`vx node undrain` lets the worker take machines again, and `up` run again tries once more.
+
+#### From 0.1.4 to 0.1.5
+
+Set `[release] version = "0.1.5"` and run `up` with 0.1.5's `virtax-install`, which waits for each drained worker as above: it updates the control nodes first, then each worker once its machines have moved off it, then the ingress nodes. Release 0.1.5 applies changes by rules 1 to 3, as 0.1.4 does, so the upgrade raises nothing. It adds no key to `cluster.toml`, and its host module, the kernels it carries the module for, and the guest's kernel and init library are 0.1.4's.
+
+A worker getting ready to take a moving machine now fetches the guest files it lacks from the worker the machine runs on. So a machine whose files only its own worker keeps, such as one that took 0.1.4's library while it ran, moves straight once both workers of the move run 0.1.5, without being stopped and started again. While either of them runs 0.1.4, or when the files cannot be fetched in time, it moves through a point as before.
+
+A worker of 0.1.5 also follows a target that serves each volume from one path at a time ([a target with several paths](#a-target-with-several-paths)), and a copy or a capture of a disk that is not yet let go, or was let go without being made whole, is refused and says what to do ([Disks](disks.md#when-a-copy-is-refused)). Neither needs anything from you.
+
 #### From 0.1.3 to 0.1.4
 
 Set `[release] version = "0.1.4"` and run `up`: it updates the control nodes first, then each worker once its machines have moved off it, then the ingress nodes. Release 0.1.4 applies changes by rules 1 to 3, as 0.1.3 does, so the upgrade raises nothing. It adds no key to `cluster.toml`, and its host module, the kernels it carries the module for and the guest's kernel are 0.1.3's.
 
-The guest's init library is new. A machine that is running keeps the library it has until its worker next tells it begin, as a worker does when the machine starts, wakes or comes to it. The worker then hands it 0.1.4's library, and nothing in the machine is ended. A machine moves straight to another worker only when that worker makes the very guest files the machine runs on, and a worker on 0.1.4 and one on 0.1.3 do not. So while the two workers of a move run different releases, the move goes through a point: the machine's memory is saved to the pool and read back on the new worker, so the machine is held still longer than in a straight move, and it runs on there as after any move. A machine that was running before its worker was updated has taken the new library into the files it runs on, and no worker makes those files from its own: the worker on which it took the library keeps them, so the machine moves straight to that worker, and to any other it goes on moving through a point until it is stopped and started again. A machine started on 0.1.4 moves straight between workers on 0.1.4.
+The guest's init library is new. A machine that is running keeps the library it has until its worker next tells it begin, as a worker does when the machine starts, wakes or comes to it. The worker then hands it 0.1.4's library, and nothing in the machine is ended. A machine moves straight to another worker only when that worker makes the very guest files the machine runs on, and a worker on 0.1.4 and one on 0.1.3 do not. So while the two workers of a move run different releases, the move goes through a point: the machine's memory is saved to the pool and read back on the new worker, so the machine is held still longer than in a straight move, and it runs on there as after any move. A machine that was running before its worker was updated has taken the new library into the files it runs on, and no worker makes those files from its own: the worker on which it took the library keeps them, so the machine moves straight to that worker, and to any other it goes on moving through a point until it is stopped and started again, or until both workers of the move run 0.1.5 (see [above](#from-014-to-015)). A machine started on 0.1.4 moves straight between workers on 0.1.4.
 
 Release 0.1.4 also mends what a worker does when a move goes wrong, and how init ends and restarts commands. A worker that finds less of a disk in the pool than the worker the machine came from left refuses to open it, and changes nothing of it in refusing. The worker a machine moved from keeps its disks until the new worker says it runs the machine. Init answers begin and stop when a command that cannot start is restarted, loses no end or restart of a command when its library changes, and keeps its stop within its bound after it kills a command. None of it needs anything from you: no setting, and nothing to do before or after the upgrade.
 
@@ -209,8 +233,8 @@ A cluster installed with 0.1.2 starts on rules 1 as well and raises itself to 2 
 To run virtax from your own build, make a release on an Ubuntu 24.04 x86-64 machine set up with `./setup`:
 
 ```sh
-./release/build 0.1.4
-./release/publish 0.1.4 gs://your-bucket
+./release/build 0.1.5
+./release/publish 0.1.5 gs://your-bucket
 ```
 
-`release/build` writes the release's files to `dist/0.1.4/`, with the host module for each kernel listed in `release/kernels` (6.17 or later only). `release/build-cli 0.1.4`, run on macOS, adds `vx` and `virtax-install` for that system. `release/publish` uploads them to a Google Cloud Storage bucket, with `install-vx.sh` and the SDKs' registries, and makes the version the newest unless given `--no-latest`. Then set `[release] url` to the bucket's address, `https://storage.googleapis.com/your-bucket`.
+`release/build` writes the release's files to `dist/0.1.5/`, with the host module for each kernel listed in `release/kernels` (6.17 or later only). `release/build-cli 0.1.5`, run on macOS, adds `vx` and `virtax-install` for that system. `release/publish` uploads them to a Google Cloud Storage bucket, with `install-vx.sh` and the SDKs' registries, and makes the version the newest unless given `--no-latest`. Then set `[release] url` to the bucket's address, `https://storage.googleapis.com/your-bucket`.
