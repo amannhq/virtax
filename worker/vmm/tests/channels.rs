@@ -540,3 +540,35 @@ async fn holds_taps_only_while_it_has_no_machine() {
     assert!(failure_detail::<Occupied>(&occupied, "virtax.vmm.Occupied").is_some());
     assert!(running.stop().await.success());
 }
+
+/// A vmm whose last telemetry is still being closed when it stops serving exits all the same: the close is waited
+/// for while the runtime still runs the flush it needs, never left behind a runtime that ends without it.
+#[tokio::test]
+async fn stops_while_its_last_telemetry_is_still_being_closed() {
+    let directory = tempfile::tempdir().unwrap();
+    let orders = directory.path().join("vmm.sock");
+    let blocks = directory.path().join("blocks.sock");
+    let mut running = Running::start_with(
+        env!("CARGO_BIN_EXE_virtax-vmm"),
+        &[
+            "--orders",
+            orders.to_str().unwrap(),
+            "--storage",
+            blocks.to_str().unwrap(),
+        ],
+        &[("VIRTAX_VMM_TEST_CLOSE_DELAY_MS", "60000")],
+    );
+    let mut vmm = VmmClient::new(unix(&mut running, &orders).await);
+    let holding = vmm
+        .holding(HoldingRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        holding.holding,
+        Some(holding_answer::Holding::Spare(Spare {}))
+    );
+    drop(vmm);
+    assert!(running.stop().await.success());
+    assert!(!orders.exists());
+}
