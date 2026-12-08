@@ -403,12 +403,12 @@ async fn arriving(seen: &str, source: Source) -> Arriving {
         })
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !workers_at.exists() {
+        while std::os::unix::net::UnixStream::connect(&workers_at).is_err() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("the workers' socket is bound");
+    .expect("the workers' socket listens");
     let mut client =
         crate::proto::workers_client::WorkersClient::new(virtax_program::unix_channel(workers_at));
     client

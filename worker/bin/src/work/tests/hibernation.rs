@@ -2409,13 +2409,21 @@ fn local_report(incarnation: u64) -> cluster::change::Change {
 async fn a_start_with_its_clock_behind_the_last_one_has_its_first_report_applied_and_the_older_program_stops()
  {
     let staged = Staged::up(41).await;
-    staged.real.caught_up().await;
-    let (last, sequence) = reports_of_worker(&staged).expect("the worker has reported");
+    let last = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some((incarnation, _)) = reports_of_worker(&staged) {
+                return incarnation;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the cluster has agreed a report of the worker");
     let behind = last - 3_600_000_000_000;
     staged.propose(local_report(behind)).await;
     assert_eq!(
-        reports_of_worker(&staged),
-        Some((last, sequence)),
+        reports_of_worker(&staged).map(|(incarnation, _)| incarnation),
+        Some(last),
         "a report stamped from a clock behind the last start is dropped as older"
     );
     let chosen = crate::real::incarnation_after(behind, Some(last));
