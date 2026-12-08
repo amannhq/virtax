@@ -108,7 +108,9 @@ pub(crate) struct Reader {
 /// the last read as far as the target can tell: the volume's group, or its
 /// state, or (on a target that keeps one) the group's own change count, which
 /// moves too when the path stopped serving and served again in between.
-/// `own_count` when this read shows the target keeps a count per group.
+/// `own_count` when this read shows the target keeps a count per group: the
+/// group's count differs from the log's own. A log holding no other group
+/// makes either count tell of this volume alone, for that reading only.
 pub(crate) struct Read {
     pub access: Access,
     pub turned: bool,
@@ -218,9 +220,9 @@ impl Reader {
             }));
         };
         let access = Access::Ana(described.state);
-        let own_count =
-            described.change != 0 && (described.change != log.change || log.groups.len() == 1);
-        let changed = match own_counts || own_count {
+        let own_count = described.change != 0 && described.change != log.change;
+        let alone = described.change != 0 && log.groups.len() == 1;
+        let changed = match own_counts || own_count || alone {
             true => self.group_change != Some(described.change),
             false => self.last != Some(access),
         };
@@ -330,9 +332,6 @@ enum State {
         attempt: u32,
         at: Instant,
         path: usize,
-        /// A path a controller could not be set up on just now: another
-        /// serving path is taken first.
-        avoid: Option<usize>,
     },
     Up(Box<Up>),
 }
@@ -1047,28 +1046,12 @@ impl Shared {
             }
             let now = Instant::now();
             state = match state {
-                State::Down {
-                    attempt,
-                    at,
-                    path,
-                    avoid,
-                } if now < at => State::Down {
-                    attempt,
-                    at,
-                    path,
-                    avoid,
-                },
-                State::Down {
-                    attempt,
-                    path,
-                    avoid,
-                    ..
-                } => match self.paths.next(path, avoid) {
+                State::Down { attempt, at, path } if now < at => State::Down { attempt, at, path },
+                State::Down { attempt, path, .. } => match self.paths.next(path) {
                     None => State::Down {
                         attempt,
                         at: now + TICK,
                         path,
-                        avoid,
                     },
                     Some(path) => match self.connect_controller(path) {
                         Ok((controller, reader)) => {
@@ -1082,7 +1065,6 @@ impl Shared {
                                 attempt,
                                 at: now,
                                 path: path + 1,
-                                avoid: None,
                             }
                         }
                         Err(fault) => {
@@ -1092,7 +1074,6 @@ impl Shared {
                                 attempt: attempt + 1,
                                 at: now + backoff(attempt),
                                 path: path + 1,
-                                avoid: Some(path % self.paths.len()),
                             }
                         }
                     },
@@ -1109,10 +1090,8 @@ impl Shared {
                             attempt: 0,
                             at: now + after,
                             path: up.path,
-                            avoid: None,
                         }
                     }
-                    Ok(()) if self.paths.reread[up.path].load(Ordering::SeqCst) => State::Up(up),
                     Ok(()) => {
                         let fault = Fault::NotServed(self.paths.state(up.path));
                         tracing::info!(controller = index, path = %up.session.path, %fault, "pool controller leaves a path that no longer serves the volume");
@@ -1123,7 +1102,6 @@ impl Shared {
                             attempt: 0,
                             at: now,
                             path: up.path + 1,
-                            avoid: None,
                         }
                     }
                     Err(fault) => {
@@ -1133,7 +1111,6 @@ impl Shared {
                             attempt: 0,
                             at: now + BACKOFF_FIRST,
                             path: up.path + 1,
-                            avoid: None,
                         }
                     }
                 },
@@ -1211,9 +1188,9 @@ impl Shared {
                     }
                 }
             } else if now >= next_try {
-                self.paths.handover[path].store(false, Ordering::SeqCst);
                 match self.hold(path) {
                     Ok(h) => {
+                        self.paths.handover[path].store(false, Ordering::SeqCst);
                         held = Some(h);
                         attempt = 0;
                         keep_alive_at = now + KEEP_ALIVE_EVERY;
@@ -1360,7 +1337,6 @@ pub(crate) fn start(
                     attempt: 0,
                     at: now + BACKOFF_FIRST,
                     path: path + 1,
-                    avoid: None,
                 }
             }
         });

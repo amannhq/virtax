@@ -278,7 +278,7 @@ impl Paths {
     /// serving path with the fewest controllers, the nearest after `from`
     /// among equals; none while no path serves. A path no controller could be
     /// set up on is unreachable, and serves no more until it is read again.
-    pub fn next(&self, from: usize, avoid: Option<usize>) -> Option<usize> {
+    pub fn next(&self, from: usize) -> Option<usize> {
         let n = self.len();
         if !self.ana {
             return Some(from % n);
@@ -286,7 +286,7 @@ impl Paths {
         (0..n)
             .map(|i| (from + i) % n)
             .filter(|&p| self.serves(p))
-            .min_by_key(|&p| (Some(p) == avoid, self.hosted[p].load(Ordering::SeqCst)))
+            .min_by_key(|&p| self.hosted[p].load(Ordering::SeqCst))
     }
 }
 
@@ -322,7 +322,7 @@ mod tests {
         assert!((0..3).all(|i| p.serves(i)));
         assert!(p.observe(1, INACCESSIBLE, p.ticket()).is_none());
         assert!(p.serves(1));
-        assert_eq!(p.next(4, None), Some(1));
+        assert_eq!(p.next(4), Some(1));
     }
 
     #[test]
@@ -351,11 +351,11 @@ mod tests {
     fn a_controller_goes_to_the_serving_path_with_the_fewest_controllers() {
         let p = paths(vec![OPTIMIZED, INACCESSIBLE, OPTIMIZED]);
         p.hosted[0].store(2, Ordering::SeqCst);
-        assert_eq!(p.next(0, None), Some(2));
+        assert_eq!(p.next(0), Some(2));
         p.hosted[2].store(2, Ordering::SeqCst);
-        assert_eq!(p.next(1, None), Some(2));
+        assert_eq!(p.next(1), Some(2));
         p.observe(0, INACCESSIBLE, p.ticket());
         p.observe(2, CHANGE, p.ticket());
-        assert_eq!(p.next(0, None), None);
+        assert_eq!(p.next(0), None);
     }
 }

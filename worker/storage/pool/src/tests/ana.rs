@@ -768,3 +768,128 @@ fn a_log_that_grows_between_its_header_and_its_groups_is_read_again_whole() {
     assert_eq!(f.state.grow.load(Ordering::SeqCst), 0, "the log grew");
     v.flush().expect("flushes");
 }
+
+#[test]
+fn a_second_group_appearing_on_a_shared_count_target_never_keeps_this_volume_from_flushing() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            second: true,
+            shared_counts: true,
+            ..Options::default()
+        },
+        1,
+    );
+    f.attach(0, 2, false);
+    let v = connect(&f, 1, Duration::from_secs(2));
+    write_pieces(&v, 40, 0, 4);
+    v.flush().expect("flushes");
+    let reads = f.state.log_reads.load(Ordering::SeqCst);
+    f.set_access(0, 1, Optimized);
+    assert!(until(SEEN, || f.state.log_reads.load(Ordering::SeqCst)
+        >= reads + 2));
+    assert!(
+        until(SEEN, || {
+            write_pieces(&v, 40, 0, 4);
+            v.flush().is_ok()
+        }),
+        "while its group is alone in the log, a moved count tells of this volume, once"
+    );
+    f.attach(0, 2, true);
+    let admins = f.state.admins.load(Ordering::SeqCst);
+    let start = Instant::now();
+    let mut inaccessible = false;
+    while start.elapsed() < Duration::from_secs(4) {
+        inaccessible = !inaccessible;
+        f.set_access(
+            0,
+            2,
+            if inaccessible {
+                Inaccessible
+            } else {
+                Optimized
+            },
+        );
+        write_pieces(&v, 40, 0, 4);
+        v.flush()
+            .expect("another group's changes never end this volume's sessions");
+        thread::sleep(Duration::from_millis(300));
+    }
+    assert_eq!(f.state.admins.load(Ordering::SeqCst), admins);
+}
+
+#[test]
+fn a_brief_outage_of_the_only_serving_path_is_over_soon_after_the_path_is_back() {
+    let f = fake(ana(5), 1);
+    let v = connect(&f, 1, Duration::from_secs(2));
+    write_pieces(&v, 41, 0, 4);
+    let start = Instant::now();
+    f.set_path_down(0, true);
+    let writer = {
+        let v = v.clone();
+        thread::spawn(move || v.write(0, &pattern(42, PIECE)))
+    };
+    thread::sleep(Duration::from_millis(300));
+    f.set_path_down(0, false);
+    writer
+        .join()
+        .expect("joins")
+        .expect("the write waits out the outage");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "the write took {:?} for a 300 ms outage",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn a_controller_set_up_again_while_the_target_refuses_its_log_keeps_the_path_as_known() {
+    let f = fake(ana(5), 1);
+    let v = connect(&f, 1, Duration::from_secs(2));
+    write_pieces(&v, 43, 0, 4);
+    v.flush().expect("flushes");
+    f.state.refuse_log.store(true, Ordering::SeqCst);
+    let admins = f.state.admins.load(Ordering::SeqCst);
+    f.set_path_down(0, true);
+    f.set_path_down(0, false);
+    assert!(until(SEEN, || f.state.admins.load(Ordering::SeqCst) > admins));
+    let start = Instant::now();
+    write_pieces(&v, 43, 0, 4);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "the controller set up again serves at once: {:?}",
+        start.elapsed()
+    );
+    v.flush().expect("flushes");
+    f.state.refuse_log.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn a_standby_path_watched_again_while_the_target_refuses_its_log_takes_over_as_known() {
+    let f = fake(ana(5), 2);
+    f.set_access(1, 1, NonOptimized);
+    let v = connect(&f, 1, Duration::from_secs(2));
+    write_pieces(&v, 44, 0, 4);
+    assert_eq!(f.taken(1, 1), 0);
+    f.state.refuse_log.store(true, Ordering::SeqCst);
+    let admins = f.state.admins.load(Ordering::SeqCst);
+    f.set_path_down(1, true);
+    f.set_path_down(1, false);
+    assert!(
+        until(SEEN, || f.state.admins.load(Ordering::SeqCst) > admins),
+        "the standby is watched again"
+    );
+    f.set_path_down(0, true);
+    let n = Cell::new(4);
+    assert!(
+        until(SEEN, || {
+            let ok = v
+                .write(n.get() * PIECE as u64, &pattern(44 + n.get(), PIECE))
+                .is_ok();
+            n.set(n.get() + 1);
+            ok && f.taken(1, 1) > 0
+        }),
+        "the standby, kept as non-optimized, serves once the optimized path is lost"
+    );
+    f.state.refuse_log.store(false, Ordering::SeqCst);
+}
