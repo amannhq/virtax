@@ -68,6 +68,8 @@ pub(crate) struct Paths {
     unchecked: Vec<AtomicBool>,
     unreached: Vec<AtomicBool>,
     changes: AtomicU64,
+    tickets: AtomicU64,
+    applied: Vec<AtomicU64>,
     unserved_since: Mutex<Option<Instant>>,
     served_at: Mutex<Option<Instant>>,
 }
@@ -86,6 +88,8 @@ impl Paths {
             unchecked: (0..n).map(|_| AtomicBool::new(false)).collect(),
             unreached: (0..n).map(|_| AtomicBool::new(false)).collect(),
             changes: AtomicU64::new(0),
+            tickets: AtomicU64::new(0),
+            applied: (0..n).map(|_| AtomicU64::new(0)).collect(),
             unserved_since: Mutex::new(None),
             served_at: Mutex::new(None),
         };
@@ -176,12 +180,23 @@ impl Paths {
         (started, stopped)
     }
 
-    /// Takes what a path's target said of it; `None` when that is what it was.
-    pub fn observe(&self, path: usize, access: Access) -> Option<Turned> {
+    /// A ticket for something about to be learnt of a path, taken before it
+    /// is asked: what is learnt later holds over what was asked earlier.
+    pub fn ticket(&self) -> u64 {
+        self.tickets.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Takes what a path's target said of it, asked with `ticket`; `None` when
+    /// that is what it was, or when something asked later was taken already.
+    pub fn observe(&self, path: usize, access: Access, ticket: u64) -> Option<Turned> {
         if !self.ana {
             return None;
         }
         let mut states = lock(&self.states);
+        if ticket <= self.applied[path].load(Ordering::SeqCst) {
+            return None;
+        }
+        self.applied[path].store(ticket, Ordering::SeqCst);
         let was = std::mem::replace(&mut states[path], access);
         if was == access {
             return None;
@@ -269,17 +284,17 @@ mod tests {
             (p.serves(0), p.serves(1), p.serves(2)),
             (false, true, false)
         );
-        let turned = p.observe(1, INACCESSIBLE).expect("a change");
+        let turned = p.observe(1, INACCESSIBLE, p.ticket()).expect("a change");
         assert_eq!((turned.started, turned.stopped), (vec![0], vec![1]));
         assert!(p.serves(0));
-        assert!(p.observe(1, INACCESSIBLE).is_none());
+        assert!(p.observe(1, INACCESSIBLE, p.ticket()).is_none());
     }
 
     #[test]
     fn a_target_without_asymmetric_access_serves_from_every_path_whatever_is_said() {
         let p = Paths::new(false, Duration::from_secs(1), vec![Access::Unread; 3]);
         assert!((0..3).all(|i| p.serves(i)));
-        assert!(p.observe(1, INACCESSIBLE).is_none());
+        assert!(p.observe(1, INACCESSIBLE, p.ticket()).is_none());
         assert!(p.serves(1));
         assert_eq!(p.next(4), Some(1));
     }
@@ -288,12 +303,22 @@ mod tests {
     fn a_time_with_no_path_serving_is_timed_from_its_start() {
         let p = paths(vec![OPTIMIZED, INACCESSIBLE]);
         assert!(p.unserved_since().is_none());
-        p.observe(0, CHANGE);
+        p.observe(0, CHANGE, p.ticket());
         let since = p.unserved_since().expect("unserved");
-        p.observe(1, CHANGE);
+        p.observe(1, CHANGE, p.ticket());
         assert_eq!(p.unserved_since(), Some(since));
-        p.observe(1, OPTIMIZED);
+        p.observe(1, OPTIMIZED, p.ticket());
         assert!(p.unserved_since().is_none());
+    }
+
+    #[test]
+    fn what_was_asked_earlier_never_overrides_what_was_asked_later() {
+        let p = paths(vec![OPTIMIZED, OPTIMIZED]);
+        let earlier = p.ticket();
+        let later = p.ticket();
+        assert!(p.observe(0, INACCESSIBLE, later).is_some());
+        assert!(p.observe(0, OPTIMIZED, earlier).is_none());
+        assert_eq!(p.state(0), INACCESSIBLE);
     }
 
     #[test]
@@ -303,8 +328,8 @@ mod tests {
         assert_eq!(p.next(0), Some(2));
         p.hosted[2].store(2, Ordering::SeqCst);
         assert_eq!(p.next(1), Some(2));
-        p.observe(0, INACCESSIBLE);
-        p.observe(2, CHANGE);
+        p.observe(0, INACCESSIBLE, p.ticket());
+        p.observe(2, CHANGE, p.ticket());
         assert_eq!(p.next(0), None);
     }
 }

@@ -281,7 +281,7 @@ impl PoolVolume {
                 if disagrees {
                     tracing::warn!(path = %target.paths[f.path], "a path of the pool volume tells it otherwise; it is not used");
                     f.access = Access::Disagrees;
-                    paths.observe(f.path, Access::Disagrees);
+                    paths.observe(f.path, Access::Disagrees, paths.ticket());
                 }
             }
         }

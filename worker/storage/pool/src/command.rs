@@ -221,6 +221,8 @@ pub(crate) struct Command {
     pub work: Work,
     pub attempts: u32,
     pub class: crate::class::Class,
+    /// When it was first refused for its path's sake.
+    pub first_refused: Option<std::time::Instant>,
 }
 
 impl Command {

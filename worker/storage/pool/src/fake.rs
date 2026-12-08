@@ -60,6 +60,7 @@ pub(crate) struct State {
     disks: Mutex<Vec<Vec<u8>>>,
     access: Mutex<HashMap<(usize, u32), AnaState>>,
     detached: Mutex<HashSet<(usize, u32)>>,
+    refusing: Mutex<HashMap<(usize, u32), u16>>,
     change: AtomicU64,
     pub log_reads: AtomicU64,
     /// I/O commands taken (not refused), by path and NSID.
@@ -91,6 +92,7 @@ impl Fake {
             disks: Mutex::new(vec![vec![0u8; options.size]; namespaces]),
             access: Mutex::new(HashMap::new()),
             detached: Mutex::new(HashSet::new()),
+            refusing: Mutex::new(HashMap::new()),
             change: AtomicU64::new(0),
             log_reads: AtomicU64::new(0),
             taken: Mutex::new(HashMap::new()),
@@ -142,6 +144,15 @@ impl Fake {
     pub fn set_access(&self, path: usize, nsid: u32, state: AnaState) {
         lock(&self.state.access).insert((path, nsid), state);
         self.state.change.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Refuses every command on namespace `nsid` through `path` with
+    /// `status`, whatever its log says, or no longer.
+    pub fn refuse_always(&self, path: usize, nsid: u32, status: Option<u16>) {
+        match status {
+            Some(status) => lock(&self.state.refusing).insert((path, nsid), status),
+            None => lock(&self.state.refusing).remove(&(path, nsid)),
+        };
     }
 
     /// Attaches namespace `nsid` to the controllers of `path`, or detaches it.
@@ -238,6 +249,9 @@ impl State {
     fn refusal(&self, path: usize, nsid: u32) -> Option<u16> {
         if !self.attached(path, nsid) {
             return Some(INVALID_NAMESPACE);
+        }
+        if let Some(&status) = lock(&self.refusing).get(&(path, nsid)) {
+            return Some(status);
         }
         self.options.ana?;
         let code = match self.state_of(path, nsid) {

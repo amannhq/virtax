@@ -104,6 +104,51 @@ fn a_command_refused_for_its_path_is_sent_again_without_counting_a_try_whatever_
 }
 
 #[test]
+fn after_a_refusal_for_its_path_while_the_path_serves_the_volume_flushes_again() {
+    let f = fake(ana(5), 1);
+    let v = connect(&f, 1, Duration::from_secs(2));
+    v.write(0, &pattern(10, 4096)).expect("writes");
+    v.flush().expect("flushes");
+    f.trouble(1, Trouble::Refuse(0x0303));
+    for round in 0..3u64 {
+        v.write(round * 4096, &pattern(11 + round, 4096))
+            .expect("writes");
+        v.flush()
+            .unwrap_or_else(|e| panic!("round {round} flushes once the path serves again: {e}"));
+    }
+}
+
+#[test]
+fn a_path_that_refuses_for_ever_while_its_log_says_it_serves_fails_the_command_after_the_transition_time()
+ {
+    let f = fake(ana(2), 2);
+    let v = connect(&f, 2, Duration::from_secs(1));
+    v.write(0, &pattern(12, 4096)).expect("writes");
+    f.refuse_always(0, 1, Some(0x0302));
+    f.refuse_always(1, 1, Some(0x0303));
+    let admins = f.state.admins.load(Ordering::SeqCst);
+    let start = Instant::now();
+    match v.write(0, &pattern(13, 4096)) {
+        Err(PoolError::Unavailable(_)) => {}
+        other => panic!("expected the command to fail, got {other:?}"),
+    }
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(6),
+        "failed after {took:?}, near the two second transition time"
+    );
+    let set_up = f.state.admins.load(Ordering::SeqCst) - admins;
+    assert!(
+        set_up <= 64,
+        "{set_up} controllers set up while refused, for two connections and two paths: starting again backs off, to about ten times a transition time each"
+    );
+    f.refuse_always(0, 1, None);
+    f.refuse_always(1, 1, None);
+    assert!(until(SEEN, || v.write(0, &pattern(14, 4096)).is_ok()));
+    assert!(until(SEEN, || v.flush().is_ok()));
+}
+
+#[test]
 fn a_target_without_asymmetric_access_treats_a_path_refusal_as_before() {
     let f = fake(Options::default(), 2);
     let v = connect(&f, 2, Duration::from_secs(2));

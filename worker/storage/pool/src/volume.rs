@@ -243,6 +243,7 @@ pub(crate) struct Shared {
     sessions: AtomicU64,
     pub paths: Paths,
     path_wakes: Vec<Wake>,
+    refusing_said: AtomicBool,
 }
 
 pub(crate) struct Up {
@@ -252,6 +253,7 @@ pub(crate) struct Up {
     path: usize,
     keep_alive_at: Instant,
     read_at: Instant,
+    since: Instant,
     failures: u32,
 }
 
@@ -312,6 +314,7 @@ impl Shared {
             sessions: AtomicU64::new(0),
             path_wakes: (0..paths.len()).map(|_| Wake::default()).collect(),
             paths,
+            refusing_said: AtomicBool::new(false),
         }))
     }
 
@@ -371,7 +374,9 @@ impl Shared {
             if session.is_some_and(|id| id != link.session.id) {
                 continue;
             }
-            if session.is_none() && !self.paths.serves(link.session.at) {
+            if session.is_none()
+                && (!self.paths.serves(link.session.at) || !link.session.is_alive())
+            {
                 continue;
             }
             match link.try_send(command) {
@@ -432,6 +437,9 @@ impl Shared {
         };
         match outcome {
             Outcome::Done => {
+                if command.first_refused.is_some() {
+                    self.refusing_said.store(false, Ordering::SeqCst);
+                }
                 if command.work.writes() {
                     self.soil(session);
                 }
@@ -440,8 +448,17 @@ impl Shared {
             }
             Outcome::Refused(status) if self.paths.ana && status.ana().is_some() => {
                 let state = status.ana().unwrap_or(AnaState::Inaccessible);
-                tracing::debug!(%status, path = %session.path, "pool command refused for its path's sake, sending it again");
                 self.refused_for_path(session, state);
+                let mut command = command;
+                let first = *command.first_refused.get_or_insert_with(Instant::now);
+                let refused_for = first.elapsed();
+                if refused_for > self.paths.transition {
+                    if !self.refusing_said.swap(true, Ordering::SeqCst) {
+                        tracing::warn!(%status, path = %session.path, refused_for = ?refused_for, transition = ?self.paths.transition, "the target has refused a pool command for its path's sake for longer than it says a change takes; the command fails");
+                    }
+                    return self.fail(command, PoolError::Unavailable(refused_for));
+                }
+                tracing::debug!(%status, path = %session.path, "pool command refused for its path's sake, sending it again");
                 self.resend(command);
             }
             Outcome::Refused(status) if status.do_not_retry() => {
@@ -472,7 +489,7 @@ impl Shared {
 
     fn refused_for_path(&self, session: &Arc<Session>, state: AnaState) {
         let path = session.at;
-        self.take(path, Access::Ana(state));
+        self.take(path, Access::Ana(state), self.paths.ticket());
         self.paths.reread[path].store(true, Ordering::SeqCst);
         self.wake_path(path);
     }
@@ -494,8 +511,8 @@ impl Shared {
     /// Takes what the target said `path` is to the volume, logs a change once,
     /// and ends the sessions of every path that stopped serving with it, so
     /// that what they took and did not flush is written again.
-    pub fn take(&self, path: usize, access: Access) -> Option<Turned> {
-        let turned = self.paths.observe(path, access)?;
+    pub fn take(&self, path: usize, access: Access, ticket: u64) -> Option<Turned> {
+        let turned = self.paths.observe(path, access, ticket)?;
         let address = self.target.paths[path];
         match access {
             Access::Ana(AnaState::PersistentLoss) | Access::Disagrees => {
@@ -549,8 +566,9 @@ impl Shared {
         }
         let path = reader.path;
         let forced = forced || self.paths.reread[path].swap(false, Ordering::SeqCst);
+        let ticket = self.paths.ticket();
         if let Some(access) = reader.read(c, forced, self.paths.changes())? {
-            self.take(path, access);
+            self.take(path, access, ticket);
         }
         if self.paths.to_check(path) {
             self.check_serving(path, c)?;
@@ -569,14 +587,14 @@ impl Shared {
             }
             Ok(()) => {
                 tracing::warn!(path = %address, "a path of the pool volume takes smaller commands than the volume was connected with; it is not used");
-                self.take(path, Access::Disagrees);
+                self.take(path, Access::Disagrees, self.paths.ticket());
             }
             Err(Fault::NoNamespace) => {
-                self.take(path, Access::Unattached);
+                self.take(path, Access::Unattached, self.paths.ticket());
             }
             Err(fault) => {
                 tracing::warn!(path = %address, %fault, "a path of the pool volume tells it otherwise; it is not used");
-                self.take(path, Access::Disagrees);
+                self.take(path, Access::Disagrees, self.paths.ticket());
             }
         }
         Ok(())
@@ -594,6 +612,7 @@ impl Shared {
                 work,
                 attempts: 0,
                 class,
+                first_refused: None,
             });
         }
     }
@@ -802,6 +821,7 @@ impl Shared {
             path,
             keep_alive_at: Instant::now() + KEEP_ALIVE_EVERY,
             read_at: Instant::now(),
+            since: Instant::now(),
             failures: 0,
         });
         let mut last = None;
@@ -863,6 +883,7 @@ impl Shared {
     }
 
     fn supervise(self: Arc<Self>, index: usize, mut state: State) {
+        let mut restarts = 0u32;
         loop {
             if self.is_closing() {
                 if let State::Up(mut up) = state {
@@ -905,15 +926,28 @@ impl Shared {
                     },
                 },
                 State::Up(mut up) => match self.tend(&mut up) {
-                    Ok(()) if self.paths.serves(up.path) => State::Up(up),
-                    Ok(()) => {
+                    Ok(()) if self.paths.serves(up.path) && up.session.is_alive() => State::Up(up),
+                    Ok(()) if self.paths.serves(up.path) => {
                         let fault = Fault::NotServed(self.paths.state(up.path));
-                        tracing::info!(controller = index, path = %up.session.path, %fault, "pool controller leaves a path that no longer serves the volume");
+                        let after = self.settle_after(&up, &mut restarts, Duration::ZERO);
+                        tracing::info!(controller = index, path = %up.session.path, after = ?after, "pool controller starts again: its path stopped serving the volume for a moment, and what it took since its last flush is written again");
                         self.teardown(&up, &fault);
                         up.controller.shut_down();
                         State::Down {
                             attempt: 0,
-                            at: now,
+                            at: now + after,
+                            path: up.path,
+                        }
+                    }
+                    Ok(()) => {
+                        let fault = Fault::NotServed(self.paths.state(up.path));
+                        let after = self.settle_after(&up, &mut restarts, Duration::ZERO);
+                        tracing::info!(controller = index, path = %up.session.path, %fault, after = ?after, "pool controller leaves a path that no longer serves the volume");
+                        self.teardown(&up, &fault);
+                        up.controller.shut_down();
+                        State::Down {
+                            attempt: 0,
+                            at: now + after,
                             path: up.path + 1,
                         }
                     }
@@ -930,6 +964,21 @@ impl Shared {
             };
             self.wakes[index].wait(TICK);
         }
+    }
+
+    /// How long a controller that leaves its path or starts again waits first:
+    /// not at all when it had been up a keep-alive or longer; otherwise longer
+    /// each time, up to a tenth of the transition time, so that a target that
+    /// keeps refusing while its log says the path serves is not met with a
+    /// storm of connections.
+    fn settle_after(&self, up: &Up, restarts: &mut u32, settled: Duration) -> Duration {
+        if up.since.elapsed() >= KEEP_ALIVE_EVERY {
+            *restarts = 0;
+            return settled;
+        }
+        let after = backoff(*restarts).min(self.paths.unserved_every(KEEP_ALIVE_EVERY));
+        *restarts += 1;
+        after
     }
 
     /// Keeps a controller on `path` that reads what the path is to the volume
