@@ -101,8 +101,26 @@ before_sha=$(head -n 1 "$here/../../release/before" 2>/dev/null | tr -d '[:space
 . "$here/move-common.sh"
 stopped_worker=""
 trap 'release_stopped; cleanup' EXIT
+# A move around a reading that comes back empty is unread: refused at the end, never passed or failed.
+MOVE_UNREAD=refuse
+# A move's window in the source worker's log starts at that worker's own clock, never the caller's.
+move_since() { clock_of "$1" 2>/dev/null || echo "?"; }
 
-refuse() { say "REFUSED: $*"; echo "REFUSED: $*" >"$state/refused"; exit 2; }
+# Ends the run REFUSED (2) for a reason that is not the build's; but when a failure was recorded before, the run ends
+# FAIL (1) with those failures and then the refusal's reason, so that no failure is hidden behind a refusal.
+refuse() {
+    if [ -s "$state/failures" ]; then
+        say "FAIL, then refused: $*"
+        echo "FAIL"
+        cat "$state/failures"
+        echo "and then refused: $*"
+        echo "FAIL, then refused: $*" >"$state/refused"
+        exit 1
+    fi
+    say "REFUSED: $*"
+    echo "REFUSED: $*" >"$state/refused"
+    exit 2
+}
 on_worker() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$(ssh_to "$1")" "sudo -n bash -s -- $(printf '%q ' "${@:2}")"; }
 
 # The staged commit whose virtax-worker WORKER's worker unit runs, by the sha of its program; empty when none is.
@@ -214,8 +232,8 @@ one_copy() {
     local name=$1 what=$2 expected=${3:-} id on phase line until=$((SECONDS + 90)) wrong
     id=$(id_of "$name")
     while :; do
-        on=$(on_of "$id")
-        phase=$(phase_of "$id")
+        on=$(on_of "$id") || refuse "where $name is cannot be read, so its one copy cannot be judged ($what)"
+        phase=$(phase_of "$id") || refuse "the phase of $name cannot be read, so its one copy cannot be judged ($what)"
         wrong=""
         [ "$phase" = running ] || wrong="it is $phase on $on"
         for worker in "$a" "$b"; do
@@ -243,13 +261,25 @@ judge_line() {
     outcome=$(cut -f4 <<<"$line")
     path=$(cut -f5 <<<"$line")
     why=$(cut -f8 <<<"$line")
+    local where
     case "$outcome" in
-    moved) ;;
+    moved)
+        # A move whose path cannot be read in the source's log (neither its switch nor its point there) is not judged
+        # as either: it is unread, and refused at the end.
+        if [ "$path" = - ]; then
+            echo "$name move $(cut -f2 <<<"$line") $(cut -f3 <<<"$line"): moved, but neither its switch nor its point is read in the source's log" >>"$state/unread"
+            return
+        fi
+        ;;
     called-off)
         # A clean refusal by the saved state's version (an older vmm refusing a newer VERSION, the machine running on
         # at its source), as rule carried allows: only when the reason names the version and the machine still runs
         # on the worker it left; anything else stays a failure.
-        if grep -q -i "version" <<<"$why" && [ "$(on_of "$(id_of "$name")")" = "$(cut -f3 <<<"$line" | cut -d'>' -f1)" ]; then
+        if ! where=$(on_of "$(id_of "$name")"); then
+            echo "$name move $(cut -f2 <<<"$line") $(cut -f3 <<<"$line"): called off, and where it is cannot be read" >>"$state/unread"
+            return
+        fi
+        if grep -q -i "version" <<<"$why" && [ "$where" = "$(cut -f3 <<<"$line" | cut -d'>' -f1)" ]; then
             echo "$name move $(cut -f2 <<<"$line") $(cut -f3 <<<"$line"): refused by version, as rule carried allows: $why" | tee -a "$state/refused-by-version" >&2
         else
             failed "$name move $(cut -f2 <<<"$line") $(cut -f3 <<<"$line"): called off between the builds: $why"
@@ -268,6 +298,7 @@ host_stop_at_last() {
     local node=$1 id=$2 wait=$3 argv log pid line found=""
     argv=$(systemctl show -p ExecStart --value "virtax-worker-$node")
     log=$(dirname "$(grep -o -- '--config [^ ;]*' <<<"$argv" | head -1 | cut -d' ' -f2)")/worker.log
+    [ -f "$log" ] || { echo "no worker.log at $log"; return 3; }
     pid=$(systemctl show -p MainPID --value "virtax-worker-$node")
     while IFS= read -r line; do
         case "$line" in *"$id"*) case "$line" in *"the last of a moving machine is here"*) found=1; break ;; esac ;; esac
@@ -351,6 +382,18 @@ release_stopped() {
     say "the run ends with $worker's worker stopped (pid $pid): it is killed and started again"
     on_host "$worker" host_kill_and_start "$worker" "$pid" >&2 || say "$worker's worker could not be killed and started again: look at it"
     stopped_worker=""
+}
+
+# Whether the storage server stayed through a worker's kill, from host_kill_and_start's words: "stayed" (one pid,
+# not 0, before and after), "changed" (two pids), or "unread" (a pid missing or 0, or no such line).
+storage_stayed() {
+    local before after
+    read -r before after < <(sed -nE 's/^storage server pid ([0-9]*) before, ([0-9]*) after$/\1 \2/p' <<<"$1")
+    if [[ "${before:-}" =~ ^[1-9][0-9]*$ ]] && [[ "${after:-}" =~ ^[1-9][0-9]*$ ]]; then
+        [ "$before" = "$after" ] && echo stayed || echo changed
+    else
+        echo unread
+    fi
 }
 
 # The regions WORKER's host module holds of machine NAME; fails when what WORKER holds cannot be read.
@@ -516,6 +559,10 @@ restart_during() {
         wait "$watch"
         line=$(head -n 1 "$state/stop.$order.$try")
         pid=$(awk '$1 == "stopped" { print $2 }' <<<"$line")
+        if [[ "$line" == "no worker.log at "* ]]; then
+            wait "$moved"
+            refuse "$to's log cannot be watched for the machine's last: $line ($order, try $try)"
+        fi
         if [ -z "$pid" ]; then
             wait "$moved"
             say "kill of $to's worker ($order, try $try): $line"
@@ -574,8 +621,11 @@ restart_during() {
             "$(sort -u <<<"$phases" | sed '/^$/d')" \
             "$(printf '%s\n%s' "$refused_a" "$refused_b" | sed '/^$/d')" \
             "$agreed")
-        grep -qE '^storage server pid ([1-9][0-9]*) before, \1 after$' <<<"$kill" ||
-            failed "$name: $to's storage server did not stay through its worker's kill, or its pid could not be read ($order, try $try): $(grep 'storage server' <<<"$kill")"
+        case "$(storage_stayed "$kill")" in
+        stayed) ;;
+        changed) failed "$name: $to's storage server did not stay through its worker's kill ($order, try $try): $(grep 'storage server' <<<"$kill")" ;;
+        *) refuse "$to's storage server's pid could not be read around its worker's kill ($order, try $try): $(grep 'storage server' <<<"$kill" || echo 'no line')" ;;
+        esac
         case "$verdict" in
         pass:*) say "kill of $to's worker ($order, try $try): $name ${verdict#pass: }" ;;
         *)
@@ -592,7 +642,8 @@ restart_during() {
             token=$(token_of "$other")
             [ -n "$token" ] && [ "$token" = "$token_before" ] ||
                 failed "$other, on $to beside the kill ($order, try $try): its memory token is ${token:-unreadable} where it was ${token_before:-unreadable}"
-            [ "$(phase_of "$(id_of "$other")")" = running ] || failed "$other, on $to beside the kill ($order, try $try): it is $(phase_of "$(id_of "$other")")"
+            phase=$(phase_of "$(id_of "$other")") || refuse "the phase of $other, on $to beside the kill, cannot be read ($order, try $try)"
+            [ "$phase" = running ] || failed "$other, on $to beside the kill ($order, try $try): it is $phase"
             one_copy "$other" "the kill of $to's worker beside it ($order, try $try)" "${regions_before[$i]}"
             judge_inside "$other" "$(cut -d' ' -f2- <<<"${tokens_before[$i]}")" "the kill of $to's worker beside it ($order, try $try)"
             echo "$other" >>"$state/copy-after"

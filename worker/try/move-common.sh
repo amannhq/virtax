@@ -152,19 +152,33 @@ move_said() {
         "$(awk -v u="${held:-}" 'BEGIN { if (u == "") print "-"; else printf "%.1f", u / 1000 }')" "${why:--}"
 }
 
+# Where a move's window in the source worker's log starts: this machine's clock, unless the script gives its own
+# (the cross-build gate reads the source worker's).
+move_since() { date -u +%Y-%m-%dT%H:%M:%S; }
+
 # Moves machine NAME to TO and judges the move; N names it. Appends its line to moves.tsv and prints it. A move
-# that is not over within WAIT (300 s) is a failure; one called off is not, and says why.
+# that is not over within WAIT (300 s) is a failure; one called off is not, and says why. One around a reading that
+# cannot be made (where the machine is, or the window's start) fails too, as "lost", unless MOVE_UNREAD=refuse: then
+# it is "unread", kept in $state/unread for the script to refuse.
 move_once() {
     local name=$1 to=$2 n=$3 id from since answer status on outcome said
     id=$(id_of "$name")
     from=$(on_of "$id")
-    since=$(date -u +%Y-%m-%dT%H:%M:%S)
+    since=$(move_since "$from")
     answer=$(timeout "${WAIT:-300}" "$vx" --json machine move "$id" --to "$to" --wait 2>&1)
     status=$?
     on=$(on_of "$id")
-    if [ "$from" = "?" ] || [ "$on" = "?" ]; then
-        outcome=unread
-        echo "$name move $n: where it is could not be read (before: $from, after: $on; vx said $status)" >>"$state/unread"
+    if [ "$from" = "?" ] || [ "$on" = "?" ] || [ "$since" = "?" ]; then
+        case "${MOVE_UNREAD:-fail}" in
+        refuse)
+            outcome=unread
+            echo "$name move $n: where it is, or its window's start, could not be read (before: $from, after: $on, since: $since; vx said $status)" >>"$state/unread"
+            ;;
+        *)
+            outcome=lost
+            failed "$name move $n $from>$to: where it is could not be read (before: $from, after: $on; vx said $status: $(tr '\n' ' ' <<<"$answer" | cut -c1-200))"
+            ;;
+        esac
     elif [ "$on" = "$to" ]; then
         outcome=moved
     elif [ "$on" = "$from" ]; then

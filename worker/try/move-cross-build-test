@@ -32,10 +32,14 @@ for name in ("host_stop_at_last() {", "host_kill_and_start() {", "host_made_sinc
              "disk_read_whole() {", "copies_after_kills() {", "hostid_of() {", "compare_ready() {",
              "machines_on() {", "vmms_on() {", "reader_worker() {", "compare_pool() {", "compare_words() {",
              "machines_json() {", "others_on() {", "known_only() {", "beside_on() {", "holds_of() {",
-             "regions_on() {", "clock_of() {", "on_host() {"):
+             "regions_on() {", "clock_of() {", "on_host() {", "judge_line() {", "storage_stayed() {",
+             "one_copy() {"):
     start = text.index("\n" + name) + 1
     print(text[start:text.index("\n}\n", start) + 3])
-# The gate's own on_worker, kept as real_on_worker: the tests below go through it with a stand-in ssh.
+# The gate's own refuse, kept as real_refuse, and its on_worker, kept as real_on_worker: the tests below go through
+# them, the second with a stand-in ssh.
+start = text.index("\nrefuse() {") + 1
+print("real_" + text[start:text.index("\n}\n", start) + 3])
 start = text.index("\non_worker() {") + 1
 print("real_" + text[start:text.index("\n", start)])
 common = open(sys.argv[1].rsplit("/", 1)[0] + "/move-common.sh").read()
@@ -45,6 +49,8 @@ for name in ("pattern_of() {", "judge_inside() {", "record_of() {", "move_once()
 for name in ("on_of() {", "phase_of() {"):
     start = common.index("\n" + name) + 1
     print("real_" + common[start:common.index("\n", start)])
+start = common.index("\nmove_since() {") + 1
+print(common[start:common.index("\n", start)])
 PY
 )"
 # The stand-in systemctl: the worker unit's command line names the config in $here/worker and the vmms in $here/vmm;
@@ -464,9 +470,63 @@ echo '{"id": "mch_x", "on": "w1", "phase": "PHASE_RUNNING"}' >"$state/get.mch_x"
 check "a record read answers where the machine is and its phase" '[ "$(real_on_of mch_x)" = w1 ] && [ "$(real_phase_of mch_x)" = running ]'
 echo mch_x >"$state/m-disk-1.id"
 move_said() { printf -- '-\t-\t-\t-'; }
-line=$( on_of() { echo "?"; }; move_once m-disk-1 w1 9 )
-check "a move whose machine cannot be found afterwards is unread, said so, and fails nothing" \
-    '[ "$(cut -f4 <<<"$line")" = unread ] && grep -q "m-disk-1 move 9: where it is could not be read" "$state/unread" && [ ! -s "$state/failures" ]'
+line=$( on_of() { echo "?"; }; MOVE_UNREAD=refuse move_once m-disk-1 w1 9 )
+check "for the gate (MOVE_UNREAD=refuse) a move whose machine cannot be found afterwards is unread, said so, and fails nothing" \
+    '[ "$(cut -f4 <<<"$line")" = unread ] && grep -q "m-disk-1 move 9: where it is, or its window.s start, could not be read" "$state/unread" && [ ! -s "$state/failures" ]'
+
+fresh
+line=$( on_of() { echo "?"; }; move_once m-disk-1 w1 10 )
+check "for every other script a move whose machine cannot be found afterwards fails, as lost, as before" \
+    '[ "$(cut -f4 <<<"$line")" = lost ] && grep -q "m-disk-1 move 10 .*where it is could not be read" "$state/failures" && [ ! -e "$state/unread" ]'
+fresh
+line=$( on_of() { echo w0; }; move_since() { echo "?"; }; MOVE_UNREAD=refuse move_once m-disk-1 w1 11 )
+check "a move whose window's start (the source worker's clock) cannot be read is unread for the gate" \
+    '[ "$(cut -f4 <<<"$line")" = unread ] && grep -q "since: ?" "$state/unread" && [ ! -s "$state/failures" ]'
+
+# A refusal never hides a failure recorded before it.
+fresh
+out=$(real_refuse "a reading came back empty" 2>/dev/null); code=$?
+check "with nothing failed, a refusal ends REFUSED (2), said" \
+    '[ "$code" = 2 ] && [ "$(cat "$state/refused")" = "REFUSED: a reading came back empty" ] && grep -qx "REFUSED: a reading came back empty" "$state/said"'
+echo "12:00:00 m-disk-1 after the kill: booted afresh" >"$state/failures"
+out=$(real_refuse "a reading came back empty" 2>/dev/null); code=$?
+check "after a failure, a refusal ends FAIL (1) with the failure and then its own reason" \
+    '[ "$code" = 1 ] && [[ "$out" == "FAIL"*"booted afresh"*"and then refused: a reading came back empty" ]]'
+
+# The point rule: a moved move whose path cannot be read is unread, never passed as not through a point.
+fresh
+judge_line "$(printf 'm-disk-1\t3\tw0>w1\tmoved\t-\t-\t-\t-')"
+check "a moved move with no path read in the source's log is unread, not passed" \
+    'grep -q "m-disk-1 move 3 w0>w1: moved, but neither its switch nor its point" "$state/unread" && [ ! -s "$state/failures" ]'
+fresh
+judge_line "$(printf 'm-disk-1\t4\tw0>w1\tmoved\tswitch\t40.1\t40.2\t-')"
+check "a moved move read as a switch passes, unread nothing" '[ ! -e "$state/unread" ] && [ ! -s "$state/failures" ]'
+fresh
+( XBUILD_POINTS="" judge_line "$(printf 'm-disk-1\t5\tw0>w1\tmoved\tpoint(NotPrepared)\t-\t-\t-')" )
+check "a move through a point still fails" 'grep -q "through a point between the builds" "$state/failures"'
+fresh
+( on_of() { echo "?"; return 1; }; judge_line "$(printf 'm-disk-1\t6\tw0>w1\tcalled-off\t-\t-\t-\tthe VERSION is newer')" )
+check "a called-off move whose machine cannot be found is unread, not failed by the version rule" \
+    'grep -q "called off, and where it is cannot be read" "$state/unread" && [ ! -s "$state/failures" ]'
+
+# A machine's location or phase that cannot be read refuses its one-copy judgment.
+fresh
+out=$( on_of() { echo "?"; return 1; }; one_copy m-disk-1 "a test" 2>/dev/null ); code=$?
+check "one_copy refuses when where the machine is cannot be read" '[ "$code" = 2 ] && [[ "$out" == "REFUSED: where m-disk-1 is cannot be read"* ]]'
+out=$( on_of() { echo w0; }; phase_of() { echo "?"; return 1; }; one_copy m-disk-1 "a test" 2>/dev/null ); code=$?
+check "one_copy refuses when the machine's phase cannot be read" '[ "$code" = 2 ] && [[ "$out" == "REFUSED: the phase of m-disk-1 cannot be read"* ]]'
+
+# The storage server's pid around a kill: one pid stays, two change, none (or 0) is unread.
+check "the storage server's pid read the same before and after: stayed" '[ "$(storage_stayed "storage server pid 4242 before, 4242 after")" = stayed ]'
+check "two pids: changed" '[ "$(storage_stayed "storage server pid 4242 before, 4300 after")" = changed ]'
+check "a pid missing, 0, or no such line: unread, never stayed nor changed" \
+    '[ "$(storage_stayed "storage server pid  before,  after")" = unread ] && [ "$(storage_stayed "storage server pid 0 before, 0 after")" = unread ] && [ "$(storage_stayed "killed 1 at 12:00")" = unread ]'
+
+# Watching for the machine's last needs the worker's log there.
+mv "$log" "$log.away"
+check "with no worker.log the stop at the last says so and fails (3), stopping nothing" \
+    '[[ "$(host_stop_at_last node-1 mch_x 1)" == "no worker.log at "* ]] && ( host_stop_at_last node-1 mch_x 1 >/dev/null; [ $? = 3 ] )'
+mv "$log.away" "$log"
 
 # The comparison's own words are kept whole when it refuses or stops.
 printf 'progress\nSTOPPED: the storage server of w1 reported a lost pool connection; %s\nlast\n' "$(printf 'x%.0s' $(seq 700))" >"$state/compare.err"
