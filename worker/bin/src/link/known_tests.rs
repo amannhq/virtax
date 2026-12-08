@@ -90,7 +90,10 @@ async fn what_the_cluster_shows_already_is_not_reported_again_when_it_is_told_ag
         hear(
             &cluster,
             &heard,
-            told(wire::told::Told::Whole(wire::TellWhole { layer: layer() })),
+            told(wire::told::Told::Whole(wire::TellWhole {
+                layer: layer(),
+                of: None,
+            })),
         )
         .await;
         hear(

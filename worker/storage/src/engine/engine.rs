@@ -601,7 +601,7 @@ impl Engine {
                 )));
             }
             if layer.phase() == Phase::Whole {
-                self.tell_whole_unless_agreed(name, segments);
+                self.tell_whole_unless_agreed(&layer, segments);
             }
             return Ok(layer);
         }
@@ -616,8 +616,9 @@ impl Engine {
         if !found.map.is_empty()
             && let Some(layer) = self.whole_layer(name, &found, end)?
         {
+            layer.found_whole_at(found_places(&found));
             self.remember(&layer);
-            self.tell_whole_unless_agreed(name, segments);
+            self.tell_whole_unless_agreed(&layer, segments);
             return Ok(layer);
         }
         found.refuse_overwritten(&any)?;
@@ -637,11 +638,12 @@ impl Engine {
         Err(EngineError::NotWhole(any))
     }
 
-    /// Tells that layer `name`, whole in the pool, is whole when this storage
+    /// Tells that `layer`, whole in the pool, is whole when this storage
     /// server has not told it since it started and the cluster still has
     /// places held for it: its whole was told before and never agreed (the
     /// worker told stopped first), and nothing else lets go of those places.
-    fn tell_whole_unless_agreed(&self, name: &LayerName, segments: &[Segment]) {
+    fn tell_whole_unless_agreed(&self, layer: &Layer, segments: &[Segment]) {
+        let name = &layer.name;
         if self.shared.told_whole(name) {
             return;
         }
@@ -655,7 +657,10 @@ impl Engine {
             return;
         }
         tracing::warn!(layer = %name, ?held, "a layer whole in the pool still has places held for it: it is told whole again");
-        self.shared.tell(Told::Whole(any));
+        self.shared.tell(Told::Whole {
+            layer: any,
+            of: layer.whole_places(),
+        });
     }
 
     /// Tells again that each of `layers` that is whole here is whole, when
@@ -676,7 +681,10 @@ impl Engine {
             });
             if held_here {
                 tracing::warn!(%volume, layer = %layer.name, "a layer this worker made whole still has places held for it as the volume is let go: it is told whole again");
-                self.shared.tell(Told::Whole(any));
+                self.shared.tell(Told::Whole {
+                    layer: any,
+                    of: layer.whole_places(),
+                });
             }
         }
     }
@@ -1050,7 +1058,11 @@ impl Engine {
         let opened = match fits {
             Ok(()) => self.recovered(name, &found, Phase::Live),
             Err(_) if !found.log.is_empty() => self.replayed(name, &found, end, Phase::Live),
-            Err(_) => self.fresh(name),
+            Err(_) => self.fresh(name).inspect(|layer| {
+                if !segments.iter().any(|segment| segment.layer() == Some(&any)) {
+                    layer.began_here();
+                }
+            }),
         };
         let refused = match &opened {
             Ok(layer) => short_of_left(volume, layer, left).err(),
@@ -1106,7 +1118,9 @@ impl Engine {
     }
 
     pub(super) fn fresh_layer(&self, name: &LayerName) -> Result<Arc<Layer>, EngineError> {
-        self.fresh(name)
+        let layer = self.fresh(name)?;
+        layer.began_here();
+        Ok(layer)
     }
 
     pub(super) fn keep(&self, layer: &Arc<Layer>) {
@@ -1167,6 +1181,7 @@ impl Engine {
             )));
         }
         let fresh = self.fresh(&live)?;
+        fresh.began_here();
         let started = Instant::now();
         let mut frozen = chain.frozen.clone();
         frozen.push(Arc::clone(&old));
@@ -1629,4 +1644,19 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Every place a whole disk layer was found to be made of: each place the
+/// cluster has for it whose header is the layer's, log, map and checkpoint.
+fn found_places(found: &Found) -> Vec<(PoolName, u64)> {
+    let mut places: Vec<(PoolName, u64)> = found
+        .log
+        .values()
+        .chain(found.map.values())
+        .chain(found.checkpoint.values())
+        .map(|place| (place.name.clone(), place.at))
+        .collect();
+    places.sort();
+    places.dedup();
+    places
 }

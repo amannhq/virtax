@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -119,7 +119,34 @@ impl Record {
     }
 
     fn whole(&self, layer: &AnyLayer) -> bool {
-        self.told().contains(&Told::Whole(layer.clone()))
+        self.told()
+            .iter()
+            .any(|told| matches!(told, Told::Whole { layer: whole, .. } if whole == layer))
+    }
+
+    /// The places each whole told of `layer` names, in order: none for a
+    /// whole that names none.
+    fn wholes_of(&self, layer: &AnyLayer) -> Vec<Option<BTreeSet<(PoolName, u64)>>> {
+        self.told()
+            .into_iter()
+            .filter_map(|told| match told {
+                Told::Whole { layer: whole, of } if whole == *layer => {
+                    Some(of.map(|of| of.into_iter().collect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The places the record has for `layer`, held or sealed.
+    fn places_of(&self, layer: &AnyLayer) -> BTreeSet<(PoolName, u64)> {
+        let state = self.state.lock().expect("record");
+        state
+            .segments
+            .iter()
+            .filter(|segment| segment.layer() == Some(layer))
+            .map(|segment| (segment.on.clone(), segment.at))
+            .collect()
     }
 
     fn sealed(&self, layer: &AnyLayer) -> usize {
@@ -203,7 +230,7 @@ impl Cluster for View {
     fn tell(&self, told: Told) {
         let mut state = self.record.state.lock().expect("record");
         let sealing = match &told {
-            Told::Whole(layer) => Some(layer.clone()),
+            Told::Whole { layer, .. } => Some(layer.clone()),
             Told::Kept(point) => Some(AnyLayer::State(point.clone())),
             _ => None,
         };
@@ -1522,6 +1549,13 @@ fn a_frozen_layer_left_unfinished_is_finished_after_a_restart() {
         place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
         "{:?}",
         place.record.told()
+    );
+    assert_eq!(
+        place
+            .record
+            .wholes_of(&AnyLayer::Disk(LayerName::from("v-0"))),
+        [None],
+        "a layer finished by a storage server started again after its writing names no place: it does not know them all"
     );
     place
         .record
@@ -4376,10 +4410,16 @@ fn a_layer_whole_in_the_pool_whose_whole_was_never_agreed_is_told_whole_again_wh
             .record
             .told()
             .iter()
-            .filter(|told| **told == Told::Whole(frozen.clone()))
+            .filter(|told| matches!(told, Told::Whole { layer, .. } if *layer == frozen))
             .count()
     };
     assert_eq!(wholes(&place), 1, "the drop made the frozen layer whole");
+    let every = place.record.places_of(&frozen);
+    assert_eq!(
+        place.record.wholes_of(&frozen),
+        [Some(every.clone())],
+        "the storage server that wrote the layer from its first names every place of it: its log, its checkpoints and its map"
+    );
     engine.stop();
     {
         let mut state = place.record.state.lock().expect("record");
@@ -4404,6 +4444,11 @@ fn a_layer_whole_in_the_pool_whose_whole_was_never_agreed_is_told_whole_again_wh
         wholes(&place),
         2,
         "the layer is told whole again while its places are held"
+    );
+    assert_eq!(
+        place.record.wholes_of(&frozen)[1],
+        Some(every),
+        "opened again from the pool, it names every place whose header is the layer's"
     );
     let held = place
         .record

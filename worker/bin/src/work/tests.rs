@@ -1708,6 +1708,7 @@ fn told(told: wire::told::Told) -> Told {
 fn whole(layer: wire::any_layer::Kind) -> Told {
     told(wire::told::Told::Whole(wire::TellWhole {
         layer: Some(wire::AnyLayer { kind: Some(layer) }),
+        of: None,
     }))
 }
 

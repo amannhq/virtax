@@ -1650,7 +1650,8 @@ impl Cluster for Real {
         let Reporting::Reported(reported) = reported::reporting(&change) else {
             return Err(format!("the cluster has no change for {change:?}"));
         };
-        self.report_and_wait(reported).await
+        self.report_and_wait(reported::under(self.rules(), reported))
+            .await
     }
 
     fn held(&self) -> Option<String> {
@@ -1668,7 +1669,9 @@ impl Cluster for Real {
                 None,
             );
         };
-        let (decided, outcome) = self.report_and_wait_answered(reported).await;
+        let (decided, outcome) = self
+            .report_and_wait_answered(reported::under(self.rules(), reported))
+            .await;
         let decided = match decided {
             Err(why) if why.starts_with(AGREED_WHILE_HELD) => Ok(()),
             decided => decided,
@@ -2014,7 +2017,7 @@ impl Cluster for Real {
             granted.unsure.retain(|_, places| !places.is_empty());
         }
         match reported::reporting(&change) {
-            Reporting::Reported(reported) => self.propose(reported),
+            Reporting::Reported(reported) => self.propose(reported::under(self.rules(), reported)),
             Reporting::Lacking(what) => {
                 tracing::warn!(
                     what,

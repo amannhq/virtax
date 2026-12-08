@@ -305,8 +305,18 @@ pub fn told(told: &Told) -> crate::Told {
                     ready: followed.ready,
                 })
             }
-            Told::Whole(layer) => crate::told::Told::Whole(crate::TellWhole {
+            Told::Whole { layer, of } => crate::told::Told::Whole(crate::TellWhole {
                 layer: Some(any_layer_out(layer)),
+                of: of.as_ref().map(|places| crate::Places {
+                    places: places
+                        .iter()
+                        .map(|(on, at)| crate::Segment {
+                            on: on.as_str().to_owned(),
+                            at: *at,
+                            r#use: None,
+                        })
+                        .collect(),
+                }),
             }),
             Told::Here(layer) => crate::told::Told::Here(crate::TellHere {
                 layer: layer.as_str().to_owned(),

@@ -1648,7 +1648,7 @@ fn a_held_takeover_given_up_after_a_storage_restart_is_never_frozen() {
     assert!(
         !after.iter().any(|told| matches!(
             told,
-            Told::Frozen { .. } | Told::Whole(_) | Told::Pushed { .. } | Told::GivenBack { .. }
+            Told::Frozen { .. } | Told::Whole { .. } | Told::Pushed { .. } | Told::GivenBack { .. }
         )),
         "nothing frozen, sealed, pushed or given back: {after:?}"
     );
@@ -1977,7 +1977,11 @@ impl Cluster for LosesWhole {
     }
 
     fn tell(&self, told: Told) {
-        if let Told::Whole(AnyLayer::Disk(layer)) = &told {
+        if let Told::Whole {
+            layer: AnyLayer::Disk(layer),
+            ..
+        } = &told
+        {
             let mut lose = self.lose.lock().expect("lose");
             if lose.as_ref() == Some(layer) {
                 *lose = None;
@@ -2041,7 +2045,7 @@ fn a_layer_whose_whole_was_lost_is_told_whole_again_before_the_volume_is_dropped
     let told = place.record.told()[since..].to_vec();
     let whole_v0 = told
         .iter()
-        .position(|told| *told == Told::Whole(AnyLayer::Disk(LayerName::from("v-0"))));
+        .position(|told| matches!(told, Told::Whole { layer, .. } if *layer == AnyLayer::Disk(LayerName::from("v-0"))));
     let dropped = told
         .iter()
         .position(|told| *told == Told::Dropped(volume.clone()));

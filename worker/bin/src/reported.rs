@@ -74,7 +74,7 @@ pub fn reporting(change: &Change) -> Reporting {
             to: phase(*to).into(),
             on: on.0.clone(),
         }),
-        Change::Whole(whole) => match layer(whole) {
+        Change::Whole { layer: whole, .. } => match layer(whole) {
             Some(name) => R::Whole(name),
             None => R::Kept(match whole {
                 AnyLayer::State(point) => point.0.clone(),
@@ -192,15 +192,75 @@ pub fn reporting(change: &Change) -> Reporting {
         }),
         Change::Pushed { .. } => return Reporting::Unreported,
     };
+    let whole_of = match change {
+        Change::Whole { of: Some(of), .. } => Some(cluster::Places {
+            places: of
+                .iter()
+                .map(|(on, at)| cluster::SegmentAt {
+                    on: on.0.clone(),
+                    at: *at,
+                })
+                .collect(),
+        }),
+        _ => None,
+    };
     Reporting::Reported(cluster::Reported {
         reported: Some(reported),
+        whole_of,
         ..Default::default()
     })
+}
+
+/// `reported` as a cluster on `rules` can read it: the places of a whole
+/// travel only once the fourth rules are agreed, since a node of a build
+/// before them would drop them without a word.
+pub fn under(rules: u32, mut reported: cluster::Reported) -> cluster::Reported {
+    if rules < 4 {
+        reported.whole_of = None;
+    }
+    reported
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wholes_places_travel_only_once_the_fourth_rules_are_agreed() {
+        let whole = |of: Option<Vec<(crate::names::PoolVolumeName, u64)>>| {
+            let Reporting::Reported(reported) = reporting(&Change::Whole {
+                layer: AnyLayer::Disk("v-1".into()),
+                of,
+            }) else {
+                panic!("a whole is reported");
+            };
+            reported
+        };
+        let named = whole(Some(vec![
+            ("storage-1".into(), 0),
+            ("storage-1".into(), 64 << 20),
+        ]));
+        let places = Some(cluster::Places {
+            places: vec![
+                cluster::SegmentAt {
+                    on: "storage-1".into(),
+                    at: 0,
+                },
+                cluster::SegmentAt {
+                    on: "storage-1".into(),
+                    at: 64 << 20,
+                },
+            ],
+        });
+        assert_eq!(under(4, named.clone()).whole_of, places);
+        assert_eq!(under(3, named.clone()).whole_of, None);
+        assert_eq!(under(3, named.clone()).reported, named.reported);
+        assert_eq!(
+            under(4, whole(None)).whole_of,
+            None,
+            "a storage server that does not know them all names none"
+        );
+    }
 
     #[test]
     fn a_point_taken_names_the_machine_it_was_taken_of() {
@@ -268,7 +328,10 @@ mod tests {
             ))
         );
         assert!(matches!(
-            reporting(&Change::Whole(AnyLayer::State("p".into()))),
+            reporting(&Change::Whole {
+                layer: AnyLayer::State("p".into()),
+                of: None,
+            }),
             Reporting::Reported(cluster::Reported {
                 reported: Some(cluster::reported::Reported::Whole(cluster::StoredLayerName {
                     name: Some(cluster::stored_layer_name::Name::State(point))

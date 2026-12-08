@@ -1105,7 +1105,10 @@ async fn hear<C: Cluster>(
                     }
                     Some(change) => {
                         match &change {
-                            Change::Whole(AnyLayer::Memory(whole)) => {
+                            Change::Whole {
+                                layer: AnyLayer::Memory(whole),
+                                ..
+                            } => {
                                 heard.answered(
                                     |order| matches!(order, Order::Save(layer) if layer == whole),
                                 );
@@ -1160,14 +1163,22 @@ fn register_unless_known<C: Cluster>(cluster: &C, change: Change) {
 /// own report of it may not be applied here yet.
 fn known(state: &crate::state::State, change: &Change) -> bool {
     match change {
-        Change::Kept(point) | Change::Whole(AnyLayer::State(point)) => state
+        Change::Kept(point)
+        | Change::Whole {
+            layer: AnyLayer::State(point),
+            ..
+        } => state
             .points
             .get(point)
             .is_some_and(|known| known.kept_in_pool),
-        Change::Whole(AnyLayer::Memory(layer)) => {
-            state.memory.get(layer).is_some_and(|known| known.whole)
-        }
-        Change::Whole(AnyLayer::Disk(layer)) => state
+        Change::Whole {
+            layer: AnyLayer::Memory(layer),
+            ..
+        } => state.memory.get(layer).is_some_and(|known| known.whole),
+        Change::Whole {
+            layer: AnyLayer::Disk(layer),
+            ..
+        } => state
             .layers
             .get(layer)
             .is_some_and(|known| matches!(known.is, crate::state::LayerIs::Frozen { whole: true })),
@@ -1202,7 +1213,15 @@ fn change(told: wire::told::Told, node: &NodeName) -> Option<Change> {
             layer: pushed.layer.into(),
             through: pushed.through,
         },
-        T::Whole(whole) => Change::Whole(layer(whole.layer)?),
+        T::Whole(whole) => Change::Whole {
+            layer: layer(whole.layer)?,
+            of: whole.of.map(|of| {
+                of.places
+                    .into_iter()
+                    .map(|place| (place.on.into(), place.at))
+                    .collect()
+            }),
+        },
         T::Here(here) => Change::Here {
             layer: here.layer.into(),
             on: node.clone(),
