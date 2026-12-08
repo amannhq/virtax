@@ -2913,6 +2913,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                             found.of == id
                                 && wanted.arriving.is_none()
                                 && found.taken.is_none()
+                                && !found.failed
                                 && found.kept == Kept::ForCallers
                                 && !self.captured.contains(*point)
                         })
@@ -8675,20 +8676,24 @@ const NOT_TRIED: &str = "not tried, as the machine does not run on this worker a
 /// here), all of them together; or that none waits, when every one went
 /// through. It is made from this pass alone, so it says what waits now.
 fn say_captures(id: &MachineId, failures: &[(PointId, String)]) {
+    let untried = failures.iter().filter(|(_, why)| why == NOT_TRIED).count();
+    let again = match (untried, failures.len() - untried) {
+        (0, _) => "tried again",
+        (_, 0) => "tried once it runs here again",
+        _ => "tried again, those not tried once it runs here again",
+    };
     match failures {
         [] => waiting::over(id, waiting::Source::Capture),
         [(point, why)] => waiting::says(
             id,
             waiting::Source::Capture,
-            format!(
-                "its capture as point {point} has not gone through yet, and is tried again: {why}"
-            ),
+            format!("its capture as point {point} has not gone through yet, and is {again}: {why}"),
         ),
         many => waiting::says(
             id,
             waiting::Source::Capture,
             format!(
-                "its captures as points {} have not gone through yet, and are tried again",
+                "its captures as points {} have not gone through yet, and are {again}",
                 many.iter()
                     .map(|(point, why)| format!("{point} ({why})"))
                     .collect::<Vec<_>>()

@@ -1508,6 +1508,7 @@ mod tests {
                         segments: Vec::new(),
                         disks: Vec::new(),
                         ready: false,
+                        failed: false,
                     },
                 );
             })

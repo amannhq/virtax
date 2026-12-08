@@ -180,6 +180,10 @@ pub struct Point {
     pub disks: Vec<Disk>,
     #[serde(default)]
     pub ready: bool,
+    /// The cluster failed the point: nothing can finish it any more, so it is
+    /// never taken.
+    #[serde(default)]
+    pub failed: bool,
 }
 
 impl Point {
@@ -1504,6 +1508,7 @@ impl State {
                 segments: Vec::new(),
                 disks: Vec::new(),
                 ready: false,
+                failed: false,
             };
             self.points.insert(id.clone(), point);
         }
@@ -2101,6 +2106,7 @@ mod tests {
                 segments: Vec::new(),
                 disks: Vec::new(),
                 ready: false,
+                failed: false,
             },
         );
         state
@@ -2173,6 +2179,7 @@ mod tests {
                 segments: Vec::new(),
                 disks: Vec::new(),
                 ready: false,
+                failed: false,
             },
         );
         state

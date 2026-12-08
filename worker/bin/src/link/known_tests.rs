@@ -20,6 +20,7 @@ fn point(of: &str, kept_in_pool: bool) -> Point {
         segments: Vec::new(),
         disks: Vec::new(),
         ready: false,
+        failed: false,
     }
 }
 

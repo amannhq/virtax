@@ -124,6 +124,7 @@ async fn the_state_of_a_machine_handed_over_here_is_brought_before_the_move_is_a
                     segments: Vec::new(),
                     disks: Vec::new(),
                     ready: true,
+                    failed: false,
                 },
             );
         })

@@ -790,6 +790,7 @@ fn lone_machine(state: &mut State, id: &str, point: Option<&str>) {
                 segments: Vec::new(),
                 disks: Vec::new(),
                 ready: true,
+                failed: false,
             },
         );
     }

@@ -180,7 +180,7 @@ fn a_capture_gone_through_is_never_said_again_when_the_machine_leaves_before_the
     assert_eq!(
         says().as_deref(),
         Some(
-            "its capture as point pnt-left-b has not gone through yet, and is tried again: not tried, as the machine does not run on this worker any more"
+            "its capture as point pnt-left-b has not gone through yet, and is tried once it runs here again: not tried, as the machine does not run on this worker any more"
         ),
         "b, not tried, is said, and a, which went through, no longer"
     );
