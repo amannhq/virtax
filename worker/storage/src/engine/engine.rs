@@ -1240,14 +1240,23 @@ impl Engine {
     /// and not here. Each layer frozen so is made whole in the pool, empty as
     /// it may be, before the volume is let go; given up as it is, the record
     /// would name a frozen layer that is nowhere whole, and the volume could
-    /// never be opened again.
+    /// never be opened again. The record is asked again at every turn, since
+    /// a capture can be agreed while a freeze is under way (a machine whose
+    /// command ended is let go here before its stop is reported).
+    ///
+    /// What is left is the instant between the last answer and the give-up
+    /// itself, which nothing on this worker can close: a freeze agreed in it
+    /// leaves an empty frozen layer, with no place in the pool, that is not
+    /// whole. `virtax-control layers --not-whole` lists it, and `virtax-control
+    /// empty` records it whole once the volume's Dropped has cleared what
+    /// this worker held of it.
     fn freeze_as_recorded(&self, volume: &VolumeName) -> Result<(), EngineError> {
-        let record = match self.shared.cluster.volume(volume) {
-            Ok((record, _)) => record,
-            Err(Asking::No(_)) => return Ok(()),
-            Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
-        };
         loop {
+            let record = match self.shared.cluster.volume(volume) {
+                Ok((record, _)) => record,
+                Err(Asking::No(_)) => return Ok(()),
+                Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
+            };
             let Some(live) = self.disk(volume).and_then(|disk| disk.chain().live.clone()) else {
                 return Ok(());
             };
@@ -1347,6 +1356,7 @@ impl Engine {
         {
             self.freeze(volume, fresh_live(volume))?;
         }
+        self.freeze_as_recorded(volume)?;
         let slot = self
             .volumes
             .lock()
