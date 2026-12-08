@@ -40,7 +40,9 @@ pub struct Device {
 
 impl Device {
     /// Connects one controller at `o.addr` with one I/O queue and finds the
-    /// namespace whose NGUID is `o.nguid`; no command touches any other.
+    /// namespace whose NGUID is `o.nguid`. Every namespace the controller
+    /// lists is identified once (its namespace data, to compare its NGUID);
+    /// only the one found is ever read, and none is written.
     pub fn open(o: &Options) -> Result<Self, Error> {
         let (tx, done) = mpsc::channel();
         let mut c = Controller::connect(o.addr, &o.subnqn, &o.identity, o.kato_ms)?;

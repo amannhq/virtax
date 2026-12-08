@@ -1,0 +1,161 @@
+#!/bin/bash
+# compare-on, tested here with stand-ins for ssh (the command runs on this machine), sudo, systemctl, df, the
+# reader's /proc and virtax-poolread, so that nothing reaches a cluster: a run compares the two copies of the state
+# with the headers read and keeps headers.tsv and compared.jsonl; a run whose storage server says a pool connection
+# was lost while the reader reads stops it and compares nothing; a run interrupted while the reader reads stops the
+# reader; and it refuses to read from a worker that runs a vmm, with too little room on the control host, or with
+# no POOLREAD outside a checkout. Whatever happens, no copy of the state and nothing of the reader is left.
+#
+# usage: compare-on-test     prints one line per case, then PASS or FAIL
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/bin" "$work/control" "$work/run/worker" "$work/keep" "$work/proc/1" "$work/proc/2"
+echo bash >"$work/proc/1/comm"
+echo sshd >"$work/proc/2/comm"
+failed=0
+case_() { if [ "$2" = 0 ]; then echo "PASS $1"; else echo "FAIL $1"; failed=1; fi; }
+
+cat >"$work/bin/ssh" <<'SH'
+#!/bin/bash
+while [ $# -gt 0 ]; do
+    case $1 in
+    -n) shift ;;
+    -o) shift 2 ;;
+    *) break ;;
+    esac
+done
+shift
+exec bash -c "$*"
+SH
+cat >"$work/bin/sudo" <<'SH'
+#!/bin/bash
+[ "$1" = -n ] && shift
+exec "$@"
+SH
+cat >"$work/bin/df" <<'SH'
+#!/bin/bash
+echo Avail
+echo "${FREE:-999999999999}"
+SH
+cat >"$work/bin/systemctl" <<SH
+#!/bin/bash
+echo "{ path=/x ; argv[]=/x/virtax-worker --config $work/run/worker/node.toml --library abc ; ignore_errors=no }"
+SH
+cat >"$work/poolread" <<SH
+#!/bin/bash
+out=""
+while [ \$# -gt 0 ]; do [ "\$1" = --out ] && out=\$2; shift; done
+[ -n "\${BREAK_POOL:-}" ] && echo "2026-12-08T10:00:00Z WARN pool connection lost lane=1 path=10.0.0.1" >>"$work/run/storage.log"
+sleep "\${READ_FOR:-3}"
+printf 'pool\tat\theader\tkind\tordinal\tsize\tplace\tlayer\tnode\n' >"\$out"
+printf 'storage-1\t0\tsegment\tlog\t0\t67108864\t0\tlyr-live\tworker-1\n' >>"\$out"
+printf 'storage-1\t67108864\tnone\tNoMagic\t\t\t\t\t\n' >>"\$out"
+echo "storage-1: 2 segments read in 0 s" >&2
+SH
+chmod 755 "$work/bin/"* "$work/poolread"
+: >"$work/run/storage.log"
+
+python3 -I - "$work/control/state.sqlite" <<'PY'
+import json, sqlite3, sys
+def varint(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        out.append(b | 0x80 if v else b)
+        if not v:
+            return bytes(out)
+def field(n, v):
+    if isinstance(v, int):
+        return varint(n << 3) + varint(v)
+    v = v.encode() if isinstance(v, str) else v
+    return varint(n << 3 | 2) + varint(len(v)) + v
+def held(at):
+    return field(16, field(1, "storage-1") + field(2, at) + field(4, field(1, "worker-1") + field(2, field(1, "lyr-live"))))
+blob = held(0) + held(64 << 20) + field(15, field(3, field(1, "lyr-live") + field(2, 1)))
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE kept (applied TEXT, state BLOB)")
+c.execute("INSERT INTO kept VALUES (?, ?)", (json.dumps({"index": 7}), blob))
+c.commit()
+c.close()
+PY
+
+run() {
+    PATH="$work/bin:$PATH" POOLREAD="${POOLREAD_TRY-$work/poolread}" STATE="$work/control/state.sqlite" KEEP="$work/keep" \
+        PROC_ROOT="$work/proc" "${COMPARE_ON:-$here/compare-on}" ctl-0 worker-1 00000000-0000-0000-0000-000000000000 worker-1 \
+        >"$work/out" 2>"$work/err"
+}
+
+left_before=$(ls -d /tmp/lost-grants-* 2>/dev/null | sort)
+run
+code=$?
+case_ "a run compares and exits 0" "$code"
+grep -q '"applied": 7' "$work/out"
+case_ "the report starts with the applied index" $?
+grep -q '"flag": "control has this place held for the layer, and the pool holds no segment header there"' "$work/out"
+case_ "a place held and never written is flagged" $?
+kept=$(ls -d "$work/keep"/*/ | head -1)
+[ -f "$kept/headers.tsv" ] && [ -f "$kept/compared.jsonl" ]
+case_ "headers.tsv and compared.jsonl are kept" $?
+! ls "$kept"/*.sqlite >/dev/null 2>&1
+case_ "no copy of the state is left" $?
+[ "$(ls -d /tmp/lost-grants-* 2>/dev/null | sort)" = "$left_before" ]
+case_ "nothing of the reader is left" $?
+
+rm -rf "${work:?}/keep"/*
+BREAK_POOL=1 run
+code=$?
+[ "$code" != 0 ]
+case_ "a run whose storage server loses a pool connection while reading fails" $?
+grep -q "says a pool connection failed" "$work/err"
+case_ "it says why" $?
+! grep -q '"applied"' "$work/out"
+case_ "it compares nothing" $?
+! ls "$work/keep"/*/*.sqlite >/dev/null 2>&1
+case_ "no copy of the state is left after it" $?
+
+rm -rf "${work:?}/keep"/*
+left_before=$(ls -d /tmp/lost-grants-* 2>/dev/null | sort)
+(
+    export PATH="$work/bin:$PATH" POOLREAD="$work/poolread" STATE="$work/control/state.sqlite" KEEP="$work/keep" \
+        PROC_ROOT="$work/proc" READ_FOR=60
+    exec "$here/compare-on" ctl-0 worker-1 00000000-0000-0000-0000-000000000000 worker-1 >"$work/out" 2>"$work/err"
+) &
+running=$!
+for _ in $(seq 100); do ls /tmp/lost-grants-*/reader.pid >/dev/null 2>&1 && break; sleep 0.1; done
+reader=$(cat /tmp/lost-grants-*/reader.pid 2>/dev/null | head -1)
+kill -TERM "$running"
+wait "$running" 2>/dev/null
+sleep 1
+[ -n "$reader" ] && ! kill -0 "$reader" 2>/dev/null
+r=$?; [ $r = 0 ] || { echo "reader=$reader"; cat "$work/err"; ps -o pid,ppid,stat,comm -p "$reader" 2>&1 | tail -1; }; case_ "a run interrupted while the reader reads stops the reader" $r
+[ "$(ls -d /tmp/lost-grants-* 2>/dev/null | sort)" = "$left_before" ] && ! ls "$work/keep"/*/*.sqlite >/dev/null 2>&1
+case_ "and leaves nothing of it, nor a copy of the state" $?
+
+rm -rf "${work:?}/keep"/*
+echo virtax-vmm >"$work/proc/2/comm"
+run
+code=$?
+[ "$code" = 2 ] && grep -q "runs 1 virtax-vmm" "$work/err" && [ -z "$(ls "$work/keep" 2>/dev/null)" ]
+case_ "it refuses a worker that runs a vmm, before anything is copied" $?
+COMPARE_BESIDE_MACHINES=1 run
+case_ "unless asked to read beside machines" $?
+echo sshd >"$work/proc/2/comm"
+
+rm -rf "${work:?}/keep"/*
+FREE=1000 run
+code=$?
+[ "$code" = 2 ] && grep -q "1000 bytes free" "$work/err" && ! ls "$work/keep"/*/ >/dev/null 2>&1
+case_ "it refuses with too little room on the control host, saying the numbers" $?
+
+cp "$here/compare-on" "$work/compare-on"
+cp "$here/compare.py" "$work/compare.py"
+POOLREAD_TRY="" COMPARE_ON="$work/compare-on" run
+code=$?
+[ "$code" = 2 ] && grep -q "POOLREAD names no virtax-poolread" "$work/err"
+case_ "outside a checkout it needs POOLREAD" $?
+
+[ "$failed" = 0 ] && echo PASS || { echo FAIL; cat "$work/err"; }
+exit "$failed"

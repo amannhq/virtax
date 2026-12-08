@@ -1,0 +1,129 @@
+#!/bin/bash
+# Compares the pool's places with control's record on a real cluster, both ways (compare.py), reading only:
+# 1. on CONTROL, a copy of its state (sqlite's backup, read-only on the original) is taken: the copy before;
+# 2. on READER, a worker that runs no machine (no virtax-vmm process; COMPARE_BESIDE_MACHINES=1 lets it run beside
+#    them), virtax-poolread reads the first block of every segment of storage-1 and storage-2 (the two pool
+#    volumes compiled into it: every namespace of the subsystem is identified once to compare NGUIDs, only those
+#    two are read, nothing is written) into headers.tsv, while the worker's own storage server log is looked at
+#    every 0.5 s: at the first line that says one of its pool connections broke or failed (a connection lost, a
+#    controller lost, a command overdue, a queue or controller that does not come up), the reader is stopped and
+#    nothing is compared;
+# 3. on CONTROL, a second copy: the copy after;
+# 4. on CONTROL, headers.tsv is brought beside the copies and compare.py compares them there: control's state is
+#    never copied off its host.
+# Its report (one JSON object a line, as compare.py prints it) is on standard output and kept on CONTROL as
+# compared.jsonl beside headers.tsv in KEEP/<time>; both copies of the state are removed from CONTROL, and the reader
+# is stopped and it and its files removed from READER, whatever happens. Before anything is copied, KEEP's
+# filesystem on CONTROL (where control keeps its own files too) must have room for both copies and the headers five
+# times over. Exit 0 once compared (whatever it found), non-zero when it did not run (2: refused before reading).
+#
+# usage: compare-on CONTROL READER HOSTID [NODE]
+#   CONTROL, READER: ssh destinations (a control host, a worker); HOSTID: READER's NVMe host id; NODE: READER's
+#   node name in its unit names (virtax-worker-NODE), READER by default.
+# env: POOLREAD (a virtax-poolread built for the workers; needed where this file is not in a checkout of the
+#   workspace, as in the gate's archive; in a checkout it is built here when unset), STATE
+#   (/var/tmp/virtax-control/ctl-0/control/state.sqlite), KEEP (/var/tmp/lost-grants), READING (1200: seconds the
+#   read may take), COMPARE_BESIDE_MACHINES (1: read from a worker that runs machines), PROC_ROOT (/proc, where
+#   READER's processes are looked for: another only for compare-on-test).
+set -euo pipefail
+
+[ $# -ge 3 ] || { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
+control=$1 reader=$2 hostid=$3 node=${4:-$2}
+here=$(cd "$(dirname "$0")" && pwd)
+state=${STATE:-/var/tmp/virtax-control/ctl-0/control/state.sqlite}
+keep=${KEEP:-/var/tmp/lost-grants}
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+kept="$keep/$stamp"
+away="/tmp/lost-grants-$stamp"
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+on() { local host=$1; shift; ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$host" "$@"; }
+
+poolread=${POOLREAD:-}
+if [ -z "$poolread" ]; then
+    [ -f "$here/../../../Cargo.toml" ] || { say "REFUSED: POOLREAD names no virtax-poolread, and this is no checkout to build one in"; exit 2; }
+    (cd "$here/../../.." && cargo build --release -q -p virtax-poolread) >&2
+    poolread="$here/../../../target/release/virtax-poolread"
+fi
+[ -x "$poolread" ] || { say "REFUSED: no virtax-poolread at $poolread"; exit 2; }
+say "virtax-poolread $(sha256sum "$poolread" | cut -c1-16); kept on $control in $kept"
+
+# The machines' vmms on READER, by their process name (/proc/PID/comm), not by a pattern over command lines.
+vmms=$(on "$reader" 'n=0; for f in '"${PROC_ROOT:-/proc}"'/[0-9]*/comm; do [ "$(cat "$f" 2>/dev/null)" = virtax-vmm ] && n=$((n + 1)); done; echo $n')
+if [ "${vmms:-1}" != 0 ] && [ "${COMPARE_BESIDE_MACHINES:-}" != 1 ]; then
+    say "REFUSED: $reader runs ${vmms:-an unknown number of} virtax-vmm processes: read from a worker that runs no machine, or set COMPARE_BESIDE_MACHINES=1"
+    exit 2
+fi
+
+# Room on CONTROL for both copies of the state and the headers, five times over, on KEEP's filesystem.
+room=$(on "$control" "mkdir -p '$keep' && size=\$(stat -c %s '$state' 2>/dev/null || sudo -n stat -c %s '$state') && free=\$(df -B1 --output=avail '$keep' | tail -1 | tr -d ' ') && echo \$size \$free")
+read -r size free <<<"$room"
+need=$((5 * (2 * ${size:-0} + (64 << 20))))
+if [ -z "${size:-}" ] || [ -z "${free:-}" ] || [ "$free" -lt "$need" ]; then
+    say "REFUSED: $control has ${free:-unknown} bytes free on $keep's filesystem; the state is ${size:-unknown} bytes, and two copies and the headers five times over need $need"
+    exit 2
+fi
+
+cleanup() {
+    on "$control" "rm -f '$kept/before.sqlite' '$kept/after.sqlite' '$kept/compare.py'" || say "the copies of the state could not be removed from $control: remove $kept/*.sqlite there"
+    on "$reader" "if cd '$away' 2>/dev/null; then for f in reader.pid watch.pid; do [ -f \$f ] || continue; p=\$(cat \$f); case \$(cat /proc/\$p/comm 2>/dev/null) in virtax-poolread | bash) kill -TERM \$p 2>/dev/null ;; esac; done; cd /; fi; rm -rf '$away'" ||
+        say "the reader could not be stopped and removed on $reader: look for $away there"
+}
+trap cleanup EXIT
+
+# A copy of control's state, read-only on the original; sudo only when the file is not readable as the caller.
+copy_state() {
+    on "$control" "set -e; mkdir -p '$kept'; py=python3; [ -r '$state' ] || py='sudo -n python3'; \$py -I -c '
+import sqlite3, sys
+source = sqlite3.connect(\"file:\" + sys.argv[1] + \"?mode=ro\", uri=True)
+copy = sqlite3.connect(sys.argv[2])
+source.backup(copy)
+copy.close()
+source.close()' '$state' '$kept/$1.sqlite'; [ -r '$kept/$1.sqlite' ] || sudo -n chown \"\$(id -u)\" '$kept/$1.sqlite'"
+}
+
+copy_state before
+say "the state before is copied on $control"
+
+on "$reader" "mkdir -p '$away'"
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$reader" "cat > '$away/virtax-poolread' && chmod 755 '$away/virtax-poolread'" <"$poolread"
+# shellcheck disable=SC2087
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$reader" bash -s -- "$away" "$hostid" "$node" "${READING:-1200}" <<'READ'
+set -uo pipefail
+away=$1 hostid=$2 node=$3 reading=$4
+argv=$(sudo -n systemctl show -p ExecStart --value "virtax-worker-$node" 2>/dev/null)
+config=$(grep -o -- '--config [^ ;]*' <<<"$argv" | head -1 | cut -d' ' -f2)
+log="$(dirname "$(dirname "$config")")/storage.log"
+sudo -n test -f "$log" || { echo "no storage server log of $node at $log: nothing is read" >&2; exit 3; }
+from=$(sudo -n stat -c %s "$log")
+cd "$away"
+echo $$ >watch.pid
+./virtax-poolread --hostid "$hostid" headers --out headers.tsv >read.log 2>&1 </dev/null &
+pid=$!
+echo "$pid" >reader.pid
+until=$((SECONDS + reading))
+while kill -0 "$pid" 2>/dev/null; do
+    broke=$(sudo -n tail -c +"$((from + 1))" "$log" | sed -E 's/\x1b\[[0-9;]*m//g' |
+        grep -a -m 1 -E "pool connection lost|pool controller lost|pool command overdue|pool queue did not (re)?connect|pool controller did not come up")
+    if [ -n "$broke" ]; then
+        kill -TERM "$pid" 2>/dev/null
+        echo "the storage server of $node says a pool connection failed while the reader read; it is stopped: $broke" >&2
+        exit 4
+    fi
+    if [ $SECONDS -ge $until ]; then
+        kill -TERM "$pid" 2>/dev/null
+        echo "the reader did not finish within $reading s; it is stopped" >&2
+        exit 5
+    fi
+    sleep 0.5
+done
+wait "$pid" || { echo "the reader failed: $(tail -n 5 read.log)" >&2; exit 6; }
+tail -n 2 read.log >&2
+READ
+say "the pool's headers are read on $reader"
+
+copy_state after
+say "the state after is copied on $control"
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$reader" "cat '$away/headers.tsv'" |
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$control" "cat > '$kept/headers.tsv'"
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$control" "cat > '$kept/compare.py'" <"$here/compare.py"
+on "$control" "cd '$kept' && python3 -I compare.py after.sqlite headers.tsv before.sqlite > compared.jsonl && cat compared.jsonl"
