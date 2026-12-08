@@ -280,6 +280,7 @@ impl Coming {
                         segments: Vec::new(),
                         disks: Vec::new(),
                         ready: false,
+                        failed: false,
                     },
                 );
                 if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {

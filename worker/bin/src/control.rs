@@ -212,6 +212,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                                 segments: Vec::new(),
                                 disks: Vec::new(),
                                 ready: false,
+                                failed: false,
                             },
                         );
                         point = Some(id);
@@ -255,6 +256,7 @@ pub(crate) async fn answer(local: &Local, request: Request) -> anyhow::Result<Ve
                         segments: Vec::new(),
                         disks: Vec::new(),
                         ready: false,
+                        failed: false,
                     },
                 );
                 Ok(())

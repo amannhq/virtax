@@ -2144,6 +2144,131 @@ async fn a_capture_not_gone_through_yet_says_so_on_the_machine_until_it_does() {
     staged.down().await;
 }
 
+/// A point asked of a running machine that stops before its worker took the
+/// capture is failed by the cluster; the machine is started again here, and
+/// the failed point is never taken: nothing is held still or reported taken
+/// for it, and nothing about it is said on the machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_failed_by_its_machines_stop_is_never_taken_when_the_machine_runs_again() {
+    let mut staged = Staged::up(40).await;
+    staged.machine("mch-failed-point", SMALL).await;
+    staged.stop_worker().await;
+    staged
+        .propose(cluster::change::Change::CaptureMachine(
+            cluster::CaptureMachine {
+                machine: "mch-failed-point".into(),
+                point: "pnt-failed".into(),
+                made: None,
+                described: None,
+                disks: vec![cluster::CapturedDisk {
+                    name: "boot".into(),
+                    disk: "dsk-pnt-failed".into(),
+                    live: "lyr-pnt-failed".into(),
+                }],
+            },
+        ))
+        .await;
+    staged
+        .propose(cluster::change::Change::Reported(cluster::Reported {
+            by: String::new(),
+            reported: Some(cluster::reported::Reported::Transition(
+                cluster::Transition {
+                    machine: "mch-failed-point".into(),
+                    to: model::Phase::Stopped as i32,
+                    on: "worker-0".into(),
+                },
+            )),
+            ..Default::default()
+        }))
+        .await;
+    let failed = |staged: &Staged| {
+        staged
+            .control
+            .repository()
+            .agreed()
+            .1
+            .points
+            .iter()
+            .find(|point| point.id == "pnt-failed")
+            .and_then(|point| point.failed.clone())
+    };
+    assert!(
+        failed(&staged).is_some_and(|why| why.contains("stopped")),
+        "the cluster failed the point: {:?}",
+        failed(&staged)
+    );
+    staged.start_worker();
+    staged
+        .until_phase("mch-failed-point", model::Phase::Stopped)
+        .await;
+    staged
+        .propose(cluster::change::Change::StartMachine(
+            cluster::StartMachine {
+                machine: "mch-failed-point".into(),
+                on: "worker-0".into(),
+            },
+        ))
+        .await;
+    staged
+        .until_phase("mch-failed-point", model::Phase::Running)
+        .await;
+    let started = Instant::now();
+    let mut seen = BTreeSet::new();
+    while started.elapsed() < Duration::from_secs(4) {
+        for (_, vmm) in staged.processes.running.lock().unwrap().values() {
+            if let Some((_, phase)) = vmm.0.lock().unwrap().holding.as_ref() {
+                seen.insert(*phase);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let saved: Vec<usize> = staged
+        .processes
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(|(_, vmm)| {
+            let held = vmm.0.lock().unwrap();
+            held.holding
+                .as_ref()
+                .filter(|(machine, _)| machine.id == "mch-failed-point")
+                .map(|_| held.saves)
+        })
+        .collect();
+    assert_eq!(
+        saved,
+        vec![0],
+        "no capture is tried: the vmm that runs the machine again saved nothing of it"
+    );
+    assert_eq!(
+        seen,
+        BTreeSet::from([i32::from(machine::Phase::Running)]),
+        "the machine is never held still for the failed point"
+    );
+    let (_, agreed) = staged.control.repository().agreed();
+    assert!(
+        !agreed.taken.iter().any(|taken| taken.point == "pnt-failed"),
+        "nothing is reported taken for it"
+    );
+    assert!(
+        !agreed
+            .points
+            .iter()
+            .any(|point| point.id == "pnt-failed" && point.ready),
+        "it never becomes ready"
+    );
+    assert_eq!(
+        crate::waiting::reason(
+            &MachineId::from("mch-failed-point"),
+            crate::waiting::Source::Capture
+        ),
+        None,
+        "nothing about it is said on the machine"
+    );
+    staged.down().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_point_captured_while_its_machine_was_hibernated_outlives_the_machine_stopped() {
     let staged = Staged::up(32).await;

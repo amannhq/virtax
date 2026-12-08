@@ -423,6 +423,7 @@ async fn the_pages_sent_straight_stand_in_place_of_the_layer_they_were_sent_from
                     segments: Vec::new(),
                     disks: Vec::new(),
                     ready: true,
+                    failed: false,
                 },
             );
             if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {

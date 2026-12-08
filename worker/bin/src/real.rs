@@ -2818,6 +2818,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 kept_in_pool: found.is_some_and(|found| found.kept),
                 segments: Vec::new(),
                 ready: point.ready,
+                failed: point.failed.is_some(),
                 disks: point
                     .disks
                     .iter()
@@ -2866,6 +2867,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                 kept_in_pool: found.kept,
                 segments: Vec::new(),
                 ready: found.kept,
+                failed: false,
                 disks: Vec::new(),
             },
         );

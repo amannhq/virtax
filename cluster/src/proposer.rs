@@ -478,6 +478,97 @@ fn stamped(mut change: Change) -> Change {
     change
 }
 
+/// A worker's report that a point was taken, for a point the agreed state has
+/// as failed, is never proposed: a failed point never becomes ready. Takes
+/// such reports out of `change`, alone or in a batch, and says where each
+/// stood with its refusal, and what is left to propose, if anything.
+fn without_taken_of_failed(
+    state: &crate::proto::State,
+    change: Change,
+) -> (Option<Change>, Vec<(usize, crate::apply::Refusal)>) {
+    use crate::proto::change::Change as C;
+    use crate::proto::reported::Reported;
+    let failed = |reported: &crate::proto::Reported| -> Option<crate::apply::Refusal> {
+        let Some(Reported::Taken(taken)) = reported.reported.as_ref() else {
+            return None;
+        };
+        let point = state.points.iter().find(|point| point.id == taken.point)?;
+        let why = point.failed.clone()?;
+        Some(
+            virtax_machine::proto::PointFailed {
+                point: point.id.clone(),
+                why,
+            }
+            .into(),
+        )
+    };
+    match change.change {
+        Some(C::Reported(reported)) => match failed(&reported) {
+            Some(refusal) => (None, vec![(0, refusal)]),
+            None => (
+                Some(Change {
+                    change: Some(C::Reported(reported)),
+                }),
+                Vec::new(),
+            ),
+        },
+        Some(C::ReportedMany(many)) => {
+            let mut refused = Vec::new();
+            let mut left = Vec::new();
+            for (at, reported) in many.reports.into_iter().enumerate() {
+                match failed(&reported) {
+                    Some(refusal) => refused.push((at, refusal)),
+                    None => left.push(reported),
+                }
+            }
+            let left = (!left.is_empty()).then_some(Change {
+                change: Some(C::ReportedMany(crate::proto::ReportedMany {
+                    reports: left,
+                })),
+            });
+            (left, refused)
+        }
+        other => (Some(Change { change: other }), Vec::new()),
+    }
+}
+
+/// The outcome of a batch of reports some of which were refused at the door
+/// (`refused`, each where it stood), from the outcome of the rest (`left`,
+/// one for each of them, or none when nothing was left to propose).
+fn with_refused(
+    left: Option<Outcome>,
+    refused: Vec<(usize, crate::apply::Refusal)>,
+) -> Option<Outcome> {
+    use crate::proto::report_outcomes::{Outcome as Told, Refused, outcome::Outcome as One};
+    let mut outcomes = match left {
+        None => Vec::new(),
+        Some(Outcome::Done(answer)) => {
+            match crate::proto::ReportOutcomes::decode(answer.bytes.as_slice()) {
+                Ok(told) => told.outcomes,
+                Err(_) => return Some(Outcome::Done(answer)),
+            }
+        }
+        Some(other) => return Some(other),
+    };
+    for (at, refusal) in refused {
+        let told = Told {
+            outcome: Some(One::Refused(Refused {
+                code: refusal.code,
+                reason: refusal.reason,
+                detail_type: refusal.detail_type,
+                detail: refusal.detail,
+            })),
+        };
+        outcomes.insert(at.min(outcomes.len()), told);
+    }
+    Some(Outcome::Done(crate::apply::Answer::of(
+        &crate::proto::ReportOutcomes { outcomes },
+    )))
+}
+
+#[cfg(test)]
+mod failed_taken_tests;
+
 fn report_kind(change: &Change) -> Option<&'static str> {
     use crate::proto::reported::Reported;
     let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
@@ -778,6 +869,36 @@ impl nodes_server::Nodes for Nodes {
                 outcome,
             }));
         }
+        let many = matches!(
+            change.change,
+            Some(crate::proto::change::Change::ReportedMany(_))
+        );
+        let (change, refused) = without_taken_of_failed(&state, change);
+        if !refused.is_empty() {
+            tracing::info!(
+                from = request.from,
+                refused = refused.len(),
+                "a report that a point the cluster has as failed was taken is not proposed"
+            );
+        }
+        let Some(change) = change else {
+            let outcome = match many {
+                true => with_refused(None, refused),
+                false => refused
+                    .into_iter()
+                    .next()
+                    .map(|(_, refusal)| Outcome::Refused(refusal)),
+            };
+            let outcome = outcome
+                .map(|outcome| serde_json::to_vec(&outcome))
+                .transpose()
+                .map_err(|error| Status::internal(error.to_string()))?
+                .unwrap_or_default();
+            return Ok(Response::new(ProposeAnswer {
+                at: agreed.0,
+                outcome,
+            }));
+        };
         let kind = report_kind(&change);
         let unchanged = (idle && kind.is_some())
             .then(|| changes_nothing(&state, &change))
@@ -807,6 +928,10 @@ impl nodes_server::Nodes for Nodes {
                 "a report is refused"
             );
         }
+        let outcome = match refused.is_empty() {
+            true => outcome,
+            false => with_refused(outcome, refused),
+        };
         let outcome = outcome
             .map(|outcome| serde_json::to_vec(&outcome))
             .transpose()
