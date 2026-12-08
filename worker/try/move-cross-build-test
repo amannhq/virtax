@@ -9,7 +9,7 @@
 # line that a switch is agreed is found for that machine only; and with a stand-in vx, the copy step boots the copy of
 # a killed move's disk with EXPECT_DISK=1 and passes it only once every block was read, failing a copy whose pattern
 # file is gone; the pool comparison runs last, after the gate's cleanup, on a worker that serves no machine (none placed
-# on it, beside machines counted, and no vmm running), is skipped and said when both serve one, carries the worker and
+# on it, beside machines counted, and no vmm holding one), is skipped and said when both serve one, carries the worker and
 # POOLREAD to its command, fails on a "flag" line, says "suspect" and "leak" lines, ends the run REFUSED when its
 # command refuses before reading (exit 2) or is stopped by a lost pool connection (exit 3), and fails a comparer that
 # did not run; and every reading the judgment needs refuses when it comes back empty or unreadable, never passing or
@@ -57,6 +57,8 @@ start = common.index("\nmove_since() {") + 1
 print(common[start:common.index("\n", start)])
 PY
 )"
+# The vmm count the gate sends to a worker, from beside the gate.
+holding="$(dirname "$gate")/lost-grants/vmms-holding"
 # The stand-in systemctl: the worker unit's command line names the config in $here/worker and the vmms in $here/vmm;
 # MainPID is the pid in $here/worker.pid (the storage server's is 4242); restart writes a new one and says so.
 cat >"$here/bin/systemctl" <<STUB
@@ -282,6 +284,29 @@ serving "" "" 1 ""
 XBUILD_COMPARE="$env_seen" compare_pool
 check "a worker whose vmms cannot be counted is taken to serve one" \
     '[ ! -e "$state/ran" ] && grep -q "an unknown number of vmms" "$state/compared"'
+
+# The count itself, the gate's vmms_on through a worker that is this machine: a /proc of a spare vmm (no KVM
+# machine open), one holding a machine, and something else.
+fresh
+procs="$here/proc"
+mkdir -p "$procs/1" "$procs/7/fd" "$procs/8/fd" "$procs/9/fd"
+echo systemd >"$procs/1/comm"
+echo virtax-vmm >"$procs/7/comm"
+ln -s "anon_inode:[eventpoll]" "$procs/7/fd/3"
+echo virtax-vmm >"$procs/8/comm"
+ln -s "anon_inode:kvm-vm" "$procs/8/fd/4"
+ln -s /dev/virtax-memory "$procs/8/fd/5"
+echo virtax-worker >"$procs/9/comm"
+ln -s "anon_inode:kvm-vm" "$procs/9/fd/4"
+on_worker() { cat >"$state/sent"; shift; bash "$state/sent" "$@"; }
+counted=$(PROC_ROOT="$procs" vmms_on w0)
+check "only a vmm holding a machine is counted, not a spare vmm, and nothing that is no vmm" '[ "$counted" = 1 ]'
+chmod 000 "$procs/8/fd"
+counted=$(PROC_ROOT="$procs" vmms_on w0)
+status=$?
+chmod 755 "$procs/8/fd"
+check "a vmm whose descriptors cannot be read gives no count" '[ -z "$counted" ] && [ "$status" = 3 ]'
+on_worker() { cat >/dev/null; cat "$state/vmms.$1" 2>/dev/null || echo 0; }
 
 fresh
 serving "" "" 0 0

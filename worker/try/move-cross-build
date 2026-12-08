@@ -43,7 +43,8 @@
 # Last, once everything it made is removed and nothing of it is left on either worker, and only when XBUILD_COMPARE
 # names the command (the lost-grants comparer, worker/try/lost-grants/compare-on; it needs the storage agent's go-ahead
 # on staging each time): the pool's headers are compared with control's record, read on a worker that serves no
-# machine: none placed on it, of anyone (beside machines counted), and no vmm running there. When both workers still
+# machine: none placed on it, of anyone (beside machines counted), and no vmm holding one there (a spare vmm, with no
+# machine, is not counted). When both workers still
 # serve one, the comparison is skipped and said, never run. The command is run with that worker in XBUILD_READER (its
 # ssh destination), XBUILD_READER_NODE and XBUILD_READER_HOSTID (from XBUILD_HOSTIDS), and POOLREAD, as in
 #     XBUILD_COMPARE='worker/try/lost-grants/compare-on ctl-0 "$XBUILD_READER" "$XBUILD_READER_HOSTID" "$XBUILD_READER_NODE"'
@@ -86,6 +87,7 @@
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
+holding="$here/lost-grants/vmms-holding"
 [ $# -eq 3 ] || { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
 sha=$1
 rolled=$2
@@ -819,14 +821,13 @@ for x in json.load(sys.stdin).get("machines", []):
         print("%s(%s)" % (x.get("name") or x["id"], x["id"]))' "$1" <<<"$list"
 }
 
-# How many vmms run on WORKER.
+# How many vmms on WORKER hold a machine (lost-grants/vmms-holding: a spare vmm, with no machine, is not counted);
+# fails without a count when they cannot be counted.
 vmms_on() {
-    on_worker "$1" <<'HOST'
-pgrep -x virtax-vmm | wc -l
-HOST
+    on_worker "$1" "${PROC_ROOT:-/proc}" <"$holding"
 }
 
-# The first of the two workers that serves no machine: none placed on it and no vmm running there. Empty when both
+# The first of the two workers that serves no machine: none placed on it and no vmm holding one there. Empty when both
 # serve one; what each serves is in $state/serving. Fails (2) when the cluster's machine list cannot be read.
 reader_worker() {
     local worker machines vmms
@@ -839,7 +840,7 @@ reader_worker() {
             echo "$worker"
             return
         fi
-        echo "$worker serves ${machines:-no machine the cluster places there}, ${vmms:-an unknown number of} vmms running" >>"$state/serving"
+        echo "$worker serves ${machines:-no machine the cluster places there}, ${vmms:-an unknown number of} vmms holding a machine" >>"$state/serving"
     done
 }
 
