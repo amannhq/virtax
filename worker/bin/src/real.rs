@@ -132,6 +132,36 @@ pub struct Real {
     /// For tests: grants wait here before they are proposed.
     #[cfg(test)]
     grants_held: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// For tests: grants the cluster agreed wait here before they are answered.
+    #[cfg(test)]
+    answers_held: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// For tests: the next grant the cluster agrees is left unsure, as when
+    /// every answer to its proposals was lost.
+    #[cfg(test)]
+    unsure_once: std::sync::atomic::AtomicBool,
+}
+
+/// A grant being made: its place is among [`Granted::making`] until this is
+/// dropped, however the grant ends.
+struct Making<'a> {
+    granted: &'a Mutex<Granted>,
+    layer: AnyLayer,
+    place: (PoolVolumeName, u64),
+}
+
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        let mut granted = self
+            .granted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(places) = granted.making.get_mut(&self.layer) {
+            places.remove(&self.place);
+            if places.is_empty() {
+                granted.making.remove(&self.layer);
+            }
+        }
+    }
 }
 
 /// The worker's view last made, and the state of the cluster it was made of.
@@ -160,6 +190,9 @@ struct Granted {
     /// have made: kept out of the free places, never given until the agreed
     /// state holds one for its layer, and then given at that layer's next ask.
     unsure: BTreeMap<AnyLayer, Vec<(PoolVolumeName, u64)>>,
+    /// The places picked for a layer whose grant is being made now, from the
+    /// pick until the grant is answered, refused or left unsure.
+    making: BTreeMap<AnyLayer, BTreeSet<(PoolVolumeName, u64)>>,
     checked: Option<Arc<cluster::State>>,
     /// Only to be fast: how many of `places` are free in the agreed state
     /// checked against, and the position every place below which is taken
@@ -175,6 +208,59 @@ enum Fate {
     Refused(String),
     /// An answer was lost on some try: the cluster may or may not have made it.
     Unsure(String),
+}
+
+/// The places `agreed`, with this worker's own reports on their way (`own`)
+/// on top, holds by `node` for `layer` that are neither `named` nor in
+/// `making`: a place whose give-back is on its way is not among them, so it
+/// is never given back twice, and a place whose grant is on its way is.
+/// Nothing is merged or copied: one walk of the agreed places.
+fn held_unnamed(
+    agreed: &cluster::State,
+    own: &[cluster::Change],
+    node: &NodeName,
+    layer: &cluster::StoredLayerName,
+    named: &[(PoolVolumeName, u64)],
+    making: &BTreeSet<(PoolVolumeName, u64)>,
+) -> Vec<(PoolVolumeName, u64)> {
+    use cluster::reported::Reported as R;
+    let mut held: BTreeSet<(PoolVolumeName, u64)> = agreed
+        .segments
+        .iter()
+        .filter(|segment| {
+            matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
+                if held.by == node.0 && held.layer.as_ref() == Some(layer))
+        })
+        .map(|segment| (PoolVolumeName::from(segment.on.as_str()), segment.at))
+        .collect();
+    for change in own {
+        let Some(cluster::change::Change::Reported(reported)) = &change.change else {
+            continue;
+        };
+        match &reported.reported {
+            Some(R::GivenBack(given))
+                if given.node == node.0 && given.layer.as_ref() == Some(layer) =>
+            {
+                for segment in &given.segments {
+                    held.remove(&(PoolVolumeName::from(segment.on.as_str()), segment.at));
+                }
+            }
+            Some(R::Granted(granted))
+                if granted.by == node.0 && granted.to.as_ref() == Some(layer) =>
+            {
+                for segment in granted.granted.iter().chain(&granted.also) {
+                    held.insert((PoolVolumeName::from(segment.on.as_str()), segment.at));
+                }
+            }
+            _ => {}
+        }
+    }
+    for place in named {
+        held.remove(place);
+    }
+    held.into_iter()
+        .filter(|place| !making.contains(place))
+        .collect()
 }
 
 fn held_places(agreed: &cluster::State) -> Places {
@@ -353,6 +439,10 @@ impl Real {
             unknown_once: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             grants_held: Mutex::new(None),
+            #[cfg(test)]
+            answers_held: Mutex::new(None),
+            #[cfg(test)]
+            unsure_once: std::sync::atomic::AtomicBool::new(false),
             proof: proof.clone(),
             triggers,
         });
@@ -389,6 +479,21 @@ impl Real {
     #[cfg(test)]
     pub fn hold_grants(&self, held: Option<Arc<tokio::sync::Notify>>) {
         *self.grants_held.lock().expect("a test's hold") = held;
+    }
+
+    /// For tests: grants the cluster agreed wait before they are answered
+    /// until `held` is notified, or go on at once with none.
+    #[cfg(test)]
+    pub fn hold_answers(&self, held: Option<Arc<tokio::sync::Notify>>) {
+        *self.answers_held.lock().expect("a test's hold") = held;
+    }
+
+    /// For tests: the next grant the cluster agrees is left unsure and not
+    /// given, as when every answer to its proposals was lost.
+    #[cfg(test)]
+    pub fn leave_the_next_grant_unsure(&self) {
+        self.unsure_once
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Holds this worker's reports back from the cluster, as when agreement
@@ -1803,6 +1908,30 @@ impl Cluster for Real {
         })
     }
 
+    fn unnamed(
+        &self,
+        layer: &LayerName,
+        named: &[(PoolVolumeName, u64)],
+    ) -> Vec<(PoolVolumeName, u64)> {
+        let any = AnyLayer::Disk(layer.clone());
+        let Some(stored) = reported::layer(&any) else {
+            return Vec::new();
+        };
+        // The agreed state is read first and the grants being made after it:
+        // a grant of the layer the agreed state holds was picked before, so
+        // it is among `making` until it is answered.
+        let (agreed, own) = self.cluster.repository().agreed_and_own();
+        let making = self
+            .granted
+            .lock()
+            .expect("the grants are not poisoned")
+            .making
+            .get(&any)
+            .cloned()
+            .unwrap_or_default();
+        held_unnamed(&agreed, &own, &self.node, &stored, named, &making)
+    }
+
     fn agreed(&self) -> Arc<State> {
         let (_, agreed) = self.cluster.repository().agreed();
         self.view_of(&self.agreed_views, agreed)
@@ -1852,6 +1981,21 @@ impl Cluster for Real {
                 });
             }
             return;
+        }
+        if let Change::GivenBack {
+            layer,
+            segments,
+            by,
+        } = &change
+            && *by == self.node
+        {
+            // A place given back is never given to the storage server after,
+            // even if it was left unsure.
+            let mut granted = self.granted.lock().expect("the grants are not poisoned");
+            if let Some(places) = granted.unsure.get_mut(layer) {
+                places.retain(|place| !segments.contains(place));
+            }
+            granted.unsure.retain(|_, places| !places.is_empty());
         }
         match reported::reporting(&change) {
             Reporting::Reported(reported) => self.propose(reported),
@@ -1922,11 +2066,21 @@ impl Cluster for Real {
             granted.places.insert(on.clone(), at);
             granted.unagreed += 1;
             granted.from = position + 1;
+            granted
+                .making
+                .entry(layer.clone())
+                .or_default()
+                .insert((on.clone(), at));
             Placed {
                 on,
                 at,
                 by: self.node.clone(),
             }
+        };
+        let _making = Making {
+            granted: &self.granted,
+            layer: layer.clone(),
+            place: (placed.on.clone(), placed.at),
         };
         drop(turn);
         match reported::granted(&placed, layer) {
@@ -1937,13 +2091,24 @@ impl Cluster for Real {
                 // at once, past this worker's reports on their way, so that what
                 // a machine waits on never waits behind them.
                 let fate = self.propose_grant(reported).await;
+                #[cfg(test)]
+                let left_unsure = self
+                    .unsure_once
+                    .swap(false, std::sync::atomic::Ordering::AcqRel);
+                #[cfg(test)]
+                let fate = match left_unsure {
+                    true => Fate::Unsure(String::from("every answer was lost, for a test")),
+                    false => fate,
+                };
+                #[cfg(not(test))]
+                let left_unsure = false;
                 let unsure = matches!(fate, Fate::Unsure(_));
                 let why = match fate {
                     Fate::Agreed => None,
                     Fate::Refused(why) | Fate::Unsure(why) => Some(why),
                 };
                 if let Some(why) = why
-                    && !self.agreed_holds(&placed, layer)
+                    && (left_unsure || !self.agreed_holds(&placed, layer))
                 {
                     match unsure {
                         true => {
@@ -1963,6 +2128,13 @@ impl Cluster for Real {
             }
             Reporting::Lacking(what) => tracing::warn!(what, "a grant the cluster cannot hold"),
             Reporting::Unreported => {}
+        }
+        #[cfg(test)]
+        {
+            let held = self.answers_held.lock().expect("a test's hold").clone();
+            if let Some(held) = held {
+                held.notified().await;
+            }
         }
         self.answered(&placed, layer);
         Ok(placed)
@@ -2764,6 +2936,10 @@ mod leader_tests;
 #[cfg(test)]
 #[path = "real_judged_tests.rs"]
 mod judged_tests;
+
+#[cfg(test)]
+#[path = "real_unnamed_tests.rs"]
+mod unnamed_tests;
 
 #[cfg(test)]
 mod tests {

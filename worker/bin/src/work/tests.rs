@@ -1813,12 +1813,33 @@ impl FakeStorage {
                     .map(|live| live.0)
                     .unwrap_or_default();
                 let told_where = release.volume.starts_with("prepared-told");
+                // Two places the cluster holds for the live layer by this
+                // worker: the storage server names the first, and the second
+                // too unless the volume's name says one is not its own.
+                let mut held = Vec::new();
+                if release.volume.contains("-places-") {
+                    let layer = crate::state::AnyLayer::Disk(LayerName::from(live.as_str()));
+                    for at in 0..2 {
+                        let placed = self
+                            .cluster
+                            .change(|state| state.grant(&layer, &"worker-0".into()))
+                            .expect("the stand-in keeps its state")
+                            .expect("a place for the live layer");
+                        if at == 0 || !release.volume.contains("-places-one-unnamed") {
+                            held.push(wire::Segment {
+                                on: placed.on.0.clone(),
+                                at: placed.at,
+                                r#use: None,
+                            });
+                        }
+                    }
+                }
                 vec![told(wire::told::Told::Released(wire::TellReleased {
                     volume: release.volume,
                     live,
                     end: if told_where { 9 * 4096 } else { 0 },
                     sequence: if told_where { 7 } else { 0 },
-                    held: Vec::new(),
+                    held,
                     newest_slot: told_where.then_some(1),
                     newest_at: told_where.then_some(4096),
                 }))]

@@ -179,6 +179,20 @@ impl Repository {
         state
     }
 
+    /// The agreed state and this node's own changes still on their way, read
+    /// together under the changes' lock, changes first, as
+    /// [`Repository::merged`] reads them, but not merged: the agreed state is
+    /// shared, not copied. A change agreed and forgotten between the two
+    /// reads is in the agreed state.
+    pub fn agreed_and_own(&self) -> (Arc<State>, Vec<Change>) {
+        let overrides = self
+            .overrides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, agreed) = self.agreed();
+        (agreed, overrides.changes.clone())
+    }
+
     /// The agreed state with this node's own changes on top, except the
     /// pool's that are not agreed yet: made once for each agreed state and
     /// each change of this node's own that is not of the pool, so the places

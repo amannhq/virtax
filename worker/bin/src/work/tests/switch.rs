@@ -871,3 +871,53 @@ async fn a_move_with_a_disk_not_open_here_in_the_view_is_called_off_without_the_
         "its disk was never let go: {orders:?}"
     );
 }
+
+/// The places worker-0 holds for the moving disk's live layer, as the state
+/// has them once the move ended.
+fn held_for_live(state: &State, name: &str) -> Vec<(String, u64)> {
+    let live = state.volumes[&VolumeName::from(volume_of(name).as_str())]
+        .live
+        .clone()
+        .expect("a live layer");
+    state.layers[&live]
+        .segments
+        .iter()
+        .filter(|placed| placed.by == NodeName::from("worker-0"))
+        .map(|placed| (placed.on.0.clone(), placed.at))
+        .collect()
+}
+
+/// A place the cluster holds by the worker a machine leaves for its disk's
+/// live layer that the storage server, letting the disk go as it is, does not
+/// name (a grant whose answer it never had, a give-back the cluster never
+/// had, a place left unsure) is given back before the switch, which then
+/// finds held only the places it names.
+#[tokio::test]
+async fn a_place_the_storage_server_does_not_name_at_a_release_is_given_back_before_the_switch() {
+    let name = "prepared-places-one-unnamed";
+    let Handed { state, .. } = hand_over_named(name, Some(built())).await;
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    let held = held_for_live(&state, name);
+    assert_eq!(
+        held.len(),
+        1,
+        "the place the storage server named is held, the other given back: {held:?}"
+    );
+}
+
+/// Every place the storage server names at a release stays held: nothing is
+/// given back.
+#[tokio::test]
+async fn a_place_the_storage_server_names_at_a_release_is_never_given_back() {
+    let name = "prepared-places-all-named";
+    let Handed { state, .. } = hand_over_named(name, Some(built())).await;
+    assert_eq!(
+        state.machines[&MachineId::from(name)].on,
+        Some("worker-1".into())
+    );
+    let held = held_for_live(&state, name);
+    assert_eq!(held.len(), 2, "both places named stay held: {held:?}");
+}
