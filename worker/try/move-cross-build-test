@@ -80,11 +80,13 @@ check "the storage server's pid is said before and after" \
 
 # How the vmms made machines since a moment, from their logs, colours and all.
 printf '\033[2m2026-12-08T00:59:59.9Z\033[0m  INFO the machine is made how="booted" total_us=1\n' >"$here/vmm/a.log"
-printf '2026-12-08T01:00:05.0Z  INFO the machine is made how="carried on" total_us=2\n' >>"$here/vmm/a.log"
+printf '2026-12-08T01:00:05.0Z  INFO the machine is made how="booted" total_us=2\n' >>"$here/vmm/a.log"
+printf '2026-12-08T01:00:05.000300Z  INFO the machine is made how="carried on" total_us=2\n' >>"$here/vmm/a.log"
 printf '2026-12-08T01:00:06.0Z  INFO the machine is made how="restored" total_us=3\n' >"$here/vmm/b.log"
 printf '2026-12-08T01:00:07.0Z  INFO the machine is prepared took_us=4\n' >>"$here/vmm/b.log"
-check "the vmms say how each machine was made since the moment, and only since" \
-    '[ "$(host_made_since node-1 2026-12-08T01:00:00 | sort | tr "\n" " ")" = "carried restored " ]'
+printf '2026-12-08T01:00:05.000100Z  INFO the machine is made how="booted" total_us=5\n' >>"$here/vmm/b.log"
+check "the vmms say how each machine was made since the moment, to the microsecond, and only since" \
+    '[ "$(host_made_since node-1 2026-12-08T01:00:05.000200 | sort | tr "\n" " ")" = "carried restored " ]'
 
 # A switch refused for a disk's places, since the moment.
 echo "2026-12-08T00:59:00Z WARN the places held for a volume's live layer are not the ones the switch names old" >>"$log"
@@ -92,25 +94,29 @@ echo "2026-12-08T01:00:09Z WARN the switch is refused: the places held for a vol
 check "a switch refused for a disk's places since the moment is found, and one before it is not" \
     '[ "$(host_places_refused_since node-1 2026-12-08T01:00:00 | wc -l)" = 1 ]'
 
-# The verdict.
+# The verdict: restart_verdict NAME FROM TO ON BEFORE AFTER MADE_TO MADE_ALL PHASES REFUSED AGREED.
 verdict() { restart_verdict m w0 w1 "$@"; }
-check "sent again: it runs on the destination, carried on, with its memory token" \
-    '[ "$(verdict w1 abc abc carried running "")" = "pass: sent again: it runs on w1" ]'
-check "brought back: it runs on at the worker it left, made by no vmm" \
-    '[ "$(verdict w0 abc abc "" "running" "")" = "pass: brought back: it runs on at w0" ]'
+check "sent again: it runs on the destination, carried on there, with its memory token" \
+    '[ "$(verdict w1 abc abc carried carried running "" 1)" = "pass: sent again: it runs on w1" ]'
+check "brought back: the switch agreed, it runs on at the worker it left, made by no vmm" \
+    '[ "$(verdict w0 abc abc "" "" running "" 1)" = "pass: brought back: it runs on at w0" ]'
+check "called off: no switch agreed, it runs on at the worker it left, and is not said to be brought back" \
+    '[ "$(verdict w0 abc abc "" "" running "" "")" = "pass: called off: it runs on at w0" ]'
 check "booted afresh: another memory token fails, though its pattern would pass" \
-    '! verdict w1 abc def restored running "" >/dev/null && [[ "$(verdict w1 abc def restored running "")" == *"booted afresh, its memory lost"* ]]'
-check "a vmm that booted a machine since the kill fails" \
-    '[[ "$(verdict w1 abc abc "restored
-booted" running "")" == fail:*"a vmm booted a machine"* ]]'
-check "running on the destination with no vmm there that restored it or carried it on fails" \
-    '[[ "$(verdict w1 abc abc "" running "")" == fail:*"restored it or carried it on"* ]]'
+    '! verdict w1 abc def restored restored running "" 1 >/dev/null && [[ "$(verdict w1 abc def restored restored running "" 1)" == *"booted afresh, its memory lost"* ]]'
+check "a machine that does not answer is said so, never said to be booted afresh" \
+    '[[ "$(verdict w1 abc "" restored restored running "" 1)" == fail:*"does not answer"* ]] && [[ "$(verdict w1 abc "" restored restored running "" 1)" != *"booted afresh"* ]]'
+check "a vmm of either worker that booted a machine since the kill fails" \
+    '[[ "$(verdict w1 abc abc restored "restored
+booted" running "" 1)" == fail:*"a vmm booted a machine"* ]]'
+check "running on the destination with no vmm THERE that restored it or carried it on fails, whatever the other worker's say" \
+    '[[ "$(verdict w1 abc abc "" restored running "" 1)" == fail:*"restored it or carried it on"* ]]'
 check "the cluster saying it was stopped meanwhile fails" \
-    '[[ "$(verdict w1 abc abc restored "running
-stopped" "")" == fail:*"stopped meanwhile"* ]]'
-check "on neither worker fails" '[[ "$(verdict w9 abc abc restored running "")" == fail:*"neither w0 nor w1"* ]]'
+    '[[ "$(verdict w1 abc abc restored restored "running
+stopped" "" 1)" == fail:*"stopped meanwhile"* ]]'
+check "on neither worker fails" '[[ "$(verdict w9 abc abc restored restored running "" 1)" == fail:*"neither w0 nor w1"* ]]'
 refusal="the places held for a volume's live layer are not the ones the switch names"
 check "a switch refused for its disk's places fails" \
-    '[[ "$(verdict w1 abc abc restored running "$refusal")" == fail:*"refused for its disk"* ]]'
-check "an unreadable memory token is never taken for the same" '[[ "$(verdict w1 "" "" restored running "")" == fail:*"unreadable"* ]]'
+    '[[ "$(verdict w1 abc abc restored restored running "$refusal" 1)" == fail:*"refused for its disk"* ]]'
+check "a token not read before the kill is never taken for the same" '[[ "$(verdict w1 "" abc restored restored running "" 1)" == fail:*"not read before"* ]]'
 [ "$failed" = 0 ] && echo PASS || { echo FAIL; exit 1; }
