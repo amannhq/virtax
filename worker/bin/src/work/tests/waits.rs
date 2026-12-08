@@ -132,8 +132,7 @@ async fn a_wait_for_what_the_storage_server_says_makes_no_view_of_the_cluster() 
 
 /// Two captures of one machine in one pass: what waits is said of every one
 /// that failed, together, and a capture going through never clears the word
-/// while another of the same pass still fails; once none fails it is gone,
-/// and a pass cut short before it tried them all leaves what was said.
+/// while another of the same pass still fails; once none fails it is gone.
 #[test]
 fn two_captures_of_one_machine_say_together_what_waits_and_one_going_through_hides_none() {
     let id = MachineId::from("mch-two-captures");
@@ -146,7 +145,6 @@ fn two_captures_of_one_machine_say_together_what_waits_and_one_going_through_hid
             (a.clone(), "a freeze timed out".into()),
             (b.clone(), "the storage server refused".into()),
         ],
-        false,
     );
     assert_eq!(
         says().as_deref(),
@@ -155,7 +153,7 @@ fn two_captures_of_one_machine_say_together_what_waits_and_one_going_through_hid
         ),
         "both are said"
     );
-    say_captures(&id, &[(a.clone(), "a freeze timed out".into())], false);
+    say_captures(&id, &[(a.clone(), "a freeze timed out".into())]);
     assert_eq!(
         says().as_deref(),
         Some(
@@ -163,8 +161,27 @@ fn two_captures_of_one_machine_say_together_what_waits_and_one_going_through_hid
         ),
         "b went through in this pass, and a, which still fails, is still said"
     );
-    say_captures(&id, &[], true);
-    assert!(says().is_some(), "a pass cut short leaves what was said");
-    say_captures(&id, &[], false);
+    say_captures(&id, &[]);
     assert_eq!(says(), None, "none fails any more: nothing waits");
+}
+
+/// A capture said failing goes through in the next pass, and the machine no
+/// longer runs here before the other is tried: the machine says the other,
+/// not tried, and no longer the one that went through.
+#[test]
+fn a_capture_gone_through_is_never_said_again_when_the_machine_leaves_before_the_next() {
+    let id = MachineId::from("mch-capture-left");
+    let says = || crate::waiting::reason(&id, crate::waiting::Source::Capture);
+    let a = PointId::from("pnt-left-a");
+    let b = PointId::from("pnt-left-b");
+    say_captures(&id, &[(a.clone(), "a freeze timed out".into())]);
+    assert!(says().is_some_and(|said| said.contains("pnt-left-a")));
+    say_captures(&id, &[(b.clone(), NOT_TRIED.into())]);
+    assert_eq!(
+        says().as_deref(),
+        Some(
+            "its capture as point pnt-left-b has not gone through yet, and is tried again: not tried, as the machine does not run on this worker any more"
+        ),
+        "b, not tried, is said, and a, which went through, no longer"
+    );
 }

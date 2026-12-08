@@ -4972,11 +4972,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     }
                 }
                 let mut failures: Vec<(PointId, String)> = Vec::new();
-                let mut cut_short = false;
-                for (point, found) in captures {
+                let mut captures = captures.into_iter();
+                while let Some((point, found)) = captures.next() {
                     use tracing::Instrument;
                     if self.running.is_none() {
-                        cut_short = true;
+                        failures.extend(
+                            std::iter::once(point)
+                                .chain(captures.by_ref().map(|(point, _)| point))
+                                .map(|point| (point, String::from(NOT_TRIED))),
+                        );
                         break;
                     }
                     let triggered = self
@@ -5014,7 +5018,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         }
                     }
                 }
-                say_captures(id, &failures, cut_short);
+                say_captures(id, &failures);
             }
         }
         Back {
@@ -8663,13 +8667,15 @@ fn held_steps(
     through
 }
 
+/// Why a capture is not tried in a pass: its machine's vmm left before it.
+const NOT_TRIED: &str = "not tried, as the machine does not run on this worker any more";
+
 /// Says on machine `id` what of its captures this pass did not get through,
-/// all of them together, or that none waits when every one tried went
-/// through; when the pass was cut short before it tried them all, and none it
-/// tried failed, what was said before stands.
-fn say_captures(id: &MachineId, failures: &[(PointId, String)], cut_short: bool) {
+/// each with why (one failed, or was not tried as the machine no longer runs
+/// here), all of them together; or that none waits, when every one went
+/// through. It is made from this pass alone, so it says what waits now.
+fn say_captures(id: &MachineId, failures: &[(PointId, String)]) {
     match failures {
-        [] if cut_short => {}
         [] => waiting::over(id, waiting::Source::Capture),
         [(point, why)] => waiting::says(
             id,
