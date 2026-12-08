@@ -616,7 +616,6 @@ impl Engine {
         if !found.map.is_empty()
             && let Some(layer) = self.whole_layer(name, &found, end)?
         {
-            layer.found_whole_at(found_places(&found));
             self.remember(&layer);
             self.tell_whole_unless_agreed(&layer, segments);
             return Ok(layer);
@@ -862,6 +861,18 @@ impl Engine {
         };
         let layer = Layer::new(name.clone(), store, ExtentMap::from_extents(&extents), log);
         layer.set_map_places(found.map.clone());
+        let unfound = referenced(&extents, self.shared.segment)
+            .into_iter()
+            .filter(|ordinal| !found.log.contains_key(ordinal))
+            .count();
+        match unfound {
+            0 => layer.found_whole_at(found_places(found)),
+            unfound => tracing::warn!(
+                layer = %name,
+                unfound,
+                "segments of the log a whole layer's map reaches are not among the places the cluster names for it (a view behind, or a damaged layer): its whole names no place"
+            ),
+        }
         Ok(Some(layer))
     }
 
