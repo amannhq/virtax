@@ -91,7 +91,11 @@ pub trait Cluster: Send + Sync + 'static {
     /// making now: places nothing here writes, such as a grant agreed whose
     /// answer the storage server never had, a give-back the cluster never
     /// had, or a place left unsure. A switch would find them held beyond the
-    /// places it names.
+    /// places it names. This default reads [`Cluster::state`], which holds
+    /// this worker's own reports as soon as they are made, as the stand-in's
+    /// does; a view that leaves out its own pool reports on their way, as the
+    /// real one's does, must not use it, or a give-back on its way would be
+    /// found again.
     fn unnamed(
         &self,
         layer: &crate::names::LayerName,

@@ -210,6 +210,59 @@ enum Fate {
     Unsure(String),
 }
 
+/// The places `agreed`, with this worker's own reports on their way (`own`)
+/// on top, holds by `node` for `layer` that are neither `named` nor in
+/// `making`: a place whose give-back is on its way is not among them, so it
+/// is never given back twice, and a place whose grant is on its way is.
+/// Nothing is merged or copied: one walk of the agreed places.
+fn held_unnamed(
+    agreed: &cluster::State,
+    own: &[cluster::Change],
+    node: &NodeName,
+    layer: &cluster::StoredLayerName,
+    named: &[(PoolVolumeName, u64)],
+    making: &BTreeSet<(PoolVolumeName, u64)>,
+) -> Vec<(PoolVolumeName, u64)> {
+    use cluster::reported::Reported as R;
+    let mut held: BTreeSet<(PoolVolumeName, u64)> = agreed
+        .segments
+        .iter()
+        .filter(|segment| {
+            matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
+                if held.by == node.0 && held.layer.as_ref() == Some(layer))
+        })
+        .map(|segment| (PoolVolumeName::from(segment.on.as_str()), segment.at))
+        .collect();
+    for change in own {
+        let Some(cluster::change::Change::Reported(reported)) = &change.change else {
+            continue;
+        };
+        match &reported.reported {
+            Some(R::GivenBack(given))
+                if given.node == node.0 && given.layer.as_ref() == Some(layer) =>
+            {
+                for segment in &given.segments {
+                    held.remove(&(PoolVolumeName::from(segment.on.as_str()), segment.at));
+                }
+            }
+            Some(R::Granted(granted))
+                if granted.by == node.0 && granted.to.as_ref() == Some(layer) =>
+            {
+                for segment in granted.granted.iter().chain(&granted.also) {
+                    held.insert((PoolVolumeName::from(segment.on.as_str()), segment.at));
+                }
+            }
+            _ => {}
+        }
+    }
+    for place in named {
+        held.remove(place);
+    }
+    held.into_iter()
+        .filter(|place| !making.contains(place))
+        .collect()
+}
+
 fn held_places(agreed: &cluster::State) -> Places {
     let mut held = Places::default();
     for segment in &agreed.segments {
@@ -1864,24 +1917,19 @@ impl Cluster for Real {
         let Some(stored) = reported::layer(&any) else {
             return Vec::new();
         };
-        // Read under the grants' lock, so that a grant of the layer picked
-        // before it is among `making` and none is picked meanwhile; read from
-        // the agreed state with this worker's own reports on top, so that a
-        // give-back on its way is never made twice.
-        let granted = self.granted.lock().expect("the grants are not poisoned");
-        let making = granted.making.get(&any);
-        let merged = self.cluster.repository().merged();
-        merged
-            .segments
-            .iter()
-            .filter(|segment| {
-                matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
-                    if held.by == self.node.0 && held.layer.as_ref() == Some(&stored))
-            })
-            .map(|segment| (PoolVolumeName::from(segment.on.as_str()), segment.at))
-            .filter(|place| !named.contains(place))
-            .filter(|place| !making.is_some_and(|making| making.contains(place)))
-            .collect()
+        // The agreed state is read first and the grants being made after it:
+        // a grant of the layer the agreed state holds was picked before, so
+        // it is among `making` until it is answered.
+        let (agreed, own) = self.cluster.repository().agreed_and_own();
+        let making = self
+            .granted
+            .lock()
+            .expect("the grants are not poisoned")
+            .making
+            .get(&any)
+            .cloned()
+            .unwrap_or_default();
+        held_unnamed(&agreed, &own, &self.node, &stored, named, &making)
     }
 
     fn agreed(&self) -> Arc<State> {
@@ -2888,6 +2936,10 @@ mod leader_tests;
 #[cfg(test)]
 #[path = "real_judged_tests.rs"]
 mod judged_tests;
+
+#[cfg(test)]
+#[path = "real_unnamed_tests.rs"]
+mod unnamed_tests;
 
 #[cfg(test)]
 mod tests {
