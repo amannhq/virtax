@@ -37,10 +37,19 @@
 # must be made within COPYING (120 s), and the copy of each killed move's disk boots a machine on the other worker
 # whose disk pattern file must be there, whole and its own (EXPECT_DISK=1: never written again), and is judged only
 # once every block of it was read and checked: places or a volume a kill left held by a worker that does not write
-# the layer show there. Then, only when XBUILD_COMPARE names the command (the lost-grants comparer; it needs the
-# storage agent's go-ahead on staging each time), the pool's headers are compared with control's record: a "flag"
-# line fails, "suspect" lines are said; otherwise that is skipped and said. Whether a kill's switch was agreed is
-# read from the log of the worker the machine moves from ("the move's switch is agreed").
+# the layer show there. Whether a kill's switch was agreed is read from the log of the worker the machine moves from
+# ("the move's switch is agreed").
+#
+# Last, once everything it made is removed and nothing of it is left on either worker, and only when XBUILD_COMPARE
+# names the command (the lost-grants comparer, worker/try/lost-grants/compare-on; it needs the storage agent's go-ahead
+# on staging each time): the pool's headers are compared with control's record, read on a worker that serves no
+# machine: none placed on it, of anyone (beside machines counted), and no vmm running there. When both workers still
+# serve one, the comparison is skipped and said, never run. The command is run with that worker in XBUILD_READER (its
+# ssh destination), XBUILD_READER_NODE and XBUILD_READER_HOSTID (from XBUILD_HOSTIDS), and POOLREAD, as in
+#     XBUILD_COMPARE='worker/try/lost-grants/compare-on ctl-0 "$XBUILD_READER" "$XBUILD_READER_HOSTID" "$XBUILD_READER_NODE"'
+# Its report (one JSON object a line, the counts object last) is read: a "flag" line fails, "suspect" lines are said,
+# and a non-zero exit, or no counts line last, is a comparison that did not run, which fails too. Without
+# XBUILD_COMPARE that is skipped and said.
 #
 # What it does: four pattern machines (move-judge-inside.py: a memory writer, and on two of them a disk writer), two
 # on each worker; XBUILD_ROUNDS (2) rounds in which each moves to the other worker, so that every round moves two
@@ -62,7 +71,9 @@
 # and release/before's build staged on both (/var/tmp/virtax-<sha>). XBUILD_ROUNDS (2), XBUILD_POINTS=ok,
 # XBUILD_TRIES (3: moves tried for each order of a kill until the switch is agreed around it), WAIT (300),
 # IMAGE, KEEP=1, XBUILD_RESTARTS (both, unless rolled: then only the rolled worker is killed, for a roll whose
-# release/before lacks #954), XBUILD_BEFORE_ASKS_BACK, XBUILD_BEFORE_RETELLS, COPYING (120), XBUILD_COMPARE.
+# release/before lacks #954), XBUILD_BEFORE_ASKS_BACK, XBUILD_BEFORE_RETELLS, COPYING (120), XBUILD_COMPARE, and with
+# it POOLREAD (a virtax-poolread built for the workers: the gate's directory has no workspace to build one in) and
+# XBUILD_HOSTIDS ("WORKER=HOSTID ..." for both workers: each one's NVMe host id); without them it is REFUSED at once.
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -606,26 +617,87 @@ copies_after_kills() {
     done
 }
 
+# WORKER's NVMe host id, from XBUILD_HOSTIDS ("WORKER=HOSTID ..."); empty when it names none.
+hostid_of() {
+    local pair
+    for pair in ${XBUILD_HOSTIDS:-}; do
+        [ "${pair%%=*}" = "$1" ] && { echo "${pair#*=}"; return; }
+    done
+}
+
+# Refuses, before anything is made, an XBUILD_COMPARE that could not run at the end: without an executable POOLREAD,
+# or a host id in XBUILD_HOSTIDS for either worker.
+compare_ready() {
+    [ -n "${XBUILD_COMPARE:-}" ] || return 0
+    [ -n "${POOLREAD:-}" ] && [ -f "$POOLREAD" ] && [ -x "$POOLREAD" ] ||
+        refuse "XBUILD_COMPARE needs POOLREAD, a virtax-poolread built for the workers (${POOLREAD:-unset} is none): the gate's directory has no workspace to build one in"
+    local worker
+    for worker in "$a" "$b"; do
+        [ -n "$(hostid_of "$worker")" ] || refuse "XBUILD_COMPARE needs $worker's NVMe host id in XBUILD_HOSTIDS (WORKER=HOSTID ...)"
+    done
+}
+
+# The machines placed on WORKER, of anyone and in any phase, "name(id)" each on one line.
+machines_on() {
+    json machine list | python3 -c '
+import json, sys
+for x in json.load(sys.stdin).get("machines", []):
+    if x.get("on") == sys.argv[1]:
+        print("%s(%s)" % (x.get("name") or x["id"], x["id"]))' "$1"
+}
+
+# How many vmms run on WORKER.
+vmms_on() {
+    on_worker "$1" <<'HOST'
+pgrep -x virtax-vmm | wc -l
+HOST
+}
+
+# The first of the two workers that serves no machine: none placed on it and no vmm running there. Empty when both
+# serve one; what each serves is in $state/serving.
+reader_worker() {
+    local worker machines vmms
+    : >"$state/serving"
+    for worker in "$a" "$b"; do
+        machines=$(machines_on "$worker" | tr '\n' ' ' | sed 's/ *$//')
+        vmms=$(vmms_on "$worker")
+        if [ -z "$machines" ] && [ "${vmms:-1}" = 0 ]; then
+            echo "$worker"
+            return
+        fi
+        echo "$worker serves ${machines:-no machine the cluster places there}, ${vmms:-an unknown number of} vmms running" >>"$state/serving"
+    done
+}
+
 # The pool's places as control records them, compared with the headers the pool holds, when XBUILD_COMPARE names
-# the command that does it: the lost-grants comparer (worker/try/lost-grants/compare.py, on its branch; a node's state
-# copy stays on its control host), whose report is one JSON object a line: the applied index first, a "flag" line for
-# each place control does not hold for the layer its header names, a "suspect" line for each a layer's map must tell
-# (and a "held_places_of" line for those layers), and last the counts ("headers" and the rest). A "flag" line fails;
-# "suspect" lines are said and do not; a non-zero exit, or no counts line last, is a comparison that did not run. It
-# needs the storage agent's go-ahead on staging each time, so it is skipped and said unless asked for.
+# the command that does it (the lost-grants comparer, compare-on: a node's state copy stays on its control host),
+# read on a worker that serves no machine, never on one that does. Its report is one JSON object a line: the applied
+# index first, a "flag" line for each place control and the pool disagree on, a "suspect" line for each a layer's map
+# must tell (and a "held_places_of" line for those layers), and last the counts ("headers" and the rest). A "flag"
+# line fails; "suspect" lines are said and do not; a non-zero exit, or no counts line last, is a comparison that did
+# not run, and fails. It needs the storage agent's go-ahead on staging each time, so it is skipped and said unless
+# asked for. What came of it is in $state/compared.
 compare_pool() {
     if [ -z "${XBUILD_COMPARE:-}" ]; then
         say "the pool's comparison with control's record was skipped (XBUILD_COMPARE names no command; it runs only with the storage agent's go-ahead)"
-        echo "pool comparison: skipped (XBUILD_COMPARE unset)" >>"$state/restarts"
+        echo "pool comparison: skipped (XBUILD_COMPARE unset)" >>"$state/compared"
         return 0
     fi
-    local said status objects flags suspects counts line
-    said=$(bash -c "$XBUILD_COMPARE" 2>"$state/compare.err")
+    local reader said status objects flags suspects counts line
+    reader=$(reader_worker)
+    if [ -z "$reader" ]; then
+        say "the pool's comparison was skipped: both workers serve a machine, and it never reads on one that does: $(tr '\n' ';' <"$state/serving" | sed 's/;$//')"
+        echo "pool comparison: skipped, both workers serve a machine: $(tr '\n' ';' <"$state/serving" | sed 's/;$//')" >>"$state/compared"
+        return 0
+    fi
+    say "the pool's comparison reads on $reader, which serves no machine"
+    said=$(XBUILD_READER="$(ssh_to "$reader")" XBUILD_READER_NODE="$reader" XBUILD_READER_HOSTID="$(hostid_of "$reader")" \
+        POOLREAD="${POOLREAD:-}" bash -c "$XBUILD_COMPARE" 2>"$state/compare.err")
     status=$?
     objects=$(jq -Rc 'fromjson? | select(type == "object")' <<<"$said")
     counts=$(tail -n 1 <<<"$objects" | jq -c 'select(has("headers"))' 2>/dev/null)
     if [ "$status" != 0 ] || [ -z "$counts" ]; then
-        failed "the pool's comparison did not run (exit $status, $([ -n "$counts" ] && echo "counts given" || echo "no counts line last")): $(tail -n 3 "$state/compare.err" | tr '\n' ' ' | cut -c1-300) $(tail -n 3 <<<"$said" | tr '\n' ' ' | cut -c1-300)"
+        failed "the pool's comparison on $reader did not run (exit $status, $([ -n "$counts" ] && echo "counts given" || echo "no counts line last")): $(tail -n 3 "$state/compare.err" | tr '\n' ' ' | cut -c1-300) $(tail -n 3 <<<"$said" | tr '\n' ' ' | cut -c1-300)"
         return
     fi
     say "the pool's comparison: $(head -n 1 <<<"$objects" | jq -c 'select(has("applied"))') $counts"
@@ -635,7 +707,7 @@ compare_pool() {
     if [ -n "$flags" ]; then
         failed "the pool's places differ from control's record: $(wc -l <<<"$flags") flagged, as $(head -n 3 <<<"$flags" | tr '\n' ' ' | cut -c1-600)"
     else
-        echo "pool comparison: nothing flagged ($(jq -r '[to_entries[] | "\(.key) \(.value)"] | join(", ")' <<<"$counts"))$([ -n "$suspects" ] && echo "; $(grep -c '"suspect"' <<<"$suspects") suspect, said above")" >>"$state/restarts"
+        echo "pool comparison on $reader: nothing flagged ($(jq -r '[to_entries[] | "\(.key) \(.value)"] | join(", ")' <<<"$counts"))$([ -n "$suspects" ] && echo "; $(grep -c '"suspect"' <<<"$suspects") suspect, said above")" >>"$state/compared"
     fi
 }
 
@@ -644,6 +716,7 @@ case "${XBUILD_RESTARTS:-both}" in
 both | rolled) ;;
 *) refuse "XBUILD_RESTARTS is both or rolled, not ${XBUILD_RESTARTS}" ;;
 esac
+compare_ready
 [ -n "$before_sha" ] || refuse "release/before names no build"
 [ "$before_sha" != "$sha" ] || refuse "release/before names $sha itself: there is no build before to move against"
 runs_rolled=$(runs_build "$rolled")
@@ -715,7 +788,6 @@ if [ ! -s "$state/failures" ]; then
     fi
 fi
 [ -s "$state/failures" ] || copies_after_kills
-[ -s "$state/failures" ] || compare_pool
 
 echo
 summary
@@ -747,6 +819,14 @@ while :; do
     [ $SECONDS -lt $until ] || { echo "FAIL"; echo "left behind once removed:$left"; exit 1; }
     sleep 5
 done
+# Last, with nothing of the gate's left: the pool against control's record, on a worker that serves no machine.
+compare_pool
+[ -s "$state/compared" ] && cat "$state/compared"
+if [ -s "$state/failures" ]; then
+    echo "FAIL"
+    cat "$state/failures"
+    exit 1
+fi
 if [ -s "$state/beside-skips" ] || [ -s "$state/not-exercised" ]; then
     echo "REFUSED: all else passed, but$([ -s "$state/beside-skips" ] && echo " the kills toward these workers were skipped, as machines labelled virtax.beside=yes run there (moved by hand before a roll, never by the gate): $(sort -u "$state/beside-skips" | tr '\n' ';' | sed 's/;$//');")$([ -s "$state/not-exercised" ] && echo " these kills were not exercised (the switch was never agreed around the kill in $tries tries): $(sort -u "$state/not-exercised" | tr '\n' ';' | sed 's/;$//')")"
     exit 2
