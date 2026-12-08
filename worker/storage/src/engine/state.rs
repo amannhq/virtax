@@ -127,7 +127,14 @@ impl Engine {
             }
         }
         tracing::info!(%point, bytes = len, assets = ?seen.map(|seen| &seen.assets), assets_bytes, segments = places.len(), took = ?started.elapsed(), "a point's state is in the pool");
-        self.give_back_unused(&any, &strays);
+        let asked = match self.shared.cluster.state(point) {
+            Ok(segments) => Some(segments),
+            Err(error) => {
+                tracing::warn!(%point, %error, "the places held for a point's state are not known again: only those its writing did not use are given back");
+                None
+            }
+        };
+        self.give_back_unwritten(&any, asked, &places, &strays);
         self.shared.tell(Told::Kept(point.clone()));
         Ok(())
     }

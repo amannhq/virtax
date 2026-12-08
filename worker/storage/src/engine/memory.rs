@@ -588,7 +588,14 @@ impl Engine {
             buffers_wait_ms = ms(buffers),
             "a layer of memory is whole in the pool"
         );
-        self.give_back_unused(&any, &std::mem::take(strays));
+        let asked = match self.shared.cluster.layer(layer) {
+            Ok(segments) => Some(segments),
+            Err(error) => {
+                tracing::warn!(%layer, %error, "the places held for a saved layer of memory are not known again: only those its save did not use are given back");
+                None
+            }
+        };
+        self.give_back_unwritten(&any, asked, &places, &std::mem::take(strays));
         self.shared.tell(Told::Whole(any));
         Ok(())
     }

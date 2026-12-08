@@ -739,6 +739,49 @@ impl Engine {
         });
     }
 
+    /// Gives back, once a memory or state layer is written and before it is
+    /// told whole, the places `unused` and every other place the cluster
+    /// (`asked`, asked again now) holds by this worker for the layer that
+    /// `written` does not have: a grant agreed whose answer never came here,
+    /// as when the worker was started again between the two. Nothing else
+    /// asks for this layer and its writing is done, so none of them is
+    /// written; so its whole seals only the layer's own places, never one
+    /// that holds another layer's old header.
+    pub(super) fn give_back_unwritten(
+        &self,
+        layer: &AnyLayer,
+        asked: Option<Vec<Segment>>,
+        written: &BTreeMap<u32, PoolPlace>,
+        unused: &[PoolPlace],
+    ) {
+        self.give_back_unused(layer, unused);
+        let Some(asked) = asked else {
+            return;
+        };
+        let node = &self.shared.pools.node;
+        let beyond: Vec<(PoolName, u64)> = asked
+            .into_iter()
+            .filter(|segment| {
+                matches!(&segment.usage, Use::Held { by, layer: of } if by == node && of == layer)
+            })
+            .map(|segment| (segment.on, segment.at))
+            .filter(|(on, at)| {
+                !written
+                    .values()
+                    .chain(unused)
+                    .any(|place| place.name == *on && place.at == *at)
+            })
+            .collect();
+        if beyond.is_empty() {
+            return;
+        }
+        tracing::warn!(%layer, places = ?beyond, "places the cluster holds by this worker for the layer that its writing never had (a grant whose answer was lost) are given back before it is whole");
+        self.shared.tell(Told::GivenBack {
+            layer: layer.clone(),
+            segments: beyond,
+        });
+    }
+
     fn whole_layer(
         &self,
         name: &LayerName,
