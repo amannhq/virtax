@@ -4971,6 +4971,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         failed = true;
                     }
                 }
+                if captures.is_empty() {
+                    waiting::over(id, waiting::Source::Capture);
+                }
                 for (point, found) in captures {
                     use tracing::Instrument;
                     if self.running.is_none() {
@@ -5003,9 +5006,19 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     match outcome {
                         Ok(_) => {
                             tracing::info!(%point, machine = %found.of, "captured");
+                            waiting::over(&found.of, waiting::Source::Capture);
                             captured.push(point);
                         }
-                        Err(error) => tracing::error!(%point, "{error:#}"),
+                        Err(error) => {
+                            tracing::error!(%point, "{error:#}");
+                            waiting::says(
+                                &found.of,
+                                waiting::Source::Capture,
+                                format!(
+                                    "its capture as point {point} has not gone through yet, and is tried again: {error:#}"
+                                ),
+                            );
+                        }
                     }
                 }
             }
