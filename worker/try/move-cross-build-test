@@ -33,7 +33,7 @@ for name in ("host_stop_at_last() {", "host_kill_and_start() {", "host_made_sinc
              "machines_on() {", "vmms_on() {", "reader_worker() {", "compare_pool() {", "compare_words() {",
              "machines_json() {", "others_on() {", "known_only() {", "beside_on() {", "holds_of() {",
              "regions_on() {", "clock_of() {", "on_host() {", "judge_line() {", "storage_stayed() {",
-             "one_copy() {"):
+             "one_copy() {", "record_kill() {"):
     start = text.index("\n" + name) + 1
     print(text[start:text.index("\n}\n", start) + 3])
 # The gate's own refuse, kept as real_refuse, and its on_worker, kept as real_on_worker: the tests below go through
@@ -521,6 +521,21 @@ check "the storage server's pid read the same before and after: stayed" '[ "$(st
 check "two pids: changed" '[ "$(storage_stayed "storage server pid 4242 before, 4300 after")" = changed ]'
 check "a pid missing, 0, or no such line: unread, never stayed nor changed" \
     '[ "$(storage_stayed "storage server pid  before,  after")" = unread ] && [ "$(storage_stayed "storage server pid 0 before, 0 after")" = unread ] && [ "$(storage_stayed "killed 1 at 12:00")" = unread ]'
+
+# A kill's failing verdict is recorded before its storage pid is read: an unread pid then ends FAIL, never REFUSED.
+fresh
+rolled=w1 before_sha=db4197c2bf9b
+out=$( refuse() { real_refuse "$@"; }; record_kill m-disk-1 w1 after 1 "fail: its memory token is def where it was abc: it was booted afresh" "storage server pid  before,  after" "def" 2>/dev/null ); code=$?
+check "a failing verdict, then a storage pid that cannot be read: FAIL (1), the verdict recorded and the refusal said" \
+    '[ "$code" = 1 ] && grep -q "m-disk-1 after w1.s worker was killed (after, try 1): its memory token is def where it was abc" "$state/failures" &&
+     [[ "$out" == "FAIL"*"booted afresh"*"and then refused: w1'"'"'s storage server'"'"'s pid could not be read"* ]]'
+fresh
+out=$( refuse() { real_refuse "$@"; }; record_kill m-disk-1 w1 after 1 "pass: brought back: it runs on at w0" "storage server pid  before,  after" "abc" 2>/dev/null ); code=$?
+check "a passing verdict, then a storage pid that cannot be read: REFUSED (2), nothing failed" \
+    '[ "$code" = 2 ] && [ ! -s "$state/failures" ] && grep -q "pid could not be read" "$state/refused"'
+fresh
+( record_kill m-disk-1 w1 after 1 "pass: brought back: it runs on at w0" "storage server pid 4242 before, 4300 after" "abc" )
+check "a passing verdict with the storage server changed fails" 'grep -q "storage server did not stay" "$state/failures"'
 
 # Watching for the machine's last needs the worker's log there.
 mv "$log" "$log.away"

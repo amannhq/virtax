@@ -384,6 +384,27 @@ release_stopped() {
     stopped_worker=""
 }
 
+# Records the judgment of one kill of TO's worker while NAME moved there (ORDER, TRY): VERDICT ("pass: …" or
+# "fail: …"), then whether TO's storage server stayed through it, from KILL (host_kill_and_start's words); TOKEN is
+# the machine's memory token after it, empty when it did not answer. The verdict is recorded first, so that a storage
+# pid that cannot be read, which refuses, never hides a failed verdict: the run then ends FAIL with both said.
+record_kill() {
+    local name=$1 to=$2 order=$3 try=$4 verdict=$5 kill=$6 token=$7
+    case "$verdict" in
+    pass:*) say "kill of $to's worker ($order, try $try): $name ${verdict#pass: }" ;;
+    *)
+        [ -z "$token" ] && [ "$to" = "$rolled" ] && [ "${XBUILD_BEFORE_ASKS_BACK:-}" = no ] &&
+            verdict+=" release/before's ${before_sha:0:12} lacks c70a2a5c: it never asks a machine back, so it holds it still for good once its destination lost what was sent;"
+        failed "$name after $to's worker was killed ($order, try $try):${verdict#fail:}"
+        ;;
+    esac
+    case "$(storage_stayed "$kill")" in
+    stayed) ;;
+    changed) failed "$name: $to's storage server did not stay through its worker's kill ($order, try $try): $(grep 'storage server' <<<"$kill")" ;;
+    *) refuse "$to's storage server's pid could not be read around its worker's kill ($order, try $try): $(grep 'storage server' <<<"$kill" || echo 'no line')" ;;
+    esac
+}
+
 # Whether the storage server stayed through a worker's kill, from host_kill_and_start's words: "stayed" (one pid,
 # not 0, before and after), "changed" (two pids), or "unread" (a pid missing or 0, or no such line).
 storage_stayed() {
@@ -621,19 +642,7 @@ restart_during() {
             "$(sort -u <<<"$phases" | sed '/^$/d')" \
             "$(printf '%s\n%s' "$refused_a" "$refused_b" | sed '/^$/d')" \
             "$agreed")
-        case "$(storage_stayed "$kill")" in
-        stayed) ;;
-        changed) failed "$name: $to's storage server did not stay through its worker's kill ($order, try $try): $(grep 'storage server' <<<"$kill")" ;;
-        *) refuse "$to's storage server's pid could not be read around its worker's kill ($order, try $try): $(grep 'storage server' <<<"$kill" || echo 'no line')" ;;
-        esac
-        case "$verdict" in
-        pass:*) say "kill of $to's worker ($order, try $try): $name ${verdict#pass: }" ;;
-        *)
-            [ -z "$token" ] && [ "$to" = "$rolled" ] && [ "${XBUILD_BEFORE_ASKS_BACK:-}" = no ] &&
-                verdict+=" release/before's ${before_sha:0:12} lacks c70a2a5c: it never asks a machine back, so it holds it still for good once its destination lost what was sent;"
-            failed "$name after $to's worker was killed ($order, try $try):${verdict#fail:}"
-            ;;
-        esac
+        record_kill "$name" "$to" "$order" "$try" "$verdict" "$kill" "$token"
         one_copy "$name" "$to's kill ($order, try $try)" "$regions"
         judge_inside "$name" "$before" "$to's kill ($order, try $try)"
         for i in "${!others[@]}"; do
