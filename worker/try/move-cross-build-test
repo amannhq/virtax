@@ -10,8 +10,9 @@
 # a killed move's disk with EXPECT_DISK=1 and passes it only once every block was read, failing a copy whose pattern
 # file is gone; the pool comparison runs last, after the gate's cleanup, on a worker that serves no machine (none placed
 # on it, beside machines counted, and no vmm running), is skipped and said when both serve one, carries the worker and
-# POOLREAD to its command, fails on a "flag" line, says "suspect" lines, and fails a comparer that did not run; and an
-# XBUILD_COMPARE without POOLREAD or the workers' host ids is refused before anything is made.
+# POOLREAD to its command, fails on a "flag" line, says "suspect" and "leak" lines, ends the run REFUSED when its
+# command refuses before reading (exit 2), and fails a comparer that did not run; and an XBUILD_COMPARE without
+# POOLREAD or the workers' host ids is refused before anything is made.
 #
 # usage: move-cross-build-test [GATE]     prints one line per case, then PASS or FAIL
 set -uo pipefail
@@ -276,6 +277,52 @@ fresh
 serving "" "" 0 0
 XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}'" compare_pool
 check "a report with no counts line last did not run, and fails" 'grep -q "no counts line last" "$state/failures"'
+
+fresh
+serving "" "" 0 0
+XBUILD_COMPARE="echo 'REFUSED: worker-1 runs 2 virtax-vmm processes' >&2; exit 2" compare_pool
+check "a comparer that refuses before reading (exit 2) fails nothing, and its reason is kept for REFUSED" \
+    '[ ! -s "$state/failures" ] && grep -q "runs 2 virtax-vmm processes" "$state/compare-refused" && grep -q "refused before reading" "$state/compared"'
+fresh
+serving "" "" 0 0
+XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"leak\": \"held, no header\", \"at\": 1}' '{\"leak\": \"held, no header\", \"at\": 2}' '{\"leak\": \"sealed, another layer header\", \"at\": 3}' '{\"leak\": \"held, no header\", \"at\": 4}' '{\"FLAGGED\": 0, \"headers\": 40}'" compare_pool
+check "leak lines are said with their count and the first three, and do not fail" \
+    '[ ! -s "$state/failures" ] && grep -q "4 leaked places" "$state/said" && grep -q "\"at\": 3\|\"at\":3" "$state/said" && ! grep -q "\"at\":4" "$state/said" && grep -q "4 leaked, said above" "$state/compared"'
+fresh
+serving "" "" 0 0
+XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"leak\": \"held, no header\", \"at\": 1}' '{\"flag\": \"a header where control holds no place\", \"at\": 2}' '{\"FLAGGED\": 1, \"headers\": 40}'" compare_pool
+check "a flag line fails beside leak lines" 'grep -q "1 flagged" "$state/failures"'
+
+# The gate's own ending, run as it is: a comparison refused before reading ends the run REFUSED (exit 2), naming it;
+# one that flagged ends it FAIL (exit 1); one with nothing flagged, PASS.
+python3 -I - "$gate" >"$here/ending" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+print(text[text.index("# Last, with nothing of the gate's left"):])
+PY
+ending() { # ending REFUSED_REASON|"" FAILURE|"": the gate's ending, with compare_pool standing in
+    (
+        rm -f "$state/compare-refused" "$state/failures" "$state/compared" "$state/beside-skips" "$state/not-exercised"
+        refused_with=$1 failed_with=$2
+        compare_pool() {
+            [ -z "$refused_with" ] || echo "$refused_with" >>"$state/compare-refused"
+            [ -z "$failed_with" ] || echo "$failed_with" >>"$state/failures"
+            return 0
+        }
+        tries=3
+        . "$here/ending"
+    )
+}
+out=$(ending "the pool's comparison on w1: too little room on ctl-0" "")
+code=$?
+check "a comparison refused before reading ends the gate REFUSED (exit 2), naming it" \
+    '[ "$code" = 2 ] && [[ "$out" == *"REFUSED: all else passed, but"*"the pool'"'"'s comparison was refused before it read anything: the pool'"'"'s comparison on w1: too little room on ctl-0"* ]]'
+out=$(ending "" "the pool's places differ from control's record: 1 flagged")
+code=$?
+check "a comparison that flagged ends the gate FAIL (exit 1)" '[ "$code" = 1 ] && [[ "$out" == FAIL* ]]'
+out=$(ending "" "")
+code=$?
+check "a comparison with nothing flagged ends the gate PASS" '[ "$code" = 0 ] && [ "$out" = PASS ]'
 
 # Refused before anything is made: an XBUILD_COMPARE without an executable POOLREAD or a host id for each worker.
 check "XBUILD_COMPARE without POOLREAD is refused at once" \

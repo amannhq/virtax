@@ -47,9 +47,11 @@
 # serve one, the comparison is skipped and said, never run. The command is run with that worker in XBUILD_READER (its
 # ssh destination), XBUILD_READER_NODE and XBUILD_READER_HOSTID (from XBUILD_HOSTIDS), and POOLREAD, as in
 #     XBUILD_COMPARE='worker/try/lost-grants/compare-on ctl-0 "$XBUILD_READER" "$XBUILD_READER_HOSTID" "$XBUILD_READER_NODE"'
-# Its report (one JSON object a line, the counts object last) is read: a "flag" line fails, "suspect" lines are said,
-# and a non-zero exit, or no counts line last, is a comparison that did not run, which fails too. Without
-# XBUILD_COMPARE that is skipped and said.
+# Its report (one JSON object a line, the counts object last) is read: a "flag" line fails; "suspect" and "leak" lines
+# (a place held or sealed for a layer with no header of it: a lost grant or give-back, harmless to read) are said and
+# do not; exit 2 is the command refusing before it read anything (a vmm on the reader's worker, too little room on
+# the control host, no POOLREAD), and the run ends REFUSED with its reason; any other non-zero exit, or no counts line
+# last, is a comparison that did not run, which fails. Without XBUILD_COMPARE that is skipped and said.
 #
 # What it does: four pattern machines (move-judge-inside.py: a memory writer, and on two of them a disk writer), two
 # on each worker; XBUILD_ROUNDS (2) rounds in which each moves to the other worker, so that every round moves two
@@ -61,9 +63,10 @@
 # exactly one worker (vx, both workers' held.json and the host modules' regions), or one still named in a worker's
 # arriving.json or left-over.json; a kill that does not pass as above; and once everything is removed, anything of
 # its machines left on either worker. A failure keeps and pauses what it made and lists it in its last line.
-# REFUSED (exit 2): the workers do not run the two builds, release/before names no build, or a machine it does not
-# know is on either worker; or, once everything else has run and passed, a worker's kills were skipped because a
-# machine labelled virtax.beside=yes runs there, or a kill was not exercised.
+# REFUSED (exit 2): the workers do not run the two builds, release/before names no build, a machine it does not know
+# is on either worker, or XBUILD_COMPARE lacks POOLREAD or a worker's host id; or, once everything else has run and
+# passed, a worker's kills were skipped because a machine labelled virtax.beside=yes runs there, a kill was not
+# exercised, or the pool's comparison was refused before it read anything (its command's exit 2).
 # PASS (exit 0). It removes only its own ids, from its own list.
 #
 # usage: move-cross-build SHA WORKER_ROLLED WORKER_BEFORE
@@ -672,18 +675,21 @@ reader_worker() {
 # The pool's places as control records them, compared with the headers the pool holds, when XBUILD_COMPARE names
 # the command that does it (the lost-grants comparer, compare-on: a node's state copy stays on its control host),
 # read on a worker that serves no machine, never on one that does. Its report is one JSON object a line: the applied
-# index first, a "flag" line for each place control and the pool disagree on, a "suspect" line for each a layer's map
-# must tell (and a "held_places_of" line for those layers), and last the counts ("headers" and the rest). A "flag"
-# line fails; "suspect" lines are said and do not; a non-zero exit, or no counts line last, is a comparison that did
-# not run, and fails. It needs the storage agent's go-ahead on staging each time, so it is skipped and said unless
-# asked for. What came of it is in $state/compared.
+# index first, a "flag" line for each place control and the pool disagree on in a way a reader would be misled by, a
+# "leak" line for each place held or sealed for a layer with no header of it (a lost grant or give-back: harmless to
+# read), a "suspect" line for each a layer's map must tell (and a "held_places_of" line for those layers), and last
+# the counts ("headers" and the rest). A "flag" line fails; "suspect" and "leak" lines are said and do not. Exit 2 is
+# the command refusing before it read anything: said with its reason, in $state/compare-refused, and the run ends
+# REFUSED. Any other non-zero exit, or no counts line last, is a comparison that did not run, and fails. It needs the
+# storage agent's go-ahead on staging each time, so it is skipped and said unless asked for. What came of it is in
+# $state/compared.
 compare_pool() {
     if [ -z "${XBUILD_COMPARE:-}" ]; then
         say "the pool's comparison with control's record was skipped (XBUILD_COMPARE names no command; it runs only with the storage agent's go-ahead)"
         echo "pool comparison: skipped (XBUILD_COMPARE unset)" >>"$state/compared"
         return 0
     fi
-    local reader said status objects flags suspects counts line
+    local reader said status objects flags suspects leaks counts line why
     reader=$(reader_worker)
     if [ -z "$reader" ]; then
         say "the pool's comparison was skipped: both workers serve a machine, and it never reads on one that does: $(tr '\n' ';' <"$state/serving" | sed 's/;$//')"
@@ -694,6 +700,13 @@ compare_pool() {
     said=$(XBUILD_READER="$(ssh_to "$reader")" XBUILD_READER_NODE="$reader" XBUILD_READER_HOSTID="$(hostid_of "$reader")" \
         POOLREAD="${POOLREAD:-}" bash -c "$XBUILD_COMPARE" 2>"$state/compare.err")
     status=$?
+    if [ "$status" = 2 ]; then
+        why=$(grep -v '^[[:space:]]*$' "$state/compare.err" | tail -n 3 | tr '\n' ' ' | sed 's/ *$//' | cut -c1-500)
+        say "the pool's comparison on $reader was refused before it read anything: ${why:-it said no reason}"
+        echo "pool comparison on $reader: refused before reading: ${why:-no reason said}" >>"$state/compared"
+        echo "the pool's comparison on $reader: ${why:-no reason said}" >>"$state/compare-refused"
+        return 0
+    fi
     objects=$(jq -Rc 'fromjson? | select(type == "object")' <<<"$said")
     counts=$(tail -n 1 <<<"$objects" | jq -c 'select(has("headers"))' 2>/dev/null)
     if [ "$status" != 0 ] || [ -z "$counts" ]; then
@@ -703,11 +716,13 @@ compare_pool() {
     say "the pool's comparison: $(head -n 1 <<<"$objects" | jq -c 'select(has("applied"))') $counts"
     suspects=$(jq -c 'select(has("suspect") or has("held_places_of"))' <<<"$objects")
     [ -z "$suspects" ] || while IFS= read -r line; do say "the pool's comparison, not a failure: $line"; done <<<"$suspects"
+    leaks=$(jq -c 'select(has("leak"))' <<<"$objects")
+    [ -z "$leaks" ] || say "the pool's comparison, not a failure: $(wc -l <<<"$leaks") leaked places (held or sealed with no header of their layer), as $(head -n 3 <<<"$leaks" | tr '\n' ' ' | cut -c1-600)"
     flags=$(jq -c 'select(has("flag"))' <<<"$objects")
     if [ -n "$flags" ]; then
         failed "the pool's places differ from control's record: $(wc -l <<<"$flags") flagged, as $(head -n 3 <<<"$flags" | tr '\n' ' ' | cut -c1-600)"
     else
-        echo "pool comparison on $reader: nothing flagged ($(jq -r '[to_entries[] | "\(.key) \(.value)"] | join(", ")' <<<"$counts"))$([ -n "$suspects" ] && echo "; $(grep -c '"suspect"' <<<"$suspects") suspect, said above")" >>"$state/compared"
+        echo "pool comparison on $reader: nothing flagged ($(jq -r '[to_entries[] | "\(.key) \(.value)"] | join(", ")' <<<"$counts"))$([ -n "$suspects" ] && echo "; $(grep -c '"suspect"' <<<"$suspects") suspect, said above")$([ -n "$leaks" ] && echo "; $(wc -l <<<"$leaks") leaked, said above")" >>"$state/compared"
     fi
 }
 
@@ -827,8 +842,8 @@ if [ -s "$state/failures" ]; then
     cat "$state/failures"
     exit 1
 fi
-if [ -s "$state/beside-skips" ] || [ -s "$state/not-exercised" ]; then
-    echo "REFUSED: all else passed, but$([ -s "$state/beside-skips" ] && echo " the kills toward these workers were skipped, as machines labelled virtax.beside=yes run there (moved by hand before a roll, never by the gate): $(sort -u "$state/beside-skips" | tr '\n' ';' | sed 's/;$//');")$([ -s "$state/not-exercised" ] && echo " these kills were not exercised (the switch was never agreed around the kill in $tries tries): $(sort -u "$state/not-exercised" | tr '\n' ';' | sed 's/;$//')")"
+if [ -s "$state/beside-skips" ] || [ -s "$state/not-exercised" ] || [ -s "$state/compare-refused" ]; then
+    echo "REFUSED: all else passed, but$([ -s "$state/beside-skips" ] && echo " the kills toward these workers were skipped, as machines labelled virtax.beside=yes run there (moved by hand before a roll, never by the gate): $(sort -u "$state/beside-skips" | tr '\n' ';' | sed 's/;$//');")$([ -s "$state/not-exercised" ] && echo " these kills were not exercised (the switch was never agreed around the kill in $tries tries): $(sort -u "$state/not-exercised" | tr '\n' ';' | sed 's/;$//');")$([ -s "$state/compare-refused" ] && echo " the pool's comparison was refused before it read anything: $(tr '\n' ';' <"$state/compare-refused" | sed 's/;$//')")"
     exit 2
 fi
 echo "PASS"
