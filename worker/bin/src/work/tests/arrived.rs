@@ -96,7 +96,8 @@ async fn a_paused_machine_switched_here_is_said_to_be_held_paused_here_and_arriv
 
 /// A leader that takes the phase the machine already has for a change of
 /// nothing drops it: the machine stays arriving and runs on, as before this
-/// worker said anything, and the phase is not said again at once.
+/// worker said anything, and the phase is said again, not at once, for as
+/// long as it stays arriving.
 #[tokio::test]
 async fn a_said_phase_the_cluster_drops_leaves_the_machine_running_and_arriving_as_before() {
     let bench = Bench::new().await;
@@ -118,6 +119,13 @@ async fn a_said_phase_the_cluster_drops_leaves_the_machine_running_and_arriving_
         [Phase::Running],
         "said once, and not again before a while"
     );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while told(&bench.local, "arrived-dropped").len() < before + 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("said again while it stays arriving");
     assert_eq!(
         arriving(&bench.local, "arrived-dropped"),
         Some("worker-9".into())
@@ -126,11 +134,13 @@ async fn a_said_phase_the_cluster_drops_leaves_the_machine_running_and_arriving_
     bench.end().await;
 }
 
-/// This worker started again after the machine ran here and before it said
-/// so: the machine it finds running here, still arriving in the view, is
-/// said to run here then.
-#[tokio::test]
-async fn a_machine_found_running_after_a_start_again_is_said_to_run_here_while_it_arrives() {
+/// What a worker started again finds of machine `m`, which ran here (and was
+/// paused here when `paused`), with the view switched here meanwhile: `m`
+/// still arriving from worker-9, and this worker's own record keeping it as
+/// on its way here and never run here when `kept_arriving`. Answers the
+/// phases it said of `m` after starting again, once `settle` passed or it
+/// is no longer arriving, and whether the view still has it arriving.
+async fn started_again(paused: bool, kept_arriving: bool, settle: Duration) -> (Vec<Phase>, bool) {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -219,22 +229,65 @@ async fn a_machine_found_running_after_a_start_again_is_said_to_run_here_while_i
     let stop = CancellationToken::new();
     let working = tokio::spawn(start(Sockets::default()).work(stop.clone()));
     want(&local, phase_of("m", Phase::Running)).await;
+    if paused {
+        want(
+            &local,
+            Want::Want {
+                machine: "m".into(),
+                phase: Phase::Paused,
+            },
+        )
+        .await;
+        want(&local, phase_of("m", Phase::Paused)).await;
+    }
     stop.cancel();
     working.await.unwrap().unwrap();
 
     switched_here(&local, "m");
+    if kept_arriving {
+        std::fs::write(directory.path().join("arriving.json"), br#"["m"]"#).unwrap();
+    }
     let before = told(&local, "m").len();
     let sockets = Sockets::default();
     let stop = CancellationToken::new();
     let working = tokio::spawn(start(sockets.clone()).work(stop.clone()));
-    no_longer_arriving(&local, "m").await;
-    assert_eq!(told(&local, "m")[before..], [Phase::Running]);
-    assert!(
-        sockets.read().unwrap().contains_key(&MachineId::from("m")),
-        "the machine it found running again, the one said to run here"
-    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !sockets.read().unwrap().contains_key(&MachineId::from("m")) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the vmm holding the machine is found again");
+    let _ = tokio::time::timeout(settle, no_longer_arriving(&local, "m")).await;
+    let said = told(&local, "m")[before..].to_vec();
+    let still = arriving(&local, "m").is_some();
     stop.cancel();
     working.await.unwrap().unwrap();
     serving_stop.cancel();
     let _ = serving.await;
+    (said, still)
+}
+
+/// This worker started again after the machine ran here and before it said
+/// so: the machine it finds running here, still arriving in the view, is
+/// said to run here then.
+#[tokio::test]
+async fn a_machine_found_running_after_a_start_again_is_said_to_run_here_while_it_arrives() {
+    assert_eq!(
+        started_again(false, false, Duration::from_secs(10)).await,
+        (vec![Phase::Running], false)
+    );
+}
+
+/// A machine this worker keeps as on its way here and never run here, whose
+/// vmm a start again finds holding it paused, as the view has it, is never
+/// said to be held paused here: the worker it left holds it still, and it
+/// stays arriving.
+#[tokio::test]
+async fn a_machine_kept_as_never_run_here_found_held_paused_after_a_start_again_is_never_said_here()
+{
+    assert_eq!(
+        started_again(true, true, Duration::from_secs(3)).await,
+        (Vec::new(), true)
+    );
 }

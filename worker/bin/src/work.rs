@@ -2665,10 +2665,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// has it arriving from the worker it moved from: a switch leaves it so,
     /// and the worker it moved to says that it runs it, or holds it paused,
     /// whatever phase the cluster already has it in, also when this worker
-    /// started again before saying so. Only the phase the view has, which
-    /// ends its arriving and changes nothing else. Every [`HEALING_EVERY`] at
-    /// most and [`HEALING_TRIES`] times while it is arriving here.
+    /// started again before saying so. Never for a machine this worker keeps
+    /// as on its way here and never run here (its `arriving` record): what a
+    /// vmm holds of it is not the machine, and the worker it left holds it
+    /// still. Only the phase the view has, which ends its arriving and
+    /// changes nothing else. Every [`HEALING_EVERY`] at most, for as long as
+    /// the view has it arriving.
     fn tell_arrived(&mut self, state: &State, node: &NodeName) {
+        let kept_arriving = lock(&self.shared.arriving).clone();
         let mut seen = BTreeSet::new();
         for (id, slot) in &self.slots {
             let Some(phase) = slot.seen.as_ref().map(|seen| seen.phase) else {
@@ -2680,6 +2684,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 .filter(|machine| {
                     slot.busy.is_none()
                         && matches!(phase, Phase::Running | Phase::Paused)
+                        && !kept_arriving.contains(id)
                         && machine.on.as_ref() == Some(node)
                         && machine.moving.is_none()
                         && machine.phase == phase
@@ -2693,10 +2698,10 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 tries: 0,
                 next: Instant::now(),
             });
-            if told.tries >= HEALING_TRIES || Instant::now() < told.next {
+            if Instant::now() < told.next {
                 continue;
             }
-            told.tries += 1;
+            told.tries = told.tries.saturating_add(1);
             told.next = Instant::now() + HEALING_EVERY;
             tracing::info!(%id, %from, ?phase, try_ = told.tries, "a machine that moved here is here as the cluster has it, which still has it on its way from the worker it left: its phase is told");
             self.shared.report(id, phase);
