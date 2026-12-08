@@ -204,9 +204,8 @@ impl Engine {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
-        let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         let started = Instant::now();
-        let (record, segments) = self.shared.cluster.volume(volume)?;
+        let ((record, segments), _opening) = self.volume_then_opening(volume)?;
         if record.open.as_ref() == Some(&self.shared.pools.node) {
             return Err(EngineError::Invalid(format!(
                 "volume {volume} is open here already, and is not followed"
@@ -300,8 +299,8 @@ impl Engine {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
-        let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
         let started = Instant::now();
+        let ((record, segments), _opening) = self.volume_then_opening(volume)?;
         let slot = self.slot(volume)?;
         let mut slot = slot.lock().map_err(|_| EngineError::Stopped)?;
         if let Some(disk) = slot.as_ref() {
@@ -330,7 +329,6 @@ impl Engine {
         }
         let mut guard = follower.state();
         let following: &mut Following = &mut guard;
-        let (record, segments) = self.shared.cluster.volume(volume)?;
         following.carry(&[], &segments);
         let segments = match &record.open {
             Some(writer) if writer != &self.shared.pools.node => {

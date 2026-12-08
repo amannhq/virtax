@@ -46,8 +46,10 @@
 # it. Through the public port it FAILS under NET_REPLY_FLOOR_MBS (5 MB/s) or over NET_REPLY_RETRANS (0.01, 1%):
 # the ingress program that dropped coalesced replies gave 25-29 KB/s with a third retransmitted, the fixed one
 # 41-42 MB/s with 1 of 225,077. On the other bulk paths the same two numbers are printed and judged by NET_RETRANS.
-# Egress also prints what the home worker's own devices on a machine's way out dropped in its window ("own drops":
-# its card toward NET_OUTSIDE and the links under it on transmit, every tap both ways). NET_EGRESS_RETRANS=figure
+# Egress also prints what the home worker's own devices could lose the bulk reply's segments at in the reply's own
+# seconds ("replydrops": its card toward NET_OUTSIDE and the links under it on transmit, the machine's tap on receive),
+# what its taps dropped waiting for the vmm over the whole measure ("inbounddrops": the reverse runs' inbound bursts,
+# a figure), and the outside card's receive drops and misses over the reply ("outsidecard", read on NET_OUTSIDE_SSH). NET_EGRESS_RETRANS=figure
 # judges egress's bulk reply as the public port's (only over NET_REPLY_RETRANS): it leaves through a 100 GbE card
 # for NET_OUTSIDE's 10 GbE port, and one slow-start overshoot of a 200M flow there is 80-190 segments (0.05-0.13%);
 # the caller then judges by the worker's own drops instead.
@@ -160,11 +162,55 @@ probe_here() { python3 -I "$probe_file" "$@"; }
 tcp_of() { inside "$1" awk '/^Tcp:/ { if (h) { print $13, $12; exit } h = 1 }' /proc/net/snmp; }
 # What WORKER's own devices on a machine's way out have dropped so far: its card toward NET_OUTSIDE (and the links
 # under it) on transmit, and every tap both ways: "card count", read from /sys only.
-own_drops() {
+# HOST's counters a machine's way out can lose its segments at, read from /sys only: "card DEV N", N the transmit
+# drops of the card toward NET_OUTSIDE and the links under it, and "tap NAME RX_BYTES RX_DROPPED TX_DROPPED" for each
+# tap (a tap's RX is what the vmm wrote into it, its TX what waited for the vmm to take it).
+host_counters() {
     on_host "$1" "dev=\$(ip -o route get $outside | sed -n 's/.* dev \([^ ]*\).*/\1/p'); n=0
         for d in \$dev \$(ls -d /sys/class/net/\$dev/lower_* 2>/dev/null | sed 's#.*/lower_##'); do n=\$((n + \$(cat /sys/class/net/\$d/statistics/tx_dropped))); done
-        for f in /sys/class/net/*/tun_flags; do f=\${f%/tun_flags}; [ -d \"\$f\" ] && n=\$((n + \$(cat \$f/statistics/rx_dropped) + \$(cat \$f/statistics/tx_dropped))); done
-        echo \${dev:--} \$n" 2>/dev/null || echo "- -"
+        echo card \${dev:--} \$n
+        for f in /sys/class/net/*/tun_flags; do f=\${f%/tun_flags}; [ -d \"\$f\" ] && echo tap \${f##*/} \$(cat \$f/statistics/rx_bytes) \$(cat \$f/statistics/rx_dropped) \$(cat \$f/statistics/tx_dropped); done" 2>/dev/null
+}
+
+# The receiving card of NET_OUTSIDE on NET_OUTSIDE_SSH, read from /sys only: "DEV RX_DROPPED RX_MISSED_ERRORS".
+outside_card() {
+    on_host "$outside_ssh" "dev=\$(ip -o -4 addr show | awk -v a=$outside '{ split(\$4, s, \"/\") } s[1] == a { print \$2; exit }')
+        [ -n \"\$dev\" ] && echo \$dev \$(cat /sys/class/net/\$dev/statistics/rx_dropped) \$(cat /sys/class/net/\$dev/statistics/rx_missed_errors 2>/dev/null || echo 0)" 2>/dev/null
+}
+
+# From the counters before the measures (WHOLE), just before the bulk reply (BEFORE) and just after it (AFTER), and
+# the outside card's around the reply: "replydrops CARD N TAP M", what could lose the reply's segments in the reply's
+# own seconds (the card's transmit drops, and the receive drops of the machine's tap, the one whose RX grew most);
+# "inbounddrops N", what waited on every tap for its vmm and was dropped over the whole egress measure (the reverse
+# bulk runs' inbound bursts, a figure); "outsidecard DEV N M", the outside card's receive drops and misses over the
+# reply. A counter not read is "-".
+reply_drops_lines() {
+    python3 -I - "$1" "$2" "$3" "$4" "$5" <<'PY'
+import sys
+def taps(text):
+    found, card = {}, None
+    for line in text.splitlines():
+        w = line.split()
+        if w[:1] == ["card"] and len(w) == 3 and w[2].isdigit():
+            card = (w[1], int(w[2]))
+        if w[:1] == ["tap"] and len(w) == 5 and all(x.isdigit() for x in w[2:]):
+            found[w[1]] = tuple(int(x) for x in w[2:])
+    return card, found
+(_, whole), (card0, before), (card1, after) = taps(sys.argv[1]), taps(sys.argv[2]), taps(sys.argv[3])
+common = [t for t in after if t in before]
+if card0 and card1 and common:
+    tap = max(common, key=lambda t: after[t][0] - before[t][0])
+    print(f"replydrops {card1[0]} {card1[1] - card0[1]} {tap} {after[tap][1] - before[tap][1]}")
+else:
+    print("replydrops - - - -")
+inbound = [after[t][2] - whole[t][2] for t in after if t in whole]
+print(f"inbounddrops {sum(inbound)}" if inbound else "inbounddrops -")
+o0, o1 = sys.argv[4].split(), sys.argv[5].split()
+if len(o0) == 3 and len(o1) == 3 and o0[0] == o1[0] and all(x.isdigit() for x in o0[1:] + o1[1:]):
+    print(f"outsidecard {o1[0]} {int(o1[1]) - int(o0[1])} {int(o1[2]) - int(o0[2])}")
+else:
+    print("outsidecard - - -")
+PY
 }
 mbps() { awk -v b="$1" 'BEGIN { printf "%.0f", b / 1e6 }'; }
 
@@ -422,11 +468,17 @@ for f in said.get("replycheck", []):
             why.append(f"the bulk reply: {mbs:.1f} MB/s, {r * 100:.3f}% retransmitted (floor {inside_floor} MB/s, {reply_retrans * 100:.0f}%)")
     elif path != "public-port" and (r > floor or mbs < float(inside_floor)):
         why.append(f"the bulk reply: {mbs:.1f} MB/s, {r * 100:.3f}% retransmitted (floor {inside_floor} MB/s, {floor * 100:.1f}%)")
-for f in said.get("owndrops", []):
-    if len(f) == 3 and f[1].isdigit() and f[2].isdigit():
-        parts.append(f"the worker's card {f[0]} and taps dropped {int(f[2]) - int(f[1])}")
+for f in said.get("replydrops", []):
+    if len(f) == 4 and f[1].isdigit() and f[3].isdigit():
+        parts.append(f"over the bulk reply the worker's card {f[0]} dropped {f[1]} on transmit and the machine's tap {f[2]} {f[3]} it was sent")
     else:
-        parts.append("the worker's own drops: not read")
+        parts.append("the worker's drops over the bulk reply: not read")
+for f in said.get("inbounddrops", []):
+    if f and f[0].isdigit():
+        parts.append(f"its taps dropped {f[0]} waiting for the vmm over the measure")
+for f in said.get("outsidecard", []):
+    if len(f) == 3 and f[1].isdigit() and f[2].isdigit():
+        parts.append(f"the outside card {f[0]} dropped {f[1]} and missed {f[2]} on receive over the bulk reply")
 for f in said.get("reply", []):
     parts.append("bulk reply " + " ".join(f))
     if "DIFFERS" in f or "short" in f:
@@ -704,10 +756,14 @@ for home in "${homes[@]}"; do
     # egress
     notes=$state/$p-egress.notes
     start=$(began_at)
-    own_before=$(own_drops "$home")
+    whole_before=$(host_counters "$home")
     measures "$p-a" "$outside" 17201 17200 17202 "$notes" "$p-a"
+    reply_before=$(host_counters "$home")
+    outside_before=$(outside_card)
     reply_check "$p-a" "$outside" 17201 "$notes" "$p-a" send
-    echo "owndrops $(awk '{ print $1 }' <<<"$own_before") $(awk '{ print $2 }' <<<"$own_before") $(own_drops "$home" | awk '{ print $2 }')" >>"$notes"
+    reply_after=$(host_counters "$home")
+    outside_after=$(outside_card)
+    reply_drops_lines "$whole_before" "$reply_before" "$reply_after" "$outside_before" "$outside_after" >>"$notes"
     get_said=$(T=400s inside "$p-a" sh -c "curl -fsS --max-time 300 -w ' %{speed_download}\\n' -o /tmp/g http://$outside:17203/bytes/$big && sha256sum /tmp/g | cut -c1-64; rm -f /tmp/g" | tr '\n' ' ')
     put_said=$(T=400s inside "$p-a" sh -c "python3 -c \"\$0\" pattern $big >/tmp/p && curl -fsS --max-time 300 -T /tmp/p -w ' %{speed_upload}' http://$outside:17203/sink; rm -f /tmp/p" "$probe" | tr '\n' ' ')
     want=$(probe_here pattern "$big" | sha256sum | cut -c1-64)

@@ -23,6 +23,8 @@ A running machine is held still for an instant, while its memory and every one o
 
 The point's disks are frozen copies of the machine's disks at that instant. They are listed under `Disks`, by the names the machine has for them.
 
+A capture is refused while a disk of the machine is not yet let go, such as while the machine is on its way between two workers, and for a disk let go by a move that did not finish: [When a copy is refused](disks.md#when-a-copy-is-refused) says what to do. A capture that its machine's worker cannot take at once is tried again, and until it goes through `vx machine get` says so, with why, on the machine's `Waiting for` line.
+
 The point can be used at once on the worker its machine was on. It is ready, and any worker can start a machine from it, once its memory and disks are all in the pool. `vx point wait` waits for that.
 
 ## Starting a machine from a point

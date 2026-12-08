@@ -2145,9 +2145,11 @@ async fn a_capture_not_gone_through_yet_says_so_on_the_machine_until_it_does() {
 }
 
 /// A point asked of a running machine that stops before its worker took the
-/// capture is failed by the cluster; the machine is started again here, and
-/// the failed point is never taken: nothing is held still or reported taken
-/// for it, and nothing about it is said on the machine.
+/// capture is failed by the cluster; once the worker's own view has it failed
+/// (a view still behind it would rightly try the capture), the machine is
+/// started again here, and the failed point is never taken: nothing is held
+/// still or reported taken for it, and nothing about it is said on the
+/// machine.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_point_failed_by_its_machines_stop_is_never_taken_when_the_machine_runs_again() {
     let mut staged = Staged::up(40).await;
@@ -2197,6 +2199,20 @@ async fn a_point_failed_by_its_machines_stop_is_never_taken_when_the_machine_run
         "the cluster failed the point: {:?}",
         failed(&staged)
     );
+    let point = crate::names::PointId::from("pnt-failed");
+    tokio::time::timeout(PATIENCE, async {
+        while !staged
+            .real
+            .state()
+            .points
+            .get(&point)
+            .is_some_and(|known| known.failed)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker's view has the point failed");
     staged.start_worker();
     staged
         .until_phase("mch-failed-point", model::Phase::Stopped)
@@ -2317,5 +2333,87 @@ async fn how_soon_a_started_worker_is_caught_up() {
         started.elapsed(),
         staged.real.agreed_reports()
     );
+    staged.down().await;
+}
+
+/// The cluster's last report of worker-0: its incarnation and sequence.
+fn reports_of_worker(staged: &Staged) -> Option<(u64, u64)> {
+    staged
+        .control
+        .repository()
+        .agreed()
+        .1
+        .reported
+        .iter()
+        .find(|known| known.node == "worker-0")
+        .map(|known| (known.incarnation, known.sequence))
+}
+
+fn local_report(incarnation: u64) -> cluster::change::Change {
+    cluster::change::Change::Reported(cluster::Reported {
+        by: String::from("worker-0"),
+        incarnation,
+        sequence: 1,
+        made_of: None,
+        reported: Some(cluster::reported::Reported::Local(
+            cluster::reported::Local {
+                layers: Vec::new(),
+                incarnation: 0,
+                sequence: 0,
+            },
+        )),
+    })
+}
+
+/// A program of worker-0 whose clock stands behind the last start of it the
+/// cluster applied takes the incarnation after that start, and its first
+/// report is applied, where one stamped from its clock alone is dropped as
+/// older. The program that ran until then is outrun: it says so, is held up
+/// and reports nothing more, rather than having its reports dropped unseen.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_with_its_clock_behind_the_last_one_has_its_first_report_applied_and_the_older_program_stops()
+ {
+    let staged = Staged::up(41).await;
+    staged.real.caught_up().await;
+    let (last, sequence) = reports_of_worker(&staged).expect("the worker has reported");
+    let behind = last - 3_600_000_000_000;
+    staged.propose(local_report(behind)).await;
+    assert_eq!(
+        reports_of_worker(&staged),
+        Some((last, sequence)),
+        "a report stamped from a clock behind the last start is dropped as older"
+    );
+    let chosen = crate::real::incarnation_after(behind, Some(last));
+    assert_eq!(chosen, last + 1);
+    staged.propose(local_report(chosen)).await;
+    assert_eq!(
+        reports_of_worker(&staged),
+        Some((chosen, 1)),
+        "the first report of a program past the last start is applied"
+    );
+    let held = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some(why) = staged.real.held() {
+                return why;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the program outrun by a later start of its worker is held up");
+    assert!(held.contains("later start of this worker"), "{held}");
+    let decided = tokio::time::timeout(
+        Duration::from_secs(2),
+        staged.real.decide(crate::state::Change::Local {
+            kept: Vec::new(),
+            agreed: (0, 0),
+        }),
+    )
+    .await;
+    assert!(
+        decided.is_err(),
+        "the outrun program sends no report, so none is taken as decided though the leader would drop it: {decided:?}"
+    );
+    assert_eq!(reports_of_worker(&staged), Some((chosen, 1)));
     staged.down().await;
 }

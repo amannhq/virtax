@@ -607,6 +607,27 @@ fresh
 ( pattern_of() { echo "0 9"; return 0; }; judge_inside m-disk-1 "0 5" "a test" )
 check "a kernel log read with no DIFFERS and the writer gone on passes" '[ ! -s "$state/failures" ]'
 
+# A writer that says where it is late (its alive lines come every 5 s or so): its pass is read again until it is past
+# the one before, for up to JUDGE_ALIVE_WAIT s; one that never goes on fails then; a DIFFERS line meanwhile fails.
+# Each call of the stand-in pattern_of takes the next line of $state/patterns, and keeps the last.
+patterns() { printf '%s\n' "$@" >"$state/patterns"; }
+next_pattern() { head -n 1 "$state/patterns"; [ "$(wc -l <"$state/patterns")" -le 1 ] || sed -i 1d "$state/patterns"; }
+fresh
+patterns "0 5" "0 5" "0 6"
+( pattern_of() { next_pattern; }; JUDGE_ALIVE_WAIT=20 judge_inside m-disk-1 "0 5" "a test" )
+check "a writer that says where it is late, then past the pass before, passes, and the wait is said" \
+    '[ ! -s "$state/failures" ] && grep -q "m-disk-1 after a test: its writer said where it is again after [0-9]* s more (pass 5 before, 6 now)" "$state/said"'
+fresh
+patterns "0 5"
+( pattern_of() { next_pattern; }; JUDGE_ALIVE_WAIT=3 judge_inside m-disk-1 "0 5" "a test" )
+check "a writer that never goes on past the pass before fails once the wait is over, saying how long it was read again" \
+    'grep -q "m-disk-1 after a test: its writer does not go on (pass 5 before, 5 after, read again for [0-9]* s)" "$state/failures"'
+fresh
+patterns "0 5" "2 5"
+( pattern_of() { next_pattern; }; exec_in() { echo "vxpat: DIFFERS x"; }; JUDGE_ALIVE_WAIT=20 judge_inside m-disk-1 "0 5" "a test" )
+check "a DIFFERS line that comes while the writer is read again fails as DIFFERS" \
+    'grep -q "m-disk-1 after a test: 2 DIFFERS lines in its kernel log" "$state/failures"'
+
 # The comparison's own words are kept whole when it refuses or stops.
 printf 'progress\nSTOPPED: the storage server of w1 reported a lost pool connection; %s\nlast\n' "$(printf 'x%.0s' $(seq 700))" >"$state/compare.err"
 check "the comparison's STOPPED line is kept whole, beyond 500 characters" '[ "$(compare_words STOPPED | wc -c)" -gt 700 ] && [[ "$(compare_words STOPPED)" == "the storage server of w1"* ]]'

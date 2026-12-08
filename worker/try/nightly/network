@@ -16,8 +16,10 @@ it crosses the same internet link as the baseline, which swings by itself; the c
 by reason on the public port's and host's paths), egress_reply_retransmit_percent (the guest's retransmits over one
 200M flow from a machine to the outside host: a figure, judged only over 1%: it leaves through the worker's 100 GbE
 card for ctl-0's 10 GbE port, where one slow-start overshoot is 80-190 segments, 0.05-0.13%; the check is that the
-worker's own drops in egress's window, its packet programs', its card's on transmit and its taps', are fewer than
-the segments retransmitted, so cannot account for them), and baseline_mbit_s (this host to the outside host, no
+worker's own drops over the reply, its packet programs', its card's on transmit and its tap's on receive, are fewer than
+the segments retransmitted, so cannot account for them), egress_inbound_tap_drops (what the worker's taps dropped
+waiting for the vmm over egress's whole measure, the reverse runs' inbound bursts: a figure, never judged), and
+baseline_mbit_s (this host to the outside host, no
 virtax between).
 
 What the hosts were doing during every bulk run is kept in DIR/conditions.jsonl, read-only every 2 s: each worker's and
@@ -360,11 +362,15 @@ def judge(stage, state):
 
 
 def egress_own_drops(stage, state):
-    """The egress bulk reply's retransmits, a figure, and the check that the home worker's own drops in egress's
-    window are fewer than the segments retransmitted: its packet programs' (net-paths' drops), its card's toward the
-    outside host on transmit and its taps' (the notes' owndrops)."""
-    retransmitted = sent = card = None
-    card_name = "-"
+    """The egress bulk reply's retransmits, a figure, and the check that the home worker's own drops that could lose
+    the reply's segments, counted over the reply's own seconds, are fewer than the segments retransmitted: its packet
+    programs' (net-paths' drops), its card's toward the outside host on transmit and the machine's tap on receive (the
+    notes' replydrops). What its taps dropped waiting for the vmm over the whole measure, the reverse runs' inbound
+    bursts, is a figure of its own (inbounddrops); the outside card's receive drops over the reply are said
+    (outsidecard)."""
+    retransmitted = sent = card = tap = inbound = None
+    card_name = tap_name = "-"
+    outside = ""
     for notes in state.glob("*-egress.notes"):
         for line in notes.read_text(errors="replace").splitlines():
             words = line.split()
@@ -372,8 +378,14 @@ def egress_own_drops(stage, state):
                 guest = words[words.index("guest") + 1:]
                 if len(guest) == 4 and all(word.isdigit() for word in guest):
                     retransmitted, sent = int(guest[2]) - int(guest[0]), max(1, int(guest[3]) - int(guest[1]))
-            if words[:1] == ["owndrops"] and len(words) == 4 and words[2].isdigit() and words[3].isdigit():
-                card_name, card = words[1], int(words[3]) - int(words[2])
+            if words[:1] == ["replydrops"] and len(words) == 5 and words[2].isdigit() and words[4].isdigit():
+                card_name, card, tap_name, tap = words[1], int(words[2]), words[3], int(words[4])
+            if words[:1] == ["inbounddrops"] and len(words) == 2 and words[1].isdigit():
+                inbound = int(words[1])
+            if words[:1] == ["outsidecard"] and len(words) == 4 and words[2].isdigit() and words[3].isdigit():
+                outside = f"; the outside card {words[1]} dropped {words[2]} and missed {words[3]} on receive over the reply"
+    if inbound is not None:
+        stage.figure("egress_inbound_tap_drops", float(inbound), "packets", "lower")
     if retransmitted is None:
         return
     stage.figure("egress_reply_retransmit_percent", retransmitted * 100.0 / sent, "%", "lower")
@@ -387,13 +399,14 @@ def egress_own_drops(stage, state):
                                if pair.strip().startswith(HOME + " ") and pair.rsplit("=", 1)[-1].isdigit())
     if card is None or programs is None:
         stage.check("the worker's own drops on the egress path are counted", False,
-                    f"packet programs {programs}, card and taps {card}: see net-paths.log")
+                    f"packet programs {programs}, card and tap {card} {tap}: see net-paths.log{outside}")
         return
-    own = programs + card
+    own = programs + card + tap
     stage.check("the worker's own drops cannot account for the egress bulk reply's retransmits",
                 own < retransmitted or retransmitted <= 0.001 * sent,
-                f"the reply retransmitted {retransmitted}/{sent} = {retransmitted * 100.0 / sent:.3f}%; {HOME} dropped "
-                f"{own} (packet programs {programs}, card {card_name} and taps {card})")
+                f"the reply retransmitted {retransmitted}/{sent} = {retransmitted * 100.0 / sent:.3f}%; over the reply "
+                f"{HOME} dropped {own} (packet programs {programs}, card {card_name} {card} on transmit, the "
+                f"machine's tap {tap_name} {tap} on receive){outside}")
 
 
 def bulk_runs(notes):

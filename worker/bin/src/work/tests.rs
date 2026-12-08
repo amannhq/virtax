@@ -6265,3 +6265,33 @@ fn took_packets(asking: crate::peers::Asking) -> Option<crate::peers::Asking> {
         asked => Some(crate::peers::Asking { asked, ..asking }),
     }
 }
+
+/// A worker's program reports what its storage server keeps at once as it
+/// starts, not a minute later: that is its first report, and once the
+/// cluster agrees it, the view has caught up with everything agreed before
+/// the program started, which a storage server's open waits for.
+#[tokio::test]
+async fn a_worker_reports_what_its_storage_keeps_at_once_as_it_starts() {
+    let started = Instant::now();
+    let bench = Bench::new().await;
+    let reported = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if bench
+                .local
+                .registered()
+                .iter()
+                .any(|change| matches!(change, Change::Local { .. }))
+            {
+                return started.elapsed();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("what the storage server keeps is reported within seconds of the start");
+    println!(
+        "virtax-try: the first report, what the storage server keeps, {reported:?} after the start"
+    );
+    assert!(reported < Duration::from_secs(5));
+    bench.end().await;
+}

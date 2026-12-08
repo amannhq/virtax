@@ -20,6 +20,7 @@ struct State {
     volumes: HashMap<VolumeName, Volume>,
     segments: Vec<Segment>,
     told: Vec<(NodeName, Told)>,
+    volume_asks: u64,
 }
 
 #[derive(Clone)]
@@ -45,6 +46,7 @@ impl Record {
                 volumes: HashMap::new(),
                 segments,
                 told: Vec::new(),
+                volume_asks: 0,
             })),
         }
     }
@@ -168,7 +170,8 @@ struct View {
 
 impl Cluster for View {
     fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
-        let state = self.record.state.lock().expect("record");
+        let mut state = self.record.state.lock().expect("record");
+        state.volume_asks += 1;
         let found = state
             .volumes
             .get(volume)
@@ -931,6 +934,30 @@ fn a_live_log_is_read_back_from_its_newest_checkpoint_after_a_restart() {
         &other
             .warm(&VolumeName::from("copy"))
             .expect("warm the copy"),
+    );
+}
+
+/// A worker started again under a running machine orders its volume warm
+/// again; the storage server, which has it open, answers at once and asks the
+/// worker nothing about it: only an open asks, and only an open waits for
+/// the worker's view.
+#[test]
+fn a_volume_warmed_again_while_it_is_open_is_not_asked_for_again() {
+    let place = Place::small();
+    place
+        .record
+        .put("v", 8 * MIB, &[], Some("v-0"), Some("worker-0"));
+    let engine = place.worker("worker-0");
+    engine.warm(&VolumeName::from("v")).expect("warm");
+    let asks = place.record.state.lock().expect("record").volume_asks;
+    assert_eq!(asks, 1, "the open asked once");
+    for _ in 0..3 {
+        engine.warm(&VolumeName::from("v")).expect("warm again");
+    }
+    assert_eq!(
+        place.record.state.lock().expect("record").volume_asks,
+        asks,
+        "warming an open volume again asks nothing"
     );
 }
 

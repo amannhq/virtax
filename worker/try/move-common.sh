@@ -132,19 +132,35 @@ pattern_of() {
 unread_reading() { failed "$@"; }
 
 # Judges NAME's pattern after a move: no DIFFERS line, and its writer went on past BEFORE (a "differs pass" of
-# pattern_of); WHAT names the move in a failure.
+# pattern_of); WHAT names the move in a failure. The writer says where it is only every 5 s or so, and a guest busy
+# after a move may say it later: a pass not past BEFORE is read again every 2 s, for up to JUDGE_ALIVE_WAIT (60) s,
+# and judged on the last reading; the wait is said.
 judge_inside() {
-    local name=$1 before=$2 what=$3 after differs pass_before pass_after
+    local name=$1 before=$2 what=$3 after differs pass_before pass_after again waited=0
     after=$(pattern_of "$name")
     [ $? != 3 ] || { unread_reading "$name after $what: its kernel log cannot be read: neither the exec nor its record answered"; return; }
     read -r differs pass_after <<<"$after"
     pass_before=$(awk '{ print $2 }' <<<"$before")
+    if [[ "$differs" =~ ^[0-9]+$ ]] && [ "$differs" = 0 ] && [[ "$pass_before" =~ ^[0-9]+$ ]] &&
+        [[ "$pass_after" =~ ^[0-9]+$ ]] && [ "$pass_after" -le "$pass_before" ]; then
+        local began=$SECONDS until=$((SECONDS + ${JUDGE_ALIVE_WAIT:-60}))
+        while [ $SECONDS -lt $until ]; do
+            sleep 2
+            again=$(pattern_of "$name") || continue
+            read -r differs pass_after <<<"$again"
+            after=$again
+            [[ "$differs" =~ ^[0-9]+$ ]] && [ "$differs" = 0 ] || break
+            [[ "$pass_after" =~ ^[0-9]+$ ]] && [ "$pass_after" -gt "$pass_before" ] && break
+        done
+        waited=$((SECONDS - began))
+        say "$name after $what: its writer said where it is again after $waited s more (pass $pass_before before, $pass_after now)"
+    fi
     if ! [[ "$differs" =~ ^[0-9]+$ ]]; then
         failed "$name after $what: its kernel log cannot be read ($after)"
     elif [ "$differs" -gt 0 ]; then
         failed "$name after $what: $differs DIFFERS lines in its kernel log: $(exec_in --timeout 30s "$(id_of "$name")" -- sh -c 'dmesg | grep "vxpat: DIFFERS" | head -n 3' 2>&1 | tr '\n' ' ' | cut -c1-400)"
     elif [ -n "$pass_before" ] && [ -n "$pass_after" ] && [ "$pass_after" -le "$pass_before" ]; then
-        failed "$name after $what: its writer does not go on (pass $pass_before before, $pass_after after)"
+        failed "$name after $what: its writer does not go on (pass $pass_before before, $pass_after after, read again for $waited s)"
     fi
 }
 

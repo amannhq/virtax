@@ -106,8 +106,13 @@ impl Fitted {
 pub struct Real {
     proof: virtax_cluster::proof::NodeProof,
     node: NodeName,
-    /// This program's incarnation, which stamps each of its reports.
+    /// This program's incarnation, which stamps each of its reports: above
+    /// the last the cluster applied for this worker, as its keep had it at
+    /// start, whatever the clock says.
     incarnation: u64,
+    /// Whether it was said that the cluster has a later incarnation of this
+    /// worker than this program's.
+    outrun_said: Arc<std::sync::atomic::AtomicBool>,
     cluster: Arc<virtax_cluster::Cluster>,
     stretches: Vec<Stretch>,
     fitted: Fitted,
@@ -409,15 +414,27 @@ impl Real {
         let held_back = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let switching = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let proposing = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let incarnation = std::time::SystemTime::now()
+        let clock = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| {
                 u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
             });
+        let last = last_incarnation(&cluster.repository().agreed().1, &name);
+        let incarnation = incarnation_after(clock, last);
+        if incarnation != clock {
+            tracing::warn!(
+                clock,
+                last = ?last,
+                incarnation,
+                "this worker's clock stands behind the last start of it the cluster applied: its incarnation follows that one instead, so that its reports are not taken for older ones"
+            );
+        }
+        let outrun_said = Arc::new(std::sync::atomic::AtomicBool::new(false));
         tokio::spawn(report_in_order(
             Arc::clone(&cluster),
             name.clone(),
             incarnation,
+            Arc::clone(&outrun_said),
             changed.clone(),
             queued,
             Arc::clone(&held_back),
@@ -427,6 +444,7 @@ impl Real {
         let real = Arc::new(Self {
             node: name,
             incarnation,
+            outrun_said,
             cluster,
             stretches,
             fitted,
@@ -1035,6 +1053,46 @@ fn each_outcome(
         .collect()
 }
 
+/// The last incarnation of `node` the cluster has applied a report of, as
+/// `state` has it.
+fn last_incarnation(state: &cluster::State, node: &NodeName) -> Option<u64> {
+    state
+        .reported
+        .iter()
+        .find(|known| known.node == node.0)
+        .map(|known| known.incarnation)
+}
+
+/// A program's incarnation: its clock, or past the `last` the cluster
+/// applied for its worker when the clock stands behind it (stepped back
+/// across a restart), so that the leader never takes its reports for an
+/// earlier program's and drops them.
+pub(crate) fn incarnation_after(clock: u64, last: Option<u64>) -> u64 {
+    last.map_or(clock, |last| clock.max(last.saturating_add(1)))
+}
+
+/// Why this program reports nothing more, when the cluster has applied a
+/// report of a later incarnation of its worker than its own: its keep did
+/// not know that one at start (a keep made anew, its clock behind), or
+/// another program of this worker runs. Its reports would be taken for
+/// older ones and dropped for ever, so it sends none, says so loudly once,
+/// and is held up until it is started again.
+fn outrun(
+    state: &cluster::State,
+    node: &NodeName,
+    incarnation: u64,
+    said: &std::sync::atomic::AtomicBool,
+) -> Option<String> {
+    let last = last_incarnation(state, node).filter(|last| *last > incarnation)?;
+    let why = format!(
+        "the cluster has a later start of this worker (incarnation {last}) than this program's ({incarnation}): its reports would be taken for older ones and dropped, so it reports nothing until it is started again"
+    );
+    if !said.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        tracing::error!(last, incarnation, "{why}");
+    }
+    Some(why)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the parts one queue of reports is proposed with"
@@ -1043,6 +1101,7 @@ async fn report_in_order(
     cluster: Arc<virtax_cluster::Cluster>,
     by: NodeName,
     incarnation: u64,
+    outrun_said: Arc<std::sync::atomic::AtomicBool>,
     changed: watch::Sender<u64>,
     mut queued: tokio::sync::mpsc::UnboundedReceiver<Queue>,
     held_back: Arc<std::sync::atomic::AtomicBool>,
@@ -1086,6 +1145,9 @@ async fn report_in_order(
             || switching.load(std::sync::atomic::Ordering::SeqCst)
         {
             tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        while outrun(&repository.agreed().1, &by, incarnation, &outrun_said).is_some() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
         let batch = batch_of(&mut pending);
         let stamped: Vec<cluster::Reported> = batch
@@ -1655,7 +1717,14 @@ impl Cluster for Real {
     }
 
     fn held(&self) -> Option<String> {
-        self.cluster.repository().held()
+        self.cluster.repository().held().or_else(|| {
+            outrun(
+                &self.cluster.repository().agreed().1,
+                &self.node,
+                self.incarnation,
+                &self.outrun_said,
+            )
+        })
     }
 
     async fn decide_placing(
@@ -1951,7 +2020,14 @@ impl Cluster for Real {
 
     async fn caught_up(&self) {
         let mut changes = self.changed.subscribe();
-        while self.agreed_reports().0 < self.incarnation && self.held().is_none() {
+        while self.agreed_reports().0 != self.incarnation && self.held().is_none() {
+            let _ = tokio::time::timeout(Duration::from_millis(100), changes.changed()).await;
+        }
+    }
+
+    async fn follows(&self) {
+        let mut changes = self.changed.subscribe();
+        while self.agreed_reports().0 != self.incarnation || self.held().is_some() {
             let _ = tokio::time::timeout(Duration::from_millis(100), changes.changed()).await;
         }
     }
@@ -2964,6 +3040,46 @@ mod unnamed_tests;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_programs_incarnation_is_its_clock_unless_the_cluster_has_a_later_start_of_its_worker() {
+        assert_eq!(
+            super::incarnation_after(500, None),
+            500,
+            "a worker the cluster never heard of"
+        );
+        assert_eq!(
+            super::incarnation_after(500, Some(400)),
+            500,
+            "a normal start: the clock past the last start"
+        );
+        assert_eq!(
+            super::incarnation_after(500, Some(900)),
+            901,
+            "a clock stepped back across the restart: past the last start the cluster applied"
+        );
+        assert_eq!(super::incarnation_after(500, Some(u64::MAX)), u64::MAX);
+    }
+
+    #[test]
+    fn a_program_outrun_by_a_later_start_of_its_worker_says_why_once_and_reports_nothing() {
+        let state = cluster::State {
+            reported: vec![cluster::ReportsUpTo {
+                node: String::from("worker-0"),
+                incarnation: 900,
+                sequence: 4,
+            }],
+            ..Default::default()
+        };
+        let said = std::sync::atomic::AtomicBool::new(false);
+        let node = NodeName::from("worker-0");
+        assert!(super::outrun(&state, &node, 901, &said).is_none());
+        assert!(super::outrun(&state, &node, 900, &said).is_none());
+        assert!(super::outrun(&state, &NodeName::from("worker-1"), 1, &said).is_none());
+        let why = super::outrun(&state, &node, 500, &said).expect("outrun");
+        assert!(why.contains("900") && why.contains("500"), "{why}");
+        assert!(said.load(std::sync::atomic::Ordering::SeqCst), "said once");
+    }
     use super::*;
 
     #[test]

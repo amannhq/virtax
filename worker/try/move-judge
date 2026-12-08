@@ -13,7 +13,7 @@
 #                random chunks before the moves, and a writer rewriting chunks at JUDGE_BIGDISK_RATE (20) MiB/s
 #                during them (move-judge-disk.py), beside the pattern writer (so memory and disk are judged
 #                apart); moved JUDGE_BIGDISK_MOVES (6) times. After EACH move its writer is paused (it pauses itself
-#                and says so; its state is read) and every chunk rewritten since the last read is read back, with
+#                and says so with its count, which is read) and every chunk rewritten since the last read is read back, with
 #                O_DIRECT and through the cache; after the last, every chunk. Each bad chunk is listed
 # judge-idle, judge-disk and judge-net are each moved JUDGE_MOVES (20) times back and forth between WORKER_A
 # and WORKER_B, starting from WORKER_A; judge-heavy is made on WORKER_B and moved JUDGE_HEAVY_MOVES (6) times,
@@ -46,6 +46,7 @@
 # JUDGE_POINT_PATH=fail, JUDGE_REFUSED_GO_ON=1 (else the judge stops after its first machine when 4 in 10 of
 # its moves or more were called off),
 # JUDGE_WAIT (300 s a move may take), JUDGE_SETTLE (5 s after a move before the machine is read; 20 for heavy),
+# JUDGE_READ_BACK_SETTLE (10 s after judge-bigdisk's disk is read back before its next move),
 # JUDGE_IMAGE (docker.io/library/python:3.12-alpine), JUDGE_KEEP=1, JUDGE_CALLED_OFF=fail,
 # JUDGE_HISTORY (~/.cache/virtax/move-judge-held.tsv): each run's held median per machine, with the nodes' build,
 # and its still median (the machine's real stillness, still_us, on a build that says it; - else);
@@ -74,6 +75,11 @@ point_path_is=${JUDGE_POINT_PATH:-shown}
 disk_program=$(cat "$here/move-judge-disk.py")
 wait_for=${JUDGE_WAIT:-300}
 settle=${JUDGE_SETTLE:-5}
+# A read-back reads hundreds of chunks through the guest's page cache, and the guest's kernel goes on working that
+# cache for a while after: memory it dirties then would show in the next move's rounds and longest gap as if the
+# machine wrote it. So judge-bigdisk is left alone this long after each read-back before it moves again, and those
+# figures measure the move under its writer's load alone.
+read_back_settle=${JUDGE_READ_BACK_SETTLE:-10}
 image=${JUDGE_IMAGE:-docker.io/library/python:3.12-alpine}
 called_off_is=${JUDGE_CALLED_OFF:-shown}
 inside=$(cat "$here/move-judge-inside.py")
@@ -267,7 +273,8 @@ disk_writes() {
 
 # Reads judge-bigdisk's disk back with its writer paused (move-judge-disk.py verify): the chunks rewritten since
 # the last read, or every chunk with WHOLE=all. Every line goes to $state/bigdisk-verify-<what>.jsonl; a bad chunk,
-# or a writer not seen paused, is a failure named by WHAT.
+# or a writer not seen paused, is a failure named by WHAT. A read-back a move follows (not WHOLE=all, the last) is
+# followed by JUDGE_READ_BACK_SETTLE seconds of nothing.
 verified() {
     local what=$1 whole=$2 file last
     file="$state/bigdisk-verify-${what// /-}.jsonl"
@@ -280,6 +287,7 @@ verified() {
     elif ! jq -e '.bad == 0 and .bad_through_the_cache_only == 0' <<<"$last" >/dev/null 2>&1; then
         failed "judge-bigdisk after $what: its big disk does not read back as written: $last; every bad chunk in $file: $(grep '"chunk"' "$file" | head -n 3 | tr '\n' ' ' | cut -c1-600)"
     fi
+    [ "$whole" = all ] || sleep "$read_back_settle"
 }
 
 # Waits until NAME's first writer has said it is alive.
@@ -411,6 +419,23 @@ judge_move() {
         differs=$(awk '{ print $1 }' <<<"$after")
         gen_before=$(grep -o 'cpu=[0-9]*' <<<"$before" | cut -d= -f2)
         gen_after=$(grep -o 'cpu=[0-9]*' <<<"$after" | cut -d= -f2)
+        # The writer says where it is only every 5 s or so, and a guest busy after a move may say it later: a pass
+        # not past the one before is read again every 2 s, for up to JUDGE_ALIVE_WAIT (60) s; the wait is said.
+        if [ "$differs" = 0 ] && [[ "$gen_before" =~ ^[0-9]+$ ]] && [[ "$gen_after" =~ ^[0-9]+$ ]] &&
+            [ "$gen_after" -le "$gen_before" ]; then
+            local began=$SECONDS again
+            while [ $SECONDS -lt $((began + ${JUDGE_ALIVE_WAIT:-60})) ]; do
+                sleep 2
+                again=$(inside_says "$id")
+                [[ "$(awk '{ print $1 }' <<<"$again")" =~ ^[0-9]+$ ]] || continue
+                after=$again
+                differs=$(awk '{ print $1 }' <<<"$after")
+                gen_after=$(grep -o 'cpu=[0-9]*' <<<"$after" | cut -d= -f2)
+                [ "$differs" = 0 ] || break
+                [[ "$gen_after" =~ ^[0-9]+$ ]] && [ "$gen_after" -gt "$gen_before" ] && break
+            done
+            say "$name after move $n: its writer said where it is again after $((SECONDS - began)) s more (pass $gen_before before, ${gen_after:-?} now)"
+        fi
     fi
     if [ "$differs" = - ]; then
         :
