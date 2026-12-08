@@ -493,6 +493,7 @@ mod tests {
                 9,
                 wire::asked::Ask::Layer(wire::AskLayer {
                     layer: "own-1".into(),
+                    ..Default::default()
                 }),
             )))
             .await
@@ -557,7 +558,10 @@ mod tests {
         saying
             .send(Ok(asked(
                 10,
-                wire::asked::Ask::State(wire::AskState { point: "p1".into() }),
+                wire::asked::Ask::State(wire::AskState {
+                    point: "p1".into(),
+                    ..Default::default()
+                }),
             )))
             .await
             .unwrap();

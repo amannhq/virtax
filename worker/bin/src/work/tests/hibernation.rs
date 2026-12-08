@@ -1994,3 +1994,18 @@ pub(super) async fn learns(control: &Nodes, learner: &Learner) {
     .await
     .expect("the control node takes the worker in");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn how_soon_a_started_worker_is_caught_up() {
+    let staged = Staged::up(36).await;
+    let started = std::time::Instant::now();
+    let before = staged.real.agreed_reports();
+    staged.real.caught_up().await;
+    println!(
+        "caught up {:?} after start_worker; agreed reports of this node before: {before:?}, after: {:?}",
+        started.elapsed(),
+        staged.real.agreed_reports()
+    );
+    staged.down().await;
+}

@@ -1240,27 +1240,66 @@ async fn answer_once_known<C: Cluster>(
     asked: wire::Asked,
     sending: mpsc::Sender<wire::TalkRequest>,
 ) {
-    // The places of a layer of memory or of a point's state are answered
-    // from a view that has applied a report of this program: a grant an
-    // earlier run of this worker made, which the storage server never had,
-    // is then among them, so a save that ends gives it back.
-    if matches!(
-        asked.ask,
-        Some(wire::asked::Ask::Layer(_) | wire::asked::Ask::State(_))
-    ) && tokio::time::timeout(KNOWING, cluster.caught_up())
-        .await
-        .is_err()
-    {
-        tracing::warn!(
-            question = asked.question,
-            "waited {KNOWING:?} for this worker's view to apply a report of its own; the layer is answered as the view has it"
-        );
+    let answered = heard.with_own_left(answer_when_known(cluster.as_ref(), asked).await);
+    let _ = sending
+        .send(wire::TalkRequest {
+            from_worker: Some(wire::talk_request::FromWorker::Answered(answered)),
+        })
+        .await;
+}
+
+/// Answers `asked` once what it needs is known here: a save's or a write's
+/// question once this worker's view has applied a report of its own, a
+/// question about a point once the view knows the point, each waited for at
+/// most [`KNOWING`].
+pub(crate) async fn answer_when_known<C: Cluster>(
+    cluster: &C,
+    asked: wire::Asked,
+) -> wire::Answered {
+    // The places a save of a layer of memory, or a write of a point's state,
+    // asks for are answered from a view that has applied a report of this
+    // program: a grant an earlier run of this worker made, which the storage
+    // server never had, is then among them, so the save gives it back. A read
+    // of a layer or state saved long before does not wait.
+    let writing = matches!(
+        &asked.ask,
+        Some(wire::asked::Ask::Layer(wire::AskLayer {
+            writing: true,
+            ..
+        })) | Some(wire::asked::Ask::State(wire::AskState {
+            writing: true,
+            ..
+        }))
+    );
+    if writing {
+        let mut caught_up = std::pin::pin!(cluster.caught_up());
+        if tokio::time::timeout(Duration::ZERO, &mut caught_up)
+            .await
+            .is_err()
+        {
+            let waiting = std::time::Instant::now();
+            tracing::info!(
+                question = asked.question,
+                "a save's question waits for this worker's view to apply a report of its own"
+            );
+            match tokio::time::timeout(KNOWING, caught_up).await {
+                Ok(()) => tracing::info!(
+                    question = asked.question,
+                    waited_ms = waiting.elapsed().as_millis(),
+                    "this worker's view applied a report of its own; the save's question is answered"
+                ),
+                Err(_) => tracing::warn!(
+                    question = asked.question,
+                    "waited {KNOWING:?} for this worker's view to apply a report of its own; the save's question is answered as the view has it"
+                ),
+            }
+        }
     }
     let mut changes = cluster.changes();
     let known = tokio::time::timeout(KNOWING, async {
         loop {
             changes.mark_unchanged();
-            if !not_known_yet(cluster.as_ref(), &asked) || changes.changed().await.is_err() {
+            if !not_known_yet(cluster, &asked) || changes.changed().await.is_err() {
                 return;
             }
         }
@@ -1272,12 +1311,7 @@ async fn answer_once_known<C: Cluster>(
             "waited {KNOWING:?} for this worker to know the point it was asked about"
         );
     }
-    let answered = heard.with_own_left(answer(cluster.as_ref(), asked).await);
-    let _ = sending
-        .send(wire::TalkRequest {
-            from_worker: Some(wire::talk_request::FromWorker::Answered(answered)),
-        })
-        .await;
+    answer(cluster, asked).await
 }
 
 /// Adds to `segments` the places this worker granted to `layer` that the
@@ -1421,6 +1455,7 @@ mod tests {
             question: 7,
             ask: Some(wire::asked::Ask::State(wire::AskState {
                 point: "mch_a.18ed".into(),
+                ..Default::default()
             })),
         };
         assert!(not_known_yet(local.as_ref(), &asked));

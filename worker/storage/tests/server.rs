@@ -142,11 +142,11 @@ impl FakeCluster {
                     None => answered::To::None(virtax_storage::PoolFull {}),
                 }
             }
-            asked::Ask::Layer(virtax_storage::AskLayer { layer }) => {
+            asked::Ask::Layer(virtax_storage::AskLayer { layer, .. }) => {
                 let segments = self.holding(&memory(&layer));
                 answered::To::Layer(LayerAnswer { layer, segments })
             }
-            asked::Ask::State(virtax_storage::AskState { point }) => {
+            asked::Ask::State(virtax_storage::AskState { point, .. }) => {
                 let segments = self.holding(&state(&point));
                 answered::To::State(virtax_storage::StateAnswer { point, segments })
             }
@@ -638,6 +638,7 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
         asked.ask,
         Some(asked::Ask::Layer(virtax_storage::AskLayer {
             layer: "point-1".to_owned(),
+            writing: true,
         })),
         "a save first asks whether the pool has the layer already"
     );
@@ -667,7 +668,9 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
         asked.ask,
         Some(asked::Ask::Layer(virtax_storage::AskLayer {
             layer: "point-1".to_owned(),
-        }))
+            writing: false,
+        })),
+        "a bring reads a layer saved before: its question waits for nothing"
     );
     let to = worker.cluster.answer(asked.ask.expect("a question"), 0);
     worker.answer(asked.question, to);

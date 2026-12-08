@@ -43,7 +43,7 @@ impl Engine {
                 "the state of point {point} is {len} bytes, more than the {MAX_STATE} a state may be"
             )));
         }
-        let segments = self.shared.cluster.state(point)?;
+        let segments = self.shared.cluster.state_to_write(point)?;
         let found = self.shared.pools.find(&any, &segments)?;
         if found.sealed > 0 || found.held_elsewhere > 0 {
             return match self.read_state(point, &found.state) {
@@ -127,7 +127,7 @@ impl Engine {
             }
         }
         tracing::info!(%point, bytes = len, assets = ?seen.map(|seen| &seen.assets), assets_bytes, segments = places.len(), took = ?started.elapsed(), "a point's state is in the pool");
-        let asked = match self.shared.cluster.state(point) {
+        let asked = match self.shared.cluster.state_to_write(point) {
             Ok(segments) => Some(segments),
             Err(error) => {
                 tracing::warn!(%point, %error, "the places held for a point's state are not known again: only those its writing did not use are given back");

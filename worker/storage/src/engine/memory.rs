@@ -323,7 +323,7 @@ impl Engine {
     }
 
     fn in_the_pool(&self, layer: &MemoryLayerName) -> Result<InThePool, EngineError> {
-        let segments = match self.shared.cluster.layer(layer) {
+        let segments = match self.shared.cluster.layer_to_write(layer) {
             Ok(segments) => segments,
             Err(Asking::No(_)) => return Ok(InThePool::Nothing(Vec::new())),
             Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
@@ -588,7 +588,7 @@ impl Engine {
             buffers_wait_ms = ms(buffers),
             "a layer of memory is whole in the pool"
         );
-        let asked = match self.shared.cluster.layer(layer) {
+        let asked = match self.shared.cluster.layer_to_write(layer) {
             Ok(segments) => Some(segments),
             Err(error) => {
                 tracing::warn!(%layer, %error, "the places held for a saved layer of memory are not known again: only those its save did not use are given back");

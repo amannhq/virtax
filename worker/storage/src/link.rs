@@ -503,6 +503,7 @@ impl Cluster for Link {
         self.ask_until_read(
             crate::asked::Ask::Layer(crate::AskLayer {
                 layer: layer.as_str().to_owned(),
+                writing: false,
             }),
             wire::layer_answer,
         )
@@ -512,6 +513,27 @@ impl Cluster for Link {
         self.ask_until_read(
             crate::asked::Ask::State(crate::AskState {
                 point: point.as_str().to_owned(),
+                writing: false,
+            }),
+            wire::state_answer,
+        )
+    }
+
+    fn layer_to_write(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.ask_until_read(
+            crate::asked::Ask::Layer(crate::AskLayer {
+                layer: layer.as_str().to_owned(),
+                writing: true,
+            }),
+            wire::layer_answer,
+        )
+    }
+
+    fn state_to_write(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.ask_until_read(
+            crate::asked::Ask::State(crate::AskState {
+                point: point.as_str().to_owned(),
+                writing: true,
             }),
             wire::state_answer,
         )

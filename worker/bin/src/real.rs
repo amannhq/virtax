@@ -930,7 +930,10 @@ fn each_outcome(
         .collect()
 }
 
-#[expect(clippy::too_many_arguments, reason = "the parts one queue of reports is proposed with")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts one queue of reports is proposed with"
+)]
 async fn report_in_order(
     cluster: Arc<virtax_cluster::Cluster>,
     by: NodeName,

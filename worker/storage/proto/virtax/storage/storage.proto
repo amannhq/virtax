@@ -102,10 +102,17 @@ message AskSegment {
 
 message AskLayer {
   string layer = 1;
+  // Asked for a save of the layer, its start or its end: the places are to
+  // be answered from a view that has caught up with everything agreed before
+  // the worker's program started. A read of a layer saved long before does
+  // not wait for that. False from a storage server of a build before.
+  bool writing = 2;
 }
 
 message AskState {
   string point = 1;
+  // As AskLayer's: asked for a write of the point's state.
+  bool writing = 2;
 }
 
 message Asked {
