@@ -142,8 +142,11 @@ fn two_captures_of_one_machine_say_together_what_waits_and_one_going_through_hid
     say_captures(
         &id,
         &[
-            (a.clone(), "a freeze timed out".into()),
-            (b.clone(), "the storage server refused".into()),
+            (a.clone(), Unthrough::Failed("a freeze timed out".into())),
+            (
+                b.clone(),
+                Unthrough::Failed("the storage server refused".into()),
+            ),
         ],
     );
     assert_eq!(
@@ -153,7 +156,10 @@ fn two_captures_of_one_machine_say_together_what_waits_and_one_going_through_hid
         ),
         "both are said"
     );
-    say_captures(&id, &[(a.clone(), "a freeze timed out".into())]);
+    say_captures(
+        &id,
+        &[(a.clone(), Unthrough::Failed("a freeze timed out".into()))],
+    );
     assert_eq!(
         says().as_deref(),
         Some(
@@ -174,9 +180,12 @@ fn a_capture_gone_through_is_never_said_again_when_the_machine_leaves_before_the
     let says = || crate::waiting::reason(&id, crate::waiting::Source::Capture);
     let a = PointId::from("pnt-left-a");
     let b = PointId::from("pnt-left-b");
-    say_captures(&id, &[(a.clone(), "a freeze timed out".into())]);
+    say_captures(
+        &id,
+        &[(a.clone(), Unthrough::Failed("a freeze timed out".into()))],
+    );
     assert!(says().is_some_and(|said| said.contains("pnt-left-a")));
-    say_captures(&id, &[(b.clone(), NOT_TRIED.into())]);
+    say_captures(&id, &[(b.clone(), Unthrough::NotTried)]);
     assert_eq!(
         says().as_deref(),
         Some(
