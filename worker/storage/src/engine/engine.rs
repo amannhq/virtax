@@ -279,6 +279,7 @@ impl Engine {
                 record.left.as_ref(),
                 &segments,
                 until_resumed,
+                record.open.as_ref() == Some(&self.shared.pools.node),
             )?),
             None => None,
         };
@@ -996,6 +997,8 @@ impl Engine {
     /// batch the worker that had it `left` at a switch: a layer that has
     /// fewer is neither kept nor pushed nor cleaned here, so that nothing of
     /// it is written before the volume is opened.
+    /// `open_here` when the volume's record has it open on this worker
+    /// already, as it has once a machine of it ran here.
     fn live_layer(
         &self,
         volume: &VolumeName,
@@ -1003,9 +1006,10 @@ impl Engine {
         left: Option<&LiveLeft>,
         segments: &[Segment],
         until_resumed: bool,
+        open_here: bool,
     ) -> Result<Arc<Layer>, EngineError> {
         self.opening(name, || {
-            self.live_layer_once(volume, name, left, segments, until_resumed)
+            self.live_layer_once(volume, name, left, segments, until_resumed, open_here)
         })
     }
 
@@ -1016,6 +1020,7 @@ impl Engine {
         left: Option<&LiveLeft>,
         segments: &[Segment],
         until_resumed: bool,
+        open_here: bool,
     ) -> Result<Arc<Layer>, EngineError> {
         if let Some(layer) = self.known(name) {
             short_of_left(volume, &layer, left)?;
@@ -1050,7 +1055,12 @@ impl Engine {
         let opened = match fits {
             Ok(()) => self.recovered(name, &found, Phase::Live),
             Err(_) if !found.log.is_empty() => self.replayed(name, &found, end, Phase::Live),
-            Err(_) => self.fresh(name),
+            Err(_) => {
+                if open_here && !segments.iter().any(|segment| segment.layer() == Some(&any)) {
+                    tracing::warn!(%volume, layer = %name, "a live layer the volume's record has open on this worker is opened with nothing in it: this worker holds no record of it and the cluster names no place of it; if it held anything, that is lost");
+                }
+                self.fresh(name)
+            }
         };
         let refused = match &opened {
             Ok(layer) => short_of_left(volume, layer, left).err(),

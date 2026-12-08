@@ -1265,9 +1265,10 @@ async fn answer_once_known<C: Cluster>(
 }
 
 /// Answers `asked` once what it needs is known here: a save's or a write's
-/// question once this worker's view has applied a report of its own, a
-/// question about a point once the view knows the point, each waited for at
-/// most [`KNOWING`].
+/// question once this worker's view has applied a report of its own, waited
+/// for at most [`KNOWING`]; a volume's question once it has, however long
+/// that takes; a question about a point once the view knows the point, waited
+/// for at most [`KNOWING`].
 pub(crate) async fn answer_when_known<C: Cluster>(
     cluster: &C,
     asked: wire::Asked,
@@ -1287,7 +1288,14 @@ pub(crate) async fn answer_when_known<C: Cluster>(
             ..
         }))
     );
-    if writing {
+    // A volume is asked for as it is opened, followed or let go: answered
+    // from a view that lacks the segments an earlier run of this worker had
+    // granted its live layer, the storage server would open that layer fresh
+    // where it holds no copy of its own, and lose what it held. So a volume's
+    // question waits for the view to apply a report of this program, for as
+    // long as that takes: the open waits with it.
+    let volume = matches!(&asked.ask, Some(wire::asked::Ask::Volume(_)));
+    if writing || volume {
         let mut caught_up = std::pin::pin!(cluster.caught_up());
         if tokio::time::timeout(Duration::ZERO, &mut caught_up)
             .await
@@ -1296,18 +1304,33 @@ pub(crate) async fn answer_when_known<C: Cluster>(
             let waiting = std::time::Instant::now();
             tracing::info!(
                 question = asked.question,
-                "a save's question waits for this worker's view to apply a report of its own"
+                volume,
+                "a question of the storage server waits for this worker's view to apply a report of its own"
             );
-            match tokio::time::timeout(KNOWING, caught_up).await {
-                Ok(()) => tracing::info!(
-                    question = asked.question,
-                    waited_ms = waiting.elapsed().as_millis(),
-                    "this worker's view applied a report of its own; the save's question is answered"
-                ),
-                Err(_) => tracing::warn!(
-                    question = asked.question,
-                    "waited {KNOWING:?} for this worker's view to apply a report of its own; the save's question is answered as the view has it"
-                ),
+            loop {
+                match tokio::time::timeout(KNOWING, &mut caught_up).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            question = asked.question,
+                            volume,
+                            waited_ms = waiting.elapsed().as_millis(),
+                            "this worker's view applied a report of its own; the question is answered"
+                        );
+                        break;
+                    }
+                    Err(_) if volume => tracing::warn!(
+                        question = asked.question,
+                        waited_s = waiting.elapsed().as_secs(),
+                        "a volume's question still waits for this worker's view to apply a report of its own: it is never answered from a view that may lack the segments of its live layer"
+                    ),
+                    Err(_) => {
+                        tracing::warn!(
+                            question = asked.question,
+                            "waited {KNOWING:?} for this worker's view to apply a report of its own; the save's question is answered as the view has it"
+                        );
+                        break;
+                    }
+                }
             }
         }
     }
