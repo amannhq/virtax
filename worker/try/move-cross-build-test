@@ -5,7 +5,10 @@
 # its storage server's pid said before and after, and never killed when its pid is not the one stopped; the vmms'
 # logs say how each machine was made since a moment; a refused switch for a disk's places is found; and the verdict
 # passes a machine sent again or brought back with its memory token, and fails one booted afresh, one a vmm booted,
-# one the cluster said was stopped, one on neither worker, and one whose disk's places a switch refused.
+# one the cluster said was stopped, one on neither worker, and one whose disk's places a switch refused. The source's
+# line that a switch is agreed is found for that machine only; and with a stand-in vx, the copy step boots the copy of
+# a killed move's disk with EXPECT_DISK=1 and passes it only once every block was read, failing a copy whose pattern
+# file is gone; the pool comparison fails on a "flag" line, says "suspect" lines, and fails a comparer that did not run.
 #
 # usage: move-cross-build-test [GATE]     prints one line per case, then PASS or FAIL
 set -uo pipefail
@@ -18,9 +21,14 @@ eval "$(python3 -I - "$gate" <<'PY'
 import sys
 text = open(sys.argv[1]).read()
 for name in ("host_stop_at_last() {", "host_kill_and_start() {", "host_made_since() {",
-             "host_places_refused_since() {", "restart_verdict() {"):
+             "host_places_refused_since() {", "host_switch_agreed_since() {", "restart_verdict() {",
+             "disk_read_whole() {", "copies_after_kills() {", "compare_pool() {"):
     start = text.index(name)
     print(text[start:text.index("\n}\n", start) + 3])
+common = open(sys.argv[1].rsplit("/", 1)[0] + "/move-common.sh").read()
+for name in ("pattern_of() {", "judge_inside() {"):
+    start = common.index(name)
+    print(common[start:common.index("\n}\n", start) + 3])
 PY
 )"
 # The stand-in systemctl: the worker unit's command line names the config in $here/worker and the vmms in $here/vmm;
@@ -119,4 +127,91 @@ refusal="the places held for a volume's live layer are not the ones the switch n
 check "a switch refused for its disk's places fails" \
     '[[ "$(verdict w1 abc abc restored restored running "$refusal" 1)" == fail:*"refused for its disk"* ]]'
 check "a token not read before the kill is never taken for the same" '[[ "$(verdict w1 "" abc restored restored running "" 1)" == fail:*"not read before"* ]]'
+
+# The source's line that a switch is agreed, for this machine and since the moment only, in either of its words.
+cat >>"$log" <<'LINES'
+2026-12-08T01:00:09.000100Z  INFO the move's switch is agreed: the machine is the other worker's id=mch_old to=w1 at=7 agreed_us=1
+2026-12-08T01:00:10.000100Z  INFO the move's switch is agreed: the machine is the other worker's id=mch_other to=w1 at=8 agreed_us=1
+2026-12-08T01:00:11.000100Z  INFO the switch was refused when proposed, and the cluster has the machine on the other worker: it was agreed id=mch_late to=w1
+LINES
+check "the source's agreed line is found for the machine it names, from the moment on, to the microsecond" \
+    '[ -z "$(host_switch_agreed_since node-1 mch_old 2026-12-08T01:00:09.000200)" ] && [ -n "$(host_switch_agreed_since node-1 mch_old 2026-12-08T01:00:09.000100)" ] && [ -z "$(host_switch_agreed_since node-1 mch_moving 2026-12-08T01:00:00)" ]'
+check "a switch agreed though refused as proposed is found too" '[ -n "$(host_switch_agreed_since node-1 mch_late 2026-12-08T01:00:00)" ]'
+
+# The copy step and the pool comparison, with stand-ins for vx and the machines' kernel logs.
+state="$here/state"
+mkdir -p "$state"
+names=(m-idle-0 m-disk-1 m-idle-2 m-disk-3)
+prefix=m network=net_1 inside=CODE vx=stand_in_vx
+failed() { echo "$*" >>"$state/failures"; }
+say() { echo "$*" >>"$state/said"; }
+id_of() { cat "$state/$1.id" 2>/dev/null || echo "mch_$1"; }
+on_of() { echo w0; }
+other_of() { echo w1; }
+alive() { return 0; }
+stand_in_vx() { return 0; }
+# json disk copy fails while $state/refusals has lines left (one a try); json machine create keeps its arguments.
+json() {
+    case "$1 $2" in
+    "disk copy")
+        if [ -s "$state/refusals" ]; then sed -i 1d "$state/refusals"; echo "Conflict: DiskNotLetGo"; return 1; fi
+        echo "{\"id\":\"dsk_copy_$5\"}" ;;
+    "machine create") printf '%s\n' "$@" >"$state/created"; echo '{"id":"mch_booted"}' ;;
+    *) echo "unexpected json $*" >&2; return 1 ;;
+    esac
+}
+# The booted copy's kernel log as inside_says gives it, one line a call from $state/inside (the last one stays).
+inside_says() {
+    head -n 1 "$state/inside"
+    [ "$(wc -l <"$state/inside")" -gt 1 ] && sed -i 1d "$state/inside"
+    return 0
+}
+exec_in() { echo "vxpat: DIFFERS disk who=w0 file /vxpat.disk is missing"; }
+fresh() { rm -f "$state"/*; printf '%s\n' "$@" >"$state/copy-after"; for n in "${names[@]}"; do echo "dsk_$n" >"$state/$n.disk"; printf 'DISK=1\nSEED=9\n' >"$state/$n.env"; done; }
+
+fresh m-disk-1 m-idle-2
+printf '%s\n' "0 alive who=w0 cpu=3 disk=4 reports=0 token=t" "0 alive who=w0 cpu=5 disk=16 reports=0 token=t" "0 alive who=w0 cpu=7 disk=18 reports=0 token=t" "0 alive who=w0 cpu=9 disk=19 reports=0 token=t" >"$state/inside"
+echo one-refusal >"$state/refusals"
+COPYING=20 copies_after_kills
+check "every disk on the list is copied, asked again while not let go, and each copy is on the made list" \
+    '[ ! -s "$state/failures" ] && [ "$(grep -c "^disk dsk_copy_" "$state/made")" = 2 ] && grep -qx "disk dsk_copy_dsk_m-idle-2" "$state/made"'
+check "the killed move's copy boots on the other worker with its own environment and EXPECT_DISK=1" \
+    'grep -qx w1 "$state/created" && grep -qx DISK=1 "$state/created" && grep -qx SEED=9 "$state/created" && grep -qx EXPECT_DISK=1 "$state/created" && grep -qx dsk_copy_dsk_m-disk-1 "$state/created"'
+check "it passes only once its disk reader has read every block (disk=17 or more), not at its first alive line" \
+    '[ "$(cat "$state/inside")" = "0 alive who=w0 cpu=9 disk=19 reports=0 token=t" ] && grep -q "every block of its disk pattern read and checked" "$state/said"'
+check "a disk that is not one of a killed move boots nothing" '[ "$(grep -c "^machine " "$state/made")" = 1 ]'
+
+fresh m-disk-3
+printf '%s\n' "1 alive who=w0 cpu=3 reports=1 token=t" >"$state/inside"
+COPYING=20 copies_after_kills
+check "a copy whose pattern file is gone fails on its DIFFERS line, at once" \
+    'grep -q "1 DIFFERS lines" "$state/failures" && grep -q "is missing" "$state/failures"'
+
+fresh m-disk-1
+printf '%s\n' "0 alive who=w0 cpu=3 disk=2 reports=0 token=t" >"$state/inside"
+said=$(disk_read_whole m-copy-1 4)
+check "a disk reader that does not get through every block within the bound says how far it got" \
+    '[[ "$said" == *"disk=2"* ]]'
+
+fresh m-disk-1
+printf '%s\n' r r r r r r r r >"$state/refusals"
+COPYING=1 copies_after_kills
+check "a disk not let go within COPYING fails, naming it" 'grep -q "no copy of its disk dsk_m-disk-1 within 1 s" "$state/failures"'
+
+fresh
+unset XBUILD_COMPARE
+compare_pool
+check "with no XBUILD_COMPARE the comparison is skipped and said" 'grep -q skipped "$state/said" && grep -q "skipped" "$state/restarts" && [ ! -s "$state/failures" ]'
+fresh
+XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"suspect\": \"a log segment\", \"at\": 4}' '{\"held_places_of\": \"lyr_1\", \"places\": []}' '{\"FLAGGED\": 0, \"SUSPECT\": 1, \"headers\": 40}'" compare_pool
+check "suspect lines are said and do not fail" '[ ! -s "$state/failures" ] && grep -q "not a failure: {\"suspect\"" "$state/said" && grep -q "nothing flagged" "$state/restarts"'
+fresh
+XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"flag\": \"log segment 9 past every log segment\", \"at\": 4}' '{\"FLAGGED\": 1, \"headers\": 40}'" compare_pool
+check "a flag line fails, and is named" 'grep -q "1 flagged" "$state/failures" && grep -q "log segment 9 past" "$state/failures"'
+fresh
+XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"FLAGGED\": 0, \"headers\": 40}'; exit 3" compare_pool
+check "a comparer that exits non-zero did not run" 'grep -q "did not run (exit 3" "$state/failures"'
+fresh
+XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}'" compare_pool
+check "a report with no counts line last did not run" 'grep -q "no counts line last" "$state/failures"'
 [ "$failed" = 0 ] && echo PASS || { echo FAIL; exit 1; }

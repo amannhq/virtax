@@ -35,9 +35,12 @@
 #
 # After the kills, before anything is removed: a copy of each disk that was on a killed worker or moved through a kill
 # must be made within COPYING (120 s), and the copy of each killed move's disk boots a machine on the other worker
-# whose disk pattern is read whole: places or a volume a kill left held by a worker that does not write the layer
-# show there. Then, only when XBUILD_COMPARE names the command (it needs the storage agent's go-ahead on staging each
-# time), the pool's headers are compared with control's record; otherwise that is skipped and said.
+# whose disk pattern file must be there, whole and its own (EXPECT_DISK=1: never written again), and is judged only
+# once every block of it was read and checked: places or a volume a kill left held by a worker that does not write
+# the layer show there. Then, only when XBUILD_COMPARE names the command (the lost-grants comparer; it needs the
+# storage agent's go-ahead on staging each time), the pool's headers are compared with control's record: a "flag"
+# line fails, "suspect" lines are said; otherwise that is skipped and said. Whether a kill's switch was agreed is
+# read from the log of the worker the machine moves from ("the move's switch is agreed").
 #
 # What it does: four pattern machines (move-judge-inside.py: a memory writer, and on two of them a disk writer), two
 # on each worker; XBUILD_ROUNDS (2) rounds in which each moves to the other worker, so that every round moves two
@@ -271,6 +274,17 @@ host_places_refused_since() {
         grep -a "are not the ones the switch names" | cut -c1-300
 }
 
+# On WORKER (as root), the worker a machine moves from: the line of its log from SINCE on that says the switch of
+# machine ID is agreed (the source says so for every switch the cluster agrees, refused as proposed or not); empty if
+# none.
+host_switch_agreed_since() {
+    local node=$1 id=$2 since=$3 argv log
+    argv=$(systemctl show -p ExecStart --value "virtax-worker-$node")
+    log=$(dirname "$(grep -o -- '--config [^ ;]*' <<<"$argv" | head -1 | cut -d' ' -f2)")/worker.log
+    sed -E 's/\x1b\[[0-9;]*m//g' "$log" | awk -v s="$since" 'function at(t, p) { sub(/Z$/, "", t); split(t, p, "."); return p[1] "." substr(p[2] "000000", 1, 6) } at($1) >= at(s)' |
+        grep -a -F "$id" | grep -a -E "the move's switch is agreed|the cluster has the machine on the other worker: it was agreed" | tail -n 1 | cut -c1-300
+}
+
 # A worker this run stopped and has not killed yet ("WORKER PID") is never left stopped: killed and started again.
 release_stopped() {
     [ -n "$stopped_worker" ] || return 0
@@ -377,7 +391,8 @@ expected_toward() {
 # each one is judged, and so are the gate's other machines on TO, which a worker's crash must leave as they were. An
 # order never reached in XBUILD_TRIES is not exercised, and the run cannot pass.
 restart_during() {
-    local name=$1 to=$2 order=$3 id from try watch kill verdict hit="" others other on phase phases seen_on
+    local name=$1 to=$2 order=$3 id from try watch kill verdict hit="" others other on phase phases agreed agreed_before
+    local since_from
     local tokens_before=() regions_before=() line pid moved until token since_a since_b regions beside
     local before token_before i
     id=$(id_of "$name")
@@ -406,6 +421,7 @@ restart_during() {
         regions=$(regions_on "$name" "$from")
         since_a=$(clock_of "$a")
         since_b=$(clock_of "$b")
+        [ "$from" = "$a" ] && since_from=$since_a || since_from=$since_b
         on_host "$to" host_stop_at_last "$to" "$id" "${WAIT:-300}" >"$state/stop.$order.$try" 2>&1 &
         watch=$!
         sleep 2
@@ -432,11 +448,13 @@ restart_during() {
             return
         fi
         stopped_worker="$to $pid"
-        seen_on=""
+        # The switch is agreed when the worker it moves from says so in its log, which a brought-back machine's
+        # cluster record would hide between two looks.
+        agreed_before=""
         if [ "$order" = after ]; then
             until=$((SECONDS + 30))
             while [ $SECONDS -lt $until ]; do
-                [ "$(on_of "$id")" = "$to" ] && [ -z "$(json machine get "$id" | jq -r '.moving // empty')" ] && { seen_on=1; break; }
+                [ -n "$(on_host "$from" host_switch_agreed_since "$from" "$id" "$since_from")" ] && { agreed_before=1; break; }
                 sleep 0.5
             done
         fi
@@ -453,7 +471,6 @@ restart_during() {
             on=$(on_of "$id")
             phase=$(phase_of "$id")
             phases+="$phase"$'\n'
-            [ "$on" = "$to" ] && seen_on=1
             if [ "$phase" = running ] && [ -z "$(json machine get "$id" | jq -r '.moving // empty')" ]; then
                 token=$(token_of "$name" 10)
                 [ -n "$token" ] && break
@@ -462,12 +479,14 @@ restart_during() {
         done
         wait "$moved"
         on=$(on_of "$id")
+        agreed=$agreed_before
+        [ -n "$agreed" ] || [ -z "$(on_host "$from" host_switch_agreed_since "$from" "$id" "$since_from")" ] || agreed=1
         verdict=$(restart_verdict "$name" "$from" "$to" "$on" "$token_before" "$token" \
             "$(on_host "$to" host_made_since "$to" "$([ "$to" = "$a" ] && echo "$since_a" || echo "$since_b")")" \
             "$(on_host "$a" host_made_since "$a" "$since_a"; on_host "$b" host_made_since "$b" "$since_b")" \
             "$(sort -u <<<"$phases" | sed '/^$/d')" \
             "$(on_host "$a" host_places_refused_since "$a" "$since_a"; on_host "$b" host_places_refused_since "$b" "$since_b")" \
-            "$seen_on")
+            "$agreed")
         grep -qE '^storage server pid ([1-9][0-9]*) before, \1 after$' <<<"$kill" ||
             failed "$name: $to's storage server did not stay through its worker's kill, or its pid could not be read ($order, try $try): $(grep 'storage server' <<<"$kill")"
         case "$verdict" in
@@ -497,12 +516,16 @@ restart_during() {
         echo "$line"
         judge_line "$line"
         [ "$(cut -f4 <<<"$line")" = moved ] || failed "$name: its next move after $to's kill was not over: $line"
-        if [ -n "$seen_on" ]; then
+        if { [ "$order" = after ] && [ -n "$agreed_before" ]; } || { [ "$order" = before ] && [ -n "$agreed" ]; }; then
             hit=1
             echo "$name $order kill of $to: $([ "$order" = after ] && echo "killed once the switch was agreed" || echo "killed at once, the switch agreed around the kill"); ${verdict#pass: }; its next move: $(cut -f5 <<<"$line")" >>"$state/restarts"
             break
         fi
-        say "kill of $to's worker ($order, try $try): the switch was never agreed (the stop came before $to answered the last); ${verdict#pass: }"
+        if [ "$order" = after ]; then
+            say "kill of $to's worker ($order, try $try): $from did not say the switch was agreed within 30 s of the stop (it came before $to answered the last), so the order was not reached; ${verdict#pass: }"
+        else
+            say "kill of $to's worker ($order, try $try): $from never said the switch was agreed, so the order was not reached; ${verdict#pass: }"
+        fi
     done
     if [ -z "$hit" ] && [ ! -s "$state/failures" ]; then
         echo "$name $order kill of $to: NOT EXERCISED: in $tries tries the switch was never agreed around the kill (each try was judged and passed)" >>"$state/restarts"
@@ -510,10 +533,27 @@ restart_during() {
     fi
 }
 
+# Waits up to SECONDS (300) until NAME's disk reader has read and checked every block of its pattern file once: its
+# alive line says disk=17 or more (4096 blocks, 256 a cycle, each cycle checking the one before), or a DIFFERS line
+# came first. Says the last alive line when it does not.
+disk_read_whole() {
+    local id said cycles until=$((SECONDS + ${2:-300}))
+    id=$(id_of "$1")
+    while :; do
+        said=$(inside_says "$id")
+        cycles=$(grep -o ' disk=[0-9]*' <<<"$said" | cut -d= -f2)
+        [ "${cycles:-0}" -ge 17 ] && return 0
+        [[ "${said%% *}" =~ ^[1-9][0-9]*$ ]] && return 0
+        [ $SECONDS -lt $until ] || { echo "${said:-nothing}"; return 1; }
+        sleep 3
+    done
+}
+
 # After the kills, before anything is removed: a copy of each disk that was on a killed worker, or moved through a
 # kill, is made within COPYING (120 s; asked again while the disk is not let go), and the copy of a killed move's disk
-# boots a machine on the other worker whose disk pattern is read whole there. This reads what a kill may leave behind
-# that nothing else in the gate reads: places, or a volume, held by a worker that does not write the layer.
+# boots a machine on the other worker whose disk pattern file must be there, whole and ours (EXPECT_DISK=1: never
+# written again), every block of it read and checked once. This reads what a kill may leave behind that nothing else
+# in the gate reads: places, or a volume, held by a worker that does not write the layer.
 copies_after_kills() {
     local name disk copy said until n=0 machine on other made
     [ -s "$state/copy-after" ] || return 0
@@ -543,8 +583,9 @@ copies_after_kills() {
             on=$(on_of "$(id_of "$name")")
             other=$(other_of "$on")
             machine="$prefix-copy-$n"
-            local envs=()
+            local envs=() pair said
             while IFS= read -r pair; do [ -n "$pair" ] && envs+=(--env "$pair"); done <"$state/$name.env"
+            envs+=(--env EXPECT_DISK=1)
             made=$(json machine create --name "$machine" --on "$other" --memory 1G --net "eth0=$network" "${envs[@]}" \
                 --command python3 --command=-c --command "$inside" "$copy" 2>/dev/null)
             if ! jq -e .id <<<"$made" >/dev/null 2>&1; then
@@ -553,31 +594,48 @@ copies_after_kills() {
             fi
             jq -r .id <<<"$made" >"$state/$machine.id"
             echo "machine $(id_of "$machine")" >>"$state/made"
-            if alive "$machine"; then
-                judge_inside "$machine" "" "a boot from the copy of $name's disk on $other"
-                say "copy of $name's disk: booted on $other, its disk pattern read whole"
-            else
+            if ! alive "$machine"; then
                 failed "$name: the machine booted from the copy of its disk on $other does not say it is alive within 15 minutes"
+            elif ! said=$(disk_read_whole "$machine"); then
+                failed "$name: the machine booted from the copy of its disk on $other did not read its whole disk pattern within 300 s: $said"
+            else
+                judge_inside "$machine" "" "a boot from the copy of $name's disk on $other"
+                [ -s "$state/failures" ] || say "copy of $name's disk: booted on $other, every block of its disk pattern read and checked"
             fi
         fi
     done
 }
 
 # The pool's places as control records them, compared with the headers the pool holds, when XBUILD_COMPARE names
-# the command that does it (the lost-grants comparer: a node's state copy stays on its control host); it needs the
-# storage agent's go-ahead on staging each time, so it is skipped and said unless asked for.
+# the command that does it: the lost-grants comparer (worker/try/lost-grants/compare.py, on its branch; a node's state
+# copy stays on its control host), whose report is one JSON object a line: the applied index first, a "flag" line for
+# each place control does not hold for the layer its header names, a "suspect" line for each a layer's map must tell
+# (and a "held_places_of" line for those layers), and last the counts ("headers" and the rest). A "flag" line fails;
+# "suspect" lines are said and do not; a non-zero exit, or no counts line last, is a comparison that did not run. It
+# needs the storage agent's go-ahead on staging each time, so it is skipped and said unless asked for.
 compare_pool() {
     if [ -z "${XBUILD_COMPARE:-}" ]; then
         say "the pool's comparison with control's record was skipped (XBUILD_COMPARE names no command; it runs only with the storage agent's go-ahead)"
         echo "pool comparison: skipped (XBUILD_COMPARE unset)" >>"$state/restarts"
         return 0
     fi
-    local said
-    if said=$(bash -c "$XBUILD_COMPARE" 2>&1) && [ -z "$(grep -v '^#' <<<"$said" | sed '/^$/d')" ]; then
-        say "the pool's places are as control records them"
-        echo "pool comparison: every place as control records it" >>"$state/restarts"
+    local said status objects flags suspects counts line
+    said=$(bash -c "$XBUILD_COMPARE" 2>"$state/compare.err")
+    status=$?
+    objects=$(jq -Rc 'fromjson? | select(type == "object")' <<<"$said")
+    counts=$(tail -n 1 <<<"$objects" | jq -c 'select(has("headers"))' 2>/dev/null)
+    if [ "$status" != 0 ] || [ -z "$counts" ]; then
+        failed "the pool's comparison did not run (exit $status, $([ -n "$counts" ] && echo "counts given" || echo "no counts line last")): $(tail -n 3 "$state/compare.err" | tr '\n' ' ' | cut -c1-300) $(tail -n 3 <<<"$said" | tr '\n' ' ' | cut -c1-300)"
+        return
+    fi
+    say "the pool's comparison: $(head -n 1 <<<"$objects" | jq -c 'select(has("applied"))') $counts"
+    suspects=$(jq -c 'select(has("suspect") or has("held_places_of"))' <<<"$objects")
+    [ -z "$suspects" ] || while IFS= read -r line; do say "the pool's comparison, not a failure: $line"; done <<<"$suspects"
+    flags=$(jq -c 'select(has("flag"))' <<<"$objects")
+    if [ -n "$flags" ]; then
+        failed "the pool's places differ from control's record: $(wc -l <<<"$flags") flagged, as $(head -n 3 <<<"$flags" | tr '\n' ' ' | cut -c1-600)"
     else
-        failed "the pool's places differ from control's record, or the comparison did not run: $(head -n 5 <<<"$said" | tr '\n' ' ' | cut -c1-500)"
+        echo "pool comparison: nothing flagged ($(jq -r '[to_entries[] | "\(.key) \(.value)"] | join(", ")' <<<"$counts"))$([ -n "$suspects" ] && echo "; $(grep -c '"suspect"' <<<"$suspects") suspect, said above")" >>"$state/restarts"
     fi
 }
 
