@@ -3,8 +3,8 @@
 # reader's /proc and virtax-poolread, so that nothing reaches a cluster: a run compares the two copies of the state
 # with the headers read and keeps headers.tsv and compared.jsonl; a run whose storage server says a pool connection
 # was lost while the reader reads stops it and compares nothing; a run interrupted while the reader reads stops the
-# reader; and it refuses to read from a worker that runs a vmm, with too little room on the control host, or with
-# no POOLREAD outside a checkout. Whatever happens, no copy of the state and nothing of the reader is left.
+# reader; and it refuses to read from a worker that runs a vmm or whose processes it cannot read, with too little
+# room on the control host (the state's write-ahead log counted), or with no POOLREAD outside a checkout. Whatever happens, no copy of the state and nothing of the reader is left.
 #
 # usage: compare-on-test     prints one line per case, then PASS or FAIL
 set -uo pipefail
@@ -94,8 +94,8 @@ code=$?
 case_ "a run compares and exits 0" "$code"
 grep -q '"applied": 7' "$work/out"
 case_ "the report starts with the applied index" $?
-grep -q '"flag": "control has this place held for the layer, and the pool holds no segment header there"' "$work/out"
-case_ "a place held and never written is flagged" $?
+grep -q '"leak": "control has this place held for the layer, and the pool holds no segment header there"' "$work/out"
+case_ "a place held and never written is told as a leak" $?
 kept=$(ls -d "$work/keep"/*/ | head -1)
 [ -f "$kept/headers.tsv" ] && [ -f "$kept/compared.jsonl" ]
 case_ "headers.tsv and compared.jsonl are kept" $?
@@ -149,6 +149,24 @@ FREE=1000 run
 code=$?
 [ "$code" = 2 ] && grep -q "1000 bytes free" "$work/err" && ! ls "$work/keep"/*/ >/dev/null 2>&1
 case_ "it refuses with too little room on the control host, saying the numbers" $?
+
+rm -rf "${work:?}/keep"/*
+truncate -s 1G "$work/control/state.sqlite-wal"
+FREE=2000000000 run
+code=$?
+[ "$code" = 2 ] && grep -q "2000000000 bytes free" "$work/err"
+case_ "the room it asks for counts what the state's write-ahead log holds" $?
+rm -f "$work/control/state.sqlite-wal"
+FREE=2000000000 run
+case_ "and without it the same room suffices" $?
+
+rm -rf "${work:?}/keep"/*
+chmod 000 "$work/proc/1/comm"
+run
+code=$?
+[ "$code" = 2 ] && grep -q "could not be counted" "$work/err" && [ -z "$(ls "$work/keep" 2>/dev/null)" ]
+case_ "it refuses when it cannot read the reader's processes (a /proc that hides them)" $?
+chmod 644 "$work/proc/1/comm"
 
 cp "$here/compare-on" "$work/compare-on"
 cp "$here/compare.py" "$work/compare.py"
