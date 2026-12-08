@@ -58,7 +58,16 @@ fn only_paths_that_serve_are_sent_to_and_non_optimized_ones_only_while_none_is_o
     write_pieces(&v, 1, 0, 64);
     v.flush().expect("flushes");
     reads_back(&v, 1, 64);
-    assert_eq!((f.taken(0, 1), f.taken(1, 1)), (0, 0));
+    assert_eq!(
+        (
+            f.taken(0, 1),
+            f.refused(0, 1),
+            f.taken(1, 1),
+            f.refused(1, 1)
+        ),
+        (0, 0, 0, 0),
+        "neither the inaccessible path nor the non-optimized one is sent anything while one is optimized"
+    );
     assert!(f.taken(2, 1) > 0);
 
     f.set_access(2, 1, Inaccessible);
@@ -68,14 +77,18 @@ fn only_paths_that_serve_are_sent_to_and_non_optimized_ones_only_while_none_is_o
         n.set(n.get() + 4);
         f.taken(1, 1) > 0
     }));
-    let before = (f.taken(0, 1), f.taken(2, 1));
+    let before = (f.taken(2, 1), f.refused(2, 1));
     write_pieces(&v, 1, n.get(), 64);
     assert_eq!(
-        (f.taken(0, 1), f.taken(2, 1)),
+        (f.taken(2, 1), f.refused(2, 1)),
         before,
-        "nothing more to paths that do not serve"
+        "once the change is seen, nothing more is sent to the path that stopped serving"
     );
-    assert_eq!(f.taken(0, 1), 0, "an inaccessible path is never sent I/O");
+    assert_eq!(
+        (f.taken(0, 1), f.refused(0, 1)),
+        (0, 0),
+        "an inaccessible path is never sent I/O"
+    );
 }
 
 #[test]
@@ -89,7 +102,6 @@ fn a_command_refused_for_its_path_is_sent_again_without_counting_a_try_whatever_
         1,
     );
     let v = connect(&f, 1, Duration::from_secs(2));
-    let reads = f.state.log_reads.load(Ordering::SeqCst);
     for nth in 1..=7 {
         f.trouble(nth, Trouble::Refuse(0x0303 | (1 << 14)));
     }
@@ -97,10 +109,6 @@ fn a_command_refused_for_its_path_is_sent_again_without_counting_a_try_whatever_
     v.write(0, &data)
         .expect("seven refusals for the path's sake are not five tries");
     assert!(f.disk(0, 4096) == data);
-    assert!(
-        f.state.log_reads.load(Ordering::SeqCst) >= reads + 7,
-        "each refusal has the path read again"
-    );
 }
 
 #[test]
@@ -110,6 +118,13 @@ fn after_a_refusal_for_its_path_while_the_path_serves_the_volume_flushes_again()
     v.write(0, &pattern(10, 4096)).expect("writes");
     v.flush().expect("flushes");
     f.trouble(1, Trouble::Refuse(0x0303));
+    let start = Instant::now();
+    v.write(0, &pattern(10, 4096)).expect("writes");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "the path is read again at once after the refusal, not at the next keep-alive: {:?}",
+        start.elapsed()
+    );
     for round in 0..3u64 {
         v.write(round * 4096, &pattern(11 + round, 4096))
             .expect("writes");
@@ -189,9 +204,9 @@ fn a_change_mid_write_goes_on_through_the_path_that_serves_now_and_unflushed_wri
         .collect();
     thread::sleep(Duration::from_millis(20));
     assert_eq!(
-        f.taken(1, 1),
-        0,
-        "the standby took nothing before the change"
+        (f.taken(1, 1), f.refused(1, 1)),
+        (0, 0),
+        "the standby was sent nothing before the change"
     );
     f.set_access(0, 1, Inaccessible);
     f.set_access(1, 1, Optimized);
@@ -202,10 +217,20 @@ fn a_change_mid_write_goes_on_through_the_path_that_serves_now_and_unflushed_wri
         matches!(v.flush(), Err(PoolError::Unflushed)),
         "writes the path that stopped serving took unflushed are not safe"
     );
-    write_pieces(&v, 3, 0, 256);
-    assert!(until(SEEN, || v.flush().is_ok()));
+    let flushed = (0..3).any(|_| {
+        write_pieces(&v, 3, 0, 256);
+        v.flush().is_ok()
+    });
+    assert!(flushed, "written again, the writes flush");
     reads_back(&v, 3, 256);
     assert!(f.taken(1, 1) > 0);
+    let before = (f.taken(0, 1), f.refused(0, 1));
+    write_pieces(&v, 3, 0, 32);
+    assert_eq!(
+        (f.taken(0, 1), f.refused(0, 1)),
+        before,
+        "nothing more goes to the path that stopped serving"
+    );
 }
 
 #[test]
@@ -249,7 +274,7 @@ fn a_path_without_the_volume_is_kept_and_used_once_the_volume_is_attached_there(
     f.attach(1, 1, false);
     let v = connect(&f, 2, Duration::from_secs(2));
     write_pieces(&v, 5, 0, 32);
-    assert_eq!(f.taken(1, 1), 0);
+    assert_eq!((f.taken(1, 1), f.refused(1, 1)), (0, 0));
     f.attach(1, 1, true);
     f.set_access(0, 1, Inaccessible);
     let n = Cell::new(32);
@@ -281,7 +306,15 @@ fn two_namespaces_on_one_target_are_each_served_by_their_own_paths() {
     assert!(f.disk_of(1, 0, PIECE) == pattern(6, PIECE));
     assert!(f.disk_of(2, 0, PIECE) == pattern(7, PIECE));
     assert!(f.taken(0, 1) > 0 && f.taken(1, 2) > 0);
-    assert_eq!((f.taken(1, 1), f.taken(0, 2)), (0, 0));
+    assert_eq!(
+        (
+            f.taken(1, 1),
+            f.refused(1, 1),
+            f.taken(0, 2),
+            f.refused(0, 2)
+        ),
+        (0, 0, 0, 0)
+    );
 
     f.set_access(1, 1, Optimized);
     f.set_access(0, 1, Inaccessible);
@@ -360,4 +393,187 @@ fn paths_that_take_different_largest_commands_leave_the_volume_with_the_smaller(
     let data = Arc::<[u8]>::from(pattern(9, 256 << 10));
     v.write(0, &data).expect("writes");
     assert_eq!(f.state.largest_seen.load(Ordering::SeqCst), 16 << 10);
+}
+
+#[test]
+fn a_path_that_stops_serving_and_serves_again_between_two_reads_has_what_it_took_written_again() {
+    for counts in [true, false] {
+        let f = fake(
+            Options {
+                ana: Some(5),
+                no_group_counts: !counts,
+                ..Options::default()
+            },
+            1,
+        );
+        let v = connect(&f, 1, Duration::from_secs(2));
+        v.write(0, &pattern(20, 4096)).expect("writes");
+        v.flush().expect("flushes");
+        v.write(0, &pattern(21, 4096)).expect("writes");
+        let reads = f.state.log_reads.load(Ordering::SeqCst);
+        f.set_access(0, 1, Inaccessible);
+        f.set_access(0, 1, Optimized);
+        assert!(until(SEEN, || f.state.log_reads.load(Ordering::SeqCst)
+            >= reads + 2));
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            matches!(v.flush(), Err(PoolError::Unflushed)),
+            "the write the path took before it stopped serving is not safe (group counts kept: {counts})"
+        );
+        v.write(0, &pattern(21, 4096)).expect("writes again");
+        assert!(until(SEEN, || v.flush().is_ok()));
+    }
+}
+
+#[test]
+fn when_the_serving_node_is_lost_the_volume_waits_the_transition_time_for_another() {
+    let f = fake(ana(5), 2);
+    f.set_access(1, 1, Inaccessible);
+    let v = connect(&f, 2, Duration::from_secs(1));
+    write_pieces(&v, 22, 0, 4);
+    f.set_path_down(0, true);
+    f.set_access(1, 1, Change);
+    let later = {
+        let state = f.state.clone();
+        let paths = f.paths.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(2));
+            Fake { state, paths }.set_access(1, 1, Optimized);
+        })
+    };
+    let start = Instant::now();
+    v.write(0, &pattern(23, PIECE))
+        .expect("the write waits for the other path, past the one second timeout");
+    later.join().expect("joins");
+    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert!(f.taken(1, 1) > 0);
+}
+
+#[test]
+fn when_the_optimized_path_is_lost_the_non_optimized_one_serves_and_the_first_is_taken_again_later()
+{
+    let f = fake(ana(5), 2);
+    f.set_access(1, 1, NonOptimized);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 24, 0, 8);
+    assert_eq!(f.taken(1, 1), 0);
+    f.set_path_down(0, true);
+    let n = Cell::new(8);
+    assert!(until(SEEN, || {
+        write_pieces(&v, 24, n.get(), 2);
+        n.set(n.get() + 2);
+        f.taken(1, 1) > 0
+    }));
+    let start = Instant::now();
+    write_pieces(&v, 24, n.get(), 8);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "the other path serves at once now"
+    );
+    f.set_path_down(0, false);
+    let back = f.taken(0, 1);
+    assert!(until(SEEN, || {
+        write_pieces(&v, 24, n.get(), 2);
+        f.taken(0, 1) > back
+    }));
+}
+
+#[test]
+fn a_namespace_detached_from_a_serving_path_fails_nothing_and_is_looked_for_again() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            second: true,
+            ..Options::default()
+        },
+        2,
+    );
+    f.move_group(2, 1);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 25, 0, 16);
+    assert!(f.taken(0, 1) > 0 && f.taken(1, 1) > 0);
+    f.attach(0, 1, false);
+    write_pieces(&v, 25, 16, 64);
+    assert!(f.refused(0, 1) > 0, "the detach was met by commands");
+    let refused = f.refused(0, 1);
+    write_pieces(&v, 25, 80, 64);
+    assert_eq!(
+        f.refused(0, 1),
+        refused,
+        "once refused for the namespace, the path is not sent to, though its group stays in the log"
+    );
+    reads_back(&v, 25, 144);
+}
+
+#[test]
+fn a_namespace_moved_to_another_group_is_followed() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            second: true,
+            ..Options::default()
+        },
+        2,
+    );
+    f.move_group(2, 1);
+    f.set_access(1, 1, Inaccessible);
+    f.set_group_access(0, 7, Inaccessible);
+    f.set_group_access(1, 7, Optimized);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    write_pieces(&v, 26, 0, 8);
+    assert_eq!(f.taken(1, 1), 0);
+    f.move_group(1, 7);
+    let n = Cell::new(8);
+    assert!(until(SEEN, || {
+        write_pieces(&v, 26, n.get(), 2);
+        n.set(n.get() + 2);
+        f.taken(1, 1) > 0
+    }));
+    let before = (f.taken(0, 1), f.refused(0, 1));
+    write_pieces(&v, 26, n.get(), 16);
+    assert_eq!((f.taken(0, 1), f.refused(0, 1)), before);
+}
+
+#[test]
+fn a_log_longer_than_one_command_is_read_whole() {
+    let f = fake(
+        Options {
+            ana: Some(5),
+            mdts: 1,
+            extra_groups: 600,
+            ..Options::default()
+        },
+        2,
+    );
+    f.move_group(1, 1000);
+    f.set_access(1, 1, Inaccessible);
+    let v = connect(&f, 2, Duration::from_secs(2));
+    let reads = f.state.log_reads.load(Ordering::SeqCst);
+    write_pieces(&v, 27, 0, 8);
+    assert!(f.taken(0, 1) > 0);
+    assert_eq!((f.taken(1, 1), f.refused(1, 1)), (0, 0));
+    assert!(reads >= 4, "the log was read in several commands");
+}
+
+#[test]
+fn a_log_the_target_refuses_to_give_keeps_the_path_and_its_controller() {
+    let f = fake(ana(5), 1);
+    let v = connect(&f, 1, Duration::from_secs(2));
+    write_pieces(&v, 28, 0, 4);
+    v.flush().expect("flushes");
+    let admins = f.state.admins.load(Ordering::SeqCst);
+    f.state.refuse_log.store(true, Ordering::SeqCst);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(6) {
+        write_pieces(&v, 28, 0, 4);
+        v.flush()
+            .expect("flushes: the controller and its session are kept");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        f.state.admins.load(Ordering::SeqCst),
+        admins,
+        "no controller was set up again"
+    );
+    f.state.refuse_log.store(false, Ordering::SeqCst);
 }

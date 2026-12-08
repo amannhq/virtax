@@ -38,6 +38,11 @@ pub(crate) struct Options {
     /// The largest transfer of the controllers on each path, where it is not
     /// `mdts`.
     pub mdts_of: Vec<u8>,
+    /// Groups of other hosts' namespaces the log describes too, numbered
+    /// from 100, before any group above that.
+    pub extra_groups: u32,
+    /// Keeps no change count of its own for each group (0 in the log).
+    pub no_group_counts: bool,
 }
 
 impl Default for Options {
@@ -51,18 +56,28 @@ impl Default for Options {
             ana_dnr: false,
             second: false,
             mdts_of: Vec::new(),
+            extra_groups: 0,
+            no_group_counts: false,
         }
     }
 }
 
 pub(crate) struct State {
     options: Options,
+    paths: usize,
     disks: Mutex<Vec<Vec<u8>>>,
     access: Mutex<HashMap<(usize, u32), AnaState>>,
+    groups: Mutex<HashMap<u32, u32>>,
+    group_changes: Mutex<HashMap<(usize, u32), u64>>,
+    path_changes: Mutex<HashMap<usize, u64>>,
     detached: Mutex<HashSet<(usize, u32)>>,
+    down_paths: Mutex<HashSet<usize>>,
+    refused_on: Mutex<HashMap<(usize, u32), u64>>,
     refusing: Mutex<HashMap<(usize, u32), u16>>,
     change: AtomicU64,
     pub log_reads: AtomicU64,
+    /// Refuses every Get Log Page.
+    pub refuse_log: AtomicBool,
     /// I/O commands taken (not refused), by path and NSID.
     pub taken: Mutex<HashMap<(usize, u32), u64>>,
     /// I/O commands refused for their path's sake.
@@ -77,7 +92,7 @@ pub(crate) struct State {
     pub queues: AtomicU64,
     down: AtomicBool,
     cntlid: AtomicU16,
-    streams: Mutex<Vec<(bool, TcpStream)>>,
+    streams: Mutex<Vec<(usize, bool, TcpStream)>>,
 }
 
 pub(crate) struct Fake {
@@ -89,12 +104,19 @@ impl Fake {
     pub fn start(options: Options, paths: usize) -> io::Result<Self> {
         let namespaces = if options.second { 2 } else { 1 };
         let state = Arc::new(State {
+            paths,
             disks: Mutex::new(vec![vec![0u8; options.size]; namespaces]),
             access: Mutex::new(HashMap::new()),
+            groups: Mutex::new(HashMap::new()),
+            group_changes: Mutex::new(HashMap::new()),
+            path_changes: Mutex::new(HashMap::new()),
             detached: Mutex::new(HashSet::new()),
+            down_paths: Mutex::new(HashSet::new()),
+            refused_on: Mutex::new(HashMap::new()),
             refusing: Mutex::new(HashMap::new()),
             change: AtomicU64::new(0),
             log_reads: AtomicU64::new(0),
+            refuse_log: AtomicBool::new(false),
             taken: Mutex::new(HashMap::new()),
             refused: AtomicU64::new(0),
             options,
@@ -117,7 +139,8 @@ impl Fake {
             let state = state.clone();
             thread::spawn(move || {
                 for stream in listener.incoming().flatten() {
-                    if state.down.load(Ordering::SeqCst) {
+                    if state.down.load(Ordering::SeqCst) || lock(&state.down_paths).contains(&path)
+                    {
                         drop(stream);
                         continue;
                     }
@@ -140,10 +163,48 @@ impl Fake {
         lock(&self.state.disks)[0].resize(size, 0);
     }
 
-    /// Says namespace `nsid` is in `state` through the controllers of `path`.
+    /// Says namespace `nsid`'s group is in `state` through the controllers
+    /// of `path`.
     pub fn set_access(&self, path: usize, nsid: u32, state: AnaState) {
-        lock(&self.state.access).insert((path, nsid), state);
-        self.state.change.fetch_add(1, Ordering::SeqCst);
+        let group = self.state.group_of(nsid);
+        self.set_group_access(path, group, state);
+    }
+
+    pub fn set_group_access(&self, path: usize, group: u32, state: AnaState) {
+        lock(&self.state.access).insert((path, group), state);
+        self.state.changed(Some(path), &[group]);
+    }
+
+    /// Moves namespace `nsid` into group `group`.
+    pub fn move_group(&self, nsid: u32, group: u32) {
+        let was = lock(&self.state.groups).insert(nsid, group).unwrap_or(nsid);
+        self.state.changed(None, &[was, group]);
+    }
+
+    /// Takes `path` down, as a storage node that is lost (every connection
+    /// through it ended, none taken), or up again.
+    pub fn set_path_down(&self, path: usize, down: bool) {
+        match down {
+            true => lock(&self.state.down_paths).insert(path),
+            false => lock(&self.state.down_paths).remove(&path),
+        };
+        if down {
+            lock(&self.state.streams).retain(|(on, _, s)| {
+                if *on == path {
+                    let _ = s.shutdown(Shutdown::Both);
+                }
+                *on != path
+            });
+        }
+    }
+
+    /// Commands on `nsid` through `path` refused for the path's sake or for
+    /// the namespace not being there.
+    pub fn refused(&self, path: usize, nsid: u32) -> u64 {
+        lock(&self.state.refused_on)
+            .get(&(path, nsid))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Refuses every command on namespace `nsid` through `path` with
@@ -161,7 +222,8 @@ impl Fake {
             true => lock(&self.state.detached).remove(&(path, nsid)),
             false => lock(&self.state.detached).insert((path, nsid)),
         };
-        self.state.change.fetch_add(1, Ordering::SeqCst);
+        let group = self.state.group_of(nsid);
+        self.state.changed(Some(path), &[group]);
     }
 
     pub fn taken(&self, path: usize, nsid: u32) -> u64 {
@@ -177,7 +239,7 @@ impl Fake {
     }
 
     pub fn kill_admins(&self) {
-        for (admin, s) in lock(&self.state.streams).iter() {
+        for (_, admin, s) in lock(&self.state.streams).iter() {
             if *admin {
                 let _ = s.shutdown(Shutdown::Both);
             }
@@ -187,7 +249,7 @@ impl Fake {
     pub fn set_down(&self, down: bool) {
         self.state.down.store(down, Ordering::SeqCst);
         if down {
-            for (_, s) in lock(&self.state.streams).drain(..) {
+            for (_, _, s) in lock(&self.state.streams).drain(..) {
                 let _ = s.shutdown(Shutdown::Both);
             }
         }
@@ -203,11 +265,37 @@ impl Fake {
 }
 
 impl State {
-    fn state_of(&self, path: usize, nsid: u32) -> AnaState {
+    fn group_of(&self, nsid: u32) -> u32 {
+        lock(&self.groups).get(&nsid).copied().unwrap_or(nsid)
+    }
+
+    /// Counts a change of `groups` as the controllers of `path` (every path
+    /// when none) see it: each controller's log has its own counts.
+    fn changed(&self, path: Option<usize>, groups: &[u32]) {
+        let paths: Vec<usize> = match path {
+            Some(path) => vec![path],
+            None => (0..self.paths).collect(),
+        };
+        let mut counts = lock(&self.group_changes);
+        let mut logs = lock(&self.path_changes);
+        for &path in &paths {
+            for group in groups {
+                *counts.entry((path, *group)).or_insert(1) += 1;
+            }
+            *logs.entry(path).or_insert(0) += 1;
+        }
+        self.change.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn group_state(&self, path: usize, group: u32) -> AnaState {
         lock(&self.access)
-            .get(&(path, nsid))
+            .get(&(path, group))
             .copied()
             .unwrap_or(AnaState::Optimized)
+    }
+
+    fn state_of(&self, path: usize, nsid: u32) -> AnaState {
+        self.group_state(path, self.group_of(nsid))
     }
 
     fn attached(&self, path: usize, nsid: u32) -> bool {
@@ -222,26 +310,46 @@ impl State {
             .collect()
     }
 
-    /// The asymmetric access log as `path`'s controllers give it, one group
-    /// per namespace, numbered as the namespace is.
-    fn ana_log(&self, path: usize, groups_only: bool, len: usize) -> Vec<u8> {
+    /// The asymmetric access log as `path`'s controllers give it: a group for
+    /// each group with a namespace attached there, and the other hosts'
+    /// groups, in ascending order; `len` bytes of it from `offset`.
+    fn ana_log(&self, path: usize, groups_only: bool, offset: usize, len: usize) -> Vec<u8> {
         let attached = self.attached_to(path);
-        let mut b = Vec::new();
-        b.extend_from_slice(&self.change.load(Ordering::SeqCst).to_le_bytes());
-        b.extend_from_slice(&(attached.len() as u16).to_le_bytes());
-        b.resize(pdu::ANA_HEADER, 0);
+        let mut groups: std::collections::BTreeMap<u32, Vec<u32>> = (0..self.options.extra_groups)
+            .map(|i| (100 + i, Vec::new()))
+            .collect();
         for nsid in attached {
+            groups.entry(self.group_of(nsid)).or_default().push(nsid);
+        }
+        let mut b = Vec::new();
+        let change = lock(&self.path_changes).get(&path).copied().unwrap_or(0);
+        b.extend_from_slice(&change.to_le_bytes());
+        b.extend_from_slice(&(groups.len() as u16).to_le_bytes());
+        b.resize(pdu::ANA_HEADER, 0);
+        for (group, nsids) in groups {
             let mut d = vec![0u8; pdu::ANA_DESCRIPTOR];
-            d[0..4].copy_from_slice(&nsid.to_le_bytes());
-            d[4..8].copy_from_slice(&u32::from(!groups_only).to_le_bytes());
-            d[16] = self.state_of(path, nsid).code();
+            d[0..4].copy_from_slice(&group.to_le_bytes());
+            let listed = if groups_only { 0 } else { nsids.len() as u32 };
+            d[4..8].copy_from_slice(&listed.to_le_bytes());
+            let count = match self.options.no_group_counts {
+                true => 0,
+                false => lock(&self.group_changes)
+                    .get(&(path, group))
+                    .copied()
+                    .unwrap_or(1),
+            };
+            d[8..16].copy_from_slice(&count.to_le_bytes());
+            d[16] = self.group_state(path, group).code();
             b.extend_from_slice(&d);
             if !groups_only {
-                b.extend_from_slice(&nsid.to_le_bytes());
+                for nsid in nsids {
+                    b.extend_from_slice(&nsid.to_le_bytes());
+                }
             }
         }
-        b.resize(len, 0);
-        b
+        let mut out: Vec<u8> = b.into_iter().skip(offset).take(len).collect();
+        out.resize(len, 0);
+        out
     }
 
     /// The refusal a command on `nsid` through `path` gets for the path's
@@ -366,7 +474,7 @@ fn namespace_identity(state: &State, path: usize, nsid: u32) -> Vec<u8> {
         b[0..8].copy_from_slice(&((size >> SHIFT) as u64).to_le_bytes());
     }
     if state.options.ana.is_some() {
-        b[92..96].copy_from_slice(&nsid.to_le_bytes());
+        b[92..96].copy_from_slice(&state.group_of(nsid).to_le_bytes());
     }
     let nguid = if nsid == 1 { NGUID } else { NGUID_2 };
     b[104..120].copy_from_slice(&nguid);
@@ -407,7 +515,7 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
                     (0x7f, _) => match sqe[4] {
                         0x01 => {
                             admin = pdu::le16(sqe, 42) == 0;
-                            lock(&state.streams).push((admin, s.try_clone()?));
+                            lock(&state.streams).push((path, admin, s.try_clone()?));
                             let cntlid = match admin {
                                 true => {
                                     state.admins.fetch_add(1, Ordering::SeqCst);
@@ -451,9 +559,25 @@ fn serve(state: &Arc<State>, path: usize, mut s: TcpStream) -> io::Result<()> {
                         let cdw11 = pdu::le32(sqe, 44);
                         let dwords = ((cdw10 >> 16) | ((cdw11 & 0xffff) << 16)) as usize + 1;
                         state.log_reads.fetch_add(1, Ordering::SeqCst);
+                        let largest = match state
+                            .options
+                            .mdts_of
+                            .get(path)
+                            .copied()
+                            .unwrap_or(state.options.mdts)
+                        {
+                            0 => usize::MAX,
+                            m => 4096 << m,
+                        };
+                        let refused =
+                            state.refuse_log.load(Ordering::SeqCst) || dwords * 4 > largest;
                         match (cdw10 & 0xff, state.options.ana) {
-                            (0x0c, Some(_)) => {
-                                let log = state.ana_log(path, cdw10 & (1 << 8) != 0, dwords * 4);
+                            (0x0c, Some(_)) if !refused => {
+                                let offset = (u64::from(pdu::le32(sqe, 48))
+                                    | (u64::from(pdu::le32(sqe, 52)) << 32))
+                                    as usize;
+                                let log =
+                                    state.ana_log(path, cdw10 & (1 << 8) != 0, offset, dwords * 4);
                                 send_data(&mut s, cid, &log, false)?;
                                 respond(&mut s, cid, 0, 0)?;
                             }
@@ -539,6 +663,7 @@ fn io_command(
         if status & 0x700 == 0x300 {
             state.refused.fetch_add(1, Ordering::SeqCst);
         }
+        *lock(&state.refused_on).entry((path, nsid)).or_default() += 1;
         respond(s, cid, 0, status)?;
         return Ok(true);
     }

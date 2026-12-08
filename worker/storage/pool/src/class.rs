@@ -76,6 +76,13 @@ impl<T> Queues<T> {
         self.of(class).push_front(item);
     }
 
+    /// Sends again what was answered with a refusal for its path's sake:
+    /// ahead of the rest of its class, and never ahead of the other class's
+    /// turn.
+    pub fn push_again(&mut self, class: Class, item: T) {
+        self.of(class).push_front(item);
+    }
+
     pub fn pop(&mut self) -> Option<(Class, T)> {
         let background_due = self.streak >= BACKGROUND_EVERY;
         if !self.background.is_empty() && (self.waited.is_empty() || background_due) {
@@ -174,5 +181,25 @@ mod tests {
         assert_eq!(queues.pop(), Some((Class::Background, 2)));
         assert_eq!(queues.pop(), Some((Class::Waited, 1)));
         assert!(queues.is_empty());
+    }
+
+    #[test]
+    fn background_work_sent_again_waits_for_its_turn_behind_waited_work() {
+        let mut queues = Queues::default();
+        for index in 0..4 {
+            queues.push_back(Class::Waited, ("waited", index));
+        }
+        for index in 0..4 {
+            queues.push_again(Class::Background, ("again", index));
+        }
+        let first: Vec<&str> = std::iter::from_fn(|| queues.pop())
+            .take(4)
+            .map(|(_, (what, _))| what)
+            .collect();
+        assert_eq!(first, ["waited"; 4]);
+        let mut queues = Queues::default();
+        queues.push_back(Class::Background, ("background", 0));
+        queues.push_again(Class::Background, ("again", 1));
+        assert_eq!(queues.pop().map(|(_, (what, _))| what), Some("again"));
     }
 }

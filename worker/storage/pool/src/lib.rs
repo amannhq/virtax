@@ -230,7 +230,7 @@ impl PoolVolume {
                 let mut reader = Reader::new(f.path, &namespace, f.identity.as_ref());
                 match reader.read(&mut f.controller, true, 0) {
                     Ok(access) => {
-                        f.access = access.unwrap_or(Access::Unattached);
+                        f.access = access.map_or(Access::Unattached, |read| read.access);
                         f.reader = Some(reader);
                     }
                     Err(fault) => {
@@ -247,10 +247,7 @@ impl PoolVolume {
                 states[f.path] = f.access;
             }
         }
-        let transition = match anatt {
-            0 => config.timeout,
-            secs => Duration::from_secs(u64::from(secs)),
-        };
+        let transition = Duration::from_secs(u64::from(anatt)).max(config.timeout);
         let paths = Paths::new(ana, transition, states.clone());
         let serving = |f: &Found| paths.serves(f.path);
         if let Some(from) = found

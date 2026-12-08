@@ -388,13 +388,15 @@ impl Sqe {
 
     /// The asymmetric namespace access log, `len` bytes of it, its groups
     /// alone (without their namespaces) when `groups_only`.
-    pub fn ana_log(len: usize, groups_only: bool) -> Self {
+    pub fn ana_log(len: usize, groups_only: bool, offset: u64) -> Self {
         let dwords = u32::try_from(len / 4).unwrap_or(u32::MAX).max(1) - 1;
         let rgo = if groups_only { LOG_ANA_GROUPS_ONLY } else { 0 };
         Self::new(Opcode::GetLogPage)
             .nsid(EVERY_NAMESPACE)
             .dword(10, LOG_ANA | rgo | ((dwords & 0xffff) << 16))
             .dword(11, dwords >> 16)
+            .dword(12, offset as u32)
+            .dword(13, (offset >> 32) as u32)
     }
 
     pub fn read(nsid: u32, lba: u64, blocks: u32) -> Self {
@@ -566,6 +568,12 @@ impl Status {
 
     /// The state a refusal for the asymmetric access of its path says that
     /// path is in, for the three path related codes that say so.
+    /// Whether the command was refused because its namespace is not there:
+    /// Invalid Namespace or Format, a generic status.
+    pub const fn is_invalid_namespace(self) -> bool {
+        self.kind() == 0 && self.code() == 0x0b
+    }
+
     pub const fn ana(self) -> Option<AnaState> {
         if !self.is_path_related() {
             return None;
@@ -723,7 +731,16 @@ impl AnaState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AnaLog {
     pub change: u64,
-    pub groups: Vec<(u32, AnaState)>,
+    pub groups: Vec<AnaGroup>,
+}
+
+/// One group of the asymmetric access log: its id, its own change count (0
+/// when the target keeps none) and its state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnaGroup {
+    pub id: u32,
+    pub change: u64,
+    pub state: AnaState,
 }
 
 impl AnaLog {
@@ -741,7 +758,11 @@ impl AnaLog {
         let groups = (0..Self::described(b))
             .map(|i| ANA_HEADER + i * ANA_DESCRIPTOR)
             .take_while(|at| at + ANA_DESCRIPTOR <= b.len())
-            .map(|at| (le32(b, at), AnaState::from_code(b[at + 16])))
+            .map(|at| AnaGroup {
+                id: le32(b, at),
+                change: le64(b, at + 8),
+                state: AnaState::from_code(b[at + 16]),
+            })
             .collect();
         Self {
             change: Self::change_of(b),
@@ -749,10 +770,8 @@ impl AnaLog {
         }
     }
 
-    pub fn state_of(&self, group: u32) -> Option<AnaState> {
-        self.groups
-            .iter()
-            .find_map(|&(g, state)| (g == group).then_some(state))
+    pub fn group(&self, id: u32) -> Option<AnaGroup> {
+        self.groups.iter().find(|g| g.id == id).copied()
     }
 }
 
@@ -1018,5 +1037,55 @@ mod tests {
         list[0..4].copy_from_slice(&1u32.to_le_bytes());
         list[4..8].copy_from_slice(&4u32.to_le_bytes());
         assert_eq!(namespace_list(&list), vec![1, 4]);
+    }
+
+    #[test]
+    fn the_asymmetric_access_log_is_asked_for_as_the_standard_lays_it_out() {
+        let header = Sqe::ana_log(16, true, 0);
+        let mut want = [0u8; SQE_LEN];
+        want[0] = 0x02;
+        want[1] = 0x40;
+        want[4..8].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        want[40..44].copy_from_slice(&[0x0c, 0x01, 0x03, 0x00]);
+        assert_eq!(header.0, want);
+        let later = Sqe::ana_log(8192, true, 0x1_0000_0010);
+        want[40..44].copy_from_slice(&[0x0c, 0x01, 0xff, 0x07]);
+        want[48..52].copy_from_slice(&[0x10, 0x00, 0x00, 0x00]);
+        want[52..56].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(later.0, want);
+    }
+
+    #[test]
+    fn a_log_with_two_groups_reads_as_the_standard_lays_it_out() {
+        let mut b = vec![0u8; 16 + 2 * 32];
+        b[0] = 5;
+        b[8] = 2;
+        b[16] = 1;
+        b[24] = 3;
+        b[32] = 0x01;
+        b[48] = 9;
+        b[64] = 0x0f;
+        let log = AnaLog::parse_groups(&b);
+        assert_eq!(log.change, 5);
+        assert_eq!(
+            log.groups,
+            vec![
+                AnaGroup {
+                    id: 1,
+                    change: 3,
+                    state: AnaState::Optimized
+                },
+                AnaGroup {
+                    id: 9,
+                    change: 0,
+                    state: AnaState::Change
+                },
+            ]
+        );
+        assert_eq!(log.group(9).map(|g| g.state), Some(AnaState::Change));
+        assert_eq!(AnaLog::parse_groups(&b[..16 + 32]).groups.len(), 1);
+        assert!(Status(0x0b | (1 << 14)).is_invalid_namespace());
+        assert_eq!(Status(0x0302).ana(), Some(AnaState::Inaccessible));
+        assert_eq!(Status(0x0300).ana(), None);
     }
 }

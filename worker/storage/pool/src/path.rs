@@ -16,9 +16,16 @@ pub enum Access {
     Unattached,
     /// The path tells the volume otherwise than the paths that serve it.
     Disagrees,
+    /// No controller could be set up or kept on the path.
+    Unreachable,
 }
 
 impl Access {
+    /// Whether a path in this state may serve: optimized or non-optimized.
+    pub const fn may_serve(self) -> bool {
+        self.rank().is_some()
+    }
+
     const fn rank(self) -> Option<u8> {
         match self {
             Self::Ana(AnaState::Optimized) => Some(0),
@@ -39,6 +46,7 @@ impl fmt::Display for Access {
             Self::Ana(AnaState::Change) => "changing",
             Self::Unattached => "without the volume attached",
             Self::Disagrees => "telling the volume otherwise than the paths that serve it",
+            Self::Unreachable => "unreachable",
         })
     }
 }
@@ -56,7 +64,7 @@ pub(crate) struct Paths {
     /// Whether the target reports asymmetric access; a target that does not
     /// serves from every path, always.
     pub ana: bool,
-    /// The target's transition time, at least as long as a command's timeout.
+    /// The target's transition time, never shorter than a command's timeout.
     pub transition: Duration,
     states: Mutex<Vec<Access>>,
     turned: Condvar,
@@ -66,7 +74,9 @@ pub(crate) struct Paths {
     /// The paths to read again at once, after a refusal for their sake.
     pub reread: Vec<AtomicBool>,
     unchecked: Vec<AtomicBool>,
-    unreached: Vec<AtomicBool>,
+    /// The paths whose namespace is to be looked for again, not only its
+    /// group's state, after a command found it missing there.
+    pub relook: Vec<AtomicBool>,
     changes: AtomicU64,
     tickets: AtomicU64,
     applied: Vec<AtomicU64>,
@@ -86,7 +96,7 @@ impl Paths {
             hosted: (0..n).map(|_| AtomicUsize::new(0)).collect(),
             reread: (0..n).map(|_| AtomicBool::new(false)).collect(),
             unchecked: (0..n).map(|_| AtomicBool::new(false)).collect(),
-            unreached: (0..n).map(|_| AtomicBool::new(false)).collect(),
+            relook: (0..n).map(|_| AtomicBool::new(false)).collect(),
             changes: AtomicU64::new(0),
             tickets: AtomicU64::new(0),
             applied: (0..n).map(|_| AtomicU64::new(0)).collect(),
@@ -237,16 +247,11 @@ impl Paths {
         }
     }
 
-    /// Whether the last controller set up on `path` came up.
-    pub fn reached(&self, path: usize, reached: bool) {
-        self.unreached[path].store(!reached, Ordering::SeqCst);
-    }
-
     /// The path an I/O controller that was on `from` goes to next: on a target
-    /// without asymmetric access the next path, as always; otherwise a serving
-    /// path, one whose last controller came up before one whose did not, then
-    /// the one with the fewest controllers, the nearest after `from` among
-    /// equals; none while no path serves.
+    /// without asymmetric access the next path, as always; otherwise the
+    /// serving path with the fewest controllers, the nearest after `from`
+    /// among equals; none while no path serves. A path no controller could be
+    /// set up on is unreachable, and serves no more until it is read again.
     pub fn next(&self, from: usize) -> Option<usize> {
         let n = self.len();
         if !self.ana {
@@ -255,12 +260,7 @@ impl Paths {
         (0..n)
             .map(|i| (from + i) % n)
             .filter(|&p| self.serves(p))
-            .min_by_key(|&p| {
-                (
-                    self.unreached[p].load(Ordering::SeqCst),
-                    self.hosted[p].load(Ordering::SeqCst),
-                )
-            })
+            .min_by_key(|&p| self.hosted[p].load(Ordering::SeqCst))
     }
 }
 
