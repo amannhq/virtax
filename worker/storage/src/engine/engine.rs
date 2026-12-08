@@ -1233,6 +1233,55 @@ impl Engine {
         Ok(())
     }
 
+    /// Freezes `volume`'s live layer, written or not, for as long as the
+    /// cluster's record has it among the volume's frozen layers, into the
+    /// layer that follows it there: a capture or a hibernation agreed while
+    /// this worker was behind or its program was down froze it in the record
+    /// and not here. Each layer frozen so is made whole in the pool, empty as
+    /// it may be, before the volume is let go; given up as it is, the record
+    /// would name a frozen layer that is nowhere whole, and the volume could
+    /// never be opened again. The record is asked again at every turn, since
+    /// a capture can be agreed while a freeze is under way (a machine whose
+    /// command ended is let go here before its stop is reported).
+    ///
+    /// What is left is the instant between the last answer and the give-up
+    /// itself, which nothing on this worker can close: a freeze agreed in it
+    /// leaves an empty frozen layer, with no place in the pool, that is not
+    /// whole. `virtax-control layers --not-whole` lists it, and `virtax-control
+    /// empty` records it whole once the volume's Dropped has cleared what
+    /// this worker held of it.
+    fn freeze_as_recorded(&self, volume: &VolumeName) -> Result<(), EngineError> {
+        loop {
+            let record = match self.shared.cluster.volume(volume) {
+                Ok((record, _)) => record,
+                Err(Asking::No(_)) => return Ok(()),
+                Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
+            };
+            let Some(live) = self.disk(volume).and_then(|disk| disk.chain().live.clone()) else {
+                return Ok(());
+            };
+            let Some(at) = record
+                .chain
+                .frozen
+                .iter()
+                .position(|frozen| *frozen == live.name)
+            else {
+                return Ok(());
+            };
+            let Some(next) = record
+                .chain
+                .frozen
+                .get(at + 1)
+                .or(record.chain.live.as_ref())
+                .cloned()
+            else {
+                return Ok(());
+            };
+            tracing::warn!(%volume, frozen = %live.name, live = %next, written = live.written(), "the cluster's record has frozen the volume's live layer and this worker had not: it is frozen here and made whole before the volume is let go");
+            self.freeze(volume, next)?;
+        }
+    }
+
     pub fn grow(&self, volume: &VolumeName, size: u64) -> Result<bool, EngineError> {
         let Some(disk) = self.disk(volume) else {
             return Ok(false);
@@ -1300,12 +1349,14 @@ impl Engine {
             tracing::warn!(%volume, "a volume let go for a switch is dropped: its live layer is given up as it is, never frozen, as another worker may write it now");
             return self.give_up_volume(volume);
         }
+        self.freeze_as_recorded(volume)?;
         if let Some(disk) = self.disk(volume)
             && let Some(live) = disk.chain().live.clone()
             && live.written()
         {
             self.freeze(volume, fresh_live(volume))?;
         }
+        self.freeze_as_recorded(volume)?;
         let slot = self
             .volumes
             .lock()

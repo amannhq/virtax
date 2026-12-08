@@ -21,6 +21,9 @@ struct State {
     segments: Vec<Segment>,
     told: Vec<(NodeName, Told)>,
     volume_asks: u64,
+    /// Records the cluster agrees, one each time a freeze is told: as a
+    /// capture agreed while a freeze is under way would.
+    agreed_at_freeze: std::collections::VecDeque<Volume>,
 }
 
 #[derive(Clone)]
@@ -47,6 +50,7 @@ impl Record {
                 segments,
                 told: Vec::new(),
                 volume_asks: 0,
+                agreed_at_freeze: std::collections::VecDeque::new(),
             })),
         }
     }
@@ -256,6 +260,11 @@ impl Cluster for View {
                     segment.usage = Use::Free;
                 }
             }
+        }
+        if matches!(told, Told::Frozen { .. })
+            && let Some(agreed) = state.agreed_at_freeze.pop_front()
+        {
+            state.volumes.insert(agreed.name.clone(), agreed);
         }
         state.told.push((self.node.clone(), told));
     }
@@ -4615,4 +4624,105 @@ fn a_reopened_layer_names_its_places_only_when_the_view_has_every_segment_its_ma
         }
         engine.stop();
     }
+}
+
+/// A capture agreed while the worker was behind froze, in the cluster's record,
+/// a live layer nothing was written to; the volume is then let go here before
+/// the worker froze it. The layer is frozen and made whole in the pool, empty
+/// as it is, before it is given up, so the volume opens again from the record,
+/// here or on another worker. Given up as it was, the record would name a
+/// frozen layer that is nowhere whole, and the volume could never be opened.
+#[test]
+fn a_live_layer_the_record_froze_is_made_whole_before_its_volume_is_let_go_written_or_not() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    first.warm(&VolumeName::from("v")).expect("warm");
+    place
+        .record
+        .put("v", size, &["v-0"], Some("v-1"), Some("worker-0"));
+    first
+        .drop_volume(&VolumeName::from("v"))
+        .expect("the volume is let go");
+    assert!(
+        place.record.whole(&AnyLayer::Disk(LayerName::from("v-0"))),
+        "the layer the record froze is told whole: {:?}",
+        place.record.told()
+    );
+    first.stop();
+    place
+        .record
+        .put("v", size, &["v-0"], Some("v-1"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other
+        .warm(&VolumeName::from("v"))
+        .expect("the volume opens again from the record");
+    let mut back = vec![1u8; 4096];
+    disk.read(0, &mut back).expect("a read");
+    assert!(
+        back.iter().all(|byte| *byte == 0),
+        "nothing was written to it"
+    );
+}
+
+/// A second capture agreed in the cluster's record while the first freeze of
+/// a drop is under way froze, in the record, the very live layer that freeze
+/// began: the drop asks the record again, freezes that layer too and makes it
+/// whole, so the volume opens again from the record.
+#[test]
+fn a_second_freeze_the_record_agrees_while_a_volume_is_let_go_is_followed() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let first = place.worker("worker-0");
+    first.warm(&VolumeName::from("v")).expect("warm");
+    place
+        .record
+        .put("v", size, &["v-0"], Some("v-1"), Some("worker-0"));
+    place
+        .record
+        .state
+        .lock()
+        .expect("record")
+        .agreed_at_freeze
+        .push_back(Volume {
+            name: VolumeName::from("v"),
+            size,
+            chain: Chain {
+                frozen: vec![LayerName::from("v-0"), LayerName::from("v-1")],
+                live: Some(LayerName::from("v-2")),
+            },
+            open: Some(NodeName::from("worker-0")),
+            left: None,
+        });
+    first
+        .drop_volume(&VolumeName::from("v"))
+        .expect("the volume is let go");
+    for layer in ["v-0", "v-1"] {
+        assert!(
+            place.record.whole(&AnyLayer::Disk(LayerName::from(layer))),
+            "{layer}, frozen in the record, is told whole: {:?}",
+            place.record.told()
+        );
+    }
+    first.stop();
+    place
+        .record
+        .put("v", size, &["v-0", "v-1"], Some("v-2"), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let disk = other
+        .warm(&VolumeName::from("v"))
+        .expect("the volume opens again from the record");
+    let mut back = vec![1u8; 4096];
+    disk.read(0, &mut back).expect("a read");
+    assert!(
+        back.iter().all(|byte| *byte == 0),
+        "nothing was written to it"
+    );
+    other.stop();
 }
