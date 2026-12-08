@@ -352,6 +352,11 @@ pub struct Local {
     /// The rules a test's cluster applies: the second unless it says.
     #[cfg(test)]
     rules: std::sync::atomic::AtomicU32,
+    /// Whether a test's cluster takes a machine's transition for one that
+    /// changes nothing and drops it, as a leader that does not look at
+    /// `arriving` does.
+    #[cfg(test)]
+    dropping_transitions: std::sync::atomic::AtomicBool,
 }
 
 impl Local {
@@ -379,6 +384,8 @@ impl Local {
             held: Mutex::default(),
             #[cfg(test)]
             rules: std::sync::atomic::AtomicU32::new(2),
+            #[cfg(test)]
+            dropping_transitions: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -386,6 +393,14 @@ impl Local {
     #[cfg(test)]
     pub fn set_rules(&self, rules: u32) {
         self.rules.store(rules, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Has the cluster drop every machine's transition registered from now
+    /// on, or take them again.
+    #[cfg(test)]
+    pub fn drop_transitions(&self, dropping: bool) {
+        self.dropping_transitions
+            .store(dropping, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Holds this worker up for `why`, or lets it follow again.
@@ -432,6 +447,8 @@ impl Local {
             registered: Mutex::default(),
             held: Mutex::default(),
             rules: std::sync::atomic::AtomicU32::new(2),
+            #[cfg(test)]
+            dropping_transitions: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -521,6 +538,15 @@ impl Cluster for Local {
                 .lock()
                 .expect("the reasons are not poisoned")
                 .push((machine.clone(), why.clone()));
+        }
+        #[cfg(test)]
+        if matches!(change, Change::Transition { .. })
+            && self
+                .dropping_transitions
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tracing::info!(?change, "dropped as a change of nothing");
+            return;
         }
         match self.change(|state| state.apply(&change)) {
             Ok(Ok(())) => tracing::info!(?change, "registered"),

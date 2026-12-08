@@ -283,6 +283,41 @@ fn a_copy_the_door_let_through_is_refused_under_the_fourth_rules_when_a_switch_l
 }
 
 #[test]
+fn under_the_fourth_rules_a_switched_machine_is_copied_and_captured_once_the_worker_it_moved_to_says_it_runs()
+ {
+    let mut state = at(4, &moving());
+    done(apply(&mut state, switch()));
+    let before = state.clone();
+    not_let_go_by(&refused(apply(&mut state, copy("d1"))), "w1");
+    let captured = capture(&state, "m1", "p1");
+    not_let_go_by(&refused(apply(&mut state, captured.clone())), "w1");
+    assert!(
+        state == before,
+        "refused at the change while it is arriving"
+    );
+    let runs = by(
+        "w2",
+        1,
+        Reported::Transition(proto::Transition {
+            machine: String::from("m1"),
+            to: Phase::Running as i32,
+            on: String::from("w2"),
+        }),
+    );
+    assert!(
+        crate::proposer::changes_nothing(&state, &runs).is_none(),
+        "the leader proposes the phase the machine has while it is arriving"
+    );
+    done(apply(&mut state, runs));
+    assert_eq!(state.machines[0].arriving, None);
+    assert_eq!(copy_refused(&state, "d1"), None);
+    assert_eq!(capture_refused(&state, "m1"), None);
+    done(apply(&mut state, copy("d1")));
+    let captured = capture(&state, "m1", "p1");
+    done(apply(&mut state, captured));
+}
+
+#[test]
 fn a_capture_the_door_let_through_is_refused_under_the_fourth_rules_when_a_switch_lands_first() {
     let mut state = moving();
     assert_eq!(

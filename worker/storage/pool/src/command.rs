@@ -121,17 +121,20 @@ pub(crate) struct Session {
     pub controller: usize,
     pub cntlid: u16,
     pub path: SocketAddr,
+    /// The index of `path` among the target's paths.
+    pub at: usize,
     alive: AtomicBool,
     dirty: AtomicBool,
 }
 
 impl Session {
-    pub fn new(id: u64, controller: usize, cntlid: u16, path: SocketAddr) -> Arc<Self> {
+    pub fn new(id: u64, controller: usize, cntlid: u16, path: SocketAddr, at: usize) -> Arc<Self> {
         Arc::new(Self {
             id,
             controller,
             cntlid,
             path,
+            at,
             alive: AtomicBool::new(true),
             dirty: AtomicBool::new(false),
         })
@@ -218,6 +221,8 @@ pub(crate) struct Command {
     pub work: Work,
     pub attempts: u32,
     pub class: crate::class::Class,
+    /// When it was first refused for its path's sake.
+    pub first_refused: Option<std::time::Instant>,
 }
 
 impl Command {

@@ -179,6 +179,9 @@ impl Link {
             Fault::Closing => {
                 tracing::debug!(lane = self.lane, "pool connection closed");
             }
+            Fault::NotServed(_) => {
+                tracing::debug!(lane = self.lane, path = %self.session.path, outstanding = held.len(), "pool connection closed, its path no longer serves the volume");
+            }
             ref other => tracing::warn!(
                 lane = self.lane,
                 path = %self.session.path,

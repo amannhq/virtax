@@ -80,11 +80,14 @@ async fn a_machine_said_not_to_run_here_and_brought_back_is_never_started_here()
 /// A hibernation asked of a machine on its way to this worker waits until it
 /// runs here or is brought back: the worker does not hibernate its copy
 /// meanwhile, and says why; once the machine is no longer arriving, it does.
+/// The cluster here drops the running phase this worker says, so that the
+/// machine stays arriving for as long as the test needs.
 #[tokio::test]
 async fn a_hibernation_of_a_machine_arriving_here_waits_until_it_is_no_longer_arriving() {
     let bench = Bench::new().await;
     bench.create("runs-sleeps", "10.64.0.3").await;
     want(&bench.local, phase_of("runs-sleeps", Phase::Running)).await;
+    bench.local.drop_transitions(true);
     bench
         .local
         .change(|state| {
@@ -129,6 +132,7 @@ async fn a_hibernation_of_a_machine_arriving_here_waits_until_it_is_no_longer_ar
                 .arriving = None;
         })
         .unwrap();
+    bench.local.drop_transitions(false);
     want(&bench.local, phase_of("runs-sleeps", Phase::Hibernated)).await;
     bench.end().await;
 }

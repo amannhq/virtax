@@ -22,6 +22,7 @@ use crate::state::{Boot, Net, Shape, Source, Step, Stretch, Wanted};
 
 mod ahead;
 mod alter;
+mod arrived;
 mod back;
 
 /// A worker's peers as the tests serve them: what `Peers` answers, and a
