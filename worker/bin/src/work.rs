@@ -847,6 +847,10 @@ pub struct Worker<C, P> {
     /// Machines running here whose view has a volume of theirs not open here,
     /// and how often their phase was reported again for it.
     healing: BTreeMap<MachineId, Healing>,
+    /// Machines that moved here and run, or are held paused, here while the
+    /// view still has them arriving, and how often their phase was told for
+    /// it.
+    arrived: BTreeMap<MachineId, Healing>,
     /// Why this worker is held up, as its last pass found it, and the
     /// machines it told that they wait for it.
     held: Option<(String, BTreeSet<MachineId>)>,
@@ -1696,6 +1700,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             send_again: BTreeMap::new(),
             gone_copies: BTreeMap::new(),
             healing: BTreeMap::new(),
+            arrived: BTreeMap::new(),
             held: None,
             #[cfg(test)]
             passes: Arc::default(),
@@ -2655,6 +2660,55 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .retain(|id, healing| seen.contains(id) || healing.tries >= HEALING_TRIES);
     }
 
+    /// Has the phase of each machine that runs or is paused here, with
+    /// nothing working on it and nothing moving it, told when the view still
+    /// has it arriving from the worker it moved from: a switch leaves it so,
+    /// and the worker it moved to says that it runs it, or holds it paused,
+    /// whatever phase the cluster already has it in, also when this worker
+    /// started again before saying so. Never for a machine this worker keeps
+    /// as on its way here and never run here (its `arriving` record): what a
+    /// vmm holds of it is not the machine, and the worker it left holds it
+    /// still. Only the phase the view has, which ends its arriving and
+    /// changes nothing else. Every [`HEALING_EVERY`] at most, for as long as
+    /// the view has it arriving.
+    fn tell_arrived(&mut self, state: &State, node: &NodeName) {
+        let kept_arriving = lock(&self.shared.arriving).clone();
+        let mut seen = BTreeSet::new();
+        for (id, slot) in &self.slots {
+            let Some(phase) = slot.seen.as_ref().map(|seen| seen.phase) else {
+                continue;
+            };
+            let Some(from) = state
+                .machines
+                .get(id)
+                .filter(|machine| {
+                    slot.busy.is_none()
+                        && matches!(phase, Phase::Running | Phase::Paused)
+                        && !kept_arriving.contains(id)
+                        && machine.on.as_ref() == Some(node)
+                        && machine.moving.is_none()
+                        && machine.phase == phase
+                })
+                .and_then(|machine| machine.arriving.clone())
+            else {
+                continue;
+            };
+            seen.insert(id.clone());
+            let told = self.arrived.entry(id.clone()).or_insert(Healing {
+                tries: 0,
+                next: Instant::now(),
+            });
+            if Instant::now() < told.next {
+                continue;
+            }
+            told.tries = told.tries.saturating_add(1);
+            told.next = Instant::now() + HEALING_EVERY;
+            tracing::info!(%id, %from, ?phase, try_ = told.tries, "a machine that moved here is here as the cluster has it, which still has it on its way from the worker it left: its phase is told");
+            self.shared.report(id, phase);
+        }
+        self.arrived.retain(|id, _| seen.contains(id));
+    }
+
     /// Hands `job` for `id` to a task of the machine's own, with the vmm it
     /// has. The work is woken when the task ends, so that what follows from
     /// it, and what was wanted of the machine meanwhile, is done then; a
@@ -2783,6 +2837,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
         lock(&self.shared.arrivals).retain(|_, arrival| arrival.ran.elapsed() < ARRIVALS);
         let here: BTreeSet<MachineId> = state.here(&node).map(|(id, _)| id.clone()).collect();
         self.heal_open(&state, &node);
+        self.tell_arrived(&state, &node);
         self.shared
             .parts
             .cluster

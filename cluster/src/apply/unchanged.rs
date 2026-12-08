@@ -44,6 +44,9 @@ fn transition(state: &proto::State, transition: &proto::Transition) -> Option<An
     if machine.phase != transition.to || machine.wanted != transition.to {
         return None;
     }
+    if machine.arriving.is_some() {
+        return None;
+    }
     let on = machine.on.as_ref()?;
     if !transition.on.is_empty() && transition.on != *on {
         return None;
