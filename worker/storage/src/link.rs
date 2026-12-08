@@ -57,8 +57,14 @@ impl Said {
     /// (a point kept, a layer whole) is told again on every link until the
     /// layer is forgotten here: a worker that heard it may have stopped
     /// before the cluster agreed it, and a layer whose whole is never agreed
-    /// keeps its places held for good. The worker reports only what the
-    /// cluster does not show already.
+    /// keeps its places held for good. The places a layer of memory or a
+    /// point's state gives back as its writing ends are kept the same way,
+    /// heard or not, and told before its whole (or kept), so that the whole
+    /// never seals them: a finished layer is granted nothing again, so a
+    /// give-back told again frees only what is still held for it. A disk's
+    /// live layer is granted places again, so of its give-backs only the
+    /// unheard are kept. The worker reports only what the cluster does not
+    /// show already.
     fn remember(&mut self, told: &Told, heard: bool) {
         match told {
             Told::Warm { volume, live, held } => {
@@ -121,7 +127,10 @@ impl Said {
             Told::Here(layer) => {
                 self.here.insert(layer.clone());
             }
-            Told::GivenBack { .. } if heard => {}
+            Told::GivenBack {
+                layer: AnyLayer::Disk(_),
+                ..
+            } if heard => {}
             Told::GivenBack { layer, segments } => {
                 self.given_back
                     .entry(layer.clone())
@@ -184,12 +193,12 @@ impl Said {
         served
             .chain(frozen)
             .chain(pushed)
+            .chain(given_back)
             .chain(whole)
             .chain(here)
             .chain(saving)
             .chain(kept)
             .chain(fetched)
-            .chain(given_back)
             .chain(released)
             .map(|told| wire::told(&told))
             .chain(failed)
@@ -389,7 +398,9 @@ impl Link {
             if let crate::engine::LocalLayer::Memory(memory) = layer {
                 state.said.here.remove(memory);
             }
-            state.said.whole.remove(&AnyLayer::from(layer.clone()));
+            let layer = AnyLayer::from(layer.clone());
+            state.said.whole.remove(&layer);
+            state.said.given_back.remove(&layer);
         }
     }
 

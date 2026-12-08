@@ -93,6 +93,14 @@ pub trait Cluster: Send + Sync + 'static {
         self.state()
     }
 
+    /// Waits until this worker's view has applied a report of this program
+    /// of its own: everything the cluster agreed before this program started,
+    /// a grant an earlier run of it made included, is in the view from then
+    /// on. Once that is so, at once.
+    fn caught_up(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
     /// The incarnation and sequence of this worker's last report the cluster
     /// has agreed; nothing before it has agreed one.
     fn agreed_reports(&self) -> (u64, u64) {

@@ -1240,6 +1240,22 @@ async fn answer_once_known<C: Cluster>(
     asked: wire::Asked,
     sending: mpsc::Sender<wire::TalkRequest>,
 ) {
+    // The places of a layer of memory or of a point's state are answered
+    // from a view that has applied a report of this program: a grant an
+    // earlier run of this worker made, which the storage server never had,
+    // is then among them, so a save that ends gives it back.
+    if matches!(
+        asked.ask,
+        Some(wire::asked::Ask::Layer(_) | wire::asked::Ask::State(_))
+    ) && tokio::time::timeout(KNOWING, cluster.caught_up())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            question = asked.question,
+            "waited {KNOWING:?} for this worker's view to apply a report of its own; the layer is answered as the view has it"
+        );
+    }
     let mut changes = cluster.changes();
     let known = tokio::time::timeout(KNOWING, async {
         loop {

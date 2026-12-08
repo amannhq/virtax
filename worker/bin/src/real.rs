@@ -106,6 +106,8 @@ impl Fitted {
 pub struct Real {
     proof: virtax_cluster::proof::NodeProof,
     node: NodeName,
+    /// This program's incarnation, which stamps each of its reports.
+    incarnation: u64,
     cluster: Arc<virtax_cluster::Cluster>,
     stretches: Vec<Stretch>,
     fitted: Fitted,
@@ -321,9 +323,15 @@ impl Real {
         let held_back = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let switching = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let proposing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let incarnation = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+            });
         tokio::spawn(report_in_order(
             Arc::clone(&cluster),
             name.clone(),
+            incarnation,
             changed.clone(),
             queued,
             Arc::clone(&held_back),
@@ -332,6 +340,7 @@ impl Real {
         ));
         let real = Arc::new(Self {
             node: name,
+            incarnation,
             cluster,
             stretches,
             fitted,
@@ -921,20 +930,17 @@ fn each_outcome(
         .collect()
 }
 
+#[expect(clippy::too_many_arguments, reason = "the parts one queue of reports is proposed with")]
 async fn report_in_order(
     cluster: Arc<virtax_cluster::Cluster>,
     by: NodeName,
+    incarnation: u64,
     changed: watch::Sender<u64>,
     mut queued: tokio::sync::mpsc::UnboundedReceiver<Queue>,
     held_back: Arc<std::sync::atomic::AtomicBool>,
     switching: Arc<std::sync::atomic::AtomicBool>,
     proposing: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let incarnation = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-        });
     let mut sequence: u64 = 0;
     let repository = Arc::clone(cluster.repository());
     let proposer = Arc::clone(cluster.proposer());
@@ -1806,6 +1812,13 @@ impl Cluster for Real {
     fn agreed(&self) -> Arc<State> {
         let (_, agreed) = self.cluster.repository().agreed();
         self.view_of(&self.agreed_views, agreed)
+    }
+
+    async fn caught_up(&self) {
+        let mut changes = self.changed.subscribe();
+        while self.agreed_reports().0 < self.incarnation && self.held().is_none() {
+            let _ = tokio::time::timeout(Duration::from_millis(100), changes.changed()).await;
+        }
     }
 
     fn agreed_reports(&self) -> (u64, u64) {

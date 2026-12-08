@@ -267,3 +267,79 @@ fn a_disk_layer_whole_a_worker_heard_is_told_on_every_link_until_it_is_forgotten
         "a layer forgotten here is not told whole"
     );
 }
+
+/// The kinds of what a worker opening the link hears, whole and kept too.
+fn order_on_open(link: &Link) -> Vec<&'static str> {
+    let (out, mut heard) = unbounded_channel();
+    link.open(out);
+    let mut kinds = Vec::new();
+    while let Ok(Ok(answer)) = heard.try_recv() {
+        if let Some(crate::talk_answer::Said::Told(crate::Told { told: Some(told) })) = answer.said
+        {
+            kinds.push(match told {
+                crate::told::Told::GivenBack(_) => "given back",
+                crate::told::Told::Whole(_) => "whole",
+                crate::told::Told::Kept(_) => "kept",
+                _ => "other",
+            });
+        }
+    }
+    kinds
+}
+
+/// A save that ends while no worker listens gives back what it never wrote
+/// and is whole (or its point kept): the next worker hears the give-back
+/// first, so the whole, which seals every place held for the layer, never
+/// seals those.
+#[test]
+fn a_finished_layers_give_back_is_told_before_its_whole_to_the_next_worker() {
+    let link = Link::new();
+    let memory = virtax_host_module::MemoryLayerName::try_from("m-saved").expect("a name");
+    let point = crate::engine::PointId::from("pnt_kept");
+    link.tell(Told::GivenBack {
+        layer: crate::engine::AnyLayer::Memory(memory.clone()),
+        segments: vec![(crate::engine::PoolName::from("pool-a"), 0)],
+    });
+    link.tell(Told::Whole(crate::engine::AnyLayer::Memory(memory)));
+    link.tell(Told::GivenBack {
+        layer: crate::engine::AnyLayer::State(point.clone()),
+        segments: vec![(crate::engine::PoolName::from("pool-a"), 1 << 26)],
+    });
+    link.tell(Told::Kept(point));
+    assert_eq!(
+        order_on_open(&link),
+        vec!["given back", "given back", "whole", "kept"]
+    );
+}
+
+/// A worker that heard a finished layer's give-back may have stopped before
+/// the cluster agreed it: it is told again, before the whole, to every
+/// worker that opens the link, until the layer is forgotten here. A disk's
+/// give-back heard is not.
+#[test]
+fn a_finished_layers_give_back_heard_is_told_again_until_the_layer_is_forgotten() {
+    let link = Link::new();
+    let (out, _listening) = unbounded_channel();
+    link.open(out);
+    let memory = virtax_host_module::MemoryLayerName::try_from("m-heard").expect("a name");
+    link.tell(Told::GivenBack {
+        layer: crate::engine::AnyLayer::Memory(memory.clone()),
+        segments: vec![(crate::engine::PoolName::from("pool-a"), 0)],
+    });
+    link.tell(Told::Whole(crate::engine::AnyLayer::Memory(memory.clone())));
+    link.tell(Told::GivenBack {
+        layer: crate::engine::AnyLayer::Disk(LayerName::from("live.1")),
+        segments: vec![(crate::engine::PoolName::from("pool-a"), 1 << 26)],
+    });
+    assert_eq!(order_on_open(&link), vec!["given back", "whole"]);
+    assert_eq!(
+        order_on_open(&link),
+        vec!["given back", "whole"],
+        "again on the next link"
+    );
+    link.forgot(&[crate::engine::LocalLayer::Memory(memory)]);
+    assert!(
+        order_on_open(&link).is_empty(),
+        "nothing once the layer is forgotten here"
+    );
+}
