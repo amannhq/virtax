@@ -53,15 +53,15 @@ fi
 [ -x "$poolread" ] || { say "REFUSED: no virtax-poolread at $poolread"; exit 2; }
 say "virtax-poolread $(sha256sum "$poolread" | cut -c1-16); kept on $control in $kept"
 
-# The machines' vmms on READER, by their process name (/proc/PID/comm), not by a pattern over command lines, as
-# root, so that a /proc mounted with hidepid hides none of them; not counted at all when /proc/1/comm cannot be read.
-vmms=$(on "$reader" "sudo -n bash -c 'root=${PROC_ROOT:-/proc}; [ -r \$root/1/comm ] || exit 3; n=0; for f in \$root/[0-9]*/comm; do [ \"\$(cat \$f 2>/dev/null)\" = virtax-vmm ] && n=\$((n + 1)); done; echo \$n'" || true)
+# The vmms on READER that hold a machine (vmms-holding: a spare vmm, with no machine, is not counted), as root;
+# not counted at all when /proc, or a vmm's descriptors, cannot be read.
+vmms=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$reader" "sudo -n bash -s -- '${PROC_ROOT:-/proc}'" <"$here/vmms-holding" || true)
 if ! [[ "$vmms" =~ ^[0-9]+$ ]]; then
-    say "REFUSED: the virtax-vmm processes on $reader could not be counted as root (sudo -n, and /proc/1/comm readable)"
+    say "REFUSED: the vmms on $reader that hold a machine could not be counted as root (sudo -n, and /proc/1/comm and each vmm's descriptors readable)"
     exit 2
 fi
 if [ "$vmms" != 0 ] && [ "${COMPARE_BESIDE_MACHINES:-}" != 1 ]; then
-    say "REFUSED: $reader runs $vmms virtax-vmm processes: read from a worker that runs no machine, or set COMPARE_BESIDE_MACHINES=1"
+    say "REFUSED: $reader runs $vmms vmms that hold a machine: read from a worker that runs no machine, or set COMPARE_BESIDE_MACHINES=1"
     exit 2
 fi
 
@@ -76,7 +76,8 @@ if [ -z "${size:-}" ] || [ -z "${free:-}" ] || [ "$free" -lt "$need" ]; then
 fi
 
 cleanup() {
-    on "$control" "rm -f '$kept/before.sqlite' '$kept/after.sqlite' '$kept/compare.py'" || say "the copies of the state could not be removed from $control: remove $kept/*.sqlite there"
+    on "$control" "cd '$kept' 2>/dev/null || exit 0; rm -f before.sqlite before.sqlite-shm before.sqlite-wal before.sqlite-journal after.sqlite after.sqlite-shm after.sqlite-wal after.sqlite-journal compare.py" ||
+        say "the copies of the state could not be removed from $control: remove $kept/*.sqlite* there"
     on "$reader" "if cd '$away' 2>/dev/null; then for f in reader.pid watch.pid; do [ -f \$f ] || continue; p=\$(cat \$f); case \$(cat /proc/\$p/comm 2>/dev/null) in virtax-poolread | bash) kill -TERM \$p 2>/dev/null ;; esac; done; cd /; fi; rm -rf '$away'" ||
         say "the reader could not be stopped and removed on $reader: look for $away there"
 }

@@ -3,15 +3,16 @@
 # reader's /proc and virtax-poolread, so that nothing reaches a cluster: a run compares the two copies of the state
 # with the headers read and keeps headers.tsv and compared.jsonl; a run whose storage server says a pool connection
 # was lost while the reader reads stops it and compares nothing; a run interrupted while the reader reads stops the
-# reader; and it refuses to read from a worker that runs a vmm or whose processes it cannot read, with too little
-# room on the control host (the state's write-ahead log counted), or with no POOLREAD outside a checkout. Whatever happens, no copy of the state and nothing of the reader is left.
+# reader; and it refuses to read from a worker that runs a vmm holding a machine (a spare vmm, with no machine, is
+# not counted) or whose processes it cannot read, with too little
+# room on the control host (the state's write-ahead log counted), or with no POOLREAD outside a checkout. Whatever happens, no copy of the state (sqlite's side files included) and nothing of the reader is left.
 #
 # usage: compare-on-test     prints one line per case, then PASS or FAIL
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/bin" "$work/control" "$work/run/worker" "$work/keep" "$work/proc/1" "$work/proc/2"
+mkdir -p "$work/bin" "$work/control" "$work/run/worker" "$work/keep" "$work/proc/1" "$work/proc/2/fd"
 echo bash >"$work/proc/1/comm"
 echo sshd >"$work/proc/2/comm"
 failed=0
@@ -100,7 +101,7 @@ case_ "a place held and never written is told as a leak" $?
 kept=$(ls -d "$work/keep"/*/ | head -1)
 [ -f "$kept/headers.tsv" ] && [ -f "$kept/compared.jsonl" ]
 case_ "headers.tsv and compared.jsonl are kept" $?
-! ls "$kept"/*.sqlite >/dev/null 2>&1
+! ls "$kept"/*.sqlite* >/dev/null 2>&1
 case_ "no copy of the state is left" $?
 [ "$(ls -d /tmp/lost-grants-* 2>/dev/null | sort)" = "$left_before" ]
 case_ "nothing of the reader is left" $?
@@ -138,12 +139,25 @@ case_ "and leaves nothing of it, nor a copy of the state" $?
 
 rm -rf "${work:?}/keep"/*
 echo virtax-vmm >"$work/proc/2/comm"
+ln -s /dev/null "$work/proc/2/fd/0"
+ln -s "anon_inode:[eventpoll]" "$work/proc/2/fd/3"
+run
+case_ "a spare vmm, with no machine open, is not counted" $?
+rm -rf "${work:?}/keep"/*
+ln -s "anon_inode:kvm-vm" "$work/proc/2/fd/9"
 run
 code=$?
-[ "$code" = 2 ] && grep -q "runs 1 virtax-vmm" "$work/err" && [ -z "$(ls "$work/keep" 2>/dev/null)" ]
-case_ "it refuses a worker that runs a vmm, before anything is copied" $?
+[ "$code" = 2 ] && grep -q "runs 1 vmms that hold a machine" "$work/err" && [ -z "$(ls "$work/keep" 2>/dev/null)" ]
+case_ "it refuses a worker that runs a vmm holding a machine, before anything is copied" $?
 COMPARE_BESIDE_MACHINES=1 run
 case_ "unless asked to read beside machines" $?
+rm -rf "${work:?}/keep"/*
+chmod 000 "$work/proc/2/fd"
+run
+code=$?
+chmod 755 "$work/proc/2/fd"
+[ "$code" = 2 ] && grep -q "could not be counted" "$work/err" && [ -z "$(ls "$work/keep" 2>/dev/null)" ]
+case_ "it refuses when a vmm's descriptors cannot be read" $?
 echo sshd >"$work/proc/2/comm"
 
 rm -rf "${work:?}/keep"/*
@@ -185,7 +199,19 @@ code=$?
 case_ "a command of its own that fails with 2 ends it with 1, never 2 or 3 (status $code)" $?
 
 cp "$here/compare-on" "$work/compare-on"
-cp "$here/compare.py" "$work/compare.py"
+cp "$here/vmms-holding" "$work/vmms-holding"
+cat >"$work/compare.py" <<'SIDES'
+for side in ("before.sqlite-wal", "before.sqlite-shm", "after.sqlite-wal", "after.sqlite-shm", "after.sqlite-journal"):
+    open(side, "w").write("left")
+print('{"applied": 7}')
+print('{"FLAGGED": 0, "headers": 2}')
+SIDES
+rm -rf "${work:?}/keep"/*
+COMPARE_ON="$work/compare-on" run
+kept=$(ls -d "$work/keep"/*/ | head -1)
+[ -f "$kept/compared.jsonl" ] && ! ls "$kept"/*.sqlite* >/dev/null 2>&1
+case_ "sqlite's side files of the copies are removed with them" $?
+
 POOLREAD_TRY="" COMPARE_ON="$work/compare-on" run
 code=$?
 [ "$code" = 2 ] && grep -q "POOLREAD names no virtax-poolread" "$work/err"
