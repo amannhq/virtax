@@ -1233,6 +1233,46 @@ impl Engine {
         Ok(())
     }
 
+    /// Freezes `volume`'s live layer, written or not, for as long as the
+    /// cluster's record has it among the volume's frozen layers, into the
+    /// layer that follows it there: a capture or a hibernation agreed while
+    /// this worker was behind or its program was down froze it in the record
+    /// and not here. Each layer frozen so is made whole in the pool, empty as
+    /// it may be, before the volume is let go; given up as it is, the record
+    /// would name a frozen layer that is nowhere whole, and the volume could
+    /// never be opened again.
+    fn freeze_as_recorded(&self, volume: &VolumeName) -> Result<(), EngineError> {
+        let record = match self.shared.cluster.volume(volume) {
+            Ok((record, _)) => record,
+            Err(Asking::No(_)) => return Ok(()),
+            Err(Asking::Unanswered(why)) => return Err(EngineError::Unanswered(why)),
+        };
+        loop {
+            let Some(live) = self.disk(volume).and_then(|disk| disk.chain().live.clone()) else {
+                return Ok(());
+            };
+            let Some(at) = record
+                .chain
+                .frozen
+                .iter()
+                .position(|frozen| *frozen == live.name)
+            else {
+                return Ok(());
+            };
+            let Some(next) = record
+                .chain
+                .frozen
+                .get(at + 1)
+                .or(record.chain.live.as_ref())
+                .cloned()
+            else {
+                return Ok(());
+            };
+            tracing::warn!(%volume, frozen = %live.name, live = %next, written = live.written(), "the cluster's record has frozen the volume's live layer and this worker had not: it is frozen here and made whole before the volume is let go");
+            self.freeze(volume, next)?;
+        }
+    }
+
     pub fn grow(&self, volume: &VolumeName, size: u64) -> Result<bool, EngineError> {
         let Some(disk) = self.disk(volume) else {
             return Ok(false);
@@ -1300,6 +1340,7 @@ impl Engine {
             tracing::warn!(%volume, "a volume let go for a switch is dropped: its live layer is given up as it is, never frozen, as another worker may write it now");
             return self.give_up_volume(volume);
         }
+        self.freeze_as_recorded(volume)?;
         if let Some(disk) = self.disk(volume)
             && let Some(live) = disk.chain().live.clone()
             && live.written()
