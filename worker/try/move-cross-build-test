@@ -11,7 +11,8 @@
 # file is gone; the pool comparison runs last, after the gate's cleanup, on a worker that serves no machine (none placed
 # on it, beside machines counted, and no vmm running), is skipped and said when both serve one, carries the worker and
 # POOLREAD to its command, fails on a "flag" line, says "suspect" and "leak" lines, ends the run REFUSED when its
-# command refuses before reading (exit 2), and fails a comparer that did not run; and an XBUILD_COMPARE without
+# command refuses before reading (exit 2) or is stopped by a lost pool connection (exit 3), and fails a comparer that
+# did not run; and an XBUILD_COMPARE without
 # POOLREAD or the workers' host ids is refused before anything is made.
 #
 # usage: move-cross-build-test [GATE]     prints one line per case, then PASS or FAIL
@@ -271,8 +272,8 @@ XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"flag\": \"log segment 9 p
 check "a flag line fails, and is named" 'grep -q "1 flagged" "$state/failures" && grep -q "log segment 9 past" "$state/failures"'
 fresh
 serving "" "" 0 0
-XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"FLAGGED\": 0, \"headers\": 40}'; exit 3" compare_pool
-check "a comparer that exits non-zero did not run, and fails" 'grep -q "on w0 did not run (exit 3" "$state/failures"'
+XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"FLAGGED\": 0, \"headers\": 40}'; exit 4" compare_pool
+check "a comparer that exits non-zero did not run, and fails" 'grep -q "on w0 did not run (exit 4" "$state/failures"'
 fresh
 serving "" "" 0 0
 XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}'" compare_pool
@@ -283,6 +284,11 @@ serving "" "" 0 0
 XBUILD_COMPARE="echo 'REFUSED: worker-1 runs 2 virtax-vmm processes' >&2; exit 2" compare_pool
 check "a comparer that refuses before reading (exit 2) fails nothing, and its reason is kept for REFUSED" \
     '[ ! -s "$state/failures" ] && grep -q "runs 2 virtax-vmm processes" "$state/compare-refused" && grep -q "refused before reading" "$state/compared"'
+fresh
+serving "" "" 0 0
+XBUILD_COMPARE="echo 'the storage server of w0 says a pool connection failed while the reader read; it is stopped' >&2; exit 3" compare_pool
+check "a comparer stopped while reading (exit 3) fails nothing, and is kept apart from a refusal" \
+    '[ ! -s "$state/failures" ] && [ ! -e "$state/compare-refused" ] && grep -q "a pool connection failed" "$state/compare-stopped" && grep -q "stopped while reading, a lost pool connection" "$state/compared"'
 fresh
 serving "" "" 0 0
 XBUILD_COMPARE="printf '%s\n' '{\"applied\": 812}' '{\"leak\": \"held, no header\", \"at\": 1}' '{\"leak\": \"held, no header\", \"at\": 2}' '{\"leak\": \"sealed, another layer header\", \"at\": 3}' '{\"leak\": \"held, no header\", \"at\": 4}' '{\"FLAGGED\": 0, \"headers\": 40}'" compare_pool
@@ -302,10 +308,11 @@ print(text[text.index("# Last, with nothing of the gate's left"):])
 PY
 ending() { # ending REFUSED_REASON|"" FAILURE|"": the gate's ending, with compare_pool standing in
     (
-        rm -f "$state/compare-refused" "$state/failures" "$state/compared" "$state/beside-skips" "$state/not-exercised"
-        refused_with=$1 failed_with=$2
+        rm -f "$state/compare-refused" "$state/compare-stopped" "$state/failures" "$state/compared" "$state/beside-skips" "$state/not-exercised"
+        refused_with=$1 failed_with=$2 stopped_with=${3:-}
         compare_pool() {
             [ -z "$refused_with" ] || echo "$refused_with" >>"$state/compare-refused"
+            [ -z "$stopped_with" ] || echo "$stopped_with" >>"$state/compare-stopped"
             [ -z "$failed_with" ] || echo "$failed_with" >>"$state/failures"
             return 0
         }
@@ -317,6 +324,10 @@ out=$(ending "the pool's comparison on w1: too little room on ctl-0" "")
 code=$?
 check "a comparison refused before reading ends the gate REFUSED (exit 2), naming it" \
     '[ "$code" = 2 ] && [[ "$out" == *"REFUSED: all else passed, but"*"the pool'"'"'s comparison was refused before it read anything: the pool'"'"'s comparison on w1: too little room on ctl-0"* ]]'
+out=$(ending "" "" "on w1")
+code=$?
+check "a comparison stopped while reading ends the gate REFUSED (exit 2) in its own words, not FAIL" \
+    '[ "$code" = 2 ] && [[ "$out" == *"REFUSED: all else passed, but"*"the pool'"'"'s comparison stopped while reading: the storage server reported a lost pool connection: look at the pool before the roll goes on (on w1)"* ]] && [[ "$out" != *FAIL* ]]'
 out=$(ending "" "the pool's places differ from control's record: 1 flagged")
 code=$?
 check "a comparison that flagged ends the gate FAIL (exit 1)" '[ "$code" = 1 ] && [[ "$out" == FAIL* ]]'
