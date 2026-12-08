@@ -57,6 +57,10 @@ pub struct Refused {
 /// A held live layer and its places that hold no header of it.
 type HeldStrays = (LayerName, Vec<(PoolName, u64)>);
 
+/// A volume as the worker answered for it: its record and the segments the
+/// cluster has for it.
+type Answered = (super::cluster::Volume, Vec<Segment>);
+
 pub struct Engine {
     pub(super) shared: Arc<Shared>,
     volumes: Arc<Mutex<HashMap<VolumeName, Slot>>>,
@@ -69,6 +73,10 @@ pub struct Engine {
     /// still write them until then.
     held_strays: Mutex<HashMap<VolumeName, HeldStrays>>,
     forgetting: RwLock<()>,
+    /// How many times `forgetting` was held for writing: an open that asked
+    /// the worker for its volume before it took the lock for reading asks
+    /// again when this moved meanwhile.
+    forgot: std::sync::atomic::AtomicU64,
     pub(super) memory_work: Mutex<HashMap<MemoryLayerName, InUse>>,
     pub(super) keeping: Mutex<BTreeSet<PointId>>,
     pub(super) saves: Mutex<HashMap<MemoryLayerName, Arc<super::memory::OneSave>>>,
@@ -142,6 +150,7 @@ impl Engine {
             pushing: Mutex::new(Vec::new()),
             held_strays: Mutex::default(),
             forgetting: RwLock::new(()),
+            forgot: std::sync::atomic::AtomicU64::new(0),
             memory_work: Mutex::new(HashMap::new()),
             keeping: Mutex::new(BTreeSet::new()),
             saves: Mutex::new(HashMap::new()),
@@ -239,14 +248,21 @@ impl Engine {
         if self.shared.is_stopped() {
             return Err(EngineError::Stopped);
         }
-        let opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
+        {
+            let _opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
+            let slot = self.slot(volume)?;
+            let slot = slot.lock().map_err(|_| EngineError::Stopped)?;
+            if let Some(disk) = slot.as_ref() {
+                return Ok(Arc::clone(disk));
+            }
+        }
+        let started = Instant::now();
+        let ((record, segments), opening) = self.volume_then_opening(volume)?;
         let slot = self.slot(volume)?;
         let mut slot = slot.lock().map_err(|_| EngineError::Stopped)?;
         if let Some(disk) = slot.as_ref() {
             return Ok(Arc::clone(disk));
         }
-        let started = Instant::now();
-        let (record, segments) = self.shared.cluster.volume(volume)?;
         if let Some(on) = &record.open
             && *on != self.shared.pools.node
         {
@@ -279,7 +295,7 @@ impl Engine {
                 record.left.as_ref(),
                 &segments,
                 until_resumed,
-                record.open.as_ref() == Some(&self.shared.pools.node),
+                record.open.as_ref() == Some(&self.shared.pools.node) && record.left.is_none(),
             )?),
             None => None,
         };
@@ -998,7 +1014,8 @@ impl Engine {
     /// fewer is neither kept nor pushed nor cleaned here, so that nothing of
     /// it is written before the volume is opened.
     /// `open_here` when the volume's record has it open on this worker
-    /// already, as it has once a machine of it ran here.
+    /// already, as it has once a machine of it ran here, and no switch left
+    /// its live layer here (that case `short_of_left` judges).
     fn live_layer(
         &self,
         volume: &VolumeName,
@@ -1291,9 +1308,37 @@ impl Engine {
     }
 
     pub(super) fn forgetting(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
-        self.forgetting
+        let forgetting = self
+            .forgetting
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.forgot
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        forgetting
+    }
+
+    /// Asks the worker for `volume`, and then takes the opening lock for
+    /// reading. The question can wait long, as long as a just-started
+    /// worker's view takes to catch up, so no lock of the engine is held
+    /// across it: a forget or a drop waiting for the lock meanwhile would
+    /// hold up every order queued behind it, the report the view waits for
+    /// among them. A forget, give-up or drop that took the lock between the
+    /// answer and the lock may have removed from this worker a layer the
+    /// answer names: the volume is then asked for again.
+    pub(super) fn volume_then_opening(
+        &self,
+        volume: &VolumeName,
+    ) -> Result<(Answered, std::sync::RwLockReadGuard<'_, ()>), EngineError> {
+        loop {
+            let seen = self.forgot.load(std::sync::atomic::Ordering::SeqCst);
+            let answer = self.shared.cluster.volume(volume)?;
+            let opening = self.forgetting.read().map_err(|_| EngineError::Stopped)?;
+            if self.forgot.load(std::sync::atomic::Ordering::SeqCst) == seen {
+                return Ok((answer, opening));
+            }
+            drop(opening);
+            tracing::info!(%volume, "layers were forgotten here while the volume was asked for: it is asked for again");
+        }
     }
 
     pub(super) fn open_layers(&self) -> Vec<Arc<Layer>> {
@@ -1342,7 +1387,7 @@ impl Engine {
         for layer in layers {
             self.settle_to_give_up(layer)?;
         }
-        let _closing = self.forgetting.write().map_err(|_| EngineError::Stopped)?;
+        let _closing = self.forgetting();
         let used = self.layers_in_use();
         for layer in layers {
             if !used.contains(&layer.name) {
@@ -1421,7 +1466,7 @@ impl Engine {
     }
 
     pub fn forget(&self, layers: &[LocalLayer]) -> Result<Vec<Refused>, EngineError> {
-        let _forgetting = self.forgetting.write().map_err(|_| EngineError::Stopped)?;
+        let _forgetting = self.forgetting();
         let served = self.layers_in_use();
         let pushed: BTreeSet<LayerName> = self.left_to_push().into_iter().collect();
         let mut refused = Vec::new();

@@ -44,6 +44,9 @@ pub enum Source {
     /// A disk of a machine that never ran here waits to be let go until the
     /// storage server says, on its new link, whether it holds such a disk.
     LinkWord,
+    /// The machine's disks wait to be opened until this worker's view of the
+    /// cluster has caught up, as it does right after the worker started.
+    View,
 }
 
 const BETWEEN: &str = "; ";

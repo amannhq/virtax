@@ -243,7 +243,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if !coming.is_empty() {
             self.remember_volumes(id, wanted);
             let names: Vec<String> = coming.iter().map(|disk| disk.name.0.clone()).collect();
-            self.warm(&coming)
+            self.warm(id, &coming)
                 .await
                 .with_context(|| format!("disk {} cannot be added", names.join(", ")))?;
             for disk in &coming {

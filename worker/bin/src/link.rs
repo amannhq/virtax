@@ -360,6 +360,9 @@ pub struct Hearing {
     last_heard: Mutex<Instant>,
     disk: Mutex<Option<Disk>>,
     left: Mutex<BTreeMap<VolumeName, crate::state::LiveLeft>>,
+    /// The storage server's volume questions not answered yet, and since
+    /// when: each waits for this worker's view to catch up.
+    volume_questions: Mutex<BTreeMap<u64, Instant>>,
 }
 
 /// The worker's own disk for local data, as the storage server last told it.
@@ -378,6 +381,7 @@ impl Default for Hearing {
             changed: watch::Sender::default(),
             unanswered: Mutex::default(),
             last_heard: Mutex::new(Instant::now()),
+            volume_questions: Mutex::default(),
             disk: Mutex::new(None),
             left: Mutex::default(),
         }
@@ -534,6 +538,28 @@ impl Hearing {
     }
 
     /// How long the storage server has said nothing at all.
+    /// How long the oldest volume question of the storage server has waited
+    /// for its answer, none when no such question waits.
+    pub fn volume_question_waits(&self) -> Option<Duration> {
+        self.volume_questions
+            .lock()
+            .expect("the volume questions are not poisoned")
+            .values()
+            .min()
+            .map(Instant::elapsed)
+    }
+
+    fn volume_question(&self, question: u64, waits: bool) {
+        let mut questions = self
+            .volume_questions
+            .lock()
+            .expect("the volume questions are not poisoned");
+        match waits {
+            true => questions.insert(question, Instant::now()),
+            false => questions.remove(&question),
+        };
+    }
+
     pub fn silent_for(&self) -> Duration {
         self.last_heard
             .lock()
@@ -1256,7 +1282,15 @@ async fn answer_once_known<C: Cluster>(
     asked: wire::Asked,
     sending: mpsc::Sender<wire::TalkRequest>,
 ) {
+    let question = asked.question;
+    let volume = matches!(&asked.ask, Some(wire::asked::Ask::Volume(_)));
+    if volume {
+        heard.volume_question(question, true);
+    }
     let answered = heard.with_own_left(answer_when_known(cluster.as_ref(), asked).await);
+    if volume {
+        heard.volume_question(question, false);
+    }
     let _ = sending
         .send(wire::TalkRequest {
             from_worker: Some(wire::talk_request::FromWorker::Answered(answered)),
