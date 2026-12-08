@@ -665,15 +665,16 @@ read_its_pool() {
 }
 
 # Waits until control has WORKER alive on the cluster build SHA's manifest
-# names (control's own build for a manifest without one), with its memory and
+# names (control's own build for a manifest without one), or on BUILD when
+# given (a worker not rolled, after control's roll), with its memory and
 # pool figures: after control starts again it has no worker's figures until
 # that worker's first report, and a create in between is refused for want of
 # room. With BEFORE (figures taken before the worker stopped), also until one
 # of its figures differs from BEFORE: control keeps a worker's figures across
 # its restart, and only a report of the new program changes them.
 reported() {
-    local sha=$1 node=$2 before=${3:-} seen="" expected
-    expected=$(manifest_value "$sha" cluster)
+    local sha=$1 node=$2 before=${3:-} build=${4:-} seen="" expected
+    expected=${build:-$(manifest_value "$sha" cluster)}
     if [ -n "$dry_run" ]; then
         printf '  until control has %s alive on cluster build %s with memory and pool figures%s: vx node list on ctl-0 (90 s at most)\n' "$node" \
             "${expected:-that of control (the manifest names none)}" "$([ -n "$before" ] && echo ', and one figure changed since before its restart')"
@@ -2871,9 +2872,10 @@ roll_one_by_one() {
             find_control_vx "$sha"
             ssh "$control_host" "bash -s" <<<"$(declare -f state_lists); state_lists $sha $lists/after $lists/before" ||
                 fail "the cluster's state is not what it was before control's roll (files named above)"
-            local at=0
+            local at=0 build
             for host in "${workers[@]}"; do
-                reported "$sha" "$host" || fail "$host is not alive on its build after control's roll"
+                build=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1]).get("build") or "")' "${before_control[$at]}")
+                reported "$sha" "$host" "" "$build" || fail "$host is not alive on its build (${build:-that of ${sha:0:12}}) after control's roll"
                 at=$((at + 1))
             done
             local probe
@@ -2882,7 +2884,7 @@ roll_one_by_one() {
             vx_on_control "$sha" network remove "$probe" >/dev/null || echo "rollout: the probe network $probe was not removed" >&2
             say "control takes changes after its roll (a network made and removed)"
         else
-            printf '  until control answers (60 s; else program_restore virtax-control with its keep); state_lists after = before; every worker reported again; a network made and removed\n'
+            printf '  until control answers (60 s; else program_restore virtax-control with its keep); state_lists after = before; every worker reported again on the cluster build it ran before control'"'"'s roll; a network made and removed\n'
         fi
     fi
     if [ -n "$with_ingress" ]; then
