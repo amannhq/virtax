@@ -1948,7 +1948,14 @@ impl Cluster for Real {
 
     async fn caught_up(&self) {
         let mut changes = self.changed.subscribe();
-        while self.agreed_reports().0 < self.incarnation && self.held().is_none() {
+        while self.agreed_reports().0 != self.incarnation && self.held().is_none() {
+            let _ = tokio::time::timeout(Duration::from_millis(100), changes.changed()).await;
+        }
+    }
+
+    async fn follows(&self) {
+        let mut changes = self.changed.subscribe();
+        while self.agreed_reports().0 != self.incarnation || self.held().is_some() {
             let _ = tokio::time::timeout(Duration::from_millis(100), changes.changed()).await;
         }
     }

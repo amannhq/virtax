@@ -360,6 +360,9 @@ pub struct Hearing {
     last_heard: Mutex<Instant>,
     disk: Mutex<Option<Disk>>,
     left: Mutex<BTreeMap<VolumeName, crate::state::LiveLeft>>,
+    /// The storage server's volume questions not answered yet, and since
+    /// when: each waits for this worker's view to catch up.
+    volume_questions: Mutex<BTreeMap<u64, Instant>>,
 }
 
 /// The worker's own disk for local data, as the storage server last told it.
@@ -378,6 +381,7 @@ impl Default for Hearing {
             changed: watch::Sender::default(),
             unanswered: Mutex::default(),
             last_heard: Mutex::new(Instant::now()),
+            volume_questions: Mutex::default(),
             disk: Mutex::new(None),
             left: Mutex::default(),
         }
@@ -534,6 +538,28 @@ impl Hearing {
     }
 
     /// How long the storage server has said nothing at all.
+    /// How long the oldest volume question of the storage server has waited
+    /// for its answer, none when no such question waits.
+    pub fn volume_question_waits(&self) -> Option<Duration> {
+        self.volume_questions
+            .lock()
+            .expect("the volume questions are not poisoned")
+            .values()
+            .min()
+            .map(Instant::elapsed)
+    }
+
+    fn volume_question(&self, question: u64, waits: bool) {
+        let mut questions = self
+            .volume_questions
+            .lock()
+            .expect("the volume questions are not poisoned");
+        match waits {
+            true => questions.insert(question, Instant::now()),
+            false => questions.remove(&question),
+        };
+    }
+
     pub fn silent_for(&self) -> Duration {
         self.last_heard
             .lock()
@@ -1256,7 +1282,15 @@ async fn answer_once_known<C: Cluster>(
     asked: wire::Asked,
     sending: mpsc::Sender<wire::TalkRequest>,
 ) {
+    let question = asked.question;
+    let volume = matches!(&asked.ask, Some(wire::asked::Ask::Volume(_)));
+    if volume {
+        heard.volume_question(question, true);
+    }
     let answered = heard.with_own_left(answer_when_known(cluster.as_ref(), asked).await);
+    if volume {
+        heard.volume_question(question, false);
+    }
     let _ = sending
         .send(wire::TalkRequest {
             from_worker: Some(wire::talk_request::FromWorker::Answered(answered)),
@@ -1265,9 +1299,11 @@ async fn answer_once_known<C: Cluster>(
 }
 
 /// Answers `asked` once what it needs is known here: a save's or a write's
-/// question once this worker's view has applied a report of its own, a
-/// question about a point once the view knows the point, each waited for at
-/// most [`KNOWING`].
+/// question once this worker's view has applied a report of its own, waited
+/// for at most [`KNOWING`]; a volume's question once it has and the worker
+/// follows the cluster ([`Cluster::follows`]), however long that takes; a
+/// question about a point once the view knows the point, waited for at most
+/// [`KNOWING`].
 pub(crate) async fn answer_when_known<C: Cluster>(
     cluster: &C,
     asked: wire::Asked,
@@ -1287,6 +1323,15 @@ pub(crate) async fn answer_when_known<C: Cluster>(
             ..
         }))
     );
+    // A volume is asked for as it is opened, followed or let go: answered
+    // from a view that lacks the segments an earlier run of this worker had
+    // granted its live layer, the storage server would open that layer fresh
+    // where it holds no copy of its own, and lose what it held. So a volume's
+    // question waits for the view to apply a report of this program, and for
+    // the worker to follow the cluster (a held worker's view lacks for good
+    // what the cluster agreed after it), for as long as that takes: the open
+    // waits with it, and the machines already open run on.
+    let volume = matches!(&asked.ask, Some(wire::asked::Ask::Volume(_)));
     if writing {
         let mut caught_up = std::pin::pin!(cluster.caught_up());
         if tokio::time::timeout(Duration::ZERO, &mut caught_up)
@@ -1308,6 +1353,37 @@ pub(crate) async fn answer_when_known<C: Cluster>(
                     question = asked.question,
                     "waited {KNOWING:?} for this worker's view to apply a report of its own; the save's question is answered as the view has it"
                 ),
+            }
+        }
+    }
+    if volume {
+        let mut follows = std::pin::pin!(cluster.follows());
+        if tokio::time::timeout(Duration::ZERO, &mut follows)
+            .await
+            .is_err()
+        {
+            let waiting = std::time::Instant::now();
+            tracing::info!(
+                question = asked.question,
+                "a volume's question waits for this worker's view to catch up, and for the worker to follow the cluster"
+            );
+            loop {
+                match tokio::time::timeout(KNOWING, &mut follows).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            question = asked.question,
+                            waited_ms = waiting.elapsed().as_millis(),
+                            "this worker's view caught up; the volume's question is answered"
+                        );
+                        break;
+                    }
+                    Err(_) => tracing::warn!(
+                        question = asked.question,
+                        waited_s = waiting.elapsed().as_secs(),
+                        held = cluster.held(),
+                        "a volume's question still waits: it is never answered from a view that may lack the segments of its live layer, nor while this worker cannot follow the cluster"
+                    ),
+                }
             }
         }
     }

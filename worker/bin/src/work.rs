@@ -202,6 +202,10 @@ const SILENCE: Duration = Duration::from_millis(300);
 const SILENCE_SAVING: Duration = Duration::from_millis(300);
 const SILENCES: u32 = 3;
 
+/// How long a machine's disks wait for this worker's view to catch up before
+/// the machine says so.
+const VIEW_SAID_AFTER: Duration = Duration::from_secs(30);
+
 /// How many layers a region of a machine's memory may have before it is
 /// made shorter, when the worker's configuration does not say.
 const LONGEST: usize = 8;
@@ -3841,13 +3845,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .map_err(|_| anyhow!("waited {} seconds for {what}", patience.as_secs()))?
     }
 
-    async fn warm(&self, disks: &[Disk]) -> anyhow::Result<()> {
-        self.warm_as(disks, false).await
+    async fn warm(&self, id: &MachineId, disks: &[Disk]) -> anyhow::Result<()> {
+        self.warm_as(id, disks, false).await
     }
 
     /// Warms `disks`; `held` for a machine on its way here that has not run
     /// here: what this opens takes no write until it is resumed.
-    async fn warm_as(&self, disks: &[Disk], held: bool) -> anyhow::Result<()> {
+    async fn warm_as(&self, id: &MachineId, disks: &[Disk], held: bool) -> anyhow::Result<()> {
         let volumes: Vec<VolumeName> = disks.iter().map(|disk| disk.volume.clone()).collect();
         let warm = self.parts.link.heard.read(|heard| heard.warm.clone());
         for volume in volumes.iter().filter(|volume| !warm.contains(*volume)) {
@@ -3856,16 +3860,42 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 false => Order::Warm(volume.clone()),
             });
         }
-        let warmed = self
-            .until_heard(
-                WARMING,
-                "its disks to be ready",
-                |order| {
-                    matches!(order, Order::Warm(volume) | Order::WarmHeld(volume) if volumes.contains(volume))
-                },
-                |heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
-            )
-            .await;
+        let warming = self.until_heard(
+            WARMING,
+            "its disks to be ready",
+            |order| {
+                matches!(order, Order::Warm(volume) | Order::WarmHeld(volume) if volumes.contains(volume))
+            },
+            |heard| volumes.iter().all(|volume| heard.warm.contains(volume)),
+        );
+        let saying = async {
+            let mut said: Option<String> = None;
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let waits = self.parts.link.heard.volume_question_waits();
+                let why = match (waits, self.parts.cluster.held()) {
+                    (Some(_), Some(held)) => Some(format!(
+                        "its disks wait for its worker, which cannot follow the cluster: {held}"
+                    )),
+                    (Some(waited), None) if waited >= VIEW_SAID_AFTER => Some(String::from(
+                        "its disks wait for this worker's view of the cluster to catch up",
+                    )),
+                    _ => None,
+                };
+                if why != said {
+                    match &why {
+                        Some(why) => waiting::says(id, waiting::Source::View, why.clone()),
+                        None => waiting::over(id, waiting::Source::View),
+                    }
+                    said = why;
+                }
+            }
+        };
+        let warmed = tokio::select! {
+            warmed = warming => warmed,
+            () = saying => unreachable!("saying never ends"),
+        };
+        waiting::over(id, waiting::Source::View);
         if warmed.is_err() {
             self.find_unreadable(&volumes).await;
         }
@@ -5669,7 +5699,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 );
                 let started = Instant::now();
                 let res = async {
-                    self.warm(&wanted.disks)
+                    self.warm(id, &wanted.disks)
                         .await
                         .context("its disks are not ready to be resumed on")?;
                     self.order(id, Steer::Resume).await?;
@@ -6374,7 +6404,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let taken_over = switched.is_some() && self.disks_left_here(&volumes);
         let disks_ready = match taken_over {
             true => self.take_over_disks(&volumes).await,
-            false => self.warm_as(&wanted.disks, wanted.arriving.is_some()).await,
+            false => {
+                self.warm_as(id, &wanted.disks, wanted.arriving.is_some())
+                    .await
+            }
         };
         if let Err(error) = disks_ready {
             if adopted.is_some() {
@@ -8304,7 +8337,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 tracing::warn!(%id, %address, "the net does not come back here: {error:#}");
             }
         }
-        let resumed = match self.warm(&wanted.disks).await {
+        let resumed = match self.warm(id, &wanted.disks).await {
             Err(error) => Err(error.context("its disks are not ready here again")),
             Ok(()) if wanted.wanted == Phase::Running && self.paused_here(id).await => {
                 self.order(id, Steer::Resume).await

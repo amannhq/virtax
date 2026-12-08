@@ -1764,3 +1764,48 @@ async fn a_writable_volume_warmed_again_until_resumed_is_held_in_place() {
     }
     server.stop().await;
 }
+
+/// An open whose question the worker has not answered yet, as a worker just
+/// started answers it only once its view has caught up, holds up no forget
+/// ordered meanwhile, nor the Local the next link's worker counts on to catch
+/// up: the open asks before it takes the engine's opening lock.
+#[tokio::test]
+async fn an_open_waiting_for_its_answer_holds_up_neither_a_forget_nor_the_next_links_local() {
+    let server = Server::start().await;
+    let local = server.directory.path().join("local");
+    let mut first = server.talk().await;
+    assert_eq!(first.local().await, vec![]);
+    std::fs::create_dir_all(local.join("layers/gone-0")).expect("the fixture works");
+    std::fs::write(local.join("layers/gone-0/layer"), b"left").expect("the fixture works");
+    first.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-w".to_owned(),
+        ..Default::default()
+    }));
+    let asked = first.asked().await;
+    assert!(matches!(asked.ask, Some(asked::Ask::Volume(_))));
+    first.order(ordered::Order::Forget(virtax_storage::OrderForget {
+        layers: vec![disk("gone-0")],
+    }));
+    let forgotten = tokio::time::timeout(PATIENCE, async {
+        while local.join("layers/gone-0").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        forgotten.is_ok(),
+        "the forget goes on while the open waits for its answer"
+    );
+    drop(first);
+
+    let mut second = server.talk().await;
+    assert_eq!(
+        second.local().await,
+        vec![],
+        "the new link's worker is told what is kept here while the open still waits"
+    );
+    second.answer_volume("disk-w", 1 << 20).await;
+    assert!(matches!(second.told().await, told::Told::Warm(_)));
+    drop(second);
+    server.stop().await;
+}
