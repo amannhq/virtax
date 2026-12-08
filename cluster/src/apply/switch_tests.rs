@@ -1157,3 +1157,128 @@ fn a_bring_back_sent_again_after_no_answer_is_refused_and_changes_nothing() {
     );
     assert!(state == before, "the machine stays back where it came from");
 }
+
+fn told_phase(sequence: u64, to: Phase) -> proto::Change {
+    report(
+        "w2",
+        sequence,
+        Reported::Transition(proto::Transition {
+            machine: String::from("m1"),
+            to: to as i32,
+            on: String::from("w2"),
+        }),
+    )
+}
+
+/// A machine switched to w2 in `phase`, as the second or third rules have
+/// it: still arriving from w1, though w2 runs it, or holds it paused.
+fn switched_in(rules: u32, phase: Phase) -> proto::State {
+    let mut state = moving();
+    state.rules = rules;
+    state.machines[0].set_phase(phase);
+    state.machines[0].set_wanted(phase);
+    done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
+    assert_eq!(
+        (state.machines[0].on.as_deref(), state.machines[0].phase()),
+        (Some("w2"), phase)
+    );
+    state
+}
+
+#[test]
+fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_the_phase_it_has() {
+    for rules in [2, 3] {
+        for phase in [Phase::Running, Phase::Paused] {
+            let mut state = switched_in(rules, phase);
+            let before = state.clone();
+            assert_eq!(
+                crate::apply::not_let_go(&state, "d1"),
+                Some(model::DiskNotLetGo {
+                    disk: String::from("d1"),
+                    worker: String::from("w1"),
+                }),
+                "copy and capture wait while it is arriving"
+            );
+            let told = told_phase(1, phase);
+            assert!(
+                crate::proposer::changes_nothing(&state, &told).is_none(),
+                "the leader proposes the phase it has, as the machine is arriving (rules {rules}, {phase:?})"
+            );
+            done(apply(&mut state, told));
+            let mut expected = before;
+            expected.machines[0].arriving = None;
+            expected.reported.clone_from(&state.reported);
+            assert!(
+                state == expected,
+                "the phase it has changes nothing but arriving (rules {rules}, {phase:?})"
+            );
+            assert_eq!(crate::apply::not_let_go(&state, "d1"), None);
+            assert!(
+                crate::proposer::changes_nothing(&state, &told_phase(2, phase)).is_some(),
+                "told again once it arrived, the phase changes nothing and is not proposed"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_machine_switched_while_it_runs_is_copied_and_captured_once_its_worker_tells_it_runs() {
+    let mut state = switched_in(2, Phase::Running);
+    done(apply(&mut state, told_phase(1, Phase::Running)));
+    assert_eq!(crate::apply::not_let_go(&state, "d1"), None);
+    assert_eq!(crate::apply::not_whole(&state, "d1"), None);
+    done(apply(
+        &mut state,
+        change(Change::CopyDisk(proto::CopyDisk {
+            id: String::from("d9"),
+            made: None,
+            disk: String::from("d1"),
+            described: None,
+            live: String::from("d9-live"),
+            source_live: String::from("d1-live-2"),
+        })),
+    ));
+    assert_eq!(
+        state.machines[0].arriving, None,
+        "control refuses a capture only while the machine is arriving"
+    );
+}
+
+#[test]
+fn a_mixed_roll_in_either_order_leaves_a_switched_machine_as_it_was() {
+    let state = switched_in(2, Phase::Running);
+    let mut told = state.clone();
+    done(apply(&mut told, told_phase(1, Phase::Running)));
+    let mut told_but_arriving = told.clone();
+    told_but_arriving.machines[0].arriving = state.machines[0].arriving.clone();
+    told_but_arriving.reported.clone_from(&state.reported);
+    assert!(
+        told_but_arriving == state,
+        "a leader that drops the new worker's report keeps the state the report would change in arriving only"
+    );
+    let mut not_arriving = state.clone();
+    not_arriving.machines[0].arriving = None;
+    let regions = proto::Reported {
+        reported: Some(Reported::Regions(proto::Regions {
+            machine: String::from("m1"),
+            ..Default::default()
+        })),
+        by: String::from("w2"),
+        incarnation: 1,
+        sequence: 1,
+    };
+    let waiting = proto::Reported {
+        reported: Some(Reported::Waiting(proto::reported::Waiting {
+            machine: String::from("m1"),
+            why: None,
+        })),
+        ..regions.clone()
+    };
+    for (what, reported) in [("regions", regions), ("waiting", waiting)] {
+        assert_eq!(
+            crate::apply::unchanged::by(&state, &reported).is_some(),
+            crate::apply::unchanged::by(&not_arriving, &reported).is_some(),
+            "the new leader skips an old worker's {what} report as before, arriving or not"
+        );
+    }
+}

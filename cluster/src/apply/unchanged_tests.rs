@@ -151,7 +151,13 @@ fn a_transition_is_skipped_only_when_applying_it_changes_nothing() {
     for (phase, wanted) in PHASES.into_iter().flat_map(|p| PHASES.map(|w| (p, w))) {
         for (on, moving) in places.into_iter().flat_map(|o| places.map(|m| (o, m))) {
             for (open, held) in places.into_iter().flat_map(|o| places.map(|h| (o, h))) {
-                for (from, draining) in [(None, false), (Some("m1.p"), false), (None, true)] {
+                for (from, draining, arriving) in [
+                    (None, false, None),
+                    (Some("m1.p"), false, None),
+                    (None, true, None),
+                    (None, false, Some("w1")),
+                    (None, false, Some("w2")),
+                ] {
                     let mut state = base.clone();
                     let at = machine_at(&state, "m1").unwrap();
                     let placed = &mut state.machines[at];
@@ -160,6 +166,9 @@ fn a_transition_is_skipped_only_when_applying_it_changes_nothing() {
                     placed.on = named(on);
                     placed.moving = named(moving);
                     placed.from = named(from);
+                    placed.arriving = arriving.map(|from| proto::Arriving {
+                        from: String::from(from),
+                    });
                     let at = volume_at(&state, "d1").unwrap();
                     state.volumes[at].open = named(open);
                     state.volumes[at].held = named(held);
