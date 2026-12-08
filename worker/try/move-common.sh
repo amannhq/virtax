@@ -18,8 +18,20 @@ say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 json() { "$vx" --json "$@"; }
 failed() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >>"$state/failures"; say "FAILURE: $*"; }
 id_of() { cat "$state/$1.id"; }
-on_of() { json machine get "$1" 2>/dev/null | jq -r '.on // "-"'; }
-phase_of() { json machine get "$1" 2>/dev/null | jq -r '(.phase // "-") | ascii_downcase | sub("^phase_"; "")'; }
+# Machine ID's record from vx, asked up to five times while the read fails; fails when it never answers a record.
+record_of() {
+    local said try
+    for try in 1 2 3 4 5; do
+        said=$(json machine get "$1" 2>/dev/null) && jq -e 'type == "object"' <<<"$said" >/dev/null 2>&1 &&
+            { printf '%s\n' "$said"; return 0; }
+        [ "$try" = 5 ] || sleep "${MOVE_READ_PAUSE:-1}"
+    done
+    return 1
+}
+# Where machine ID is ("-": placed nowhere), and its phase; "?" and a failure when its record cannot be read, which is
+# never taken for an answer.
+on_of() { local r; r=$(record_of "$1") || { echo "?"; return 1; }; jq -r '.on // "-"' <<<"$r"; }
+phase_of() { local r; r=$(record_of "$1") || { echo "?"; return 1; }; jq -r '(.phase // "-") | ascii_downcase | sub("^phase_"; "")' <<<"$r"; }
 field() { grep -o "$1=[^ ]*" <<<"$2" | head -1 | cut -d= -f2- | tr -d '"'; }
 ssh_to() {
     local pair
@@ -140,17 +152,34 @@ move_said() {
         "$(awk -v u="${held:-}" 'BEGIN { if (u == "") print "-"; else printf "%.1f", u / 1000 }')" "${why:--}"
 }
 
+# Where a move's window in the source worker's log starts: this machine's clock, unless the script gives its own
+# (the cross-build gate reads the source worker's).
+move_since() { date -u +%Y-%m-%dT%H:%M:%S; }
+
 # Moves machine NAME to TO and judges the move; N names it. Appends its line to moves.tsv and prints it. A move
-# that is not over within WAIT (300 s) is a failure; one called off is not, and says why.
+# that is not over within WAIT (300 s) is a failure; one called off is not, and says why. One around a reading that
+# cannot be made (where the machine is, or the window's start) fails too, as "lost", unless MOVE_UNREAD=refuse: then
+# it is "unread", kept in $state/unread for the script to refuse.
 move_once() {
     local name=$1 to=$2 n=$3 id from since answer status on outcome said
     id=$(id_of "$name")
     from=$(on_of "$id")
-    since=$(date -u +%Y-%m-%dT%H:%M:%S)
+    since=$(move_since "$from")
     answer=$(timeout "${WAIT:-300}" "$vx" --json machine move "$id" --to "$to" --wait 2>&1)
     status=$?
     on=$(on_of "$id")
-    if [ "$on" = "$to" ]; then
+    if [ "$from" = "?" ] || [ "$on" = "?" ] || [ "$since" = "?" ]; then
+        case "${MOVE_UNREAD:-fail}" in
+        refuse)
+            outcome=unread
+            echo "$name move $n: where it is, or its window's start, could not be read (before: $from, after: $on, since: $since; vx said $status)" >>"$state/unread"
+            ;;
+        *)
+            outcome=lost
+            failed "$name move $n $from>$to: where it is could not be read (before: $from, after: $on; vx said $status: $(tr '\n' ' ' <<<"$answer" | cut -c1-200))"
+            ;;
+        esac
+    elif [ "$on" = "$to" ]; then
         outcome=moved
     elif [ "$on" = "$from" ]; then
         outcome=called-off
