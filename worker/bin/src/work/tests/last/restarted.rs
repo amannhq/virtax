@@ -31,11 +31,14 @@ impl Restarted {
     }
 }
 
-async fn restart(coming: &mut Coming, before_start: impl FnOnce(&std::path::Path)) -> Restarted {
+/// Stops `coming`'s worker and starts it again; `before_start` sees it with no
+/// worker running, so what it changes is found by the restarted worker's first
+/// pass and by no pass of the one before.
+async fn restart(coming: &mut Coming, before_start: impl FnOnce(&Coming)) -> Restarted {
     coming.stop.cancel();
     (&mut coming.working).await.unwrap().unwrap();
     let directory = coming._directory.path().to_owned();
-    before_start(&directory);
+    before_start(coming);
     let stop = CancellationToken::new();
     let storage = FakeStorage {
         cluster: coming.local.clone(),
@@ -91,12 +94,12 @@ async fn restart(coming: &mut Coming, before_start: impl FnOnce(&std::path::Path
     .answering(asked);
     let working = tokio::spawn(worker.work(stop.clone()));
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !at.exists() {
+        while std::os::unix::net::UnixStream::connect(&at).is_err() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("the workers' socket is bound");
+    .expect("the workers' socket listens");
     Restarted {
         stop,
         working,
@@ -177,20 +180,20 @@ async fn the_gates_restart(found: Found) {
     coming.sent().await;
     prepared(&coming.processes).await;
     assert!(coming.processes.taps.lock().unwrap().contains(&tap()));
-    if agreed_first {
-        switched(&coming);
-    }
     assert!(
         !coming.memory.0.lock().unwrap().regions.is_empty(),
         "what was sent is in a region before the restart"
     );
-    coming
-        .processes
-        .prepared_unsaid
-        .store(prepared_unsaid, std::sync::atomic::Ordering::SeqCst);
-    let mut restarted = restart(&mut coming, |directory| {
+    let mut restarted = restart(&mut coming, |stopped| {
+        if agreed_first {
+            switched(stopped);
+        }
+        stopped
+            .processes
+            .prepared_unsaid
+            .store(prepared_unsaid, std::sync::atomic::Ordering::SeqCst);
         if disk_held {
-            naming_the_disk(directory);
+            naming_the_disk(stopped._directory.path());
         }
     })
     .await;
@@ -220,7 +223,15 @@ async fn the_gates_restart(found: Found) {
     })
     .await
     .expect("asked to run it, it says what was sent is gone");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while !(vmms(&coming.processes).is_empty()
+            && !coming.processes.taps.lock().unwrap().contains(&tap())
+            && coming.memory.0.lock().unwrap().regions.is_empty())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
     let machine = coming.local.state().machines[&MachineId::from("m")].clone();
     assert_eq!(
         (machine.phase, machine.wanted, machine.on.clone()),
