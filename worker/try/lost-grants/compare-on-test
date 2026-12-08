@@ -27,6 +27,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 shift
+case "$*" in *"${SSH_FAILS_ON:-never such a command}"*) exit 2 ;; esac
 exec bash -c "$*"
 SH
 cat >"$work/bin/sudo" <<'SH'
@@ -107,10 +108,11 @@ case_ "nothing of the reader is left" $?
 rm -rf "${work:?}/keep"/*
 BREAK_POOL=1 run
 code=$?
-[ "$code" != 0 ]
-case_ "a run whose storage server loses a pool connection while reading fails" $?
-grep -q "says a pool connection failed" "$work/err"
-case_ "it says why" $?
+[ "$code" = 3 ]
+case_ "a run whose storage server loses a pool connection while reading stops with 3" $?
+grep -q "STOPPED: the storage server of worker-1 reported a lost pool connection" "$work/err" &&
+    grep -q "cannot be told from here. The line: 2026-12-08T10:00:00Z WARN pool connection lost" "$work/err"
+case_ "it says it stopped at the first sign, that it cannot tell whose connections caused it, and the line" $?
 ! grep -q '"applied"' "$work/out"
 case_ "it compares nothing" $?
 ! ls "$work/keep"/*/*.sqlite >/dev/null 2>&1
@@ -167,6 +169,20 @@ code=$?
 [ "$code" = 2 ] && grep -q "could not be counted" "$work/err" && [ -z "$(ls "$work/keep" 2>/dev/null)" ]
 case_ "it refuses when it cannot read the reader's processes (a /proc that hides them)" $?
 chmod 644 "$work/proc/1/comm"
+
+rm -rf "${work:?}/keep"/*
+mv "$work/run/storage.log" "$work/run/storage.log.away"
+run
+code=$?
+[ "$code" = 2 ] && grep -q "REFUSED: worker-1 has no storage server log" "$work/err"
+case_ "with no storage server log to watch it refuses (2) and reads nothing" $?
+mv "$work/run/storage.log.away" "$work/run/storage.log"
+
+rm -rf "${work:?}/keep"/*
+SSH_FAILS_ON="chmod 755" run
+code=$?
+[ "$code" = 1 ]
+case_ "a command of its own that fails with 2 ends it with 1, never 2 or 3 (status $code)" $?
 
 cp "$here/compare-on" "$work/compare-on"
 cp "$here/compare.py" "$work/compare.py"

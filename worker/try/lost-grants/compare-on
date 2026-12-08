@@ -15,7 +15,11 @@
 # compared.jsonl beside headers.tsv in KEEP/<time>; both copies of the state are removed from CONTROL, and the reader
 # is stopped and it and its files removed from READER, whatever happens. Before anything is copied, KEEP's
 # filesystem on CONTROL (where control keeps its own files too) must have room for both copies and the headers five
-# times over. Exit 0 once compared (whatever it found), non-zero when it did not run (2: refused before reading).
+# times over.
+# Exit 0: compared (whatever it found). Exit 2: refused before reading anything (a vmm on READER or its processes not
+# countable, too little room on CONTROL, no POOLREAD, no storage server log on READER). Exit 3: only this: the reader
+# was stopped while it read, because READER's storage server reported a lost pool connection; it says the line. Any
+# other failure exits 1 or more, never 2 or 3: it did not run.
 #
 # usage: compare-on CONTROL READER HOSTID [NODE]
 #   CONTROL, READER: ssh destinations (a control host, a worker); HOSTID: READER's NVMe host id; NODE: READER's
@@ -25,7 +29,9 @@
 #   (/var/tmp/virtax-control/ctl-0/control/state.sqlite), KEEP (/var/tmp/lost-grants), READING (1200: seconds the
 #   read may take), COMPARE_BESIDE_MACHINES (1: read from a worker that runs machines), PROC_ROOT (/proc, where
 #   READER's processes are looked for: another only for compare-on-test).
-set -euo pipefail
+set -Eeuo pipefail
+# A failure of any command in here, which could have any status, never ends this with 2 or 3: those are its own words.
+trap 'case $? in 2 | 3) exit 1 ;; esac' ERR
 
 [ $# -ge 3 ] || { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
 control=$1 reader=$2 hostid=$3 node=${4:-$2}
@@ -93,13 +99,15 @@ say "the state before is copied on $control"
 on "$reader" "mkdir -p '$away'"
 ssh -o BatchMode=yes -o ConnectTimeout=10 "$reader" "cat > '$away/virtax-poolread' && chmod 755 '$away/virtax-poolread'" <"$poolread"
 # shellcheck disable=SC2087
-ssh -o BatchMode=yes -o ConnectTimeout=10 "$reader" bash -s -- "$away" "$hostid" "$node" "${READING:-1200}" <<'READ'
+read_status=0
+broke=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$reader" bash -s -- "$away" "$hostid" "$node" "${READING:-1200}" <<'READ'
+
 set -uo pipefail
 away=$1 hostid=$2 node=$3 reading=$4
 argv=$(sudo -n systemctl show -p ExecStart --value "virtax-worker-$node" 2>/dev/null)
 config=$(grep -o -- '--config [^ ;]*' <<<"$argv" | head -1 | cut -d' ' -f2)
 log="$(dirname "$(dirname "$config")")/storage.log"
-sudo -n test -f "$log" || { echo "no storage server log of $node at $log: nothing is read" >&2; exit 3; }
+sudo -n test -f "$log" || { echo "no storage server log of $node at $log: nothing is read" >&2; exit 13; }
 from=$(sudo -n stat -c %s "$log")
 cd "$away"
 echo $$ >watch.pid
@@ -112,8 +120,8 @@ while kill -0 "$pid" 2>/dev/null; do
         grep -a -m 1 -E "pool connection lost|pool controller lost|pool command overdue|pool queue did not (re)?connect|pool controller did not come up")
     if [ -n "$broke" ]; then
         kill -TERM "$pid" 2>/dev/null
-        echo "the storage server of $node says a pool connection failed while the reader read; it is stopped: $broke" >&2
-        exit 4
+        echo "$broke"
+        exit 14
     fi
     if [ $SECONDS -ge $until ]; then
         kill -TERM "$pid" 2>/dev/null
@@ -125,6 +133,22 @@ done
 wait "$pid" || { echo "the reader failed: $(tail -n 5 read.log)" >&2; exit 6; }
 tail -n 2 read.log >&2
 READ
+) || read_status=$?
+case $read_status in
+0) ;;
+13)
+    say "REFUSED: $node has no storage server log to watch while the pool is read: nothing was read"
+    exit 2
+    ;;
+14)
+    say "STOPPED: the storage server of $node reported a lost pool connection while the pool was read, and the reader was stopped at that first sign; whether the reader's own connections caused it cannot be told from here. The line: $broke"
+    exit 3
+    ;;
+*)
+    say "the read of the pool's headers on $reader failed (status $read_status)"
+    exit 1
+    ;;
+esac
 say "the pool's headers are read on $reader"
 
 copy_state after
