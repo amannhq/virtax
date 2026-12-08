@@ -57,8 +57,14 @@ impl Said {
     /// (a point kept, a layer whole) is told again on every link until the
     /// layer is forgotten here: a worker that heard it may have stopped
     /// before the cluster agreed it, and a layer whose whole is never agreed
-    /// keeps its places held for good. The worker reports only what the
-    /// cluster does not show already.
+    /// keeps its places held for good. The places a layer of memory or a
+    /// point's state gives back as its writing ends are kept the same way,
+    /// heard or not, and told before its whole (or kept), so that the whole
+    /// never seals them: a finished layer is granted nothing again, so a
+    /// give-back told again frees only what is still held for it. A disk's
+    /// live layer is granted places again, so of its give-backs only the
+    /// unheard are kept. The worker reports only what the cluster does not
+    /// show already.
     fn remember(&mut self, told: &Told, heard: bool) {
         match told {
             Told::Warm { volume, live, held } => {
@@ -121,7 +127,10 @@ impl Said {
             Told::Here(layer) => {
                 self.here.insert(layer.clone());
             }
-            Told::GivenBack { .. } if heard => {}
+            Told::GivenBack {
+                layer: AnyLayer::Disk(_),
+                ..
+            } if heard => {}
             Told::GivenBack { layer, segments } => {
                 self.given_back
                     .entry(layer.clone())
@@ -184,12 +193,12 @@ impl Said {
         served
             .chain(frozen)
             .chain(pushed)
+            .chain(given_back)
             .chain(whole)
             .chain(here)
             .chain(saving)
             .chain(kept)
             .chain(fetched)
-            .chain(given_back)
             .chain(released)
             .map(|told| wire::told(&told))
             .chain(failed)
@@ -389,7 +398,9 @@ impl Link {
             if let crate::engine::LocalLayer::Memory(memory) = layer {
                 state.said.here.remove(memory);
             }
-            state.said.whole.remove(&AnyLayer::from(layer.clone()));
+            let layer = AnyLayer::from(layer.clone());
+            state.said.whole.remove(&layer);
+            state.said.given_back.remove(&layer);
         }
     }
 
@@ -492,6 +503,7 @@ impl Cluster for Link {
         self.ask_until_read(
             crate::asked::Ask::Layer(crate::AskLayer {
                 layer: layer.as_str().to_owned(),
+                writing: false,
             }),
             wire::layer_answer,
         )
@@ -501,6 +513,27 @@ impl Cluster for Link {
         self.ask_until_read(
             crate::asked::Ask::State(crate::AskState {
                 point: point.as_str().to_owned(),
+                writing: false,
+            }),
+            wire::state_answer,
+        )
+    }
+
+    fn layer_to_write(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.ask_until_read(
+            crate::asked::Ask::Layer(crate::AskLayer {
+                layer: layer.as_str().to_owned(),
+                writing: true,
+            }),
+            wire::layer_answer,
+        )
+    }
+
+    fn state_to_write(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.ask_until_read(
+            crate::asked::Ask::State(crate::AskState {
+                point: point.as_str().to_owned(),
+                writing: true,
             }),
             wire::state_answer,
         )

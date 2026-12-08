@@ -256,5 +256,14 @@ pub trait Cluster: Send + Sync {
     fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>>;
     fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>>;
     fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>>;
+    /// As [`Cluster::layer`], for a save of the layer: answered from a view
+    /// that has caught up with everything agreed before the worker started.
+    fn layer_to_write(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.layer(layer)
+    }
+    /// As [`Cluster::state`], for a write of the point's state.
+    fn state_to_write(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.state(point)
+    }
     fn tell(&self, told: Told);
 }

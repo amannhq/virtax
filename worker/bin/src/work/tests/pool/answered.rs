@@ -85,6 +85,7 @@ async fn an_ask_while_a_grant_waits_for_the_cluster_never_learns_its_place() {
             question: 1,
             ask: Some(wire::asked::Ask::Layer(wire::AskLayer {
                 layer: name.into(),
+                ..Default::default()
             })),
         },
     )

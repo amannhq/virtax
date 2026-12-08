@@ -256,6 +256,7 @@ async fn a_layer_whose_only_trace_is_a_grant_of_this_worker_on_its_way_is_answer
         question: 3,
         ask: Some(wire::asked::Ask::Layer(wire::AskLayer {
             layer: layer.0.clone(),
+            ..Default::default()
         })),
     };
     let answered = answer(&cluster, asked(&layer)).await;
