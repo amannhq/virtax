@@ -1408,6 +1408,50 @@ pub fn not_let_go(state: &proto::State, disk: &str) -> Option<model::DiskNotLetG
         })
 }
 
+/// Why a copy of `disk` is refused for the cluster's state as `state` has
+/// it: the disk is still being let go ([`not_let_go`]), or it holds a layer
+/// let go without being made whole ([`not_whole`]). Control's API asks it
+/// before it proposes a copy, and from the fourth rules on the copy's own
+/// change asks it again of the state it lands on.
+pub fn copy_refused(state: &proto::State, disk: &str) -> Option<Refusal> {
+    not_let_go(state, disk)
+        .map(Refusal::from)
+        .or_else(|| not_whole(state, disk).map(Refusal::from))
+}
+
+/// Why a capture of `machine` is refused for the cluster's state as `state`
+/// has it: the machine is on its way between two workers, a disk of it is
+/// still being let go, or one holds a layer let go without being made whole;
+/// none for a machine `state` does not have. Asked as [`copy_refused`] is.
+pub fn capture_refused(state: &proto::State, machine: &str) -> Option<Refusal> {
+    let machine = state.machines.iter().find(|placed| placed.id == machine)?;
+    let disks: Vec<&str> = blocks(machine.shape.as_ref())
+        .map(|block| block.disk.as_str())
+        .collect();
+    if let Some(arriving) = &machine.arriving {
+        return Some(
+            model::DiskNotLetGo {
+                disk: disks
+                    .first()
+                    .map(|disk| String::from(*disk))
+                    .unwrap_or_default(),
+                worker: arriving.from.clone(),
+            }
+            .into(),
+        );
+    }
+    disks
+        .iter()
+        .find_map(|disk| not_let_go(state, disk))
+        .map(Refusal::from)
+        .or_else(|| {
+            disks
+                .iter()
+                .find_map(|disk| not_whole(state, disk))
+                .map(Refusal::from)
+        })
+}
+
 /// The volumes of a disk, those whose chain has a layer, or every volume
 /// when neither is given, as `state` has them: who has each open or still holds it, and each layer of its chain,
 /// live or frozen, whole or not, and how many segments it has.
@@ -1784,6 +1828,11 @@ fn settle_copies(state: &mut proto::State) {
 mod copy_tests;
 
 fn copy_disk(state: &mut proto::State, change: proto::CopyDisk) -> Applied {
+    if crate::rules::fourth(state)
+        && let Some(refusal) = copy_refused(state, &change.disk)
+    {
+        return Err(refusal);
+    }
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     let at = disk_at(state, &change.disk)?;
@@ -2743,6 +2792,9 @@ mod point_carried_tests;
 mod rules_tests;
 
 #[cfg(test)]
+mod fourth_tests;
+
+#[cfg(test)]
 mod point_failed_tests;
 
 #[cfg(test)]
@@ -3150,6 +3202,11 @@ fn services(state: &mut proto::State, change: proto::SetServices) -> Applied {
 }
 
 fn capture(state: &mut proto::State, change: proto::CaptureMachine) -> Applied {
+    if crate::rules::fourth(state)
+        && let Some(refusal) = capture_refused(state, &change.machine)
+    {
+        return Err(refusal);
+    }
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     let at = machine_at(state, &change.machine)?;
@@ -3678,6 +3735,11 @@ fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
         Some(Reported::Empty(layer)) => empty(state, &layer),
         Some(Reported::Waiting(report)) => waiting(state, report),
         Some(Reported::Taken(taken)) => {
+            if crate::rules::fourth(state)
+                && let Some(refusal) = taken_of_failed(state, &taken.point)
+            {
+                return Err(refusal);
+            }
             given(&taken.point, "the point that was taken")?;
             let of = taken
                 .of
@@ -3775,6 +3837,22 @@ fn segment_taken(segment: &proto::Segment) -> Refusal {
     .into()
 }
 
+/// Why a worker's word that it took `point` changes nothing: the cluster has
+/// the point as failed, and a failed point never becomes ready. The leader
+/// asks it before it proposes such a word, and from the fourth rules on the
+/// word's own change asks it again of the state it lands on.
+pub fn taken_of_failed(state: &proto::State, point: &str) -> Option<Refusal> {
+    let point = state.points.iter().find(|known| known.id == point)?;
+    let why = point.failed.clone()?;
+    Some(
+        model::PointFailed {
+            point: point.id.clone(),
+            why,
+        }
+        .into(),
+    )
+}
+
 fn kept(state: &mut proto::State, point: String) -> Applied {
     let layer = proto::StoredLayerName {
         name: Some(proto::stored_layer_name::Name::State(point.clone())),
@@ -3795,7 +3873,11 @@ fn kept(state: &mut proto::State, point: String) -> Applied {
     if let Some(taken) = taken {
         taken.kept = true;
     }
-    if !judged && let Some(known) = state.points.iter_mut().find(|known| known.id == point) {
+    let fourth = crate::rules::fourth(state);
+    if !judged
+        && let Some(known) = state.points.iter_mut().find(|known| known.id == point)
+        && !(fourth && known.failed.is_some())
+    {
         known.ready = true;
     }
     settle_points(state);
@@ -3956,6 +4038,7 @@ fn settle_points(state: &mut proto::State) {
             })
         })
     };
+    let fourth = crate::rules::fourth(state);
     let mut ready_points = Vec::new();
     for taken in &state.taken {
         let memory = taken.taken.as_ref().is_none_or(|made| {
@@ -3964,7 +4047,12 @@ fn settle_points(state: &mut proto::State) {
                 .flat_map(|region| region.layers.iter())
                 .all(|layer| whole.contains(&memory_layer(layer)))
         });
-        if let Some(point) = state.points.iter().find(|point| point.id == taken.point) {
+        if let Some(point) = state
+            .points
+            .iter()
+            .find(|point| point.id == taken.point)
+            .filter(|point| !(fourth && point.failed.is_some()))
+        {
             let ready = taken.kept && memory && disks_whole(state, point);
             ready_points.push((point.id.clone(), ready));
         }

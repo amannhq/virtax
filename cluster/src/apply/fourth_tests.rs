@@ -1,0 +1,599 @@
+//! What changes under the fourth rules, each beside what the third rules do
+//! with the same changes: a copy or a capture is refused at its own change
+//! for a disk that is not let go or not whole there, and a failed point is
+//! never taken nor marked ready. Each case has the change that crosses it
+//! agreed between the door's look and the change itself.
+
+use super::*;
+
+fn change(change: Change) -> proto::Change {
+    proto::Change {
+        change: Some(change),
+    }
+}
+
+fn done(outcome: Outcome) -> Answer {
+    match outcome {
+        Outcome::Done(answer) => answer,
+        Outcome::Refused(refusal) => panic!("refused: {refusal:?}"),
+    }
+}
+
+fn refused(outcome: Outcome) -> Refusal {
+    match outcome {
+        Outcome::Refused(refusal) => refusal,
+        Outcome::Done(answer) => panic!("done: {answer:?}"),
+    }
+}
+
+fn reported(reported: Reported) -> proto::Change {
+    change(Change::Reported(proto::Reported {
+        reported: Some(reported),
+        ..Default::default()
+    }))
+}
+
+fn by(by: &str, sequence: u64, reported: Reported) -> proto::Change {
+    change(Change::Reported(proto::Reported {
+        reported: Some(reported),
+        by: String::from(by),
+        incarnation: 1,
+        sequence,
+    }))
+}
+
+fn at(rules: u32, state: &proto::State) -> proto::State {
+    proto::State {
+        rules,
+        ..state.clone()
+    }
+}
+
+/// Raises `state` to the fourth rules by the change that does it, every node
+/// it knows having said its build applies them.
+fn raised(state: &mut proto::State) {
+    state
+        .control_builds
+        .insert(String::from("ctl-0"), String::from("b"));
+    state
+        .control_applies
+        .insert(String::from("ctl-0"), crate::APPLIES);
+    for member in &mut state.members {
+        member.health = proto::Health::Alive as i32;
+        member.applies = Some(crate::APPLIES);
+    }
+    done(apply(
+        state,
+        change(Change::RaiseRules(proto::RaiseRules { to: 4 })),
+    ));
+    assert!(crate::rules::fourth(state));
+}
+
+/// Applies `last` at the third and at the fourth rules to `state`, and
+/// answers what each came to: the fourth must refuse it as `door` would have
+/// refused it, had the door looked at that state, and change nothing.
+fn third_and_fourth(
+    state: &proto::State,
+    last: &proto::Change,
+    door: impl Fn(&proto::State) -> Option<Refusal>,
+) -> (proto::State, Refusal) {
+    let mut third = at(3, state);
+    done(apply(&mut third, last.clone()));
+    let mut fourth = at(4, state);
+    let before = fourth.clone();
+    let refusal = refused(apply(&mut fourth, last.clone()));
+    assert_eq!(Some(&refusal), door(&before).as_ref(), "the door's refusal");
+    assert!(fourth == before, "a refused change changes nothing");
+    (third, refusal)
+}
+
+const LIVE: &str = "d1-live";
+
+fn place(at: u64) -> proto::Segment {
+    proto::Segment {
+        on: String::from("pool"),
+        at,
+        r#use: None,
+    }
+}
+
+/// A machine m1 running on w1 with its disk d1, two places granted to the
+/// disk's live layer by w1, moving to w2.
+fn moving() -> proto::State {
+    let mut state = proto::State::default();
+    for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
+        done(apply(
+            &mut state,
+            change(Change::Join(proto::JoinNode {
+                name: String::from(name),
+                at: String::from(at),
+                kind: proto::NodeKind::Worker as i32,
+                applies: None,
+            })),
+        ));
+        done(apply(
+            &mut state,
+            change(Change::Health(proto::FoundHealth {
+                node: String::from(name),
+                found: proto::Found::Alive as i32,
+            })),
+        ));
+    }
+    done(apply(
+        &mut state,
+        change(Change::CreateNetwork(proto::CreateNetwork {
+            id: String::from("n1"),
+            made: None,
+            described: None,
+            range: None,
+        })),
+    ));
+    done(apply(
+        &mut state,
+        change(Change::CreateDisk(proto::CreateDisk {
+            id: String::from("d1"),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: String::from(LIVE),
+            base: String::from("d1-base"),
+        })),
+    ));
+    done(apply(
+        &mut state,
+        reported(Reported::Ready(proto::ReadyDisk {
+            disk: String::from("d1"),
+            size: 0,
+            says: None,
+        })),
+    ));
+    done(apply(
+        &mut state,
+        change(Change::CreateMachine(proto::CreateMachine {
+            id: String::from("m1"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    disk: String::from("d1"),
+                    size: Some(model::Size {
+                        cpus: 2,
+                        memory: 1 << 30,
+                        most: None,
+                    }),
+                })),
+            }),
+            described: None,
+            devices: vec![proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                    name: String::from("eth0"),
+                    network: String::from("n1"),
+                    address: String::from("10.1.0.2"),
+                    ..Default::default()
+                })),
+            }],
+            on: String::from("w1"),
+        })),
+    ));
+    done(apply(
+        &mut state,
+        reported(Reported::Transition(proto::Transition {
+            machine: String::from("m1"),
+            to: Phase::Running as i32,
+            on: String::from("w1"),
+        })),
+    ));
+    for (sequence, at) in [(1, 7), (2, 9)] {
+        done(apply(
+            &mut state,
+            by(
+                "w1",
+                sequence,
+                Reported::Granted(proto::reported::Granted {
+                    granted: Some(place(at)),
+                    to: Some(disk_layer(LIVE)),
+                    by: String::from("w1"),
+                    also: Vec::new(),
+                }),
+            ),
+        ));
+    }
+    done(apply(
+        &mut state,
+        change(Change::MoveMachine(proto::MoveMachine {
+            machine: String::from("m1"),
+            to: String::from("w2"),
+            held_still_at_most: None,
+        })),
+    ));
+    state.rules = 3;
+    state
+}
+
+fn switch() -> proto::Change {
+    change(Change::Switch(proto::Switch {
+        machine: String::from("m1"),
+        from: String::from("w1"),
+        to: String::from("w2"),
+        volumes: vec![proto::switch::Volume {
+            volume: String::from("d1"),
+            live: String::from(LIVE),
+            end: 4096,
+            sequence: 12,
+            held: vec![place(7), place(9)],
+        }],
+        incarnation: 1,
+        sequence: 2,
+    }))
+}
+
+fn copy(disk: &str) -> proto::Change {
+    change(Change::CopyDisk(proto::CopyDisk {
+        id: format!("{disk}-copy"),
+        made: None,
+        disk: String::from(disk),
+        described: None,
+        live: format!("{disk}-copy-live"),
+        source_live: format!("{disk}-next-live"),
+    }))
+}
+
+fn capture(state: &proto::State, machine: &str, point: &str) -> proto::Change {
+    let placed = &state.machines[machine_at(state, machine).expect("the machine")];
+    change(Change::CaptureMachine(proto::CaptureMachine {
+        machine: String::from(machine),
+        point: String::from(point),
+        disks: blocks(placed.shape.as_ref())
+            .map(|block| proto::CapturedDisk {
+                name: block.name.clone(),
+                disk: format!("{point}-{}", block.name),
+                live: format!("{point}-{}-live", block.name),
+            })
+            .collect(),
+        ..Default::default()
+    }))
+}
+
+fn not_let_go_by(refusal: &Refusal, worker: &str) {
+    assert_eq!(refusal.detail_type, "virtax.machine.DiskNotLetGo");
+    assert_eq!(
+        model::DiskNotLetGo::decode(refusal.detail.as_slice()).expect("its detail"),
+        model::DiskNotLetGo {
+            disk: String::from("d1"),
+            worker: String::from(worker),
+        }
+    );
+}
+
+#[test]
+fn a_copy_the_door_let_through_is_refused_under_the_fourth_rules_when_a_switch_lands_first() {
+    let mut state = moving();
+    assert_eq!(
+        copy_refused(&state, "d1"),
+        None,
+        "the door lets the copy through"
+    );
+    done(apply(&mut state, switch()));
+    let (third, refusal) = third_and_fourth(&state, &copy("d1"), |state| copy_refused(state, "d1"));
+    not_let_go_by(&refusal, "w1");
+    assert!(
+        third.disks.iter().any(|disk| disk.id == "d1-copy"),
+        "the third rules copy it, as every build before did"
+    );
+}
+
+#[test]
+fn a_capture_the_door_let_through_is_refused_under_the_fourth_rules_when_a_switch_lands_first() {
+    let mut state = moving();
+    assert_eq!(
+        capture_refused(&state, "m1"),
+        None,
+        "the door lets it through"
+    );
+    let captured = capture(&state, "m1", "p1");
+    done(apply(&mut state, switch()));
+    let (third, refusal) =
+        third_and_fourth(&state, &captured, |state| capture_refused(state, "m1"));
+    not_let_go_by(&refusal, "w1");
+    assert!(third.points.iter().any(|point| point.id == "p1"));
+}
+
+fn held(by: &str, layer: &str, at: u64) -> proto::Segment {
+    proto::Segment {
+        on: String::from("pool"),
+        at,
+        r#use: Some(proto::segment::Use::Held(proto::segment::Held {
+            by: String::from(by),
+            layer: Some(disk_layer(layer)),
+            ..Default::default()
+        })),
+    }
+}
+
+/// Disk d1 held by w1 and open nowhere: w1 froze its layer l0, whose places
+/// it still holds, and stopped before l0 was told whole; its live layer l1
+/// has nothing in the pool. Its machine, when it has one, is hibernated.
+fn frozen_unfinished(machine: bool) -> proto::State {
+    let shape = model::Shape {
+        devices: vec![model::Device {
+            kind: Some(model::device::Kind::Block(model::BlockDevice {
+                name: String::from(BOOT_BLOCK),
+                disk: String::from("d1"),
+                ..Default::default()
+            })),
+        }],
+        ..Default::default()
+    };
+    let mut placed = proto::Placed {
+        id: String::from("m1"),
+        on: Some(String::from("w1")),
+        shape: Some(shape),
+        ..Default::default()
+    };
+    placed.set_phase(Phase::Hibernated);
+    placed.set_wanted(Phase::Hibernated);
+    proto::State {
+        rules: 3,
+        disks: vec![model::Disk {
+            id: String::from("d1"),
+            size: 1 << 30,
+            ready: true,
+            ..Default::default()
+        }],
+        volumes: vec![proto::Volume {
+            name: String::from("d1"),
+            size: 1 << 30,
+            chain: vec![chain_layer("l0", Is::Frozen), chain_layer("l1", Is::Live)],
+            open: None,
+            held: Some(String::from("w1")),
+            left: None,
+        }],
+        layers: vec![
+            proto::StoredLayer {
+                layer: Some(disk_layer("l0")),
+                ..Default::default()
+            },
+            proto::StoredLayer {
+                layer: Some(disk_layer("l1")),
+                ..Default::default()
+            },
+        ],
+        segments: vec![held("w1", "l0", 0), held("w1", "l0", 1)],
+        machines: if machine { vec![placed] } else { Vec::new() },
+        ..Default::default()
+    }
+}
+
+fn let_go_unwhole() -> proto::Change {
+    by(
+        "w1",
+        1,
+        Reported::Dropped(proto::reported::Dropped {
+            node: String::from("w1"),
+            volumes: vec![String::from("d1")],
+        }),
+    )
+}
+
+fn not_whole_by(refusal: &Refusal) {
+    assert_eq!(refusal.detail_type, "virtax.machine.DiskNotWhole");
+    assert_eq!(
+        model::DiskNotWhole::decode(refusal.detail.as_slice()).expect("its detail"),
+        model::DiskNotWhole {
+            disk: String::from("d1"),
+            worker: Some(String::from("w1")),
+        }
+    );
+}
+
+/// Whether some disk records `layer` as frozen in its chain other than d1.
+fn shared_elsewhere(state: &proto::State, layer: &str) -> bool {
+    state.volumes.iter().any(|volume| {
+        volume.name != "d1"
+            && volume
+                .chain
+                .iter()
+                .any(|known| known.layer == layer && known.is() == Is::Frozen)
+    })
+}
+
+#[test]
+fn a_copy_the_door_let_through_is_refused_under_the_fourth_rules_when_the_disk_is_let_go_unwhole_first()
+ {
+    let mut state = frozen_unfinished(false);
+    assert_eq!(
+        copy_refused(&state, "d1"),
+        None,
+        "w1 still holds it: whole to the door"
+    );
+    done(apply(&mut state, let_go_unwhole()));
+    let (third, refusal) = third_and_fourth(&state, &copy("d1"), |state| copy_refused(state, "d1"));
+    not_whole_by(&refusal);
+    assert!(
+        shared_elsewhere(&third, "l0"),
+        "the third rules record the unsealed l0 as the copy's frozen layer"
+    );
+}
+
+#[test]
+fn a_capture_the_door_let_through_is_refused_under_the_fourth_rules_when_the_disk_is_let_go_unwhole_first()
+ {
+    let mut state = frozen_unfinished(true);
+    assert_eq!(
+        capture_refused(&state, "m1"),
+        None,
+        "the door lets it through"
+    );
+    let captured = capture(&state, "m1", "p1");
+    done(apply(&mut state, let_go_unwhole()));
+    let (third, refusal) =
+        third_and_fourth(&state, &captured, |state| capture_refused(state, "m1"));
+    not_whole_by(&refusal);
+    assert!(shared_elsewhere(&third, "l0"));
+}
+
+#[test]
+fn copy_and_capture_go_through_under_the_fourth_rules_where_nothing_crossed() {
+    let mut state = at(4, &running());
+    let captured = capture(&state, "m1", "p1");
+    done(apply(&mut state, captured));
+    let mut state = at(4, &moving());
+    done(apply(&mut state, copy("d1")));
+}
+
+#[test]
+fn the_door_and_the_change_answer_a_capture_of_an_arriving_machine_alike() {
+    let mut state = moving();
+    done(apply(&mut state, switch()));
+    let refusal = capture_refused(&state, "m1").expect("refused");
+    assert_eq!(
+        (refusal.code, refusal.reason.as_str()),
+        (
+            tonic::Code::FailedPrecondition as i32,
+            <model::DiskNotLetGo as Failure>::REASON
+        )
+    );
+    assert_eq!(capture_refused(&state, "no-such-machine"), None);
+}
+
+fn running() -> proto::State {
+    let mut state = moving();
+    state.machines[0].moving = None;
+    state
+}
+
+fn point<'a>(state: &'a proto::State, id: &str) -> &'a model::Point {
+    state
+        .points
+        .iter()
+        .find(|point| point.id == id)
+        .expect("the point")
+}
+
+fn taken(point: &str) -> proto::Change {
+    reported(Reported::Taken(proto::TakenHere {
+        point: String::from(point),
+        of: Some(proto::Taken::default()),
+        machine: String::new(),
+    }))
+}
+
+fn stopped(state: &mut proto::State) {
+    done(apply(
+        state,
+        change(Change::StopMachine(proto::StopMachine {
+            machine: String::from("m1"),
+            force: true,
+            grace: 0,
+        })),
+    ));
+    done(apply(
+        state,
+        reported(Reported::Transition(proto::Transition {
+            machine: String::from("m1"),
+            to: Phase::Stopped as i32,
+            on: String::from("w1"),
+        })),
+    ));
+}
+
+fn kept_state(state: &mut proto::State, point: &str) {
+    done(apply(
+        state,
+        reported(Reported::Granted(proto::reported::Granted {
+            granted: Some(place(100)),
+            to: Some(proto::StoredLayerName {
+                name: Some(proto::stored_layer_name::Name::State(String::from(point))),
+            }),
+            by: String::from("w1"),
+            also: Vec::new(),
+        })),
+    ));
+    done(apply(state, reported(Reported::Kept(String::from(point)))));
+}
+
+/// m1's point p1, captured while it ran, failed as m1 stopped before its
+/// state was kept.
+fn failed_point() -> proto::State {
+    let mut state = running();
+    let captured = capture(&state, "m1", "p1");
+    done(apply(&mut state, captured));
+    assert_eq!(
+        taken_of_failed(&state, "p1"),
+        None,
+        "the leader lets the word through"
+    );
+    stopped(&mut state);
+    assert!(point(&state, "p1").failed.is_some());
+    state
+}
+
+#[test]
+fn a_taken_point_the_leader_let_through_is_refused_under_the_fourth_rules_when_it_failed_first() {
+    let state = failed_point();
+    let (third, refusal) =
+        third_and_fourth(&state, &taken("p1"), |state| taken_of_failed(state, "p1"));
+    assert_eq!(refusal.detail_type, "virtax.machine.PointFailed");
+    assert!(
+        third.taken.iter().any(|known| known.point == "p1"),
+        "the third rules record a failed point as taken, as every build before did"
+    );
+}
+
+#[test]
+fn a_failed_point_becomes_ready_under_the_third_rules_and_never_under_the_fourth() {
+    let mut third = failed_point();
+    done(apply(&mut third, taken("p1")));
+    done(apply(
+        &mut third,
+        reported(Reported::Granted(proto::reported::Granted {
+            granted: Some(place(50)),
+            to: Some(disk_layer("d1-base")),
+            by: String::from("w1"),
+            also: Vec::new(),
+        })),
+    ));
+    for layer in ["d1-base", LIVE] {
+        done(apply(
+            &mut third,
+            reported(Reported::Whole(disk_layer(layer))),
+        ));
+    }
+    let mut fourth = third.clone();
+    raised(&mut fourth);
+    kept_state(&mut third, "p1");
+    assert!(
+        point(&third, "p1").ready,
+        "the third rules mark it ready, failed as it is"
+    );
+    kept_state(&mut fourth, "p1");
+    let failed = point(&fourth, "p1");
+    assert!(failed.failed.is_some() && !failed.ready);
+}
+
+#[test]
+fn a_failed_point_without_a_taken_record_is_never_marked_ready_by_its_kept_state_under_the_fourth_rules()
+ {
+    let mut third = failed_point();
+    let mut fourth = at(4, &third);
+    kept_state(&mut third, "p1");
+    assert!(point(&third, "p1").ready);
+    kept_state(&mut fourth, "p1");
+    assert!(!point(&fourth, "p1").ready);
+}
+
+#[test]
+fn the_rules_raised_between_the_doors_look_and_the_change_refuse_it() {
+    let mut state = moving();
+    assert_eq!(copy_refused(&state, "d1"), None);
+    done(apply(&mut state, switch()));
+    raised(&mut state);
+    let before = state.clone();
+    not_let_go_by(&refused(apply(&mut state, copy("d1"))), "w1");
+    assert!(state == before);
+    let mut state = failed_point();
+    raised(&mut state);
+    let before = state.clone();
+    let refusal = refused(apply(&mut state, taken("p1")));
+    assert_eq!(refusal.detail_type, "virtax.machine.PointFailed");
+    assert!(state == before);
+}

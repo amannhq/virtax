@@ -954,6 +954,9 @@ mod base_tests;
 mod held_tests;
 
 #[cfg(test)]
+mod fourth_tests;
+
+#[cfg(test)]
 mod replay_tests;
 
 #[cfg(test)]

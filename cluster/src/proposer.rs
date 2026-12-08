@@ -492,15 +492,7 @@ fn without_taken_of_failed(
         let Some(Reported::Taken(taken)) = reported.reported.as_ref() else {
             return None;
         };
-        let point = state.points.iter().find(|point| point.id == taken.point)?;
-        let why = point.failed.clone()?;
-        Some(
-            virtax_machine::proto::PointFailed {
-                point: point.id.clone(),
-                why,
-            }
-            .into(),
-        )
+        crate::apply::taken_of_failed(state, &taken.point)
     };
     match change.change {
         Some(C::Reported(reported)) => match failed(&reported) {
