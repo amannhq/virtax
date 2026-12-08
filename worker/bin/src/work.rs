@@ -4972,7 +4972,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         failed = true;
                     }
                 }
-                let mut failures: Vec<(PointId, String)> = Vec::new();
+                let mut failures: Vec<(PointId, Unthrough)> = Vec::new();
                 let mut captures = captures.into_iter();
                 while let Some((point, found)) = captures.next() {
                     use tracing::Instrument;
@@ -4980,7 +4980,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         failures.extend(
                             std::iter::once(point)
                                 .chain(captures.by_ref().map(|(point, _)| point))
-                                .map(|point| (point, String::from(NOT_TRIED))),
+                                .map(|point| (point, Unthrough::NotTried)),
                         );
                         break;
                     }
@@ -5015,7 +5015,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                         }
                         Err(error) => {
                             tracing::error!(%point, "{error:#}");
-                            failures.push((point, format!("{error:#}")));
+                            failures.push((point, Unthrough::Failed(format!("{error:#}"))));
                         }
                     }
                 }
@@ -8668,15 +8668,35 @@ fn held_steps(
     through
 }
 
-/// Why a capture is not tried in a pass: its machine's vmm left before it.
-const NOT_TRIED: &str = "not tried, as the machine does not run on this worker any more";
+/// Why a capture of a machine did not go through in a pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Unthrough {
+    /// It was tried and failed, for this reason.
+    Failed(String),
+    /// It was not tried: the machine's vmm left this worker before it.
+    NotTried,
+}
+
+impl std::fmt::Display for Unthrough {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(why) => f.write_str(why),
+            Self::NotTried => {
+                f.write_str("not tried, as the machine does not run on this worker any more")
+            }
+        }
+    }
+}
 
 /// Says on machine `id` what of its captures this pass did not get through,
 /// each with why (one failed, or was not tried as the machine no longer runs
 /// here), all of them together; or that none waits, when every one went
 /// through. It is made from this pass alone, so it says what waits now.
-fn say_captures(id: &MachineId, failures: &[(PointId, String)]) {
-    let untried = failures.iter().filter(|(_, why)| why == NOT_TRIED).count();
+fn say_captures(id: &MachineId, failures: &[(PointId, Unthrough)]) {
+    let untried = failures
+        .iter()
+        .filter(|(_, why)| matches!(why, Unthrough::NotTried))
+        .count();
     let again = match (untried, failures.len() - untried) {
         (0, _) => "tried again",
         (_, 0) => "tried once it runs here again",
