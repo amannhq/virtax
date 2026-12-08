@@ -126,6 +126,12 @@ pub struct Real {
     free: Mutex<Option<Arc<Free>>>,
     #[cfg_attr(not(test), allow(dead_code))]
     held_back: Arc<std::sync::atomic::AtomicBool>,
+    /// For tests: the next grant's first proposal is made and its answer lost.
+    #[cfg(test)]
+    unknown_once: std::sync::atomic::AtomicBool,
+    /// For tests: grants wait here before they are proposed.
+    #[cfg(test)]
+    grants_held: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 /// The worker's view last made, and the state of the cluster it was made of.
@@ -147,8 +153,13 @@ struct Free {
 #[derive(Default)]
 struct Granted {
     places: Places,
-    /// The same places by the layer they were granted to.
+    /// The places given to the storage server (their grants agreed), by the
+    /// layer they were granted to: never a place picked and not agreed yet.
     to: BTreeMap<AnyLayer, Vec<(PoolVolumeName, u64)>>,
+    /// The places picked for a layer whose grant the cluster may or may not
+    /// have made: kept out of the free places, never given until the agreed
+    /// state holds one for its layer, and then given at that layer's next ask.
+    unsure: BTreeMap<AnyLayer, Vec<(PoolVolumeName, u64)>>,
     checked: Option<Arc<cluster::State>>,
     /// Only to be fast: how many of `places` are free in the agreed state
     /// checked against, and the position every place below which is taken
@@ -156,6 +167,14 @@ struct Granted {
     /// at every grant in debug builds.
     unagreed: u64,
     from: usize,
+}
+
+/// What became of a grant proposed to the cluster.
+enum Fate {
+    Agreed,
+    Refused(String),
+    /// An answer was lost on some try: the cluster may or may not have made it.
+    Unsure(String),
 }
 
 fn held_places(agreed: &cluster::State) -> Places {
@@ -330,6 +349,10 @@ impl Real {
             agreed_views: Mutex::new(None),
             free: Mutex::new(None),
             held_back,
+            #[cfg(test)]
+            unknown_once: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            grants_held: Mutex::new(None),
             proof: proof.clone(),
             triggers,
         });
@@ -352,6 +375,20 @@ impl Real {
     /// shared by every caller until the state moves on.
     fn view_of(&self, made: &Views, of: Arc<cluster::State>) -> Arc<State> {
         shared_view(made, of, |state| self.view(state))
+    }
+
+    /// For tests: the next grant's first proposal is made and its answer lost.
+    #[cfg(test)]
+    pub fn lose_the_next_grant_s_answer(&self) {
+        self.unknown_once
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// For tests: grants wait before they are proposed until `held` is
+    /// notified, or go on at once with none.
+    #[cfg(test)]
+    pub fn hold_grants(&self, held: Option<Arc<tokio::sync::Notify>>) {
+        *self.grants_held.lock().expect("a test's hold") = held;
     }
 
     /// Holds this worker's reports back from the cluster, as when agreement
@@ -1291,6 +1328,138 @@ impl Real {
         }
     }
 
+    /// Proposes a grant at once, past this worker's reports on their way, and
+    /// says whether the cluster agreed it, refused it, or may or may not have
+    /// made it (an answer was lost on any try): a grant is proposed again on a
+    /// failed try, and a try whose answer was lost may have been agreed.
+    async fn propose_grant(&self, reported: cluster::Reported) -> Fate {
+        let change = cluster::Change {
+            change: Some(cluster::change::Change::Reported(cluster::Reported {
+                by: String::new(),
+                ..reported
+            })),
+        };
+        let proposer = Arc::clone(self.cluster.proposer());
+        let mut tries = 0;
+        let mut unknown = false;
+        #[cfg(test)]
+        {
+            let held = self.grants_held.lock().expect("a test's hold").clone();
+            if let Some(held) = held {
+                held.notified().await;
+            }
+        }
+        #[cfg(test)]
+        if self
+            .unknown_once
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = proposer.propose(change.clone()).await;
+            unknown = true;
+        }
+        loop {
+            match proposer.propose(change.clone()).await {
+                Ok((at, outcome)) => {
+                    let _ = self.cluster.repository().reached(at).await;
+                    self.changed.send_modify(|generation| *generation += 1);
+                    return match outcome {
+                        Some(virtax_cluster::apply::Outcome::Refused(refusal)) if unknown => {
+                            Fate::Unsure(refusal.reason)
+                        }
+                        Some(virtax_cluster::apply::Outcome::Refused(refusal)) => {
+                            Fate::Refused(refusal.reason)
+                        }
+                        Some(virtax_cluster::apply::Outcome::Done(_)) | None => Fate::Agreed,
+                    };
+                }
+                Err(error) => {
+                    unknown |= matches!(error, virtax_cluster::NotProposed::Unknown(_));
+                    let last = tries >= NOW_TRIES
+                        || matches!(error, virtax_cluster::NotProposed::TooLarge { .. });
+                    if last {
+                        let why = format!("the cluster did not take it: {error}");
+                        return match unknown {
+                            true => Fate::Unsure(why),
+                            false => Fate::Refused(why),
+                        };
+                    }
+                    tries += 1;
+                    tracing::debug!(%error, "proposing a grant again");
+                    tokio::time::sleep(AGAIN).await;
+                }
+            }
+        }
+    }
+
+    /// Whether the agreed state holds `placed` for `layer`, by this worker.
+    fn agreed_holds(&self, placed: &Placed, layer: &AnyLayer) -> bool {
+        let Some(stored) = reported::layer(layer) else {
+            return false;
+        };
+        let (_, agreed) = self.cluster.repository().agreed();
+        agreed.segments.iter().any(|segment| {
+            segment.on == placed.on.0
+                && segment.at == placed.at
+                && matches!(&segment.r#use, Some(cluster::segment::Use::Held(held))
+                    if held.by == self.node.0 && held.layer.as_ref() == Some(&stored))
+        })
+    }
+
+    /// Gives `placed`, whose grant to `layer` the cluster agreed: from now on
+    /// it is answered to the storage server as the layer's.
+    fn answered(&self, placed: &Placed, layer: &AnyLayer) {
+        let mut granted = self.granted.lock().expect("the grants are not poisoned");
+        granted
+            .to
+            .entry(layer.clone())
+            .or_default()
+            .push((placed.on.clone(), placed.at));
+    }
+
+    /// Keeps `placed` out of the free places while its grant to `layer` may
+    /// or may not have been made.
+    fn unsure(&self, placed: &Placed, layer: &AnyLayer) {
+        let mut granted = self.granted.lock().expect("the grants are not poisoned");
+        granted
+            .unsure
+            .entry(layer.clone())
+            .or_default()
+            .push((placed.on.clone(), placed.at));
+    }
+
+    /// A place picked for `layer` earlier whose grant was not known to be
+    /// agreed and that the agreed state now holds for it: given from now on.
+    fn unsure_now_agreed(&self, layer: &AnyLayer) -> Option<Placed> {
+        let unsure: Vec<(PoolVolumeName, u64)> = {
+            let granted = self.granted.lock().expect("the grants are not poisoned");
+            granted.unsure.get(layer).cloned().unwrap_or_default()
+        };
+        let found = unsure.into_iter().find(|(on, at)| {
+            self.agreed_holds(
+                &Placed {
+                    on: on.clone(),
+                    at: *at,
+                    by: self.node.clone(),
+                },
+                layer,
+            )
+        })?;
+        let placed = Placed {
+            on: found.0.clone(),
+            at: found.1,
+            by: self.node.clone(),
+        };
+        {
+            let mut granted = self.granted.lock().expect("the grants are not poisoned");
+            if let Some(places) = granted.unsure.get_mut(layer) {
+                places.retain(|place| *place != found);
+            }
+            granted.unsure.retain(|_, places| !places.is_empty());
+        }
+        self.answered(&placed, layer);
+        Some(placed)
+    }
+
     /// Takes back a place this worker granted to `layer` whose grant the
     /// cluster did not agree: it is never given, and may be granted again.
     fn not_granted(&self, placed: &Placed, layer: &AnyLayer) {
@@ -1698,6 +1867,10 @@ impl Cluster for Real {
     }
 
     async fn grant(&self, layer: &AnyLayer) -> Result<Placed, Refused> {
+        if let Some(placed) = self.unsure_now_agreed(layer) {
+            tracing::info!(%layer, on = %placed.on, at = placed.at, "a place whose grant was not known to be agreed is held for the layer: it is given now");
+            return Ok(placed);
+        }
         if self.agreed().writes_of_an_existing_disk(layer) {
             self.while_reports_pile_up(layer).await;
         }
@@ -1747,11 +1920,6 @@ impl Cluster for Real {
             }
             let ((on, at), position) = found?;
             granted.places.insert(on.clone(), at);
-            granted
-                .to
-                .entry(layer.clone())
-                .or_default()
-                .push((on.clone(), at));
             granted.unagreed += 1;
             granted.from = position + 1;
             Placed {
@@ -1768,13 +1936,25 @@ impl Cluster for Real {
                 // is ever written to a place the cluster has as free. Proposed
                 // at once, past this worker's reports on their way, so that what
                 // a machine waits on never waits behind them.
-                let decided = match self.report_now(reported).await {
-                    Err(why) if why.starts_with(AGREED_WHILE_HELD) => Ok(()),
-                    decided => decided,
+                let fate = self.propose_grant(reported).await;
+                let unsure = matches!(fate, Fate::Unsure(_));
+                let why = match fate {
+                    Fate::Agreed => None,
+                    Fate::Refused(why) | Fate::Unsure(why) => Some(why),
                 };
-                if let Err(why) = decided {
-                    self.not_granted(&placed, layer);
-                    tracing::warn!(%layer, on = %placed.on, at = placed.at, %why, "a grant the cluster did not agree is not given");
+                if let Some(why) = why
+                    && !self.agreed_holds(&placed, layer)
+                {
+                    match unsure {
+                        true => {
+                            self.unsure(&placed, layer);
+                            tracing::warn!(%layer, on = %placed.on, at = placed.at, %why, "the cluster may or may not have agreed a grant: the place is kept out of the free places, and given if the cluster turns out to hold it for the layer");
+                        }
+                        false => {
+                            self.not_granted(&placed, layer);
+                            tracing::warn!(%layer, on = %placed.on, at = placed.at, %why, "a grant the cluster did not agree is not given");
+                        }
+                    }
                     return Err(Refused::Wrong(format!(
                         "the cluster did not agree the grant of {}:{}: {why}",
                         placed.on, placed.at
@@ -1784,6 +1964,7 @@ impl Cluster for Real {
             Reporting::Lacking(what) => tracing::warn!(what, "a grant the cluster cannot hold"),
             Reporting::Unreported => {}
         }
+        self.answered(&placed, layer);
         Ok(placed)
     }
 
