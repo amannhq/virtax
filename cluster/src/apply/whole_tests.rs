@@ -568,3 +568,61 @@ fn a_points_kept_state_names_its_places_as_a_whole_layer_does() {
         "none named, as after a restart: sealed as before"
     );
 }
+
+/// A pool of a few thousand segments and a whole that names hundreds of
+/// them: the places are found once per report, and the outcome is the same
+/// as for a small one, when they fit and when a free one is named.
+#[test]
+fn a_whole_naming_hundreds_of_places_among_thousands_of_segments_seals_as_a_small_one_does() {
+    const SEGMENTS: u64 = 6000;
+    const WRITTEN: u64 = 400;
+    let segments = |state: &mut proto::State| {
+        state.segments = (0..SEGMENTS)
+            .map(|at| match at {
+                at if at < WRITTEN => place(at, held("w1", LAYER)),
+                at if at < WRITTEN + 20 => place(at, held("w1", LAYER)),
+                at if at.is_multiple_of(2) => place(at, sealed("other")),
+                at => place(at, free()),
+            })
+            .collect();
+    };
+    let mut state = with("w1", Vec::new());
+    state.volumes.push(proto::Volume {
+        name: String::from("d2"),
+        size: 1 << 30,
+        chain: vec![chain_layer("other", Is::Live)],
+        open: Some(String::from("w2")),
+        held: Some(String::from("w2")),
+        left: None,
+    });
+    segments(&mut state);
+    let written: Vec<u64> = (0..WRITTEN).rev().collect();
+    let (_, fits) = third_and_fourth(&state, &whole("w1", Some(&written)));
+    let expected = |at: u64, freed: bool| match at {
+        at if at < WRITTEN => sealed(LAYER),
+        at if at < WRITTEN + 20 && freed => free(),
+        at if at < WRITTEN + 20 => sealed(LAYER),
+        at if at.is_multiple_of(2) => sealed("other"),
+        _ => free(),
+    };
+    assert!(
+        uses(&fits)
+            .into_iter()
+            .all(|(at, used)| used == expected(at, true)),
+        "named places sealed, the reporter's twenty unnamed ones freed, the rest untouched"
+    );
+    let mut named = written.clone();
+    named.extend([WRITTEN + 21, WRITTEN + 23, SEGMENTS + 5]);
+    let (_, misfit) = third_and_fourth(&state, &whole("w1", Some(&named)));
+    assert!(
+        uses(&misfit).into_iter().all(|(at, used)| used
+            == match at {
+                at if at == WRITTEN + 21 || at == WRITTEN + 23 || at == SEGMENTS + 5 => {
+                    sealed(LAYER)
+                }
+                at => expected(at, false),
+            }),
+        "free places named are sealed for the layer, the unknown one added, and nothing is freed"
+    );
+    assert_eq!(misfit.segments.len() as u64, SEGMENTS + 1);
+}

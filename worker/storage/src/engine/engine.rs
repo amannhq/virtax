@@ -1058,11 +1058,7 @@ impl Engine {
         let opened = match fits {
             Ok(()) => self.recovered(name, &found, Phase::Live),
             Err(_) if !found.log.is_empty() => self.replayed(name, &found, end, Phase::Live),
-            Err(_) => self.fresh(name).inspect(|layer| {
-                if !segments.iter().any(|segment| segment.layer() == Some(&any)) {
-                    layer.began_here();
-                }
-            }),
+            Err(_) => self.fresh(name),
         };
         let refused = match &opened {
             Ok(layer) => short_of_left(volume, layer, left).err(),

@@ -7,7 +7,7 @@
 //! nothing and seals everything held for the layer, as the rules before do,
 //! and says so loudly.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use super::{pool, proto};
 use proto::segment::Use;
@@ -19,8 +19,8 @@ pub(super) enum Sealing {
     /// Every place held for the layer is sealed, as under the rules before.
     AsBefore,
     /// As before, and the named places the cluster has as free are sealed for
-    /// the layer too.
-    AsBeforeAnd(Vec<proto::SegmentAt>),
+    /// the layer too: each with where the state has it, when it has it.
+    AsBeforeAnd(Vec<(proto::SegmentAt, Option<usize>)>),
     /// The named places are sealed, and the reporter's other places held for
     /// the layer are free again.
     Named {
@@ -29,11 +29,14 @@ pub(super) enum Sealing {
     },
 }
 
-fn segment_at<'a>(state: &'a proto::State, on: &str, at: u64) -> Option<&'a proto::Segment> {
-    state
-        .segments
-        .iter()
-        .find(|segment| segment.on == on && segment.at == at)
+/// Where each place is among the state's segments, the first where one is
+/// there twice: built once for a report, however many places it names.
+fn places_at(state: &proto::State) -> HashMap<(&str, u64), usize> {
+    let mut at = HashMap::with_capacity(state.segments.len());
+    for (index, segment) in state.segments.iter().enumerate() {
+        at.entry((segment.on.as_str(), segment.at)).or_insert(index);
+    }
+    at
 }
 
 fn layer_shown(layer: Option<&proto::StoredLayerName>) -> String {
@@ -72,6 +75,7 @@ pub(super) fn sealing(
         );
         return Sealing::AsBefore;
     }
+    let places = places_at(state);
     let mut named = BTreeSet::new();
     let mut free = Vec::new();
     let mut fits = true;
@@ -79,8 +83,8 @@ pub(super) fn sealing(
         if !named.insert((place.on.clone(), place.at)) {
             continue;
         }
-        let used =
-            segment_at(state, &place.on, place.at).and_then(|segment| segment.r#use.as_ref());
+        let index = places.get(&(place.on.as_str(), place.at)).copied();
+        let used = index.and_then(|index| state.segments[index].r#use.as_ref());
         let other = match used {
             Some(Use::Held(held)) if held.layer.as_ref() == Some(layer) => continue,
             Some(Use::Sealed(sealed)) if sealed.layer.as_ref() == Some(layer) => continue,
@@ -94,7 +98,7 @@ pub(super) fn sealing(
                     at = place.at,
                     "a whole or kept report names a place the cluster has as free: it is sealed for the layer, and the report frees nothing"
                 );
-                free.push(place.clone());
+                free.push((place.clone(), index));
                 fits = false;
                 continue;
             }
@@ -146,13 +150,9 @@ pub(super) fn seal(state: &mut proto::State, layer: &proto::StoredLayerName, sea
         Sealing::AsBefore => pool::seal(state, layer),
         Sealing::AsBeforeAnd(free) => {
             pool::seal(state, layer);
-            for place in free {
-                match state
-                    .segments
-                    .iter_mut()
-                    .find(|segment| segment.on == place.on && segment.at == place.at)
-                {
-                    Some(segment) => segment.r#use = sealed(layer),
+            for (place, index) in free {
+                match index {
+                    Some(index) => state.segments[index].r#use = sealed(layer),
                     None => state.segments.push(proto::Segment {
                         on: place.on,
                         at: place.at,

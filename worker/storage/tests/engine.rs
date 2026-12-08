@@ -4429,8 +4429,8 @@ fn a_layer_whole_in_the_pool_whose_whole_was_never_agreed_is_told_whole_again_wh
     let every = place.record.places_of(&frozen);
     assert_eq!(
         place.record.wholes_of(&frozen),
-        [Some(every.clone())],
-        "the storage server that wrote the layer from its first names every place of it: its log, its checkpoints and its map"
+        [None],
+        "a live layer an open found nothing of names no place: the view that answered the open may have lagged"
     );
     engine.stop();
     {
@@ -4472,5 +4472,43 @@ fn a_layer_whole_in_the_pool_whose_whole_was_never_agreed_is_told_whole_again_wh
         .filter(|segment| matches!(&segment.usage, Use::Held { layer, .. } if *layer == frozen))
         .count();
     assert_eq!(held, 0, "no place stays held for a whole layer");
+    engine.stop();
+}
+
+/// A layer is told whole with its places only when this storage server began
+/// it at a freeze: a live layer opened while the view had no place of it
+/// names none when it is whole, and the live layer the freeze began names
+/// every place of it, its log, its checkpoints and its map.
+#[test]
+fn only_a_layer_begun_at_a_freeze_names_its_places_when_it_is_whole() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let mut model = Model::new(size);
+    open_on(&place, "worker-0");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    scribble(&mut model, &disk, 51, 200);
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-1"))
+        .expect("the first freeze");
+    scribble(&mut model, &disk, 52, 200);
+    engine
+        .freeze(&VolumeName::from("v"), LayerName::from("v-2"))
+        .expect("the second freeze");
+    settle(&engine);
+    model.check(&disk);
+    let opened = AnyLayer::Disk(LayerName::from("v-0"));
+    let begun = AnyLayer::Disk(LayerName::from("v-1"));
+    assert!(place.record.whole(&opened) && place.record.whole(&begun));
+    assert_eq!(
+        place.record.wholes_of(&opened),
+        [None],
+        "opened with no place in the view: no place named"
+    );
+    assert_eq!(
+        place.record.wholes_of(&begun),
+        [Some(place.record.places_of(&begun))],
+        "begun at the freeze: every place named"
+    );
     engine.stop();
 }

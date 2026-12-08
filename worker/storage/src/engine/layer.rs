@@ -354,7 +354,9 @@ impl Layer {
     }
 
     /// Says that this storage server began the layer, and so knows every
-    /// place it is ever given.
+    /// place it is ever given: only a freeze's new live layer and an import,
+    /// never a layer an open finds nothing of, since the view that answered
+    /// the open may lag behind places already written for it.
     pub fn began_here(&self) {
         self.knows_all
             .store(true, std::sync::atomic::Ordering::Release);
