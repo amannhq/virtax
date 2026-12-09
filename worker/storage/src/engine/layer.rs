@@ -1548,6 +1548,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
     let mut told_at = Instant::now();
     let mut wait = Duration::from_millis(50);
     loop {
+        let mut crossed = false;
         let range = {
             let mut log = layer.log();
             loop {
@@ -1575,6 +1576,7 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     && log.end > ordinal_end
                 {
                     log.pushed = (u64::from(ordinal) + 1) * segment + BLOCK_U64;
+                    crossed = true;
                     continue;
                 }
                 if log.pushed < log.end {
@@ -1601,6 +1603,16 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     true => Duration::from_millis(20),
                     false => Duration::from_secs(1),
                 };
+                // A segment pushed through by a jump is said before the
+                // loop idles, with the log let go of, not once it breaks.
+                if std::mem::take(&mut crossed) {
+                    drop(log);
+                    shared.may_drop();
+                    log = layer.log();
+                    // What was written or sealed while the log was let go of
+                    // is looked at before any wait.
+                    continue;
+                }
                 if !log.quiet {
                     log.quiet = true;
                     layer.changed.notify_all();
@@ -1611,6 +1623,11 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                 };
             }
         };
+        // Past a sealed segment's end, the whole segment is pushed: more of
+        // the local copy is droppable.
+        if crossed {
+            shared.may_drop();
+        }
         let done = match range {
             Some((from, to)) => {
                 let started = std::time::Instant::now();
@@ -1647,12 +1664,20 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     through: to,
                     end,
                 });
-                {
+                let segment = layer.store.segment_size();
+                let further = {
                     let mut log = layer.log();
+                    let further = to / segment > log.pushed / segment;
                     log.pushed = to;
                     log.failure = None;
-                }
+                    further
+                };
                 layer.changed.notify_all();
+                // Only a push through another whole segment makes more of the
+                // layer's local copy droppable.
+                if further {
+                    shared.may_drop();
+                }
                 let started = Instant::now();
                 checkpoint(shared, layer, to);
                 layer.spend(1, started);
@@ -2158,6 +2183,7 @@ fn finish(shared: &Arc<Shared>, layer: &Arc<Layer>) -> Result<(), EngineError> {
     shared.tell(Told::Whole { layer: any, of });
     layer.log().phase = Phase::Whole;
     layer.changed.notify_all();
+    shared.may_drop();
     Ok(())
 }
 

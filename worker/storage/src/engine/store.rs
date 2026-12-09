@@ -63,22 +63,35 @@ pub struct Stored {
 /// Keeps each fetched chunk on the worker's disk, unless the disk is `tight`:
 /// then the chunk is only handed to whoever waits for it, so that what a read
 /// brings from the pool does not fill the disk again as room is being made.
-pub fn chunk_writer(tight: Arc<std::sync::atomic::AtomicBool>) -> mpsc::Sender<Stored> {
+/// A chunk kept is a copy of what the pool has: it is said on the writer's
+/// `droppable`.
+pub fn chunk_writer(tight: Arc<std::sync::atomic::AtomicBool>) -> ChunkWriter {
     let (sender, receiver) = mpsc::channel::<Stored>();
+    let droppable = super::shared::Droppable::default();
+    let said = Arc::clone(&droppable);
     std::thread::Builder::new()
         .name("virtax-chunks".to_owned())
         .spawn(move || {
             for stored in receiver {
                 if tight.load(Ordering::Acquire) {
                     stored.store.fetch_ended(stored.fetch.chunk);
-                } else {
-                    stored.store.keep(&stored.fetch);
+                } else if stored.store.keep(&stored.fetch) {
+                    super::shared::said_droppable(&said);
                 }
             }
         })
         .map_err(|error| tracing::error!(%error, "the chunk writer did not start"))
         .ok();
-    sender
+    ChunkWriter {
+        chunks: sender,
+        droppable,
+    }
+}
+
+/// Where fetched chunks go to be kept, and the count each one kept is said on.
+pub struct ChunkWriter {
+    pub chunks: mpsc::Sender<Stored>,
+    pub droppable: super::shared::Droppable,
 }
 
 pub struct LayerStore {
@@ -741,12 +754,14 @@ impl LayerStore {
         }
     }
 
-    fn keep(&self, fetch: &Fetch) {
+    /// Keeps a fetched chunk here; answers whether it was kept.
+    fn keep(&self, fetch: &Fetch) -> bool {
         let kept = self.keep_chunk(fetch);
         if let Err(error) = &kept {
             tracing::warn!(layer = self.name, chunk = fetch.chunk, %error, "a fetched chunk was not kept");
         }
         self.fetch_ended(fetch.chunk);
+        kept.is_ok()
     }
 
     pub(super) fn fetch_ended(&self, chunk: u64) {
@@ -858,7 +873,7 @@ mod tests {
                 SEGMENT,
                 SEGMENT / 2,
                 opening,
-                chunk_writer(Arc::default()),
+                chunk_writer(Arc::default()).chunks,
             )
             .expect("the store opens")
             .expect("the store is there")
@@ -906,7 +921,7 @@ mod tests {
                 SEGMENT,
                 SEGMENT / 2,
                 opening,
-                chunk_writer(Arc::default()),
+                chunk_writer(Arc::default()).chunks,
             )
             .expect("the store opens")
             .expect("the store is there")
@@ -1017,7 +1032,7 @@ mod tests {
             !dropping.is_finished(),
             "the drop waits for the chunk that is being kept"
         );
-        stored.store.keep(&stored.fetch);
+        let _ = stored.store.keep(&stored.fetch);
         let doomed = dropping
             .join()
             .expect("the drop ends once the chunk is kept");
@@ -1047,7 +1062,7 @@ mod tests {
             SEGMENT,
             SEGMENT / 2,
             Opening::Fresh { local_from: 0 },
-            chunk_writer(Arc::default()),
+            chunk_writer(Arc::default()).chunks,
         )
         .expect("the store opens")
         .expect("the store is there");

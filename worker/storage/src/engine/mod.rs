@@ -33,6 +33,7 @@ pub use layer::NewestCheckpoint;
 pub use layer::{LOG_BOUND_PERCENT, LogStats};
 pub use place::{Readability, readability};
 pub use pool::{FilePool, PoolFailure, PoolIo, ReadDone, WriteDone};
+pub use room::RoomKept;
 pub use virtax_host_module::Pages;
 
 pub const CHUNK: u64 = 16 << 20;

@@ -8,7 +8,7 @@ use super::EngineError;
 use super::cluster::{AnyLayer, Asking, Cluster, PoolFull, Segment, Told};
 use super::pieces::Pieces;
 use super::place::Pools;
-use super::store::Stored;
+use super::store::{ChunkWriter, Stored};
 
 pub struct Shared {
     pub layers_root: PathBuf,
@@ -22,6 +22,21 @@ pub struct Shared {
     stopped: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     whole: Mutex<std::collections::BTreeSet<super::cluster::LayerName>>,
+    droppable: Droppable,
+}
+
+/// Counts the moments a local copy may have become droppable (something
+/// pushed, made whole, let go, or a fetched chunk kept), for the room keeper
+/// to wait on: made by the chunk writer, which starts before `Shared`.
+pub type Droppable = Arc<(Mutex<u64>, std::sync::Condvar)>;
+
+/// Says on `droppable` that a local copy may have become droppable.
+pub fn said_droppable(droppable: &Droppable) {
+    let (count, changed) = &**droppable;
+    *count
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+    changed.notify_all();
 }
 
 impl Shared {
@@ -31,7 +46,7 @@ impl Shared {
         pools: Pools,
         cluster: Arc<dyn Cluster>,
         chunk: u64,
-        writer: mpsc::Sender<Stored>,
+        writer: ChunkWriter,
         pieces: Pieces,
     ) -> Self {
         Self {
@@ -41,11 +56,12 @@ impl Shared {
             pools,
             cluster,
             chunk,
-            writer: Mutex::new(writer),
+            writer: Mutex::new(writer.chunks),
             pieces,
             stopped: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
             whole: Mutex::new(std::collections::BTreeSet::new()),
+            droppable: writer.droppable,
         }
     }
 
@@ -74,6 +90,12 @@ impl Shared {
 
     pub fn halt(&self) {
         self.stopped.store(true, Ordering::Release);
+        let _held = self
+            .droppable
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.droppable.1.notify_all();
     }
 
     pub fn join(&self) {
@@ -94,13 +116,47 @@ impl Shared {
             layer: AnyLayer::Disk(layer),
             ..
         } = &told
-            && let Ok(mut whole) = self.whole.lock()
         {
-            whole.insert(layer.clone());
+            if let Ok(mut whole) = self.whole.lock() {
+                whole.insert(layer.clone());
+            }
+            // Told whole, a closed layer's directory may be let go of.
+            self.may_drop();
         }
         if !self.is_stopped() {
             self.cluster.tell(told);
         }
+    }
+
+    /// Says that a local copy may have become droppable, once the state that
+    /// makes it so is in place: a layer opened here, or one no longer open,
+    /// pushed or used, what was written pushed through another segment, or
+    /// a layer whole in the pool. (A fetched chunk kept says it through
+    /// [`said_droppable`].)
+    pub fn may_drop(&self) {
+        said_droppable(&self.droppable);
+    }
+
+    /// How many times [`Shared::may_drop`] was said so far.
+    pub fn droppable_count(&self) -> u64 {
+        *self
+            .droppable
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits at most `at_most` for [`Shared::may_drop`] to be said after
+    /// `seen`, its count when the caller last looked, or for the engine to
+    /// stop.
+    pub fn wait_droppable(&self, seen: u64, at_most: Duration) {
+        let (count, changed) = &*self.droppable;
+        let count = count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = changed
+            .wait_timeout_while(count, at_most, |count| *count == seen && !self.is_stopped())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 
     /// Whether this engine has told the cluster that the layer is whole in

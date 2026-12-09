@@ -10,8 +10,8 @@ use virtax_storage::engine::{
     AnyLayer, Asking, Chain, Cluster, Disk, DiskError, Engine, EngineConfig, EngineError, FilePool,
     InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer, NoSuchPoint,
     NoSuchVolume, NodeName, PageSink, PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo,
-    PoolName, ReadDone, Readability, Refused, Segment, Told, Use, Volume, VolumeName, WriteDone,
-    readability,
+    PoolName, ReadDone, Readability, Refused, RoomKept, Segment, Told, Use, Volume, VolumeName,
+    WriteDone, readability,
 };
 
 const MIB: u64 = 1 << 20;
@@ -4806,4 +4806,709 @@ fn a_second_freeze_the_record_agrees_while_a_volume_is_let_go_is_followed() {
         "nothing was written to it"
     );
     other.stop();
+}
+
+const WATCHED_TOTAL: u64 = 64 << 30;
+const WATCHED_RESERVE: u64 = 1 << 30;
+/// Room enough that nothing is wanted of the disk.
+const PLENTY: u64 = 32 << 30;
+
+/// The worker's disk as the storage server's watcher tells `engine` of it,
+/// every 100 ms: what is free, as set, of 64 GiB, with a reserve of 1 GiB
+/// (and a margin of 1 GiB, 1/64 of the disk), until dropped.
+struct Watched {
+    free: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Watched {
+    fn new(engine: &Arc<Engine>, free: u64) -> Self {
+        Self::watching(engine, free, WATCHED_RESERVE, WATCHED_TOTAL, false)
+    }
+
+    /// As `new`, of a disk of `total` with `reserve`, on which what the
+    /// room keeper frees is free from the next look on, as on a real disk,
+    /// looked at every millisecond.
+    fn tracking(engine: &Arc<Engine>, free: u64, reserve: u64, total: u64) -> Self {
+        Self::watching(engine, free, reserve, total, true)
+    }
+
+    fn watching(engine: &Arc<Engine>, free: u64, reserve: u64, total: u64, tracks: bool) -> Self {
+        let free = Arc::new(AtomicU64::new(free));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (engine, seen, stopping) = (Arc::clone(engine), Arc::clone(&free), Arc::clone(&stop));
+        let thread = std::thread::spawn(move || {
+            while !stopping.load(Ordering::SeqCst) {
+                let freed = if tracks { engine.room_kept().freed } else { 0 };
+                engine.room_seen(seen.load(Ordering::SeqCst) + freed, reserve, total);
+                // Tracking, it looks often, so that looks fall inside a turn.
+                std::thread::sleep(Duration::from_millis(if tracks { 1 } else { 100 }));
+            }
+        });
+        Self {
+            free,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn set(&self, free: u64) {
+        self.free.store(free, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Waits until `done` holds of what the room keeper did, or panics with what
+/// it did.
+fn until_kept(engine: &Engine, within: Duration, done: impl Fn(RoomKept) -> bool) -> RoomKept {
+    let started = std::time::Instant::now();
+    loop {
+        let kept = engine.room_kept();
+        if done(kept) {
+            return kept;
+        }
+        assert!(
+            started.elapsed() < within,
+            "the room keeper did not get there: {kept:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A disk whose writes wait with nothing here to let go of is not scanned
+/// again and again: the keeper's turns back off, a second, then two, then
+/// four; it says once that the disk is short, and once, when the disk has
+/// room again, that its writes go on.
+#[test]
+fn with_nothing_to_let_go_of_the_room_keeper_backs_off_and_says_so_once() {
+    let place = Place::small();
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, 0);
+    std::thread::sleep(Duration::from_millis(7600));
+    let kept = engine.room_kept();
+    assert!(
+        (3..=4).contains(&kept.turns),
+        "in 7.6 s its turns came at 0, 1, 3 and 7 s, each wait twice the last: {kept:?}"
+    );
+    assert_eq!(kept.short_said, 1, "it said once that the disk is short");
+    assert_eq!(kept.back_said, 0);
+    watched.set(PLENTY);
+    until_kept(&engine, Duration::from_secs(3), |kept| kept.back_said == 1);
+    std::thread::sleep(Duration::from_millis(2000));
+    let kept = engine.room_kept();
+    assert_eq!(kept.back_said, 1, "and once that its writes go on");
+    assert_eq!(kept.short_said, 1);
+    drop(watched);
+    engine.stop();
+}
+
+/// A keeper backing off for long stops at once when the engine stops.
+#[test]
+fn a_room_keeper_backing_off_stops_with_the_engine() {
+    let place = Place::small();
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, 0);
+    until_kept(&engine, Duration::from_secs(12), |kept| kept.turns >= 4);
+    let stopping = std::time::Instant::now();
+    engine.stop();
+    assert!(
+        stopping.elapsed() < Duration::from_millis(400),
+        "the engine stopped in {:?} while its keeper waited 8 s",
+        stopping.elapsed()
+    );
+    drop(watched);
+}
+
+/// What a turn wants is what the disk lacks when it runs: asked while the
+/// disk was short, and with room again by the end of the wait, the keeper
+/// takes no other turn.
+#[test]
+fn a_room_keeper_wants_what_the_disk_lacks_when_its_turn_comes() {
+    let place = Place::small();
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, 0);
+    until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 1);
+    std::thread::sleep(Duration::from_millis(250));
+    watched.set(PLENTY);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        engine.room_kept().turns,
+        1,
+        "no turn once the disk has room again, however it was asked before"
+    );
+    drop(watched);
+    engine.stop();
+}
+
+/// Under the reserve's margin but over the reserve, the keeper makes room,
+/// but no write waits, and it does not say that the disk is short.
+#[test]
+fn a_room_keeper_says_the_disk_is_short_only_when_its_writes_wait() {
+    let place = Place::small();
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, WATCHED_RESERVE + WATCHED_TOTAL / 128);
+    std::thread::sleep(Duration::from_secs(3));
+    let kept = engine.room_kept();
+    assert!(kept.turns >= 1, "it made room: {kept:?}");
+    assert_eq!(kept.short_said, 0, "and said nothing of writes waiting");
+    drop(watched);
+    engine.stop();
+}
+
+/// A turn that freed what was wanted is not followed by another on a look
+/// of the disk taken before it ended: the next look sees what it freed, and
+/// nothing more is let go of while there is room.
+#[test]
+fn a_room_keeper_turns_again_only_on_a_look_taken_after_its_last_turn() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    for at in (0..size).step_by(MIB as usize) {
+        model.write(&disk, at, &pattern(at, MIB as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let (reserve, total) = (100 * MIB, 640 * MIB);
+    let watched = Watched::tracking(&engine, reserve + 5 * MIB, reserve, total);
+    let first = until_kept(&engine, Duration::from_secs(5), |kept| kept.turns == 1);
+    assert!(
+        first.freed >= 15 * MIB,
+        "the first turn freed what was wanted: {first:?}"
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        engine.room_kept(),
+        first,
+        "no second turn on a look from before the first ended"
+    );
+    drop(watched);
+    model.check(&disk);
+    engine.stop();
+}
+
+/// Writes that begin to wait while the keeper backs off end its wait: it
+/// tries at once, and says that the disk is short.
+#[test]
+fn writes_that_begin_to_wait_end_the_room_keepers_back_off() {
+    let place = Place::small();
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, WATCHED_RESERVE + WATCHED_TOTAL / 128);
+    until_kept(&engine, Duration::from_secs(12), |kept| kept.turns >= 4);
+    assert_eq!(engine.room_kept().short_said, 0);
+    let waiting = std::time::Instant::now();
+    watched.set(0);
+    until_kept(&engine, Duration::from_secs(10), |kept| {
+        kept.short_said == 1
+    });
+    assert!(
+        waiting.elapsed() < Duration::from_millis(2000),
+        "said {:?} after the writes began to wait, in a back-off of 8 s",
+        waiting.elapsed()
+    );
+    drop(watched);
+    engine.stop();
+}
+
+/// A watcher that cannot see the disk tells the engine nothing: the keeper
+/// lets nothing more go on the strength of its last reading, however much
+/// becomes droppable.
+#[test]
+fn a_room_keeper_lets_nothing_go_on_a_reading_the_watcher_did_not_renew() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let (reserve, total) = (100 * MIB, 640 * MIB);
+    let watched = Watched::tracking(&engine, reserve - 2 * MIB, reserve, total);
+    until_kept(&engine, Duration::from_secs(5), |kept| kept.turns >= 1);
+    drop(watched);
+    std::thread::sleep(Duration::from_millis(600));
+    let before = engine.room_kept();
+    for at in (0..size).step_by(MIB as usize) {
+        model.write(&disk, at, &pattern(at, MIB as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&engine);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        engine.room_kept().freed,
+        before.freed,
+        "nothing let go of on an old reading"
+    );
+    model.check(&disk);
+    engine.stop();
+}
+
+/// Writes still waiting after a turn that let go of what it could: said
+/// once, though something was let go of.
+#[test]
+fn a_room_keeper_says_writes_wait_after_a_turn_that_let_go_of_too_little() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    place
+        .record
+        .put("v", size, &[], Some("v-0"), Some("worker-0"));
+    let mut model = Model::new(size);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    for at in (0..size).step_by(MIB as usize) {
+        model.write(&disk, at, &pattern(at, MIB as usize));
+    }
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let (reserve, total) = (100 * MIB, 640 * MIB);
+    let watched = Watched::tracking(&engine, reserve - 64 * MIB, reserve, total);
+    let kept = until_kept(&engine, Duration::from_secs(5), |kept| kept.short_said == 1);
+    assert!(kept.freed > 0, "a turn let go of something first: {kept:?}");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(engine.room_kept().short_said, 1, "and it is said once");
+    drop(watched);
+    model.check(&disk);
+    engine.stop();
+}
+
+/// Waits shorter than the keeper's half second are not said, nor their end,
+/// and with nothing here to let go of they buy no turns.
+#[test]
+fn short_waits_are_not_said_and_buy_no_turns() {
+    let place = Place::small();
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, PLENTY);
+    for _ in 0..5 {
+        watched.set(0);
+        std::thread::sleep(Duration::from_millis(300));
+        watched.set(PLENTY);
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    let kept = engine.room_kept();
+    assert_eq!(
+        (kept.short_said, kept.back_said),
+        (0, 0),
+        "no wait of 300 ms is said, nor its end: {kept:?}"
+    );
+    assert!(
+        kept.turns <= 3,
+        "five waits in 5 s with nothing to let go of took {} turns",
+        kept.turns
+    );
+    drop(watched);
+    engine.stop();
+}
+
+/// A disk hovering at its reserve, its writes waiting a second at a time:
+/// each wait is said once, and once that it ended.
+#[test]
+fn a_disk_hovering_at_its_reserve_says_each_wait_once() {
+    let place = Place::small();
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, PLENTY);
+    for _ in 0..3 {
+        watched.set(0);
+        std::thread::sleep(Duration::from_millis(1000));
+        watched.set(PLENTY);
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    let kept = engine.room_kept();
+    assert_eq!(
+        kept.short_said, 3,
+        "each of three waits said once: {kept:?}"
+    );
+    assert_eq!(kept.back_said, 3, "and each end of them: {kept:?}");
+    drop(watched);
+    engine.stop();
+}
+
+/// Writes waiting are said only once they have gone on waiting half a second
+/// after a turn: not at the first look that finds them waiting.
+#[test]
+fn writes_waiting_are_said_half_a_second_after_a_turn() {
+    let place = Place::small();
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, 0);
+    until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 1);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(engine.room_kept().short_said, 0, "not said yet");
+    until_kept(&engine, Duration::from_secs(2), |kept| kept.short_said == 1);
+    drop(watched);
+    engine.stop();
+}
+
+/// While the keeper backs off, a local copy that becomes droppable (here what
+/// was written to a live layer, once pushed through whole segments) is let go
+/// of at once, not after the wait.
+#[test]
+fn what_becomes_droppable_is_let_go_of_without_waiting_out_the_back_off() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let watched = Watched::new(&engine, 0);
+    let before = until_kept(&engine, Duration::from_secs(6), |kept| kept.turns >= 3);
+    let backing_off = std::time::Instant::now();
+    scribble(&mut model, &disk, 71, 200);
+    settle(&engine);
+    until_kept(&engine, Duration::from_secs(10), |kept| {
+        kept.freed > before.freed
+    });
+    assert!(
+        backing_off.elapsed() < Duration::from_secs(3),
+        "what was pushed was let go of {:?} into a back-off of 4 s",
+        backing_off.elapsed()
+    );
+    drop(watched);
+    model.check(&disk);
+    engine.stop();
+}
+
+/// A layer frozen whole before the worker restarted: while the next run's
+/// keeper backs off, the volume is warmed and the layer opens with its local
+/// copy, which the keeper lets go of at once. Nothing is written or pushed,
+/// so only the layer's opening can wake it.
+#[test]
+fn a_layer_opened_after_a_restart_is_let_go_of_without_waiting_out_the_back_off() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let volume = VolumeName::from("v");
+    open_on(&place, "worker-0");
+    let mut model = Model::new(size);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        model.write(&disk, 0, &pattern(81, MIB as usize));
+        disk.flush().expect("a flush");
+        engine
+            .freeze(&volume, LayerName::from("v-1"))
+            .expect("freeze");
+        place
+            .record
+            .put("v", size, &["v-0"], Some("v-1"), Some("worker-0"));
+        settle(&engine);
+        engine.stop();
+    }
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, 0);
+    let before = until_kept(&engine, Duration::from_secs(6), |kept| kept.turns >= 3);
+    let warming = std::time::Instant::now();
+    let disk = engine.warm(&volume).expect("warm");
+    until_kept(&engine, Duration::from_secs(10), |kept| {
+        kept.freed > before.freed
+    });
+    assert!(
+        warming.elapsed() < Duration::from_millis(1500),
+        "the warmed layer's copy was let go of {:?} into a back-off of 4 s",
+        warming.elapsed()
+    );
+    drop(watched);
+    model.check(&disk);
+    engine.stop();
+}
+
+/// Steady writes whose pushes reach no further segment make nothing more
+/// droppable, and do not wake the keeper into turns.
+#[test]
+fn pushes_within_a_segment_do_not_wake_the_room_keeper() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let watched = Watched::new(&engine, 0);
+    let before = until_kept(&engine, Duration::from_secs(6), |kept| kept.turns >= 3);
+    for round in 0..30u64 {
+        model.write(&disk, round * 4096, &pattern(round, 4096));
+        disk.flush().expect("a flush");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let after = engine.room_kept();
+    assert!(
+        after.turns <= before.turns + 1,
+        "30 pushes within a segment over 3 s woke {} turns",
+        after.turns - before.turns
+    );
+    drop(watched);
+    model.check(&disk);
+    engine.stop();
+}
+
+/// A cluster that hears that a disk layer is whole only after `delay`, as
+/// one that answers slowly does.
+struct SlowWhole {
+    inner: Arc<View>,
+    delay: Duration,
+}
+
+impl Cluster for SlowWhole {
+    fn volume(&self, volume: &VolumeName) -> Result<(Volume, Vec<Segment>), Asking<NoSuchVolume>> {
+        self.inner.volume(volume)
+    }
+
+    fn segment(&self, layer: AnyLayer) -> Result<Segment, Asking<PoolFull>> {
+        self.inner.segment(layer)
+    }
+
+    fn layer(&self, layer: &MemoryLayerName) -> Result<Vec<Segment>, Asking<NoSuchLayer>> {
+        self.inner.layer(layer)
+    }
+
+    fn state(&self, point: &PointId) -> Result<Vec<Segment>, Asking<NoSuchPoint>> {
+        self.inner.state(point)
+    }
+
+    fn tell(&self, told: Told) {
+        if matches!(
+            told,
+            Told::Whole {
+                layer: AnyLayer::Disk(_),
+                ..
+            }
+        ) {
+            std::thread::sleep(self.delay);
+        }
+        self.inner.tell(told);
+    }
+}
+
+/// A layer frozen while the keeper backs off, on a worker whose cluster hears
+/// slowly that it is whole: its local copy is let go of as soon as the layer
+/// is whole here, not after the wait. Less than a segment is written, so no
+/// push of it wakes the keeper.
+#[test]
+fn a_layer_frozen_whole_is_let_go_of_without_waiting_out_the_back_off() {
+    let place = Place::small();
+    let volume = VolumeName::from("v");
+    open_on(&place, "worker-0");
+    let delay = Duration::from_millis(1500);
+    let engine = Engine::new(EngineConfig {
+        node: NodeName::from("worker-0"),
+        local: place.dir.path().join("worker-0"),
+        pools: HashMap::from([(
+            PoolName::from("pool-a"),
+            Arc::clone(&place.pool) as Arc<dyn PoolIo>,
+        )]),
+        chunk: place.chunk,
+        segment: place.segment,
+        cluster: Arc::new(SlowWhole {
+            inner: place.record.view("worker-0"),
+            delay,
+        }),
+        pieces: virtax_storage::engine::PIECES,
+    })
+    .expect("an engine");
+    let mut model = Model::new(8 * MIB);
+    let disk = engine.warm(&volume).expect("warm");
+    model.write(&disk, 0, &pattern(83, MIB as usize));
+    disk.flush().expect("a flush");
+    let watched = Watched::new(&engine, 0);
+    let before = until_kept(&engine, Duration::from_secs(6), |kept| kept.turns >= 3);
+    let since = std::time::Instant::now();
+    engine
+        .freeze(&volume, LayerName::from("v-1"))
+        .expect("freeze");
+    until_kept(&engine, Duration::from_secs(20), |kept| {
+        kept.freed > before.freed
+    });
+    assert!(
+        since.elapsed() < delay + Duration::from_millis(1500),
+        "what was frozen whole was let go of {:?} after the freeze, the cluster hearing of it {delay:?} late, in a back-off of 8 s",
+        since.elapsed()
+    );
+    drop(watched);
+    model.check(&disk);
+    engine.stop();
+}
+
+/// Chunks a read fetched and kept while the disk had room, with the keeper
+/// backing off from turns that freed nothing: when writes wait again they
+/// are let go of at once, not at the end of the back-off, and the keeper
+/// never says that nothing here can be let go of meanwhile.
+#[test]
+fn chunks_kept_while_the_disk_had_room_are_let_go_of_at_once_when_writes_wait_again() {
+    let place = Place::small();
+    let size = 16 * MIB;
+    let volume = VolumeName::from("v");
+    place.record.put("v", size, &[], Some("v-0"), None);
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&volume).expect("warm");
+    let mut model = Model::new(size);
+    scribble(&mut model, &disk, 93, 200);
+    disk.flush().expect("a flush");
+    drop(disk);
+    engine.drop_volume(&volume).expect("drop");
+    let frozen = place
+        .record
+        .told()
+        .iter()
+        .find_map(|told| match told {
+            Told::Frozen { live, .. } => Some(live.clone()),
+            _ => None,
+        })
+        .expect("the written layer is frozen when the volume is dropped");
+    place
+        .record
+        .put("v", size, &["v-0"], Some(frozen.as_str()), Some("worker-1"));
+    let other = place.worker("worker-1");
+    let theirs = place.dir.path().join("worker-1").join("layers");
+    // Opened before the back-off: only the chunks a read keeps are new.
+    let read = other.warm(&volume).expect("warm on another worker");
+    let watched = Watched::new(&other, 0);
+    let backing_off = until_kept(&other, Duration::from_secs(8), |kept| kept.turns >= 3);
+    watched.set(PLENTY);
+    until_kept(&other, Duration::from_secs(3), |kept| kept.back_said == 1);
+    let cached = on_disk(&theirs);
+    model.check(&read);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while on_disk(&theirs) < cached + 8 * MIB {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "what the read fetched is kept"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let before = other.room_kept();
+    assert_eq!(
+        before.turns, backing_off.turns,
+        "no turn while there was room"
+    );
+    let waiting = std::time::Instant::now();
+    watched.set(0);
+    until_kept(&other, Duration::from_secs(10), |kept| {
+        kept.freed > before.freed
+    });
+    assert!(
+        waiting.elapsed() < Duration::from_millis(800),
+        "what was kept was let go of {:?} after the writes began to wait",
+        waiting.elapsed()
+    );
+    thread::sleep(Duration::from_millis(1500));
+    let kept = other.room_kept();
+    assert_eq!(
+        (kept.short_said, kept.nothing_said),
+        (before.short_said + 1, before.nothing_said),
+        "the wait is said once, with what was let go of: {kept:?}"
+    );
+    drop(watched);
+    model.check(&read);
+    other.stop();
+}
+
+/// Writes that go on waiting while turns keep letting go of what is pushed,
+/// a turn every few hundred milliseconds: the wait is said once, half a
+/// second after the keeper's first chance at it, not put off by each turn.
+#[test]
+fn a_wait_is_said_half_a_second_in_however_often_turns_let_go_of_something() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let writing = AtomicBool::new(true);
+    thread::scope(|scope| {
+        let (writing, disk, model) = (&writing, &disk, &mut model);
+        scope.spawn(move || {
+            let mut seed = 500;
+            while writing.load(Ordering::Acquire) {
+                seed += 1;
+                scribble(model, disk, seed, 40);
+                disk.flush().expect("a flush");
+                thread::sleep(Duration::from_millis(300));
+            }
+        });
+        // The writer stops however the checks below end.
+        struct Stops<'a>(&'a AtomicBool);
+        impl Drop for Stops<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _stops = Stops(writing);
+        thread::sleep(Duration::from_millis(600));
+        let watched = Watched::new(&engine, 0);
+        let first = until_kept(&engine, Duration::from_secs(3), |kept| kept.turns >= 1);
+        let chance = std::time::Instant::now();
+        let said = until_kept(&engine, Duration::from_secs(3), |kept| kept.short_said == 1);
+        assert!(
+            chance.elapsed() < Duration::from_millis(1000),
+            "said {:?} after the keeper's first chance: {said:?}",
+            chance.elapsed()
+        );
+        thread::sleep(Duration::from_secs(3));
+        let kept = engine.room_kept();
+        assert!(
+            kept.turns >= first.turns + 4 && kept.freed > said.freed,
+            "turns went on letting go of what was pushed: {said:?} then {kept:?}"
+        );
+        assert_eq!(kept.short_said, 1, "and the wait is said once: {kept:?}");
+        drop(watched);
+    });
+    settle(&engine);
+    model.check(&disk);
+    engine.stop();
+}
+
+/// Writes that begin to wait again soon after a turn that let go of
+/// something, if not of all it wanted: the keeper takes a turn at once, not
+/// at the end of its back-off.
+#[test]
+fn a_new_wait_after_a_turn_that_let_go_of_something_ends_the_back_off() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    scribble(&mut model, &disk, 71, 200);
+    disk.flush().expect("a flush");
+    settle(&engine);
+    let watched = Watched::new(&engine, 0);
+    let first = until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 1);
+    assert!(first.freed > 0, "the turn let go of something: {first:?}");
+    watched.set(PLENTY);
+    thread::sleep(Duration::from_millis(150));
+    let waiting = std::time::Instant::now();
+    watched.set(0);
+    until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 2);
+    assert!(
+        waiting.elapsed() < Duration::from_millis(500),
+        "the next turn came {:?} after the writes began to wait again, in a back-off of 1 s",
+        waiting.elapsed()
+    );
+    drop(watched);
+    model.check(&disk);
+    engine.stop();
+}
+
+/// The disk's writes go on and wait again between two of the keeper's
+/// looks: two waits, each said, and the end of the first said too.
+#[test]
+fn a_wait_that_ends_and_begins_again_between_two_looks_is_two_waits() {
+    let place = Place::small();
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, 0);
+    until_kept(&engine, Duration::from_secs(3), |kept| kept.short_said == 1);
+    // Two looks at once, while the keeper rests in its back-off.
+    engine.room_seen(PLENTY, WATCHED_RESERVE, WATCHED_TOTAL);
+    engine.room_seen(0, WATCHED_RESERVE, WATCHED_TOTAL);
+    until_kept(&engine, Duration::from_secs(1), |kept| kept.back_said == 1);
+    let kept = until_kept(&engine, Duration::from_secs(2), |kept| kept.short_said == 2);
+    assert_eq!(kept.back_said, 1, "{kept:?}");
+    drop(watched);
+    engine.stop();
 }
