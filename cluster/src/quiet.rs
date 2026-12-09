@@ -49,3 +49,6 @@ impl tracing::Subscriber for Quiet {
 
     fn exit(&self, _: &tracing::span::Id) {}
 }
+
+#[cfg(test)]
+mod tests;
