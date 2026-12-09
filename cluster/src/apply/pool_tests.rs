@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 
 const MIB: u64 = 1 << 20;
@@ -34,9 +35,12 @@ fn a_worker_s_pool_is_its_stretches_and_its_free_part_what_no_layer_holds() {
         pools: [(String::from("w1"), pool)].into(),
         ..Default::default()
     };
-    assert_eq!(pool_of(&state, "w1"), Some((1024 * MIB, 896 * MIB)));
     assert_eq!(
-        pool_of(&state, "w2"),
+        pool_of(&crate::state::State::from(state.clone()), "w1"),
+        Some((1024 * MIB, 896 * MIB))
+    );
+    assert_eq!(
+        pool_of(&crate::state::State::from(state.clone()), "w2"),
         None,
         "a worker that has not said its pool"
     );

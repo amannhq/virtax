@@ -1,6 +1,8 @@
 //! While this worker's reports pile up, a disk that exists already waits for
 //! its next place of the pool; what a machine waits on does not.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use super::*;
 
 #[tokio::test(flavor = "multi_thread")]

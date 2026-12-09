@@ -6,6 +6,8 @@
 //! two sparse files; control applies every ask for room and every piece given
 //! back as it does on a cluster.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 

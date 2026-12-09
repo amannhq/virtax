@@ -56,7 +56,7 @@ fn the_totals_add_up_the_workers_and_the_machines_and_leave_out_other_nodes() {
         machines: vec![Placed::default(), Placed::default(), Placed::default()],
         ..Default::default()
     };
-    let totals = totals(&state);
+    let totals = totals(&state.into());
     assert_eq!(
         (
             totals.workers,

@@ -3,6 +3,8 @@
 //! a place gets there is found, and a place the storage server names, one
 //! whose give-back is on its way, or one whose grant is being made never is.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use super::*;
 use crate::names::{LayerName, PoolVolumeName};
 

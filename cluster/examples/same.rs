@@ -4,6 +4,11 @@
 //!
 //! cargo run --release -p virtax-cluster --example same -- A B
 
+#![allow(
+    deprecated,
+    reason = "a tool that compares two agreed states read from files, field by field"
+)]
+
 use prost::Message;
 use virtax_cluster::proto::State;
 

@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::pool::seen;
 use virtax_cluster::proto::{PoolStretch, Segment, State, WorkerPool, segment};
 use virtax_control_api::cluster::PoolHandedTo;
@@ -66,7 +67,7 @@ fn each_volume_says_its_size_what_is_used_and_handed_and_to_which_worker() {
         segment("storage-2", 128 * GIB, sealed()),
         segment("storage-1", 0, sealed()),
     ];
-    let answer = seen(&state);
+    let answer = seen(&state.clone().into());
     let names: Vec<&str> = answer
         .volumes
         .iter()
@@ -110,13 +111,13 @@ fn a_small_pool_keeps_at_least_64_gib_but_never_more_than_half() {
     state
         .pool_sizes
         .insert(String::from("storage-1"), 512 * GIB);
-    assert_eq!(seen(&state).reserve, 64 * GIB);
+    assert_eq!(seen(&state.clone().into()).reserve, 64 * GIB);
     state
         .pool_sizes
         .insert(String::from("storage-1"), 100 * GIB);
-    assert_eq!(seen(&state).reserve, 50 * GIB);
-    assert_eq!(seen(&State::default()).reserve, 0);
-    assert!(seen(&State::default()).volumes.is_empty());
+    assert_eq!(seen(&state.clone().into()).reserve, 50 * GIB);
+    assert_eq!(seen(&State::default().into()).reserve, 0);
+    assert!(seen(&State::default().into()).volumes.is_empty());
 }
 
 #[test]
@@ -144,11 +145,11 @@ fn a_worker_whose_record_does_not_say_its_segment_size_is_counted_in_the_engine_
             segment::Use::Sealed(segment::Sealed { layer: None }),
         ),
     ];
-    let answer = seen(&state);
+    let answer = seen(&state.clone().into());
     assert_eq!(answer.volumes[0].used, 2 * SEGMENT, "not 0 B");
     assert_eq!(answer.volumes[0].by[0].used, 2 * SEGMENT);
     assert_eq!(
-        virtax_cluster::apply::pool_of(&state, "worker-0"),
+        virtax_cluster::apply::pool_of(&state.clone().into(), "worker-0"),
         Some((64 * GIB, 64 * GIB - 2 * SEGMENT)),
         "the node's pool free counts the same"
     );

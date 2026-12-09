@@ -11,6 +11,8 @@
 //!
 //! Each shape is HISTORYxPOOL; the default is the four above.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use std::time::{Duration, Instant};
 
 use prost::Message;
@@ -303,8 +305,8 @@ fn measure_apply_against_the_state_s_size() {
         "shape (history x pool): encoded bytes, volumes, layers over all chains, layers, points, taken, segments; then microseconds, fastest and median"
     );
     for (history, pool) in shapes() {
-        let mut state = generated(history, pool);
-        assert!(matches!(apply(&mut state, noop()), Outcome::Done(_)));
+        let mut state = State::from(generated(history, pool));
+        assert!(matches!(apply_to(&mut state, noop()), Outcome::Done(_)));
         let encoded = state.encode_to_vec();
         let chains: usize = state.volumes.iter().map(|volume| volume.chain.len()).sum();
         println!(
@@ -319,7 +321,7 @@ fn measure_apply_against_the_state_s_size() {
         let mut rows: Vec<(String, (Duration, Duration))> = vec![(
             String::from("apply, a change that does nothing (all passes)"),
             median(budget, || {
-                apply(&mut state, noop());
+                apply_to(&mut state, noop());
             }),
         )];
         for (name, pass) in SETTLE {

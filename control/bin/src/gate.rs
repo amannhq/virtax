@@ -89,7 +89,8 @@ pub fn of<T>(request: &tonic::Request<T>) -> Result<Caller, tonic::Status> {
         .ok_or_else(unproven)
 }
 
-type StateOf = std::sync::Arc<dyn Fn() -> std::sync::Arc<State> + Send + Sync>;
+type StateOf =
+    std::sync::Arc<dyn Fn() -> std::sync::Arc<virtax_cluster::state::State> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Gate {
@@ -190,13 +191,13 @@ mod tests {
     fn gate() -> Gate {
         Gate {
             state: Arc::new(|| {
-                Arc::new(State {
+                Arc::new(virtax_cluster::state::State::from(State {
                     sessions: vec![KeptSession {
                         hash: hash("signed-in"),
                         ..Default::default()
                     }],
                     ..Default::default()
-                })
+                }))
             }),
         }
     }

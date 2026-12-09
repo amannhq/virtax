@@ -7,8 +7,9 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
-use crate::proto::{Change, State};
+use crate::proto::Change;
 use crate::raft::Shared;
+use crate::state::State;
 use crate::{Agreed, Position, apply};
 
 /// This node is held up: its build cannot apply what the cluster agreed, so
@@ -143,8 +144,8 @@ impl Repository {
 
     /// The agreed state with this node's own changes on top; see
     /// [`Repository::merged`].
-    pub fn state(&self) -> State {
-        State::clone(&self.merged())
+    pub fn state(&self) -> crate::proto::State {
+        self.merged().agreed().clone()
     }
 
     /// The agreed state with this node's own changes on top, made once for
@@ -372,6 +373,7 @@ fn merge(
 mod own_tests;
 
 #[cfg(test)]
+#[allow(deprecated, reason = "tests build and read agreed states whole")]
 mod merged_tests {
     use std::cell::Cell;
 
@@ -450,6 +452,7 @@ mod merged_tests {
 }
 
 #[cfg(test)]
+#[allow(deprecated, reason = "tests build and read agreed states whole")]
 mod light_tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -511,7 +514,7 @@ mod light_tests {
 
     /// A cluster's state with `segments` places of the pool held.
     fn holding(segments: u64) -> Repository {
-        let state = State {
+        let state = crate::proto::State {
             segments: (0..segments)
                 .map(|index| proto::Segment {
                     on: "pool".into(),

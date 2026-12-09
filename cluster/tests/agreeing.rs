@@ -319,7 +319,7 @@ async fn a_learner_hears_each_change_with_the_trace_it_was_proposed_with() {
             }
         };
         assert_eq!(agreed.trace, Some(trace));
-        let state = prost::Message::encode_to_vec(&*worker.cluster.repository().agreed().1);
+        let state = prost::Message::encode_to_vec(worker.cluster.repository().agreed().1.agreed());
         assert!(
             !state
                 .windows(b"4bf92f3577b34da6".len())

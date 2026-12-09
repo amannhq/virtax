@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 
 fn change(change: Change) -> proto::Change {

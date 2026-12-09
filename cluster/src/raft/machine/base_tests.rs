@@ -113,7 +113,7 @@ fn kept_state_of(path: &std::path::Path, table: &str) -> Option<u64> {
         .query_row(&format!("SELECT state FROM {table}"), [], |row| row.get(0))
         .optional()
         .expect("read")?;
-    let state = State::decode(state.as_slice()).expect("a state");
+    let state = proto::State::decode(state.as_slice()).expect("a state");
     state
         .members
         .iter()

@@ -1,7 +1,8 @@
 use super::{Answer, Applied, Refusal, proto};
+use crate::state::State;
 use proto::reported::Reported;
 
-pub fn reported(state: &mut proto::State, reported: proto::Reported) -> Applied {
+pub fn reported(state: &mut State, reported: proto::Reported) -> Applied {
     if reported.by.is_empty() {
         return super::reported(state, reported);
     }

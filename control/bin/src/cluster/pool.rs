@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use virtax_cluster::proto::{PoolStretch, State, segment::Use};
+use virtax_cluster::proto::PoolStretch;
 use virtax_control_api::cluster::{PoolAnswer, PoolHandedTo, PoolVolumeSeen};
 
 const LEAST_KEPT: u64 = 64 << 30;
@@ -12,7 +12,7 @@ fn length(stretch: &PoolStretch) -> u64 {
 /// Every volume of the pool as the state has it: its size as the workers
 /// see it, what layers hold in it, what is handed to workers, and both for
 /// each worker; with what is kept for what is new.
-pub fn seen(state: &State) -> PoolAnswer {
+pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
     let common = state
         .pools
         .values()
@@ -41,7 +41,7 @@ pub fn seen(state: &State) -> PoolAnswer {
                 .values()
                 .flat_map(|pool| pool.stretches.iter().map(|stretch| stretch.pool.as_str())),
         )
-        .chain(state.segments.iter().map(|segment| segment.on.as_str()))
+        .chain(state.segments().volumes())
         .collect();
     let mut volumes = Vec::new();
     for name in names {
@@ -65,11 +65,8 @@ pub fn seen(state: &State) -> PoolAnswer {
             }
         }
         let mut used = 0;
-        for segment in state.segments.iter().filter(|segment| segment.on == name) {
-            if !matches!(segment.r#use, Some(Use::Held(_) | Use::Sealed(_))) {
-                continue;
-            }
-            let (node, size) = match holder(name, segment.at) {
+        for (_, at) in state.segments().taken().filter(|(on, _)| *on == name) {
+            let (node, size) = match holder(name, at) {
                 Some((node, size)) => (Some(node), size),
                 None => (None, common),
             };

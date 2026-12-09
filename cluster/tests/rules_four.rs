@@ -13,6 +13,8 @@
 //! copy or capture of a disk not let go or not whole where it lands, and
 //! no point both failed and ready.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use std::path::PathBuf;
 
 use prost::Message;
@@ -412,10 +414,10 @@ fn under_the_third_rules_the_log_ends_where_the_build_before_the_fourth_ended() 
 /// copy or a capture that went through for a disk not let go or not whole
 /// in the state it landed on.
 fn marked_unready(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>, usize) {
-    let mut state = proto::State {
+    let mut state = virtax_cluster::state::State::from(proto::State {
         rules,
         ..Default::default()
-    };
+    });
     let mut marked = 0;
     let mut outcomes = Vec::new();
     for change in changes {
@@ -426,7 +428,7 @@ fn marked_unready(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>,
             }
             _ => None,
         };
-        let outcome = match apply(&mut state, change.clone()) {
+        let outcome = match virtax_cluster::apply::apply_to(&mut state, change.clone()) {
             Outcome::Done(_) => String::from("done"),
             Outcome::Refused(refusal) => refusal.detail_type,
         };
@@ -435,7 +437,7 @@ fn marked_unready(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>,
         }
         outcomes.push(outcome);
     }
-    (state, outcomes, marked)
+    (state.into_proto(), outcomes, marked)
 }
 
 #[test]

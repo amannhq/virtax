@@ -102,7 +102,7 @@ pub fn wanted(state: &mut proto::State, report: proto::reported::RoomWanted) -> 
     Ok(Answer::of(&proto::RoomHanded { piece: Some(piece) }))
 }
 
-pub fn given_back(state: &mut proto::State, report: proto::reported::RoomGiven) -> Applied {
+pub fn given_back(state: &mut crate::state::State, report: proto::reported::RoomGiven) -> Applied {
     given(&report.node, "the worker that gives room back")?;
     let piece = report
         .piece
@@ -118,14 +118,7 @@ pub fn given_back(state: &mut proto::State, report: proto::reported::RoomGiven) 
     }) else {
         return Err(malformed("a piece the worker has been handed"));
     };
-    let used = state.segments.iter().any(|segment| {
-        segment.on == piece.pool
-            && (piece.from..piece.to).contains(&segment.at)
-            && matches!(
-                segment.r#use,
-                Some(proto::segment::Use::Held(_) | proto::segment::Use::Sealed(_))
-            )
-    });
+    let used = state.segments().used_in(&piece.pool, piece.from, piece.to) > 0;
     if used {
         return Err(malformed("a piece none of the worker's segments is in"));
     }
