@@ -911,7 +911,7 @@ async fn hear<C: Cluster>(
                 if heard.say_once_per_link() {
                     tracing::warn!(
                         why = failed.why,
-                        "the storage server cannot forget a point's state yet (a build before): it tells the points kept again at every link"
+                        "the storage server did not forget a point's state, for the reason it gives (most likely a build before, which cannot forget one yet): it tells the points kept again at every link"
                     );
                 }
                 return None;
