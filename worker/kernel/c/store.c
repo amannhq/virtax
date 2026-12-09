@@ -305,18 +305,19 @@ bool virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page
 
 	/*
 	 * Under `emptying`, so that a store being emptied (its layer gone) gets
-	 * no page back behind its walk. The entry exists, so replacing it needs
-	 * no memory.
+	 * no page back behind its walk, and the page is counted before that
+	 * walk can take it away again. The entry exists, so replacing it needs
+	 * no memory; the counts are atomics, so nothing here sleeps or locks.
 	 */
 	spin_lock(&whole->emptying);
 	if (!whole->empty)
 		old = xa_cmpxchg(store, index, xa_mk_value(slot + 1), page, GFP_NOWAIT);
+	if (old == xa_mk_value(slot + 1)) {
+		virtax_holds(store, 1);
+		virtax_away_counted(store, -1);
+	}
 	spin_unlock(&whole->emptying);
-	if (old != xa_mk_value(slot + 1))
-		return false;
-	virtax_holds(store, 1);
-	virtax_away_counted(store, -1);
-	return true;
+	return old == xa_mk_value(slot + 1);
 }
 
 struct page *virtax_store_bring(struct xarray *store, u64 index, u64 slot, struct page *page, bool *brought)
