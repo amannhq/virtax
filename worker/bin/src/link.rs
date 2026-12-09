@@ -881,6 +881,15 @@ pub fn not_said_yet_for_test(heard: &Hearing) {
     });
 }
 
+/// A layer of memory the storage server said whole in the pool, saved from
+/// here, as the link hears it: for tests.
+#[cfg(test)]
+pub fn saved_for_test(heard: &Hearing, layer: MemoryLayerName) {
+    heard.change(|heard| {
+        heard.saved.insert(layer);
+    });
+}
+
 /// What the storage server says, as the link hears it: for tests that play a
 /// storage server's words to a worker.
 #[cfg(test)]

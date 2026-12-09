@@ -489,3 +489,152 @@ async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_m
         "once the receive has let go, the forget goes through"
     );
 }
+
+/// A give-up pass in which one listed layer cannot be forgotten goes on:
+/// the layers after it are given up and told gone, and the failure is
+/// answered at the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_give_up_pass_goes_on_past_a_layer_it_cannot_forget() {
+    let directory = tempfile::tempdir().unwrap();
+    let (local, memory, shared) = alone(&directory);
+    let layers = ["m.first", "m.second", "m.third"].map(|name| listed_here(&local, &memory, name));
+    memory
+        .0
+        .lock()
+        .unwrap()
+        .forget_fails
+        .insert(layers[1].clone());
+    assert!(
+        shared.give_up_unused().is_err(),
+        "the pass answers the failure"
+    );
+    for layer in [&layers[0], &layers[2]] {
+        assert!(!in_module(&memory, layer), "{layer} is given up");
+        assert!(!here(&local, layer), "and told gone");
+    }
+    assert!(
+        in_module(&memory, &layers[1]) && here(&local, &layers[1]),
+        "the one that failed stays"
+    );
+}
+
+/// A layer the module will not forget (a region over it) and a layer a task
+/// here uses are never told gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_in_use_or_kept_is_never_told_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let (local, memory, shared) = alone(&directory);
+    let in_use = listed_here(&local, &memory, "m.in-use");
+    let kept = listed_here(&local, &memory, "m.kept");
+    memory.0.lock().unwrap().regions.insert(
+        RegionName::from("m-region"),
+        (vec![in_use.clone()], MemoryLayerName::from("m-region.own")),
+    );
+    *lock(&shared.using).marks.entry(kept.clone()).or_default() += 1;
+    shared.give_up_unused().unwrap();
+    for layer in [&in_use, &kept] {
+        assert!(in_module(&memory, layer), "{layer} stays in the module");
+        assert!(here(&local, layer), "and is not told gone");
+    }
+}
+
+/// The layers a merge replaced are forgotten and each is reported as the
+/// give-up pass reports: told gone, no longer being saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn layers_a_merge_replaced_are_forgotten_and_told_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let (local, memory, shared) = alone(&directory);
+    let replaced = listed_here(&local, &memory, "m.merged-away");
+    lock(&shared.saving).insert(replaced.clone());
+    hand(&shared)
+        .forget_merged_away(
+            &MachineId::from("m-merging"),
+            std::slice::from_ref(&replaced),
+        )
+        .await;
+    assert!(!in_module(&memory, &replaced), "forgotten");
+    assert!(!here(&local, &replaced), "told gone");
+    assert!(
+        !lock(&shared.saving).contains(&replaced),
+        "and no longer being saved"
+    );
+}
+
+/// A layer the pass forgot, brought back by a task here (in the module
+/// again, marked, listed here) while the pass still forgets another, stays
+/// listed here: the pass told it gone as it forgot it, before it came back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_brought_back_while_the_pass_forgets_another_stays_listed_here() {
+    let directory = tempfile::tempdir().unwrap();
+    let (local, memory, shared) = alone(&directory);
+    let first = listed_here(&local, &memory, "m.first");
+    let second = listed_here(&local, &memory, "m.second");
+    memory.0.lock().unwrap().gives_up_takes = Some(Duration::from_millis(400));
+    let (state, forgettable) = shared.unused_now();
+    assert_eq!(forgettable, vec![first.clone(), second.clone()]);
+    let giving_up = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || shared.give_up_now(&state, forgettable))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while in_module(&memory, &first) {
+        assert!(Instant::now() < deadline, "the first is forgotten");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        in_module(&memory, &second),
+        "the pass is still forgetting the second"
+    );
+    memory.0.lock().unwrap().layers.insert(first.clone());
+    *lock(&shared.using).marks.entry(first.clone()).or_default() += 1;
+    local
+        .change(|state| {
+            if let Some(found) = state.memory.get_mut(&first) {
+                found.here.insert("worker-0".into());
+            }
+        })
+        .unwrap();
+    giving_up.join().unwrap().unwrap();
+    assert!(
+        in_module(&memory, &first) && here(&local, &first),
+        "the layer brought back is in the module and listed here"
+    );
+    assert!(
+        !in_module(&memory, &second) && !here(&local, &second),
+        "the second is given up and told gone"
+    );
+}
+
+/// A layer a merge replaced that the module will not forget (a region over
+/// it), or that a task here uses, is never told gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn layers_a_merge_replaced_that_are_in_use_or_kept_are_never_told_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let (local, memory, shared) = alone(&directory);
+    let in_use = listed_here(&local, &memory, "m.merged-in-use");
+    let kept = listed_here(&local, &memory, "m.merged-kept");
+    memory.0.lock().unwrap().regions.insert(
+        RegionName::from("m-region"),
+        (vec![in_use.clone()], MemoryLayerName::from("m-region.own")),
+    );
+    *lock(&shared.using).marks.entry(kept.clone()).or_default() += 1;
+    hand(&shared)
+        .forget_merged_away(
+            &MachineId::from("m-merging"),
+            &[in_use.clone(), kept.clone()],
+        )
+        .await;
+    for layer in [&in_use, &kept] {
+        assert!(in_module(&memory, layer), "{layer} stays in the module");
+        assert!(here(&local, layer), "and is not told gone");
+    }
+}
+
+fn here(local: &Local, layer: &MemoryLayerName) -> bool {
+    local
+        .state()
+        .memory
+        .get(layer)
+        .is_some_and(|found| found.here.contains(&NodeName::from("worker-0")))
+}
