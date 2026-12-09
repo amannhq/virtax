@@ -1251,36 +1251,47 @@ fn register_unless_known<C: Cluster>(cluster: &C, heard: &Hearing, change: Chang
 /// The layer or point's state that `change` tells whole or kept, when the
 /// cluster has no record of it any more and none can be on its way: this
 /// worker follows the cluster ([`Cluster::follows_now`]), so its own reports
-/// before this program's are applied in its view; the view has neither the
-/// thing nor anything that names it; no grant of it is on its way; and the
-/// report names its places, none of which the view has held for anything.
-/// A report of a thing whose first report is not applied here yet, or one
-/// that names no places, is reported as before, for the cluster to apply or
-/// refuse.
+/// before this program's are applied in its view; no grant of it is on its
+/// way; and the view has neither the thing nor anything that names it.
+///
+/// For a layer of disk that is all, whatever the report names: the view has
+/// every place held or sealed for any disk layer, under a layer of its own
+/// even when the cluster stores nothing else of it, so a layer the view has
+/// no entry for has no place left to free or seal. A point's state must also
+/// have no place held or sealed for it at all ([`State::stated`]): the
+/// cluster frees what is still held for the state of a point it no longer
+/// knows when the report comes. A layer of memory and a point's state must
+/// also name their places, none of which the view has held for anything. A
+/// report of a thing whose first report is not applied here yet, and one of
+/// memory or a point's state that names no places, is reported as before,
+/// for the cluster to apply or refuse.
+///
+/// [`State::stated`]: crate::state::State::stated
 fn gone<C: Cluster>(cluster: &C, state: &crate::state::State, change: &Change) -> Option<AnyLayer> {
     let (layer, places) = match change {
-        Change::Whole { layer, of } => (layer.clone(), of.as_ref()?),
-        Change::Kept { point, of } => (AnyLayer::State(point.clone()), of.as_ref()?),
+        Change::Whole { layer, of } => (layer.clone(), of.as_ref()),
+        Change::Kept { point, of } => (AnyLayer::State(point.clone()), of.as_ref()),
         _ => return None,
     };
     if !cluster.follows_now() || !cluster.granted_to(&layer).is_empty() {
         return None;
     }
-    let recorded = match &layer {
+    let free =
+        || places.is_some_and(|places| !places.iter().any(|place| state.occupied.contains(place)));
+    let gone = match &layer {
         AnyLayer::Disk(name) => {
-            state.layers.contains_key(name)
-                || state.images.contains(name)
-                || state.volumes.values().any(|volume| {
+            !state.layers.contains_key(name)
+                && !state.images.contains(name)
+                && !state.volumes.values().any(|volume| {
                     volume.frozen.contains(name) || volume.live.as_ref() == Some(name)
                 })
         }
-        AnyLayer::Memory(name) => state.memory.contains_key(name),
-        AnyLayer::State(point) => state.points.contains_key(point),
+        AnyLayer::Memory(name) => !state.memory.contains_key(name) && free(),
+        AnyLayer::State(point) => {
+            !state.points.contains_key(point) && !state.stated.contains(point) && free()
+        }
     };
-    if recorded || places.iter().any(|place| state.occupied.contains(place)) {
-        return None;
-    }
-    Some(layer)
+    gone.then_some(layer)
 }
 
 /// Whether the cluster's state shows `change` already. A change about a

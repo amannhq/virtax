@@ -289,6 +289,10 @@ pub struct State {
     /// How large each pool volume is, as the workers have seen it.
     #[serde(default)]
     pub sizes: BTreeMap<PoolVolumeName, u64>,
+    /// The points whose state has a place held or sealed for it in the
+    /// cluster's state, whether the cluster still knows the point or not.
+    #[serde(default)]
+    pub stated: BTreeSet<PointId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -608,6 +612,7 @@ impl State {
             occupied: BTreeSet::new(),
             handed: BTreeMap::new(),
             sizes: BTreeMap::new(),
+            stated: BTreeSet::new(),
         }
     }
 

@@ -2956,6 +2956,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
         );
     }
     for (point, placed) in states {
+        state.stated.insert(point.clone());
         let carrying = agreed
             .carried
             .iter()
