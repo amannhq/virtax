@@ -6355,33 +6355,7 @@ async fn layers_of_memory_given_up_unused_are_told_gone_and_ordered_forgotten_in
             }
         })
         .unwrap();
-    let here = Arc::new(Mutex::new(Here::default()));
-    let storage = FakeStorage {
-        cluster: Arc::new(
-            Local::open(
-                "worker-0".into(),
-                directory.path().join("fake.json"),
-                || State::new(64 * MIB, Vec::new()),
-            )
-            .unwrap(),
-        ),
-        kept: Arc::default(),
-        here: here.clone(),
-        lives: Arc::default(),
-    };
-    let stop = CancellationToken::new();
-    let at = directory.path().join("link.sock");
-    tokio::spawn({
-        let (at, stop) = (at.clone(), stop.clone());
-        async move {
-            virtax_program::serve_unix(
-                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
-                &at,
-                stop,
-            )
-            .await
-        }
-    });
+    let (here, at, stop) = storage_hearing(directory.path());
     let memory = FakeMemory::default();
     {
         let mut module = memory.0.lock().unwrap();
@@ -6437,5 +6411,97 @@ async fn layers_of_memory_given_up_unused_are_told_gone_and_ordered_forgotten_in
         !saving.contains(&unlisted[1]) && saving.contains(&unlisted[0]),
         "the layer saved for nothing that was forgotten is no longer being saved, the one that failed still is"
     );
+    stop.cancel();
+}
+
+/// A storage server that hears the worker's orders, at the socket answered,
+/// until the token is cancelled.
+fn storage_hearing(directory: &std::path::Path) -> (Arc<Mutex<Here>>, PathBuf, CancellationToken) {
+    let here = Arc::new(Mutex::new(Here::default()));
+    let storage = FakeStorage {
+        cluster: Arc::new(
+            Local::open("worker-0".into(), directory.join("fake.json"), || {
+                State::new(64 * MIB, Vec::new())
+            })
+            .unwrap(),
+        ),
+        kept: Arc::default(),
+        here: here.clone(),
+        lives: Arc::default(),
+    };
+    let stop = CancellationToken::new();
+    let at = directory.join("link.sock");
+    tokio::spawn({
+        let (at, stop) = (at.clone(), stop.clone());
+        async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        }
+    });
+    (here, at, stop)
+}
+
+/// A give-up pass that forgets nothing orders the storage server nothing:
+/// a layer saved for nothing that the module keeps (a region over it) is not
+/// ordered forgotten, and no empty order is sent.
+#[tokio::test]
+async fn a_give_up_pass_that_forgets_nothing_orders_the_storage_server_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let (here, at, stop) = storage_hearing(directory.path());
+    let held = MemoryLayerName::from("m.saved-held");
+    let memory = FakeMemory::default();
+    {
+        let mut module = memory.0.lock().unwrap();
+        module.layers.insert(held.clone());
+        module.regions.insert(
+            RegionName::from("m-region"),
+            (vec![held.clone()], MemoryLayerName::from("m-region.own")),
+        );
+    }
+    let maker = Arc::new(CountingMaker::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker);
+    worker.shared_mut().parts.link = Link::open(at, cluster.clone());
+    worker.shared_mut().parts.memory = Arc::new(memory.clone());
+    lock(&worker.shared().saving).insert(held.clone());
+    crate::link::saved_for_test(&worker.shared().parts.link.heard, held.clone());
+    worker.shared().give_up_unused().unwrap();
+    assert!(
+        memory.0.lock().unwrap().layers.contains(&held),
+        "the module keeps it"
+    );
+    // Orders arrive in the order given: one given after the pass shows that
+    // the pass gave none.
+    let after = MemoryLayerName::from("m.after-the-pass");
+    worker
+        .shared()
+        .parts
+        .link
+        .order(Order::Forget(vec![crate::link::LocalLayer::Memory(
+            after.clone(),
+        )]));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while here.lock().unwrap().forget_orders == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the order after the pass comes");
+    let told = here.lock().unwrap();
+    assert_eq!(
+        (told.forget_orders, told.forgotten.clone()),
+        (
+            1,
+            vec![wire::AnyLayer {
+                kind: Some(wire::any_layer::Kind::Memory(after.0.clone())),
+            }]
+        ),
+        "the pass ordered nothing"
+    );
+    drop(told);
     stop.cancel();
 }

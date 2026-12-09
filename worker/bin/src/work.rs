@@ -3773,7 +3773,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         // the pass goes on, reports what it forgot, and answers the first
         // failure at its end.
         let mut failed = None;
-        let mut listed = Vec::new();
+        // Listed then unlisted, in the pass's one order.
+        let mut gone = Vec::new();
         for layer in forgettable {
             let outcome = match self.forget_unused(&layer, &none) {
                 Ok(outcome) => outcome,
@@ -3789,10 +3790,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             };
             tracing::info!(%layer, ?outcome, "a layer of memory is given up");
             if outcome != Outcome::InUse {
-                listed.push(layer);
+                self.forgotten_here(&layer, true);
+                gone.push(layer);
             }
         }
-        let mut unlisted = Vec::new();
         for layer in self.saved_for_nothing(state) {
             let outcome = match self.forget_unused(&layer, &none) {
                 Ok(outcome) => outcome,
@@ -3807,40 +3808,37 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             };
             tracing::info!(%layer, ?outcome, "a layer of memory saved for a point that is gone is given up");
             if outcome != Outcome::InUse {
-                unlisted.push(layer);
+                self.forgotten_here(&layer, false);
+                gone.push(layer);
             }
         }
-        self.told_forgotten(&listed, &unlisted);
+        self.order_forgotten(gone);
         failed.map_or(Ok(()), Err)
     }
 
-    /// Says that the layers forgotten here are gone: none of them is being
-    /// saved any more; the cluster is told that each of `listed` (layers it
-    /// lists here) is gone; and the storage server is ordered to forget all
-    /// of them, `listed` then `unlisted` (saved for nothing the cluster
-    /// knows), in one order.
-    fn told_forgotten(&self, listed: &[MemoryLayerName], unlisted: &[MemoryLayerName]) {
-        let node = self.node();
-        {
-            let mut saving = lock(&self.saving);
-            for layer in listed.iter().chain(unlisted) {
-                saving.remove(layer);
-            }
-        }
-        for layer in listed {
+    /// Says that `layer`, just forgotten here, is gone: it is no longer being
+    /// saved, and, when the cluster lists it here (`listed`), the cluster is
+    /// told so at once, before a task here can bring it back.
+    fn forgotten_here(&self, layer: &MemoryLayerName, listed: bool) {
+        lock(&self.saving).remove(layer);
+        if listed {
             self.parts.cluster.register(Change::Gone {
                 layer: layer.clone(),
-                on: node.clone(),
+                on: self.node(),
             });
         }
-        let gone: Vec<crate::link::LocalLayer> = listed
-            .iter()
-            .chain(unlisted)
-            .cloned()
-            .map(crate::link::LocalLayer::Memory)
-            .collect();
-        if !gone.is_empty() {
-            self.parts.link.order(Order::Forget(gone));
+    }
+
+    /// Orders the storage server to forget `layers`, forgotten here, in one
+    /// order; none when there are none.
+    fn order_forgotten(&self, layers: Vec<MemoryLayerName>) {
+        if !layers.is_empty() {
+            self.parts.link.order(Order::Forget(
+                layers
+                    .into_iter()
+                    .map(crate::link::LocalLayer::Memory)
+                    .collect(),
+            ));
         }
     }
 
@@ -8907,7 +8905,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
 
     /// Forgets the layers a merge of machine `id`'s memory replaced, each
     /// unless something here still uses it (`forget_unused`), and reports each
-    /// forgotten as the give-up pass does (`told_forgotten`).
+    /// forgotten as the give-up pass does (`forgotten_here`), in an order of
+    /// its own.
     async fn forget_merged_away(&self, id: &MachineId, layers: &[MemoryLayerName]) {
         for layer in layers {
             let forgotten = layer.clone();
@@ -8916,7 +8915,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await
             {
                 Ok(Some(outcome)) if outcome != Outcome::InUse => {
-                    self.told_forgotten(std::slice::from_ref(layer), &[]);
+                    self.forgotten_here(layer, true);
+                    self.order_forgotten(vec![layer.clone()]);
                 }
                 Ok(_) => {}
                 Err(error) => {
