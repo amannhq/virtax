@@ -4622,9 +4622,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         // Marked while its regions are made over them: no forget of them
         // begins meanwhile, and one under way is waited for (`bring_lacking`).
         let _needed = Marked::new(&self.using, needed.iter().cloned());
+        let mut confirmed = BTreeSet::new();
         let brought = tokio::time::timeout(RECEIVING, async {
             loop {
-                if !self.bring_lacking(id, &needed)? {
+                if !self.bring_lacking(id, &needed, &mut confirmed)? {
                     return anyhow::Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4849,6 +4850,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         &self,
         id: &MachineId,
         layers: &BTreeSet<MemoryLayerName>,
+        confirmed: &mut BTreeSet<MemoryLayerName>,
     ) -> anyhow::Result<bool> {
         let state = self.parts.cluster.state();
         let node = self.node();
@@ -4861,10 +4863,29 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 lacking = true;
                 continue;
             }
-            let held = self.parts.memory.held(layer).is_ok();
-            let here = match state.memory.get(layer) {
-                Some(found) => found.here.contains(&node) && held,
-                None => held,
+            // The module is asked once whether it holds a layer the cluster
+            // lists here: from then on the caller's mark keeps it there.
+            let listed_here = state
+                .memory
+                .get(layer)
+                .map(|found| found.here.contains(&node));
+            let here = match listed_here {
+                Some(true) if confirmed.contains(layer) => true,
+                Some(true) => {
+                    let held = self.parts.memory.held(layer).is_ok();
+                    if held {
+                        confirmed.insert(layer.clone());
+                    } else {
+                        tracing::info!(%id, %layer, "a layer of memory the cluster lists here is not in the host module: it is brought again");
+                        self.parts.cluster.register(Change::Gone {
+                            layer: layer.clone(),
+                            on: node.clone(),
+                        });
+                    }
+                    held
+                }
+                Some(false) => false,
+                None => self.parts.memory.held(layer).is_ok(),
             };
             if here {
                 lock(&self.bringing).remove(layer);

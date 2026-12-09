@@ -351,20 +351,33 @@ async fn a_coming_machines_layer_being_forgotten_is_lacking_and_brought_again() 
     let layer = listed_here(&local, &memory, "m.coming");
     let id = MachineId::from("m-coming");
     let needed: BTreeSet<MemoryLayerName> = [layer.clone()].into();
+    let mut confirmed = BTreeSet::new();
     let forgetting = Forgetting::marked(&shared.using, &layer).expect("no task uses it");
     assert!(
-        shared.bring_lacking(&id, &needed).unwrap(),
+        shared.bring_lacking(&id, &needed, &mut confirmed).unwrap(),
         "a layer whose forget is under way is lacking, though the module still has it"
     );
     memory.0.lock().unwrap().layers.remove(&layer);
     drop(forgetting);
     assert!(
-        shared.bring_lacking(&id, &needed).unwrap(),
+        shared.bring_lacking(&id, &needed, &mut confirmed).unwrap(),
         "listed here, but gone from the module: lacking"
     );
     assert!(
         in_module(&memory, &layer),
         "and received again, to be brought from the pool"
+    );
+    assert!(
+        shared.bring_lacking(&id, &needed, &mut confirmed).unwrap(),
+        "received again but not brought yet: lacking still, the cluster told it is gone"
+    );
+    assert!(
+        !local
+            .state()
+            .memory
+            .get(&layer)
+            .is_some_and(|found| found.here.contains(&NodeName::from("worker-0"))),
+        "the cluster no longer lists it here until the pool's bring says so"
     );
     let marked = Marked::new(&shared.using, needed.iter().cloned());
     assert!(
