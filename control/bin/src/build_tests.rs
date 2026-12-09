@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{Watch, Watched, looked};
+use super::{Watch, Watched, looked, looked_after};
 
 const AFTER: Duration = Duration::from_secs(3600);
 
@@ -153,4 +153,52 @@ fn the_leader_answers_the_due_time_it_keeps_starting_its_watch_when_it_watches_n
         leader.wall + Duration::from_secs(3) + AFTER,
         "newer rules all can apply start the time again"
     );
+}
+
+#[test]
+fn a_watch_a_question_began_after_the_look_read_is_kept_by_that_look() {
+    let watch = Watch::default();
+    let leader = Leader::new();
+    let read = leader.began;
+    let asked = leader.began + Duration::from_millis(3);
+    let answered = watch.due_or_begin(2, AFTER, asked, leader.wall, |_, _| {});
+    let begun = *watch.0.lock().unwrap();
+    let (kept, now) = looked_after(
+        begun,
+        read,
+        true,
+        None,
+        leader.began + Duration::from_millis(5),
+        leader.wall,
+        AFTER,
+    );
+    assert_eq!(
+        (kept, now),
+        (begun, false),
+        "a reading taken before the question cannot clear the watch it began"
+    );
+    let (next, _) = looked_after(
+        kept,
+        leader.began + Duration::from_secs(1),
+        true,
+        Some(2),
+        leader.began + Duration::from_secs(1),
+        leader.wall + Duration::from_secs(1),
+        AFTER,
+    );
+    assert_eq!(
+        next.map(|next| next.wall + AFTER),
+        Some(answered),
+        "and the next look keeps it"
+    );
+    let (cleared, _) = looked_after(
+        next,
+        leader.began + Duration::from_secs(2),
+        true,
+        None,
+        leader.began + Duration::from_secs(2),
+        leader.wall + Duration::from_secs(2),
+        AFTER,
+    );
+    assert_eq!(cleared, None, "a reading newer than the watch judges it");
 }

@@ -205,6 +205,7 @@ async fn run(Configuration { common, own }: Configuration) -> anyhow::Result<()>
     tokio::spawn(world::watch(api.clone(), stop.clone()));
     tokio::spawn(own::keep(api.clone(), stop.clone()));
     tokio::spawn(build::tell(api.clone(), stop.clone()));
+    build::answer_raise_due(&api.cluster, &api.raise);
     tokio::spawn(build::raise(api.clone(), stop.clone()));
     let held: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
     if let Some(mut watching) = api.cluster.repository().watch_held() {

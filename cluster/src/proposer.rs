@@ -379,6 +379,7 @@ pub struct Nodes {
     repository: Arc<crate::Repository>,
     builds: Mutex<std::collections::HashSet<(String, String)>>,
     raise_due: crate::RaiseDue,
+    raise_answer: crate::RaiseAnswer,
 }
 
 fn parse_v4(text: &str) -> Option<(u32, u32)> {
@@ -995,10 +996,13 @@ impl nodes_server::Nodes for Nodes {
         &self,
         _request: Request<crate::proto::RaiseDueRequest>,
     ) -> Result<Response<crate::proto::RaiseDueAnswer>, Status> {
-        let due = *self
-            .raise_due
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let due = match self.raise_answer.get() {
+            Some(answering) => answering(),
+            None => *self
+                .raise_due
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        };
         Ok(Response::new(crate::proto::RaiseDueAnswer {
             to: due.map(|(to, _)| to),
             due_ns: due.and_then(|(_, at)| {
@@ -1130,6 +1134,7 @@ pub(crate) fn nodes(cluster: &crate::Cluster) -> Nodes {
         repository: Arc::clone(&cluster.repository),
         builds: Mutex::default(),
         raise_due: Arc::clone(&cluster.raise_due),
+        raise_answer: Arc::clone(&cluster.raise_answer),
     }
 }
 
