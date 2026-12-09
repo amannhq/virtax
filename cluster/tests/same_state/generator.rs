@@ -425,21 +425,28 @@ impl Log {
                 ..Default::default()
             }));
             let memory = format!("{machine}-mem{}", self.dice.roll(3));
-            self.grant(memory_layer(&memory), &from);
+            let in_memory = self.grant(memory_layer(&memory), &from);
             self.report(Reported::Taken(proto::TakenHere {
                 point: point.clone(),
                 of: Some(proto::Taken {
                     memory: vec![proto::MemoryRegion {
                         at: 0,
                         size: 1 << 30,
-                        layers: vec![memory],
+                        layers: vec![memory.clone()],
                     }],
                     disks: Vec::new(),
                 }),
                 machine: String::new(),
             }));
             self.captured.push((point.clone(), from.clone()));
-            if self.dice.chance() {
+            let whole = self.dice.chance();
+            if whole {
+                let named = proto::Places {
+                    places: in_memory.iter().map(Log::at).collect(),
+                };
+                self.stamped(&from, Reported::Whole(memory_layer(&memory)), Some(named));
+            }
+            if whole || self.dice.chance() {
                 let live = disk_layer(&format!("{disk}-live"));
                 let written: Vec<proto::Segment> = self
                     .granted
@@ -452,7 +459,7 @@ impl Log {
                 };
                 self.stamped(&from, Reported::Whole(live), Some(named));
             }
-            if self.dice.chance() {
+            if whole || self.dice.chance() {
                 let layer = state_layer(&point);
                 let written = self.grant(layer.clone(), &from);
                 self.told(&from, Reported::Kept(point.clone()), layer, &written);
@@ -883,7 +890,10 @@ impl Log {
                 false => self.room(),
             },
             20 | 21 => self.images(),
-            22 => self.memory(),
+            22 => match self.dice.roll(3) {
+                0 => self.memory(),
+                _ => self.burst(),
+            },
             _ => self.raise(),
         }
     }
@@ -1582,6 +1592,68 @@ impl Log {
                     }),
                 }));
             }
+        }
+    }
+
+    /// Machines asked for without a worker, several at once and large, so
+    /// that the cluster picks their workers and some wait for room until
+    /// others stop.
+    fn burst(&mut self) {
+        for _ in 0..2 + self.dice.roll(4) {
+            let i = self.disks;
+            self.disks += 1;
+            let m = self.machines;
+            self.machines += 1;
+            self.push(C::CreateDisk(proto::CreateDisk {
+                id: format!("d{i}"),
+                made: self.time(),
+                size: 1 << 30,
+                described: None,
+                live: format!("d{i}-live"),
+                base: format!("d{i}-base"),
+            }));
+            self.report(Reported::Ready(proto::ReadyDisk {
+                disk: format!("d{i}"),
+                size: 0,
+                says: None,
+            }));
+            self.push(C::CreateMachine(proto::CreateMachine {
+                id: format!("m{m}"),
+                made: self.time(),
+                start: Some(model::Start {
+                    from: Some(model::start::From::Efi(model::FromEfi {
+                        disk: format!("d{i}"),
+                        size: Some(model::Size {
+                            cpus: 1,
+                            memory: (64 + self.dice.roll(4) * 64) << 30,
+                            most: None,
+                        }),
+                    })),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::new(),
+            }));
+        }
+        for _ in 0..self.dice.roll(3) {
+            let back = 1 + self.dice.roll(8);
+            let machine = format!("m{}", self.machines.saturating_sub(back));
+            self.push(C::StopMachine(proto::StopMachine {
+                machine: machine.clone(),
+                force: true,
+                grace: 0,
+            }));
+            for worker in WORKERS {
+                self.transition(&machine, model::Phase::Stopped, worker);
+            }
+        }
+        for _ in 0..self.dice.roll(4) {
+            let back = 1 + self.dice.roll(12);
+            let machine = format!("m{}", self.machines.saturating_sub(back));
+            self.push(C::StartMachine(proto::StartMachine {
+                machine,
+                on: String::new(),
+            }));
         }
     }
 

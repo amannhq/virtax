@@ -3,6 +3,11 @@
 //! give the same bytes, and the same bytes are the same state; the state's
 //! own encoding cannot say that, since a map encodes in no set order.
 
+#![allow(
+    dead_code,
+    reason = "each test or tool that includes this module uses a part of it"
+)]
+
 use prost::Message;
 use prost_reflect::DescriptorPool;
 
@@ -34,13 +39,30 @@ pub fn descriptors() -> DescriptorPool {
 enum Field {
     Map(Option<String>),
     Message(String),
+    List(String),
+    Sorted(String),
     Other,
 }
 
 /// The fields of every message the state is made of, by name and number.
+#[derive(Clone)]
 pub struct Shape(std::collections::HashMap<String, std::collections::HashMap<u32, Field>>);
 
 impl Shape {
+    /// This shape, with the state's own lists read as maps: their entries
+    /// put in one order.
+    pub fn unordered(&self) -> Self {
+        let mut shape = self.clone();
+        if let Some(fields) = shape.0.get_mut("virtax.cluster.State") {
+            for field in fields.values_mut() {
+                if let Field::List(of) = field {
+                    *field = Field::Sorted(of.clone());
+                }
+            }
+        }
+        shape
+    }
+
     /// The fields of every message in `pool`.
     pub fn of(pool: &DescriptorPool) -> Self {
         let mut shape = std::collections::HashMap::new();
@@ -54,6 +76,9 @@ impl Shape {
                             prost_reflect::Kind::Message(of) => Some(of.full_name().to_owned()),
                             _ => None,
                         })
+                    }
+                    prost_reflect::Kind::Message(inner) if field.is_list() => {
+                        Field::List(inner.full_name().to_owned())
                     }
                     prost_reflect::Kind::Message(inner) => {
                         Field::Message(inner.full_name().to_owned())
@@ -90,6 +115,14 @@ pub fn canonical(shape: &Shape, state: &impl Message) -> Vec<u8> {
         &mut out,
     );
     out
+}
+
+/// `state` written out as [`canonical`] does with `unordered`, a shape from
+/// [`Shape::unordered`]: each of the state's own lists (not the lists inside
+/// its records) is put in one order too, so two states that hold the same
+/// things in other orders give the same bytes.
+pub fn canonical_unordered(unordered: &Shape, state: &impl Message) -> Vec<u8> {
+    canonical(unordered, state)
 }
 
 fn varint(bytes: &[u8], at: &mut usize) -> u64 {
@@ -162,7 +195,13 @@ fn written(shape: &Shape, message: &str, bytes: &[u8], out: &mut Vec<u8>) {
                         entries_of = Some(tag);
                         entries.push(entry(shape, value.as_deref(), inner));
                     }
-                    Field::Message(of) => {
+                    Field::Sorted(of) => {
+                        let mut done = Vec::new();
+                        written(shape, &of, inner, &mut done);
+                        entries_of = Some(tag);
+                        entries.push(done);
+                    }
+                    Field::Message(of) | Field::List(of) => {
                         let mut done = Vec::new();
                         written(shape, &of, inner, &mut done);
                         put_varint(tag, out);

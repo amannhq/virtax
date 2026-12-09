@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Writes the fixtures of cluster/tests/same_state.rs with the build of BASE,
 # the commit before the change they judge: BASE is checked out on its own,
-# given this tree's test (the test reads the state only through what every
-# build has, the agreed state and apply), run there in write mode, and what
-# it wrote replaces the fixtures here, with the commit that wrote them.
+# given this tree's test (which reaches a node's state only through
+# same_state/adapter.rs, and BASE keeps its own adapter when it has one),
+# run there in write mode, and what it wrote replaces the fixtures here,
+# with the commit that wrote them.
 #
 #   cluster/tests/same-state/make BASE
 set -euo pipefail
@@ -23,7 +24,14 @@ trap cleanup EXIT
 git -C "$root" worktree add --quiet --detach "$tree" "$base"
 mkdir -p "$tree/cluster/tests/same_state"
 cp "$root/cluster/tests/same_state.rs" "$tree/cluster/tests/"
-cp "$root"/cluster/tests/same_state/*.rs "$tree/cluster/tests/same_state/"
+for file in "$root"/cluster/tests/same_state/*.rs; do
+    name=$(basename "$file")
+    # The commit before reaches its state through its own adapter, when it has one.
+    if [ "$name" = adapter.rs ] && [ -f "$tree/cluster/tests/same_state/adapter.rs" ]; then
+        continue
+    fi
+    cp "$file" "$tree/cluster/tests/same_state/"
+done
 for crate in prost-reflect protox; do
     if ! grep -q "^$crate" "$tree/cluster/Cargo.toml"; then
         sed -i "/^\[dev-dependencies\]/a $crate.workspace = true" "$tree/cluster/Cargo.toml"

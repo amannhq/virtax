@@ -13,22 +13,22 @@
 
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 
+#[path = "same_state/adapter.rs"]
+mod adapter;
 #[path = "same_state/canonical.rs"]
 mod canonical;
 #[path = "same_state/generator.rs"]
 mod generator;
 
-use prost::Message;
 use sha2::{Digest, Sha256};
-use virtax_cluster::apply::{Outcome, apply_to};
+use virtax_cluster::apply::Outcome;
 use virtax_cluster::proto;
-use virtax_cluster::state::State;
 use virtax_machine::proto as model;
 
 const STEPS: usize = 1_500;
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 const RULES: [u32; 4] = [1, 2, 3, 4];
-/// The runs whose last state is kept whole as well, compared decoded.
+/// The runs whose last state is kept whole as well, in the canonical form.
 const WHOLE: [(u64, u32); 2] = [(1, 4), (2, 1)];
 const WRITE: &str = "VIRTAX_WRITE_SAME_STATE";
 
@@ -75,7 +75,7 @@ struct Run {
 }
 
 fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change]) -> Run {
-    let mut state = State::from(generator::start(rules, seed));
+    let mut state = adapter::hold(generator::start(rules, seed));
     let mut chain = [0u8; 32];
     let mut marks = Vec::with_capacity(changes.len() * 4);
     let mut done = std::collections::BTreeMap::new();
@@ -83,7 +83,7 @@ fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change
         let tally: &mut (usize, usize) = done.entry(kind(change)).or_default();
         let mut next = Sha256::new();
         next.update(chain);
-        match apply_to(&mut state, change.clone()) {
+        match adapter::apply(&mut state, change.clone()) {
             Outcome::Done(answer) => {
                 tally.0 += 1;
                 next.update(b"done");
@@ -106,20 +106,15 @@ fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change
                 ));
             }
         }
-        next.update(canonical::canonical(shape, whole(&state)));
+        next.update(canonical::canonical(shape, &adapter::whole(&state)));
         chain = next.finalize().into();
         marks.extend_from_slice(&chain[..4]);
     }
     Run {
         marks,
         done,
-        last: whole(&state).clone(),
+        last: adapter::whole(&state),
     }
-}
-
-/// The agreed state a node's state stands for, whole.
-fn whole(state: &State) -> &proto::State {
-    state.agreed()
 }
 
 fn name(seed: u64, rules: u32) -> String {
@@ -164,7 +159,7 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
                 if whole {
                     std::fs::write(
                         directory.join(format!("{}.last", name(seed, rules))),
-                        ran.last.encode_to_vec(),
+                        canonical::canonical(&shape, &ran.last),
                     )
                     .expect("written");
                 }
@@ -187,11 +182,10 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
             }
             if whole {
                 let last = std::fs::read(fixtures().join(format!("{}.last", name(seed, rules))))
-                    .ok()
-                    .and_then(|bytes| proto::State::decode(bytes.as_slice()).ok());
-                if last.as_ref() != Some(&ran.last) {
+                    .unwrap_or_default();
+                if last != canonical::canonical(&shape, &ran.last) {
                     differ.push(format!(
-                        "seed {seed}, rules {rules}: the last state differs, decoded"
+                        "seed {seed}, rules {rules}: the last state differs, in the canonical form"
                     ));
                 }
             }
