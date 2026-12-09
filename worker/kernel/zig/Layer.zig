@@ -21,27 +21,17 @@ touched: [*]u64,
 under: u32,
 refs: u32,
 next: ?*Layer,
+/// The next layer to be freed once the module's lock is released, while
+/// this one waits for it in `gone` ([`putLater`]).
+after: ?*Layer,
 
 pub var all: ?*Layer = null;
 
-/// How many references one command of the module hands over to be dropped
-/// after its lock is released: a region's removal drops one for each layer
-/// of its chain, its own included, and one more for its own layer's listing.
-pub const later_most = abi.most_layers + 1;
-
-/// The references handed over under the module's lock, to be dropped after
-/// it: the last reference to a layer frees every page it holds, which takes
-/// as long as the layer is large, and no other machine's work waits on the
-/// module's lock for that. One entry for each reference, so a layer may be
-/// in it twice. Only touched under the lock.
-var later_layers: [later_most]*Layer = undefined;
-var later_count: usize = 0;
-
-/// What one command handed over, taken from under the lock.
-pub const Later = struct {
-    layers: [later_most]*Layer,
-    count: usize,
-};
+/// The layers whose last reference was dropped under the module's lock,
+/// to be freed once it is released: freeing a layer frees every page it
+/// holds, which takes as long as the layer is large, and no other machine's
+/// work waits on the module's lock for that. Only touched under the lock.
+var gone: ?*Layer = null;
 
 pub fn find(wanted: *const abi.Name) ?*Layer {
     return list.find(Layer, all, wanted);
@@ -71,6 +61,7 @@ pub fn create(name: abi.Name, is: abi.Is, origin: Origin, pages: u64) ?*Layer {
         .under = 0,
         .refs = 1,
         .next = all,
+        .after = null,
     };
     all = layer;
     return layer;
@@ -82,6 +73,10 @@ pub fn hold(layer: *Layer) void {
 
 pub fn put(layer: *Layer) void {
     if (@atomicRmw(u32, &layer.refs, .Sub, 1, .acq_rel) != 1) return;
+    layer.free();
+}
+
+fn free(layer: *Layer) void {
     kernel.store.free(layer.store);
     if (layer.file) |file| kernel.file.close(file);
     kernel.heap.free(layer.touched);
@@ -104,29 +99,29 @@ pub fn unlistLater(layer: *Layer) void {
     layer.putLater();
 }
 
-/// Hands a reference to `layer` over to be dropped once the module's lock is
-/// released ([`takeLater`], [`putAll`]); called under the lock. Past
-/// `later_most` in one command, as only the module's unloading comes to, it
-/// is dropped at once.
+/// Drops a reference to `layer` under the module's lock: the last one
+/// leaves it in `gone`, to be freed by [`freeGone`] once the lock is
+/// released ([`takeGone`]).
 pub fn putLater(layer: *Layer) void {
-    if (later_count == later_most) {
-        layer.put();
-        return;
-    }
-    later_layers[later_count] = layer;
-    later_count += 1;
+    if (@atomicRmw(u32, &layer.refs, .Sub, 1, .acq_rel) != 1) return;
+    layer.after = gone;
+    gone = layer;
 }
 
-/// The references handed over under the lock, taken under it.
-pub fn takeLater() Later {
-    const taken: Later = .{ .layers = later_layers, .count = later_count };
-    later_count = 0;
+/// The layers left to be freed, taken under the lock.
+pub fn takeGone() ?*Layer {
+    const taken = gone;
+    gone = null;
     return taken;
 }
 
-/// Drops the references taken, with the module's lock not held.
-pub fn putAll(later: *const Later) void {
-    for (later.layers[0..later.count]) |layer| layer.put();
+/// Frees the layers taken, with the module's lock not held.
+pub fn freeGone(first: ?*Layer) void {
+    var at = first;
+    while (at) |layer| {
+        at = layer.after;
+        layer.free();
+    }
 }
 
 pub fn isListed(layer: *const Layer) bool {

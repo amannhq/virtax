@@ -6,7 +6,6 @@
 use std::io::Read as _;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -15,7 +14,7 @@ use virtax_machine::Bytes;
 
 use crate::abi;
 use crate::away::{File, fail_writebacks, pattern, put_away, reads_as, stop_putting_away};
-use crate::common::{free_memory, layer, own};
+use crate::common::{Slowing, free_memory, layer, own, tid};
 
 const MIB: u64 = 1 << 20;
 const KEEP: u64 = 16 * MIB;
@@ -28,79 +27,10 @@ enum Last {
     SavesClose,
     /// A holds call that has the layer when it is forgotten.
     Holds,
-}
-
-/// A cgroup in which one thread at a time runs a millisecond each second, so
-/// that a walk the kernel does for it goes on for seconds: what other
-/// threads do then is placed inside the walk.
-struct Slowing {
-    group: PathBuf,
-}
-
-const CGROUP: &str = "/sys/fs/cgroup";
-
-fn written(path: &Path, what: &str) {
-    std::fs::write(path, what)
-        .unwrap_or_else(|error| panic!("{}: {what}: {error}", path.display()));
-}
-
-fn tid() -> i32 {
-    // SAFETY: gettid takes nothing and cannot fail.
-    unsafe { libc::gettid() }
-}
-
-impl Slowing {
-    fn made() -> Self {
-        let root = Path::new(CGROUP);
-        if !root.join("cgroup.controllers").exists() {
-            let (source, target, kind) = (c"none", c"/sys/fs/cgroup", c"cgroup2");
-            // SAFETY: the strings are NUL-terminated and live through the call.
-            let mounted = unsafe {
-                libc::mount(
-                    source.as_ptr(),
-                    target.as_ptr(),
-                    kind.as_ptr(),
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            assert_eq!(
-                mounted,
-                0,
-                "cgroup2 mounts: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        let group = root.join(format!("virtax-try-{}", std::process::id()));
-        std::fs::create_dir(&group).expect("the test machine can do this");
-        std::fs::create_dir(group.join("slow")).expect("the test machine can do this");
-        written(&group.join("slow/cgroup.type"), "threaded");
-        written(&root.join("cgroup.subtree_control"), "+cpu");
-        written(&group.join("cgroup.subtree_control"), "+cpu");
-        written(&group.join("cgroup.procs"), &std::process::id().to_string());
-        written(&group.join("slow/cpu.max"), "1000 1000000");
-        Self { group }
-    }
-
-    fn slow(&self, thread: i32) {
-        written(&self.group.join("slow/cgroup.threads"), &thread.to_string());
-    }
-
-    fn release(&self) {
-        written(&self.group.join("slow/cpu.max"), "max 100000");
-    }
-}
-
-impl Drop for Slowing {
-    fn drop(&mut self) {
-        self.release();
-        let _ = std::fs::write(
-            Path::new(CGROUP).join("cgroup.procs"),
-            std::process::id().to_string(),
-        );
-        let _ = std::fs::remove_dir(self.group.join("slow"));
-        let _ = std::fs::remove_dir(&self.group);
-    }
+    /// A forget, which frees the layer once the module's lock is released.
+    Forget,
+    /// A region's removal, which frees its own layer so.
+    Removal,
 }
 
 /// One page that a kernel copy into stops on until it is resolved.
@@ -289,6 +219,29 @@ fn received(control: &Control, storage: &Storage, name: &MemoryLayerName, bytes:
     incoming.finish().expect("the test machine can do this");
 }
 
+/// A region of `bytes` whose own layer holds every page, written through
+/// the module.
+fn written_region(control: &Control, bytes: u64) -> Region {
+    let region = control
+        .create(Bytes(bytes), &[], &own())
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    let chunk: Vec<u8> = (0..MIB / PAGE)
+        .flat_map(|index| pattern(9, index))
+        .collect();
+    let mut at = 0;
+    while at < bytes {
+        assert!(
+            control
+                .write(&region.name, Bytes(at), &chunk)
+                .expect("the test machine can do this")
+                .is_ok()
+        );
+        at += MIB;
+    }
+    region
+}
+
 /// A region of `size` bytes, each page written as `tag`, laid in at the
 /// pace that room is made for it.
 fn laid(control: &Control, tag: u64, size: u64) -> Region {
@@ -404,7 +357,10 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
     let bytes = (free_memory() / 3).min(1024 * MIB) / MIB * MIB;
     let file = File::made(&format!("given-back-{attempt}"), bytes + 4 * OTHERS);
     let emptied = layer(&format!("emptied-{run}-{attempt}"));
-    received(control, storage, &emptied, bytes);
+    let removed = matches!(last, Last::Removal).then(|| written_region(control, bytes));
+    if removed.is_none() {
+        received(control, storage, &emptied, bytes);
+    }
     let outgoing = matches!(last, Last::SavesClose).then(|| {
         storage
             .outgoing(&emptied)
@@ -412,7 +368,7 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
             .expect("the test machine can do this")
     });
     let stall = matches!(last, Last::Holds).then(Stall::made);
-    let slowing = Slowing::made();
+    let slowing = Slowing::made(1000, 1_000_000);
     let said_before = failures_said().len();
     let away = put_away(control, &file, KEEP);
     // Eviction goes through the layer in order: the batches in flight then
@@ -441,6 +397,32 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
                             .is_ok()
                     );
                     drop(outgoing);
+                })
+            }
+            Last::Forget => {
+                let (emptied, slowing) = (&emptied, &slowing);
+                scope.spawn(move || {
+                    slowing.slow(tid());
+                    fail_writebacks(4);
+                    assert!(
+                        control
+                            .forget(emptied)
+                            .expect("the test machine can do this")
+                            .is_ok()
+                    );
+                })
+            }
+            Last::Removal => {
+                let (region, slowing) = (removed.as_ref().expect("made for a removal"), &slowing);
+                scope.spawn(move || {
+                    slowing.slow(tid());
+                    fail_writebacks(4);
+                    assert!(
+                        control
+                            .remove(&region.name)
+                            .expect("the test machine can do this")
+                            .is_ok()
+                    );
                 })
             }
             Last::Holds => {
@@ -580,4 +562,20 @@ fn a_slot_is_given_back_once_when_a_batch_fails_while_a_saves_close_empties_its_
 #[ignore = "needs root and the host module loaded"]
 fn a_slot_is_given_back_once_when_a_batch_fails_while_a_holds_call_empties_its_layer() {
     given_back_once(Last::Holds);
+}
+
+/// As above, with the layer freed by its forget once the module's lock is
+/// released.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_slot_is_given_back_once_when_a_batch_fails_while_a_forget_empties_its_layer() {
+    given_back_once(Last::Forget);
+}
+
+/// As above, with a region's own layer freed by the region's removal once
+/// the module's lock is released.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_slot_is_given_back_once_when_a_batch_fails_while_a_removal_empties_its_layer() {
+    given_back_once(Last::Removal);
 }

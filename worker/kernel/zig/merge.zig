@@ -29,7 +29,7 @@ pub fn find(chain: *const Chain, names: []const abi.Name) ?u32 {
 pub fn region(merging: *Region, at: u32, count: u32, name: abi.Name) Layer.Error!void {
     const old = merging.chain;
     const merged = Layer.create(name, .shared, .kept, merging.pages) orelse return error.OutOfMemory;
-    errdefer merged.unlist();
+    errdefer merged.unlistLater();
     var level = at + count;
     while (level > at) {
         level -= 1;
@@ -46,7 +46,7 @@ pub fn region(merging: *Region, at: u32, count: u32, name: abi.Name) Layer.Error
     freeze.waitForFaults(merging);
     for (old.layers[at .. at + count]) |layer| {
         layer.under -= 1;
-        layer.putLater();
+        layer.put();
     }
     freeze.retire(old);
 }

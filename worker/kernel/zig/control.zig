@@ -294,11 +294,11 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
         abi.control.merge => mergeLayers(@ptrCast(@alignCast(argument))),
         else => -E.NOTTY,
     };
-    // What a forget, a region's removal or a merge gave up is freed with the
+    // What a forget, a region's removal or a failed merge gave up is freed with the
     // lock released: freeing a large layer's pages takes as long as the
     // layer is large, and no other machine's work waits for it.
-    const later = Layer.takeLater();
+    const gone = Layer.takeGone();
     kernel.lock.release();
-    Layer.putAll(&later);
+    Layer.freeGone(gone);
     return answer;
 }

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use virtax_host_module::{
@@ -219,4 +219,77 @@ pub(crate) fn striped(
             });
         }
     });
+}
+
+/// A cgroup in which the threads moved into it run `quota` microseconds of
+/// each `period` between them, so that a walk the kernel does for one goes
+/// on that much longer: what other threads do then is placed inside it.
+pub(crate) struct Slowing {
+    group: PathBuf,
+}
+
+const CGROUP: &str = "/sys/fs/cgroup";
+
+fn written_to(path: &Path, what: &str) {
+    std::fs::write(path, what)
+        .unwrap_or_else(|error| panic!("{}: {what}: {error}", path.display()));
+}
+
+pub(crate) fn tid() -> i32 {
+    // SAFETY: gettid takes nothing and cannot fail.
+    unsafe { libc::gettid() }
+}
+
+impl Slowing {
+    pub(crate) fn made(quota: u32, period: u32) -> Self {
+        let root = Path::new(CGROUP);
+        if !root.join("cgroup.controllers").exists() {
+            let (source, target, kind) = (c"none", c"/sys/fs/cgroup", c"cgroup2");
+            // SAFETY: the strings are NUL-terminated and live through the call.
+            let mounted = unsafe {
+                libc::mount(
+                    source.as_ptr(),
+                    target.as_ptr(),
+                    kind.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            assert_eq!(
+                mounted,
+                0,
+                "cgroup2 mounts: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let group = root.join(format!("virtax-try-{}", std::process::id()));
+        std::fs::create_dir(&group).expect("the test machine can do this");
+        std::fs::create_dir(group.join("slow")).expect("the test machine can do this");
+        written_to(&group.join("slow/cgroup.type"), "threaded");
+        written_to(&root.join("cgroup.subtree_control"), "+cpu");
+        written_to(&group.join("cgroup.subtree_control"), "+cpu");
+        written_to(&group.join("cgroup.procs"), &std::process::id().to_string());
+        written_to(&group.join("slow/cpu.max"), &format!("{quota} {period}"));
+        Self { group }
+    }
+
+    pub(crate) fn slow(&self, thread: i32) {
+        written_to(&self.group.join("slow/cgroup.threads"), &thread.to_string());
+    }
+
+    pub(crate) fn release(&self) {
+        written_to(&self.group.join("slow/cpu.max"), "max 100000");
+    }
+}
+
+impl Drop for Slowing {
+    fn drop(&mut self) {
+        self.release();
+        let _ = std::fs::write(
+            Path::new(CGROUP).join("cgroup.procs"),
+            std::process::id().to_string(),
+        );
+        let _ = std::fs::remove_dir(self.group.join("slow"));
+        let _ = std::fs::remove_dir(&self.group);
+    }
 }

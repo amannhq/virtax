@@ -33,8 +33,7 @@ export fn virtax_host_forget() callconv(.c) void {
     // At unload nothing else runs: what the regions gave up is freed here,
     // before put-away closes, since freeing a page put away gives its slot
     // back.
-    const later = Layer.takeLater();
-    Layer.putAll(&later);
+    Layer.freeGone(Layer.takeGone());
     Away.close();
     kernel.lock.release();
 }
