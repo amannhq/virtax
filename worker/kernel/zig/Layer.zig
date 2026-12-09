@@ -24,6 +24,25 @@ next: ?*Layer,
 
 pub var all: ?*Layer = null;
 
+/// How many references one command of the module hands over to be dropped
+/// after its lock is released: a region's removal drops one for each layer
+/// of its chain, its own included, and one more for its own layer's listing.
+pub const later_most = abi.most_layers + 1;
+
+/// The references handed over under the module's lock, to be dropped after
+/// it: the last reference to a layer frees every page it holds, which takes
+/// as long as the layer is large, and no other machine's work waits on the
+/// module's lock for that. One entry for each reference, so a layer may be
+/// in it twice. Only touched under the lock.
+var later_layers: [later_most]*Layer = undefined;
+var later_count: usize = 0;
+
+/// What one command handed over, taken from under the lock.
+pub const Later = struct {
+    layers: [later_most]*Layer,
+    count: usize,
+};
+
 pub fn find(wanted: *const abi.Name) ?*Layer {
     return list.find(Layer, all, wanted);
 }
@@ -74,6 +93,40 @@ pub fn unlist(layer: *Layer) void {
     @atomicStore(bool, &layer.listed, false, .release);
     Away.unlisted(layer);
     layer.put();
+}
+
+/// As [`unlist`], under the module's lock, its last reference dropped only
+/// once the lock is released.
+pub fn unlistLater(layer: *Layer) void {
+    list.unlink(Layer, "next", &all, layer);
+    @atomicStore(bool, &layer.listed, false, .release);
+    Away.unlisted(layer);
+    layer.putLater();
+}
+
+/// Hands a reference to `layer` over to be dropped once the module's lock is
+/// released ([`takeLater`], [`putAll`]); called under the lock. Past
+/// `later_most` in one command, as only the module's unloading comes to, it
+/// is dropped at once.
+pub fn putLater(layer: *Layer) void {
+    if (later_count == later_most) {
+        layer.put();
+        return;
+    }
+    later_layers[later_count] = layer;
+    later_count += 1;
+}
+
+/// The references handed over under the lock, taken under it.
+pub fn takeLater() Later {
+    const taken: Later = .{ .layers = later_layers, .count = later_count };
+    later_count = 0;
+    return taken;
+}
+
+/// Drops the references taken, with the module's lock not held.
+pub fn putAll(later: *const Later) void {
+    for (later.layers[0..later.count]) |layer| layer.put();
 }
 
 pub fn isListed(layer: *const Layer) bool {

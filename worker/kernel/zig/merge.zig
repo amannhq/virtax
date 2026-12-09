@@ -46,7 +46,7 @@ pub fn region(merging: *Region, at: u32, count: u32, name: abi.Name) Layer.Error
     freeze.waitForFaults(merging);
     for (old.layers[at .. at + count]) |layer| {
         layer.under -= 1;
-        layer.put();
+        layer.putLater();
     }
     freeze.retire(old);
 }
