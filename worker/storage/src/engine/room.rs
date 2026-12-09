@@ -20,8 +20,9 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// How often a keeper backing off looks at the disk, which costs nothing,
 /// unlike a turn: writes that begin to wait end the back-off within it.
 const LOOK_BETWEEN: Duration = Duration::from_millis(200);
-/// How long writes go on waiting, after a turn or after the keeper found no
-/// turn could help, before the keeper says that they wait: five of the
+/// How long writes go on waiting after the keeper's first chance at the wait
+/// (its first turn then, or its finding that no turn could help) before it
+/// says that they wait, whatever later turns let go of: five of the
 /// watcher's looks, so that a wait of a look or two, or a free figure that
 /// shows a delete a look or two late, says nothing.
 const SAID_AFTER: Duration = Duration::from_millis(500);
@@ -33,14 +34,15 @@ const BACK_OFF_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait after turns that freed nothing.
 const BACK_OFF_MOST: Duration = Duration::from_secs(30);
 
-/// What the room keeper has done: its turns, the bytes they freed, and how
-/// often it said that the disk is short with nothing to let go of, and that
-/// it has room again.
+/// What the room keeper has done: its turns, the bytes they freed, how often
+/// it said that the disk is short (and of those, how often that nothing here
+/// could be let go of), and that it has room again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RoomKept {
     pub turns: u64,
     pub freed: u64,
     pub short_said: u64,
+    pub nothing_said: u64,
     pub back_said: u64,
 }
 
@@ -49,6 +51,7 @@ pub(super) struct KeptRoom {
     turns: AtomicU64,
     freed: AtomicU64,
     short_said: AtomicU64,
+    nothing_said: AtomicU64,
     back_said: AtomicU64,
     /// The disk as the watcher saw it last: a turn wants what the disk
     /// lacks when it runs, not what it lacked when it was asked for.
@@ -78,8 +81,8 @@ struct Waiting {
     /// The disk's `went_on` when the wait began.
     went_on: u64,
     freed: u64,
-    /// Since when they have waited after a turn, or since the keeper found
-    /// that no turn could help them.
+    /// The keeper's first chance at the wait: its first turn while they
+    /// wait, or its finding that no turn could help them.
     since: Option<std::time::Instant>,
     said: bool,
 }
@@ -341,23 +344,30 @@ impl Engine {
                         ..Waiting::default()
                     });
                 }
-                // Writes that have gone on waiting SAID_AFTER since a turn, or
-                // since the keeper found no turn would help: said once while
-                // they wait.
+                // Writes that have gone on waiting SAID_AFTER since the keeper's
+                // first chance at the wait: said once while they wait. Not as
+                // "nothing can be let go of" while something became droppable
+                // after the last turn: the turn it is owed comes first.
+                let undropped = backing_off
+                    .is_none_or(|off| shared.droppable_count() == off.seen);
                 if let Some(now) = waiting.as_mut()
                     && !now.said
                     && now.since.is_some_and(|since| since.elapsed() >= SAID_AFTER)
+                    && (now.freed > 0 || undropped)
                 {
                     now.said = true;
                     kept.short_said.fetch_add(1, Ordering::Relaxed);
                     let short_mib = disk.reserve.saturating_sub(disk.free) >> 20;
                     match now.freed {
-                        0 => tracing::warn!(
+                        0 => {
+                            kept.nothing_said.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
                             short_mib,
                             free_mib = disk.free >> 20,
                             reserve_mib = disk.reserve >> 20,
                             "the worker's disk is short by {short_mib} MiB of its reserve and nothing here can be let go of: its writes wait"
-                        ),
+                            );
+                        }
                         freed => tracing::warn!(
                             short_mib,
                             freed_mib = freed >> 20,
@@ -404,12 +414,9 @@ impl Engine {
                     .unwrap_or_else(PoisonError::into_inner)
                     .map_or(0, |seen| seen.look);
                 // The clock of a wait starts at the keeper's first chance at
-                // it, and again after a turn that let go of something, which
-                // a look shows only a little later.
+                // it, and only then.
                 if let Some(now) = waiting.as_mut() {
-                    if now.since.is_none() || freed > 0 {
-                        now.since = Some(std::time::Instant::now());
-                    }
+                    now.since.get_or_insert_with(std::time::Instant::now);
                     now.freed += freed;
                 }
                 kept.turns.fetch_add(1, Ordering::Relaxed);
@@ -437,6 +444,7 @@ impl Engine {
             turns: self.kept_room.turns.load(Ordering::Relaxed),
             freed: self.kept_room.freed.load(Ordering::Relaxed),
             short_said: self.kept_room.short_said.load(Ordering::Relaxed),
+            nothing_said: self.kept_room.nothing_said.load(Ordering::Relaxed),
             back_said: self.kept_room.back_said.load(Ordering::Relaxed),
         }
     }

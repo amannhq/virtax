@@ -8,7 +8,7 @@ use super::EngineError;
 use super::cluster::{AnyLayer, Asking, Cluster, PoolFull, Segment, Told};
 use super::pieces::Pieces;
 use super::place::Pools;
-use super::store::Stored;
+use super::store::{ChunkWriter, Stored};
 
 pub struct Shared {
     pub layers_root: PathBuf,
@@ -22,9 +22,21 @@ pub struct Shared {
     stopped: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     whole: Mutex<std::collections::BTreeSet<super::cluster::LayerName>>,
-    /// Counts the moments a local copy may have become droppable (something
-    /// pushed, made whole, or let go), for the room keeper to wait on.
-    droppable: (Mutex<u64>, std::sync::Condvar),
+    droppable: Droppable,
+}
+
+/// Counts the moments a local copy may have become droppable (something
+/// pushed, made whole, let go, or a fetched chunk kept), for the room keeper
+/// to wait on: made by the chunk writer, which starts before `Shared`.
+pub type Droppable = Arc<(Mutex<u64>, std::sync::Condvar)>;
+
+/// Says on `droppable` that a local copy may have become droppable.
+pub fn said_droppable(droppable: &Droppable) {
+    let (count, changed) = &**droppable;
+    *count
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+    changed.notify_all();
 }
 
 impl Shared {
@@ -34,7 +46,7 @@ impl Shared {
         pools: Pools,
         cluster: Arc<dyn Cluster>,
         chunk: u64,
-        writer: mpsc::Sender<Stored>,
+        writer: ChunkWriter,
         pieces: Pieces,
     ) -> Self {
         Self {
@@ -44,12 +56,12 @@ impl Shared {
             pools,
             cluster,
             chunk,
-            writer: Mutex::new(writer),
+            writer: Mutex::new(writer.chunks),
             pieces,
             stopped: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
             whole: Mutex::new(std::collections::BTreeSet::new()),
-            droppable: (Mutex::new(0), std::sync::Condvar::new()),
+            droppable: writer.droppable,
         }
     }
 
@@ -119,13 +131,10 @@ impl Shared {
     /// Says that a local copy may have become droppable, once the state that
     /// makes it so is in place: a layer opened here, or one no longer open,
     /// pushed or used, what was written pushed through another segment, or
-    /// a layer whole in the pool.
+    /// a layer whole in the pool. (A fetched chunk kept says it through
+    /// [`said_droppable`].)
     pub fn may_drop(&self) {
-        let (count, changed) = &self.droppable;
-        *count
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-        changed.notify_all();
+        said_droppable(&self.droppable);
     }
 
     /// How many times [`Shared::may_drop`] was said so far.
@@ -141,7 +150,7 @@ impl Shared {
     /// `seen`, its count when the caller last looked, or for the engine to
     /// stop.
     pub fn wait_droppable(&self, seen: u64, at_most: Duration) {
-        let (count, changed) = &self.droppable;
+        let (count, changed) = &*self.droppable;
         let count = count
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
