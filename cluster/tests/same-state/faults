@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Seeds each fault listed, one at a time, into a checkout of this tree, runs
+# the same_state test against the fixtures, and says whether it was caught
+# and at which change of which run first. A fault it does not catch is a gap
+# in the harness.
+#
+#   cluster/tests/same-state/faults [NAME...]
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+work=$(mktemp -d)
+tree="$work/tree"
+cleanup() {
+    git -C "$root" worktree remove --force "$tree" 2>/dev/null || true
+    rm -rf "${work:?}"
+}
+trap cleanup EXIT
+
+# The faults: cluster/tests/same-state/faults.list, and every list a pull
+# request adds in cluster/tests/same-state/faults.d.
+mapfile -t faults < <(cat "$root/cluster/tests/same-state/faults.list" \
+    "$root"/cluster/tests/same-state/faults.d/*.list 2>/dev/null | grep -v '^#' | grep -v '^$')
+
+git -C "$root" worktree add --quiet --detach "$tree" HEAD
+missed=0
+for fault in "${faults[@]}"; do
+    IFS='|' read -r name file what substitution <<<"$fault"
+    if [ "$#" -gt 0 ] && ! printf '%s\n' "$@" | grep -qx "$name"; then
+        continue
+    fi
+    git -C "$tree" checkout --quiet -- .
+    if [ "${substitution:0:2}" = "0," ]; then
+        perl -0pi -e "${substitution:2}" "$tree/$file"
+    else
+        perl -0pi -e "$substitution" "$tree/$file"
+    fi
+    if git -C "$tree" diff --quiet; then
+        echo "$name: NOT SEEDED (the code it changes moved): $what"
+        missed=$((missed + 1))
+        continue
+    fi
+    said=$(CARGO_TARGET_DIR="${SAME_STATE_TARGET:-$root/target/same-state-faults}" \
+        cargo test --quiet --manifest-path "$tree/Cargo.toml" -p virtax-cluster --test same_state \
+        every_change_of_long_generated_logs_leaves_the_state_the_build_before_left -- --nocapture 2>&1 || true)
+    first=$( (printf '%s\n' "$said" | grep -o 'first differs at change [0-9]*' || true) | awk '{print $5}' | sort -n | head -1)
+    runs=$(printf '%s\n' "$said" | grep -c 'DIFFERS seed.*first differs' || true)
+    last=$(printf '%s\n' "$said" | grep -c 'DIFFERS seed.*the last state differs' || true)
+    if [ -n "$first" ] || [ "$last" -gt 0 ]; then
+        echo "$name: caught in $runs of 32 runs (and $last of 2 last states), first at change ${first:-none}: $what"
+    elif printf '%s\n' "$said" | grep -q 'error\[\|error:'; then
+        echo "$name: DID NOT BUILD: $what"
+        missed=$((missed + 1))
+    else
+        echo "$name: NOT CAUGHT: $what"
+        missed=$((missed + 1))
+    fi
+done
+exit "$missed"

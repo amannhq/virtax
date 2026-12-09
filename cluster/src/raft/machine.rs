@@ -974,3 +974,6 @@ mod copies_tests;
 
 #[cfg(test)]
 mod compact_tests;
+
+#[cfg(test)]
+mod same_tests;
