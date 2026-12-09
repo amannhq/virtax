@@ -21,8 +21,17 @@ touched: [*]u64,
 under: u32,
 refs: u32,
 next: ?*Layer,
+/// The next layer to be freed once the module's lock is released, while
+/// this one waits for it in `gone` ([`putLater`]).
+after: ?*Layer,
 
 pub var all: ?*Layer = null;
+
+/// The layers whose last reference was dropped under the module's lock,
+/// to be freed once it is released: freeing a layer frees every page it
+/// holds, which takes as long as the layer is large, and no other machine's
+/// work waits on the module's lock for that. Only touched under the lock.
+var gone: ?*Layer = null;
 
 pub fn find(wanted: *const abi.Name) ?*Layer {
     return list.find(Layer, all, wanted);
@@ -52,6 +61,7 @@ pub fn create(name: abi.Name, is: abi.Is, origin: Origin, pages: u64) ?*Layer {
         .under = 0,
         .refs = 1,
         .next = all,
+        .after = null,
     };
     all = layer;
     return layer;
@@ -63,6 +73,10 @@ pub fn hold(layer: *Layer) void {
 
 pub fn put(layer: *Layer) void {
     if (@atomicRmw(u32, &layer.refs, .Sub, 1, .acq_rel) != 1) return;
+    layer.free();
+}
+
+fn free(layer: *Layer) void {
     kernel.store.free(layer.store);
     if (layer.file) |file| kernel.file.close(file);
     kernel.heap.free(layer.touched);
@@ -74,6 +88,40 @@ pub fn unlist(layer: *Layer) void {
     @atomicStore(bool, &layer.listed, false, .release);
     Away.unlisted(layer);
     layer.put();
+}
+
+/// As [`unlist`], under the module's lock, its last reference dropped only
+/// once the lock is released.
+pub fn unlistLater(layer: *Layer) void {
+    list.unlink(Layer, "next", &all, layer);
+    @atomicStore(bool, &layer.listed, false, .release);
+    Away.unlisted(layer);
+    layer.putLater();
+}
+
+/// Drops a reference to `layer` under the module's lock: the last one
+/// leaves it in `gone`, to be freed by [`freeGone`] once the lock is
+/// released ([`takeGone`]).
+pub fn putLater(layer: *Layer) void {
+    if (@atomicRmw(u32, &layer.refs, .Sub, 1, .acq_rel) != 1) return;
+    layer.after = gone;
+    gone = layer;
+}
+
+/// The layers left to be freed, taken under the lock.
+pub fn takeGone() ?*Layer {
+    const taken = gone;
+    gone = null;
+    return taken;
+}
+
+/// Frees the layers taken, with the module's lock not held.
+pub fn freeGone(first: ?*Layer) void {
+    var at = first;
+    while (at) |layer| {
+        at = layer.after;
+        layer.free();
+    }
 }
 
 pub fn isListed(layer: *const Layer) bool {

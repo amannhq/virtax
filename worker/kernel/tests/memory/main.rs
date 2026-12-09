@@ -8,6 +8,7 @@ mod fault_lock;
 mod faults;
 mod freeze;
 mod given_back;
+mod giving_up;
 mod handing;
 mod held;
 mod holds;

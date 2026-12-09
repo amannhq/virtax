@@ -158,8 +158,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// pages of machine `id`; fails while any is still mapped, so that this
     /// attempt makes none under the same memory name over it.
     pub(super) fn remove_left_over(&self, id: &MachineId) -> anyhow::Result<()> {
-        let mut left = lock(&self.left_over);
-        let Some(regions) = left.remove(id) else {
+        // Taken under the lock, removed with it released (a removal frees the
+        // region's pages, as long as they are many), and what is kept put
+        // back under it: no other task waits on the lock for the module.
+        let Some(regions) = lock(&self.left_over).remove(id) else {
             return Ok(());
         };
         let (current, earlier): (Vec<LeftOver>, Vec<LeftOver>) = regions
@@ -176,8 +178,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .join(", ");
         let any = !still.is_empty();
         let kept: Vec<LeftOver> = current.into_iter().chain(still).collect();
+        let mut left = lock(&self.left_over);
         if !kept.is_empty() {
-            left.insert(id.clone(), kept);
+            left.entry(id.clone()).or_default().extend(kept);
         }
         self.keep_left_over(&left);
         if any {
@@ -214,19 +217,30 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .values()
                 .flat_map(|machine| machine.regions.iter().map(|region| region.name.clone())),
         );
+        // Decided under the lock, removed with it released (a removal frees
+        // the region's pages, as long as they are many), and written under it
+        // again: no other task waits on the lock for the module.
+        let listed: Vec<(MachineId, LeftOver)> = lock(&self.left_over)
+            .iter()
+            .flat_map(|(id, regions)| regions.iter().map(|region| (id.clone(), region.clone())))
+            .collect();
+        let removed: Vec<(MachineId, RegionName)> = listed
+            .into_iter()
+            .filter(|(id, region)| !ours.contains(&region.region) && !self.current(id, region))
+            .filter(|(id, region)| matches!(self.remove_one(id, region), Removal::Removed))
+            .map(|(id, region)| (id, region.region))
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
         let mut left = lock(&self.left_over);
-        let before = left.clone();
-        for (id, regions) in left.iter_mut() {
-            regions.retain(|region| {
-                ours.contains(&region.region)
-                    || self.current(id, region)
-                    || !matches!(self.remove_one(id, region), Removal::Removed)
-            });
+        for (id, region) in &removed {
+            if let Some(regions) = left.get_mut(id) {
+                regions.retain(|kept| kept.region != *region);
+            }
         }
         left.retain(|_, regions| !regions.is_empty());
-        if *left != before {
-            self.keep_left_over(&left);
-        }
+        self.keep_left_over(&left);
     }
 }
 

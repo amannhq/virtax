@@ -223,7 +223,7 @@ fn putAway(argument: *abi.PutAway) c_int {
 fn forgetLayer(argument: *abi.Forget) c_int {
     const layer = Layer.find(&argument.layer) orelse return failed(argument, .no_such_layer);
     if (layer.under != 0) return failed(argument, .layer_in_use);
-    layer.unlist();
+    layer.unlistLater();
     return done(argument);
 }
 
@@ -280,8 +280,7 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
     if (command == abi.control.holds) return holdsLayer(@ptrCast(@alignCast(argument)));
     if (command == abi.control.regions) return listRegions(@ptrCast(@alignCast(argument)));
     kernel.lock.hold();
-    defer kernel.lock.release();
-    return switch (command) {
+    const answer = switch (command) {
         abi.control.import => importLayer(@ptrCast(@alignCast(argument))),
         abi.control.create => createRegion(@ptrCast(@alignCast(argument))),
         abi.control.@"export" => exportLayer(@ptrCast(@alignCast(argument))),
@@ -295,4 +294,11 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
         abi.control.merge => mergeLayers(@ptrCast(@alignCast(argument))),
         else => -E.NOTTY,
     };
+    // What a forget, a region's removal or a failed merge gave up is freed with the
+    // lock released: freeing a large layer's pages takes as long as the
+    // layer is large, and no other machine's work waits for it.
+    const gone = Layer.takeGone();
+    kernel.lock.release();
+    Layer.freeGone(gone);
+    return answer;
 }

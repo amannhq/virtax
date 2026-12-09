@@ -98,10 +98,33 @@ void virtax_store_put(struct xarray *store)
 		kfree(virtax_store_of(store));
 }
 
+/* How many entries an emptying walks before it says what it gave back. */
+#define VIRTAX_FREED_AT_ONCE 1024
+
+/*
+ * Counts what an emptying walk gave back so far: `held` and the keep's
+ * arithmetic see the pages go as they go, not only once a large layer's
+ * walk ends.
+ */
+static void virtax_store_freed(struct xarray *store, u64 *pages, u64 *slots)
+{
+	if (*pages) {
+		atomic64_sub(*pages, &virtax_held);
+		atomic64_sub(*pages, &virtax_store_of(store)->held);
+		virtax_away_freed();
+	}
+	if (*slots)
+		virtax_away_counted(store, -(s64)*slots);
+	*pages = 0;
+	*slots = 0;
+}
+
 void virtax_store_free(struct xarray *store)
 {
 	unsigned long index;
 	u64 pages = 0;
+	u64 slots = 0;
+	u64 seen = 0;
 	void *entry;
 
 	spin_lock(&virtax_store_of(store)->emptying);
@@ -117,14 +140,14 @@ void virtax_store_free(struct xarray *store)
 			put_page(entry);
 		} else if (slot) {
 			virtax_away_free_slot(slot - 1);
+			slots++;
 		}
+		if (++seen % VIRTAX_FREED_AT_ONCE == 0)
+			virtax_store_freed(store, &pages, &slots);
 		cond_resched();
 	}
 	xa_destroy(store);
-	if (pages) {
-		atomic64_sub(pages, &virtax_held);
-		virtax_away_freed();
-	}
+	virtax_store_freed(store, &pages, &slots);
 	atomic64_set(&virtax_store_of(store)->held, 0);
 	atomic64_set(&virtax_store_of(store)->away, 0);
 	/*

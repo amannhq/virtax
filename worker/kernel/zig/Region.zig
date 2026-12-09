@@ -80,9 +80,9 @@ pub fn destroy(region: *Region) void {
     const own = chain.top();
     for (chain.layers[0..chain.depth]) |layer| {
         layer.under -= 1;
-        layer.put();
+        layer.putLater();
     }
-    own.unlist();
+    own.unlistLater();
     kernel.heap.free(chain);
     kernel.lock.freeBuckets(region.table);
     kernel.heap.free(region.written);

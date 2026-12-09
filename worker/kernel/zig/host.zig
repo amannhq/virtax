@@ -21,7 +21,6 @@ export fn virtax_host_ready() callconv(.c) c_int {
 
 export fn virtax_host_forget() callconv(.c) void {
     kernel.lock.hold();
-    defer kernel.lock.release();
     while (Memory.all) |memory| {
         Memory.all = memory.next;
         memory.destroy();
@@ -31,5 +30,10 @@ export fn virtax_host_forget() callconv(.c) void {
         region.destroy();
     }
     while (Layer.all) |layer| layer.unlist();
+    // At unload nothing else runs: what the regions gave up is freed here,
+    // before put-away closes, since freeing a page put away gives its slot
+    // back.
+    Layer.freeGone(Layer.takeGone());
     Away.close();
+    kernel.lock.release();
 }
