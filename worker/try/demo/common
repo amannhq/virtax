@@ -74,13 +74,45 @@ prebuilt_module() {
 
 # Builds the host module a host gets and sets module to it, once it passed
 # the gate. Run in the repository with VIRTAX_KERNEL_HEADERS and release set.
-# What of the repository the module and its suite are built from: the
-# commit, and the content of every change to worker/kernel on top of it.
+# Every part of the repository the module and its suite are built from: the
+# crates of this repository that virtax-host-module depends on, itself and
+# for its tests (cargo's own resolution, so a new dependency counts at once),
+# and the workspace's manifest, lock file, toolchain and cargo configuration.
+module_paths() {
+    cargo metadata --format-version 1 --manifest-path "$repository/Cargo.toml" </dev/null | python3 -I -c '
+import json, os, sys
+meta = json.load(sys.stdin)
+packages = {package["id"]: package for package in meta["packages"]}
+nodes = {node["id"]: node for node in meta["resolve"]["nodes"]}
+todo = [id for id, package in packages.items() if package["name"] == "virtax-host-module"]
+seen = set()
+while todo:
+    id = todo.pop()
+    if id not in seen:
+        seen.add(id)
+        todo.extend(dep["pkg"] for dep in nodes[id]["deps"])
+root = meta["workspace_root"]
+for id in sorted(seen):
+    if packages[id]["source"] is None:
+        print(os.path.relpath(os.path.dirname(packages[id]["manifest_path"]), root))
+'
+    local file
+    for file in Cargo.toml Cargo.lock rust-toolchain.toml .cargo; do
+        [ ! -e "$repository/$file" ] || echo "$file"
+    done
+}
+
+# What the module and its suite are built from: the commit, and the content
+# of every change on top of it to the parts they are built from.
 module_source() {
+    local paths
+    mapfile -t paths < <(module_paths)
+    [ "${#paths[@]}" -gt 1 ] || { echo "the parts of the repository the host module is built from are not found" >&2; exit 1; }
     {
+        printf '%s\n' "${paths[@]}"
         git -C "$repository" rev-parse HEAD
-        git -C "$repository" diff HEAD -- worker/kernel
-        git -C "$repository" ls-files --others --exclude-standard -- worker/kernel |
+        git -C "$repository" diff --binary HEAD -- "${paths[@]}"
+        git -C "$repository" ls-files --others --exclude-standard -- "${paths[@]}" |
             while read -r file; do sha256sum "$repository/$file"; done
     } | sha256sum | cut -d' ' -f1
 }
@@ -131,13 +163,20 @@ module_gated() {
     local passed hooks_sha hooked hooks_ran hooks_out shipped_ran shipped_out
     passed="$cache/module-passed-$shipped_sha"
     if [ ! -e "$passed" ]; then
-        hooked=$(grep -cv -e '^$' -e '^#' "$repository/worker/kernel/tests/memory/hooked")
+        hooked=$(grep -cv -e '^$' -e '^#' "$repository/worker/kernel/tests/memory/hooked" || true)
+        if [ "$hooked" -eq 0 ]; then
+            echo "worker/kernel/tests/memory/hooked names no test: the gate needs there the tests that need the module's test hooks, which a run on the module as shipped skips" >&2
+            exit 1
+        fi
         gate_run "$cache/module-vm-hooks.out"
         hooks_sha=$(sed -n 's/^virtax-try: the module, built with its test hooks, is sha256 \([0-9a-f]*\).*/\1/p' "$cache/module-vm-hooks.out" | head -n 1)
         test -n "$hooks_sha" || { echo "the gate's run with the test hooks did not say its module" >&2; exit 1; }
         read -r hooks_ran hooks_out < <(gate_counts "$cache/module-vm-hooks.out") || true
         if [ -z "${hooks_ran:-}" ] || [ "$hooks_out" -ne 0 ] || [ "$hooks_ran" -le "$hooked" ]; then
-            echo "the gate's run with the test hooks did not run the whole suite (${hooks_ran:-no} passed, ${hooks_out:-?} left out)" >&2
+            # In the virtual machine the suite runs its tests that need root and
+            # the module (#[ignore]): with no filter, a test it leaves out is one
+            # without #[ignore], which the gate never runs, so it refuses.
+            echo "the gate's run with the test hooks did not run the whole suite (${hooks_ran:-no} passed, ${hooks_out:-?} left out): with no filter, a test left out is one without #[ignore] in the module's suite, which no run in the virtual machine runs" >&2
             exit 1
         fi
         gate_run "$cache/module-vm-shipped.out" VIRTAX_TRY_MODULE="$module"
@@ -150,7 +189,7 @@ module_gated() {
         [ "$(module_source)" = "$source_before" ] || { echo "worker/kernel changed while the gate ran: its two runs may be of two sources" >&2; exit 1; }
         printf 'shipped=%s\nhooks=%s\ncommit=%s%s\nsource=%s\nwith the hooks: %s tests ran, none left out\nas shipped: %s tests ran, %s that need the hooks left out\n' \
             "$shipped_sha" "$hooks_sha" "$(git -C "$repository" rev-parse HEAD)" \
-            "$([ -z "$(git -C "$repository" status --porcelain -- worker/kernel)" ] || echo ' with changes to worker/kernel')" \
+            "$([ -z "$(git -C "$repository" status --porcelain -- $(module_paths))" ] || echo ' with changes to what the module is built from')" \
             "$source_before" "$hooks_ran" "$shipped_ran" "$shipped_out" >"$passed.part"
         mv "$passed.part" "$passed"
         echo "virtax-demo: this build of the host module passed in a virtual machine first, with its test hooks built in ($hooks_ran tests) and as shipped ($shipped_ran tests)"
