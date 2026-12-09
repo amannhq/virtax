@@ -187,11 +187,31 @@ const MOST_LAYERS: usize = 64;
 fn beside_a_give_up(
     bytes: u64,
     large: Large,
+    away: Option<&File>,
     beside: &mut [(&str, &mut dyn FnMut())],
 ) -> (Duration, Vec<(String, Duration, u32)>) {
     let control = Control::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let given_up = made(&control, &storage, large, bytes);
+    if let Some(file) = away {
+        // A layer being handed in is never put away: keep stays above it
+        // while it is made, and comes down once it is whole.
+        keep(&control, file, bytes / 4 + 64 * MIB);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while control
+            .held()
+            .expect("the test machine can do this")
+            .put_away
+            .0
+            < bytes / 2
+        {
+            assert!(
+                Instant::now() < deadline,
+                "{large:?} put away within a minute"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     let slowing = Slowing::made(1000, 10_000);
     let forgot = AtomicBool::new(false);
     let mut took = Duration::ZERO;
@@ -227,7 +247,16 @@ fn beside_a_give_up(
             }
         }
     });
+    if let Some(file) = away {
+        keep(&control, file, 2 * bytes);
+    }
     (took, slowest)
+}
+
+fn keep(control: &Control, file: &File, bytes: u64) {
+    control
+        .put_away(Some(&file.host()), Some(Bytes(bytes)))
+        .expect("the test machine can do this");
 }
 
 /// While each kind of large layer is given up, another region is made and
@@ -243,7 +272,7 @@ fn holds_up_no_other_machines_work(away: bool) {
     let file = away.then(|| File::made("giving-up", bytes + 512 * MIB));
     let putting_away = file
         .as_ref()
-        .map(|file| put_away(&control, file, bytes / 4 + 64 * MIB));
+        .map(|file| put_away(&control, file, 2 * bytes));
     let base = Base::imported(&control, "beside-forget", PAGES);
     let run = std::process::id();
     let writable = control
@@ -345,7 +374,8 @@ fn holds_up_no_other_machines_work(away: bool) {
     ];
     for (what, operation) in &mut each {
         for large in [Large::Layer, Large::Region, Large::Held, Large::Chain] {
-            let (took, slowest) = beside_a_give_up(bytes, large, &mut [(what, &mut **operation)]);
+            let (took, slowest) =
+                beside_a_give_up(bytes, large, file.as_ref(), &mut [(what, &mut **operation)]);
             let (_, most, count) = &slowest[0];
             let held = control.held().expect("the test machine can do this");
             println!(
