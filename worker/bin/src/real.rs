@@ -2828,6 +2828,7 @@ pub fn from_cluster(agreed: &cluster::State, fitted: &Fitted) -> State {
                     .push(placed);
             }
             Some(AnyLayer::Memory(name)) => {
+                state.memory_placed.insert(name.clone());
                 if let Some(found) = state.memory.get_mut(&name) {
                     found.segments.push(placed);
                 }

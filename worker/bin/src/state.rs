@@ -293,6 +293,10 @@ pub struct State {
     /// cluster's state, whether the cluster still knows the point or not.
     #[serde(default)]
     pub stated: BTreeSet<PointId>,
+    /// The layers of memory that have a place held or sealed for them in the
+    /// cluster's state, whether the cluster stores the layer or not.
+    #[serde(default)]
+    pub memory_placed: BTreeSet<MemoryLayerName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -613,6 +617,7 @@ impl State {
             handed: BTreeMap::new(),
             sizes: BTreeMap::new(),
             stated: BTreeSet::new(),
+            memory_placed: BTreeSet::new(),
         }
     }
 

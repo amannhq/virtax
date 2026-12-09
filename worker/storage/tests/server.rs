@@ -1822,3 +1822,91 @@ async fn an_open_waiting_for_its_answer_holds_up_neither_a_forget_nor_the_next_l
     drop(second);
     server.stop().await;
 }
+
+/// What a worker opening a link hears before the answer to a Local it orders
+/// at once: what is told again of earlier links.
+async fn told_again(server: &Server) -> (FakeWorker, Vec<told::Told>) {
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Local(virtax_storage::OrderLocal {}));
+    let _ = worker.local().await;
+    let told = worker
+        .waiting
+        .drain(..)
+        .filter_map(|said| match said {
+            talk_answer::Said::Told(virtax_storage::Told { told }) => told,
+            talk_answer::Said::Asked(_) => None,
+        })
+        .collect();
+    (worker, told)
+}
+
+/// A point's state kept here is told kept on every link until the worker
+/// orders it forgotten, as it does once the cluster has no record of the
+/// point; then it is told no more.
+#[tokio::test]
+async fn a_kept_state_forgotten_by_order_is_told_kept_no_more() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Keep(virtax_storage::OrderKeep {
+        point: "p1".to_owned(),
+        state: vec![7; 5000],
+        seen: None,
+    }));
+    assert!(matches!(worker.told().await, told::Told::Kept(_)));
+    drop(worker);
+    let kept_p1 = |told: &told::Told| matches!(told, told::Told::Kept(kept) if kept.point == "p1");
+    let (worker, told) = told_again(&server).await;
+    assert!(told.iter().any(kept_p1), "told kept again: {told:?}");
+    worker.order(ordered::Order::Forget(virtax_storage::OrderForget {
+        layers: vec![state("p1")],
+    }));
+    worker.order(ordered::Order::Local(virtax_storage::OrderLocal {}));
+    let mut worker = worker;
+    let _ = worker.local().await;
+    drop(worker);
+    let (worker, told) = told_again(&server).await;
+    assert!(
+        !told.iter().any(kept_p1),
+        "forgotten, it is told kept no more: {told:?}"
+    );
+    drop(worker);
+    server.stop().await;
+}
+
+/// A layer whose Forget is refused, as still in use here, is not forgotten:
+/// its whole is told again on the next link.
+#[tokio::test]
+async fn a_layer_whose_forget_is_refused_as_in_use_is_told_whole_again() {
+    let server = Server::start().await;
+    let mut worker = server.talk().await;
+    worker.order(ordered::Order::Warm(virtax_storage::OrderWarm {
+        volume: "disk-u".to_owned(),
+        ..Default::default()
+    }));
+    worker.answer_volume("disk-u", 1 << 20).await;
+    assert!(matches!(worker.told().await, told::Told::Warm(_)));
+    worker.order(ordered::Order::Freeze(virtax_storage::OrderFreeze {
+        volume: "disk-u".to_owned(),
+        live: "disk-u-live-2".to_owned(),
+    }));
+    let frozen = disk("disk-u-live");
+    let whole_of = |told: &told::Told| matches!(told, told::Told::Whole(virtax_storage::TellWhole { layer: Some(layer), .. }) if *layer == frozen);
+    tokio::time::timeout(PATIENCE, async { while !whole_of(&worker.told().await) {} })
+        .await
+        .expect("the frozen layer is told whole");
+    worker.order(ordered::Order::Forget(virtax_storage::OrderForget {
+        layers: vec![frozen.clone()],
+    }));
+    let told::Told::Failed(failed) = worker.told().await else {
+        panic!("a layer of a volume served here is refused");
+    };
+    assert!(failed.why.contains("served here"), "{}", failed.why);
+    drop(worker);
+    let (worker, told) = told_again(&server).await;
+    assert!(
+        told.iter().any(whole_of),
+        "refused, it is told whole again: {told:?}"
+    );
+    drop(worker);
+    server.stop().await;
+}

@@ -497,7 +497,10 @@ impl Orders {
             }
             Job::Forget(layers) => {
                 let local: Vec<LocalLayer> = layers.iter().filter_map(local_layer).collect();
-                let refused = self.engine.forget(&local)?;
+                let refused = match local.is_empty() {
+                    true => Vec::new(),
+                    false => self.engine.forget(&local)?,
+                };
                 let kept: Vec<AnyLayer> = refused_layers(&refused)
                     .into_iter()
                     .map(AnyLayer::from)
