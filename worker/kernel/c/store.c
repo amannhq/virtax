@@ -217,6 +217,70 @@ struct page *virtax_store_offer(struct xarray *store, u64 index, struct page *pa
 }
 
 /*
+ * Lays the fresh pages of a write into the store in one pass under its
+ * lock: `pages[i]` at `first + i` where `fresh[i]`, each already holding the
+ * write's bytes. A page laid is the store's, and its `fresh` is cleared;
+ * where another write laid a page meanwhile, this write's bytes, `bytes`
+ * from `offset` into the first page, are copied into that page and this
+ * one stays the caller's, as does every page past a failure. An entry that
+ * is no page of its own (a slot, a mark, the zero page) fails the write
+ * there. `*laid` says how many of the pages were dealt with.
+ */
+int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **pages, bool *fresh,
+		     u64 offset, u64 bytes, u64 *laid)
+{
+	XA_STATE(xas, store, first);
+	u64 at = 0;
+	u64 counted = 0;
+	int failed = 0;
+
+	do {
+		xas_lock(&xas);
+		for (; at < count; at++) {
+			void *entry;
+
+			if (!fresh[at])
+				continue;
+			xas_set(&xas, first + at);
+			entry = xas_load(&xas);
+			if (entry) {
+				u64 from = at ? 0 : offset;
+				u64 to = min_t(u64, PAGE_SIZE, offset + bytes - at * PAGE_SIZE);
+				void *into;
+				void *own;
+
+				if (!virtax_counted(entry)) {
+					failed = -ENOMEM;
+					break;
+				}
+				into = kmap_local_page(entry);
+				own = kmap_local_page(pages[at]);
+				memcpy(into + from, own + from, to - from);
+				kunmap_local(own);
+				kunmap_local(into);
+				continue;
+			}
+			xas_store(&xas, pages[at]);
+			if (xas_error(&xas))
+				break;
+			fresh[at] = false;
+			counted++;
+		}
+		xas_unlock(&xas);
+		/*
+		 * Called on every way out of the pass, as xarray's own users do:
+		 * with no node wanted it gives back one made ahead and answers
+		 * false; only a store that lacked memory for a node is tried again.
+		 */
+	} while (xas_nomem(&xas, GFP_KERNEL));
+	if (!failed && at < count)
+		failed = xas_error(&xas) ?: -ENOMEM;
+	virtax_holds(store, counted);
+	*laid = at;
+	return failed;
+}
+
+/*
  * Puts the page in the slot's place. The store's reference to the page goes
  * to the caller, which keeps the page until the slot's batch is written
  * back, and drops it then, or puts it back with virtax_store_restore.
@@ -246,18 +310,19 @@ bool virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page
 
 	/*
 	 * Under `emptying`, so that a store being emptied (its layer gone) gets
-	 * no page back behind its walk. The entry exists, so replacing it needs
-	 * no memory.
+	 * no page back behind its walk, and the page is counted before that
+	 * walk can take it away again. The entry exists, so replacing it needs
+	 * no memory; the counts are atomics, so nothing here sleeps or locks.
 	 */
 	spin_lock(&whole->emptying);
 	if (!whole->empty)
 		old = xa_cmpxchg(store, index, xa_mk_value(slot + 1), page, GFP_NOWAIT);
+	if (old == xa_mk_value(slot + 1)) {
+		virtax_holds(store, 1);
+		virtax_away_counted(store, -1);
+	}
 	spin_unlock(&whole->emptying);
-	if (old != xa_mk_value(slot + 1))
-		return false;
-	virtax_holds(store, 1);
-	virtax_away_counted(store, -1);
-	return true;
+	return old == xa_mk_value(slot + 1);
 }
 
 struct page *virtax_store_bring(struct xarray *store, u64 index, u64 slot, struct page *page, bool *brought)

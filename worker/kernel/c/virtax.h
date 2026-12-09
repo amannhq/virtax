@@ -27,7 +27,9 @@ int virtax_storage_open(const char *name, bool incoming, void **layer, u64 *size
 void virtax_storage_close(void *layer, bool incoming);
 int virtax_storage_runs(void *layer, u64 to, u64 capacity, u64 *count);
 struct page *virtax_storage_page(void *layer, u64 index, struct page *bounce);
-int virtax_storage_fill(void *layer, u64 index, struct page **page);
+int virtax_storage_ready(void *layer, u64 first, u64 count, struct page **pages, bool *fresh, u64 *ready);
+int virtax_storage_lay(void *layer, u64 first, u64 count, struct page **pages, bool *fresh, u64 offset,
+		       u64 bytes, u64 *laid);
 void virtax_storage_finish(void *layer);
 void virtax_host_forget(void);
 

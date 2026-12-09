@@ -20,7 +20,9 @@ use super::{EngineError, PageSink, PageSource};
 
 const IN_FLIGHT: usize = 16;
 const BRING_IN_FLIGHT: u64 = 1024;
-const BRING_WRITERS: usize = 4;
+/// Writers handing a brought layer in to the host module: the module lays
+/// each write's pages in one pass, and its rate grows up to eight of them.
+const BRING_WRITERS: usize = 8;
 
 /// Time summed into a counter many threads add to.
 #[derive(Default)]
@@ -637,6 +639,10 @@ impl Engine {
         let (done, finished) = mpsc::channel::<Result<(), EngineError>>();
         let (pool, module, buffers) = (Spent::default(), Spent::default(), Spent::default());
         let (pool, module, buffers) = (&pool, &module, &buffers);
+        // Set by the first write that fails: the other writers write
+        // nothing more, and the bring fails as soon as what was issued is in.
+        let given_up = std::sync::atomic::AtomicBool::new(false);
+        let given_up = &given_up;
         let failure = thread::scope(|scope| {
             for _ in 0..BRING_WRITERS {
                 let done = done.clone();
@@ -654,6 +660,10 @@ impl Engine {
                         };
                         let handing = Instant::now();
                         let written = outcome.and_then(|data| {
+                            if given_up.load(std::sync::atomic::Ordering::Acquire) {
+                                shared.pieces.give(data);
+                                return Ok(());
+                            }
                             let handed = if data_crc(&data) == crcs[piece as usize] {
                                 runs.parts(piece * PIECE, data.len() as u64)
                                     .into_iter()
@@ -677,6 +687,9 @@ impl Engine {
                             handed
                         });
                         module.since(handing);
+                        if written.is_err() {
+                            given_up.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         if done.send(written).is_err() {
                             return;
                         }
