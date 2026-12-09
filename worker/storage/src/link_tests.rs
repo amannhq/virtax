@@ -2,7 +2,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use virtax_machine::VolumeName;
 
 use super::Link;
-use crate::engine::{LayerName, Told};
+use crate::engine::{AnyLayer, LayerName, Told};
 
 /// What a worker opening the link hears, as (kind, volume, live) for the
 /// volumes' tells.
@@ -172,7 +172,7 @@ fn what_only_the_cluster_needed_and_heard_and_layers_forgotten_here_are_not_told
     });
     let memory = virtax_host_module::MemoryLayerName::try_from("m-1").expect("a name");
     link.tell(Told::Here(memory.clone()));
-    link.forgot(&[crate::engine::LocalLayer::Memory(memory)]);
+    link.forgot(&[AnyLayer::Memory(memory)]);
     let kinds = kinds_on_open(&link);
     assert!(
         !kinds.contains(&"pushed") && !kinds.contains(&"given back") && !kinds.contains(&"here"),
@@ -261,7 +261,7 @@ fn a_disk_layer_whole_a_worker_heard_is_told_on_every_link_until_it_is_forgotten
         "the worker that heard it may have stopped before the cluster agreed it"
     );
     assert_eq!(wholes_on_open(&link), 1, "and the next one too");
-    link.forgot(&[crate::engine::LocalLayer::Disk(LayerName::from("frozen.1"))]);
+    link.forgot(&[AnyLayer::Disk(LayerName::from("frozen.1"))]);
     assert_eq!(
         wholes_on_open(&link),
         0,
@@ -344,9 +344,46 @@ fn a_finished_layers_give_back_heard_is_told_again_until_the_layer_is_forgotten(
         vec!["given back", "whole"],
         "again on the next link"
     );
-    link.forgot(&[crate::engine::LocalLayer::Memory(memory)]);
+    link.forgot(&[AnyLayer::Memory(memory)]);
     assert!(
         order_on_open(&link).is_empty(),
         "nothing once the layer is forgotten here"
+    );
+}
+
+/// A point's state kept, and what it gave back, are told on every link until
+/// the worker says the cluster has no record of the point any more; then
+/// never again, nor is a disk layer it names so.
+#[test]
+fn a_kept_state_is_told_on_every_link_until_the_point_is_forgotten() {
+    let link = Link::new();
+    let point = crate::engine::PointId::from("pnt_gone");
+    link.tell(Told::GivenBack {
+        layer: AnyLayer::State(point.clone()),
+        segments: vec![(crate::engine::PoolName::from("pool-a"), 0)],
+    });
+    link.tell(Told::Kept {
+        point: point.clone(),
+        of: None,
+    });
+    link.tell(Told::Whole {
+        layer: AnyLayer::Disk(LayerName::from("removed.1")),
+        of: None,
+    });
+    for _ in 0..2 {
+        assert_eq!(
+            order_on_open(&link),
+            vec!["given back", "whole", "kept"],
+            "told again on every link while the cluster may not have it"
+        );
+    }
+    link.forgot(&[
+        AnyLayer::State(point),
+        AnyLayer::Disk(LayerName::from("removed.1")),
+    ]);
+    assert_eq!(
+        order_on_open(&link),
+        Vec::<&str>::new(),
+        "a point and a layer forgotten are told of no more"
     );
 }

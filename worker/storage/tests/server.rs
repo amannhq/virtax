@@ -907,13 +907,17 @@ async fn the_layers_kept_here_are_told_on_each_link_and_those_not_in_use_are_for
     worker.order(ordered::Order::Forget(virtax_storage::OrderForget {
         layers: vec![state("p1")],
     }));
-    let told::Told::Failed(failed) = worker.told().await else {
-        panic!("a point's state is not kept here and cannot be forgotten");
-    };
-    assert!(matches!(
-        failed.order.and_then(|order| order.order),
-        Some(ordered::Order::Forget(_))
-    ));
+    worker.order(ordered::Order::Local(virtax_storage::OrderLocal {}));
+    assert_eq!(worker.local().await, vec![disk("disk-l-live")]);
+    assert!(
+        !worker.waiting.iter().any(|said| matches!(
+            said,
+            talk_answer::Said::Told(virtax_storage::Told {
+                told: Some(told::Told::Failed(_))
+            })
+        )),
+        "a point's state is forgotten, though nothing of it is kept here: what was told of it is told no more"
+    );
     drop(worker);
     server.stop().await;
 }

@@ -8,7 +8,8 @@ use virtax_machine::VolumeName;
 
 use crate::blocks::Blocks;
 use crate::engine::{
-    Engine, EngineError, LayerName, LocalLayer, PointId, PoolName, Refused, SeenFile, Tail, Told,
+    AnyLayer, Engine, EngineError, LayerName, LocalLayer, PointId, PoolName, Refused, SeenFile,
+    Tail, Told,
 };
 use crate::link::Link;
 use crate::memory::Module;
@@ -48,7 +49,7 @@ enum Job {
         volume: VolumeName,
         size: u64,
     },
-    Forget(Vec<LocalLayer>),
+    Forget(Vec<AnyLayer>),
     Local,
     Release(VolumeName),
     Resume(VolumeName),
@@ -130,7 +131,7 @@ impl Job {
                     size: *size,
                 }),
                 Self::Forget(layers) => crate::ordered::Order::Forget(crate::OrderForget {
-                    layers: layers.iter().map(wire::local_layer_out).collect(),
+                    layers: layers.iter().map(wire::any_layer_out).collect(),
                 }),
                 Self::Local => crate::ordered::Order::Local(crate::OrderLocal {}),
                 Self::Release(volume) => crate::ordered::Order::Release(crate::OrderRelease {
@@ -495,19 +496,21 @@ impl Orders {
                     .tell_in_hand(|layers| self.link.tell(Told::Local(layers)))?;
             }
             Job::Forget(layers) => {
-                let refused = self.engine.forget(layers)?;
-                let kept = refused_layers(&refused);
-                let forgotten: Vec<_> = layers
+                let local: Vec<LocalLayer> = layers.iter().filter_map(local_layer).collect();
+                let refused = self.engine.forget(&local)?;
+                let kept: Vec<AnyLayer> = refused_layers(&refused)
+                    .into_iter()
+                    .map(AnyLayer::from)
+                    .collect();
+                let forgotten: Vec<AnyLayer> = layers
                     .iter()
                     .filter(|layer| !kept.contains(layer))
                     .cloned()
                     .collect();
                 self.link.forgot(&forgotten);
                 if !refused.is_empty() {
-                    self.link.refused(
-                        Job::Forget(refused_layers(&refused)).ordered(),
-                        in_use(&refused),
-                    );
+                    self.link
+                        .refused(Job::Forget(kept).ordered(), in_use(&refused));
                 }
             }
             Job::Bring(layer) => {
@@ -529,6 +532,16 @@ impl Orders {
             }
         }
         Ok(())
+    }
+}
+
+/// The layer kept on this worker's own disk that `layer` is, if it is one: a
+/// point's state is kept nowhere here.
+fn local_layer(layer: &AnyLayer) -> Option<LocalLayer> {
+    match layer {
+        AnyLayer::Disk(name) => Some(LocalLayer::Disk(name.clone())),
+        AnyLayer::Memory(name) => Some(LocalLayer::Memory(name.clone())),
+        AnyLayer::State(_) => None,
     }
 }
 

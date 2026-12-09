@@ -2032,6 +2032,10 @@ impl Cluster for Real {
         }
     }
 
+    fn follows_now(&self) -> bool {
+        self.agreed_reports().0 == self.incarnation && self.held().is_none()
+    }
+
     fn agreed_reports(&self) -> (u64, u64) {
         let (_, agreed) = self.cluster.repository().agreed();
         agreed

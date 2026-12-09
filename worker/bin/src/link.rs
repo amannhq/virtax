@@ -363,6 +363,10 @@ pub struct Hearing {
     /// The storage server's volume questions not answered yet, and since
     /// when: each waits for this worker's view to catch up.
     volume_questions: Mutex<BTreeMap<u64, Instant>>,
+    /// What the storage server told whole or kept of layers and points'
+    /// states the cluster has no record of any more, for it to forget, so
+    /// that it never tells them again.
+    forgets: Mutex<Vec<AnyLayer>>,
 }
 
 /// The worker's own disk for local data, as the storage server last told it.
@@ -384,6 +388,7 @@ impl Default for Hearing {
             volume_questions: Mutex::default(),
             disk: Mutex::new(None),
             left: Mutex::default(),
+            forgets: Mutex::default(),
         }
     }
 }
@@ -446,6 +451,24 @@ impl Order {
 }
 
 impl Hearing {
+    /// Keeps `layer` for the storage server to forget what it told of it.
+    fn forget_told(&self, layer: AnyLayer) {
+        self.forgets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(layer);
+    }
+
+    /// What the storage server is to forget, taken: each is ordered once.
+    pub fn take_forgets(&self) -> Vec<AnyLayer> {
+        std::mem::take(
+            &mut *self
+                .forgets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
     /// Where this worker let each of its disks go at a switch whose machine
     /// it still holds: told to the storage server for a disk the cluster no
     /// longer says it of, so that it opens none from a pool short of it.
@@ -761,6 +784,9 @@ async fn talk<C: Cluster>(
                                         break;
                                     }
                                 }
+                                if !send_forgets(&sending, heard.take_forgets()).await {
+                                    break;
+                                }
                             }
                             Ok(Some(wire::TalkAnswer { said: None })) => {
                                 tracing::warn!("the storage server said nothing in a message");
@@ -780,6 +806,26 @@ async fn talk<C: Cluster>(
         }
         tokio::time::sleep(AGAIN).await;
     }
+}
+
+/// Orders the storage server to forget each of `layers`, one order each: a
+/// storage server of a build before reads no point's state in a Forget, and
+/// fails only that order. Says whether the conversation still holds.
+async fn send_forgets(sending: &mpsc::Sender<wire::TalkRequest>, layers: Vec<AnyLayer>) -> bool {
+    for layer in layers {
+        let request = wire::TalkRequest {
+            from_worker: Some(wire::talk_request::FromWorker::Ordered(wire::Ordered {
+                order: Some(wire::ordered::Order::Forget(wire::OrderForget {
+                    layers: vec![wire_layer(&layer)],
+                })),
+                trace: None,
+            })),
+        };
+        if sending.send(request).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Sends `lost` again on a new conversation; says whether it still holds.
@@ -1064,6 +1110,7 @@ async fn hear<C: Cluster>(
                     });
                     register_unless_known(
                         cluster,
+                        heard,
                         Change::Frozen {
                             volume: volume.clone(),
                             live: live.clone(),
@@ -1115,6 +1162,7 @@ async fn hear<C: Cluster>(
                     heard.answered(|order| matches!(order, Order::Keep { point: ordered, .. } if *ordered == point));
                     register_unless_known(
                         cluster,
+                        heard,
                         Change::Kept {
                             point: point.clone(),
                             of: places_in(kept.of),
@@ -1160,7 +1208,7 @@ async fn hear<C: Cluster>(
                             }
                             _ => {}
                         }
-                        register_unless_known(cluster, change);
+                        register_unless_known(cluster, heard, change);
                     }
                     None => tracing::warn!("the storage server told something unreadable"),
                 },
@@ -1179,15 +1227,60 @@ async fn hear<C: Cluster>(
 /// the cluster has, and reporting it again would pile reports up behind
 /// which a disk's writes wait. A change the state does not show is reported
 /// as it is, for the cluster to apply or refuse.
-fn register_unless_known<C: Cluster>(cluster: &C, change: Change) {
-    if known(&cluster.state(), &change) {
+///
+/// A whole or a kept of a layer or point's state the cluster has no record
+/// of any more ([`gone`]) is not reported either: the storage server, which
+/// tells it again on every link until it forgets it, is ordered to forget it.
+fn register_unless_known<C: Cluster>(cluster: &C, heard: &Hearing, change: Change) {
+    let state = cluster.state();
+    if known(&state, &change) {
         tracing::debug!(
             ?change,
             "told what the cluster has already: not reported again"
         );
         return;
     }
+    if let Some(gone) = gone(cluster, &state, &change) {
+        tracing::info!(%gone, "told whole or kept of what the cluster has no record of any more: not reported, and the storage server forgets it");
+        heard.forget_told(gone);
+        return;
+    }
     cluster.register(change);
+}
+
+/// The layer or point's state that `change` tells whole or kept, when the
+/// cluster has no record of it any more and none can be on its way: this
+/// worker follows the cluster ([`Cluster::follows_now`]), so its own reports
+/// before this program's are applied in its view; the view has neither the
+/// thing nor anything that names it; no grant of it is on its way; and the
+/// report names its places, none of which the view has held for anything.
+/// A report of a thing whose first report is not applied here yet, or one
+/// that names no places, is reported as before, for the cluster to apply or
+/// refuse.
+fn gone<C: Cluster>(cluster: &C, state: &crate::state::State, change: &Change) -> Option<AnyLayer> {
+    let (layer, places) = match change {
+        Change::Whole { layer, of } => (layer.clone(), of.as_ref()?),
+        Change::Kept { point, of } => (AnyLayer::State(point.clone()), of.as_ref()?),
+        _ => return None,
+    };
+    if !cluster.follows_now() || !cluster.granted_to(&layer).is_empty() {
+        return None;
+    }
+    let recorded = match &layer {
+        AnyLayer::Disk(name) => {
+            state.layers.contains_key(name)
+                || state.images.contains(name)
+                || state.volumes.values().any(|volume| {
+                    volume.frozen.contains(name) || volume.live.as_ref() == Some(name)
+                })
+        }
+        AnyLayer::Memory(name) => state.memory.contains_key(name),
+        AnyLayer::State(point) => state.points.contains_key(point),
+    };
+    if recorded || places.iter().any(|place| state.occupied.contains(place)) {
+        return None;
+    }
+    Some(layer)
 }
 
 /// Whether the cluster's state shows `change` already. A change about a
@@ -1555,6 +1648,8 @@ mod answer_tests;
 mod dropped_tests;
 #[cfg(test)]
 mod given_back_tests;
+#[cfg(test)]
+mod gone_tests;
 #[cfg(test)]
 mod known_tests;
 #[cfg(test)]
