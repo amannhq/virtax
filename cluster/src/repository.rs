@@ -346,11 +346,6 @@ impl Repository {
 #[cfg(test)]
 mod until_tests;
 
-/// A dispatcher that logs nothing, made once: it registers no callsite, so
-/// entering it costs nothing and leaves the process's level hint as it was.
-static QUIET: std::sync::LazyLock<tracing::Dispatch> =
-    std::sync::LazyLock::new(tracing::Dispatch::none);
-
 /// The agreed state with `overrides`, this node's own changes still on their
 /// way, on top, reading the overrides first: a change leaves them only once
 /// it is agreed, so what is read holds every change in one or the other.
@@ -365,7 +360,7 @@ fn merge(
     let overrides = overrides();
     let agreed = agreed();
     let mut state = State::clone(&agreed);
-    tracing::dispatcher::with_default(&QUIET, || {
+    tracing::dispatcher::with_default(&crate::quiet::QUIET, || {
         for change in overrides {
             let _ = apply::apply_own(&mut state, change, node);
         }

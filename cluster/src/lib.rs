@@ -16,6 +16,7 @@ pub mod kek;
 pub mod node;
 pub mod proof;
 pub mod proposer;
+mod quiet;
 pub mod raft;
 pub mod replica;
 pub mod repository;

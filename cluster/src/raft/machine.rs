@@ -740,7 +740,7 @@ impl Machine {
             .filter(|(ended, _)| *ended > from)
             .flat_map(|(_, batch)| batch.iter().cloned())
             .collect();
-        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::new(), || {
+        tracing::dispatcher::with_default(&crate::quiet::QUIET, || {
             for (change, collected) in lacking {
                 apply::apply_again(&mut state, change, collected);
             }
