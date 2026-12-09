@@ -739,6 +739,10 @@ struct Shared<C, P> {
     /// The work of the loop's pass that runs on a blocking thread now, each
     /// at most once at a time.
     in_background: Mutex<BTreeSet<Background>>,
+    /// The layers of memory being forgotten in the host module now, decided
+    /// under the `using` lock: a task that comes to use one waits until it is
+    /// gone, and then brings it (see `forget_unused`).
+    forgetting: Mutex<BTreeSet<MemoryLayerName>>,
     routed: Mutex<Option<virtax_network::Routes>>,
     untapped: Mutex<Option<virtax_network::TapName>>,
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
@@ -1664,6 +1668,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 redirected: Mutex::default(),
                 using: Mutex::default(),
                 in_background: Mutex::default(),
+                forgetting: Mutex::default(),
                 routed: Mutex::default(),
                 untapped: Mutex::default(),
                 called_off: Mutex::default(),
@@ -3549,7 +3554,82 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             }
         }
         let running = Running(Arc::clone(self), which);
-        tokio::task::spawn_blocking(move || work(&running.0));
+        let working = tokio::task::spawn_blocking(move || work(&running.0));
+        tokio::spawn(async move {
+            if let Err(error) = working.await
+                && error.is_panic()
+            {
+                let panic = error.into_panic();
+                let why = panic
+                    .downcast_ref::<&str>()
+                    .map(|why| (*why).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                tracing::error!(?which, %why, "work of the loop's pass panicked on its blocking thread; the next pass does it again");
+            }
+        });
+    }
+
+    /// Runs `work` with the host module on a blocking thread, not on a
+    /// thread of the runtime every machine's work shares: a call that gives
+    /// up a region or a layer frees its pages before it returns, which takes
+    /// as long as they are many (about 20 GiB a second).
+    async fn with_memory<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&dyn Memory) -> T + Send + 'static,
+    ) -> T {
+        let memory = Arc::clone(&self.parts.memory);
+        match tokio::task::spawn_blocking(move || work(&*memory)).await {
+            Ok(done) => done,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        }
+    }
+
+    /// Forgets `layer` in the host module unless something here uses it now:
+    /// a region this worker holds, other than those in `given_up`, a machine
+    /// expected here, or a task that marked it (`Hand::uses`). The last is
+    /// decided under the `using` lock, where the layer is also marked as
+    /// being forgotten: a task that marks it after waits for that mark to go
+    /// (`forgotten`), finds the layer gone and brings it, and one that marked
+    /// it before keeps it. The forget itself runs with no lock held. None
+    /// when it is kept.
+    fn forget_unused(
+        &self,
+        layer: &MemoryLayerName,
+        given_up: &BTreeSet<RegionName>,
+    ) -> anyhow::Result<Option<Outcome>> {
+        let held = lock(&self.held).0.values().any(|machine| {
+            machine.regions.iter().any(|region| {
+                !given_up.contains(&region.name)
+                    && (region.own == *layer || region.under.contains(layer))
+            })
+        });
+        let expected = lock(&self.expecting)
+            .values()
+            .any(|expected| expected.layers.contains(layer));
+        if held || expected {
+            return Ok(None);
+        }
+        {
+            let using = lock(&self.using);
+            if using.contains_key(layer) {
+                return Ok(None);
+            }
+            lock(&self.forgetting).insert(layer.clone());
+        }
+        let forgot = self.parts.memory.forget(layer);
+        lock(&self.forgetting).remove(layer);
+        forgot.map(Some)
+    }
+
+    /// Waits until none of `layers` is being forgotten (`forget_unused`).
+    async fn forgotten(&self, layers: &[MemoryLayerName]) {
+        while layers
+            .iter()
+            .any(|layer| lock(&self.forgetting).contains(layer))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Gives up every layer of memory the cluster lists here that nothing here
@@ -3557,6 +3637,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// on a blocking thread of its own (see `pass`), never in the work loop:
     /// each forget frees the layer's pages before it returns.
     fn give_up_unused(&self) -> anyhow::Result<()> {
+        let (state, forgettable) = self.unused_now();
+        self.give_up_now(&state, forgettable)
+    }
+
+    /// The layers of memory the cluster lists here that nothing here uses or
+    /// expects now, with the state they were read from: a snapshot, each
+    /// checked again right before its forget (`forget_unused`).
+    fn unused_now(&self) -> (Arc<State>, Vec<MemoryLayerName>) {
         let node = self.node();
         let state = self.parts.cluster.state();
         let mut used: BTreeSet<MemoryLayerName> = lock(&self.held)
@@ -3581,9 +3669,20 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             })
             .map(|(layer, _)| layer.clone())
             .collect();
+        (state, forgettable)
+    }
+
+    /// Gives up `forgettable`, read from `state`, and every layer saved for a
+    /// point that is gone, each unless something here came to use it since.
+    fn give_up_now(&self, state: &State, forgettable: Vec<MemoryLayerName>) -> anyhow::Result<()> {
+        let node = self.node();
+        let none = BTreeSet::new();
         let mut gone = Vec::new();
         for layer in forgettable {
-            let outcome = self.parts.memory.forget(&layer)?;
+            let Some(outcome) = self.forget_unused(&layer, &none)? else {
+                tracing::info!(%layer, "a layer of memory that seemed unused is used again: it is kept");
+                continue;
+            };
             tracing::info!(%layer, ?outcome, "a layer of memory is given up");
             if outcome != Outcome::InUse {
                 lock(&self.saving).remove(&layer);
@@ -3594,8 +3693,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 });
             }
         }
-        for layer in self.saved_for_nothing(&state) {
-            let outcome = self.parts.memory.forget(&layer)?;
+        for layer in self.saved_for_nothing(state) {
+            let Some(outcome) = self.forget_unused(&layer, &none)? else {
+                continue;
+            };
             tracing::info!(%layer, ?outcome, "a layer of memory saved for a point that is gone is given up");
             if outcome != Outcome::InUse {
                 lock(&self.saving).remove(&layer);
@@ -3696,7 +3797,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 tracing::info!(%layer, "a layer of memory still being saved to the pool is kept here: it is given up once the pool has it");
                 continue;
             }
-            match self.parts.memory.forget(layer) {
+            let forgot = match self.forget_unused(layer, regions) {
+                Ok(None) => {
+                    tracing::info!(%layer, "a layer of memory a region given up here had is used again: it is kept");
+                    continue;
+                }
+                Ok(Some(outcome)) => Ok(outcome),
+                Err(error) => Err(error),
+            };
+            match forgot {
                 Ok(Outcome::Done) => {
                     tracing::info!(%layer, "a layer of memory only a region given up here had is given up with it");
                     lock(&self.saving).remove(layer);
@@ -4450,7 +4559,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         if !lock(&self.expecting).contains_key(id) {
             self.parts.memory.unmap(&memory);
-            self.let_go_of(id, &made);
+            self.let_go_of(id, &made).await;
             bail!(
                 "machine {id} is no longer on its way here: the regions made for its pages are let go"
             );
@@ -4695,14 +4804,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         self.unprepare(id, &received).await;
         self.parts.memory.unmap(&memory_name(id));
-        self.let_go_of(id, &received.regions);
+        self.let_go_of(id, &received.regions).await;
     }
 
     /// Removes regions made here for machine `id`'s pages; one still mapped
     /// is left over, and removed once nothing maps it.
-    fn let_go_of(&self, id: &MachineId, regions: &[HeldRegion]) {
+    async fn let_go_of(&self, id: &MachineId, regions: &[HeldRegion]) {
         for region in regions {
-            match self.parts.memory.remove(&region.name) {
+            let name = region.name.clone();
+            match self.with_memory(move |memory| memory.remove(&name)).await {
                 Ok(Outcome::InUse) => {
                     tracing::warn!(%id, region = %region.name, "a region made for a coming machine's pages is still in use and is left over: it is removed once nothing maps it");
                     self.leave_over(id, region);
@@ -4968,7 +5078,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     }
                 }
             }
-            if let Err(error) = self.parts.memory.remove(region) {
+            let name = region.clone();
+            if let Err(error) = self.with_memory(move |memory| memory.remove(&name)).await {
                 tracing::warn!(%id, %region, "a region made for a coming machine's pages is not removed: {error:#}");
             }
         }
@@ -5839,11 +5950,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             return Ok(());
         };
         let merged = MemoryLayerName::from(fresh(&id.0));
-        let made = self
-            .parts
-            .memory
-            .merge(&region.name, &run, &merged)
-            .context("the host module does not merge them")?;
+        let made = {
+            let (name, run, merged) = (region.name.clone(), run.clone(), merged.clone());
+            self.with_memory(move |memory| memory.merge(&name, &run, &merged))
+                .await
+                .context("the host module does not merge them")?
+        };
         if let Some(entry) = lock(&self.held).0.get_mut(id) {
             for found in entry
                 .regions
@@ -5856,7 +5968,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.keep_held();
         tracing::info!(%id, region = %region.name, %merged, layers = run.len(), "layers of the machine's memory are merged into one");
         for layer in &run {
-            if let Err(error) = self.parts.memory.forget(layer) {
+            let forgotten = layer.clone();
+            if let Err(error) = self
+                .with_memory(move |memory| memory.forget(&forgotten))
+                .await
+            {
                 tracing::warn!(%id, %layer, "a layer of memory merged into another is not forgotten: {error:#}");
             }
         }
@@ -5944,7 +6060,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             regions: here,
         });
         for layer in &replaced {
-            if let Err(error) = self.parts.memory.forget(layer) {
+            let forgotten = layer.clone();
+            if let Err(error) = self
+                .with_memory(move |memory| memory.forget(&forgotten))
+                .await
+            {
                 tracing::warn!(%id, %layer, "a layer of memory merged into another is not forgotten: {error:#}");
             }
         }
@@ -6247,6 +6367,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     async fn bring_once(&mut self, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
         let node = self.node();
         self.uses(layers.iter().cloned());
+        self.forgotten(layers).await;
         let listed = self.parts.cluster.state();
         for layer in layers.iter().filter(|layer| {
             listed

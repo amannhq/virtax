@@ -355,6 +355,7 @@ mod calledoff;
 mod disks;
 mod fetched;
 mod forgotten;
+mod giving_up;
 mod handover;
 mod held;
 mod hibernation;
@@ -397,6 +398,10 @@ struct Module {
     /// How long letting go of a machine's mapping takes, as unmapping many
     /// pages does.
     unmap_takes: Option<Duration>,
+    /// How long removing a region, forgetting a layer or merging layers
+    /// takes, as freeing a large layer's pages does; slept outside the
+    /// module's own lock.
+    gives_up_takes: Option<Duration>,
     in_use: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// A write at this place in the machine's memory waits until its gate is
     /// opened, as a write that faults its pages in slowly does.
@@ -451,6 +456,16 @@ impl crate::memory::PagesOut for WritesWhileRead {
         let written = std::mem::take(&mut module.during_read);
         module.pending.extend(written);
         Ok(())
+    }
+}
+
+impl FakeMemory {
+    /// Takes as long as giving up is set to take, with no lock held.
+    fn giving_up(&self) {
+        let takes = self.0.lock().unwrap().gives_up_takes;
+        if let Some(takes) = takes {
+            std::thread::sleep(takes);
+        }
     }
 }
 
@@ -521,6 +536,7 @@ impl Memory for FakeMemory {
         layers: &[MemoryLayerName],
         as_: &MemoryLayerName,
     ) -> anyhow::Result<Made> {
+        self.giving_up();
         let mut module = self.0.lock().unwrap();
         let (under, own) = module
             .regions
@@ -594,6 +610,7 @@ impl Memory for FakeMemory {
     }
 
     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
+        self.giving_up();
         let mut module = self.0.lock().unwrap();
         if module.regions.contains_key(region)
             && module.in_use.as_ref().is_some_and(|in_use| in_use())
@@ -654,6 +671,7 @@ impl Memory for FakeMemory {
     }
 
     fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome> {
+        self.giving_up();
         let mut module = self.0.lock().unwrap();
         let used = module
             .regions
