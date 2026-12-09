@@ -9,9 +9,10 @@ about AWAY_GIB, beside what the worker held before.
   a  past keep: in_memory <= keep + OVER and put_away > 0; each machine holds what it wrote (held + away); then every
      page is read back as written (read_back_mib_s: their memory read back, pages put away included, a second).
   b  one machine moved to the other worker and back while the worker is at keep: in_memory sampled during the move
-     back stays <= keep + OVER; the move back is a switch; the other worker's log (read in bounded pieces from where
-     it was) gives the rounds' MB/s (laying_at_keep_mib_s: its first round) and the hold (held_ms_at_keep); its
-     memory read back as written after.
+     back stays <= keep + OVER; the move back is a switch; it took move_back_s, and the other worker's log (read in
+     bounded pieces from where it was) gives the bytes its rounds and its last sent, so the move's mean rate
+     (move_back_mib_s: those bytes over move_back_s), and the hold (held_ms_at_keep); each round's MB/s is in the
+     check's line only, as one round's rate swings too much to compare; its memory read back as written after.
   c  a machine with pages away hibernated, the writers paused: its region gone; put_away down by its pages away and
      by what the other machines brought back in meanwhile (their away before less after), and room up as much as
      put_away went down (within MARGIN); no other machine holds less than before (held + away); the module sampled
@@ -22,7 +23,7 @@ about AWAY_GIB, beside what the worker held before.
      been put away meanwhile) and none of them is in the regions.
 A read-back counts only once the writer says a read-back ended after it was asked (its verifies count passed).
 
-Figures: pages_read_back_wrong, put_away_gb, read_back_mib_s, laying_at_keep_mib_s, held_ms_at_keep; and
+Figures: pages_read_back_wrong, put_away_gb, read_back_mib_s, move_back_s, move_back_mib_s, held_ms_at_keep; and
 fill_s, in_memory_most_gb.
 
     swap --out DIR --budget SECONDS --run RUN
@@ -239,11 +240,14 @@ class Swap:
         sampler.join()
         on, phase = self.where(moving)
         lines = nightly.log_lines(self.other, log, since, moving) if log and since is not None else []
-        rates = [float(nightly_field(line, "mb_per_s")) for line in lines
-                 if "a round of the move went straight to the other worker" in line
-                 and (nightly_field(line, "mb_per_s") or "").replace(".", "").isdigit()]
+        rounds = [line for line in lines if "a round of the move went straight to the other worker" in line]
+        rates = [float(nightly_field(line, "mb_per_s")) for line in rounds
+                 if (nightly_field(line, "mb_per_s") or "").replace(".", "").isdigit()]
         switched = [line for line in lines if "the move's switch, step by step" in line]
         held_us = nightly_field(switched[-1], "held_us") if switched else None
+        counts = [nightly_field(line, "sent_bytes") for line in rounds]
+        counts.append(nightly_field(switched[-1], "last_bytes") if switched else None)
+        sent = sum(int(count) for count in counts if count and count.isdigit())
         stalled = any("a round of the move stalled" in line for line in lines)
         over = [n for n in samples if n > self.keep + OVER]
         bad = []
@@ -258,11 +262,14 @@ class Swap:
         if stalled:
             bad.append("a round stalled")
         s.check("cell b: a move back onto the worker at keep", not bad,
-                f"moved back in {seconds:.1f} s, rounds {' '.join(f'{r:.0f}' for r in rates) or '-'} MB/s, held "
+                f"moved back in {seconds:.1f} s, {sent / MIB:.0f} MiB sent, rounds "
+                f"{' '.join(f'{r:.0f}' for r in rates) or '-'} MB/s, held "
                 f"{int(held_us) / 1000 if held_us and held_us.isdigit() else '?'} ms; {len(samples)} samples, most "
                 f"in_memory {max(samples) / GIB if samples else 0:.2f} GiB{'; ' if bad else ''}{'; '.join(bad)}")
-        if rates:
-            s.figure("laying_at_keep_mib_s", rates[0] * 1e6 / MIB, "MiB/s", "higher")
+        if ok and seconds > 0:
+            s.figure("move_back_s", seconds, "s", "lower")
+            if switched and sent:
+                s.figure("move_back_mib_s", sent / MIB / seconds, "MiB/s", "higher")
         if held_us and held_us.isdigit():
             s.figure("held_ms_at_keep", int(held_us) / 1000, "ms", "lower")
         if samples:
