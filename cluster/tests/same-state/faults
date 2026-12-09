@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Seeds each fault below, one at a time, into a checkout of this tree, runs
+# the same_state test against the fixtures, and says whether it was caught
+# and at which change of which run first. A fault it does not catch is a gap
+# in the harness.
+#
+#   cluster/tests/same-state/faults [NAME...]
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+work=$(mktemp -d)
+tree="$work/tree"
+cleanup() {
+    git -C "$root" worktree remove --force "$tree" 2>/dev/null || true
+    rm -rf "${work:?}"
+}
+trap cleanup EXIT
+
+# name | file | what it does | perl substitution
+faults=(
+"retain-one-too-many|cluster/src/apply.rs|a disk's removal drops one more volume|s/state\.volumes\.retain\(\|volume\| volume\.name != change\.disk\);/state.volumes.retain(|volume| volume.name != change.disk); if !state.volumes.is_empty() { state.volumes.remove(0); }/"
+"push-before-last|cluster/src/apply.rs|a new machine lands before the last one|s/state\.machines\.push\(machine\.clone\(\)\);/{ let last = state.machines.len().saturating_sub(1); state.machines.insert(last, machine.clone()); }/"
+"write-to-neighbour|cluster/src/apply.rs|a disk grown writes its neighbour's size|s/state\.disks\[at\]\.size = change\.size;/{ let at = if at + 1 < state.disks.len() { at + 1 } else { at }; state.disks[at].size = change.size; }/"
+"stale-position|cluster/src/apply.rs|a node that leaves takes out the one before it|s/state\.members\.remove\(at\);/state.members.remove(at.saturating_sub(1));/"
+"map-entry-kept|cluster/src/apply.rs|a removed point's worker is not forgotten|s/state\.point_on\.remove\(&point\.id\);/state.point_on.get(\&point.id);/"
+"map-entry-kept-called-off|cluster/src/apply.rs|a machine that reached a phase keeps its called-off move|s/state\.called_off\.remove\(&transition\.machine\);/state.called_off.get(\&transition.machine);/"
+"rules-gated-lower|cluster/src/rules.rs|the fourth rules' ways under the third|s/crate::rules_of\(state\) >= 4/crate::rules_of(state) >= 3/"
+"c1-layer-neighbour|cluster/src/apply/pool.rs|a layer forgotten takes out its neighbour|s/state\.layers\.remove\(at\);/if at + 1 < state.layers.len() { state.layers.remove(at + 1); } else { state.layers.remove(at); }/"
+"c2-taken-kept|cluster/src/apply.rs|a point removed keeps what it was made of|s/state\.taken\.retain\(\|taken\| taken\.point != point\.id\);/state.taken.retain(|_| true);/"
+"c2-regions-too-many|cluster/src/apply.rs|new regions drop other machines' first regions|s/\.retain\(\|region\| region\.machine != regions\.machine\);/.retain(|region| region.machine != regions.machine \&\& region.at != 0);/"
+"c3-machines-reordered|cluster/src/apply.rs|a new machine reverses the list|s/state\.machines\.push\(machine\.clone\(\)\);/state.machines.push(machine.clone()); state.machines.reverse();/"
+"c4-images-reordered|cluster/src/apply/images.rs|an image resolved reverses the images|s/(pub fn resolved\(state: &mut proto::State, resolved: proto::reported::Resolved\) -> Applied \{)/\$1 state.images.reverse();/"
+"c4-making-inverted|cluster/src/apply/images.rs|a disk made keeps its making and drops the others|0,s/state\.making\.retain\(\|making\| making\.disk != disk\);/state.making.retain(|making| making.disk == disk);/"
+)
+
+git -C "$root" worktree add --quiet --detach "$tree" HEAD
+missed=0
+for fault in "${faults[@]}"; do
+    IFS='|' read -r name file what substitution <<<"$fault"
+    if [ "$#" -gt 0 ] && ! printf '%s\n' "$@" | grep -qx "$name"; then
+        continue
+    fi
+    git -C "$tree" checkout --quiet -- .
+    if [ "${substitution:0:2}" = "0," ]; then
+        perl -0pi -e "${substitution:2}" "$tree/$file"
+    else
+        perl -0pi -e "$substitution" "$tree/$file"
+    fi
+    if git -C "$tree" diff --quiet; then
+        echo "$name: NOT SEEDED (the code it changes moved): $what"
+        missed=$((missed + 1))
+        continue
+    fi
+    said=$(CARGO_TARGET_DIR="${SAME_STATE_TARGET:-$root/target/same-state-faults}" \
+        cargo test --quiet --manifest-path "$tree/Cargo.toml" -p virtax-cluster --test same_state \
+        every_change_of_long_generated_logs_leaves_the_state_the_build_before_left -- --nocapture 2>&1 || true)
+    first=$( (printf '%s\n' "$said" | grep -o 'first differs at change [0-9]*' || true) | awk '{print $5}' | sort -n | head -1)
+    runs=$(printf '%s\n' "$said" | grep -c 'DIFFERS seed.*first differs' || true)
+    last=$(printf '%s\n' "$said" | grep -c 'DIFFERS seed.*the last state differs' || true)
+    if [ -n "$first" ] || [ "$last" -gt 0 ]; then
+        echo "$name: caught in $runs of 32 runs (and $last of 2 last states), first at change ${first:-none}: $what"
+    elif printf '%s\n' "$said" | grep -q 'error\[\|error:'; then
+        echo "$name: DID NOT BUILD: $what"
+        missed=$((missed + 1))
+    else
+        echo "$name: NOT CAUGHT: $what"
+        missed=$((missed + 1))
+    fi
+done
+exit "$missed"
