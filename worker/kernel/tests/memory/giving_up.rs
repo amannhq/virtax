@@ -507,3 +507,84 @@ fn held_counts_a_given_up_layers_pages_as_they_go() {
         "held saw the pages go while the forget ran, not only at its end"
     );
 }
+
+/// While a layer mostly put away is given up, its walk giving slots back
+/// with the module's lock released, `held` never says more put away and
+/// room left than the file has: each answer is one moment of the counts.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn held_never_says_more_put_away_and_room_than_the_file_while_a_layer_is_given_up() {
+    let control = Control::open().expect("the test machine can do this");
+    let storage = Storage::open().expect("the test machine can do this");
+    let bytes = (free_memory() / 3).min(512 * MIB) / MIB * MIB;
+    let run = std::process::id();
+    let file = File::made("held-moment", bytes + 128 * MIB);
+    let file_bytes = bytes + 128 * MIB;
+    let putting_away = put_away(&control, &file, 2 * bytes);
+    let layer = received(&control, &storage, &format!("held-moment-{run}"), bytes);
+    control
+        .put_away(Some(&file.host()), Some(Bytes(16 * MIB)))
+        .expect("the test machine can do this");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while control
+        .held()
+        .expect("the test machine can do this")
+        .put_away
+        .0
+        < bytes / 10 * 9
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the layer put away within a minute"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let away_before = control
+        .held()
+        .expect("the test machine can do this")
+        .put_away
+        .0;
+    let slowing = Slowing::made(1000, 10_000);
+    let forgot = AtomicBool::new(false);
+    let (asked, between, over) = std::thread::scope(|scope| {
+        let (control, forgot, slowing, layer) = (&control, &forgot, &slowing, &layer);
+        let (go, gone) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            slowing.slow(tid());
+            gone.recv().expect("the test goes on");
+            assert!(
+                control
+                    .forget(layer)
+                    .expect("the test machine can do this")
+                    .is_ok()
+            );
+            forgot.store(true, Ordering::Release);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        go.send(()).expect("the forget waits");
+        let (mut asked, mut between) = (0u64, 0u64);
+        let mut over = None;
+        while !forgot.load(Ordering::Acquire) {
+            let now = control.held().expect("the test machine can do this");
+            asked += 1;
+            if now.put_away.0 + now.room.0 > file_bytes && over.is_none() {
+                over = Some(now);
+            }
+            if now.put_away.0 > 0 && now.put_away.0 < away_before {
+                between += 1;
+            }
+        }
+        (asked, between, over)
+    });
+    println!(
+        "virtax-try: {asked} answers of held while {} MiB mostly put away were given up, {between} of them mid-way: {over:?} over the file",
+        bytes / MIB
+    );
+    assert_eq!(
+        over, None,
+        "what is put away and the room left never add up to more than the file"
+    );
+    assert!(between > 0, "held was asked while the walk gave slots back");
+    drop(putting_away);
+    stop_putting_away(&control);
+}

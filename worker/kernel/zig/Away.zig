@@ -760,9 +760,15 @@ pub fn held(argument: *abi.Held) c_int {
     var tries: u32 = 0;
     while (true) : (tries += 1) {
         const before = @atomicLoad(u64, &ended, .acquire);
-        argument.in_memory = inMemory() * page_size;
-        argument.put_away = usedPages() * page_size;
-        argument.room = roomPages() * page_size;
+        // Each count read once, and the three said from those readings: a
+        // layer's pages and slots are given back outside the module's lock
+        // while this runs, and what is put away and the room left never add
+        // up to more than the file.
+        const used_now = usedPages();
+        const flushing_now = flushingPages();
+        argument.in_memory = (kernel.away.held() + flushing_now) * page_size;
+        argument.put_away = used_now * page_size;
+        argument.room = (slots -| (used_now + flushing_now)) * page_size;
         if (@atomicLoad(u64, &begun, .acquire) == before and @atomicLoad(u64, &ended, .acquire) == before) break;
         if (tries == 100_000) break;
         kernel.away.pause();
