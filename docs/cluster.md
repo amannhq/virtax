@@ -5,12 +5,12 @@ A cluster is control nodes, workers and ingress nodes. Each runs one program: `v
 ```text
 $ vx node list
 NAME       KIND     ADDRESS     MEMBERSHIP  PLACEMENT  HEALTH  BUILD             RULES
-control-1  control  192.0.2.10                                 4c1d07e9a2b35f86  1-3
-control-2  control  192.0.2.12                                 4c1d07e9a2b35f86  1-3
-control-3  control  192.0.2.13                                 4c1d07e9a2b35f86  1-3
-ingress-1  ingress  192.0.2.11  serving                alive   4c1d07e9a2b35f86  1-3
-worker-1   worker   192.0.2.20  serving     included   alive   4c1d07e9a2b35f86  1-3
-worker-2   worker   192.0.2.21  serving     included   alive   4c1d07e9a2b35f86  1-3
+control-1  control  192.0.2.10                                 4c1d07e9a2b35f86  1-4
+control-2  control  192.0.2.12                                 4c1d07e9a2b35f86  1-4
+control-3  control  192.0.2.13                                 4c1d07e9a2b35f86  1-4
+ingress-1  ingress  192.0.2.11  serving                alive   4c1d07e9a2b35f86  1-4
+worker-1   worker   192.0.2.20  serving     included   alive   4c1d07e9a2b35f86  1-4
+worker-2   worker   192.0.2.21  serving     included   alive   4c1d07e9a2b35f86  1-4
 ```
 
 `vx node get` shows one node in full: for a worker, its processors, its memory and how much of it is in use and given to machines, its share of the pool, its own disk and what on it has not reached the pool yet, and the memory it has put away. `vx cluster totals` adds up the workers, machines, processors, memory and pool of the whole cluster, and `vx cluster pool` shows each volume of the pool, how much of it is used, and how much is handed to which worker.
@@ -32,6 +32,8 @@ $ vx node join worker-3 worker 192.0.2.22
 ```
 
 From then on the leader sends it every change, and it reports back what happens on it. A member that sends nothing for 30 seconds, or what its configuration says, is marked `dead`, and `alive` again as soon as it sends. Nothing is moved off a dead node: its machines are where it last said they were until it comes back.
+
+Each start of a worker's program comes after the worker's last start the cluster has applied, whatever the host's clock says. A worker's program that finds the cluster has applied a later start of the same worker, such as a second program running for it, reports nothing more: it logs `the cluster has a later start of this worker` as an error once and waits until it is started again.
 
 ## Builds and rules
 
@@ -138,3 +140,24 @@ $ vx cluster events --machine mch_4e2d81f6a09c4b37d512
 ```
 
 It runs until you interrupt it. `--after` starts from an earlier place, to catch up on what you missed, and `--node` shows only what is about one node. Moves, hibernations and starts that are called off show as `machine-called-off`, with why.
+
+## A disk with a layer that is not whole
+
+A capture or a hibernation agreed while a worker was letting a disk go, as when its machine had just stopped, could freeze in the cluster's record a layer the worker never froze. Up to 0.1.5 the worker let the disk go without making that layer whole in the pool, and the disk cannot be opened again: a start of the machine that has it fails with `disk layer … is not whole in the pool`, every time. From 0.1.6 on the worker freezes such a layer and makes it whole before it lets the disk go; only a capture or a hibernation agreed in the instant between the worker's last look at the record and its letting go can still leave one. A disk left so stays as it is, through upgrades, until it is mended by hand on a control node, with its configuration (`/etc/virtax/control.toml` where `virtax-install` set it up):
+
+```sh
+sudo virtax-control --config /etc/virtax/control.toml layers --not-whole
+```
+
+lists every frozen layer that is not whole and has nothing in the pool, one line each, under `DISK`, `LAYER`, `OPEN` and `HELD`: its disk, and the worker that has the disk open or still holds it, `-` for none. `layers DISK` shows one disk's chain, every layer of it live or frozen, whole or not. Skip a layer that its disk's chain also names as live, or names twice. For each other line:
+
+- `OPEN` and `HELD` are both `-`: record the layer empty and whole, and the disk opens again:
+
+  ```sh
+  sudo virtax-control --config /etc/virtax/control.toml empty LAYER
+  ```
+
+- `HELD` names a worker: wait until that worker has let the disk go, and list again.
+- `OPEN` names a worker: a freeze of the layer is under way; leave it.
+
+`empty` records nothing, and says why, for a layer that is a disk's live layer, that has anything in the pool, or that is in a disk a worker has open or still holds.
