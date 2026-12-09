@@ -15,6 +15,32 @@ use super::store::unescaped;
 
 pub(super) const DROPPED: &str = "%dropped";
 
+/// How long the room keeper waits for a new want before it looks again.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// The first wait after a turn that freed less than it wanted.
+const BACK_OFF_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait after turns that freed nothing.
+const BACK_OFF_MOST: Duration = Duration::from_secs(30);
+
+/// What the room keeper has done: its turns, the bytes they freed, and how
+/// often it said that the disk is short with nothing to let go of, and that
+/// it has room again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoomKept {
+    pub turns: u64,
+    pub freed: u64,
+    pub short_said: u64,
+    pub back_said: u64,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct KeptRoom {
+    turns: AtomicU64,
+    freed: AtomicU64,
+    short_said: AtomicU64,
+    back_said: AtomicU64,
+}
+
 fn allocated(path: &Path) -> u64 {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => fs::read_dir(path)
@@ -172,35 +198,92 @@ impl Engine {
         freed
     }
 
-    /// Starts the thread that makes room whenever `room_seen` asks for it.
+    /// Starts the thread that makes room whenever `room_seen` asks for it. A
+    /// turn that frees less than it wanted waits before the next, until a
+    /// local copy may have become droppable (something pushed, made whole or
+    /// let go) or for a time that starts at a second and doubles up to 30
+    /// seconds while turns free nothing: a disk that is short with nothing
+    /// here to let go of is not scanned again and again. It is said once when
+    /// it is so, and once when the disk has room again.
     pub(super) fn keep_room(engine: &Arc<Engine>) {
         let weak = Arc::downgrade(engine);
         let wanted = Arc::clone(&engine.wanted);
         let shared = Arc::clone(&engine.shared);
+        let kept = Arc::clone(&engine.kept_room);
         engine.shared.spawn("virtax-room".to_owned(), move || {
+            let mut backing_off: Option<(Duration, u64)> = None;
+            let mut short = false;
             while !shared.is_stopped() {
+                if let Some((wait, seen)) = backing_off {
+                    shared.wait_droppable(seen, wait);
+                    if shared.is_stopped() {
+                        return;
+                    }
+                }
                 let want = {
                     let (amount, asked) = &*wanted;
                     let mut amount = amount.lock().unwrap_or_else(PoisonError::into_inner);
                     if *amount == 0 {
                         amount = asked
-                            .wait_timeout(amount, Duration::from_secs(1))
+                            .wait_timeout(amount, LOOK_AGAIN)
                             .unwrap_or_else(PoisonError::into_inner)
                             .0;
                     }
                     std::mem::take(&mut *amount)
                 };
                 if want == 0 {
+                    backing_off = None;
+                    if std::mem::take(&mut short) {
+                        kept.back_said.fetch_add(1, Ordering::Relaxed);
+                        tracing::info!("the worker's disk has room again: nothing more is wanted of it");
+                    }
                     continue;
                 }
                 let Some(engine) = weak.upgrade() else {
                     return;
                 };
+                let seen = shared.droppable_count();
                 let freed = engine.make_room(want);
+                drop(engine);
+                kept.turns.fetch_add(1, Ordering::Relaxed);
+                kept.freed.fetch_add(freed, Ordering::Relaxed);
                 crate::metered::evicted(freed);
-                tracing::info!(want, freed, "room was made on the worker's disk");
+                tracing::debug!(want, freed, "room was made on the worker's disk");
+                if freed >= want {
+                    backing_off = None;
+                    if std::mem::take(&mut short) {
+                        kept.back_said.fetch_add(1, Ordering::Relaxed);
+                        tracing::info!(freed_mib = freed >> 20, "the worker's disk has room again: what was wanted is let go of");
+                    }
+                    continue;
+                }
+                if !std::mem::replace(&mut short, true) {
+                    kept.short_said.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        short_mib = (want - freed) >> 20,
+                        want_mib = want >> 20,
+                        freed_mib = freed >> 20,
+                        "the worker's disk is short by {} MiB and nothing here can be let go of: writes wait",
+                        (want - freed) >> 20
+                    );
+                }
+                let wait = match (backing_off, freed) {
+                    (Some((wait, _)), 0) => (wait * 2).min(BACK_OFF_MOST),
+                    _ => BACK_OFF_FIRST,
+                };
+                backing_off = Some((wait, seen));
             }
         });
+    }
+
+    /// What the room keeper has done so far.
+    pub fn room_kept(&self) -> RoomKept {
+        RoomKept {
+            turns: self.kept_room.turns.load(Ordering::Relaxed),
+            freed: self.kept_room.freed.load(Ordering::Relaxed),
+            short_said: self.kept_room.short_said.load(Ordering::Relaxed),
+            back_said: self.kept_room.back_said.load(Ordering::Relaxed),
+        }
     }
 
     /// What the file system the local layers are on has free, of `total`,

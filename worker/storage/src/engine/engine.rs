@@ -82,6 +82,7 @@ pub struct Engine {
     pub(super) saves: Mutex<HashMap<MemoryLayerName, Arc<super::memory::OneSave>>>,
     pub(super) tight: Arc<std::sync::atomic::AtomicBool>,
     pub(super) wanted: Arc<(Mutex<u64>, std::sync::Condvar)>,
+    pub(super) kept_room: Arc<super::room::KeptRoom>,
 }
 
 impl From<StoreError> for EngineError {
@@ -156,6 +157,7 @@ impl Engine {
             saves: Mutex::new(HashMap::new()),
             tight,
             wanted: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
+            kept_room: Arc::default(),
         });
         let shared = Arc::clone(&engine.shared);
         engine

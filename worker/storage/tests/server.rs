@@ -473,6 +473,10 @@ async fn a_warm_order_asks_for_the_volume_and_a_vmm_then_attaches_without_asking
         ..Default::default()
     }));
     worker.answer_volume("disk-a", 1 << 20).await;
+    // Warm before the attach: an attach that meets the volume still warming
+    // warms it itself and asks the worker its record again, which this
+    // worker answers once only.
+    assert!(matches!(worker.told().await, told::Told::Warm(_)));
 
     let attached = server
         .storage()

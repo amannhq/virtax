@@ -22,6 +22,9 @@ pub struct Shared {
     stopped: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
     whole: Mutex<std::collections::BTreeSet<super::cluster::LayerName>>,
+    /// Counts the moments a local copy may have become droppable (something
+    /// pushed, made whole, or let go), for the room keeper to wait on.
+    droppable: (Mutex<u64>, std::sync::Condvar),
 }
 
 impl Shared {
@@ -46,6 +49,7 @@ impl Shared {
             stopped: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
             whole: Mutex::new(std::collections::BTreeSet::new()),
+            droppable: (Mutex::new(0), std::sync::Condvar::new()),
         }
     }
 
@@ -74,6 +78,12 @@ impl Shared {
 
     pub fn halt(&self) {
         self.stopped.store(true, Ordering::Release);
+        let _held = self
+            .droppable
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.droppable.1.notify_all();
     }
 
     pub fn join(&self) {
@@ -90,6 +100,12 @@ impl Shared {
     }
 
     pub fn tell(&self, told: Told) {
+        if matches!(
+            told,
+            Told::Pushed { .. } | Told::Whole { .. } | Told::Dropped(_) | Told::Frozen { .. }
+        ) {
+            self.may_drop();
+        }
         if let Told::Whole {
             layer: AnyLayer::Disk(layer),
             ..
@@ -101,6 +117,38 @@ impl Shared {
         if !self.is_stopped() {
             self.cluster.tell(told);
         }
+    }
+
+    /// Says that a local copy may have become droppable: what was written is
+    /// in the pool, a layer is whole, or a volume is let go of.
+    pub fn may_drop(&self) {
+        let (count, changed) = &self.droppable;
+        *count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        changed.notify_all();
+    }
+
+    /// How many times [`Shared::may_drop`] was said so far.
+    pub fn droppable_count(&self) -> u64 {
+        *self
+            .droppable
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits at most `at_most` for [`Shared::may_drop`] to be said after
+    /// `seen`, its count when the caller last looked, or for the engine to
+    /// stop.
+    pub fn wait_droppable(&self, seen: u64, at_most: Duration) {
+        let (count, changed) = &self.droppable;
+        let count = count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = changed
+            .wait_timeout_while(count, at_most, |count| *count == seen && !self.is_stopped())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 
     /// Whether this engine has told the cluster that the layer is whole in

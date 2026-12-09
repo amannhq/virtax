@@ -10,8 +10,8 @@ use virtax_storage::engine::{
     AnyLayer, Asking, Chain, Cluster, Disk, DiskError, Engine, EngineConfig, EngineError, FilePool,
     InUse, LOG_BOUND_PERCENT, LayerName, LocalLayer, MemoryLayerName, NoSuchLayer, NoSuchPoint,
     NoSuchVolume, NodeName, PageSink, PageSource, Pages, PointId, PoolFailure, PoolFull, PoolIo,
-    PoolName, ReadDone, Readability, Refused, Segment, Told, Use, Volume, VolumeName, WriteDone,
-    readability,
+    PoolName, ReadDone, Readability, Refused, RoomKept, Segment, Told, Use, Volume, VolumeName,
+    WriteDone, readability,
 };
 
 const MIB: u64 = 1 << 20;
@@ -4725,4 +4725,115 @@ fn a_second_freeze_the_record_agrees_while_a_volume_is_let_go_is_followed() {
         "nothing was written to it"
     );
     other.stop();
+}
+
+/// Asks `engine` for room as the storage server's watcher does, every 100
+/// ms, as if its disk had nothing free, until the answer is dropped.
+fn short_of_room(engine: &Arc<Engine>) -> impl Drop {
+    struct Asking(
+        Arc<std::sync::atomic::AtomicBool>,
+        Option<std::thread::JoinHandle<()>>,
+    );
+    impl Drop for Asking {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(thread) = self.1.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (engine, stopping) = (Arc::clone(engine), Arc::clone(&stop));
+    let thread = std::thread::spawn(move || {
+        while !stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            engine.room_seen(0, 1 << 30, 64 << 30);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    Asking(stop, Some(thread))
+}
+
+/// Waits until `done` holds of what the room keeper did, or panics with what
+/// it did.
+fn until_kept(engine: &Engine, within: Duration, done: impl Fn(RoomKept) -> bool) -> RoomKept {
+    let started = std::time::Instant::now();
+    loop {
+        let kept = engine.room_kept();
+        if done(kept) {
+            return kept;
+        }
+        assert!(
+            started.elapsed() < within,
+            "the room keeper did not get there: {kept:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A disk short of room with nothing here to let go of is not scanned again
+/// and again: the keeper's turns back off (a second, then two, then four…),
+/// it says once that the disk is short, and once that it has room again when
+/// nothing more is wanted.
+#[test]
+fn with_nothing_to_let_go_of_the_room_keeper_backs_off_and_says_so_once() {
+    let place = Place::small();
+    let engine = place.worker("worker-0");
+    let asking = short_of_room(&engine);
+    std::thread::sleep(Duration::from_millis(3500));
+    let kept = engine.room_kept();
+    assert!(
+        (1..=4).contains(&kept.turns),
+        "asked 35 times in 3.5 s, it took a few turns only: {kept:?}"
+    );
+    assert_eq!(kept.short_said, 1, "it said once that the disk is short");
+    assert_eq!(kept.back_said, 0);
+    drop(asking);
+    let kept = until_kept(&engine, Duration::from_secs(40), |kept| kept.back_said == 1);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        engine.room_kept().back_said,
+        1,
+        "and once that it has room again"
+    );
+    assert_eq!(engine.room_kept().short_said, kept.short_said);
+    engine.stop();
+}
+
+/// While the keeper backs off, a local copy that becomes droppable (here what
+/// was written to a live layer, once it is pushed) is let go of at once, not
+/// after the wait.
+#[test]
+fn what_becomes_droppable_is_let_go_of_without_waiting_out_the_back_off() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let asking = short_of_room(&engine);
+    let mut last = until_kept(&engine, Duration::from_secs(5), |kept| kept.turns >= 1);
+    let mut empty_turns = 0;
+    while empty_turns < 3 {
+        let next = until_kept(&engine, Duration::from_secs(20), |kept| {
+            kept.turns > last.turns
+        });
+        empty_turns = match next.freed == last.freed {
+            true => empty_turns + 1,
+            false => 0,
+        };
+        last = next;
+    }
+    let backing_off = std::time::Instant::now();
+    scribble(&mut model, &disk, 71, 200);
+    settle(&engine);
+    until_kept(&engine, Duration::from_secs(8), |kept| {
+        kept.freed > last.freed
+    });
+    assert!(
+        backing_off.elapsed() < Duration::from_secs(7),
+        "what was pushed was let go of {:?} into a back-off of 8 s",
+        backing_off.elapsed()
+    );
+    drop(asking);
+    model.check(&disk);
+    engine.stop();
 }
