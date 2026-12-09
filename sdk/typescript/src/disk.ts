@@ -1,6 +1,12 @@
 import type { Bytes, Described, DiskId, Matching, PointId, Ref, Update } from "./common.js";
 import type { Waiting } from "./machine.js";
 
+/**
+ * A disk. A machine's flush of it is answered as soon as the storage server on its worker has the write, in memory,
+ * and the worker pushes it to the pool in the background. A worker that is told to stop pushes everything first; only
+ * a worker that dies without warning loses what it had not pushed yet, never more than one layer may have unpushed.
+ * No setting makes a flush wait for the pool.
+ */
 export interface Disk extends Described {
   readonly id: DiskId;
   readonly size: Bytes;
