@@ -1823,11 +1823,13 @@ async fn an_open_waiting_for_its_answer_holds_up_neither_a_forget_nor_the_next_l
     server.stop().await;
 }
 
-/// What a worker opening a link hears before the answer to a Local it orders
-/// at once: what is told again of earlier links.
+/// What a worker opening a link hears before the Local the storage server
+/// tells of its own as the link opens: what is told again of earlier links.
+/// No Local is ordered here, so the next Local the worker hears answers the
+/// next one it orders, as long as the link before heard its own Local before
+/// it closed.
 async fn told_again(server: &Server) -> (FakeWorker, Vec<told::Told>) {
     let mut worker = server.talk().await;
-    worker.order(ordered::Order::Local(virtax_storage::OrderLocal {}));
     let _ = worker.local().await;
     let told = worker
         .waiting
@@ -1853,6 +1855,9 @@ async fn a_kept_state_forgotten_by_order_is_told_kept_no_more() {
         seen: None,
     }));
     assert!(matches!(worker.told().await, told::Told::Kept(_)));
+    // The Local the storage server tells as the link opens, heard here: told
+    // later, it would reach the next link and be taken for an answer there.
+    let _ = worker.local().await;
     drop(worker);
     let kept_p1 = |told: &told::Told| matches!(told, told::Told::Kept(kept) if kept.point == "p1");
     let (worker, told) = told_again(&server).await;
@@ -1860,6 +1865,8 @@ async fn a_kept_state_forgotten_by_order_is_told_kept_no_more() {
     worker.order(ordered::Order::Forget(virtax_storage::OrderForget {
         layers: vec![state("p1")],
     }));
+    // Carried out in order with the Forget: once it is answered, the Forget is
+    // done.
     worker.order(ordered::Order::Local(virtax_storage::OrderLocal {}));
     let mut worker = worker;
     let _ = worker.local().await;
@@ -1901,6 +1908,7 @@ async fn a_layer_whose_forget_is_refused_as_in_use_is_told_whole_again() {
         panic!("a layer of a volume served here is refused");
     };
     assert!(failed.why.contains("served here"), "{}", failed.why);
+    let _ = worker.local().await;
     drop(worker);
     let (worker, told) = told_again(&server).await;
     assert!(
