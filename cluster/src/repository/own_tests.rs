@@ -1,109 +1,243 @@
-//! A node's own report that a layer is whole, naming its places, still on
-//! its way: the node's merged views have the layer's places as the agreed
-//! change will, its named places sealed and the node's other places held for
-//! the layer free, and nothing is sealed the way of the rules before.
+//! A node's own report that a layer is whole or a point's state kept, naming
+//! its places, still on its way: each of the node's merged views is the
+//! state the agreed change will leave, but for the node's count of reports,
+//! which moves only with the agreed one.
 
 use std::sync::Arc;
+
+use virtax_machine::proto as model;
 
 use super::*;
 use crate::proto::{self, segment::Use};
 use crate::raft::Shared;
 
-fn layer() -> proto::StoredLayerName {
+fn disk_layer(name: &str) -> proto::StoredLayerName {
     proto::StoredLayerName {
-        name: Some(proto::stored_layer_name::Name::Disk(String::from("l0"))),
+        name: Some(proto::stored_layer_name::Name::Disk(String::from(name))),
     }
 }
 
-fn held(at: u64) -> proto::Segment {
+fn state_of(point: &str) -> proto::StoredLayerName {
+    proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::State(String::from(point))),
+    }
+}
+
+fn held(at: u64, layer: proto::StoredLayerName) -> proto::Segment {
     proto::Segment {
         on: String::from("pool"),
         at,
         r#use: Some(Use::Held(proto::segment::Held {
             by: String::from("w1"),
-            layer: Some(layer()),
-            ..Default::default()
+            layer: Some(layer),
+            incarnation: 5,
+            sequence: 3,
         })),
     }
 }
 
-/// Disk d1, open on w1, whose frozen layer l0 has places 1 and 2 held by w1:
-/// 1 written, 2 granted and never written.
+fn chain(layers: &[(&str, proto::chain_layer::Is)]) -> Vec<proto::ChainLayer> {
+    layers
+        .iter()
+        .map(|(layer, is)| proto::ChainLayer {
+            layer: String::from(*layer),
+            is: *is as i32,
+        })
+        .collect()
+}
+
+/// As a real worker's cluster has it: w1 has reported up to its sequence 9.
+/// Disk d1, open on w1 for machine m1, has its frozen layer l0 at places 1
+/// (written) and 2 (granted, never written); disk c1, copied from d1, waits
+/// for l0 to be whole. Point p1 of m1 is taken and not kept yet; its state
+/// is at places 3 (written) and 4 (granted, never written).
 fn agreed() -> State {
+    use proto::chain_layer::Is;
+    let mut machine = proto::Placed {
+        id: String::from("m1"),
+        on: Some(String::from("w1")),
+        ..Default::default()
+    };
+    machine.set_phase(model::Phase::Running);
+    machine.set_wanted(model::Phase::Running);
     State {
         rules: 4,
-        volumes: vec![proto::Volume {
-            name: String::from("d1"),
-            size: 1 << 30,
-            chain: vec![
-                proto::ChainLayer {
-                    layer: String::from("l0"),
-                    is: proto::chain_layer::Is::Frozen as i32,
-                },
-                proto::ChainLayer {
-                    layer: String::from("l1"),
-                    is: proto::chain_layer::Is::Live as i32,
-                },
-            ],
-            open: Some(String::from("w1")),
-            held: Some(String::from("w1")),
-            left: None,
+        reported: vec![proto::ReportsUpTo {
+            node: String::from("w1"),
+            incarnation: 5,
+            sequence: 9,
         }],
+        machines: vec![machine],
+        disks: ["d1", "c1"]
+            .into_iter()
+            .map(|id| model::Disk {
+                id: String::from(id),
+                size: 1 << 30,
+                ready: id == "d1",
+                ..Default::default()
+            })
+            .collect(),
+        volumes: vec![
+            proto::Volume {
+                name: String::from("d1"),
+                size: 1 << 30,
+                chain: chain(&[("l0", Is::Frozen), ("l1", Is::Live)]),
+                open: Some(String::from("w1")),
+                held: Some(String::from("w1")),
+                left: None,
+            },
+            proto::Volume {
+                name: String::from("c1"),
+                size: 1 << 30,
+                chain: chain(&[("l0", Is::Frozen), ("c1-live", Is::Live)]),
+                open: None,
+                held: None,
+                left: None,
+            },
+        ],
         layers: vec![proto::StoredLayer {
-            layer: Some(layer()),
+            layer: Some(disk_layer("l0")),
             ..Default::default()
         }],
-        segments: vec![held(1), held(2)],
+        points: vec![model::Point {
+            id: String::from("p1"),
+            of: String::from("m1"),
+            ..Default::default()
+        }],
+        taken: vec![proto::PointTaken {
+            point: String::from("p1"),
+            taken: Some(proto::Taken::default()),
+            kept: false,
+            machine: String::from("m1"),
+        }],
+        segments: vec![
+            held(1, disk_layer("l0")),
+            held(2, disk_layer("l0")),
+            held(3, state_of("p1")),
+            held(4, state_of("p1")),
+        ],
         ..Default::default()
     }
 }
 
-/// The report as w1 registers it, with no reporter: control names it.
-fn whole(by: &str, incarnation: u64, sequence: u64) -> Change {
+/// The report naming the written place `at`: as w1 registers it, with no
+/// reporter and no count, or as it is agreed, stamped with w1's next
+/// sequence.
+fn report(reported: proto::reported::Reported, at: u64, stamped: bool) -> Change {
     Change {
         change: Some(proto::change::Change::Reported(proto::Reported {
-            reported: Some(proto::reported::Reported::Whole(layer())),
-            by: String::from(by),
-            incarnation,
-            sequence,
+            reported: Some(reported),
+            by: String::from(if stamped { "w1" } else { "" }),
+            incarnation: if stamped { 5 } else { 0 },
+            sequence: if stamped { 10 } else { 0 },
             made_of: Some(proto::Places {
                 places: vec![proto::SegmentAt {
                     on: String::from("pool"),
-                    at: 1,
+                    at,
                 }],
             }),
         })),
     }
 }
 
-fn uses(state: &State) -> Vec<(u64, Option<Use>)> {
-    state
-        .segments
-        .iter()
-        .map(|segment| (segment.at, segment.r#use.clone()))
-        .collect()
+#[test]
+fn a_pending_whole_or_kept_naming_its_places_is_in_both_views_as_the_agreed_change_leaves_the_state()
+ {
+    use proto::reported::Reported;
+    let cases = [
+        (
+            "a whole of a disk layer",
+            Reported::Whole(disk_layer("l0")),
+            1,
+        ),
+        (
+            "a kept point's state",
+            Reported::Kept(String::from("p1")),
+            3,
+        ),
+        (
+            "a whole of a point's state",
+            Reported::Whole(state_of("p1")),
+            3,
+        ),
+    ];
+    for (case, reported, at) in cases {
+        let mut expected = agreed();
+        let applied = apply::apply(&mut expected, report(reported.clone(), at, true));
+        assert!(
+            matches!(applied, apply::Outcome::Done(_)),
+            "{case}: {applied:?}"
+        );
+        expected.reported = agreed().reported;
+        assert!(
+            expected != agreed(),
+            "{case}: the agreed change changes the state"
+        );
+        let repository = Repository::new(Some(Arc::new(Shared::holding(agreed()))), "w1");
+        repository.register(report(reported, at, false));
+        for (view, state) in [
+            ("merged", repository.merged()),
+            ("light", repository.merged_light()),
+        ] {
+            assert!(
+                *state == expected,
+                "{case}, the {view} view: {:?}\nexpected: {:?}",
+                *state,
+                expected
+            );
+        }
+    }
 }
 
-#[test]
-fn a_pending_whole_naming_its_places_is_in_the_merged_views_as_the_agreed_change_will_be() {
-    let mut expected = agreed();
-    let applied = apply::apply(&mut expected, whole("w1", 1, 1));
-    assert!(matches!(applied, apply::Outcome::Done(_)), "{applied:?}");
-    let repository = Repository::new(Some(Arc::new(Shared::holding(agreed()))), "w1");
-    repository.register(whole("", 0, 0));
-    let sealed = Some(Use::Sealed(proto::segment::Sealed {
-        layer: Some(layer()),
-    }));
-    let free = Some(Use::Free(proto::segment::Free {}));
-    for (view, state) in [
-        ("merged", repository.merged()),
-        ("light", repository.merged_light()),
-    ] {
-        assert_eq!(
-            uses(&state),
-            [(1, sealed.clone()), (2, free.clone())],
-            "the {view} view seals the named place and frees the unwritten one, as the agreed change does"
-        );
-        assert_eq!(uses(&state), uses(&expected), "{view}");
+/// Counts every event logged on the thread it is the default of.
+struct Counting(std::sync::atomic::AtomicUsize);
+
+impl tracing::Subscriber for Counting {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
     }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A pending report whose places do not fit the record makes the agreed
+/// apply say so loudly; the node's views, made again and again while it is
+/// pending, say nothing of it.
+#[test]
+fn the_views_log_nothing_of_a_pending_report_the_agreed_apply_says_something_of() {
+    let counting = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
+    let misfit = report(proto::reported::Reported::Whole(disk_layer("l0")), 9, true);
+    tracing::subscriber::with_default(Arc::clone(&counting), || {
+        apply::apply(&mut agreed(), misfit);
+    });
+    let agreed_says = counting.0.swap(0, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        agreed_says > 0,
+        "the agreed apply says the named place is free"
+    );
+    let repository = Repository::new(Some(Arc::new(Shared::holding(agreed()))), "w1");
+    repository.register(report(
+        proto::reported::Reported::Whole(disk_layer("l0")),
+        9,
+        false,
+    ));
+    tracing::subscriber::with_default(Arc::clone(&counting), || {
+        repository.merged();
+        repository.merged_light();
+    });
+    assert_eq!(counting.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

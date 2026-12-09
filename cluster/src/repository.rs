@@ -346,9 +346,12 @@ impl Repository {
 #[cfg(test)]
 mod until_tests;
 
-/// The agreed state with `overrides` on top, reading the overrides first: a
-/// change leaves them only once it is agreed, so what is read holds every
-/// change in one or the other.
+/// The agreed state with `overrides`, this node's own changes still on their
+/// way, on top, reading the overrides first: a change leaves them only once
+/// it is agreed, so what is read holds every change in one or the other.
+/// Nothing is logged as they are applied: a view is made again and again
+/// while a change is on its way, and what applying it says belongs to the
+/// agreed change, which every node applies once.
 fn merge(
     overrides: impl FnOnce() -> Vec<Change>,
     agreed: impl FnOnce() -> Arc<State>,
@@ -357,9 +360,11 @@ fn merge(
     let overrides = overrides();
     let agreed = agreed();
     let mut state = State::clone(&agreed);
-    for change in overrides {
-        let _ = apply::apply_own(&mut state, change, node);
-    }
+    tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+        for change in overrides {
+            let _ = apply::apply_own(&mut state, change, node);
+        }
+    });
     state
 }
 
