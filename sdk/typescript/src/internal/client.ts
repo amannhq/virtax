@@ -2,7 +2,7 @@ import type { Cancel } from "../common.js";
 import type { Client } from "../client.js";
 import type { Disk } from "../disk.js";
 import type { Point } from "../point.js";
-import { Access$, Cluster$, Events$, GuestServices$, HostServices$, Nodes$, Plugins$ } from "./cluster.js";
+import { Access$, Cluster$, Events$, GuestServices$, HostServices$, Nodes$ } from "./cluster.js";
 import { Certificates$, Gateways$, Hosts$, Issuers$, Ports$, Ranges$, Zones$ } from "./ingress.js";
 import { Machines$ } from "./machines.js";
 import { Points$ } from "./points.js";
@@ -27,7 +27,6 @@ export class Client$ implements Client {
   readonly registryCredential: RegistryCredentials$;
   readonly guestService: GuestServices$;
   readonly hostService: HostServices$;
-  readonly plugin: Plugins$;
   readonly access: Access$;
   readonly node: Nodes$;
   readonly cluster: Cluster$;
@@ -50,7 +49,6 @@ export class Client$ implements Client {
     this.registryCredential = new RegistryCredentials$(wire);
     this.guestService = new GuestServices$(wire);
     this.hostService = new HostServices$(wire);
-    this.plugin = new Plugins$();
     this.access = new Access$(wire);
     this.node = new Nodes$(wire, this.machine);
     this.cluster = new Cluster$(wire);

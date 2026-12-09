@@ -100,14 +100,6 @@ test("an operation the server does not answer yet is unavailable", async () => {
   expect((error as VirtaxError).failure.code as string).toBe("unimplemented");
 });
 
-test("what the sketch has and the API does not fails with not-in-api", async () => {
-  await serve({});
-  const c = await client();
-  const error = await c.plugin.list().catch((caught: unknown) => caught);
-  expect(failed(error, "invalid")).toBe(true);
-  expect((error as VirtaxError).failure.code as string).toBe("not-in-api");
-});
-
 test("an id goes to the API exactly as it is given", async () => {
   const server = await serve({});
   const c = await client();

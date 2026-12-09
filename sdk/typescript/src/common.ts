@@ -10,7 +10,6 @@ export type PortId = `prt_${string}`;
 export type HostId = `hst_${string}`;
 export type GatewayId = `gtw_${string}`;
 export type SshKeyId = `shk_${string}`;
-export type PluginId = `plg_${string}`;
 export type CertificateId = `crt_${string}`;
 export type ZoneId = `zon_${string}`;
 export type StoreId = `sto_${string}`;
@@ -26,7 +25,6 @@ export type AnyId =
   | HostId
   | GatewayId
   | SshKeyId
-  | PluginId
   | CertificateId
   | ZoneId
   | StoreId
@@ -42,13 +40,12 @@ export const id: {
   host(value: string): HostId;
   gateway(value: string): GatewayId;
   sshKey(value: string): SshKeyId;
-  plugin(value: string): PluginId;
   certificate(value: string): CertificateId;
   zone(value: string): ZoneId;
   store(value: string): StoreId;
   credential(value: string): CredentialId;
   key(value: string): KeyId;
-  kind(value: string): "network" | "disk" | "machine" | "point" | "range" | "address" | "forward" | "host" | "plugin" | "issuer" | "certificate" | "zone" | "store" | "credential" | undefined;
+  kind(value: string): "network" | "disk" | "machine" | "point" | "range" | "address" | "forward" | "host" | "issuer" | "certificate" | "zone" | "store" | "credential" | undefined;
 } = {
   network: (value) => checked("network", value),
   disk: (value) => checked("disk", value),
@@ -58,7 +55,6 @@ export const id: {
   host: (value) => checked("host", value),
   gateway: (value) => checked("gateway", value),
   sshKey: (value) => checked("sshKey", value),
-  plugin: (value) => checked("plugin", value),
   certificate: (value) => checked("certificate", value),
   zone: (value) => checked("zone", value),
   store: (value) => checked("store", value),
@@ -72,7 +68,6 @@ export const id: {
       case "machine":
       case "point":
       case "host":
-      case "plugin":
       case "certificate":
       case "zone":
       case "store":
