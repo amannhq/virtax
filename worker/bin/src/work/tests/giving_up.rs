@@ -389,3 +389,103 @@ async fn a_coming_machines_layer_being_forgotten_is_lacking_and_brought_again() 
     );
     drop(marked);
 }
+
+/// While a coming machine's regions are made, the layers it needs are
+/// marked: a forget of one of them, tried while another is still being
+/// brought, is refused, and goes through once the receive has let go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_made() {
+    let directory = tempfile::tempdir().unwrap();
+    let (local, memory, shared) = alone(&directory);
+    let needed = listed_here(&local, &memory, "m.needed");
+    let coming = MemoryLayerName::from("m.coming");
+    let id = MachineId::from("m-coming-marks");
+    local
+        .change(|state| {
+            state.memory.insert(
+                coming.clone(),
+                crate::state::MemoryLayer {
+                    size: 4096,
+                    segments: Vec::new(),
+                    whole: true,
+                    here: BTreeSet::new(),
+                },
+            );
+            state.machines.insert(
+                id.clone(),
+                Machine {
+                    most: None,
+                    shape: Shape {
+                        cpus: 1,
+                        memory: 4096,
+                        boot: "root".into(),
+                        nets: Vec::new(),
+                    },
+                    boot: Boot::Kernel {
+                        kernel: "/kernel".into(),
+                        command_line: String::new(),
+                        assets: None,
+                    },
+                    disks: Vec::new(),
+                    on: Some("worker-1".into()),
+                    phase: Phase::Running,
+                    wanted: Phase::Running,
+                    from: None,
+                    begin: None,
+                    regions: vec![crate::state::Region {
+                        at: 0,
+                        size: 4096,
+                        layers: vec![
+                            needed.clone(),
+                            coming.clone(),
+                            MemoryLayerName::from("m.own"),
+                        ],
+                    }],
+                    moving: None,
+                    gently: None,
+                    held_still_at_most: None,
+                    arriving: None,
+                },
+            );
+        })
+        .unwrap();
+    lock(&shared.expecting).insert(
+        id.clone(),
+        Expected {
+            from: "worker-1".into(),
+            attempt: String::new(),
+            built: None,
+            nets: Vec::new(),
+            vmm: None,
+            layers: BTreeSet::new(),
+            carried: None,
+            shows: false,
+        },
+    );
+    let receiving = {
+        let (shared, id) = (Arc::clone(&shared), id.clone());
+        tokio::spawn(async move { shared.receive(&id, &BTreeSet::new()).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !receiving.is_finished(),
+        "the receive waits for the layer the pool has"
+    );
+    assert!(
+        shared
+            .forget_unused(&needed, &BTreeSet::new())
+            .unwrap()
+            .is_none(),
+        "a forget of a layer the coming machine needs is refused while its regions are made"
+    );
+    assert!(in_module(&memory, &needed));
+    receiving.abort();
+    let _ = receiving.await;
+    assert!(
+        shared
+            .forget_unused(&needed, &BTreeSet::new())
+            .unwrap()
+            .is_some(),
+        "once the receive has let go, the forget goes through"
+    );
+}
