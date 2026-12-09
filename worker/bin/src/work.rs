@@ -3768,38 +3768,80 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     /// Gives up `forgettable`, read from `state`, and every layer saved for a
     /// point that is gone, each unless something here came to use it since.
     fn give_up_now(&self, state: &State, forgettable: Vec<MemoryLayerName>) -> anyhow::Result<()> {
-        let node = self.node();
         let none = BTreeSet::new();
-        let mut gone = Vec::new();
+        // A layer whose forget fails keeps none after it from being given up:
+        // the pass goes on, reports what it forgot, and answers the first
+        // failure at its end.
+        let mut failed = None;
+        let mut listed = Vec::new();
         for layer in forgettable {
-            let Some(outcome) = self.forget_unused(&layer, &none)? else {
+            let outcome = match self.forget_unused(&layer, &none) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::warn!(%layer, "a layer of memory is not given up: {error:#}");
+                    failed.get_or_insert(error);
+                    continue;
+                }
+            };
+            let Some(outcome) = outcome else {
                 tracing::info!(%layer, "a layer of memory that seemed unused is used again: it is kept");
                 continue;
             };
             tracing::info!(%layer, ?outcome, "a layer of memory is given up");
             if outcome != Outcome::InUse {
-                lock(&self.saving).remove(&layer);
-                gone.push(crate::link::LocalLayer::Memory(layer.clone()));
-                self.parts.cluster.register(Change::Gone {
-                    layer,
-                    on: node.clone(),
-                });
+                listed.push(layer);
             }
         }
+        let mut unlisted = Vec::new();
         for layer in self.saved_for_nothing(state) {
-            let Some(outcome) = self.forget_unused(&layer, &none)? else {
+            let outcome = match self.forget_unused(&layer, &none) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::warn!(%layer, "a layer of memory saved for a point that is gone is not given up: {error:#}");
+                    failed.get_or_insert(error);
+                    continue;
+                }
+            };
+            let Some(outcome) = outcome else {
                 continue;
             };
             tracing::info!(%layer, ?outcome, "a layer of memory saved for a point that is gone is given up");
             if outcome != Outcome::InUse {
-                lock(&self.saving).remove(&layer);
-                gone.push(crate::link::LocalLayer::Memory(layer));
+                unlisted.push(layer);
             }
         }
+        self.told_forgotten(&listed, &unlisted);
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Says that the layers forgotten here are gone: none of them is being
+    /// saved any more; the cluster is told that each of `listed` (layers it
+    /// lists here) is gone; and the storage server is ordered to forget all
+    /// of them, `listed` then `unlisted` (saved for nothing the cluster
+    /// knows), in one order.
+    fn told_forgotten(&self, listed: &[MemoryLayerName], unlisted: &[MemoryLayerName]) {
+        let node = self.node();
+        {
+            let mut saving = lock(&self.saving);
+            for layer in listed.iter().chain(unlisted) {
+                saving.remove(layer);
+            }
+        }
+        for layer in listed {
+            self.parts.cluster.register(Change::Gone {
+                layer: layer.clone(),
+                on: node.clone(),
+            });
+        }
+        let gone: Vec<crate::link::LocalLayer> = listed
+            .iter()
+            .chain(unlisted)
+            .cloned()
+            .map(crate::link::LocalLayer::Memory)
+            .collect();
         if !gone.is_empty() {
             self.parts.link.order(Order::Forget(gone));
         }
-        Ok(())
     }
 
     /// The layers this worker saved whole to the pool, with no save of them
@@ -6096,15 +6138,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         self.keep_held();
         tracing::info!(%id, region = %region.name, %merged, layers = run.len(), "layers of the machine's memory are merged into one");
-        for layer in &run {
-            let forgotten = layer.clone();
-            if let Err(error) = self
-                .off_the_runtime(move |shared| shared.forget_unused(&forgotten, &BTreeSet::new()))
-                .await
-            {
-                tracing::warn!(%id, %layer, "a layer of memory merged into another is not forgotten: {error:#}");
-            }
-        }
+        self.forget_merged_away(id, &run).await;
         let state = self.parts.cluster.state();
         self.agree_chain(&state, id).await.map(|_| ())
     }
@@ -6188,15 +6222,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             machine: id.clone(),
             regions: here,
         });
-        for layer in &replaced {
-            let forgotten = layer.clone();
-            if let Err(error) = self
-                .off_the_runtime(move |shared| shared.forget_unused(&forgotten, &BTreeSet::new()))
-                .await
-            {
-                tracing::warn!(%id, %layer, "a layer of memory merged into another is not forgotten: {error:#}");
-            }
-        }
+        self.forget_merged_away(id, &replaced).await;
         Ok(false)
     }
 
@@ -8876,6 +8902,27 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 Ok(())
             }
             _ => Err(error),
+        }
+    }
+
+    /// Forgets the layers a merge of machine `id`'s memory replaced, each
+    /// unless something here still uses it (`forget_unused`), and reports each
+    /// forgotten as the give-up pass does (`told_forgotten`).
+    async fn forget_merged_away(&self, id: &MachineId, layers: &[MemoryLayerName]) {
+        for layer in layers {
+            let forgotten = layer.clone();
+            match self
+                .off_the_runtime(move |shared| shared.forget_unused(&forgotten, &BTreeSet::new()))
+                .await
+            {
+                Ok(Some(outcome)) if outcome != Outcome::InUse => {
+                    self.told_forgotten(std::slice::from_ref(layer), &[]);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%id, %layer, "a layer of memory merged into another is not forgotten: {error:#}");
+                }
+            }
         }
     }
 

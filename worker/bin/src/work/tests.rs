@@ -404,6 +404,8 @@ struct Module {
     gives_up_takes: Option<Duration>,
     /// A forget panics, once it has taken its time.
     forget_panics: bool,
+    /// Layers whose forget fails.
+    forget_fails: BTreeSet<MemoryLayerName>,
     in_use: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// A write at this place in the machine's memory waits until its gate is
     /// opened, as a write that faults its pages in slowly does.
@@ -678,6 +680,9 @@ impl Memory for FakeMemory {
             !self.0.lock().unwrap().forget_panics,
             "the forget of {layer} panics"
         );
+        if self.0.lock().unwrap().forget_fails.contains(layer) {
+            anyhow::bail!("the module cannot forget {layer}");
+        }
         let mut module = self.0.lock().unwrap();
         let used = module
             .regions
@@ -1681,6 +1686,8 @@ struct FakeStorage {
 struct Here {
     local: Vec<wire::AnyLayer>,
     forgotten: Vec<wire::AnyLayer>,
+    /// How many Forget orders came.
+    forget_orders: usize,
     dropped: Vec<String>,
     released: Vec<String>,
     /// Volumes the storage server says are let go as they are, told to every
@@ -2094,6 +2101,7 @@ impl FakeStorage {
                 let mut here = self.here.lock().unwrap();
                 here.local.retain(|layer| !forget.layers.contains(layer));
                 here.forgotten.extend(forget.layers);
+                here.forget_orders += 1;
                 vec![]
             }
             O::Local(wire::OrderLocal {}) => vec![self.local()],
@@ -6318,4 +6326,116 @@ async fn a_worker_reports_what_its_storage_keeps_at_once_as_it_starts() {
     );
     assert!(reported < Duration::from_secs(5));
     bench.end().await;
+}
+
+/// The pass that gives up unused layers of memory goes on past a layer it
+/// cannot forget, tells the cluster that each layer it lists here and that
+/// was forgotten is gone, and orders the storage server to forget every
+/// layer forgotten, those the cluster lists and then those saved for
+/// nothing it knows, in one order; the first failure is answered last.
+#[tokio::test]
+async fn layers_of_memory_given_up_unused_are_told_gone_and_ordered_forgotten_in_one_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let cluster = recorded(directory.path());
+    let listed = ["m.listed-a", "m.listed-b"].map(MemoryLayerName::from);
+    let unlisted = ["m.saved-c", "m.saved-d"].map(MemoryLayerName::from);
+    cluster
+        .local
+        .change(|state| {
+            for layer in &listed {
+                state.memory.insert(
+                    layer.clone(),
+                    crate::state::MemoryLayer {
+                        size: 4096,
+                        segments: Vec::new(),
+                        whole: true,
+                        here: ["worker-0".into()].into(),
+                    },
+                );
+            }
+        })
+        .unwrap();
+    let here = Arc::new(Mutex::new(Here::default()));
+    let storage = FakeStorage {
+        cluster: Arc::new(
+            Local::open(
+                "worker-0".into(),
+                directory.path().join("fake.json"),
+                || State::new(64 * MIB, Vec::new()),
+            )
+            .unwrap(),
+        ),
+        kept: Arc::default(),
+        here: here.clone(),
+        lives: Arc::default(),
+    };
+    let stop = CancellationToken::new();
+    let at = directory.path().join("link.sock");
+    tokio::spawn({
+        let (at, stop) = (at.clone(), stop.clone());
+        async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        }
+    });
+    let memory = FakeMemory::default();
+    {
+        let mut module = memory.0.lock().unwrap();
+        module
+            .layers
+            .extend(listed.iter().chain(&unlisted).cloned());
+        module.forget_fails.insert(listed[1].clone());
+        module.forget_fails.insert(unlisted[0].clone());
+    }
+    let maker = Arc::new(CountingMaker::default());
+    let mut worker = maker_worker(directory.path(), cluster.clone(), maker);
+    worker.shared_mut().parts.link = Link::open(at, cluster.clone());
+    worker.shared_mut().parts.memory = Arc::new(memory.clone());
+    for layer in &unlisted {
+        lock(&worker.shared().saving).insert(layer.clone());
+        crate::link::saved_for_test(&worker.shared().parts.link.heard, layer.clone());
+    }
+    assert!(
+        worker.shared().give_up_unused().is_err(),
+        "the pass answers the first failure"
+    );
+    let memory_layer = |layer: &MemoryLayerName| wire::AnyLayer {
+        kind: Some(wire::any_layer::Kind::Memory(layer.0.clone())),
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while here.lock().unwrap().forgotten.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the storage server is ordered to forget them");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let told = here.lock().unwrap();
+    assert_eq!(
+        told.forgotten,
+        vec![memory_layer(&listed[0]), memory_layer(&unlisted[1])],
+        "the layers forgotten, listed then saved for nothing, past the ones that failed"
+    );
+    assert_eq!(told.forget_orders, 1, "in one order");
+    let state = cluster.local.state();
+    let listed_here = |layer: &MemoryLayerName| {
+        state.memory[layer]
+            .here
+            .contains(&NodeName::from("worker-0"))
+    };
+    assert!(
+        !listed_here(&listed[0]),
+        "the listed layer forgotten is told gone"
+    );
+    assert!(listed_here(&listed[1]), "the one that failed is not");
+    let saving = lock(&worker.shared().saving).clone();
+    assert!(
+        !saving.contains(&unlisted[1]) && saving.contains(&unlisted[0]),
+        "the layer saved for nothing that was forgotten is no longer being saved, the one that failed still is"
+    );
+    stop.cancel();
 }
