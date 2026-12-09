@@ -2036,6 +2036,11 @@ impl Cluster for Real {
         self.agreed_reports().0 == self.incarnation && self.held().is_none()
     }
 
+    fn own_report_pending(&self, thing: &AnyLayer) -> bool {
+        let (_, own) = self.cluster.repository().agreed_and_own();
+        reports_whole_or_kept(&own, thing)
+    }
+
     fn agreed_reports(&self) -> (u64, u64) {
         let (_, agreed) = self.cluster.repository().agreed();
         agreed
@@ -2495,6 +2500,20 @@ fn shape(shape: Option<&model::Shape>) -> (Shape, Vec<Disk>) {
         },
         disks,
     )
+}
+
+/// Whether one of `own`, this node's changes on their way, reports that
+/// `thing` (a layer, or a point's state) is whole or kept.
+fn reports_whole_or_kept(own: &[cluster::Change], thing: &AnyLayer) -> bool {
+    use cluster::reported::Reported as R;
+    own.iter().any(|change| match &change.change {
+        Some(cluster::change::Change::Reported(reported)) => match &reported.reported {
+            Some(R::Whole(layer)) => layer_name(Some(layer)).as_ref() == Some(thing),
+            Some(R::Kept(point)) => *thing == AnyLayer::State(point.as_str().into()),
+            _ => false,
+        },
+        _ => false,
+    })
 }
 
 fn layer_name(name: Option<&cluster::StoredLayerName>) -> Option<AnyLayer> {
@@ -3469,6 +3488,45 @@ mod tests {
                 credentials: None,
             })
         );
+    }
+
+    #[test]
+    fn a_pending_whole_or_kept_is_known_by_what_it_reports_and_nothing_else() {
+        use cluster::reported::Reported as R;
+        let report = |reported: R| cluster::Change {
+            change: Some(cluster::change::Change::Reported(cluster::Reported {
+                reported: Some(reported),
+                ..Default::default()
+            })),
+        };
+        let own = vec![
+            report(R::Whole(cluster::StoredLayerName {
+                name: Some(stored_layer_name::Name::Disk("lyr_a".into())),
+            })),
+            report(R::Whole(cluster::StoredLayerName {
+                name: Some(stored_layer_name::Name::Memory("mem_a".into())),
+            })),
+            report(R::Kept("pnt_a".into())),
+            report(R::Frozen(cluster::reported::Frozen {
+                frozen: "dsk_a".into(),
+                live: "lyr_b".into(),
+            })),
+        ];
+        for thing in [
+            AnyLayer::Disk("lyr_a".into()),
+            AnyLayer::Memory("mem_a".into()),
+            AnyLayer::State("pnt_a".into()),
+        ] {
+            assert!(reports_whole_or_kept(&own, &thing), "{thing} is pending");
+        }
+        for thing in [
+            AnyLayer::Disk("lyr_b".into()),
+            AnyLayer::Disk("mem_a".into()),
+            AnyLayer::State("lyr_a".into()),
+            AnyLayer::Memory("pnt_a".into()),
+        ] {
+            assert!(!reports_whole_or_kept(&own, &thing), "{thing} is not");
+        }
     }
 
     fn fitted() -> Fitted {

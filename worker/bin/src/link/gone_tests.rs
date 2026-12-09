@@ -324,3 +324,108 @@ async fn a_kept_of_a_point_gone_is_reported_while_a_place_is_still_held_for_its_
         }
     }
 }
+
+/// A cluster as this worker's real one is while reports of its own are on
+/// their way: what `pending` names is reported whole or kept, not agreed or
+/// refused yet.
+struct Pending {
+    local: Local,
+    pending: std::sync::Mutex<Vec<AnyLayer>>,
+}
+
+impl Cluster for Pending {
+    fn node(&self) -> &NodeName {
+        self.local.node()
+    }
+
+    fn state(&self) -> Arc<crate::state::State> {
+        self.local.state()
+    }
+
+    fn own_report_pending(&self, thing: &AnyLayer) -> bool {
+        self.pending.lock().unwrap().contains(thing)
+    }
+
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.local.changes()
+    }
+
+    fn position(&self) -> u64 {
+        self.local.position()
+    }
+
+    fn register(&self, change: Change) {
+        self.local.register(change);
+    }
+
+    async fn decide(&self, change: Change) -> Result<(), String> {
+        self.local.decide(change).await
+    }
+
+    async fn grant(&self, layer: &AnyLayer) -> Result<Placed, crate::state::Refused> {
+        self.local.grant(layer).await
+    }
+
+    async fn usage(&self, usage: virtax_cluster::Usage) {
+        self.local.usage(usage).await;
+    }
+}
+
+/// A report of this worker's own that a thing is whole or kept, still on its
+/// way, may show in its view as applied: a kept of a point the cluster knows
+/// no more shows the state's places free, as the agreed change will leave
+/// them. A whole or kept told again meanwhile is never forgotten, of a layer
+/// of disk or memory or a point's state: it is reported, and forgotten only
+/// when told again once nothing of its own is on its way.
+#[tokio::test]
+async fn nothing_with_a_report_of_this_worker_s_own_on_its_way_is_forgotten() {
+    let directory = tempfile::tempdir().unwrap();
+    let heard = Arc::new(Hearing::default());
+    let things = [
+        AnyLayer::Disk(LayerName::from("lyr_pending")),
+        AnyLayer::Memory(MemoryLayerName::from("mem_pending")),
+        AnyLayer::State(PointId::from("pnt_pending")),
+    ];
+    let cluster = Pending {
+        local: cluster(&directory),
+        pending: std::sync::Mutex::new(things.to_vec()),
+    };
+    let tell = |thing: &AnyLayer| match thing {
+        AnyLayer::Disk(name) => whole(&name.0, &[0]),
+        AnyLayer::Memory(name) => told(wire::told::Told::Whole(wire::TellWhole {
+            layer: Some(wire::AnyLayer {
+                kind: Some(wire::any_layer::Kind::Memory(name.0.clone())),
+            }),
+            of: places(&[4096]),
+        })),
+        AnyLayer::State(point) => kept(&point.0, &[8192]),
+    };
+    for thing in &things {
+        hear(&cluster, &heard, tell(thing)).await;
+    }
+    assert_eq!(
+        cluster.local.registered().len(),
+        3,
+        "each is reported while its own report is on its way: {:?}",
+        cluster.local.registered()
+    );
+    assert_eq!(
+        heard.take_forgets(),
+        Vec::<AnyLayer>::new(),
+        "none is forgotten"
+    );
+    cluster.pending.lock().unwrap().clear();
+    for thing in &things {
+        hear(&cluster, &heard, tell(thing)).await;
+    }
+    assert_eq!(
+        cluster.local.registered().len(),
+        3,
+        "nothing more is reported"
+    );
+    assert_eq!(
+        heard.take_forgets(),
+        things.to_vec(),
+        "told again once nothing of its own is on its way, each is forgotten"
+    );
+}

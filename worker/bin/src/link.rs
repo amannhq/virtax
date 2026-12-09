@@ -1251,8 +1251,11 @@ fn register_unless_known<C: Cluster>(cluster: &C, heard: &Hearing, change: Chang
 /// The layer or point's state that `change` tells whole or kept, when the
 /// cluster has no record of it any more and none can be on its way: this
 /// worker follows the cluster ([`Cluster::follows_now`]), so its own reports
-/// before this program's are applied in its view; no grant of it is on its
-/// way; and the view has neither the thing nor anything that names it.
+/// before this program's are applied in its view; no report of its own that
+/// it is whole or kept is still on its way ([`Cluster::own_report_pending`]),
+/// which its view may show applied before the cluster agrees or refuses it;
+/// no grant of it is on its way; and the view has neither the thing nor
+/// anything that names it.
 ///
 /// For a layer of disk that is all, whatever the report names: the view has
 /// every place held or sealed for any disk layer, under a layer of its own
@@ -1273,7 +1276,10 @@ fn gone<C: Cluster>(cluster: &C, state: &crate::state::State, change: &Change) -
         Change::Kept { point, of } => (AnyLayer::State(point.clone()), of.as_ref()),
         _ => return None,
     };
-    if !cluster.follows_now() || !cluster.granted_to(&layer).is_empty() {
+    if !cluster.follows_now()
+        || cluster.own_report_pending(&layer)
+        || !cluster.granted_to(&layer).is_empty()
+    {
         return None;
     }
     let free =
