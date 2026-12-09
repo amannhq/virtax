@@ -434,3 +434,76 @@ fn giving_up_a_large_layer_holds_up_no_other_machines_work_in_the_module() {
 fn giving_up_a_large_layer_mostly_put_away_holds_up_no_other_machines_work_in_the_module() {
     holds_up_no_other_machines_work(true);
 }
+
+/// What a forget frees is counted as it goes: while a large layer's pages
+/// are freed, `held` says fewer pages in memory before the forget ends, so
+/// that the keep's arithmetic and other callers see them go.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn held_counts_a_given_up_layers_pages_as_they_go() {
+    let control = Control::open().expect("the test machine can do this");
+    let storage = Storage::open().expect("the test machine can do this");
+    let bytes = (free_memory() / 3).min(512 * MIB) / MIB * MIB;
+    let run = std::process::id();
+    let layer = received(&control, &storage, &format!("counted-{run}"), bytes);
+    let before = control
+        .held()
+        .expect("the test machine can do this")
+        .in_memory
+        .0;
+    let slowing = Slowing::made(1000, 10_000);
+    let forgot = AtomicBool::new(false);
+    let seen = std::thread::scope(|scope| {
+        let (control, forgot, slowing, layer) = (&control, &forgot, &slowing, &layer);
+        let (go, gone) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            slowing.slow(tid());
+            gone.recv().expect("the test goes on");
+            assert!(
+                control
+                    .forget(layer)
+                    .expect("the test machine can do this")
+                    .is_ok()
+            );
+            forgot.store(true, Ordering::Release);
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        go.send(()).expect("the forget waits");
+        let mut seen = Vec::new();
+        while !forgot.load(Ordering::Acquire) {
+            seen.push(
+                control
+                    .held()
+                    .expect("the test machine can do this")
+                    .in_memory
+                    .0,
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        seen
+    });
+    let after = control
+        .held()
+        .expect("the test machine can do this")
+        .in_memory
+        .0;
+    let between = seen
+        .iter()
+        .filter(|held| **held < before && **held > after)
+        .count();
+    println!(
+        "virtax-try: while {} MiB were forgotten, held said {} times a count between {} MiB and {} MiB",
+        bytes / MIB,
+        between,
+        before / MIB,
+        after / MIB
+    );
+    assert!(
+        before - after >= bytes / 10 * 9,
+        "the layer's pages were counted in memory, and are gone"
+    );
+    assert!(
+        between >= 3,
+        "held saw the pages go while the forget ran, not only at its end"
+    );
+}
