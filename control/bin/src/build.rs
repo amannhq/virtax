@@ -53,12 +53,36 @@ pub struct Watched {
 pub struct Watch(Mutex<Option<Watched>>);
 
 impl Watch {
-    /// When the raise to `to` is due, when this node leads and watches it.
-    pub fn due(&self, to: u32, after: Duration) -> Option<SystemTime> {
-        let watched = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        watched
-            .filter(|watched| watched.to == to)
-            .map(|watched| watched.wall + after)
+    /// When the raise to `to` is due, as this node, leading, answers it: from
+    /// its watch, which starts at `now` and `wall` when it watches nothing for
+    /// `to` yet, so that what it answers is always what it then keeps and
+    /// raises by. `said` hears the due time while the watch is held, as the
+    /// leader's own look says it, so that what another control node is told
+    /// never goes back to an older answer.
+    pub fn due_or_begin(
+        &self,
+        to: u32,
+        after: Duration,
+        now: Instant,
+        wall: SystemTime,
+        said: impl FnOnce(u32, SystemTime),
+    ) -> SystemTime {
+        let mut watched = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = match *watched {
+            Some(kept) if kept.to == to => kept,
+            _ => {
+                let begun = Watched {
+                    to,
+                    since: now,
+                    wall,
+                };
+                *watched = Some(begun);
+                begun
+            }
+        };
+        let due = kept.wall + after;
+        said(to, due);
+        due
     }
 }
 

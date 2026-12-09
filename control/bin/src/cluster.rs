@@ -79,7 +79,8 @@ fn controls(api: &Api) -> Vec<Control> {
 
 impl Api {
     /// When the leader raises the rules to `to`. The leader says it from its
-    /// own watch, or, in the instant before it starts watching, from now; a
+    /// own watch, which it starts at once when it watches nothing for `to`
+    /// yet, so that it never answers a time other than the one it keeps; a
     /// control node that does not lead asks the leader, and has nothing to
     /// say when the leader cannot be asked or watches another raise.
     async fn raise_due(
@@ -88,11 +89,13 @@ impl Api {
         after: std::time::Duration,
     ) -> Option<std::time::SystemTime> {
         if self.cluster.is_leader() {
-            return Some(
-                self.raise
-                    .due(to, after)
-                    .unwrap_or_else(|| std::time::SystemTime::now() + after),
-            );
+            return Some(self.raise.due_or_begin(
+                to,
+                after,
+                std::time::Instant::now(),
+                std::time::SystemTime::now(),
+                |to, due| self.cluster.say_raise_due(Some((to, due))),
+            ));
         }
         match self.cluster.leader_raise_due().await {
             Ok(Some((watched, due))) if watched == to => Some(due),

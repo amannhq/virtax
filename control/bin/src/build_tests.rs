@@ -107,22 +107,50 @@ fn with_no_time_given_to_wait_the_rules_are_raised_at_once() {
 }
 
 #[test]
-fn the_raise_is_due_while_watched_and_then_nothing() {
+fn the_leader_answers_the_due_time_it_keeps_starting_its_watch_when_it_watches_nothing_yet() {
     let watch = Watch::default();
     let mut leader = Leader::new();
-    leader.look(0, true, Some(2), AFTER);
-    *watch.0.lock().unwrap() = leader.watched;
+    let mut said = Vec::new();
+    let asked = leader.began + Duration::from_millis(5);
+    let answered = watch.due_or_begin(2, AFTER, asked, leader.wall, |to, due| {
+        said.push((to, due));
+    });
     assert_eq!(
-        watch.due(2, AFTER),
-        Some(leader.wall + AFTER),
-        "due an hour after every node could"
+        answered,
+        leader.wall + AFTER,
+        "asked before its first look, the leader starts its watch then"
     );
-    assert_eq!(watch.due(3, AFTER), None, "nothing for other rules");
-    leader.look(3600, true, None, AFTER);
-    *watch.0.lock().unwrap() = leader.watched;
+    leader.watched = *watch.0.lock().unwrap();
+    leader.look(1, true, Some(2), AFTER);
     assert_eq!(
-        watch.due(2, AFTER),
-        None,
-        "once the rules are agreed, nothing is due"
+        leader.watched.map(|watched| watched.wall + AFTER),
+        Some(answered),
+        "its first look keeps the watch the answer began: the time does not move"
+    );
+    *watch.0.lock().unwrap() = leader.watched;
+    let again = watch.due_or_begin(
+        2,
+        AFTER,
+        leader.began + Duration::from_secs(2),
+        leader.wall + Duration::from_secs(2),
+        |to, due| said.push((to, due)),
+    );
+    assert_eq!(again, answered, "asked again, the same time");
+    assert_eq!(
+        said,
+        [(2, answered), (2, answered)],
+        "and so another control node is told"
+    );
+    let other = watch.due_or_begin(
+        3,
+        AFTER,
+        leader.began + Duration::from_secs(3),
+        leader.wall + Duration::from_secs(3),
+        |_, _| {},
+    );
+    assert_eq!(
+        other,
+        leader.wall + Duration::from_secs(3) + AFTER,
+        "newer rules all can apply start the time again"
     );
 }
