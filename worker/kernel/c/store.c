@@ -267,7 +267,12 @@ int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **p
 			counted++;
 		}
 		xas_unlock(&xas);
-	} while (!failed && at < count && xas_nomem(&xas, GFP_KERNEL));
+		/*
+		 * Called on every way out of the pass, as xarray's own users do:
+		 * with no node wanted it gives back one made ahead and answers
+		 * false; only a store that lacked memory for a node is tried again.
+		 */
+	} while (xas_nomem(&xas, GFP_KERNEL));
 	if (!failed && at < count)
 		failed = xas_error(&xas) ?: -ENOMEM;
 	virtax_holds(store, counted);
