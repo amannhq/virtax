@@ -73,6 +73,9 @@
 # NET_RESOLVE_TIMES (25: how often a new host's name must resolve in a row before it is measured),
 # NET_FILE_BYTES (268435456: the size of each file sent each way), NET_REPEATS (1: how often each bulk run at 8 and 64
 # connections is made, its median counting), NET_OMIT (0: the seconds of slow start iperf3 leaves out of a bulk run),
+# NET_BESIDE (0; 1: right after a public port's or a host's runs of one direction and number of connections, one
+# baseline run of the same direction and number, "beside" in the path's notes: the internet path's own rate at that
+# moment, to read the path's figure against),
 # NET_LABEL (virtax.test=net-paths: the label of everything it makes), NET_PASSES (2; 1: only the pass at home on NET_A),
 # JUDGE_SSH ("worker-0=ubuntu@10.0.0.1 ...").
 set -uo pipefail
@@ -102,6 +105,8 @@ dns_rate=${NET_DNS_RATE:-${NET_DNS_OUTSIDE_RATE:-250}}
 big=${NET_FILE_BYTES:-268435456}
 repeats=${NET_REPEATS:-1}
 omit=${NET_OMIT:-0}
+beside_runs=${NET_BESIDE:-0}
+beside_path=0
 probe_file=$here/net-paths.py
 probe=$(cat "$probe_file")
 if [ "${1:-}" = --sweep ]; then
@@ -293,10 +298,20 @@ best_of() {
         printf "%.0f", best }'
 }
 
+# With NET_BESIDE=1, one baseline run (this host to NET_OUTSIDE's own iperf3, no virtax between) in direction DIR
+# with N connections, into NOTES: "beside DIR N <line> at BEGAN ENDED". Taken right after a path's own runs of them.
+beside() {
+    [ "$beside_runs" = 1 ] || return 0
+    local dir=$1 n=$2 notes=$3 began line
+    began=$(date +%s.%N)
+    line=$(iperf_run here "$outside" 17201 -t "$seconds" -P "$n" $([ "$omit" != 0 ] && echo -O "$omit") $([ "$dir" = rev ] && echo -R))
+    echo "beside $dir $n $line at $began $(date +%s.%N)" >>"$notes"
+}
+
 # Bulk both ways at 1, 8 and 64 connections from FROM to HOST:PORT, 8 and 64 each NET_REPEATS times (one connection
 # never gives a path's best, so it runs once), iperf3's first NET_OMIT seconds left out. Leaves in the path's notes:
 # per run its line with the times it began and ended, and "best_fwd best_rev worst_retrans_ratio", each direction's
-# best the greatest median of its repetitions.
+# best the greatest median of its repetitions. With beside_path=1, the baseline beside each (beside).
 bulk() {
     local from=$1 host=$2 port=$3 notes=$4 n dir r line began retrans segments worst=0
     for dir in fwd rev; do
@@ -310,6 +325,7 @@ bulk() {
                 [ -n "$segments" ] || continue
                 worst=$(awk -v w="$worst" -v r="${retrans:-0}" -v s="${segments:-1}" 'BEGIN { x = r / s; print (x > w ? x : w) }')
             done
+            [ "$beside_path" = 1 ] && beside "$dir" "$n" "$notes"
         done
     done
     echo "best $(best_of "$notes" fwd) $(best_of "$notes" rev) $worst" >>"$notes"
@@ -332,7 +348,7 @@ keep_start() {
 measures() {
     local from=$1 host=$2 iperf_port=$3 echo_port=$4 udp_port=$5 notes=$6 guest=${7:-} before after
     [ -n "$guest" ] && before=$(tcp_of "$guest")
-    keep_start "$from" "$host" "$echo_port" $((seconds * 9 + 40)) "$notes"
+    keep_start "$from" "$host" "$echo_port" $((seconds * (beside_path == 1 ? 15 : 9) + 40)) "$notes"
     bulk "$from" "$host" "$iperf_port" "$notes"
     if [ "$from" = here ]; then
         echo "cps $(probe_here cps "$host" "$echo_port" "$seconds")" >>"$notes"
@@ -637,7 +653,9 @@ for home in "${homes[@]}"; do
             seen=$(probe_here peer "$pub" "$(jq -r .port <<<"$([ $kind = tcp ] && echo "$port_echo" || echo "$port_dgram")")" "$kind" | cut -d' ' -f1)
             echo "callers $kind $seen $want" >>"$notes"
         done
+        beside_path=1
         measures here "$pub" "$pnum" "$(jq -r .port <<<"$port_echo")" "$(jq -r .port <<<"$port_dgram")" "$notes" "$p-a"
+        beside_path=0
         reply_check here "$pub" "$pnum" "$notes" "$p-a"
         want_bytes=$(numfmt --from=iec "$bulk_reply")
         hwant=$(probe_here pattern "$want_bytes" | sha256sum | cut -c1-64)
@@ -704,6 +722,7 @@ for home in "${homes[@]}"; do
                         done; wait)
                         echo "bulk $dir $n bps $(awk -v s="$seconds" '{ t += $1 } END { printf "%.0f", t * 8 / s }' <<<"$total") retrans 0 segments 1 at $began $(date +%s.%N)" >>"$notes"
                     done
+                    beside "$dir" "$n" "$notes"
                 done
             done
             rm -f "$state/zeros"
