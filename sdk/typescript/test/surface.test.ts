@@ -225,7 +225,6 @@ test("nodes and the cluster: one node, joining, excluding, the leader as a strea
   expect((await client.node.drain("worker-3", { wait: false })).membership).toBe("draining");
   expect((await client.node.undrain("worker-3")).membership).toBe("serving");
   for await (const leader of client.cluster.leadership()) expect(leader.name).toBe("control-1");
-  expect(await code(client.plugin.list())).toBe("not-in-api");
 });
 
 test("access: keys need a person", async () => {

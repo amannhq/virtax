@@ -9,7 +9,6 @@ export const prefixes = {
   host: "hst_",
   gateway: "gtw_",
   sshKey: "shk_",
-  plugin: "plg_",
   certificate: "crt_",
   zone: "zon_",
   store: "sto_",

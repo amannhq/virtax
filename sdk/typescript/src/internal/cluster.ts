@@ -4,12 +4,11 @@ import type { Applies, Cluster, Health, Membership, Node, NodeKind, Nodes, Pool,
 import type { ClusterEvent, Events } from "../events.js";
 import type { Access, ApiKey, Person } from "../access.js";
 import type { GuestService, GuestServices, Hook, HostService, HostServices } from "../services.js";
-import type { Plugin, Plugins } from "../plugin.js";
 import { VirtaxError } from "../errors.js";
 import { describing, described, matching, present, ref, time, timestamp, word } from "./convert.js";
 import { inward, outward } from "./ids.js";
 import { jsonOut, phaseOut, secretRefOut, type Machines$ } from "./machines.js";
-import { notInApi, type Wire } from "./wire.js";
+import type { Wire } from "./wire.js";
 
 type W = Record<string, any>;
 
@@ -365,36 +364,3 @@ export class HostServices$ implements HostServices {
     return ((await this.wire.unary("HostService", "List", {}))["host_services"] ?? []).map(hostServiceOut);
   }
 }
-
-export class Plugins$ implements Plugins {
-  install(): Promise<Plugin> {
-    return Promise.reject(notInApi("plugin.install"));
-  }
-
-  get(): Promise<Plugin> {
-    return Promise.reject(notInApi("plugin.get"));
-  }
-
-  list(): Promise<Plugin[]> {
-    return Promise.reject(notInApi("plugin.list"));
-  }
-
-  update = (): Promise<Plugin> => Promise.reject(notInApi("plugin.update"));
-
-  configure(): Promise<Plugin> {
-    return Promise.reject(notInApi("plugin.configure"));
-  }
-
-  enable(): Promise<Plugin> {
-    return Promise.reject(notInApi("plugin.enable"));
-  }
-
-  disable(): Promise<Plugin> {
-    return Promise.reject(notInApi("plugin.disable"));
-  }
-
-  remove(): Promise<void> {
-    return Promise.reject(notInApi("plugin.remove"));
-  }
-}
-
