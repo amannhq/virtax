@@ -37,6 +37,17 @@ choose_module() {
     said=$(cargo test --package virtax-host-module --test memory --no-run --message-format=json </dev/null)
     test=${VIRTAX_TRY_TEST:-$(grep -o '"executable":"[^"]*/memory-[^"]*"' <<<"$said" | cut -d'"' -f4)}
     skips=()
+    # Every name in the list is a test of the module's suite: a name that no
+    # test has would leave its test unchecked in both modes.
+    if [ -z "${VIRTAX_TRY_TEST:-}" ]; then
+        local every name stale=""
+        every=$("$test" --list --ignored | sed -n 's/: test$//p')
+        while read -r name; do
+            case "$name" in '' | '#'*) continue ;; esac
+            grep -qxF "$name" <<<"$every" || stale="$stale $name"
+        done <"$hooked_list"
+        [ -z "$stale" ] || { echo "$hooked_list names tests the suite does not have:$stale" >&2; exit 1; }
+    fi
     if [ -z "${VIRTAX_TRY_MODULE:-}" ]; then
         mode=hooks
         # The path cargo says this build used, never another module in target/.
@@ -52,7 +63,7 @@ choose_module() {
             echo "$module has the module's test hooks: VIRTAX_TRY_MODULE is the module a host gets, which has none" >&2
             exit 1
         fi
-        local name expected=0 listed after
+        local expected=0 listed after
         listed=$("$test" --list --ignored ${VIRTAX_TRY_FILTER:-} | sed -n 's/: test$//p')
         while read -r name; do
             case "$name" in '' | '#'*) continue ;; esac
