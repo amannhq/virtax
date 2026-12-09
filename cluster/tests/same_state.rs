@@ -11,6 +11,8 @@
 //! cluster/tests/same-state/make BASE runs this very test there, in write
 //! mode, and puts what it wrote here.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 #[path = "same_state/canonical.rs"]
 mod canonical;
 #[path = "same_state/generator.rs"]
@@ -18,8 +20,9 @@ mod generator;
 
 use prost::Message;
 use sha2::{Digest, Sha256};
-use virtax_cluster::apply::{Outcome, apply};
+use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto;
+use virtax_cluster::state::State;
 use virtax_machine::proto as model;
 
 const STEPS: usize = 1_500;
@@ -58,46 +61,65 @@ fn kind(change: &proto::Change) -> String {
     }
 }
 
-/// What a run of `changes` at `rules` came to: the first four bytes of the
-/// chain after each change, how many went through, and the last state.
+/// What a run of `changes` at `rules` from `seed`'s start came to: the
+/// first four bytes of the chain after each change, how many went through,
+/// and the last state. One state is kept across the whole run and given
+/// each change as a node gives it; the chain covers, for each change, the
+/// whole outcome (the answer's type and its message, or the refusal's
+/// reason, detail type and detail) and the whole state, each written out the
+/// one way.
 struct Run {
     marks: Vec<u8>,
     done: std::collections::BTreeMap<String, (usize, usize)>,
     last: proto::State,
 }
 
-fn run(shape: &canonical::Shape, rules: u32, changes: &[proto::Change]) -> Run {
-    let mut state = proto::State {
-        rules,
-        ..Default::default()
-    };
+fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change]) -> Run {
+    let mut state = State::from(generator::start(rules, seed));
     let mut chain = [0u8; 32];
     let mut marks = Vec::with_capacity(changes.len() * 4);
     let mut done = std::collections::BTreeMap::new();
     for change in changes {
         let tally: &mut (usize, usize) = done.entry(kind(change)).or_default();
-        let line = match apply(&mut state, change.clone()) {
-            Outcome::Done(_) => {
+        let mut next = Sha256::new();
+        next.update(chain);
+        match apply_to(&mut state, change.clone()) {
+            Outcome::Done(answer) => {
                 tally.0 += 1;
-                String::from("done")
+                next.update(b"done");
+                next.update(answer.type_name.as_bytes());
+                next.update(canonical::canonical_message(
+                    shape,
+                    &answer.type_name,
+                    &answer.bytes,
+                ));
             }
             Outcome::Refused(refusal) => {
                 tally.1 += 1;
-                refusal.detail_type
+                next.update(b"refused");
+                next.update(refusal.reason.as_bytes());
+                next.update(refusal.detail_type.as_bytes());
+                next.update(canonical::canonical_message(
+                    shape,
+                    &refusal.detail_type,
+                    &refusal.detail,
+                ));
             }
-        };
-        let mut next = Sha256::new();
-        next.update(chain);
-        next.update(line.as_bytes());
-        next.update(canonical::canonical(shape, &state));
+        }
+        next.update(canonical::canonical(shape, whole(&state)));
         chain = next.finalize().into();
         marks.extend_from_slice(&chain[..4]);
     }
     Run {
         marks,
         done,
-        last: state,
+        last: whole(&state).clone(),
     }
+}
+
+/// The agreed state a node's state stands for, whole.
+fn whole(state: &State) -> &proto::State {
+    state.agreed()
 }
 
 fn name(seed: u64, rules: u32) -> String {
@@ -106,7 +128,7 @@ fn name(seed: u64, rules: u32) -> String {
 
 #[test]
 fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() {
-    let shape = canonical::Shape::of(&canonical::descriptor());
+    let shape = canonical::Shape::of(&canonical::descriptors());
     let writing = std::env::var_os(WRITE).map(std::path::PathBuf::from);
     let mut differ = Vec::new();
     let mut tally: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
@@ -118,7 +140,7 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
             .map(|(seed, rules)| {
                 scope.spawn(move || {
                     let changes = generator::generated(seed, STEPS);
-                    let ran = run(shape, rules, &changes);
+                    let ran = run(shape, seed, rules, &changes);
                     (seed, rules, changes, ran)
                 })
             })
@@ -187,7 +209,7 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
 
 #[test]
 fn the_canonical_form_is_the_same_however_the_maps_were_filled() {
-    let shape = canonical::Shape::of(&canonical::descriptor());
+    let shape = canonical::Shape::of(&canonical::descriptors());
     let mut one = proto::State::default();
     let mut two = proto::State::default();
     for at in 0..50 {

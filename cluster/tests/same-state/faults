@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Seeds each fault below, one at a time, into a checkout of this tree, runs
+# Seeds each fault listed, one at a time, into a checkout of this tree, runs
 # the same_state test against the fixtures, and says whether it was caught
 # and at which change of which run first. A fault it does not catch is a gap
 # in the harness.
@@ -16,22 +16,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# name | file | what it does | perl substitution
-faults=(
-"retain-one-too-many|cluster/src/apply.rs|a disk's removal drops one more volume|s/state\.volumes\.retain\(\|volume\| volume\.name != change\.disk\);/state.volumes.retain(|volume| volume.name != change.disk); if !state.volumes.is_empty() { state.volumes.remove(0); }/"
-"push-before-last|cluster/src/apply.rs|a new machine lands before the last one|s/state\.machines\.push\(machine\.clone\(\)\);/{ let last = state.machines.len().saturating_sub(1); state.machines.insert(last, machine.clone()); }/"
-"write-to-neighbour|cluster/src/apply.rs|a disk grown writes its neighbour's size|s/state\.disks\[at\]\.size = change\.size;/{ let at = if at + 1 < state.disks.len() { at + 1 } else { at }; state.disks[at].size = change.size; }/"
-"stale-position|cluster/src/apply.rs|a node that leaves takes out the one before it|s/state\.members\.remove\(at\);/state.members.remove(at.saturating_sub(1));/"
-"map-entry-kept|cluster/src/apply.rs|a removed point's worker is not forgotten|s/state\.point_on\.remove\(&point\.id\);/state.point_on.get(\&point.id);/"
-"map-entry-kept-called-off|cluster/src/apply.rs|a machine that reached a phase keeps its called-off move|s/state\.called_off\.remove\(&transition\.machine\);/state.called_off.get(\&transition.machine);/"
-"rules-gated-lower|cluster/src/rules.rs|the fourth rules' ways under the third|s/crate::rules_of\(state\) >= 4/crate::rules_of(state) >= 3/"
-"c1-layer-neighbour|cluster/src/apply/pool.rs|a layer forgotten takes out its neighbour|s/state\.layers\.remove\(at\);/if at + 1 < state.layers.len() { state.layers.remove(at + 1); } else { state.layers.remove(at); }/"
-"c2-taken-kept|cluster/src/apply.rs|a point removed keeps what it was made of|s/state\.taken\.retain\(\|taken\| taken\.point != point\.id\);/state.taken.retain(|_| true);/"
-"c2-regions-too-many|cluster/src/apply.rs|new regions drop other machines' first regions|s/\.retain\(\|region\| region\.machine != regions\.machine\);/.retain(|region| region.machine != regions.machine \&\& region.at != 0);/"
-"c3-machines-reordered|cluster/src/apply.rs|a new machine reverses the list|s/state\.machines\.push\(machine\.clone\(\)\);/state.machines.push(machine.clone()); state.machines.reverse();/"
-"c4-images-reordered|cluster/src/apply/images.rs|an image resolved reverses the images|s/(pub fn resolved\(state: &mut proto::State, resolved: proto::reported::Resolved\) -> Applied \{)/\$1 state.images.reverse();/"
-"c4-making-inverted|cluster/src/apply/images.rs|a disk made keeps its making and drops the others|0,s/state\.making\.retain\(\|making\| making\.disk != disk\);/state.making.retain(|making| making.disk == disk);/"
-)
+# The faults: cluster/tests/same-state/faults.list, and every list a pull
+# request adds in cluster/tests/same-state/faults.d.
+mapfile -t faults < <(cat "$root/cluster/tests/same-state/faults.list" \
+    "$root"/cluster/tests/same-state/faults.d/*.list 2>/dev/null | grep -v '^#' | grep -v '^$')
 
 git -C "$root" worktree add --quiet --detach "$tree" HEAD
 missed=0

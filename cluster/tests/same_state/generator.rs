@@ -74,6 +74,8 @@ struct Log {
     now: i64,
     /// Every disk asked to be made from an image, with the image.
     from_image: Vec<(String, u64)>,
+    /// Every point a capture was asked for, with the worker it was taken on.
+    captured: Vec<(String, String)>,
 }
 
 impl Log {
@@ -291,8 +293,44 @@ impl Log {
             on: String::from(on),
         }));
         self.transition(&format!("m{m}"), model::Phase::Running, on);
-        self.grant(disk_layer(&format!("{disk}-live")), on);
+        let own = self.own_places(i, 0, 1 + self.dice.roll(3));
+        self.grant_these(disk_layer(&format!("{disk}-live")), on, own);
         self.running.push((format!("m{m}"), disk, String::from(on)));
+    }
+
+    /// Places no other disk's are, for the live layer of disk `disk`: the
+    /// `from`th to the `from + count`th, beyond the places drawn at random.
+    fn own_places(&self, disk: u64, from: u64, count: u64) -> Vec<proto::Segment> {
+        (from..from + count)
+            .map(|at| proto::Segment {
+                on: String::from(POOLS[(disk % 2) as usize]),
+                at: ((1 << 12) + disk * 16 + at) << 26,
+                r#use: None,
+            })
+            .collect()
+    }
+
+    /// Grants `layer` to `by` at `places`, stamped.
+    fn grant_these(
+        &mut self,
+        layer: proto::StoredLayerName,
+        by: &str,
+        places: Vec<proto::Segment>,
+    ) {
+        let Some((first, also)) = places.split_first() else {
+            return;
+        };
+        self.stamped(
+            by,
+            Reported::Granted(proto::reported::Granted {
+                granted: Some(first.clone()),
+                to: Some(layer.clone()),
+                by: String::from(by),
+                also: also.to_vec(),
+            }),
+            None,
+        );
+        self.granted.push((String::from(by), layer, places));
     }
 
     /// A grant made before, given back in part, by whom it was granted to.
@@ -327,8 +365,18 @@ impl Log {
         }
         let at = self.dice.roll(self.running.len() as u64) as usize;
         let (machine, disk, from) = self.running[at].clone();
-        let to = String::from(self.worker());
+        let to = WORKERS
+            .iter()
+            .filter(|worker| **worker != from)
+            .nth(self.dice.roll(2) as usize)
+            .map_or_else(String::new, |worker| String::from(*worker));
         if self.dice.chance() {
+            if self.dice.chance() {
+                let other = String::from(to.as_str());
+                let number = disk.trim_start_matches('d').parse::<u64>().unwrap_or(0);
+                let theirs = self.own_places(number, 8, 1 + self.dice.roll(2));
+                self.grant_these(disk_layer(&format!("{disk}-live")), &other, theirs);
+            }
             self.push(C::MoveMachine(proto::MoveMachine {
                 machine: machine.clone(),
                 to: to.clone(),
@@ -390,6 +438,25 @@ impl Log {
                 }),
                 machine: String::new(),
             }));
+            self.captured.push((point.clone(), from.clone()));
+            if self.dice.chance() {
+                let live = disk_layer(&format!("{disk}-live"));
+                let written: Vec<proto::Segment> = self
+                    .granted
+                    .iter()
+                    .filter(|(by, layer, _)| *by == from && *layer == live)
+                    .flat_map(|(_, _, places)| places.iter().cloned())
+                    .collect();
+                let named = proto::Places {
+                    places: written.iter().map(Log::at).collect(),
+                };
+                self.stamped(&from, Reported::Whole(live), Some(named));
+            }
+            if self.dice.chance() {
+                let layer = state_layer(&point);
+                let written = self.grant(layer.clone(), &from);
+                self.told(&from, Reported::Kept(point.clone()), layer, &written);
+            }
             self.push(C::MoveMachine(proto::MoveMachine {
                 machine: machine.clone(),
                 to: to.clone(),
@@ -610,7 +677,7 @@ impl Log {
                 self.push(C::RemoveMachine(proto::RemoveMachine { machine }));
             }
             17 => {
-                let point = self.some_point();
+                let point = self.captured_point();
                 self.push(C::RemovePoint(proto::RemovePoint { point }));
             }
             18 => {
@@ -680,13 +747,37 @@ pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
         made: [0; 10],
         now: 1_765_000_000,
         from_image: Vec::new(),
+        captured: Vec::new(),
     };
-    for worker in WORKERS {
+    for (at, worker) in WORKERS.iter().enumerate() {
         log.join(worker);
         log.push(C::Built(proto::Built {
-            node: String::from(worker),
+            node: String::from(*worker),
             build: String::from("build0"),
             applies: Some(proto::Applies { from: 1, to: 4 }),
+        }));
+        log.push(C::Capacity(proto::Capacity {
+            node: String::from(*worker),
+            cpus: 64,
+            memory_total: 512 << 30,
+            memory_in_use: Some(0),
+            segment: 64 << 20,
+            pool: POOLS
+                .iter()
+                .map(|pool| proto::PoolStretch {
+                    pool: String::from(*pool),
+                    from: (at as u64) << 40,
+                    to: (at as u64 + 1) << 40,
+                })
+                .collect(),
+            volumes: POOLS
+                .iter()
+                .map(|pool| proto::PoolSeen {
+                    pool: String::from(*pool),
+                    size: 4 << 40,
+                })
+                .collect(),
+            ..Default::default()
         }));
     }
     log.push(C::CreateNetwork(proto::CreateNetwork {
@@ -728,7 +819,7 @@ impl Log {
     }
 
     /// A new thing of `kind`, by its number.
-    fn new(&mut self, kind: usize) -> u64 {
+    fn another(&mut self, kind: usize) -> u64 {
         self.made[kind] += 1;
         self.made[kind] - 1
     }
@@ -787,7 +878,10 @@ impl Log {
             15 | 16 => self.zones(),
             17 => self.credentials(),
             18 => self.own_names(),
-            19 => self.addresses(),
+            19 => match self.dice.chance() {
+                true => self.addresses(),
+                false => self.room(),
+            },
             20 | 21 => self.images(),
             22 => self.memory(),
             _ => self.raise(),
@@ -826,14 +920,19 @@ impl Log {
             8 => self.report(Reported::RoomWanted(proto::reported::RoomWanted { node })),
             9 => {
                 let pool = String::from(self.dice.pick(&POOLS));
-                let from = self.dice.roll(64) << 30;
+                let (from, to) = match self.dice.roll(4) {
+                    0 => {
+                        let from = self.dice.roll(64) << 30;
+                        (from, from + (1 << 30))
+                    }
+                    _ => {
+                        let from = self.dice.roll(PLACES) << 26;
+                        (from, from + ((1 + self.dice.roll(3)) << 26))
+                    }
+                };
                 self.report(Reported::RoomGiven(proto::reported::RoomGiven {
                     node,
-                    piece: Some(proto::PoolStretch {
-                        pool,
-                        from,
-                        to: from + (1 << 30),
-                    }),
+                    piece: Some(proto::PoolStretch { pool, from, to }),
                 }));
             }
             6 => self.push(C::NodeHeld(proto::NodeHeld {
@@ -869,7 +968,7 @@ impl Log {
     fn networks(&mut self) {
         match self.dice.roll(4) {
             0 | 1 => {
-                let id = self.new(NETWORKS);
+                let id = self.another(NETWORKS);
                 let described = self.described();
                 self.push(C::CreateNetwork(proto::CreateNetwork {
                     id: format!("n{id}"),
@@ -1039,8 +1138,27 @@ impl Log {
         }
     }
 
+    /// A point a capture was asked for, now and then one never asked for.
+    fn captured_point(&mut self) -> String {
+        match (self.captured.is_empty(), self.dice.roll(4)) {
+            (false, 0..=2) => {
+                let at = self.dice.roll(self.captured.len() as u64) as usize;
+                self.captured[at].0.clone()
+            }
+            _ => self.some_point(),
+        }
+    }
+
     fn points(&mut self) {
-        let point = self.some_point();
+        if !self.captured.is_empty() && self.dice.chance() {
+            let at = self.dice.roll(self.captured.len() as u64) as usize;
+            let (point, on) = self.captured[at].clone();
+            let layer = state_layer(&point);
+            let written = self.grant(layer.clone(), &on);
+            self.told(&on, Reported::Kept(point), layer, &written);
+            return;
+        }
+        let point = self.captured_point();
         let described = self.described();
         self.push(C::UpdatePoint(proto::UpdatePoint { point, described }));
     }
@@ -1066,7 +1184,7 @@ impl Log {
     fn stores(&mut self) {
         match self.dice.roll(6) {
             0 => {
-                let id = self.new(STORES);
+                let id = self.another(STORES);
                 let described = self.described();
                 self.push(C::CreateStore(proto::CreateStore {
                     id: format!("s{id}"),
@@ -1110,7 +1228,7 @@ impl Log {
         let person = format!("person{}", self.some(PEOPLE));
         match self.dice.roll(4) {
             0 | 1 => {
-                let id = self.new(KEYS);
+                let id = self.another(KEYS);
                 let described = self.described();
                 self.push(C::CreateKey(proto::CreateKey {
                     id: format!("k{id}"),
@@ -1161,7 +1279,7 @@ impl Log {
     fn people(&mut self) {
         match self.dice.roll(8) {
             0 => {
-                self.new(PEOPLE);
+                self.another(PEOPLE);
                 let session = self.session();
                 self.push(C::StartSession(session));
             }
@@ -1224,7 +1342,7 @@ impl Log {
     fn ports(&mut self) {
         match self.dice.roll(3) {
             0 | 1 => {
-                let id = self.new(PORTS);
+                let id = self.another(PORTS);
                 let machine = self.some_machine();
                 let described = self.described();
                 self.push(C::AllocatePort(proto::AllocatePort {
@@ -1252,7 +1370,7 @@ impl Log {
     fn gateways(&mut self) {
         match self.dice.roll(3) {
             0 | 1 => {
-                let id = self.new(GATEWAYS);
+                let id = self.another(GATEWAYS);
                 let machine = self.some_machine();
                 let described = self.described();
                 self.push(C::CreateGateway(proto::CreateGateway {
@@ -1282,7 +1400,7 @@ impl Log {
     fn hosts(&mut self) {
         match self.dice.roll(3) {
             0 | 1 => {
-                let id = self.new(HOSTS);
+                let id = self.another(HOSTS);
                 let machine = self.some_machine();
                 let zone = self.some(ZONES);
                 let described = self.described();
@@ -1322,7 +1440,7 @@ impl Log {
     fn zones(&mut self) {
         match self.dice.roll(5) {
             0 => {
-                let id = self.new(ZONES);
+                let id = self.another(ZONES);
                 let described = self.described();
                 self.push(C::CreateZone(proto::CreateZone {
                     id: format!("zone{id}"),
@@ -1362,7 +1480,7 @@ impl Log {
     fn credentials(&mut self) {
         match self.dice.roll(3) {
             0 | 1 => {
-                let id = self.new(CREDENTIALS);
+                let id = self.another(CREDENTIALS);
                 self.push(C::CreateCredential(proto::CreateCredential {
                     credential: Some(model::RegistryCredential {
                         id: format!("cred{id}"),
@@ -1429,7 +1547,7 @@ impl Log {
                 self.disks += 1;
                 let image = self.some(IMAGES);
                 if image == self.made[IMAGES] {
-                    self.new(IMAGES);
+                    self.another(IMAGES);
                 }
                 let described = self.described();
                 self.from_image.push((format!("d{i}"), image));
@@ -1465,6 +1583,27 @@ impl Log {
                 }));
             }
         }
+    }
+
+    /// A worker gives back room, now and then where places are listed.
+    fn room(&mut self) {
+        let at = self.dice.roll(WORKERS.len() as u64);
+        let node = String::from(WORKERS[at as usize]);
+        let pool = String::from(self.dice.pick(&POOLS));
+        let (from, to) = match self.dice.roll(3) {
+            0 => {
+                let from = (at << 40) + (self.dice.roll(64) << 30);
+                (from, from + (1 << 30))
+            }
+            _ => {
+                let from = self.dice.roll(PLACES) << 26;
+                (from, from + ((1 + self.dice.roll(3)) << 26))
+            }
+        };
+        self.report(Reported::RoomGiven(proto::reported::RoomGiven {
+            node,
+            piece: Some(proto::PoolStretch { pool, from, to }),
+        }));
     }
 
     fn allocation(&self) -> proto::Allocation {
@@ -1524,5 +1663,60 @@ impl Log {
         self.push(C::RaiseRules(proto::RaiseRules {
             to: 2 + self.dice.roll(3) as u32,
         }));
+    }
+}
+
+/// The state a run of `seed` begins from, at `rules`: an empty one for
+/// seeds 1 to 4 (and every seed below 10 but those), and for seeds 5 to 8 a
+/// state as builds before the cluster held each place once may have left:
+/// places listed twice (some with the same holder and use, some free),
+/// places held by a worker that is no member, and for seeds 7 and 8 a place
+/// off the grid of every worker's segments and one beyond a pebibyte.
+pub fn start(rules: u32, seed: u64) -> proto::State {
+    if !(5..=8).contains(&seed) && seed < 10 {
+        return proto::State {
+            rules,
+            ..Default::default()
+        };
+    }
+    let place = |on: &str, at: u64, r#use: proto::segment::Use| proto::Segment {
+        on: String::from(on),
+        at,
+        r#use: Some(r#use),
+    };
+    let free = || proto::segment::Use::Free(proto::segment::Free {});
+    let held = |by: &str, layer: &str| {
+        proto::segment::Use::Held(proto::segment::Held {
+            by: String::from(by),
+            layer: Some(disk_layer(layer)),
+            incarnation: 1,
+            sequence: 0,
+        })
+    };
+    let sealed = |layer: &str| {
+        proto::segment::Use::Sealed(proto::segment::Sealed {
+            layer: Some(disk_layer(layer)),
+        })
+    };
+    let mut segments = vec![
+        place("storage-1", 3 << 26, free()),
+        place("storage-1", 3 << 26, held("w1", "d0-live")),
+        place("storage-2", 5 << 26, sealed("d0-base")),
+        place("storage-2", 5 << 26, free()),
+        place("storage-1", 7 << 26, held("w2", "d1-live")),
+        place("storage-1", 7 << 26, held("w2", "d1-live")),
+        place("storage-2", 9 << 26, free()),
+        place("storage-2", 9 << 26, free()),
+        place("storage-1", 11 << 26, held("w9", "d2-live")),
+        place("storage-2", 12 << 26, held("w9", "stray0")),
+    ];
+    if matches!(seed, 7 | 8) || (seed >= 10 && seed % 2 == 1) {
+        segments.push(place("storage-1", (13 << 26) + 4096, held("w3", "d1-live")));
+        segments.push(place("storage-2", (1 << 50) + (2 << 26), sealed("d2-base")));
+    }
+    proto::State {
+        rules,
+        segments,
+        ..Default::default()
     }
 }

@@ -4,11 +4,10 @@
 //! own encoding cannot say that, since a map encodes in no set order.
 
 use prost::Message;
-use prost_reflect::{DescriptorPool, MessageDescriptor};
+use prost_reflect::DescriptorPool;
 
-/// The descriptor of the cluster's state, read from the protocol's own
-/// files.
-pub fn descriptor() -> MessageDescriptor {
+/// Every message the cluster's protocol has, read from its own files.
+pub fn descriptors() -> DescriptorPool {
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let files = protox::compile(
         [
@@ -25,10 +24,7 @@ pub fn descriptor() -> MessageDescriptor {
         [here.join("proto"), here.join("../machine/proto")],
     )
     .expect("the protocol compiles");
-    DescriptorPool::from_file_descriptor_set(files)
-        .expect("the protocol's descriptors")
-        .get_message_by_name("virtax.cluster.State")
-        .expect("the state's descriptor")
+    DescriptorPool::from_file_descriptor_set(files).expect("the protocol's descriptors")
 }
 
 /// What a field of a message is, for writing the message out: a map, whose
@@ -45,29 +41,21 @@ enum Field {
 pub struct Shape(std::collections::HashMap<String, std::collections::HashMap<u32, Field>>);
 
 impl Shape {
-    pub fn of(state: &MessageDescriptor) -> Self {
+    /// The fields of every message in `pool`.
+    pub fn of(pool: &DescriptorPool) -> Self {
         let mut shape = std::collections::HashMap::new();
-        let mut waiting = vec![state.clone()];
-        while let Some(message) = waiting.pop() {
-            if shape.contains_key(message.full_name()) {
-                continue;
-            }
+        for message in pool.all_messages() {
             let mut fields = std::collections::HashMap::new();
             for field in message.fields() {
                 let kind = match field.kind() {
                     prost_reflect::Kind::Message(inner) if field.is_map() => {
                         let value = inner.map_entry_value_field();
-                        let value = match value.kind() {
-                            prost_reflect::Kind::Message(of) => {
-                                waiting.push(of.clone());
-                                Some(of.full_name().to_owned())
-                            }
+                        Field::Map(match value.kind() {
+                            prost_reflect::Kind::Message(of) => Some(of.full_name().to_owned()),
                             _ => None,
-                        };
-                        Field::Map(value)
+                        })
                     }
                     prost_reflect::Kind::Message(inner) => {
-                        waiting.push(inner.clone());
                         Field::Message(inner.full_name().to_owned())
                     }
                     _ => Field::Other,
@@ -78,6 +66,17 @@ impl Shape {
         }
         Self(shape)
     }
+}
+
+/// The message named `name`, encoded as `bytes`, written out the one way;
+/// bytes of a message the protocol does not have, as they are.
+pub fn canonical_message(shape: &Shape, name: &str, bytes: &[u8]) -> Vec<u8> {
+    if !shape.0.contains_key(name) {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::new();
+    written(shape, name, bytes, &mut out);
+    out
 }
 
 /// `state` written out in the one fixed way: its own encoding, in which only

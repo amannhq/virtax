@@ -1,0 +1,19 @@
+# The harness's own seeded faults, one a line: name|file|what it does|perl substitution
+# (a substitution that begins with 0, is applied once). A pull request adds its own
+# beside these as cluster/tests/same-state/faults.d/<name>.list, in the same form.
+retain-one-too-many|cluster/src/apply.rs|a disk's removal drops one more volume|s/state\.volumes\.retain\(\|volume\| volume\.name != change\.disk\);/state.volumes.retain(|volume| volume.name != change.disk); if !state.volumes.is_empty() { state.volumes.remove(0); }/
+push-before-last|cluster/src/apply.rs|a new machine lands before the last one|s/state\.machines\.push\(machine\.clone\(\)\);/{ let last = state.machines.len().saturating_sub(1); state.machines.insert(last, machine.clone()); }/
+write-to-neighbour|cluster/src/apply.rs|a disk grown writes its neighbour's size|s/state\.disks\[at\]\.size = change\.size;/{ let at = if at + 1 < state.disks.len() { at + 1 } else { at }; state.disks[at].size = change.size; }/
+stale-position|cluster/src/apply.rs|a node that leaves takes out the one before it|s/state\.members\.remove\(at\);/state.members.remove(at.saturating_sub(1));/
+map-entry-kept|cluster/src/apply/pool.rs|the worker of a point that is ready or gone is not forgotten|s/\.retain\(\|point, _\| unready\.contains\(point\.as_str\(\)\)\);/.retain(|_, _| true);/
+map-entry-kept-called-off|cluster/src/apply.rs|a machine that reached a phase keeps its called-off move|s/state\.called_off\.remove\(&transition\.machine\);/state.called_off.get(\&transition.machine);/
+rules-gated-lower|cluster/src/rules.rs|the fourth rules' ways under the third|s/crate::rules_of\(state\) >= 4/crate::rules_of(state) >= 3/
+free-layer-leaves-sealed|cluster/src/apply/pool/segments.rs|freeing a layer leaves its sealed places|s/Some\(Use::Sealed\(sealed\)\) => sealed\.layer\.as_ref\(\) == Some\(layer\),/Some(Use::Sealed(_)) => false,/
+used-in-counts-free|cluster/src/apply/pool/segments.rs|the places used in a stretch count free ones too|s/&& matches!\(segment\.r#use, Some\(Use::Held\(_\) \| Use::Sealed\(_\)\)\)/\&\& true/
+held-by-any-holder|cluster/src/apply/pool/segments.rs|the places a node holds for a layer are any node's|s/\.filter\(move \|\(_, held\)\| held\.by == by\)/.filter(move |(_, _held)| !by.is_empty())/
+c1-layer-neighbour|cluster/src/apply/pool.rs|a layer forgotten takes out its neighbour|s/state\.layers\.remove\(at\);/if at + 1 < state.layers.len() { state.layers.remove(at + 1); } else { state.layers.remove(at); }/
+c2-taken-kept|cluster/src/apply.rs|a point removed keeps what it was made of|s/state\.taken\.retain\(\|taken\| taken\.point != point\.id\);/state.taken.retain(|_| true);/
+c2-regions-too-many|cluster/src/apply.rs|new regions drop other machines' first regions|s/\.retain\(\|region\| region\.machine != regions\.machine\);/.retain(|region| region.machine != regions.machine \&\& region.at != 0);/
+c3-machines-reordered|cluster/src/apply.rs|a new machine reverses the list|s/state\.machines\.push\(machine\.clone\(\)\);/state.machines.push(machine.clone()); state.machines.reverse();/
+c4-images-reordered|cluster/src/apply/images.rs|an image resolved reverses the images|s/(pub fn resolved\(state: &mut proto::State, resolved: proto::reported::Resolved\) -> Applied \{)/$1 state.images.reverse();/
+c4-making-inverted|cluster/src/apply/images.rs|a disk made keeps its making and drops the others|0,s/state\.making\.retain\(\|making\| making\.disk != disk\);/state.making.retain(|making| making.disk == disk);/

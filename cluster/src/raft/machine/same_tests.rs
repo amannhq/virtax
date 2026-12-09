@@ -57,20 +57,43 @@ fn digest(shape: &canonical::Shape, state: &proto::State) -> [u8; 32] {
 /// before, made into a node's state and given the change.
 fn oracle(
     shape: &canonical::Shape,
+    seed: u64,
     rules: u32,
     changes: &[proto::Change],
-) -> Vec<([u8; 32], proto::State)> {
-    let mut state = proto::State {
-        rules,
-        ..Default::default()
-    };
+) -> Vec<([u8; 32], proto::State, [u8; 32])> {
+    let mut state = generator::start(rules, seed);
     changes
         .iter()
         .map(|change| {
-            apply::apply(&mut state, change.clone());
-            (digest(shape, &state), state.clone())
+            let outcome = apply::apply(&mut state, change.clone());
+            (digest(shape, &state), state.clone(), told(shape, &outcome))
         })
         .collect()
+}
+
+/// The whole of what applying a change came to, written out the one way.
+fn told(shape: &canonical::Shape, outcome: &apply::Outcome) -> [u8; 32] {
+    let mut said = Sha256::new();
+    match outcome {
+        apply::Outcome::Done(answer) => {
+            said.update(answer.type_name.as_bytes());
+            said.update(canonical::canonical_message(
+                shape,
+                &answer.type_name,
+                &answer.bytes,
+            ));
+        }
+        apply::Outcome::Refused(refusal) => {
+            said.update(refusal.reason.as_bytes());
+            said.update(refusal.detail_type.as_bytes());
+            said.update(canonical::canonical_message(
+                shape,
+                &refusal.detail_type,
+                &refusal.detail,
+            ));
+        }
+    }
+    said.finalize().into()
 }
 
 /// The view `state` gives with `own` laid over it, built afresh.
@@ -93,16 +116,13 @@ async fn open(directory: &std::path::Path) -> (Log, Machine) {
 /// One generated log at `rules`, through every way a node holds the state.
 async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<String> {
     let changes = generator::generated(seed, STEPS);
-    let afresh = oracle(shape, rules, &changes);
+    let afresh = oracle(shape, seed, rules, &changes);
     let mut differ = Vec::new();
 
-    let mut held = crate::state::State::from(proto::State {
-        rules,
-        ..Default::default()
-    });
+    let mut held = crate::state::State::from(generator::start(rules, seed));
     for (at, change) in changes.iter().enumerate() {
-        apply::apply_to(&mut held, change.clone());
-        if digest(shape, held.agreed()) != afresh[at].0 {
+        let outcome = apply::apply_to(&mut held, change.clone());
+        if digest(shape, held.agreed()) != afresh[at].0 || told(shape, &outcome) != afresh[at].2 {
             differ.push(format!(
                 "seed {seed}, rules {rules}: one state kept across the log differs at change {at}"
             ));
@@ -112,10 +132,7 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
 
     let directory = tempfile::tempdir().expect("a directory");
     let (mut log, mut machine) = open(directory.path()).await;
-    machine.kept.state = crate::state::State::from(proto::State {
-        rules,
-        ..Default::default()
-    });
+    machine.kept.state = crate::state::State::from(generator::start(rules, seed));
     machine.publish();
     machine.keep().expect("kept");
     let dice = std::cell::Cell::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -132,10 +149,7 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
         let last = (next + 1 + roll(8) as usize).min(changes.len());
         let batch = &changes[next..last];
         let agreed_before = match next {
-            0 => proto::State {
-                rules,
-                ..Default::default()
-            },
+            0 => generator::start(rules, seed),
             _ => afresh[next - 1].1.clone(),
         };
         let repository = crate::repository::Repository::new(Some(machine.shared()), OWN);
@@ -204,7 +218,7 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
 
 #[test]
 fn a_node_holds_exactly_the_state_built_afresh_after_every_change_of_long_generated_logs() {
-    let shape = canonical::Shape::of(&canonical::descriptor());
+    let shape = canonical::Shape::of(&canonical::descriptors());
     let differ: Vec<String> = std::thread::scope(|scope| {
         let shape = &shape;
         let started: Vec<_> = SEEDS
