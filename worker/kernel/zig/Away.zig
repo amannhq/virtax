@@ -261,7 +261,8 @@ fn undone(slot: u64) void {
 /// dropped and its slots are used. Failed: each kept page goes back into
 /// its layer in place of its slot, while it is still kept (so that a slot
 /// read meanwhile is copied from it, never from the file), and the slots are
-/// free again: nothing is lost, the module says so, and eviction rests.
+/// free again: nothing is lost, the module says so, and eviction rests. A
+/// slot whose layer is being emptied is given back by the emptying alone.
 fn finish() void {
     const target = file orelse return;
     if (draining_len == 0) return;
@@ -275,17 +276,28 @@ fn finish() void {
     if (failure != 0) {
         var restored: u64 = 0;
         for (draining[0..draining_len]) |entry| {
+            var emptied = false;
             if (entry.store) |store| {
                 if (kernel.away.keptGet(entry.slot)) |page| {
-                    if (kernel.store.restore(store, entry.index, entry.slot, page)) {
-                        restored += 1;
-                    } else {
-                        kernel.page.put(page);
+                    switch (kernel.store.restore(store, entry.index, entry.slot, page)) {
+                        .restored => restored += 1,
+                        .moved => kernel.page.put(page),
+                        .emptied => {
+                            kernel.page.put(page);
+                            emptied = true;
+                        },
                     }
                 }
             }
             if (kernel.away.keptTake(entry.slot)) |page| kernel.page.put(page);
-            undone(entry.slot);
+            // A store being emptied still names the slot until its walk
+            // reaches it, and the walk gives it back then: the slot is left
+            // to it, as a slot written back is.
+            if (emptied) {
+                _ = drained(entry.slot);
+            } else {
+                undone(entry.slot);
+            }
         }
         kernel.away.reportFailed(failure, draining_len, restored);
         failed_at = kernel.away.now();

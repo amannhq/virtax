@@ -211,11 +211,12 @@ bool virtax_store_put_away(struct xarray *store, u64 index, struct page *page, u
 
 /*
  * Puts a kept page back in its slot's place, its batch's write-back having
- * failed, taking the caller's reference; false when the entry is no longer
- * that slot (brought back or taken meanwhile), and the reference stays the
- * caller's.
+ * failed, taking the caller's reference. Refused, the reference stays the
+ * caller's, and the answer says who gives the slot back: whoever changed the
+ * entry (brought back or taken meanwhile), or, in a store being emptied,
+ * its walk, which may not have reached the entry yet.
  */
-bool virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page *page)
+int virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page *page)
 {
 	struct virtax_store *whole = virtax_store_of(store);
 	void *old = NULL;
@@ -226,14 +227,17 @@ bool virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page
 	 * no memory.
 	 */
 	spin_lock(&whole->emptying);
-	if (!whole->empty)
-		old = xa_cmpxchg(store, index, xa_mk_value(slot + 1), page, GFP_NOWAIT);
+	if (whole->empty) {
+		spin_unlock(&whole->emptying);
+		return VIRTAX_RESTORE_EMPTIED;
+	}
+	old = xa_cmpxchg(store, index, xa_mk_value(slot + 1), page, GFP_NOWAIT);
 	spin_unlock(&whole->emptying);
 	if (old != xa_mk_value(slot + 1))
-		return false;
+		return VIRTAX_RESTORE_MOVED;
 	virtax_holds(store, 1);
 	virtax_away_counted(store, -1);
-	return true;
+	return VIRTAX_RESTORED;
 }
 
 struct page *virtax_store_bring(struct xarray *store, u64 index, u64 slot, struct page *page, bool *brought)
