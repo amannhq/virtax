@@ -73,6 +73,8 @@ pub const store = struct {
     extern fn virtax_store_get(of: *Store, index: u64) ?*Page;
     extern fn virtax_store_absent(of: *Store, index: u64) bool;
     extern fn virtax_store_offer(of: *Store, index: u64, offered: *Page, failed: *c_int) ?*Page;
+    extern fn virtax_store_lay(of: *Store, first: u64, count: u64, pages: [*]*Page, fresh: [*]bool, offset: u64, bytes: u64, laid: *u64) c_int;
+    pub const lay = virtax_store_lay;
     extern fn virtax_store_mark_absent(of: *Store, index: u64) void;
     extern fn virtax_store_take(of: *Store, index: u64) ?*Page;
     extern fn virtax_store_next(of: *Store, index: *u64) bool;

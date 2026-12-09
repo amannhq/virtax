@@ -172,43 +172,90 @@ static ssize_t virtax_storage_read(struct file *file, char __user *to, size_t co
 	return done ? done : failed;
 }
 
+/*
+ * The most pages one write lays into its layer at once: a write of the pool's
+ * pieces (1 MiB) is one pass.
+ */
+#define VIRTAX_LAID_AT_ONCE 256
+
+struct virtax_laying {
+	struct page *pages[VIRTAX_LAID_AT_ONCE];
+	bool fresh[VIRTAX_LAID_AT_ONCE];
+};
+
+/*
+ * Copies the caller's bytes into pages outside any lock of the layer, a run
+ * at a time, then lays the run's new pages into the layer in one pass (each
+ * page laid once, every other freed), instead of laying page after page.
+ */
 static ssize_t virtax_storage_write(struct file *file, const char __user *from, size_t count, loff_t *position)
 {
 	struct virtax_handle *handle = READ_ONCE(file->private_data);
+	struct virtax_laying *run;
 	size_t done = 0;
 	ssize_t failed = 0;
 
 	if (!handle || !handle->incoming || *position < 0)
 		return -EINVAL;
+	run = kmalloc(sizeof(*run), GFP_KERNEL);
+	if (!run)
+		return -ENOMEM;
 	down_read(&handle->finishing);
 	if (handle->finished) {
 		up_read(&handle->finishing);
+		kfree(run);
 		return -EPERM;
 	}
 	while (done < count) {
 		u64 at = *position + done;
-		size_t offset = at & (PAGE_SIZE - 1);
-		size_t length = min_t(size_t, PAGE_SIZE - offset, count - done);
-		struct page *page;
-		void *address;
-		unsigned long left;
-		int filled = virtax_storage_fill(handle->layer, at >> PAGE_SHIFT, &page);
+		u64 offset = at & (PAGE_SIZE - 1);
+		u64 wanted = min_t(u64, VIRTAX_LAID_AT_ONCE, DIV_ROUND_UP(offset + count - done, PAGE_SIZE));
+		u64 ready = 0;
+		u64 copied = 0;
+		u64 bytes;
+		u64 laid = 0;
+		u64 page;
+		int answer = virtax_storage_ready(handle->layer, at >> PAGE_SHIFT, wanted, run->pages, run->fresh,
+						  &ready);
 
-		if (filled) {
-			failed = filled == -ENOSPC ? -EFBIG : filled;
+		if (answer) {
+			failed = answer == -ENOSPC ? -EFBIG : answer;
 			break;
 		}
-		address = kmap_local_page(page);
-		left = copy_from_user(address + offset, from + done, length);
-		kunmap_local(address);
-		if (left) {
-			failed = -EFAULT;
-			break;
+		bytes = min_t(u64, count - done, ready * PAGE_SIZE - offset);
+		while (copied < bytes) {
+			u64 within = (offset + copied) & (PAGE_SIZE - 1);
+			u64 length = min_t(u64, PAGE_SIZE - within, bytes - copied);
+			void *address = kmap_local_page(run->pages[(offset + copied) >> PAGE_SHIFT]);
+			unsigned long left = copy_from_user(address + within, from + done + copied, length);
+
+			kunmap_local(address);
+			if (left) {
+				failed = -EFAULT;
+				break;
+			}
+			copied += length;
 		}
-		done += length;
+		/* Only pages whose bytes are all copied are laid. */
+		if (copied < bytes)
+			bytes = ((offset + copied) & PAGE_MASK) > offset ? ((offset + copied) & PAGE_MASK) - offset : 0;
+		answer = virtax_storage_lay(handle->layer, at >> PAGE_SHIFT, bytes ? DIV_ROUND_UP(offset + bytes, PAGE_SIZE) : 0,
+					    run->pages, run->fresh, offset, bytes, &laid);
+		for (page = 0; page < ready; page++) {
+			if (run->fresh[page])
+				put_page(run->pages[page]);
+		}
+		if (answer) {
+			failed = answer;
+			bytes = laid * PAGE_SIZE > offset ? min_t(u64, bytes, laid * PAGE_SIZE - offset) : 0;
+		}
+		done += bytes;
+		if (failed)
+			break;
 		cond_resched();
 	}
 	up_read(&handle->finishing);
+	kfree(run);
 	*position += done;
 	return done ? done : failed;
 }

@@ -91,16 +91,45 @@ export fn virtax_storage_pages(layer: *Layer, first: u64, count: u64, bounces: [
     }
 }
 
-export fn virtax_storage_fill(layer: *Layer, index: u64, page: *?*kernel.Page) callconv(.c) c_int {
-    if (index >= layer.pages) return -E.NOSPC;
-    if (kernel.store.get(layer.store, index)) |found| {
-        page.* = found;
-        return 0;
+/// The pages `first` on of a layer being handed in, at most `count` and
+/// none past its end (`ready` says how many), for a write to copy its bytes
+/// into: the page the layer has there already (`fresh[i]` false), or a new
+/// page of zeros not yet in the layer (`fresh[i]` true), with room made for
+/// all the new ones at once. Nothing is laid into the layer yet.
+export fn virtax_storage_ready(layer: *Layer, first: u64, count: u64, pages: [*]*kernel.Page, fresh: [*]bool, ready: *u64) callconv(.c) c_int {
+    if (first >= layer.pages) return -E.NOSPC;
+    const many = @min(count, layer.pages - first);
+    var need: u64 = 0;
+    for (0..many) |at| {
+        if (kernel.store.get(layer.store, first + at)) |found| {
+            pages[at] = found;
+            fresh[at] = false;
+        } else {
+            fresh[at] = true;
+            need += 1;
+        }
     }
-    if (Away.limited() and !Away.roomWithin(1, Away.room_bound_ms)) return -E.NOSPC;
-    const fresh = kernel.page.new() orelse return -E.NOMEM;
-    page.* = (layer.keep(index, fresh) catch return -E.NOMEM) orelse return -E.NOMEM;
+    if (need != 0 and Away.limited() and !Away.roomWithin(need, Away.room_bound_ms)) return -E.NOSPC;
+    for (0..many) |at| {
+        if (!fresh[at]) continue;
+        pages[at] = kernel.page.new() orelse {
+            for (0..at) |made| {
+                if (fresh[made]) kernel.page.put(pages[made]);
+            }
+            return -E.NOMEM;
+        };
+    }
+    ready.* = many;
     return 0;
+}
+
+/// Lays the new pages of a write, its bytes copied in, into the layer in
+/// one pass (`kernel.store.lay`): those laid become the layer's and are
+/// marked touched; the rest stay the caller's to free.
+export fn virtax_storage_lay(layer: *Layer, first: u64, count: u64, pages: [*]*kernel.Page, fresh: [*]bool, offset: u64, bytes: u64, laid: *u64) callconv(.c) c_int {
+    const answer = kernel.store.lay(layer.store, first, count, pages, fresh, offset, bytes, laid);
+    for (0..laid.*) |at| layer.touch(first + at);
+    return answer;
 }
 
 export fn virtax_storage_finish(layer: *Layer) callconv(.c) void {
