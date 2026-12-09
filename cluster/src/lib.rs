@@ -76,6 +76,15 @@ const STOPPING: std::time::Duration = std::time::Duration::from_secs(5);
 /// does not lead or watches nothing.
 pub type RaiseDue = Arc<std::sync::Mutex<Option<(u32, std::time::SystemTime)>>>;
 
+/// How this control node, when it leads, answers when the raise is due, as
+/// the control program gives it: so that another control node's question
+/// starts its watch as a caller's does. Unset, the stored [`RaiseDue`] is
+/// answered.
+pub type RaiseAnswer = Arc<std::sync::OnceLock<RaiseAnswering>>;
+
+/// See [`RaiseAnswer`].
+pub type RaiseAnswering = Box<dyn Fn() -> Option<(u32, std::time::SystemTime)> + Send + Sync>;
+
 pub struct Cluster {
     node: Node,
     common: Common,
@@ -92,6 +101,7 @@ pub struct Cluster {
     /// caller of [`Cluster::leading`]; none on a node that keeps no copy.
     leader: Option<tokio::sync::watch::Receiver<Option<u64>>>,
     raise_due: RaiseDue,
+    raise_answer: RaiseAnswer,
     _raft_metrics: Option<raft::metrics::MetricsGuard>,
 }
 
@@ -170,6 +180,7 @@ impl Cluster {
             heard,
             leader: None,
             raise_due: RaiseDue::default(),
+            raise_answer: RaiseAnswer::default(),
             _raft_metrics: None,
         })
     }
@@ -219,6 +230,7 @@ impl Cluster {
             heard,
             leader: Some(leader),
             raise_due: RaiseDue::default(),
+            raise_answer: RaiseAnswer::default(),
             _raft_metrics: Some(raft_metrics),
         })
     }
@@ -234,6 +246,12 @@ impl Cluster {
             .raise_due
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = due;
+    }
+
+    /// Has this control node, when it leads, answer another control node's
+    /// question when the raise is due with `answering`; given once.
+    pub fn answer_raise_due_with(&self, answering: RaiseAnswering) {
+        let _ = self.raise_answer.set(answering);
     }
 
     /// When the leader raises the rules, asked of the leader: (to, due) as it
