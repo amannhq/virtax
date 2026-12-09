@@ -3,6 +3,8 @@
 //! state at rules 2 and to the same state at rules 3 ends in the same state,
 //! but for the rules it names, after every change.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use super::*;
 
 struct Dice(u64);

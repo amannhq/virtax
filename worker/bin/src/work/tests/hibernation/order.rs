@@ -1,6 +1,8 @@
 //! The order a hibernation's reports are agreed in, and what a hibernation
 //! called off after its save leaves.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use super::*;
 
 /// What the cluster agrees during one hibernation of `machine`, in the order

@@ -1,6 +1,8 @@
 //! A place of the pool is given to the storage server only once the cluster
 //! holds it for its layer, and never taken back once it does.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use super::*;
 
 fn held_for(agreed: &cluster::State, on: &str, at: u64, layer: &str) -> bool {

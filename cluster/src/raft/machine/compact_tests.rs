@@ -205,7 +205,7 @@ async fn the_replay_from_a_base_before_the_raise_ends_where_the_node_did() {
         .expect("replayed");
     assert_eq!((base, at), (Some(5), 10));
     assert!(
-        state == reference(&all),
+        reference(&all) == state,
         "replayed over text and compact entries alike"
     );
 }

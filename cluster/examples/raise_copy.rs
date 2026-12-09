@@ -5,6 +5,11 @@
 //!
 //! cargo run --release -p virtax-cluster --example raise_copy -- COPY_OF_STATE_SQLITE [TO]
 
+#![allow(
+    deprecated,
+    reason = "a tool that compares two agreed states read from files, field by field"
+)]
+
 use prost::Message;
 use virtax_cluster::apply::{Outcome, apply};
 use virtax_cluster::proto::{Change, RaiseRules, State, change};

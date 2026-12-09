@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 
 /// The collection as it was before it was made cheap, with the images'
@@ -138,8 +139,13 @@ mod old_images {
             let image = &state.images[at];
             let named = chains.iter().any(|(_, layer)| *layer == image.layer);
             let idle_reset = !named && (image.made || !image.maker.is_empty());
-            let segments =
-                crate::apply::pool::has_segments(state, &crate::apply::disk_layer(&image.layer));
+            let segments = {
+                let layer = crate::apply::disk_layer(&image.layer);
+                state
+                    .segments
+                    .iter()
+                    .any(|segment| crate::apply::pool::layer_of(segment) == Some(&layer))
+            };
             let stuck = named
                 && !image.made
                 && old_name(&image.layer)
@@ -304,13 +310,20 @@ impl OldReferenced {
 fn settled_before(state: &mut proto::State) {
     crate::apply::public::settle_hosts(state);
     old_copies::settle_copies(state);
-    crate::apply::settle_unplaced(state);
-    crate::apply::fail_points(state);
+    on_state(state, crate::apply::settle_unplaced);
+    on_state(state, crate::apply::fail_points);
     crate::apply::stop_unstartable(state);
     crate::apply::forget_asked_on(state);
     crate::apply::forget_called_off(state);
     crate::apply::forget_disks_waiting(state);
     before(state);
+}
+
+/// Runs a pass that takes the node's [`State`] on a bare agreed state.
+fn on_state(state: &mut proto::State, pass: impl FnOnce(&mut State)) {
+    let mut held = State::from(std::mem::take(state));
+    pass(&mut held);
+    *state = held.into_proto();
 }
 
 struct Dice(u64);
@@ -502,9 +515,9 @@ fn the_cheap_collection_leaves_every_state_as_the_old_one_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         before(&mut old);
-        let mut new = start.clone();
+        let mut new = State::from(start.clone());
         collect(&mut new);
-        assert!(old == new, "{start:?}\nold {old:?}\nnew {new:?}");
+        assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
     }
     assert!(changed > 1_000, "only {changed} states were changed at all");
@@ -521,9 +534,9 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         settled_before(&mut old);
-        let mut new = start.clone();
+        let mut new = State::from(start.clone());
         crate::apply::settle(&mut new);
-        assert!(old == new, "{start:?}\nold {old:?}\nnew {new:?}");
+        assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
         copies += usize::from(old.disks != start.disks);
         images += usize::from(old.images != start.images || old.volumes != start.volumes);
@@ -541,8 +554,9 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
 /// Whether a collection changed the state, as it says, and the state it
 /// was given and left.
 fn said_and_did(start: &proto::State) -> (bool, proto::State) {
-    let mut state = start.clone();
+    let mut state = State::from(start.clone());
     let said = collect(&mut state);
+    let state = state.into_proto();
     let differs = state != *start;
     assert_eq!(
         said == Collected::Something,

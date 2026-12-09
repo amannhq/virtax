@@ -11,7 +11,7 @@ use virtax_program::telemetry::metrics::{cluster as cluster_names, raft as metri
 
 use super::{Raft, id};
 use crate::apply::{Block, memory_given, pool_of};
-use crate::proto::{Health, Membership, Placement, RangeUse, certificate, learner, segment};
+use crate::proto::{Health, Membership, Placement, RangeUse, certificate, learner};
 use crate::{Control, Repository};
 
 static PROPOSALS: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -504,17 +504,14 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                         entry.0 = entry.0.max(stretch.to);
                     }
                 }
-                for seg in &state.segments {
-                    let entry = volumes.entry(seg.on.as_str()).or_insert((0, 0, 0));
-                    match seg.r#use {
-                        Some(segment::Use::Held(_)) => {
-                            entry.1 = entry.1.saturating_add(segment_size);
-                        }
-                        Some(segment::Use::Sealed(_)) => {
-                            entry.2 = entry.2.saturating_add(segment_size);
-                        }
-                        Some(segment::Use::Free(_)) | None => {}
-                    }
+                for (on, counted) in state.segments().counts() {
+                    let entry = volumes.entry(on).or_insert((0, 0, 0));
+                    entry.1 = entry
+                        .1
+                        .saturating_add(counted.held.saturating_mul(segment_size));
+                    entry.2 = entry
+                        .2
+                        .saturating_add(counted.sealed.saturating_mul(segment_size));
                 }
                 for (name, (total, held, sealed)) in volumes {
                     let free = total.saturating_sub(held.saturating_add(sealed));

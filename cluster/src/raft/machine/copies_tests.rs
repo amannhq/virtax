@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
 use openraft::entry::RaftEntry;
 use openraft::storage::IOFlushed;
 use openraft::type_config::alias::CommittedLeaderIdOf;
@@ -595,7 +596,7 @@ async fn a_snapshot_set_aside_leaves_both_copies_as_they_were() {
         reference.apply(one);
     }
     applied(&mut log, &mut machine, first).await;
-    let newer = State {
+    let newer = proto::State {
         rules: 2,
         ..Default::default()
     };

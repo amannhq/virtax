@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;

@@ -5,7 +5,7 @@ use prost::Message;
 use tonic::Status;
 use virtax_cluster::Cluster;
 use virtax_cluster::apply::Outcome;
-use virtax_cluster::proto::{Change, State, change};
+use virtax_cluster::proto::{Change, change};
 
 use crate::failure;
 
@@ -44,7 +44,7 @@ impl Api {
         }
     }
 
-    pub fn state(&self) -> Arc<State> {
+    pub fn state(&self) -> Arc<virtax_cluster::state::State> {
         self.cluster.repository().merged()
     }
 

@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use super::{
     Answer, Applied, Is, Phase, Refusal, blocks, disk_layer, given, machine_at, proto,
     settle_drains, worker_at,
 };
-use proto::segment::Use;
+use crate::state::State;
 
 fn refused(machine: &str, why: &str) -> Refusal {
     proto::NotSwitched {
@@ -15,17 +15,15 @@ fn refused(machine: &str, why: &str) -> Refusal {
 }
 
 fn held_by<'a>(
-    state: &'a proto::State,
+    state: &'a State,
     by: &'a str,
     layer: &'a proto::StoredLayerName,
 ) -> impl Iterator<Item = &'a proto::Segment> {
-    state.segments.iter().filter(move |segment| {
-        matches!(&segment.r#use, Some(Use::Held(held)) if held.by == by && held.layer.as_ref() == Some(layer))
-    })
+    state.segments().held_by(by, layer)
 }
 
 /// Whether the state is as the switch expects it; why not, when it is not.
-fn expected(state: &proto::State, switch: &proto::Switch) -> Result<(), &'static str> {
+fn expected(state: &State, switch: &proto::Switch) -> Result<(), &'static str> {
     let machine =
         &state.machines[machine_at(state, &switch.machine).map_err(|_| "no such machine")?];
     if machine.on.as_deref() != Some(switch.from.as_str()) {
@@ -104,7 +102,7 @@ fn expected(state: &proto::State, switch: &proto::Switch) -> Result<(), &'static
 /// The machine is on the worker it moves to from this change on: its
 /// volumes open there, each live layer carried on from where it was left,
 /// and the places held for it held by that worker.
-pub fn switch(state: &mut proto::State, switch: proto::Switch) -> Applied {
+pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
     given(&switch.machine, "the machine that is switched")?;
     given(&switch.from, "the worker the machine leaves")?;
     given(&switch.to, "the worker the machine moves to")?;
@@ -138,14 +136,7 @@ pub fn switch(state: &mut proto::State, switch: proto::Switch) -> Applied {
             });
         }
         let layer = disk_layer(&told.live);
-        for segment in &mut state.segments {
-            if let Some(Use::Held(held)) = &mut segment.r#use
-                && held.by == switch.from
-                && held.layer.as_ref() == Some(&layer)
-            {
-                held.by.clone_from(&switch.to);
-            }
-        }
+        state.hand_over(&switch.from, &switch.to, &HashSet::from([layer]));
     }
     state.called_off.remove(&switch.machine);
     if let Some(point) = carried {

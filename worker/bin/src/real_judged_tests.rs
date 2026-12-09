@@ -43,7 +43,12 @@ fn with(machines: Vec<cluster::Placed>) -> cluster::State {
 }
 
 fn judged_move(agreed: &cluster::State) -> Outcome {
-    judged(agreed, ME, &moved(), virtax_cluster::told::repeated())
+    judged(
+        &virtax_cluster::state::State::from(agreed.clone()),
+        ME,
+        &moved(),
+        virtax_cluster::told::repeated(),
+    )
 }
 
 fn refused(outcome: &Outcome) -> bool {
@@ -151,7 +156,10 @@ fn an_answer_that_is_not_repeated_is_taken_as_it_is() {
         detail_type: String::new(),
         detail: Vec::new(),
     });
-    assert_eq!(judged(&agreed, ME, &moved(), refusal.clone()), refusal);
+    assert_eq!(
+        judged(&agreed.into(), ME, &moved(), refusal.clone()),
+        refusal
+    );
 }
 
 fn resolved() -> cluster::Reported {
@@ -182,7 +190,7 @@ fn making(digest: &str) -> cluster::State {
 fn a_repeated_digest_the_disk_still_waits_for_was_refused_so_the_disk_fails() {
     for digest in [String::new(), format!("sha256:{}", "cd".repeat(32))] {
         let outcome = judged(
-            &making(&digest),
+            &making(&digest).into(),
             ME,
             &resolved(),
             virtax_cluster::told::repeated(),
@@ -197,7 +205,12 @@ fn a_repeated_digest_the_disk_was_resolved_to_or_a_disk_no_longer_made_was_agree
         making(&format!("sha256:{}", "ab".repeat(32))),
         cluster::State::default(),
     ] {
-        let outcome = judged(&agreed, ME, &resolved(), virtax_cluster::told::repeated());
+        let outcome = judged(
+            &agreed.into(),
+            ME,
+            &resolved(),
+            virtax_cluster::told::repeated(),
+        );
         assert!(!refused(&outcome), "{outcome:?}");
     }
 }

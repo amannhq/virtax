@@ -1,7 +1,12 @@
+#![allow(
+    deprecated,
+    reason = "the pool module is the one place that reads and writes the state's segments"
+)]
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::proto;
+use crate::state::State;
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
 
@@ -13,11 +18,8 @@ pub fn layer_of(segment: &proto::Segment) -> Option<&proto::StoredLayerName> {
     }
 }
 
-pub fn has_segments(state: &proto::State, layer: &proto::StoredLayerName) -> bool {
-    state
-        .segments
-        .iter()
-        .any(|segment| layer_of(segment) == Some(layer))
+pub fn has_segments(state: &State, layer: &proto::StoredLayerName) -> bool {
+    state.segments().has_layer(layer)
 }
 
 pub fn point_known(state: &proto::State, point: &str) -> bool {
@@ -26,7 +28,7 @@ pub fn point_known(state: &proto::State, point: &str) -> bool {
         || state.carried.values().any(|hidden| hidden == point)
 }
 
-fn referenced(state: &proto::State, layer: &proto::StoredLayerName) -> bool {
+fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
     match layer.name.as_ref() {
         Some(Name::Disk(name)) => {
             state
@@ -58,7 +60,7 @@ pub enum Release {
     HeldToo,
 }
 
-pub fn release(state: &mut proto::State, layers: &[proto::StoredLayerName], release: Release) {
+pub fn release(state: &mut State, layers: &[proto::StoredLayerName], release: Release) {
     for layer in layers {
         if referenced(state, layer) {
             continue;
@@ -78,19 +80,8 @@ pub fn release(state: &mut proto::State, layers: &[proto::StoredLayerName], rele
     }
 }
 
-pub fn free(state: &mut proto::State, layer: &proto::StoredLayerName, release: Release) {
-    for segment in &mut state.segments {
-        let freed = match &segment.r#use {
-            Some(Use::Sealed(sealed)) => sealed.layer.as_ref() == Some(layer),
-            Some(Use::Held(held)) => {
-                release == Release::HeldToo && held.layer.as_ref() == Some(layer)
-            }
-            Some(Use::Free(_)) | None => false,
-        };
-        if freed {
-            segment.r#use = Some(Use::Free(proto::segment::Free {}));
-        }
-    }
+pub fn free(state: &mut State, layer: &proto::StoredLayerName, release: Release) {
+    state.free_layer(layer, release == Release::HeldToo);
 }
 
 /// A hash for the sets the collection only asks "is it in?", which is many
@@ -179,20 +170,8 @@ fn named_first(layer: &proto::StoredLayerName) -> bool {
     matches!(layer.name, Some(Name::Disk(_)))
 }
 
-pub fn given_back(state: &mut proto::State, report: &proto::reported::GivenBack) -> super::Applied {
-    for named in &report.segments {
-        for segment in &mut state.segments {
-            let theirs = segment.on == named.on
-                && segment.at == named.at
-                && matches!(
-                    &segment.r#use,
-                    Some(Use::Held(held)) if held.by == report.node && held.layer == report.layer
-                );
-            if theirs {
-                segment.r#use = Some(Use::Free(proto::segment::Free {}));
-            }
-        }
-    }
+pub fn given_back(state: &mut State, report: &proto::reported::GivenBack) -> super::Applied {
+    state.give_back(&report.node, report.layer.as_ref(), &report.segments);
     Ok(super::Answer::of(&proto::Noted {}))
 }
 
@@ -204,6 +183,17 @@ mod collect_oracle_tests;
 mod given_back_tests;
 #[cfg(test)]
 mod local_tests;
+mod segments;
+
+pub use segments::{Counts, Segments};
+
+/// Lists `segments`, in their order, as every place of `state`.
+pub(crate) fn replace_all(
+    state: &mut proto::State,
+    segments: impl IntoIterator<Item = proto::Segment>,
+) {
+    state.segments = segments.into_iter().collect();
+}
 
 /// What a worker's storage keeps after it started: a memory or state layer
 /// the worker holds places for, that nothing refers to and that its storage
@@ -211,7 +201,15 @@ mod local_tests;
 /// Only the places granted by the worker's reports the cluster had agreed
 /// when its storage told it are judged: a later grant may be of a layer the
 /// storage began after it told.
-pub fn local(state: &mut proto::State, by: &str, local: &proto::reported::Local) -> super::Applied {
+pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> super::Applied {
+    local_agreed(state.agreed_mut(), by, local)
+}
+
+fn local_agreed(
+    state: &mut proto::State,
+    by: &str,
+    local: &proto::reported::Local,
+) -> super::Applied {
     if by.is_empty() {
         return Err(super::malformed(
             "the worker whose storage tells what it keeps",
@@ -244,7 +242,7 @@ pub fn local(state: &mut proto::State, by: &str, local: &proto::reported::Local)
 /// Forgets what nothing keeps any longer. A part of the state that has
 /// nothing in it is not looked through for what could keep it, and each
 /// layer is asked once whether something refers to it.
-pub fn collect(state: &mut proto::State) -> Collected {
+pub fn collect(state: &mut State) -> Collected {
     let sizes = (
         state.taken.len(),
         state.point_on.len(),
@@ -252,21 +250,30 @@ pub fn collect(state: &mut proto::State) -> Collected {
         state.images.len(),
         state.layers.len(),
     );
-    let mut changed = false;
-    forget_taken(state);
-    if !state.point_on.is_empty() {
-        let unready: HashSet<&str, Quickly> = state
-            .points
-            .iter()
-            .filter(|point| !point.ready)
-            .map(|point| point.id.as_str())
-            .collect();
-        state
-            .point_on
-            .retain(|point, _| unready.contains(point.as_str()));
+    {
+        let state = state.agreed_mut();
+        forget_taken(state);
+        if !state.point_on.is_empty() {
+            let unready: HashSet<&str, Quickly> = state
+                .points
+                .iter()
+                .filter(|point| !point.ready)
+                .map(|point| point.id.as_str())
+                .collect();
+            state
+                .point_on
+                .retain(|point, _| unready.contains(point.as_str()));
+        }
     }
     super::images::settle(state);
     super::images::forget_unmade(state);
+    collect_agreed(state.agreed_mut(), sizes)
+}
+
+/// The collection of what nothing keeps, once the points and images are
+/// settled: `sizes` is what the state's sizes were before.
+fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, usize)) -> Collected {
+    let mut changed = false;
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
         images: &state.images,
@@ -417,14 +424,6 @@ fn used(state: &proto::State, held: &[bool]) -> Vec<bool> {
         .collect()
 }
 
-pub fn seal(state: &mut proto::State, layer: &proto::StoredLayerName) {
-    for segment in &mut state.segments {
-        if let Some(Use::Held(held)) = &segment.r#use
-            && held.layer.as_ref() == Some(layer)
-        {
-            segment.r#use = Some(Use::Sealed(proto::segment::Sealed {
-                layer: Some(layer.clone()),
-            }));
-        }
-    }
+pub fn seal(state: &mut State, layer: &proto::StoredLayerName) {
+    state.seal_layer(layer);
 }

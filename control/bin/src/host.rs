@@ -38,7 +38,7 @@ impl Api {
 
     pub async fn until_found<T: Send + 'static>(
         &self,
-        found: impl FnMut(&virtax_cluster::proto::State) -> Option<Result<T, Status>>,
+        found: impl FnMut(&virtax_cluster::state::State) -> Option<Result<T, Status>>,
     ) -> Result<T, Status> {
         self.cluster
             .repository()

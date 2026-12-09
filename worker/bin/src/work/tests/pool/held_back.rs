@@ -3,6 +3,8 @@
 //! holds it for this worker, never twice, and a grant costs no more as the
 //! reports pile up.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use super::*;
 
 /// How long `grants` grants to `layer` take each, in order.

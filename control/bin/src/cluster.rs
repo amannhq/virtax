@@ -41,7 +41,7 @@ fn member_name(member: &Member) -> &str {
     }
 }
 
-fn given(state: &State) -> Vec<Member> {
+fn given(state: &virtax_cluster::state::State) -> Vec<Member> {
     let members = state.members.clone();
     members
         .into_iter()
@@ -789,7 +789,7 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
 
 /// What the cluster as a whole has and uses: the workers' processors and
 /// memory as they told them, and the pool as [`pool::seen`] gives it.
-pub fn totals(state: &State) -> Totals {
+pub fn totals(state: &virtax_cluster::state::State) -> Totals {
     let workers: Vec<&virtax_cluster::proto::Member> = state
         .members
         .iter()

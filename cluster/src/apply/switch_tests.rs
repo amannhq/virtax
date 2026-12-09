@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 
 fn change(change: Change) -> proto::Change {
@@ -1109,7 +1110,10 @@ fn the_volumes_an_operator_looks_at_say_who_has_them_and_what_each_layer_is() {
     let mut state = plugged();
     transition(&mut state, 3, Phase::Stopped);
     use proto::volumes_request::Of;
-    let looked = volumes_looked(&state, Some(&Of::Layer(String::from(LIVE))));
+    let looked = volumes_looked(
+        &crate::state::State::from(state.clone()),
+        Some(&Of::Layer(String::from(LIVE))),
+    );
     assert_eq!(looked.len(), 1);
     let d1 = &looked[0];
     assert_eq!(
@@ -1122,11 +1126,14 @@ fn the_volumes_an_operator_looks_at_say_who_has_them_and_what_each_layer_is() {
         (LIVE, true, false, 2),
         "the live layer with the two places w1 was granted"
     );
-    let by_disk = volumes_looked(&state, Some(&Of::Disk(String::from("d2"))));
+    let by_disk = volumes_looked(
+        &crate::state::State::from(state.clone()),
+        Some(&Of::Disk(String::from("d2"))),
+    );
     assert_eq!(by_disk.len(), 1);
     assert_eq!(by_disk[0].chain.last().map(|layer| layer.segments), Some(0));
     assert_eq!(
-        volumes_looked(&state, None).len(),
+        volumes_looked(&crate::state::State::from(state.clone()), None).len(),
         state.volumes.len(),
         "every volume when no disk or layer is named"
     );
@@ -1193,7 +1200,7 @@ fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_t
             let mut state = switched_in(rules, phase);
             let before = state.clone();
             assert_eq!(
-                crate::apply::not_let_go(&state, "d1"),
+                crate::apply::not_let_go(&crate::state::State::from(state.clone()), "d1"),
                 Some(model::DiskNotLetGo {
                     disk: String::from("d1"),
                     worker: String::from("w1"),
@@ -1213,7 +1220,10 @@ fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_t
                 state == expected,
                 "the phase it has changes nothing but arriving (rules {rules}, {phase:?})"
             );
-            assert_eq!(crate::apply::not_let_go(&state, "d1"), None);
+            assert_eq!(
+                crate::apply::not_let_go(&crate::state::State::from(state.clone()), "d1"),
+                None
+            );
             assert!(
                 crate::proposer::changes_nothing(&state, &told_phase(2, phase)).is_some(),
                 "told again once it arrived, the phase changes nothing and is not proposed"
@@ -1226,8 +1236,14 @@ fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_t
 fn a_machine_switched_while_it_runs_is_copied_and_captured_once_its_worker_tells_it_runs() {
     let mut state = switched_in(2, Phase::Running);
     done(apply(&mut state, told_phase(1, Phase::Running)));
-    assert_eq!(crate::apply::not_let_go(&state, "d1"), None);
-    assert_eq!(crate::apply::not_whole(&state, "d1"), None);
+    assert_eq!(
+        crate::apply::not_let_go(&crate::state::State::from(state.clone()), "d1"),
+        None
+    );
+    assert_eq!(
+        crate::apply::not_whole(&crate::state::State::from(state.clone()), "d1"),
+        None
+    );
     done(apply(
         &mut state,
         change(Change::CopyDisk(proto::CopyDisk {

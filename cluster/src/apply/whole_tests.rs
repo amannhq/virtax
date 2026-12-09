@@ -3,6 +3,8 @@
 //! whole whose places do not fit frees nothing, seals as before and is never
 //! refused.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use super::*;
 use proto::segment::Use;
 

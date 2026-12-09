@@ -2,6 +2,8 @@
 //! machine is held still, on a state the size of staging's, however many of
 //! this worker's own reports are on their way.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use super::*;
 
 const SEGMENTS: u64 = 65_536;
@@ -88,7 +90,7 @@ fn unnamed_cost() {
     let node = NodeName::from("worker-1");
     for pending in [0, 8, 64, 500] {
         let (state, own) = staging(pending);
-        let agreed = Arc::new(state);
+        let agreed = Arc::new(virtax_cluster::state::State::from(state));
         let layer = stored("lyr_7");
         let named: Vec<(PoolVolumeName, u64)> = agreed
             .segments

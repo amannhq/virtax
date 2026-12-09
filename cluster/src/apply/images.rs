@@ -2,6 +2,7 @@ use super::{
     Answer, Applied, Refusal, chain_layer, disk_at, disk_layer, malformed, model, noted, proto,
     stored, volume_at,
 };
+use crate::state::State;
 use proto::chain_layer::Is;
 use std::collections::HashSet;
 
@@ -60,7 +61,7 @@ fn named_images(state: &proto::State) -> HashSet<&str, Quickly> {
 
 /// The image layers to give a fresh name, each with whether it is an idle
 /// one to reset (else a stuck one whose volumes are moved to the new name).
-fn unsettled(state: &proto::State) -> Vec<(usize, bool)> {
+fn unsettled(state: &State) -> Vec<(usize, bool)> {
     let named = named_images(state);
     state
         .images
@@ -82,8 +83,10 @@ fn unsettled(state: &proto::State) -> Vec<(usize, bool)> {
         .collect()
 }
 
-pub fn settle(state: &mut proto::State) {
-    for (at, idle_reset) in unsettled(state) {
+pub fn settle(state: &mut State) {
+    let unsettled = unsettled(state);
+    let state = state.agreed_mut();
+    for (at, idle_reset) in unsettled {
         let Ok(digest) = Digest::parse(&state.images[at].digest) else {
             continue;
         };

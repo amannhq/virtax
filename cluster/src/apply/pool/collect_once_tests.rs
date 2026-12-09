@@ -1,3 +1,4 @@
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 use crate::apply::{SETTLE, applied};
 use proto::change::Change;
@@ -43,7 +44,11 @@ fn collect_at_f18a98c6(state: &mut proto::State) {
     state
         .point_on
         .retain(|point, _| unready.contains(point.as_str()));
-    crate::apply::images::settle(state);
+    {
+        let mut held = State::from(std::mem::take(state));
+        crate::apply::images::settle(&mut held);
+        *state = held.into_proto();
+    }
     crate::apply::images::forget_unmade(state);
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
@@ -155,20 +160,26 @@ struct Seen {
 /// collections on the state the passes before the collection leave, and
 /// fails when they differ.
 fn step(state: &mut proto::State, change: Change, seen: &mut Seen, case: &str) {
-    if applied(state, change).is_err() {
+    let mut held = State::from(std::mem::take(state));
+    let applied = applied(&mut held, change);
+    *state = held.into_proto();
+    if applied.is_err() {
         return;
     }
     let (_, passes) = SETTLE
         .split_last()
         .expect("the collection is the last pass");
+    let mut held = State::from(std::mem::take(state));
     for (_, pass) in passes {
-        pass(state);
+        pass(&mut held);
     }
+    *state = held.into_proto();
     let mut before = state.clone();
     collect_at_f18a98c6(&mut before);
     let start = std::mem::take(state);
-    let mut now = start.clone();
+    let mut now = State::from(start.clone());
     collect(&mut now);
+    let now = now.into_proto();
     assert!(
         now == before,
         "{case}: the collection leaves the state as before"

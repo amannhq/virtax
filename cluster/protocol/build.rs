@@ -23,6 +23,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     methods(&files)?;
     tonic_prost_build::configure()
+        .field_attribute(
+            "virtax.cluster.State.segments",
+            "#[deprecated(note = \"the pool's places are read through virtax_cluster::state::State::segments and written only by apply::pool\")]",
+        )
         .generate_default_stubs(true)
         .extern_path(".virtax.machine", "::virtax_machine::proto")
         .compile_fds(files)?;

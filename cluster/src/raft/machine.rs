@@ -16,7 +16,8 @@ use tokio::sync::{broadcast, watch};
 use tokio_stream::StreamExt;
 
 use super::{Applied, Log, Types, io};
-use crate::proto::{Change, State};
+use crate::proto::{self, Change};
+use crate::state::State;
 use crate::{Agreed, Position, apply};
 
 #[derive(Debug, Clone, Default)]
@@ -41,11 +42,11 @@ pub struct Shared {
 impl Shared {
     /// A shared state that holds `state` as agreed, for tests that read it.
     #[cfg(test)]
-    pub(crate) fn holding(state: State) -> Self {
+    pub(crate) fn holding(state: impl Into<State>) -> Self {
         Self {
             current: watch::Sender::new(Current {
                 at: Position(1),
-                state: Arc::new(state),
+                state: Arc::new(state.into()),
             }),
             agreed: broadcast::Sender::new(16),
             stopped: watch::Sender::new(false),
@@ -60,10 +61,10 @@ impl Shared {
 
     /// Hands readers `state` as agreed at `at`, as the machine does, for tests.
     #[cfg(test)]
-    pub(crate) fn hand(&self, at: u64, state: State) {
+    pub(crate) fn hand(&self, at: u64, state: impl Into<State>) {
         self.current.send_replace(Current {
             at: Position(at),
-            state: Arc::new(state),
+            state: Arc::new(state.into()),
         });
     }
 
@@ -378,7 +379,9 @@ impl Machine {
             Some((applied, membership, state)) => Kept {
                 applied: serde_json::from_str(&applied).map_err(io)?,
                 membership: serde_json::from_str(&membership).map_err(io)?,
-                state: State::decode(state.as_slice()).map_err(io)?,
+                state: proto::State::decode(state.as_slice())
+                    .map(State::from)
+                    .map_err(io)?,
             },
             None => Kept {
                 applied: None,
@@ -396,7 +399,9 @@ impl Machine {
         let mut installed_aside = false;
         if let Some((meta, snapshot)) = aside {
             let meta: SnapshotMetaOf<Types> = serde_json::from_str(&meta).map_err(io)?;
-            let state = State::decode(snapshot.as_slice()).map_err(io)?;
+            let state = proto::State::decode(snapshot.as_slice())
+                .map(State::from)
+                .map_err(io)?;
             if can_follow(applies, crate::rules_of(&state)).is_ok() {
                 kept = Kept {
                     applied: meta.last_log_id,
@@ -435,7 +440,7 @@ impl Machine {
         let told = crate::told::Told::default();
         let mut replayed = 0;
         let mut held = match &set_aside {
-            Some((_, snapshot)) => State::decode(snapshot.as_slice())
+            Some((_, snapshot)) => proto::State::decode(snapshot.as_slice())
                 .ok()
                 .and_then(|state| can_follow(applies, crate::rules_of(&state)).err()),
             None => None,
@@ -898,7 +903,9 @@ impl RaftStateMachine<Types> for Machine {
         meta: &SnapshotMetaOf<Types>,
         snapshot: Vec<u8>,
     ) -> Result<(), io::Error> {
-        let state = State::decode(snapshot.as_slice()).map_err(io)?;
+        let state = proto::State::decode(snapshot.as_slice())
+            .map(State::from)
+            .map_err(io)?;
         if let Err(why) = can_follow(self.applies, crate::rules_of(&state)) {
             tracing::error!(at = ?meta.last_log_id, "this node is held up: the snapshot it was sent is set aside for a build that can follow it: {why}");
             self.set_snapshot_aside(meta, snapshot)?;

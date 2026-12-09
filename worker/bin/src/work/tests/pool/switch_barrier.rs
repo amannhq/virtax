@@ -2,6 +2,8 @@
 //! report made before it is decided, and no report made after it proposed
 //! until it is decided.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use super::*;
 
 fn switch_of_nothing() -> crate::state::Switch {

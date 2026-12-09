@@ -3,6 +3,8 @@
 //! state the agreed change will leave, but for the node's count of reports,
 //! which moves only with the agreed one.
 
+#![allow(deprecated, reason = "tests build and read agreed states whole")]
+
 use std::sync::Arc;
 
 use virtax_machine::proto as model;
@@ -51,7 +53,7 @@ fn chain(layers: &[(&str, proto::chain_layer::Is)]) -> Vec<proto::ChainLayer> {
 /// (written) and 2 (granted, never written); disk c1, copied from d1, waits
 /// for l0 to be whole. Point p1 of m1 is taken and not kept yet; its state
 /// is at places 3 (written) and 4 (granted, never written).
-fn agreed() -> State {
+fn agreed() -> proto::State {
     use proto::chain_layer::Is;
     let mut machine = proto::Placed {
         id: String::from("m1"),
@@ -60,7 +62,7 @@ fn agreed() -> State {
     };
     machine.set_phase(model::Phase::Running);
     machine.set_wanted(model::Phase::Running);
-    State {
+    proto::State {
         rules: 4,
         reported: vec![proto::ReportsUpTo {
             node: String::from("w1"),
