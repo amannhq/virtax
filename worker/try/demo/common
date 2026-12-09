@@ -46,6 +46,16 @@ timings() {
 
 trap timings EXIT
 
+# Refuses module $1 if it has the module's test hooks (parameters "for tests:").
+refuse_test_hooks() {
+    local parameters
+    parameters=$(modinfo -F parm "$1")
+    if grep -q ':for tests:' <<<"$parameters"; then
+        echo "$1 has the module's test hooks: it is never shipped" >&2
+        exit 1
+    fi
+}
+
 prebuilt_module() {
     local given=$VIRTAX_TRY_PREBUILT name
     for name in virtax_host.ko guest-bzImage assets firmware.fd vmlinuz root.ext4 library; do
@@ -54,11 +64,51 @@ prebuilt_module() {
     module=$given/virtax_host.ko
     [ -n "${VIRTAX_TRY_MODULE_SHA256:-}" ] || { echo "VIRTAX_TRY_PREBUILT needs VIRTAX_TRY_MODULE_SHA256, the module's sha256 that passed the gate" >&2; exit 1; }
     echo "$VIRTAX_TRY_MODULE_SHA256  $module" | sha256sum --check --quiet || { echo "the module in $given is not the one named by VIRTAX_TRY_MODULE_SHA256" >&2; exit 1; }
+    refuse_test_hooks "$module"
     release=$(strings -a "$module" | sed -n 's/^vermagic=//p' | head -n 1 | cut -d' ' -f1)
     [ -n "$release" ] || { echo "the module in $given names no kernel release" >&2; exit 1; }
     mkdir -p "$cache"
     cp "$given/vmlinuz" "$given/root.ext4" "$given/firmware.fd" "$cache/"
     echo "virtax-demo: the host module, the guest and the firmware come from $given (module sha256 ${VIRTAX_TRY_MODULE_SHA256:0:16}, for $release); nothing of them is built"
+}
+
+# Builds the host module a host gets and sets module to it, once it passed
+# the gate. Run in the repository with VIRTAX_KERNEL_HEADERS and release set.
+module_gated() {
+    # The module a host gets: built without the module's test hooks, whatever
+    # the environment says, and copied out of target/ at once, so that no
+    # later build (the gate's, with the hooks, in a target of its own) can
+    # change what is shipped. What is shipped is that copy.
+    # The path is the one cargo says this build used: any other module in
+    # target/ (an older one, one with the hooks) is never taken.
+    local built shipped_sha
+    built=$(env -u VIRTAX_MODULE_TEST_HOOKS cargo build --package virtax-host-module --message-format=json </dev/null |
+        sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
+        tail -n 1)/module/virtax_host.ko
+    [ -f "$built" ] || { echo "no host module was built ($built)" >&2; exit 1; }
+    [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ] || { echo "$built was not built for $release" >&2; exit 1; }
+    shipped_sha=$(sha256sum "$built" | cut -d' ' -f1)
+    module=$cache/shipped/$shipped_sha/virtax_host.ko
+    install -D -m 0644 "$built" "$module"
+    refuse_test_hooks "$module"
+    # It passes the gate once both runs passed: the whole suite on a build of
+    # the same source with the test hooks, then the suite on these very bytes
+    # (the tests that need the hooks skipped by name).
+    local passed hooks_sha
+    passed="$cache/module-passed-$shipped_sha"
+    if [ ! -e "$passed" ]; then
+        VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-512} "$repository/worker/kernel/try/in-vm" "$tree" >"$cache/module-vm-hooks.out" 2>&1 ||
+            { tail -n 30 "$cache/module-vm-hooks.out" >&2; exit 1; }
+        hooks_sha=$(sed -n 's/^virtax-try: the module, built with its test hooks, is sha256 \([0-9a-f]*\).*/\1/p' "$cache/module-vm-hooks.out" | head -n 1)
+        test -n "$hooks_sha" || { echo "the gate's run with the test hooks did not say its module" >&2; exit 1; }
+        VIRTAX_TRY_MODULE=$module VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-512} "$repository/worker/kernel/try/in-vm" "$tree" >"$cache/module-vm-shipped.out" 2>&1 ||
+            { tail -n 30 "$cache/module-vm-shipped.out" >&2; exit 1; }
+        echo "$shipped_sha  $module" | sha256sum --check --quiet || { echo "$module changed while the gate ran" >&2; exit 1; }
+        printf 'shipped=%s\nhooks=%s\ncommit=%s%s\n' "$shipped_sha" "$hooks_sha" "$(git -C "$repository" rev-parse HEAD)" \
+            "$([ -z "$(git -C "$repository" status --porcelain -- worker/kernel)" ] || echo ' with changes to worker/kernel')" >"$passed.part"
+        mv "$passed.part" "$passed"
+        echo "virtax-demo: this build of the host module passed in a virtual machine first, with its test hooks built in and as shipped"
+    fi
 }
 
 build() {
@@ -76,23 +126,7 @@ build() {
     export VIRTAX_KERNEL_HEADERS=$tree/linux
     cargo build --release --package virtax-vmm --package virtax-worker --package virtax-stand-in
     release=$(cat "$tree/linux/include/config/kernel.release")
-    cargo build --package virtax-host-module
-    module=""
-    for built in $(ls -t target/debug/build/virtax-host-module/*/out/module/virtax_host.ko); do
-        if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
-            module=$built
-            break
-        fi
-    done
-    test -n "$module" || { echo "no host module was built for $release" >&2; exit 1; }
-    local passed
-    passed="$cache/module-passed-in-vm-$(sha256sum "$module" | cut -c1-16)"
-    if [ ! -e "$passed" ]; then
-        VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-512} "$repository/worker/kernel/try/in-vm" "$tree" >"$cache/module-vm.out" 2>&1 ||
-            { tail -n 30 "$cache/module-vm.out" >&2; exit 1; }
-        touch "$passed"
-        echo "virtax-demo: this build of the host module passed in a virtual machine first"
-    fi
+    module_gated
     cd "$repository"
     build_s=$(since "$started")
 }

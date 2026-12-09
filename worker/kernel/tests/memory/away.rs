@@ -1659,8 +1659,14 @@ fn hook(name: &str) -> PathBuf {
     path
 }
 
-/// Fails the test at once, saying why, on a module built without test hooks.
+/// Says that this test needs the module's test hooks (the rig checks that
+/// such tests are those of tests/memory/hooked), and fails it at once,
+/// saying why, on a module built without them.
 pub(crate) fn test_hooks() {
+    println!(
+        "virtax-try: this test needs the module's test hooks: {}",
+        std::thread::current().name().unwrap_or("unnamed")
+    );
     hook("fail_writebacks");
     hook("hold_writebacks");
 }

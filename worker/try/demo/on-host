@@ -81,6 +81,14 @@ POOL
 }
 
 module_up() {
+    # A module with the module's test hooks (parameters "for tests:") is never
+    # loaded on a host.
+    local parameters
+    parameters=$(/sbin/modinfo -F parm $bin/virtax_host.ko)
+    if grep -q ':for tests:' <<<"$parameters"; then
+        say "the host module there has the module's test hooks: it is not loaded"
+        exit 1
+    fi
     insmod $bin/virtax_host.ko
     loaded=1
     say "the host module is loaded: $(grep '^virtax_host ' /proc/modules)"
