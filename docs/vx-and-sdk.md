@@ -119,7 +119,7 @@ console.log(second.id);
 
 `endpoint` names the API as [above](#the-apis-address). `client.image.oci` makes the disk and waits until it is ready. `client.image.point` copies the point's boot disk for the new machine unless you give one. Failures are thrown as errors that carry the same kinds as the table above, with the reason and the fields that go with it.
 
-The package also has a fake control API for tests, as `@virtax/sdk/testing`, which answers in memory the way a cluster would.
+The package also has a fake control API for tests, as `@virtax/sdk/testing`, which answers in memory the way a cluster would. While it runs, a client in the same program reaches it whichever form of the endpoint it is given, a bare name or `https://` and a name, so a test can use the endpoint the program is given.
 
 ## The Rust SDK
 
