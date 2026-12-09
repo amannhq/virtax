@@ -1190,6 +1190,33 @@ impl Drop for Forgetting<'_> {
     }
 }
 
+/// Layers marked as used (as `Hand::uses` marks them) for as long as it
+/// lives, by work that has no task of its own.
+struct Marked<'a> {
+    using: &'a Mutex<Using>,
+    layers: Vec<MemoryLayerName>,
+}
+
+impl<'a> Marked<'a> {
+    fn new(using: &'a Mutex<Using>, layers: impl IntoIterator<Item = MemoryLayerName>) -> Self {
+        let layers: Vec<MemoryLayerName> = layers.into_iter().collect();
+        let mut now = lock(using);
+        for layer in &layers {
+            *now.marks.entry(layer.clone()).or_default() += 1;
+        }
+        Self { using, layers }
+    }
+}
+
+impl Drop for Marked<'_> {
+    fn drop(&mut self) {
+        let mut now = lock(self.using);
+        for layer in &self.layers {
+            unmark(&mut now.marks, layer);
+        }
+    }
+}
+
 /// Runs `work` on a blocking thread and waits for it: what calls the host
 /// module to give up a region or a layer frees its pages before it returns,
 /// as long as they are many, and must not hold a thread of the runtime that
@@ -3660,15 +3687,18 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             })
         });
         if held {
+            tracing::debug!(%layer, "a layer of memory is kept, not forgotten: a region here holds it");
             return Ok(None);
         }
         let Some(_forgetting) = Forgetting::marked(&self.using, layer) else {
+            tracing::debug!(%layer, "a layer of memory is kept, not forgotten: a task here uses it");
             return Ok(None);
         };
         let expected = lock(&self.expecting)
             .values()
             .any(|expected| expected.layers.contains(layer));
         if expected {
+            tracing::debug!(%layer, "a layer of memory is kept, not forgotten: a machine expected here needs it");
             return Ok(None);
         }
         self.parts.memory.forget(layer).map(Some)
@@ -4589,6 +4619,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .collect()
         };
         let needed: BTreeSet<MemoryLayerName> = regions.iter().flat_map(under).collect();
+        // Marked while its regions are made over them: no forget of them
+        // begins meanwhile, and one under way is waited for (`bring_lacking`).
+        let _needed = Marked::new(&self.using, needed.iter().cloned());
         let brought = tokio::time::timeout(RECEIVING, async {
             loop {
                 if !self.bring_lacking(id, &needed)? {
@@ -4822,9 +4855,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let mut lacking = false;
         let mut ordered = Vec::new();
         for layer in layers {
+            // A layer being forgotten is lacking: once its forget ends it
+            // is gone, and it is brought like any other.
+            if lock(&self.using).forgetting.contains_key(layer) {
+                lacking = true;
+                continue;
+            }
+            let held = self.parts.memory.held(layer).is_ok();
             let here = match state.memory.get(layer) {
-                Some(found) => found.here.contains(&node),
-                None => self.parts.memory.held(layer).is_ok(),
+                Some(found) => found.here.contains(&node) && held,
+                None => held,
             };
             if here {
                 lock(&self.bringing).remove(layer);

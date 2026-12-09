@@ -338,3 +338,41 @@ async fn giving_up_a_machine_returns_once_its_layers_are_given_up() {
         "the layer only the machine had is gone once it returns"
     );
 }
+
+/// A coming machine's layer whose forget is under way is lacking, however
+/// the cluster lists it: once the forget has taken it out of the module it
+/// is lacking still, and is received again to be brought from the pool.
+/// While the coming machine's regions are made, its layers are marked, and
+/// no forget of them begins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coming_machines_layer_being_forgotten_is_lacking_and_brought_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let (local, memory, shared) = alone(&directory);
+    let layer = listed_here(&local, &memory, "m.coming");
+    let id = MachineId::from("m-coming");
+    let needed: BTreeSet<MemoryLayerName> = [layer.clone()].into();
+    let forgetting = Forgetting::marked(&shared.using, &layer).expect("no task uses it");
+    assert!(
+        shared.bring_lacking(&id, &needed).unwrap(),
+        "a layer whose forget is under way is lacking, though the module still has it"
+    );
+    memory.0.lock().unwrap().layers.remove(&layer);
+    drop(forgetting);
+    assert!(
+        shared.bring_lacking(&id, &needed).unwrap(),
+        "listed here, but gone from the module: lacking"
+    );
+    assert!(
+        in_module(&memory, &layer),
+        "and received again, to be brought from the pool"
+    );
+    let marked = Marked::new(&shared.using, needed.iter().cloned());
+    assert!(
+        shared
+            .forget_unused(&layer, &BTreeSet::new())
+            .unwrap()
+            .is_none(),
+        "no forget begins while the coming machine's layers are marked"
+    );
+    drop(marked);
+}
