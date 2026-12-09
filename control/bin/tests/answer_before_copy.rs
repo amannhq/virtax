@@ -70,6 +70,13 @@ fn at(line: &str) -> Option<u64> {
 /// log: the proposer says it has the answer before the machine says the copy
 /// is brought up, or made whole when no spare is free, and the state is large
 /// enough that either takes longer than the woken caller takes to run.
+///
+/// The node runs on one worker thread, where that order is what the machine
+/// guarantees: it sends the answers, yields, and only then makes the copy,
+/// so a caller the answer woke on the machine's own thread runs first. On
+/// several workers a caller on another thread is answered as early, but its
+/// line can be written after the copy's under load, which says nothing of
+/// the copy being on its path.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_change_alone_is_answered_before_a_copy_is_brought_up_after_it() {
     tokio::time::timeout(Duration::from_secs(600), async {
@@ -104,6 +111,7 @@ async fn a_change_alone_is_answered_before_a_copy_is_brought_up_after_it() {
                     "VIRTAX_LOG",
                     "info,virtax_cluster::raft::machine=debug,virtax_cluster::proposer=debug",
                 )
+                .env("TOKIO_WORKER_THREADS", "1")
                 .stdout(written.try_clone().expect("the log is shared"))
                 .stderr(written)
                 .stdin(Stdio::null())
