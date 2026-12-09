@@ -265,12 +265,16 @@ PYTHON
     read -r headers release < <(kernel_tree) || :
     [ -n "${headers:-}" ] && [ -n "${release:-}" ] || fail "no prepared kernel tree for the host module"
     local module_dir
-    module_dir=$(cd "$src" && VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json |
+    module_dir=$(cd "$src" && env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json |
         sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' | tail -n 1)
     install -m 0644 "$module_dir/module/virtax_host.ko" "$out.part/virtax_host.ko"
     # The module's read-only look (held, regions), built with it.
     [ ! -x "$target/release/virtax-module-look" ] || install -m 0755 "$target/release/virtax-module-look" "$out.part/virtax-module-look"
     [ "$(modinfo -F vermagic "$out.part/virtax_host.ko" | cut -d' ' -f1)" = "$release" ] || fail "virtax_host.ko is not for $release"
+    # A module with the module's test hooks (parameters "for tests:") is never rolled.
+    local parameters
+    parameters=$(modinfo -F parm "$out.part/virtax_host.ko")
+    ! grep -q ':for tests:' <<<"$parameters" || fail "virtax_host.ko has the module's test hooks"
     local version
     version=$(sed -n 's/^version=//p' "$src/guest/linux/build")
     [ -f "$guestlinux/bzImage" ] && [ -d "$guestlinux/linux-$version" ] || "$src/guest/linux/build" "$guestlinux"

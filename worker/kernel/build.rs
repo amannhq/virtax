@@ -4,9 +4,21 @@ use std::process::Command;
 const MODULE: &str = "virtax_host";
 const SOURCES: [&str; 3] = ["Kbuild", "c", "zig"];
 const HEADERS: &str = "VIRTAX_KERNEL_HEADERS";
+/// Set to 1 by the module's test rigs only: the module is built with the
+/// parameters its tests drive (`fail_writebacks`, `hold_writebacks`). Unset,
+/// it has neither; a release never sets it.
+const TEST_HOOKS: &str = "VIRTAX_MODULE_TEST_HOOKS";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-env-changed={HEADERS}");
+    println!("cargo::rerun-if-env-changed={TEST_HOOKS}");
+    let hooks = match std::env::var_os(TEST_HOOKS) {
+        None => false,
+        Some(set) if set == "1" => true,
+        Some(other) => {
+            return Err(format!("{TEST_HOOKS} is 1 or unset, not {}", other.display()).into());
+        }
+    };
     let out = PathBuf::from(std::env::var("OUT_DIR")?).join("module");
     std::fs::create_dir_all(&out)?;
     for source in SOURCES {
@@ -46,6 +58,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "delay-objtool=y",
         ])
         .arg(format!("CONFIG_CLANG_VERSION={}", clang.number()))
+        // Always on the command line, so that the builder's environment
+        // cannot set it: empty unless the rig asked for the test hooks.
+        .arg(format!(
+            "VIRTAX_TEST_HOOKS={}",
+            if hooks { "y" } else { "" }
+        ))
         .arg("modules")
         .status()?;
     if !status.success() {

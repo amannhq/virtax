@@ -18,6 +18,9 @@ fi
 
 cd "$repository"
 export VIRTAX_KERNEL_HEADERS=$tree/linux
+# The module the tests load has their hooks (fail_writebacks, hold_writebacks);
+# a release builds without them.
+export VIRTAX_MODULE_TEST_HOOKS=1
 # VIRTAX_TRY_TEST runs another test binary in place of the module's suite,
 # such as the worker's, for its tests that need the module loaded.
 test=${VIRTAX_TRY_TEST:-$(cargo test --package virtax-host-module --test memory --no-run --message-format=json |
@@ -76,6 +79,12 @@ rounds=$(cat /rounds)
 round=1
 passed=0
 while [ "$round" -le "$rounds" ]; do
+    # A round starts with no write-back held or failed, whatever a test
+    # process killed in the round before left (its own guard puts them back
+    # only when it ends normally or panics).
+    for hook in hold_writebacks fail_writebacks; do
+        if [ -e "/sys/module/virtax_host/parameters/$hook" ]; then echo 0 >"/sys/module/virtax_host/parameters/$hook"; fi
+    done
     env $(cat /environment) VIRTAX_TRY_QUIET=1 VIRTAX_TRY_DIR=/tmp VIRTAX_TRY_AWAY_DIR=/disk /memory-test --ignored --nocapture --test-threads 1 $(cat /filter) &
     test=$!
     waited=0

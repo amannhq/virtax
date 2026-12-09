@@ -533,11 +533,18 @@ host_module_for() {
 
 install_host_module() {
     local module=$1
-    local running expected dest
+    local running expected dest parameters
     running=$(uname -r)
     expected=$(/sbin/modinfo -F vermagic "$module" | awk '{print $1}')
     if [ "$running" != "$expected" ]; then
         echo "virtax_host.ko was built for kernel $expected, but this host runs $running" >&2
+        exit 1
+    fi
+    # A module built for the module's tests (parameters "for tests:") is
+    # never installed on a host.
+    parameters=$(/sbin/modinfo -F parm "$module")
+    if grep -q ':for tests:' <<<"$parameters"; then
+        echo "virtax_host.ko was built with the module's test hooks: it is not installed" >&2
         exit 1
     fi
 

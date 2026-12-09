@@ -2,6 +2,7 @@ obj-m := virtax_host.o
 virtax_host-y := c/main.o c/parallel.o c/heap.o c/lock.o c/store.o c/page.o c/file.o c/inode.o \
 		c/fault.o c/control.o c/memory.o c/storage.o c/away.o host.o
 ccflags-y := -flto
+ccflags-$(VIRTAX_TEST_HOOKS) += -DVIRTAX_TEST_HOOKS
 
 zig-features := x86_64-sse-sse2-mmx-x87
 zig-features := $(zig-features)$(if $(CONFIG_MITIGATION_RETPOLINE),+retpoline+retpoline_external_thunk+retpoline_indirect_branches+retpoline_indirect_calls)

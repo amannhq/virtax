@@ -11,6 +11,9 @@ export PATH="$PATH:/usr/sbin:/sbin"
 
 cd "$repository"
 export VIRTAX_KERNEL_HEADERS=$tree/linux
+# The module the tests load has their hooks (fail_writebacks, hold_writebacks);
+# a release builds without them.
+export VIRTAX_MODULE_TEST_HOOKS=1
 test=$(cargo test --package virtax-host-module --test memory --no-run --message-format=json |
     grep -o '"executable":"[^"]*/memory-[^"]*"' | cut -d'"' -f4)
 release=$(cat "$tree/linux/include/config/kernel.release")

@@ -1648,26 +1648,38 @@ fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_ro
     stop_putting_away(&control);
 }
 
-pub(crate) fn fail_writebacks(count: u32) {
-    std::fs::write(
-        "/sys/module/virtax_host/parameters/fail_writebacks",
-        format!("{count}\n"),
-    )
-    .expect("the module takes the test's write-back failures");
+/// The parameter `name` of the module's test hooks, which only a module
+/// built with VIRTAX_MODULE_TEST_HOOKS=1 has (the rig builds it so).
+fn hook(name: &str) -> PathBuf {
+    let path = PathBuf::from("/sys/module/virtax_host/parameters").join(name);
+    assert!(
+        path.exists(),
+        "the module was built without test hooks: {name} needs a module built with VIRTAX_MODULE_TEST_HOOKS=1"
+    );
+    path
 }
 
-/// Holds the next batch's finish until dropped: made
-/// once the away thread waits in it, the batch's entries still put away.
-pub(crate) struct HeldWriteback;
+/// Fails the test at once, saying why, on a module built without test hooks.
+pub(crate) fn test_hooks() {
+    hook("fail_writebacks");
+    hook("hold_writebacks");
+}
 
-const HOLD_WRITEBACKS: &str = "/sys/module/virtax_host/parameters/hold_writebacks";
+pub(crate) fn fail_writebacks(count: u32) {
+    std::fs::write(hook("fail_writebacks"), format!("{count}\n"))
+        .expect("the module takes the test's write-back failures");
+}
+
+/// Holds the next batch's finish until dropped: made once the away thread
+/// waits in it, the batch's entries still put away.
+pub(crate) struct HeldWriteback(PathBuf);
 
 impl HeldWriteback {
     pub(crate) fn held() -> Self {
-        std::fs::write(HOLD_WRITEBACKS, "1\n").expect("the module holds a write-back for the test");
-        let held = Self;
+        let held = Self(hook("hold_writebacks"));
+        std::fs::write(&held.0, "1\n").expect("the module holds a write-back for the test");
         let deadline = Instant::now() + Duration::from_secs(30);
-        while std::fs::read_to_string(HOLD_WRITEBACKS)
+        while std::fs::read_to_string(&held.0)
             .expect("the module says whether it holds a write-back")
             .trim()
             != "2"
@@ -1681,12 +1693,12 @@ impl HeldWriteback {
 
 impl Drop for HeldWriteback {
     fn drop(&mut self) {
-        let _ = std::fs::write(HOLD_WRITEBACKS, "0\n");
+        let _ = std::fs::write(&self.0, "0\n");
     }
 }
 
 fn writebacks_left_to_fail() -> u32 {
-    std::fs::read_to_string("/sys/module/virtax_host/parameters/fail_writebacks")
+    std::fs::read_to_string(hook("fail_writebacks"))
         .expect("the module says its write-back failures left")
         .trim()
         .parse()
@@ -1716,6 +1728,7 @@ fn kernel_said(since: &str) -> bool {
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memory() {
+    test_hooks();
     const REGION: u64 = 32 * MIB / PAGE;
     let run = std::process::id();
     let control = Control::open().unwrap();

@@ -127,6 +127,7 @@ bool virtax_kept_copy(u64 slot, struct page *into)
 	return true;
 }
 
+#ifdef VIRTAX_TEST_HOOKS
 /*
  * For the module's tests: so many next batches' write-backs are taken as
  * failed, as a disk that refused them would make them.
@@ -165,6 +166,20 @@ void virtax_hold_writeback(void)
 	while (READ_ONCE(hold_writebacks) && !kthread_should_stop())
 		msleep(1);
 }
+
+#else
+
+/* Built without the tests' hooks (VIRTAX_MODULE_TEST_HOOKS): no write-back is failed or held. */
+bool virtax_fail_writeback(void)
+{
+	return false;
+}
+
+void virtax_hold_writeback(void)
+{
+}
+
+#endif
 
 /*
  * Calls of the module (a write or a layer's fill) waiting for the away

@@ -613,9 +613,13 @@ fn a_hand_in_over_pages_put_away_lays_every_page_and_gives_each_slot_back() {
         .expect("the test machine can do this")
         .expect("the test machine can do this");
     let all_away = control.held().expect("the test machine can do this");
-    assert!(
-        incoming.write(10, &other[10..110]).is_err(),
-        "a write over part of a page put away fails"
+    let refused = incoming
+        .write(10, &other[10..110])
+        .expect_err("a write over part of a page put away fails");
+    assert_eq!(
+        refused.raw_os_error(),
+        Some(12),
+        "as a page that is not the layer's own (ENOMEM): {refused}"
     );
     assert_eq!(
         control.held().expect("the test machine can do this"),
@@ -625,6 +629,9 @@ fn a_hand_in_over_pages_put_away_lays_every_page_and_gives_each_slot_back() {
     incoming
         .write(0, &other)
         .expect("a hand-in over pages put away lays every page");
+    incoming
+        .write(10, &other[10..110])
+        .expect("the same write over part of a page laid is taken");
     incoming.finish().expect("the test machine can do this");
     let now = control.held().expect("the test machine can do this");
     assert_eq!(
@@ -667,6 +674,7 @@ fn a_hand_in_over_pages_put_away_lays_every_page_and_gives_each_slot_back() {
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_hand_in_over_pages_whose_batch_fails_gives_each_slot_back_once() {
+    crate::away::test_hooks();
     let control = Control::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let name = layer(&format!("put-away-held-{}", std::process::id()));
@@ -710,9 +718,9 @@ fn a_hand_in_over_pages_whose_batch_fails_gives_each_slot_back_once() {
         "every slot written back is given back: {now:?}"
     );
     assert_eq!(
-        now.in_memory.0 - before.in_memory.0 + now.room.0,
-        size + file_size,
-        "the batch's slots wait for its finish, its pages still kept: {now:?}"
+        (now.room.0, now.in_memory.0 - before.in_memory.0),
+        (file_size - in_flight, size + in_flight),
+        "the held batches' slots, and only those, wait for their finish, their pages still kept: {now:?}"
     );
     let said_before = crate::given_back::failures_said().len();
     crate::away::fail_writebacks(2);
