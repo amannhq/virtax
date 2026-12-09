@@ -1609,6 +1609,9 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     drop(log);
                     shared.may_drop();
                     log = layer.log();
+                    // What was written or sealed while the log was let go of
+                    // is looked at before any wait.
+                    continue;
                 }
                 if !log.quiet {
                     log.quiet = true;

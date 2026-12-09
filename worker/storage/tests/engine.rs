@@ -5004,10 +5004,10 @@ fn a_room_keeper_says_writes_wait_after_a_turn_that_let_go_of_too_little() {
     engine.stop();
 }
 
-/// A disk hovering at its reserve, its writes waiting for 300 ms of each
-/// second: each time they wait it is said once, and once that they go on.
+/// Waits shorter than the keeper's half second are not said, nor their end,
+/// and with nothing here to let go of they buy no turns.
 #[test]
-fn a_disk_hovering_at_its_reserve_says_each_wait_once() {
+fn short_waits_are_not_said_and_buy_no_turns() {
     let place = Place::small();
     let engine = place.worker("worker-0");
     let watched = Watched::new(&engine, PLENTY);
@@ -5017,11 +5017,127 @@ fn a_disk_hovering_at_its_reserve_says_each_wait_once() {
         watched.set(PLENTY);
         std::thread::sleep(Duration::from_millis(700));
     }
-    std::thread::sleep(Duration::from_millis(300));
     let kept = engine.room_kept();
-    assert_eq!(kept.short_said, 5, "each of five waits said once: {kept:?}");
-    assert_eq!(kept.back_said, 5, "and each end of them: {kept:?}");
+    assert_eq!(
+        (kept.short_said, kept.back_said),
+        (0, 0),
+        "no wait of 300 ms is said, nor its end: {kept:?}"
+    );
+    assert!(
+        kept.turns <= 3,
+        "five waits in 5 s with nothing to let go of took {} turns",
+        kept.turns
+    );
     drop(watched);
+    engine.stop();
+}
+
+/// A disk hovering at its reserve, its writes waiting a second at a time:
+/// each wait is said once, and once that it ended.
+#[test]
+fn a_disk_hovering_at_its_reserve_says_each_wait_once() {
+    let place = Place::small();
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, PLENTY);
+    for _ in 0..3 {
+        watched.set(0);
+        std::thread::sleep(Duration::from_millis(1000));
+        watched.set(PLENTY);
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    let kept = engine.room_kept();
+    assert_eq!(
+        kept.short_said, 3,
+        "each of three waits said once: {kept:?}"
+    );
+    assert_eq!(kept.back_said, 3, "and each end of them: {kept:?}");
+    drop(watched);
+    engine.stop();
+}
+
+/// Writes waiting are said only once they have gone on waiting half a second
+/// after a turn: not at the first look that finds them waiting.
+#[test]
+fn writes_waiting_are_said_half_a_second_after_a_turn() {
+    let place = Place::small();
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, 0);
+    until_kept(&engine, Duration::from_secs(3), |kept| kept.turns == 1);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(engine.room_kept().short_said, 0, "not said yet");
+    until_kept(&engine, Duration::from_secs(2), |kept| kept.short_said == 1);
+    drop(watched);
+    engine.stop();
+}
+
+/// While the keeper backs off, a local copy that becomes droppable (here what
+/// was written to a live layer, once pushed through whole segments) is let go
+/// of at once, not after the wait.
+#[test]
+fn what_becomes_droppable_is_let_go_of_without_waiting_out_the_back_off() {
+    let place = Place::small();
+    let mut model = Model::new(8 * MIB);
+    open_on(&place, "worker-0");
+    let engine = place.worker("worker-0");
+    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
+    let watched = Watched::new(&engine, 0);
+    let before = until_kept(&engine, Duration::from_secs(6), |kept| kept.turns >= 3);
+    let backing_off = std::time::Instant::now();
+    scribble(&mut model, &disk, 71, 200);
+    settle(&engine);
+    until_kept(&engine, Duration::from_secs(10), |kept| {
+        kept.freed > before.freed
+    });
+    assert!(
+        backing_off.elapsed() < Duration::from_secs(3),
+        "what was pushed was let go of {:?} into a back-off of 4 s",
+        backing_off.elapsed()
+    );
+    drop(watched);
+    model.check(&disk);
+    engine.stop();
+}
+
+/// A layer frozen whole before the worker restarted: while the next run's
+/// keeper backs off, the volume is warmed and the layer opens with its local
+/// copy, which the keeper lets go of at once. Nothing is written or pushed,
+/// so only the layer's opening can wake it.
+#[test]
+fn a_layer_opened_after_a_restart_is_let_go_of_without_waiting_out_the_back_off() {
+    let place = Place::small();
+    let size = 8 * MIB;
+    let volume = VolumeName::from("v");
+    open_on(&place, "worker-0");
+    let mut model = Model::new(size);
+    {
+        let engine = place.worker("worker-0");
+        let disk = engine.warm(&volume).expect("warm");
+        model.write(&disk, 0, &pattern(81, MIB as usize));
+        disk.flush().expect("a flush");
+        engine
+            .freeze(&volume, LayerName::from("v-1"))
+            .expect("freeze");
+        place
+            .record
+            .put("v", size, &["v-0"], Some("v-1"), Some("worker-0"));
+        settle(&engine);
+        engine.stop();
+    }
+    let engine = place.worker("worker-0");
+    let watched = Watched::new(&engine, 0);
+    let before = until_kept(&engine, Duration::from_secs(6), |kept| kept.turns >= 3);
+    let warming = std::time::Instant::now();
+    let disk = engine.warm(&volume).expect("warm");
+    until_kept(&engine, Duration::from_secs(10), |kept| {
+        kept.freed > before.freed
+    });
+    assert!(
+        warming.elapsed() < Duration::from_millis(1500),
+        "the warmed layer's copy was let go of {:?} into a back-off of 4 s",
+        warming.elapsed()
+    );
+    drop(watched);
+    model.check(&disk);
     engine.stop();
 }
 
@@ -5046,40 +5162,6 @@ fn pushes_within_a_segment_do_not_wake_the_room_keeper() {
         after.turns <= before.turns + 1,
         "30 pushes within a segment over 3 s woke {} turns",
         after.turns - before.turns
-    );
-    drop(watched);
-    model.check(&disk);
-    engine.stop();
-}
-
-/// A live layer pushed in part on a worker that then restarts: while its
-/// keeper backs off, the volume is warmed, the layer opens with its local
-/// copy, and the keeper lets the pushed part go at once.
-#[test]
-fn a_layer_opened_after_a_restart_is_let_go_of_without_waiting_out_the_back_off() {
-    let place = Place::small();
-    let mut model = Model::new(8 * MIB);
-    open_on(&place, "worker-0");
-    {
-        let engine = place.worker("worker-0");
-        let disk = engine.warm(&VolumeName::from("v")).expect("warm");
-        scribble(&mut model, &disk, 81, 200);
-        disk.flush().expect("a flush");
-        settle(&engine);
-        engine.stop();
-    }
-    let engine = place.worker("worker-0");
-    let watched = Watched::new(&engine, 0);
-    let before = until_kept(&engine, Duration::from_secs(6), |kept| kept.turns >= 3);
-    let warming = std::time::Instant::now();
-    let disk = engine.warm(&VolumeName::from("v")).expect("warm");
-    until_kept(&engine, Duration::from_secs(10), |kept| {
-        kept.freed > before.freed
-    });
-    assert!(
-        warming.elapsed() < Duration::from_millis(1500),
-        "the warmed layer's pushed part was let go of {:?} into a back-off of 4 s",
-        warming.elapsed()
     );
     drop(watched);
     model.check(&disk);

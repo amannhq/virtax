@@ -20,6 +20,11 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// How often a keeper backing off looks at the disk, which costs nothing,
 /// unlike a turn: writes that begin to wait end the back-off within it.
 const LOOK_BETWEEN: Duration = Duration::from_millis(200);
+/// How long writes go on waiting, after a turn or after the keeper found no
+/// turn could help, before the keeper says that they wait: five of the
+/// watcher's looks, so that a wait of a look or two, or a free figure that
+/// shows a delete a look or two late, says nothing.
+const SAID_AFTER: Duration = Duration::from_millis(500);
 /// How old a reading of the disk may be for the keeper to act on it: the
 /// watcher looks every 100 ms.
 const FRESH: Duration = Duration::from_millis(500);
@@ -61,14 +66,21 @@ struct SeenDisk {
     look: u64,
     /// When the watcher took it.
     at: std::time::Instant,
+    /// How many times, up to this look, the disk's writes went on after
+    /// waiting: the keeper sees each wait end, even one it did not look at.
+    went_on: u64,
 }
 
 /// The disk's writes waiting: what the keeper's turns let go of meanwhile,
-/// whether a turn ran, and whether it said that they wait.
+/// since when, and whether it said that they wait.
 #[derive(Debug, Clone, Copy, Default)]
 struct Waiting {
+    /// The disk's `went_on` when the wait began.
+    went_on: u64,
     freed: u64,
-    turned: bool,
+    /// Since when they have waited after a turn, or since the keeper found
+    /// that no turn could help them.
+    since: Option<std::time::Instant>,
     said: bool,
 }
 
@@ -107,6 +119,8 @@ struct BackingOff {
     until: std::time::Instant,
     wait: Duration,
     seen: u64,
+    /// What the turn before it let go of.
+    freed: u64,
 }
 
 fn allocated(path: &Path) -> u64 {
@@ -282,7 +296,8 @@ impl Engine {
         engine.shared.spawn("virtax-room".to_owned(), move || {
             let mut backing_off: Option<BackingOff> = None;
             // While the disk's writes wait: what turns let go of meanwhile,
-            // whether a turn ran, and whether the WARN was said.
+            // since when they have waited with no turn that could help, and
+            // whether the WARN was said.
             let mut waiting: Option<Waiting> = None;
             // The watcher's last look when the last turn ended: a turn runs
             // only on a look taken after it, which sees what that turn freed.
@@ -308,28 +323,30 @@ impl Engine {
                 if disk.at.elapsed() > FRESH {
                     continue;
                 }
-                match (disk.writes_wait(), waiting) {
-                    (false, Some(was)) => {
-                        waiting = None;
-                        if was.said {
-                            kept.back_said.fetch_add(1, Ordering::Relaxed);
-                            tracing::info!(
-                                free_mib = disk.free >> 20,
-                                "the worker's disk has room again: its writes go on"
-                            );
-                        }
+                if let Some(was) = waiting
+                    && (!disk.writes_wait() || was.went_on != disk.went_on)
+                {
+                    waiting = None;
+                    if was.said {
+                        kept.back_said.fetch_add(1, Ordering::Relaxed);
+                        tracing::info!(
+                            free_mib = disk.free >> 20,
+                            "the worker's disk has room again: its writes go on"
+                        );
                     }
-                    (true, None) => waiting = Some(Waiting::default()),
-                    _ => {}
                 }
-                if disk.look <= ended_at_look {
-                    continue;
+                if disk.writes_wait() && waiting.is_none() {
+                    waiting = Some(Waiting {
+                        went_on: disk.went_on,
+                        ..Waiting::default()
+                    });
                 }
-                // A look taken after a turn that still finds writes waiting:
-                // said once while they wait.
+                // Writes that have gone on waiting SAID_AFTER since a turn, or
+                // since the keeper found no turn would help: said once while
+                // they wait.
                 if let Some(now) = waiting.as_mut()
-                    && now.turned
                     && !now.said
+                    && now.since.is_some_and(|since| since.elapsed() >= SAID_AFTER)
                 {
                     now.said = true;
                     kept.short_said.fetch_add(1, Ordering::Relaxed);
@@ -351,17 +368,26 @@ impl Engine {
                         ),
                     }
                 }
+                if disk.look <= ended_at_look {
+                    continue;
+                }
                 let want = disk.want();
                 if want == 0 {
-                    backing_off = None;
                     continue;
                 }
                 if let Some(off) = backing_off {
                     let now = std::time::Instant::now();
-                    // Writes that begin to wait end the wait: the keeper tries
-                    // for them at once.
-                    let newly_waiting = waiting.is_some_and(|now| !now.turned);
-                    if now < off.until && shared.droppable_count() == off.seen && !newly_waiting {
+                    let droppable = shared.droppable_count() != off.seen;
+                    // Writes that begin to wait end the wait only when the
+                    // last turn let go of something: else no turn can help
+                    // them until something becomes droppable.
+                    let newly_waiting = waiting.is_some_and(|now| now.since.is_none());
+                    if now < off.until && !droppable && !(newly_waiting && off.freed > 0) {
+                        if let Some(now) = waiting.as_mut()
+                            && now.since.is_none()
+                        {
+                            now.since = Some(std::time::Instant::now());
+                        }
                         shared.wait_droppable(off.seen, (off.until - now).min(LOOK_BETWEEN));
                         continue;
                     }
@@ -377,8 +403,13 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .map_or(0, |seen| seen.look);
+                // The clock of a wait starts at the keeper's first chance at
+                // it, and again after a turn that let go of something, which
+                // a look shows only a little later.
                 if let Some(now) = waiting.as_mut() {
-                    now.turned = true;
+                    if now.since.is_none() || freed > 0 {
+                        now.since = Some(std::time::Instant::now());
+                    }
                     now.freed += freed;
                 }
                 kept.turns.fetch_add(1, Ordering::Relaxed);
@@ -394,6 +425,7 @@ impl Engine {
                     until: std::time::Instant::now() + wait,
                     wait,
                     seen,
+                    freed,
                 });
             }
         });
@@ -445,6 +477,9 @@ impl Engine {
                 total,
                 look: seen.map_or(1, |before| before.look + 1),
                 at: std::time::Instant::now(),
+                went_on: seen.map_or(0, |before| {
+                    before.went_on + u64::from(before.writes_wait() && free >= reserve)
+                }),
             };
             *seen = Some(disk);
             let turned = before.is_some_and(|before| before.writes_wait() != disk.writes_wait());
