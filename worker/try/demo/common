@@ -79,7 +79,10 @@ prebuilt_module() {
 # for its tests (cargo's own resolution, so a new dependency counts at once),
 # and the workspace's manifest, lock file, toolchain and cargo configuration.
 module_paths() {
-    cargo metadata --format-version 1 --manifest-path "$repository/Cargo.toml" </dev/null | python3 -I -c '
+    local meta crates file
+    meta=$(cargo metadata --format-version 1 --manifest-path "$repository/Cargo.toml" </dev/null) ||
+        { echo "cargo metadata failed: what the host module is built from is not known" >&2; return 1; }
+    crates=$(python3 -I -c '
 import json, os, sys
 meta = json.load(sys.stdin)
 packages = {package["id"]: package for package in meta["packages"]}
@@ -95,24 +98,34 @@ root = meta["workspace_root"]
 for id in sorted(seen):
     if packages[id]["source"] is None:
         print(os.path.relpath(os.path.dirname(packages[id]["manifest_path"]), root))
-'
-    local file
+' <<<"$meta") || { echo "the crates the host module is built from could not be read from cargo metadata" >&2; return 1; }
+    printf '%s\n' "$crates"
     for file in Cargo.toml Cargo.lock rust-toolchain.toml .cargo; do
         [ ! -e "$repository/$file" ] || echo "$file"
     done
 }
 
+# The parts module_paths names, into the array module_parts, or the gate
+# stops: never a list from a failed reading, and never one without the
+# module's own crate.
+read_module_parts() {
+    local text
+    text=$(module_paths) || { echo "the gate stops: what the host module is built from could not be read" >&2; exit 1; }
+    mapfile -t module_parts <<<"$text"
+    printf '%s\n' "${module_parts[@]}" | grep -qx worker/kernel ||
+        { echo "the gate stops: worker/kernel is not among what the host module is built from (${module_parts[*]})" >&2; exit 1; }
+}
+
 # What the module and its suite are built from: the commit, and the content
 # of every change on top of it to the parts they are built from.
 module_source() {
-    local paths
-    mapfile -t paths < <(module_paths)
-    [ "${#paths[@]}" -gt 1 ] || { echo "the parts of the repository the host module is built from are not found" >&2; exit 1; }
+    local module_parts
+    read_module_parts
     {
-        printf '%s\n' "${paths[@]}"
+        printf '%s\n' "${module_parts[@]}"
         git -C "$repository" rev-parse HEAD
-        git -C "$repository" diff --binary HEAD -- "${paths[@]}"
-        git -C "$repository" ls-files --others --exclude-standard -- "${paths[@]}" |
+        git -C "$repository" diff --binary HEAD -- "${module_parts[@]}"
+        git -C "$repository" ls-files --others --exclude-standard -- "${module_parts[@]}" |
             while read -r file; do sha256sum "$repository/$file"; done
     } | sha256sum | cut -d' ' -f1
 }
@@ -186,10 +199,14 @@ module_gated() {
             exit 1
         fi
         echo "$shipped_sha  $module" | sha256sum --check --quiet || { echo "$module changed while the gate ran" >&2; exit 1; }
-        [ "$(module_source)" = "$source_before" ] || { echo "worker/kernel changed while the gate ran: its two runs may be of two sources" >&2; exit 1; }
+        local source_after module_parts changed
+        source_after=$(module_source)
+        [ "$source_after" = "$source_before" ] || { echo "what the module is built from changed while the gate ran: its two runs may be of two sources" >&2; exit 1; }
+        read_module_parts
+        changed=$(git -C "$repository" status --porcelain -- "${module_parts[@]}")
         printf 'shipped=%s\nhooks=%s\ncommit=%s%s\nsource=%s\nwith the hooks: %s tests ran, none left out\nas shipped: %s tests ran, %s that need the hooks left out\n' \
             "$shipped_sha" "$hooks_sha" "$(git -C "$repository" rev-parse HEAD)" \
-            "$([ -z "$(git -C "$repository" status --porcelain -- $(module_paths))" ] || echo ' with changes to what the module is built from')" \
+            "$([ -z "$changed" ] || echo ' with changes to what the module is built from')" \
             "$source_before" "$hooks_ran" "$shipped_ran" "$shipped_out" >"$passed.part"
         mv "$passed.part" "$passed"
         echo "virtax-demo: this build of the host module passed in a virtual machine first, with its test hooks built in ($hooks_ran tests) and as shipped ($shipped_ran tests)"
