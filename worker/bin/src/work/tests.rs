@@ -402,6 +402,8 @@ struct Module {
     /// takes, as freeing a large layer's pages does; slept outside the
     /// module's own lock.
     gives_up_takes: Option<Duration>,
+    /// A forget panics, once it has taken its time.
+    forget_panics: bool,
     in_use: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// A write at this place in the machine's memory waits until its gate is
     /// opened, as a write that faults its pages in slowly does.
@@ -672,6 +674,10 @@ impl Memory for FakeMemory {
 
     fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome> {
         self.giving_up();
+        assert!(
+            !self.0.lock().unwrap().forget_panics,
+            "the forget of {layer} panics"
+        );
         let mut module = self.0.lock().unwrap();
         let used = module
             .regions

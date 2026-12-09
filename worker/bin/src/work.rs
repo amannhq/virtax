@@ -735,14 +735,10 @@ struct Shared<C, P> {
     /// they were held still: their hand-over sends no connections and
     /// points no nets again.
     redirected: Mutex<BTreeSet<MachineId>>,
-    using: Mutex<BTreeMap<MemoryLayerName, usize>>,
+    using: Mutex<Using>,
     /// The work of the loop's pass that runs on a blocking thread now, each
     /// at most once at a time.
     in_background: Mutex<BTreeSet<Background>>,
-    /// The layers of memory being forgotten in the host module now, decided
-    /// under the `using` lock: a task that comes to use one waits until it is
-    /// gone, and then brings it (see `forget_unused`).
-    forgetting: Mutex<BTreeSet<MemoryLayerName>>,
     routed: Mutex<Option<virtax_network::Routes>>,
     untapped: Mutex<Option<virtax_network::TapName>>,
     called_off: Mutex<BTreeMap<MachineId, PointId>>,
@@ -1140,15 +1136,76 @@ impl<C, P> Drop for Hand<C, P> {
         }
         let mut using = lock(&self.shared.using);
         for layer in self.using.drain(..) {
-            if let Some(count) = using.get_mut(&layer) {
-                *count -= 1;
-                if *count == 0 {
-                    using.remove(&layer);
-                }
-            }
+            unmark(&mut using.marks, &layer);
         }
     }
 }
+
+/// The layers of memory that tasks here use now, and those being forgotten
+/// in the host module now: under one lock, so that a task that comes to use
+/// a layer and a forget of it are decided one after the other.
+#[derive(Debug, Default)]
+struct Using {
+    /// How many tasks use each layer (`Hand::uses`).
+    marks: BTreeMap<MemoryLayerName, usize>,
+    /// How many forgets of each layer run now (`Forgetting`): a task that
+    /// comes to use one waits until it is gone, and then brings it.
+    forgetting: BTreeMap<MemoryLayerName, usize>,
+}
+
+fn unmark(counts: &mut BTreeMap<MemoryLayerName, usize>, layer: &MemoryLayerName) {
+    if let Some(count) = counts.get_mut(layer) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(layer);
+        }
+    }
+}
+
+/// A forget of a layer under way, marked in `Using` while it lives and
+/// unmarked when it ends, however it ends, a panic included.
+struct Forgetting<'a> {
+    using: &'a Mutex<Using>,
+    layer: MemoryLayerName,
+}
+
+impl<'a> Forgetting<'a> {
+    /// Marks `layer` as being forgotten, unless a task uses it now.
+    fn marked(using: &'a Mutex<Using>, layer: &MemoryLayerName) -> Option<Self> {
+        let mut now = lock(using);
+        if now.marks.contains_key(layer) {
+            return None;
+        }
+        *now.forgetting.entry(layer.clone()).or_default() += 1;
+        Some(Self {
+            using,
+            layer: layer.clone(),
+        })
+    }
+}
+
+impl Drop for Forgetting<'_> {
+    fn drop(&mut self) {
+        unmark(&mut lock(self.using).forgetting, &self.layer);
+    }
+}
+
+/// Runs `work` on a blocking thread and waits for it: what calls the host
+/// module to give up a region or a layer frees its pages before it returns,
+/// as long as they are many, and must not hold a thread of the runtime that
+/// every machine's work shares. A panic goes on in the caller.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => done,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        // A blocking task is cancelled only as the runtime shuts down, which
+        // drops the task that waits for it as well.
+        Err(_) => std::future::pending().await,
+    }
+}
+
+/// How long bringing a layer waits for its forget before the log says so.
+const FORGOTTEN_LONG: Duration = Duration::from_secs(3);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1668,7 +1725,6 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 redirected: Mutex::default(),
                 using: Mutex::default(),
                 in_background: Mutex::default(),
-                forgetting: Mutex::default(),
                 routed: Mutex::default(),
                 untapped: Mutex::default(),
                 called_off: Mutex::default(),
@@ -3428,7 +3484,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
             .cloned()
             .collect();
         held.extend(lock(&self.shared.saving).iter().cloned());
-        held.extend(lock(&self.shared.using).keys().cloned());
+        held.extend(lock(&self.shared.using).marks.keys().cloned());
         let absent: BTreeSet<LocalLayer> = local
             .into_iter()
             .filter(|layer| match layer {
@@ -3579,20 +3635,19 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         work: impl FnOnce(&dyn Memory) -> T + Send + 'static,
     ) -> T {
         let memory = Arc::clone(&self.parts.memory);
-        match tokio::task::spawn_blocking(move || work(&*memory)).await {
-            Ok(done) => done,
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
-        }
+        blocking(move || work(&*memory)).await
     }
 
     /// Forgets `layer` in the host module unless something here uses it now:
-    /// a region this worker holds, other than those in `given_up`, a machine
-    /// expected here, or a task that marked it (`Hand::uses`). The last is
-    /// decided under the `using` lock, where the layer is also marked as
-    /// being forgotten: a task that marks it after waits for that mark to go
-    /// (`forgotten`), finds the layer gone and brings it, and one that marked
-    /// it before keeps it. The forget itself runs with no lock held. None
-    /// when it is kept.
+    /// a region this worker holds, other than those in `given_up`, a task
+    /// that marked it (`Hand::uses`), or a machine expected here. The layer
+    /// is marked as being forgotten unless a task has marked it, both under
+    /// the `using` lock: a task that marks it after waits for that mark to
+    /// go (`forgotten`), finds the layer gone and brings it, and one that
+    /// marked it before keeps it. A machine's expected layers are checked
+    /// once the mark stands, since the task that brings them marks them
+    /// before they are expected. The forget itself runs with no lock held.
+    /// None when it is kept.
     fn forget_unused(
         &self,
         layer: &MemoryLayerName,
@@ -3604,30 +3659,38 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     && (region.own == *layer || region.under.contains(layer))
             })
         });
+        if held {
+            return Ok(None);
+        }
+        let Some(_forgetting) = Forgetting::marked(&self.using, layer) else {
+            return Ok(None);
+        };
         let expected = lock(&self.expecting)
             .values()
             .any(|expected| expected.layers.contains(layer));
-        if held || expected {
+        if expected {
             return Ok(None);
         }
-        {
-            let using = lock(&self.using);
-            if using.contains_key(layer) {
-                return Ok(None);
-            }
-            lock(&self.forgetting).insert(layer.clone());
-        }
-        let forgot = self.parts.memory.forget(layer);
-        lock(&self.forgetting).remove(layer);
-        forgot.map(Some)
+        self.parts.memory.forget(layer).map(Some)
     }
 
-    /// Waits until none of `layers` is being forgotten (`forget_unused`).
+    /// Waits until none of `layers` is being forgotten (`forget_unused`),
+    /// and says so once in the log when that takes long.
     async fn forgotten(&self, layers: &[MemoryLayerName]) {
+        let began = Instant::now();
+        let mut said = false;
         while layers
             .iter()
-            .any(|layer| lock(&self.forgetting).contains(layer))
+            .any(|layer| lock(&self.using).forgetting.contains_key(layer))
         {
+            if !said && began.elapsed() >= FORGOTTEN_LONG {
+                tracing::warn!(
+                    ?layers,
+                    waited_ms = began.elapsed().as_millis(),
+                    "bringing layers of memory waits for their forget in the host module, which frees their pages"
+                );
+                said = true;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -3653,7 +3716,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .flat_map(|held| &held.regions)
             .flat_map(|region| region.under.iter().cloned())
             .collect();
-        used.extend(lock(&self.using).keys().cloned());
+        used.extend(lock(&self.using).marks.keys().cloned());
         used.extend(
             lock(&self.expecting)
                 .values()
@@ -3730,7 +3793,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .flat_map(|machine| &machine.regions)
                 .flat_map(|region| region.layers.iter().cloned()),
         );
-        named.extend(lock(&self.using).keys().cloned());
+        named.extend(lock(&self.using).marks.keys().cloned());
         named.extend(
             lock(&self.expecting)
                 .values()
@@ -3777,7 +3840,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
             .cloned()
             .collect();
-        used.extend(lock(&self.using).keys().cloned());
+        used.extend(lock(&self.using).marks.keys().cloned());
         used.extend(
             lock(&self.expecting)
                 .values()
@@ -4499,7 +4562,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if !lock(&self.expecting).contains_key(id) {
             bail!("no machine {id} is on its way here");
         }
-        self.remove_left_over(id)?;
+        {
+            // A removal frees the region's pages: not on a thread of the
+            // runtime every machine's work shares.
+            let (shared, id) = (Arc::clone(self), id.clone());
+            blocking(move || shared.remove_left_over(&id)).await?;
+        }
         laying::drained(&self.attempt_of(id)).await?;
         let started = Instant::now();
         let regions: Vec<Region> = self
@@ -8759,10 +8827,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         work: impl FnOnce(&Shared<C, P>) -> T + Send + 'static,
     ) -> T {
         let shared = Arc::clone(&self.shared);
-        match tokio::task::spawn_blocking(move || work(&shared)).await {
-            Ok(done) => done,
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
-        }
+        blocking(move || work(&shared)).await
     }
 
     /// Removes region `name` from the host module on a blocking thread: the
@@ -8778,7 +8843,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
     fn uses(&mut self, layers: impl IntoIterator<Item = MemoryLayerName>) {
         let mut using = lock(&self.shared.using);
         for layer in layers {
-            *using.entry(layer.clone()).or_default() += 1;
+            *using.marks.entry(layer.clone()).or_default() += 1;
             self.using.push(layer);
         }
     }

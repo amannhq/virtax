@@ -79,7 +79,7 @@ async fn a_layer_a_task_comes_to_use_after_the_pass_read_what_is_used_is_not_for
         vec![layer.clone()],
         "unused when the pass reads"
     );
-    *lock(&shared.using).entry(layer.clone()).or_default() += 1;
+    *lock(&shared.using).marks.entry(layer.clone()).or_default() += 1;
     shared.give_up_now(&state, forgettable).unwrap();
     assert!(in_module(&memory, &layer), "a task uses it now: it is kept");
     assert!(
@@ -89,7 +89,7 @@ async fn a_layer_a_task_comes_to_use_after_the_pass_read_what_is_used_is_not_for
             .any(|change| matches!(change, Change::Gone { .. })),
         "and it is not said gone"
     );
-    lock(&shared.using).remove(&layer);
+    lock(&shared.using).marks.remove(&layer);
     let (state, forgettable) = shared.unused_now();
     shared.give_up_now(&state, forgettable).unwrap();
     assert!(!in_module(&memory, &layer), "unused again, it is given up");
@@ -110,7 +110,7 @@ async fn a_task_that_comes_to_use_a_layer_being_forgotten_waits_for_the_forget_a
         std::thread::spawn(move || shared.give_up_now(&state, forgettable))
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
-    *lock(&shared.using).entry(layer.clone()).or_default() += 1;
+    *lock(&shared.using).marks.entry(layer.clone()).or_default() += 1;
     let started = Instant::now();
     shared.forgotten(std::slice::from_ref(&layer)).await;
     assert!(
@@ -209,5 +209,132 @@ async fn letting_go_of_a_coming_machines_regions_leaves_the_runtime_to_other_wor
     assert!(
         during >= 20,
         "other work went on while the region was removed: {during} ticks in 300 ms"
+    );
+}
+
+/// A task of this worker that has no machine of its own.
+fn hand(shared: &Arc<Shared<Local, FakeProcesses>>) -> Hand<Local, FakeProcesses> {
+    Hand {
+        shared: Arc::clone(shared),
+        running: None,
+        using: Vec::new(),
+        stopping: CancellationToken::new(),
+        at: 0,
+        triggered: None,
+        still: None,
+        attempt: String::new(),
+        again: 0,
+        slowed: None,
+        stalls: 0,
+        fresh: 0,
+    }
+}
+
+/// A forget that panics takes its mark with it: a task that comes to use the
+/// layer afterwards does not wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forget_that_panics_leaves_no_task_waiting_for_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let (local, memory, shared) = alone(&directory);
+    let layer = listed_here(&local, &memory, "m.panics");
+    memory.0.lock().unwrap().forget_panics = true;
+    let forgetting = {
+        let (shared, layer) = (Arc::clone(&shared), layer.clone());
+        std::thread::spawn(move || shared.forget_unused(&layer, &BTreeSet::new()))
+    };
+    assert!(forgetting.join().is_err(), "the forget panicked");
+    let started = Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        shared.forgotten(std::slice::from_ref(&layer)),
+    )
+    .await
+    .expect("nothing waits for a forget that ended in a panic");
+    assert!(started.elapsed() < Duration::from_millis(100));
+}
+
+/// Bringing a layer that is being forgotten waits for the forget and then
+/// finds it gone: it says so to the cluster, and never takes the layer for
+/// one the module still holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn bringing_a_layer_being_forgotten_waits_and_finds_it_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let (local, memory, shared) = alone(&directory);
+    let layer = listed_here(&local, &memory, "m.wakes");
+    memory.0.lock().unwrap().gives_up_takes = Some(Duration::from_millis(400));
+    let (state, forgettable) = shared.unused_now();
+    let giving_up = {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || shared.give_up_now(&state, forgettable))
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    let mut hand = hand(&shared);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        hand.bring_once(std::slice::from_ref(&layer)),
+    )
+    .await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "it waited for the forget under way: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !local
+            .state()
+            .memory
+            .get(&layer)
+            .is_some_and(|found| found.here.contains(&NodeName::from("worker-0"))),
+        "it found the layer gone and told the cluster so, to bring it"
+    );
+    giving_up.join().unwrap().unwrap();
+}
+
+/// Giving up a machine returns once the layers only it had are given up
+/// too: a hibernation or a stop that follows says so only then.
+#[tokio::test(flavor = "multi_thread")]
+async fn giving_up_a_machine_returns_once_its_layers_are_given_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let (local, memory, shared) = alone(&directory);
+    let under = listed_here(&local, &memory, "m.under");
+    let own = MemoryLayerName::from("m.own");
+    let region = RegionName::from("m-region");
+    memory
+        .0
+        .lock()
+        .unwrap()
+        .regions
+        .insert(region.clone(), (vec![under.clone()], own.clone()));
+    let id = MachineId::from("m-given-up");
+    lock(&shared.held).0.insert(
+        id.clone(),
+        HeldMachine {
+            regions: vec![HeldRegion {
+                name: region.clone(),
+                at: 0,
+                size: 4096,
+                under: vec![under.clone()],
+                own,
+            }],
+            taps: Vec::new(),
+            volumes: Vec::new(),
+            left: Vec::new(),
+        },
+    );
+    memory.0.lock().unwrap().gives_up_takes = Some(Duration::from_millis(300));
+    let started = Instant::now();
+    hand(&shared)
+        .give_up_machine(&id, Leaving::Stays)
+        .await
+        .expect("given up");
+    assert!(
+        started.elapsed() >= Duration::from_millis(550),
+        "it waited for the region's removal and the layer's forget: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !in_module(&memory, &under),
+        "the layer only the machine had is gone once it returns"
     );
 }
