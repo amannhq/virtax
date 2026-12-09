@@ -261,7 +261,9 @@ fn undone(slot: u64) void {
 /// dropped and its slots are used. Failed: each kept page goes back into
 /// its layer in place of its slot, while it is still kept (so that a slot
 /// read meanwhile is copied from it, never from the file), and the slots are
-/// free again: nothing is lost, the module says so, and eviction rests.
+/// free again: nothing is lost, the module says so, and eviction rests. A
+/// slot whose page was not put back is given back by whoever changed its
+/// entry, never by the batch as well.
 fn finish() void {
     const target = file orelse return;
     if (draining_len == 0) return;
@@ -275,17 +277,29 @@ fn finish() void {
     if (failure != 0) {
         var restored: u64 = 0;
         for (draining[0..draining_len]) |entry| {
+            // The batch gives a slot back itself only where it put the page
+            // back, or where no layer ever named the slot. Anywhere else
+            // whoever changed the entry since gives it back (a bring, a
+            // take, a write, or the walk of a layer being emptied, which
+            // may not have reached it yet), and the slot is left to them as
+            // a slot written back is.
+            var put_back = entry.store == null;
             if (entry.store) |store| {
                 if (kernel.away.keptGet(entry.slot)) |page| {
                     if (kernel.store.restore(store, entry.index, entry.slot, page)) {
                         restored += 1;
+                        put_back = true;
                     } else {
                         kernel.page.put(page);
                     }
                 }
             }
             if (kernel.away.keptTake(entry.slot)) |page| kernel.page.put(page);
-            undone(entry.slot);
+            if (put_back) {
+                undone(entry.slot);
+            } else {
+                _ = drained(entry.slot);
+            }
         }
         kernel.away.reportFailed(failure, draining_len, restored);
         failed_at = kernel.away.now();

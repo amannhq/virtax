@@ -16,7 +16,7 @@ fn word_of(tag: u64, index: u64, word: u64) -> u64 {
     (tag << 48) ^ (index << 12) ^ word
 }
 
-fn pattern(tag: u64, index: u64) -> Vec<u8> {
+pub(crate) fn pattern(tag: u64, index: u64) -> Vec<u8> {
     let mut page = vec![0u8; PAGE as usize];
     for (word, bytes) in (0..).zip(page.as_chunks_mut::<8>().0) {
         *bytes = word_of(tag, index, word).to_le_bytes();
@@ -39,7 +39,7 @@ fn fill_at(address: &Address, tag: u64, index: u64) {
     }
 }
 
-fn reads_as(page: &[u8], tag: u64, index: u64) -> bool {
+pub(crate) fn reads_as(page: &[u8], tag: u64, index: u64) -> bool {
     (0..)
         .zip(page.as_chunks::<8>().0)
         .all(|(word, bytes)| *bytes == word_of(tag, index, word).to_le_bytes())
@@ -109,7 +109,7 @@ pub(crate) fn put_away<'a>(control: &'a Control, file: &'a File, keep: u64) -> P
     PuttingAway { control, file }
 }
 
-fn stop_putting_away(control: &Control) {
+pub(crate) fn stop_putting_away(control: &Control) {
     ordered(control, None, None).expect("nothing is put away once the regions are gone");
 }
 
@@ -1648,7 +1648,7 @@ fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_ro
     stop_putting_away(&control);
 }
 
-fn fail_writebacks(count: u32) {
+pub(crate) fn fail_writebacks(count: u32) {
     std::fs::write(
         "/sys/module/virtax_host/parameters/fail_writebacks",
         format!("{count}\n"),

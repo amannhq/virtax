@@ -212,8 +212,9 @@ bool virtax_store_put_away(struct xarray *store, u64 index, struct page *page, u
 /*
  * Puts a kept page back in its slot's place, its batch's write-back having
  * failed, taking the caller's reference; false when the entry is no longer
- * that slot (brought back or taken meanwhile), and the reference stays the
- * caller's.
+ * that slot (brought back or taken meanwhile) or the store is being emptied,
+ * and the reference stays the caller's. Then whoever changed the entry, or
+ * the emptying walk, gives the slot back.
  */
 bool virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page *page)
 {
