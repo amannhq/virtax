@@ -50,15 +50,7 @@ void virtax_kept_add(u64 slot, struct page *page);
 struct page *virtax_kept_take(u64 slot);
 struct page *virtax_kept_get(u64 slot);
 void virtax_away_report_failed(int failure, u64 pages, u64 restored);
-/* What virtax_store_restore came to. */
-enum virtax_restored {
-	VIRTAX_RESTORED = 0,
-	/* The entry is no longer the slot: whoever changed it gives the slot back. */
-	VIRTAX_RESTORE_MOVED = 1,
-	/* The store is being emptied: its walk gives the slot back. */
-	VIRTAX_RESTORE_EMPTIED = 2,
-};
-int virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page *page);
+bool virtax_store_restore(struct xarray *store, u64 index, u64 slot, struct page *page);
 void virtax_store_hold(struct xarray *store);
 void virtax_store_put(struct xarray *store);
 bool virtax_kept_copy(u64 slot, struct page *into);

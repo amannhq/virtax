@@ -79,9 +79,7 @@ pub const store = struct {
     extern fn virtax_store_export(of: *Store, to: *File) c_int;
     extern fn virtax_store_slot(of: *Store, index: u64) u64;
     extern fn virtax_store_put_away(of: *Store, index: u64, page: *Page, slot: u64) bool;
-    /// What `restore` came to (enum virtax_restored).
-    pub const Restored = enum(c_int) { restored = 0, moved = 1, emptied = 2 };
-    extern fn virtax_store_restore(of: *Store, index: u64, slot: u64, page: *Page) Restored;
+    extern fn virtax_store_restore(of: *Store, index: u64, slot: u64, page: *Page) bool;
     pub const restore = virtax_store_restore;
     extern fn virtax_store_hold(of: *Store) void;
     extern fn virtax_store_put(of: *Store) void;
