@@ -124,7 +124,7 @@ while read -r package tree_release repository branch tree_commit; do
 
     say "building virtax_host.ko for kernel $kernel_release"
     host_module=$(
-        VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json </dev/null |
+        env -u VIRTAX_MODULE_TEST_HOOKS VIRTAX_KERNEL_HEADERS=$headers cargo build --release --package virtax-host-module --message-format=json </dev/null |
             sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' |
             tail -n 1
     )/module/virtax_host.ko
@@ -135,6 +135,14 @@ while read -r package tree_release repository branch tree_commit; do
     built_for=$("$modinfo_bin" -F vermagic "$host_module" | awk '{print $1}')
     if [ "$built_for" != "$kernel_release" ]; then
         echo "virtax_host.ko for $package was built for kernel ${built_for:-unknown}, not $kernel_release" >&2
+        exit 1
+    fi
+    # The module's test hooks (parameters "for tests:") are built only for the
+    # module's rigs (VIRTAX_MODULE_TEST_HOOKS); a release carries none.
+    parameters=$("$modinfo_bin" -F parm "$host_module")
+    hooks=$(grep ':for tests:' <<<"$parameters" | cut -d: -f1 | paste -sd, -) || true
+    if [ -n "$hooks" ]; then
+        echo "virtax_host.ko for $package has the test hooks $hooks: a release is built without them" >&2
         exit 1
     fi
     mkdir -p "$modules_stage/$kernel_release"

@@ -1,4 +1,5 @@
 #include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/highmem.h>
 #include <linux/moduleparam.h>
 #include <linux/spinlock.h>
@@ -126,6 +127,7 @@ bool virtax_kept_copy(u64 slot, struct page *into)
 	return true;
 }
 
+#ifdef VIRTAX_TEST_HOOKS
 /*
  * For the module's tests: so many next batches' write-backs are taken as
  * failed, as a disk that refused them would make them.
@@ -147,6 +149,37 @@ bool virtax_fail_writeback(void)
 	}
 	return false;
 }
+
+/*
+ * For the module's tests: set to 1, the next batch's finish waits, before it
+ * looks at the write-back, until it is set to 0 again; it reads 2 while the
+ * finish waits. The batch's entries stay put away meanwhile.
+ */
+static uint hold_writebacks;
+module_param(hold_writebacks, uint, 0600);
+MODULE_PARM_DESC(hold_writebacks, "for tests: 1 holds the next batch's finish, reading 2 while held, until set to 0");
+
+void virtax_hold_writeback(void)
+{
+	if (cmpxchg(&hold_writebacks, 1, 2) != 1)
+		return;
+	while (READ_ONCE(hold_writebacks) && !kthread_should_stop())
+		msleep(1);
+}
+
+#else
+
+/* Built without the tests' hooks (VIRTAX_MODULE_TEST_HOOKS): no write-back is failed or held. */
+bool virtax_fail_writeback(void)
+{
+	return false;
+}
+
+void virtax_hold_writeback(void)
+{
+}
+
+#endif
 
 /*
  * Calls of the module (a write or a layer's fill) waiting for the away

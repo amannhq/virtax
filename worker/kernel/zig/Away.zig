@@ -267,6 +267,7 @@ fn undone(slot: u64) void {
 fn finish() void {
     const target = file orelse return;
     if (draining_len == 0) return;
+    kernel.away.holdWriteback();
     var failure: c_int = 0;
     for (first_slots[0..ranges], last_slots[0..ranges]) |from, to| {
         const answer = kernel.file.finish(target, from, to);

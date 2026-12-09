@@ -1,0 +1,97 @@
+# Sourced by in-vm and on-worker: which host module a run of the module's
+# suite loads, and which of its tests run. Needs $repository and $release.
+#
+# Without VIRTAX_TRY_MODULE the module and the suite are built from this
+# checkout with the module's test hooks (VIRTAX_MODULE_TEST_HOOKS=1), in a
+# target directory of their own, target/module-hooks, so that no other build
+# of the module (one that is shipped) ever shares their output; every test
+# runs, and the tests that say they need the hooks must be exactly those in
+# tests/memory/hooked.
+#
+# VIRTAX_TRY_MODULE is the module a host gets, as it was built: it must have
+# no test hooks. The tests listed in tests/memory/hooked, which need them,
+# are skipped by name, and the run says how many; every other test runs.
+#
+# A module passes the gate (worker/try/demo/common) only once both ran: the
+# suite on a build with the hooks from the same source, and the suite on the
+# shipped bytes themselves.
+
+hooked_list=$repository/worker/kernel/tests/memory/hooked
+
+# Whether module $1 has the module's test hooks (parameters "for tests:").
+has_test_hooks() {
+    local parameters
+    parameters=$(modinfo -F parm "$1")
+    grep -q ':for tests:' <<<"$parameters"
+}
+
+# Sets test, module, mode (hooks or shipped) and skips (the arguments that
+# skip the hooked tests in shipped mode), and says which it is.
+choose_module() {
+    export VIRTAX_KERNEL_HEADERS=$tree/linux
+    export CARGO_TARGET_DIR=$repository/target/module-hooks
+    export VIRTAX_MODULE_TEST_HOOKS=1
+    # VIRTAX_TRY_TEST runs another test binary in place of the module's suite,
+    # such as the worker's, for its tests that need the module loaded.
+    local said
+    said=$(cargo test --package virtax-host-module --test memory --no-run --message-format=json </dev/null)
+    test=${VIRTAX_TRY_TEST:-$(grep -o '"executable":"[^"]*/memory-[^"]*"' <<<"$said" | cut -d'"' -f4)}
+    skips=()
+    # Every name in the list is a test of the module's suite: a name that no
+    # test has would leave its test unchecked in both modes.
+    if [ -z "${VIRTAX_TRY_TEST:-}" ]; then
+        local every name stale=""
+        every=$("$test" --list --ignored | sed -n 's/: test$//p')
+        while read -r name; do
+            case "$name" in '' | '#'*) continue ;; esac
+            grep -qxF "$name" <<<"$every" || stale="$stale $name"
+        done <"$hooked_list"
+        [ -z "$stale" ] || { echo "$hooked_list names tests the suite does not have:$stale" >&2; exit 1; }
+    fi
+    if [ -z "${VIRTAX_TRY_MODULE:-}" ]; then
+        mode=hooks
+        # The path cargo says this build used, never another module in target/.
+        module=$(sed -n 's/.*"reason":"build-script-executed".*"package_id":"[^"]*worker\/kernel[^"]*".*"out_dir":"\([^"]*\)".*/\1/p' <<<"$said" |
+            tail -n 1)/module/virtax_host.ko
+        [ -f "$module" ] || { echo "no module was built ($module)" >&2; exit 1; }
+        has_test_hooks "$module" || { echo "$module, built for the suite, has no test hooks" >&2; exit 1; }
+        echo "virtax-try: the module, built with its test hooks, is sha256 $(sha256sum "$module" | cut -d' ' -f1); every test runs"
+    else
+        mode=shipped
+        module=$VIRTAX_TRY_MODULE
+        if has_test_hooks "$module"; then
+            echo "$module has the module's test hooks: VIRTAX_TRY_MODULE is the module a host gets, which has none" >&2
+            exit 1
+        fi
+        local expected=0 listed after
+        listed=$("$test" --list --ignored ${VIRTAX_TRY_FILTER:-} | sed -n 's/: test$//p')
+        while read -r name; do
+            case "$name" in '' | '#'*) continue ;; esac
+            skips+=(--skip "$name")
+            ! grep -qxF "$name" <<<"$listed" || expected=$((expected + 1))
+        done <"$hooked_list"
+        after=$("$test" --list --ignored ${VIRTAX_TRY_FILTER:-} "${skips[@]}" | sed -n 's/: test$//p')
+        local skipped=$(($(grep -c . <<<"$listed" || true) - $(grep -c . <<<"$after" || true)))
+        if [ "$skipped" -ne "$expected" ]; then
+            echo "skipping the tests in $hooked_list leaves out $skipped tests, not the $expected listed there" >&2
+            exit 1
+        fi
+        echo "virtax-try: the module, as a host gets it, is sha256 $(sha256sum "$module" | cut -d' ' -f1), with no test hooks: $skipped tests that need them are skipped"
+    fi
+    [ "$(modinfo -F vermagic "$module" | cut -d' ' -f1)" = "$release" ] || { echo "$module was not built for $release" >&2; exit 1; }
+}
+
+# In hooks mode, with the module's own suite: the tests that said they need
+# the hooks (log $1) are exactly those of tests/memory/hooked that ran.
+hooked_as_listed() {
+    [ "$mode" = hooks ] && [ -z "${VIRTAX_TRY_TEST:-}" ] || return 0
+    local listed said wanted
+    listed=$("$test" --list --ignored ${VIRTAX_TRY_FILTER:-} | sed -n 's/: test$//p')
+    wanted=$(grep -xF -f <(grep -v -e '^$' -e '^#' "$hooked_list") <<<"$listed" | LC_ALL=C sort -u || true)
+    said=$(sed -n 's/.*virtax-try: this test needs the module.s test hooks: \([^ ]*\).*/\1/p' "$1" | tr -d '\r' | LC_ALL=C sort -u)
+    if [ "$said" != "$wanted" ]; then
+        echo "the tests that need the module's test hooks are not those in $hooked_list:" >&2
+        diff <(echo "$wanted") <(echo "$said") >&2 || true
+        return 1
+    fi
+}

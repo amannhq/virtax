@@ -222,9 +222,14 @@ struct page *virtax_store_offer(struct xarray *store, u64 index, struct page *pa
  * write's bytes. A page laid is the store's, and its `fresh` is cleared;
  * where another write laid a page meanwhile, this write's bytes, `bytes`
  * from `offset` into the first page, are copied into that page and this
- * one stays the caller's, as does every page past a failure. An entry that
- * is no page of its own (a slot, a mark, the zero page) fails the write
- * there. `*laid` says how many of the pages were dealt with.
+ * one stays the caller's, as does every page past a failure. A page put
+ * away by an earlier hand-in that was cut off holds bytes no one may read
+ * (the layer is not whole): where this write covers it whole, this write's
+ * page takes its place, and the slot is given back by this write, as by
+ * every changer of an entry. A put-away page this write covers only in
+ * part (its other bytes are in the slot), a mark or the zero page (which
+ * no layer being handed in holds) fails the write there. `*laid` says how
+ * many of the pages were dealt with.
  */
 int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **pages, bool *fresh,
 		     u64 offset, u64 bytes, u64 *laid)
@@ -246,9 +251,21 @@ int virtax_store_lay(struct xarray *store, u64 first, u64 count, struct page **p
 			if (entry) {
 				u64 from = at ? 0 : offset;
 				u64 to = min_t(u64, PAGE_SIZE, offset + bytes - at * PAGE_SIZE);
+				u64 slot = virtax_slot_of(entry);
 				void *into;
 				void *own;
 
+				if (slot && from == 0 && to == PAGE_SIZE) {
+					/* Replacing an entry that is there needs no node. */
+					xas_store(&xas, pages[at]);
+					if (xas_error(&xas))
+						break;
+					fresh[at] = false;
+					counted++;
+					virtax_away_counted(store, -1);
+					virtax_away_free_slot(slot - 1);
+					continue;
+				}
 				if (!virtax_counted(entry)) {
 					failed = -ENOMEM;
 					break;

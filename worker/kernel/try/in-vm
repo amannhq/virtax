@@ -17,21 +17,10 @@ if ! echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --status 2>/d
 fi
 
 cd "$repository"
-export VIRTAX_KERNEL_HEADERS=$tree/linux
-# VIRTAX_TRY_TEST runs another test binary in place of the module's suite,
-# such as the worker's, for its tests that need the module loaded.
-test=${VIRTAX_TRY_TEST:-$(cargo test --package virtax-host-module --test memory --no-run --message-format=json |
-    grep -o '"executable":"[^"]*/memory-[^"]*"' | cut -d'"' -f4)}
 release=$(cat "$tree/linux/include/config/kernel.release")
-module=${VIRTAX_TRY_MODULE:-}
-for built in $(test -n "$module" || ls -t target/debug/build/virtax-host-module/*/out/module/virtax_host.ko); do
-    if [ "$(modinfo -F vermagic "$built" | cut -d' ' -f1)" = "$release" ]; then
-        module=$built
-        break
-    fi
-done
-test -n "$module" || { echo "no module was built for $release" >&2; exit 1; }
-[ "$(modinfo -F vermagic "$module" | cut -d' ' -f1)" = "$release" ] || { echo "$module was not built for $release" >&2; exit 1; }
+# shellcheck source=gate-module
+. "$here/gate-module"
+choose_module
 
 initramfs=$(mktemp -d)
 trap 'rm -rf "$initramfs"' EXIT
@@ -39,6 +28,7 @@ tar -xzf "$cache/alpine.tar.gz" -C "$initramfs"
 cp "$module" "$initramfs/virtax_host.ko"
 cp "$test" "$initramfs/memory-test"
 echo "${VIRTAX_TRY_FILTER:-}" >"$initramfs/filter"
+echo "${skips[*]}" >"$initramfs/skips"
 echo "${VIRTAX_TRY_ROUNDS:-1}" >"$initramfs/rounds"
 echo "${VIRTAX_TRY_STALL_SECONDS:-600}" >"$initramfs/stall"
 echo "VIRTAX_TRY_PAGES=${VIRTAX_TRY_PAGES:-} VIRTAX_TRY_THREADS=${VIRTAX_TRY_THREADS:-} VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-} VIRTAX_TRY_FREEZE_SECONDS=${VIRTAX_TRY_FREEZE_SECONDS:-}" >"$initramfs/environment"
@@ -76,7 +66,13 @@ rounds=$(cat /rounds)
 round=1
 passed=0
 while [ "$round" -le "$rounds" ]; do
-    env $(cat /environment) VIRTAX_TRY_QUIET=1 VIRTAX_TRY_DIR=/tmp VIRTAX_TRY_AWAY_DIR=/disk /memory-test --ignored --nocapture --test-threads 1 $(cat /filter) &
+    # A round starts with no write-back held or failed, whatever a test
+    # process killed in the round before left (its own guard puts them back
+    # only when it ends normally or panics).
+    for hook in hold_writebacks fail_writebacks; do
+        if [ -e "/sys/module/virtax_host/parameters/$hook" ]; then echo 0 >"/sys/module/virtax_host/parameters/$hook"; fi
+    done
+    env $(cat /environment) VIRTAX_TRY_QUIET=1 VIRTAX_TRY_DIR=/tmp VIRTAX_TRY_AWAY_DIR=/disk /memory-test --ignored --nocapture --test-threads 1 $(cat /filter) $(cat /skips) &
     test=$!
     waited=0
     while kill -0 "$test" 2>/dev/null; do
@@ -122,3 +118,4 @@ $as_root qemu-system-x86_64 -enable-kvm -cpu host -smp "${VIRTAX_TRY_CPUS:-4}" -
     -append "console=ttyS0 rdinit=/init panic=-1 quiet" | tee "$cache/module-vm.log"
 grep -q "virtax-try: the test passed" "$cache/module-vm.log"
 grep -q "virtax-try: unloaded" "$cache/module-vm.log"
+hooked_as_listed "$cache/module-vm.log"

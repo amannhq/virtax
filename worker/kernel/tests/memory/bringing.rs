@@ -584,127 +584,237 @@ fn a_layer_forgotten_during_its_hand_in_gives_every_page_back_when_the_hand_in_e
     );
 }
 
-/// A hand-in cut off, its pages then put away (the layer no longer being
-/// filled): a later hand-in over them stops at a page put away, answering
-/// no memory; every page it answered for holds what it wrote, every page
-/// holds wholly what one hand-in wrote, and none is doubled; forgetting the
-/// layer gives every page and slot back.
+/// A hand-in cut off whose pages were then all put away (the layer no
+/// longer being filled): a write over part of one of them fails and changes
+/// nothing; a hand-in again lays every page over them, each slot is given
+/// back once, held's counts come out exact, and the layer finished reads as
+/// the second hand-in wrote it.
 #[test]
 #[ignore = "needs root and the host module loaded"]
-fn a_hand_in_over_pages_put_away_stops_there_and_doubles_nothing() {
+fn a_hand_in_over_pages_put_away_lays_every_page_and_gives_each_slot_back() {
     let control = Control::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let name = layer(&format!("put-away-{}", std::process::id()));
     let size = 32 * MIB;
-    let file = crate::away::File::made("hand-in-over", 64 * MIB);
+    let file_size = 64 * MIB;
+    let file = crate::away::File::made("hand-in-over", file_size);
     let away = crate::away::put_away(&control, &file, 2 * size);
+    let before = control.held().expect("the test machine can do this");
     control
         .receive(&name, Bytes(size))
         .expect("the test machine can do this")
         .expect("the test machine can do this");
     let whole: Vec<u8> = (0..size).map(byte_at).collect();
-    {
-        let incoming = storage
-            .incoming(&name)
-            .expect("the test machine can do this")
-            .expect("the test machine can do this");
-        incoming
-            .write(0, &whole)
-            .expect("the test machine can do this");
-    }
-    control
-        .put_away(Some(&file.host()), Some(Bytes(4 * MIB)))
-        .expect("the test machine can do this");
-    let deadline = Instant::now() + std::time::Duration::from_secs(30);
-    while control
-        .held()
-        .expect("the test machine can do this")
-        .put_away
-        .0
-        < size / 2
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the cut-off layer's pages put away"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    control
-        .put_away(Some(&file.host()), Some(Bytes(2 * size)))
-        .expect("the test machine can do this");
-    let held = control.held().expect("the test machine can do this");
-    let opened = storage_descriptors();
+    handed_in_part(&storage, &name, &whole);
+    put_away_until(&control, &file, size);
+    let other: Vec<u8> = whole.iter().map(|byte| !byte).collect();
     let incoming = storage
         .incoming(&name)
         .expect("the test machine can do this")
         .expect("the test machine can do this");
-    let fd = *storage_descriptors()
-        .difference(&opened)
-        .next()
-        .expect("the hand-in's own descriptor");
-    let other: Vec<u8> = whole.iter().map(|byte| !byte).collect();
-    let mut at = 0usize;
-    let stopped = loop {
-        // SAFETY: a write of the rest of `other`, which lives through the call, on the hand-in's own descriptor.
-        let wrote = unsafe {
-            libc::pwrite(
-                fd,
-                other[at..].as_ptr().cast(),
-                other.len() - at,
-                at as libc::off_t,
-            )
-        };
-        if wrote < 0 {
-            break std::io::Error::last_os_error();
-        }
-        at += wrote as usize;
-        assert!(
-            at < other.len(),
-            "a hand-in over pages put away cannot finish"
-        );
-    };
+    let all_away = control.held().expect("the test machine can do this");
+    let refused = incoming
+        .write(10, &other[10..110])
+        .expect_err("a write over part of a page put away fails");
     assert_eq!(
-        stopped.raw_os_error(),
-        Some(libc::ENOMEM),
-        "it stops at a page put away, answering no memory"
+        refused.raw_os_error(),
+        Some(12),
+        "as a page that is not the layer's own (ENOMEM): {refused}"
     );
-    let laid = at as u64 / PAGE;
+    assert_eq!(
+        control.held().expect("the test machine can do this"),
+        all_away,
+        "and changes nothing"
+    );
+    incoming
+        .write(0, &other)
+        .expect("a hand-in over pages put away lays every page");
+    incoming
+        .write(10, &other[10..110])
+        .expect("the same write over part of a page laid is taken");
+    incoming.finish().expect("the test machine can do this");
     let now = control.held().expect("the test machine can do this");
     assert_eq!(
-        now.in_memory.0 + now.put_away.0,
-        held.in_memory.0 + held.put_away.0,
-        "no page doubled: every page of the layer is in memory or put away, once"
+        (now.put_away, now.room),
+        (Bytes(0), Bytes(file_size)),
+        "every slot given back once: {now:?}"
     );
-    incoming.finish().expect("the test machine can do this");
-    for (index, page) in read_out(&storage, &name) {
-        let range = (index * PAGE) as usize..((index + 1) * PAGE) as usize;
-        let (new, old) = (page == other[range.clone()], page == whole[range]);
-        assert!(
-            new || old,
-            "page {index} holds wholly what one hand-in wrote"
-        );
-        assert!(
-            new || index >= laid,
-            "page {index}, before where the hand-in stopped ({laid} pages answered), holds what it wrote"
-        );
-    }
+    assert_eq!(
+        now.in_memory.0 - before.in_memory.0,
+        size,
+        "every page laid, counted once"
+    );
+    assert!(
+        read_out(&storage, &name) == expected_as(&other, size),
+        "and the layer reads as the second hand-in wrote it"
+    );
     assert!(
         control
             .forget(&name)
             .expect("the test machine can do this")
             .is_ok()
     );
+    assert_eq!(
+        control
+            .held()
+            .expect("the test machine can do this")
+            .in_memory,
+        before.in_memory
+    );
+    drop(away);
+    crate::away::stop_putting_away(&control);
+}
+
+/// A hand-in over the pages of a put-away batch whose write-back is still
+/// to be finished, and then fails: the hand-in lays every page and gives
+/// each slot back; the failed batch finds every page taken, puts none back
+/// and gives no slot back a second time. What is in memory, put away and
+/// the room left add up exactly throughout, and the layer reads as the
+/// hand-in wrote it.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_hand_in_over_pages_whose_batch_fails_gives_each_slot_back_once() {
+    crate::away::test_hooks();
+    let control = Control::open().expect("the test machine can do this");
+    let storage = Storage::open().expect("the test machine can do this");
+    let name = layer(&format!("put-away-held-{}", std::process::id()));
+    let size = 32 * MIB;
+    let file_size = 128 * MIB;
+    let file = crate::away::File::made("hand-in-held", file_size);
+    let away = crate::away::put_away(&control, &file, 2 * size);
+    let before = control.held().expect("the test machine can do this");
+    control
+        .receive(&name, Bytes(size))
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    let whole: Vec<u8> = (0..size).map(byte_at).collect();
+    handed_in_part(&storage, &name, &whole);
+    control
+        .put_away(Some(&file.host()), Some(Bytes(4 * MIB)))
+        .expect("the test machine can do this");
+    wait_put_away(&control, 2 * MIB);
+    let held = crate::away::HeldWriteback::held();
+    let at_hold = control.held().expect("the test machine can do this");
+    let in_flight = file_size - at_hold.room.0 - at_hold.put_away.0;
+    assert!(
+        in_flight > 0,
+        "a batch holds pages of the layer: {at_hold:?}"
+    );
+    control
+        .put_away(Some(&file.host()), Some(Bytes(2 * size)))
+        .expect("the test machine can do this");
+    let other: Vec<u8> = whole.iter().map(|byte| !byte).collect();
+    let incoming = storage
+        .incoming(&name)
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    incoming
+        .write(0, &other)
+        .expect("a hand-in over pages a batch holds lays every page");
+    let now = control.held().expect("the test machine can do this");
+    assert_eq!(
+        now.put_away,
+        Bytes(0),
+        "every slot written back is given back: {now:?}"
+    );
+    assert_eq!(
+        (now.room.0, now.in_memory.0 - before.in_memory.0),
+        (file_size - in_flight, size + in_flight),
+        "the held batches' slots, and only those, wait for their finish, their pages still kept: {now:?}"
+    );
+    let said_before = crate::given_back::failures_said().len();
+    crate::away::fail_writebacks(2);
+    drop(held);
     let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let now = loop {
+        let now = control.held().expect("the test machine can do this");
+        if now.room == Bytes(file_size) {
+            break now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "every slot given back once: {now:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    crate::away::fail_writebacks(0);
+    let said: Vec<(u64, u64)> = crate::given_back::failures_said()
+        .into_iter()
+        .skip(said_before)
+        .collect();
+    println!("virtax-try: failed write-backs over a hand-in: {said:?} (pages, put back)");
+    assert!(
+        !said.is_empty() && said.iter().all(|&(pages, back)| pages > 0 && back == 0),
+        "each failed batch found every page taken by the hand-in: {said:?}"
+    );
+    assert_eq!(
+        (now.put_away, now.in_memory.0 - before.in_memory.0),
+        (Bytes(0), size),
+        "every slot given back once, every page counted once: {now:?}"
+    );
+    incoming.finish().expect("the test machine can do this");
+    assert!(
+        read_out(&storage, &name) == expected_as(&other, size),
+        "the layer reads as the hand-in wrote it"
+    );
+    assert!(
+        control
+            .forget(&name)
+            .expect("the test machine can do this")
+            .is_ok()
+    );
+    let now = control.held().expect("the test machine can do this");
+    assert_eq!(
+        (now.in_memory, now.put_away, now.room),
+        (before.in_memory, Bytes(0), Bytes(file_size))
+    );
+    drop(away);
+    crate::away::stop_putting_away(&control);
+}
+
+/// A hand-in of `bytes` into layer `name`, cut off: the layer is not
+/// finished.
+fn handed_in_part(storage: &Storage, name: &MemoryLayerName, bytes: &[u8]) {
+    let incoming = storage
+        .incoming(name)
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    incoming
+        .write(0, bytes)
+        .expect("the test machine can do this");
+}
+
+/// Orders a small keep and waits until at least `at_least` is put away.
+fn put_away_until(control: &Control, file: &crate::away::File, at_least: u64) {
+    control
+        .put_away(Some(&file.host()), Some(Bytes(4 * MIB)))
+        .expect("the test machine can do this");
+    wait_put_away(control, at_least);
+    control
+        .put_away(Some(&file.host()), Some(Bytes(64 * MIB)))
+        .expect("the test machine can do this");
+}
+
+fn wait_put_away(control: &Control, at_least: u64) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
     while control
         .held()
         .expect("the test machine can do this")
         .put_away
         .0
-        != 0
+        < at_least
     {
-        assert!(Instant::now() < deadline, "every slot given back");
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(Instant::now() < deadline, "pages put away");
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    drop(away);
-    crate::away::stop_putting_away(&control);
+}
+
+/// The pages a layer of `size` holds when `bytes` were handed in whole.
+fn expected_as(bytes: &[u8], size: u64) -> Vec<(u64, Vec<u8>)> {
+    (0..size / PAGE)
+        .map(|index| {
+            let range = (index * PAGE) as usize..((index + 1) * PAGE) as usize;
+            (index, bytes[range].to_vec())
+        })
+        .collect()
 }

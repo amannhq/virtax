@@ -167,7 +167,7 @@ fn holds_into(layer: &MemoryLayerName, into: u64) {
 }
 
 /// The module's lines about failed write-backs, as (pages, put back).
-fn failures_said() -> Vec<(u64, u64)> {
+pub(crate) fn failures_said() -> Vec<(u64, u64)> {
     let mut log = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -536,6 +536,7 @@ fn tried(control: &Control, storage: &Storage, last: Last, attempt: u32) -> bool
 }
 
 fn given_back_once(last: Last) {
+    crate::away::test_hooks();
     let control = Control::open().expect("the test machine can do this");
     let storage = Storage::open().expect("the test machine can do this");
     let reached = (1..=4).any(|attempt| tried(&control, &storage, last, attempt));

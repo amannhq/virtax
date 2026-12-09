@@ -1,0 +1,9 @@
+# The tests that need the module's test hooks (fail_writebacks, hold_writebacks),
+# one full name a line: a run on a module without them (try/gate-module) skips
+# exactly these, and a run with them checks that these are the tests that say so.
+away::a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memory
+bringing::a_hand_in_over_pages_whose_batch_fails_gives_each_slot_back_once
+given_back::a_slot_is_given_back_once_when_a_batch_fails_while_a_forget_empties_its_layer
+given_back::a_slot_is_given_back_once_when_a_batch_fails_while_a_holds_call_empties_its_layer
+given_back::a_slot_is_given_back_once_when_a_batch_fails_while_a_removal_empties_its_layer
+given_back::a_slot_is_given_back_once_when_a_batch_fails_while_a_saves_close_empties_its_layer
