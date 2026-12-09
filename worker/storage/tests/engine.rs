@@ -1957,12 +1957,19 @@ fn memory_far_larger_than_the_pieces_an_engine_holds_is_saved_and_brought_back_w
 struct Refusing {
     inner: Sink,
     refused: u64,
+    /// Whether the write was refused, and how many writes came after.
+    refusing: AtomicBool,
+    after: AtomicU64,
 }
 
 impl PageSink for Refusing {
     fn write(&self, from: u64, data: &[u8]) -> std::io::Result<()> {
         if (from..from + data.len() as u64).contains(&self.refused) {
+            self.refusing.store(true, Ordering::SeqCst);
             return Err(std::io::Error::other("the module refuses the write"));
+        }
+        if self.refusing.load(Ordering::SeqCst) {
+            self.after.fetch_add(1, Ordering::SeqCst);
         }
         self.inner.write(from, data)
     }
@@ -1973,12 +1980,12 @@ impl PageSink for Refusing {
 }
 
 /// One write of a bring failing, whichever of its writers makes it, fails
-/// the bring whole: it says so, and the layer is never finished, so no
-/// region is made over it.
+/// the bring whole: it says so, the other writers write nothing more, and
+/// the layer is never finished, so no region is made over it.
 #[test]
 fn a_bring_one_of_whose_writes_fails_fails_whole_and_never_finishes_its_layer() {
     let place = Place::small();
-    let size = 32 * MIB;
+    let size = 96 * MIB;
     let memory = pattern(41, size as usize);
     let layer = MemoryLayerName::try_from("point-refused").expect("a name");
     let saver = place.worker_with("worker-0", Arc::clone(&place.pool) as Arc<dyn PoolIo>, 4);
@@ -1999,7 +2006,9 @@ fn a_bring_one_of_whose_writes_fails_fails_whole_and_never_finishes_its_layer() 
             written: Mutex::new(Vec::new()),
             finished: AtomicBool::new(false),
         },
-        refused: 17 * MIB + 5,
+        refused: 5,
+        refusing: AtomicBool::new(false),
+        after: AtomicU64::new(0),
     };
     assert!(
         bringer.bring_memory(&layer, &sink).is_err(),
@@ -2008,6 +2017,11 @@ fn a_bring_one_of_whose_writes_fails_fails_whole_and_never_finishes_its_layer() 
     assert!(
         !sink.inner.finished.load(Ordering::SeqCst),
         "and never finishes its layer"
+    );
+    assert!(
+        sink.after.load(Ordering::SeqCst) < 8,
+        "the other writers write nothing more once one write failed, but for those under way: {} writes came after",
+        sink.after.load(Ordering::SeqCst)
     );
 }
 
