@@ -118,9 +118,20 @@ fn a_layer_handed_in_by_several_writers_holds_what_one_writer_hands_in() {
             layer(&format!("one-writer-{run}-{seed}")),
             layer(&format!("four-writers-{run}-{seed}")),
         );
-        handed_in(&control, &storage, &one, size, &stretches, 1);
-        handed_in(&control, &storage, &four, size, &stretches, 4);
         let want = expected(&stretches, size);
+        let before = in_memory(&control);
+        handed_in(&control, &storage, &one, size, &stretches, 1);
+        assert_eq!(
+            in_memory(&control) - before,
+            want.len() as u64 * PAGE,
+            "seed {seed}: each page laid by one writer is counted once"
+        );
+        handed_in(&control, &storage, &four, size, &stretches, 4);
+        assert_eq!(
+            in_memory(&control) - before,
+            2 * want.len() as u64 * PAGE,
+            "seed {seed}: and each laid by four writers"
+        );
         let (by_one, by_four) = (read_out(&storage, &one), read_out(&storage, &four));
         assert_eq!(
             by_one.len(),
@@ -148,7 +159,20 @@ fn a_layer_handed_in_by_several_writers_holds_what_one_writer_hands_in() {
                     .is_ok()
             );
         }
+        assert_eq!(
+            in_memory(&control),
+            before,
+            "seed {seed}: and given back once"
+        );
     }
+}
+
+fn in_memory(control: &Control) -> u64 {
+    control
+        .held()
+        .expect("the test machine can do this")
+        .in_memory
+        .0
 }
 
 /// A write whose bytes cannot all be read from the caller lays only pages
@@ -308,4 +332,294 @@ fn a_layer_is_handed_in_faster_by_more_writers() {
         );
     }
     println!("virtax-try: handed in, GB/s by writers: {rates:?}");
+}
+
+/// Four pages of the caller's buffer, the fourth unreadable.
+struct Faulting(*mut libc::c_void);
+
+impl Faulting {
+    fn new() -> Self {
+        // SAFETY: a private anonymous mapping of four pages, owned here.
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                (4 * PAGE) as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        // SAFETY: the first three pages are mapped and writable.
+        unsafe { std::ptr::write_bytes(mapped.cast::<u8>(), 0x5a, (3 * PAGE) as usize) };
+        // SAFETY: the fourth page of the mapping, made unreadable.
+        let protected = unsafe {
+            libc::mprotect(
+                mapped.cast::<u8>().add((3 * PAGE) as usize).cast(),
+                PAGE as usize,
+                libc::PROT_NONE,
+            )
+        };
+        assert_eq!(protected, 0);
+        Self(mapped)
+    }
+
+    /// The buffer from `from` up to the unreadable page and one page into it.
+    fn from(&self, from: u64) -> &[u8] {
+        // SAFETY: the slice is only handed to the kernel, which reads it with copy_from_user and stops at the unreadable page.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.0.cast::<u8>().add(from as usize),
+                (4 * PAGE - from) as usize,
+            )
+        }
+    }
+}
+
+impl Drop for Faulting {
+    fn drop(&mut self) {
+        // SAFETY: the mapping was made by new and is unmapped once.
+        unsafe { libc::munmap(self.0, (4 * PAGE) as usize) };
+    }
+}
+
+/// A write that runs into an unreadable page in the middle of a page of
+/// the layer lays the pages it copied whole, and not the one it copied in
+/// part: three pages here, the third ending a quarter into the layer's
+/// fourth page.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_write_that_faults_in_the_middle_of_a_page_lays_only_the_pages_copied_whole() {
+    let control = Control::open().expect("the test machine can do this");
+    let storage = Storage::open().expect("the test machine can do this");
+    let name = layer(&format!("mid-page-{}", std::process::id()));
+    control
+        .receive(&name, Bytes(16 * PAGE))
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    let incoming = storage
+        .incoming(&name)
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    let buffer = Faulting::new();
+    let before = in_memory(&control);
+    let failed = incoming.write(PAGE / 4, buffer.from(0));
+    assert_eq!(
+        failed.map_err(|error| error.raw_os_error()),
+        Err(Some(libc::EFAULT)),
+        "the write cannot read all its bytes"
+    );
+    let laid = control
+        .holds(&name)
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    assert_eq!(
+        crate::common::pages(&laid),
+        vec![(0, 3)],
+        "the three pages copied whole are laid, the fourth, copied in part, is not"
+    );
+    assert_eq!(in_memory(&control) - before, 3 * PAGE, "and counted once");
+    incoming.finish().expect("the test machine can do this");
+    for (index, page) in read_out(&storage, &name) {
+        for (at, byte) in (0..).zip(&page) {
+            let want = if index * PAGE + at >= PAGE / 4 {
+                0x5a
+            } else {
+                0
+            };
+            assert_eq!(*byte, want, "page {index} byte {at}");
+        }
+    }
+    assert!(
+        control
+            .forget(&name)
+            .expect("the test machine can do this")
+            .is_ok()
+    );
+    assert_eq!(in_memory(&control), before);
+}
+
+/// A bring cut off and tried again: the layer is handed in again in full
+/// over the pages the first try laid, and once finished holds every page
+/// as written, each counted once.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_hand_in_tried_again_over_the_pages_laid_holds_every_page_once() {
+    let control = Control::open().expect("the test machine can do this");
+    let storage = Storage::open().expect("the test machine can do this");
+    let name = layer(&format!("again-{}", std::process::id()));
+    let size = 16 * MIB;
+    let stretches = vec![(0, size, true)];
+    let before = in_memory(&control);
+    control
+        .receive(&name, Bytes(size))
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    {
+        let incoming = storage
+            .incoming(&name)
+            .expect("the test machine can do this")
+            .expect("the test machine can do this");
+        let half: Vec<u8> = (0..size / 2 + 100).map(byte_at).collect();
+        incoming
+            .write(0, &half)
+            .expect("the test machine can do this");
+    }
+    let incoming = storage
+        .incoming(&name)
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    std::thread::scope(|scope| {
+        for writer in 0..4u64 {
+            let incoming = &incoming;
+            scope.spawn(move || {
+                let mut at = writer * MIB;
+                while at < size {
+                    let bytes: Vec<u8> = (at..at + MIB).map(byte_at).collect();
+                    incoming
+                        .write(at, &bytes)
+                        .expect("the test machine can do this");
+                    at += 4 * MIB;
+                }
+            });
+        }
+    });
+    incoming.finish().expect("the test machine can do this");
+    assert_eq!(
+        in_memory(&control) - before,
+        size,
+        "every page counted once, those laid twice too"
+    );
+    assert!(
+        read_out(&storage, &name) == expected(&stretches, size),
+        "every page as written"
+    );
+    assert!(
+        control
+            .forget(&name)
+            .expect("the test machine can do this")
+            .is_ok()
+    );
+    assert_eq!(in_memory(&control), before);
+}
+
+/// A layer forgotten while a hand-in has it goes on taking writes until the
+/// hand-in ends, and then every page it laid is given back.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_layer_forgotten_during_its_hand_in_gives_every_page_back_when_the_hand_in_ends() {
+    let control = Control::open().expect("the test machine can do this");
+    let storage = Storage::open().expect("the test machine can do this");
+    let name = layer(&format!("forgotten-{}", std::process::id()));
+    let size = 8 * MIB;
+    let before = in_memory(&control);
+    control
+        .receive(&name, Bytes(size))
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    let incoming = storage
+        .incoming(&name)
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    let piece: Vec<u8> = (0..MIB).map(byte_at).collect();
+    incoming
+        .write(0, &piece)
+        .expect("the test machine can do this");
+    assert!(
+        control
+            .forget(&name)
+            .expect("the test machine can do this")
+            .is_ok()
+    );
+    incoming.write(MIB, &piece).expect("the hand-in goes on");
+    assert_eq!(in_memory(&control) - before, 2 * MIB);
+    drop(incoming);
+    assert_eq!(in_memory(&control), before, "every page given back");
+    assert_eq!(
+        control.held().expect("the test machine can do this").layers,
+        0
+    );
+}
+
+/// A hand-in cut off, its pages then put away (the layer no longer being
+/// filled): a later hand-in over them stops at the first page put away,
+/// laying what came before it and doubling nothing; forgetting the layer
+/// gives every page and slot back.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_hand_in_over_pages_put_away_stops_there_and_doubles_nothing() {
+    let control = Control::open().expect("the test machine can do this");
+    let storage = Storage::open().expect("the test machine can do this");
+    let name = layer(&format!("put-away-{}", std::process::id()));
+    let size = 32 * MIB;
+    let file = crate::away::File::made("hand-in-over", 64 * MIB);
+    let away = crate::away::put_away(&control, &file, 2 * size);
+    control
+        .receive(&name, Bytes(size))
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    let whole: Vec<u8> = (0..size).map(byte_at).collect();
+    {
+        let incoming = storage
+            .incoming(&name)
+            .expect("the test machine can do this")
+            .expect("the test machine can do this");
+        incoming
+            .write(0, &whole)
+            .expect("the test machine can do this");
+    }
+    control
+        .put_away(Some(&file.host()), Some(Bytes(4 * MIB)))
+        .expect("the test machine can do this");
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    while control
+        .held()
+        .expect("the test machine can do this")
+        .put_away
+        .0
+        < size / 2
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the cut-off layer's pages put away"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    control
+        .put_away(Some(&file.host()), Some(Bytes(2 * size)))
+        .expect("the test machine can do this");
+    let held = control.held().expect("the test machine can do this");
+    let incoming = storage
+        .incoming(&name)
+        .expect("the test machine can do this")
+        .expect("the test machine can do this");
+    let again = incoming.write(0, &whole);
+    assert!(again.is_err(), "a hand-in over a page put away stops there");
+    let now = control.held().expect("the test machine can do this");
+    assert_eq!(
+        now.in_memory.0 + now.put_away.0,
+        held.in_memory.0 + held.put_away.0,
+        "no page doubled: every page of the layer is in memory or put away, once"
+    );
+    drop(incoming);
+    assert!(
+        control
+            .forget(&name)
+            .expect("the test machine can do this")
+            .is_ok()
+    );
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while control
+        .held()
+        .expect("the test machine can do this")
+        .put_away
+        .0
+        != 0
+    {
+        assert!(Instant::now() < deadline, "every slot given back");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(away);
+    crate::away::stop_putting_away(&control);
 }
