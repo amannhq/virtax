@@ -1141,3 +1141,6 @@ pub(crate) fn nodes(cluster: &crate::Cluster) -> Nodes {
 #[cfg(test)]
 #[path = "proposer_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod raise_due_tests;
