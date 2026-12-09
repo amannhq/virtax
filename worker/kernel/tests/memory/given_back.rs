@@ -167,7 +167,7 @@ fn holds_into(layer: &MemoryLayerName, into: u64) {
 }
 
 /// The module's lines about failed write-backs, as (pages, put back).
-fn failures_said() -> Vec<(u64, u64)> {
+pub(crate) fn failures_said() -> Vec<(u64, u64)> {
     let mut log = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)

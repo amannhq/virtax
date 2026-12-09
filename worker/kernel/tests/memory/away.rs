@@ -1656,6 +1656,35 @@ pub(crate) fn fail_writebacks(count: u32) {
     .expect("the module takes the test's write-back failures");
 }
 
+/// Holds the next batch's finish until dropped: made
+/// once the away thread waits in it, the batch's entries still put away.
+pub(crate) struct HeldWriteback;
+
+const HOLD_WRITEBACKS: &str = "/sys/module/virtax_host/parameters/hold_writebacks";
+
+impl HeldWriteback {
+    pub(crate) fn held() -> Self {
+        std::fs::write(HOLD_WRITEBACKS, "1\n").expect("the module holds a write-back for the test");
+        let held = Self;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while std::fs::read_to_string(HOLD_WRITEBACKS)
+            .expect("the module says whether it holds a write-back")
+            .trim()
+            != "2"
+        {
+            assert!(Instant::now() < deadline, "a batch's finish is held");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        held
+    }
+}
+
+impl Drop for HeldWriteback {
+    fn drop(&mut self) {
+        let _ = std::fs::write(HOLD_WRITEBACKS, "0\n");
+    }
+}
+
 fn writebacks_left_to_fail() -> u32 {
     std::fs::read_to_string("/sys/module/virtax_host/parameters/fail_writebacks")
         .expect("the module says its write-back failures left")

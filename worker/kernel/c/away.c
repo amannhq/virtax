@@ -1,4 +1,5 @@
 #include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/highmem.h>
 #include <linux/moduleparam.h>
 #include <linux/spinlock.h>
@@ -146,6 +147,23 @@ bool virtax_fail_writeback(void)
 		left = was;
 	}
 	return false;
+}
+
+/*
+ * For the module's tests: set to 1, the next batch's finish waits, before it
+ * looks at the write-back, until it is set to 0 again; it reads 2 while the
+ * finish waits. The batch's entries stay put away meanwhile.
+ */
+static uint hold_writebacks;
+module_param(hold_writebacks, uint, 0600);
+MODULE_PARM_DESC(hold_writebacks, "for tests: 1 holds the next batch's finish, reading 2 while held, until set to 0");
+
+void virtax_hold_writeback(void)
+{
+	if (cmpxchg(&hold_writebacks, 1, 2) != 1)
+		return;
+	while (READ_ONCE(hold_writebacks) && !kthread_should_stop())
+		msleep(1);
 }
 
 /*
