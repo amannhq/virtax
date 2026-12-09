@@ -4,7 +4,10 @@
 //! size (as the cluster reckons it, `apply::segment_of`), and any off the
 //! smallest segment size a worker uses. It opens the
 //! keep read only and prints counts and segment sizes, nothing else of the
-//! state.
+//! state. Then, per pool volume, the runs of places one segment apart (the
+//! smallest size a worker uses) with the same use: sealed for one layer, or
+//! held for one layer by one worker (and, separately, by one report), how
+//! long they are, and how many runs each layer's places make.
 //!
 //! cargo run --release -p virtax-cluster --example places -- STATE.sqlite
 
@@ -95,5 +98,101 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             counted.off_smallest
         );
     }
+    print_runs(&state, smallest.unwrap_or(64 << 20));
     Ok(())
+}
+
+/// What a place is used as, for runs: sealed for a layer, or held for a
+/// layer by a worker (and the report that granted it when `by_report`).
+fn kind_of(use_: &Use, by_report: bool) -> Option<String> {
+    match use_ {
+        Use::Sealed(sealed) => Some(format!("s {:?}", sealed.layer)),
+        Use::Held(held) if by_report => Some(format!(
+            "h {} {:?} {} {}",
+            held.by, held.layer, held.incarnation, held.sequence
+        )),
+        Use::Held(held) => Some(format!("h {} {:?}", held.by, held.layer)),
+        Use::Free(_) => None,
+    }
+}
+
+/// How many of `lengths` fall in each of the buckets 1, 2, 3-4, 5-8, 9-16,
+/// 17-64, 65-256, 257 and more, and the longest.
+fn buckets(lengths: &[u64]) -> String {
+    let edges = [1, 2, 4, 8, 16, 64, 256, u64::MAX];
+    let mut counted = [0u64; 8];
+    for length in lengths {
+        let at = edges.iter().position(|edge| length <= edge).unwrap_or(7);
+        counted[at] += 1;
+    }
+    format!(
+        "{:?} longest {}",
+        counted,
+        lengths.iter().max().copied().unwrap_or(0)
+    )
+}
+
+fn print_runs(state: &State, step: u64) {
+    println!(
+        "runs, per pool volume and kind: how many, their lengths in places (1, 2, 3-4, 5-8, 9-16, 17-64, 65-256, 257+), the longest; then the kinds (a layer sealed, a layer held by a worker) by how many runs their places make (same buckets)"
+    );
+    let volumes: BTreeSet<&str> = state.segments.iter().map(|s| s.on.as_str()).collect();
+    for on in volumes {
+        let mut used: Vec<(u64, &Use)> = state
+            .segments
+            .iter()
+            .filter(|s| s.on == on)
+            .filter_map(|s| match &s.r#use {
+                Some(Use::Free(_)) | None => None,
+                Some(use_) => Some((s.at, use_)),
+            })
+            .collect();
+        used.sort_by_key(|(at, _)| *at);
+        for (name, by_report) in [("by layer and holder", false), ("by report", true)] {
+            let mut held = Vec::new();
+            let mut sealed = Vec::new();
+            let mut per_layer: BTreeMap<String, u64> = BTreeMap::new();
+            let mut run: Option<(u64, String, u64, bool)> = None;
+            let close = |run: Option<(u64, String, u64, bool)>,
+                         held: &mut Vec<u64>,
+                         sealed: &mut Vec<u64>,
+                         per_layer: &mut BTreeMap<String, u64>| {
+                if let Some((_, kind, length, is_sealed)) = run {
+                    match is_sealed {
+                        true => sealed.push(length),
+                        false => held.push(length),
+                    }
+                    *per_layer.entry(kind).or_default() += 1;
+                }
+            };
+            for (at, use_) in &used {
+                let Some(kind) = kind_of(use_, by_report) else {
+                    continue;
+                };
+                let joins = run
+                    .as_ref()
+                    .is_some_and(|(last, known, _, _)| *known == kind && *last + step == *at);
+                if joins {
+                    if let Some(run) = run.as_mut() {
+                        run.0 = *at;
+                        run.2 += 1;
+                    }
+                } else {
+                    close(run.take(), &mut held, &mut sealed, &mut per_layer);
+                    run = Some((*at, kind, 1, matches!(use_, Use::Sealed(_))));
+                }
+            }
+            close(run.take(), &mut held, &mut sealed, &mut per_layer);
+            let runs_per_layer: Vec<u64> = per_layer.values().copied().collect();
+            println!(
+                "{on} {name}: held {} runs {}; sealed {} runs {}; kinds {} by runs {}",
+                held.len(),
+                buckets(&held),
+                sealed.len(),
+                buckets(&sealed),
+                runs_per_layer.len(),
+                buckets(&runs_per_layer)
+            );
+        }
+    }
 }
