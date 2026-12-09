@@ -100,27 +100,26 @@ impl Shared {
     }
 
     pub fn tell(&self, told: Told) {
-        if matches!(
-            told,
-            Told::Pushed { .. } | Told::Whole { .. } | Told::Dropped(_) | Told::Frozen { .. }
-        ) {
-            self.may_drop();
-        }
         if let Told::Whole {
             layer: AnyLayer::Disk(layer),
             ..
         } = &told
-            && let Ok(mut whole) = self.whole.lock()
         {
-            whole.insert(layer.clone());
+            if let Ok(mut whole) = self.whole.lock() {
+                whole.insert(layer.clone());
+            }
+            // Told whole, a closed layer's directory may be let go of.
+            self.may_drop();
         }
         if !self.is_stopped() {
             self.cluster.tell(told);
         }
     }
 
-    /// Says that a local copy may have become droppable: what was written is
-    /// in the pool, a layer is whole, or a volume is let go of.
+    /// Says that a local copy may have become droppable, once the state that
+    /// makes it so is in place: a layer opened here, or one no longer open,
+    /// pushed or used, what was written pushed through another segment, or
+    /// a layer whole in the pool.
     pub fn may_drop(&self) {
         let (count, changed) = &self.droppable;
         *count

@@ -338,6 +338,9 @@ impl Engine {
         if let Ok(mut layers) = self.layers.lock() {
             layers.insert(layer.name.clone(), Arc::clone(layer));
         }
+        // A layer opened here may already be whole in the pool, or pushed
+        // in part, with its local copy here: the room keeper may let it go.
+        self.shared.may_drop();
     }
 
     fn start_pushing(&self, layer: &Arc<Layer>) {
@@ -354,6 +357,9 @@ impl Engine {
         if let Ok(mut pushing) = self.pushing.lock() {
             pushing.retain(|held| !whole.contains(&Arc::as_ptr(held)));
             pushing.push(Arc::clone(layer));
+        }
+        if !whole.is_empty() {
+            self.shared.may_drop();
         }
         let shared = Arc::clone(&self.shared);
         let pushed = Arc::clone(layer);
@@ -1379,6 +1385,8 @@ impl Engine {
         }
         tracing::info!(%volume, "a volume is dropped from this worker");
         self.shared.tell(Told::Dropped(volume.clone()));
+        // Its layers are no longer used here: their directories may go.
+        self.shared.may_drop();
         Ok(())
     }
 

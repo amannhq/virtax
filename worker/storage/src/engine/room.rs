@@ -39,6 +39,55 @@ pub(super) struct KeptRoom {
     freed: AtomicU64,
     short_said: AtomicU64,
     back_said: AtomicU64,
+    /// The disk as the watcher saw it last: a turn wants what the disk
+    /// lacks when it runs, not what it lacked when it was asked for.
+    seen: std::sync::Mutex<Option<SeenDisk>>,
+}
+
+/// The worker's disk as the watcher saw it: what is free of `total`, and the
+/// reserve under which a disk's writes wait.
+#[derive(Debug, Clone, Copy)]
+struct SeenDisk {
+    free: u64,
+    reserve: u64,
+    total: u64,
+}
+
+impl SeenDisk {
+    /// How much room to make: under the reserve and a margin of 1/64 of the
+    /// disk, enough for twice the margin above the reserve; else none.
+    fn want(self) -> u64 {
+        let margin = self.total / 64;
+        match self.free < self.reserve.saturating_add(margin) {
+            true => self.reserve.saturating_add(2 * margin) - self.free,
+            false => 0,
+        }
+    }
+
+    /// Whether a disk's writes wait now.
+    fn writes_wait(self) -> bool {
+        self.free < self.reserve
+    }
+}
+
+/// How long the keeper waits after a turn that freed `freed`, less than it
+/// wanted, the wait before it being `before`: twice that while turns free
+/// nothing, up to `BACK_OFF_MOST`, and the first wait again after a turn
+/// that freed something.
+fn next_wait(before: Option<Duration>, freed: u64) -> Duration {
+    match before {
+        Some(wait) if freed == 0 => (wait * 2).min(BACK_OFF_MOST),
+        _ => BACK_OFF_FIRST,
+    }
+}
+
+/// A turn that freed less than it wanted: the keeper waits until `until`,
+/// or until a local copy may have become droppable after `seen`.
+#[derive(Debug, Clone, Copy)]
+struct BackingOff {
+    until: std::time::Instant,
+    wait: Duration,
+    seen: u64,
 }
 
 fn allocated(path: &Path) -> u64 {
@@ -198,46 +247,59 @@ impl Engine {
         freed
     }
 
-    /// Starts the thread that makes room whenever `room_seen` asks for it. A
-    /// turn that frees less than it wanted waits before the next, until a
-    /// local copy may have become droppable (something pushed, made whole or
-    /// let go) or for a time that starts at a second and doubles up to 30
-    /// seconds while turns free nothing: a disk that is short with nothing
-    /// here to let go of is not scanned again and again. It is said once when
-    /// it is so, and once when the disk has room again.
+    /// Starts the thread that makes room whenever `room_seen` asks for it,
+    /// for what the disk lacks as the watcher saw it last. A turn that frees
+    /// less than it wanted waits before the next, until a local copy may
+    /// have become droppable (`Shared::may_drop`) or for a time that starts
+    /// at a second and doubles up to 30 seconds while turns free nothing: a
+    /// disk that is short with nothing here to let go of is not scanned again
+    /// and again. When the disk's writes wait and a turn cannot free enough
+    /// for them, it says so once; and once more when they go on.
     pub(super) fn keep_room(engine: &Arc<Engine>) {
         let weak = Arc::downgrade(engine);
         let wanted = Arc::clone(&engine.wanted);
         let shared = Arc::clone(&engine.shared);
         let kept = Arc::clone(&engine.kept_room);
         engine.shared.spawn("virtax-room".to_owned(), move || {
-            let mut backing_off: Option<(Duration, u64)> = None;
+            let mut backing_off: Option<BackingOff> = None;
             let mut short = false;
             while !shared.is_stopped() {
-                if let Some((wait, seen)) = backing_off {
-                    shared.wait_droppable(seen, wait);
-                    if shared.is_stopped() {
-                        return;
-                    }
-                }
-                let want = {
-                    let (amount, asked) = &*wanted;
-                    let mut amount = amount.lock().unwrap_or_else(PoisonError::into_inner);
-                    if *amount == 0 {
-                        amount = asked
-                            .wait_timeout(amount, LOOK_AGAIN)
+                {
+                    let (asked, asking) = &*wanted;
+                    let mut asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *asked == 0 {
+                        asked = asking
+                            .wait_timeout(asked, LOOK_AGAIN)
                             .unwrap_or_else(PoisonError::into_inner)
                             .0;
                     }
-                    std::mem::take(&mut *amount)
+                    *asked = 0;
+                }
+                let Some(disk) = *kept.seen.lock().unwrap_or_else(PoisonError::into_inner)
+                else {
+                    continue;
                 };
+                if short && !disk.writes_wait() {
+                    short = false;
+                    kept.back_said.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        free_mib = disk.free >> 20,
+                        "the worker's disk has room again: its writes go on"
+                    );
+                }
+                let want = disk.want();
                 if want == 0 {
                     backing_off = None;
-                    if std::mem::take(&mut short) {
-                        kept.back_said.fetch_add(1, Ordering::Relaxed);
-                        tracing::info!("the worker's disk has room again: nothing more is wanted of it");
-                    }
                     continue;
+                }
+                if let Some(off) = backing_off {
+                    let now = std::time::Instant::now();
+                    if now < off.until && shared.droppable_count() == off.seen {
+                        // At most a look's wait at a time: the disk is looked
+                        // at again between, which costs nothing, unlike a turn.
+                        shared.wait_droppable(off.seen, (off.until - now).min(LOOK_AGAIN));
+                        continue;
+                    }
                 }
                 let Some(engine) = weak.upgrade() else {
                     return;
@@ -251,27 +313,25 @@ impl Engine {
                 tracing::debug!(want, freed, "room was made on the worker's disk");
                 if freed >= want {
                     backing_off = None;
-                    if std::mem::take(&mut short) {
-                        kept.back_said.fetch_add(1, Ordering::Relaxed);
-                        tracing::info!(freed_mib = freed >> 20, "the worker's disk has room again: what was wanted is let go of");
-                    }
                     continue;
                 }
-                if !std::mem::replace(&mut short, true) {
+                let lacking = disk.reserve.saturating_sub(disk.free);
+                if disk.writes_wait() && freed < lacking && !std::mem::replace(&mut short, true) {
                     kept.short_said.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
-                        short_mib = (want - freed) >> 20,
-                        want_mib = want >> 20,
-                        freed_mib = freed >> 20,
-                        "the worker's disk is short by {} MiB and nothing here can be let go of: writes wait",
-                        (want - freed) >> 20
+                        short_mib = (lacking - freed) >> 20,
+                        free_mib = disk.free >> 20,
+                        reserve_mib = disk.reserve >> 20,
+                        "the worker's disk is short by {} MiB of its reserve and nothing here can be let go of: its writes wait",
+                        (lacking - freed) >> 20
                     );
                 }
-                let wait = match (backing_off, freed) {
-                    (Some((wait, _)), 0) => (wait * 2).min(BACK_OFF_MOST),
-                    _ => BACK_OFF_FIRST,
-                };
-                backing_off = Some((wait, seen));
+                let wait = next_wait(backing_off.map(|off| off.wait), freed);
+                backing_off = Some(BackingOff {
+                    until: std::time::Instant::now() + wait,
+                    wait,
+                    seen,
+                });
             }
         });
     }
@@ -309,11 +369,44 @@ impl Engine {
                 ),
             }
         }
-        if free < reserve.saturating_add(margin) {
-            let (amount, asked) = &*self.wanted;
-            let mut amount = amount.lock().unwrap_or_else(PoisonError::into_inner);
-            *amount = (*amount).max(enough - free);
-            asked.notify_one();
+        let disk = SeenDisk {
+            free,
+            reserve,
+            total,
+        };
+        *self
+            .kept_room
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(disk);
+        if disk.want() > 0 {
+            let (asked, asking) = &*self.wanted;
+            *asked.lock().unwrap_or_else(PoisonError::into_inner) = 1;
+            asking.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_doubles_only_while_turns_free_nothing_and_stops_at_thirty_seconds() {
+        let first = next_wait(None, 0);
+        assert_eq!(first, BACK_OFF_FIRST);
+        assert_eq!(next_wait(Some(first), 0), 2 * BACK_OFF_FIRST);
+        assert_eq!(
+            next_wait(Some(Duration::from_secs(8)), 0),
+            Duration::from_secs(16)
+        );
+        assert_eq!(next_wait(Some(Duration::from_secs(16)), 0), BACK_OFF_MOST);
+        assert_eq!(next_wait(Some(BACK_OFF_MOST), 0), BACK_OFF_MOST);
+        assert_eq!(
+            next_wait(Some(Duration::from_secs(16)), 1),
+            BACK_OFF_FIRST,
+            "a turn that freed something, if not all it wanted, starts over"
+        );
+        assert_eq!(BACK_OFF_MOST, Duration::from_secs(30));
     }
 }
