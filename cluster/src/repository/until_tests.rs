@@ -13,7 +13,7 @@ fn answered<T: Send + 'static>(
     patience: Duration,
 ) -> Option<Option<T>> {
     let shared = Arc::clone(shared);
-    let repository = Repository::new(Some(Arc::clone(&shared)));
+    let repository = Repository::new(Some(Arc::clone(&shared)), "w1");
     let (done, finished) = mpsc::channel();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()

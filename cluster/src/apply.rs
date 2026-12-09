@@ -393,6 +393,40 @@ pub fn apply_noting(state: &mut proto::State, change: proto::Change) -> (Outcome
     }
 }
 
+/// Applies one of `node`'s own changes, still on its way to agreement, to a
+/// copy of the agreed state, as the agreed change will be applied. A report
+/// that a layer is whole or a point's state kept, naming its places, is
+/// agreed with `node` as its reporter (the node's program names itself when
+/// it stamps a report it proposes), so it is applied here as `node`'s too.
+/// Neither its sequence nor whether `node` may report it is judged here: a
+/// report the cluster will answer as one it applied before is in the view
+/// until it leaves it. Every other change is applied as it is.
+pub(crate) fn apply_own(state: &mut proto::State, change: proto::Change, node: &str) -> Outcome {
+    let own = match &change.change {
+        Some(Change::Reported(reported))
+            if reported.by.is_empty()
+                && reported.made_of.is_some()
+                && matches!(
+                    reported.reported,
+                    Some(Reported::Whole(_) | Reported::Kept(_))
+                ) =>
+        {
+            proto::Reported {
+                by: String::from(node),
+                ..reported.clone()
+            }
+        }
+        _ => return apply(state, change),
+    };
+    match self::reported(state, own) {
+        Ok(answer) => {
+            settle(state);
+            Outcome::Done(answer)
+        }
+        Err(refusal) => Outcome::Refused(refusal),
+    }
+}
+
 /// Applies `change` again to a copy that is where the state was when the
 /// change was first applied, `collected` being what the collection did that
 /// first time. A collection that changed nothing then is not run again, and
