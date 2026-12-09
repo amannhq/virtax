@@ -1603,6 +1603,13 @@ pub fn push(shared: &Arc<Shared>, layer: &Arc<Layer>) {
                     true => Duration::from_millis(20),
                     false => Duration::from_secs(1),
                 };
+                // A segment pushed through by a jump is said before the
+                // loop idles, with the log let go of, not once it breaks.
+                if std::mem::take(&mut crossed) {
+                    drop(log);
+                    shared.may_drop();
+                    log = layer.log();
+                }
                 if !log.quiet {
                     log.quiet = true;
                     layer.changed.notify_all();

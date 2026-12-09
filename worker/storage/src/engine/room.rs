@@ -17,6 +17,12 @@ pub(super) const DROPPED: &str = "%dropped";
 
 /// How long the room keeper waits for a new want before it looks again.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// How often a keeper backing off looks at the disk, which costs nothing,
+/// unlike a turn: writes that begin to wait end the back-off within it.
+const LOOK_BETWEEN: Duration = Duration::from_millis(200);
+/// How old a reading of the disk may be for the keeper to act on it: the
+/// watcher looks every 100 ms.
+const FRESH: Duration = Duration::from_millis(500);
 /// The first wait after a turn that freed less than it wanted.
 const BACK_OFF_FIRST: Duration = Duration::from_secs(1);
 /// The longest wait after turns that freed nothing.
@@ -51,6 +57,19 @@ struct SeenDisk {
     free: u64,
     reserve: u64,
     total: u64,
+    /// Which look of the watcher it is, counted from one.
+    look: u64,
+    /// When the watcher took it.
+    at: std::time::Instant,
+}
+
+/// The disk's writes waiting: what the keeper's turns let go of meanwhile,
+/// whether a turn ran, and whether it said that they wait.
+#[derive(Debug, Clone, Copy, Default)]
+struct Waiting {
+    freed: u64,
+    turned: bool,
+    said: bool,
 }
 
 impl SeenDisk {
@@ -262,7 +281,12 @@ impl Engine {
         let kept = Arc::clone(&engine.kept_room);
         engine.shared.spawn("virtax-room".to_owned(), move || {
             let mut backing_off: Option<BackingOff> = None;
-            let mut short = false;
+            // While the disk's writes wait: what turns let go of meanwhile,
+            // whether a turn ran, and whether the WARN was said.
+            let mut waiting: Option<Waiting> = None;
+            // The watcher's last look when the last turn ended: a turn runs
+            // only on a look taken after it, which sees what that turn freed.
+            let mut ended_at_look = 0;
             while !shared.is_stopped() {
                 {
                     let (asked, asking) = &*wanted;
@@ -279,13 +303,53 @@ impl Engine {
                 else {
                     continue;
                 };
-                if short && !disk.writes_wait() {
-                    short = false;
-                    kept.back_said.fetch_add(1, Ordering::Relaxed);
-                    tracing::info!(
-                        free_mib = disk.free >> 20,
-                        "the worker's disk has room again: its writes go on"
-                    );
+                // A reading the watcher did not renew (it could not see the
+                // disk) is acted on no more: nothing is let go of on it.
+                if disk.at.elapsed() > FRESH {
+                    continue;
+                }
+                match (disk.writes_wait(), waiting) {
+                    (false, Some(was)) => {
+                        waiting = None;
+                        if was.said {
+                            kept.back_said.fetch_add(1, Ordering::Relaxed);
+                            tracing::info!(
+                                free_mib = disk.free >> 20,
+                                "the worker's disk has room again: its writes go on"
+                            );
+                        }
+                    }
+                    (true, None) => waiting = Some(Waiting::default()),
+                    _ => {}
+                }
+                if disk.look <= ended_at_look {
+                    continue;
+                }
+                // A look taken after a turn that still finds writes waiting:
+                // said once while they wait.
+                if let Some(now) = waiting.as_mut()
+                    && now.turned
+                    && !now.said
+                {
+                    now.said = true;
+                    kept.short_said.fetch_add(1, Ordering::Relaxed);
+                    let short_mib = disk.reserve.saturating_sub(disk.free) >> 20;
+                    match now.freed {
+                        0 => tracing::warn!(
+                            short_mib,
+                            free_mib = disk.free >> 20,
+                            reserve_mib = disk.reserve >> 20,
+                            "the worker's disk is short by {short_mib} MiB of its reserve and nothing here can be let go of: its writes wait"
+                        ),
+                        freed => tracing::warn!(
+                            short_mib,
+                            freed_mib = freed >> 20,
+                            free_mib = disk.free >> 20,
+                            reserve_mib = disk.reserve >> 20,
+                            "the worker's disk is short by {short_mib} MiB of its reserve though {} MiB was let go of: its writes wait",
+                            freed >> 20
+                        ),
+                    }
                 }
                 let want = disk.want();
                 if want == 0 {
@@ -294,10 +358,11 @@ impl Engine {
                 }
                 if let Some(off) = backing_off {
                     let now = std::time::Instant::now();
-                    if now < off.until && shared.droppable_count() == off.seen {
-                        // At most a look's wait at a time: the disk is looked
-                        // at again between, which costs nothing, unlike a turn.
-                        shared.wait_droppable(off.seen, (off.until - now).min(LOOK_AGAIN));
+                    // Writes that begin to wait end the wait: the keeper tries
+                    // for them at once.
+                    let newly_waiting = waiting.is_some_and(|now| !now.turned);
+                    if now < off.until && shared.droppable_count() == off.seen && !newly_waiting {
+                        shared.wait_droppable(off.seen, (off.until - now).min(LOOK_BETWEEN));
                         continue;
                     }
                 }
@@ -307,6 +372,15 @@ impl Engine {
                 let seen = shared.droppable_count();
                 let freed = engine.make_room(want);
                 drop(engine);
+                ended_at_look = kept
+                    .seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .map_or(0, |seen| seen.look);
+                if let Some(now) = waiting.as_mut() {
+                    now.turned = true;
+                    now.freed += freed;
+                }
                 kept.turns.fetch_add(1, Ordering::Relaxed);
                 kept.freed.fetch_add(freed, Ordering::Relaxed);
                 crate::metered::evicted(freed);
@@ -314,17 +388,6 @@ impl Engine {
                 if freed >= want {
                     backing_off = None;
                     continue;
-                }
-                let lacking = disk.reserve.saturating_sub(disk.free);
-                if disk.writes_wait() && freed < lacking && !std::mem::replace(&mut short, true) {
-                    kept.short_said.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(
-                        short_mib = (lacking - freed) >> 20,
-                        free_mib = disk.free >> 20,
-                        reserve_mib = disk.reserve >> 20,
-                        "the worker's disk is short by {} MiB of its reserve and nothing here can be let go of: its writes wait",
-                        (lacking - freed) >> 20
-                    );
                 }
                 let wait = next_wait(backing_off.map(|off| off.wait), freed);
                 backing_off = Some(BackingOff {
@@ -369,17 +432,27 @@ impl Engine {
                 ),
             }
         }
-        let disk = SeenDisk {
-            free,
-            reserve,
-            total,
+        let (disk, turned) = {
+            let mut seen = self
+                .kept_room
+                .seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let before = *seen;
+            let disk = SeenDisk {
+                free,
+                reserve,
+                total,
+                look: seen.map_or(1, |before| before.look + 1),
+                at: std::time::Instant::now(),
+            };
+            *seen = Some(disk);
+            let turned = before.is_some_and(|before| before.writes_wait() != disk.writes_wait());
+            (disk, turned)
         };
-        *self
-            .kept_room
-            .seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(disk);
-        if disk.want() > 0 {
+        // Asked for room, and told whenever the disk's writes begin or stop
+        // waiting, so that the keeper sees each wait begin and end.
+        if disk.want() > 0 || turned {
             let (asked, asking) = &*self.wanted;
             *asked.lock().unwrap_or_else(PoisonError::into_inner) = 1;
             asking.notify_one();
