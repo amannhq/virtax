@@ -20,7 +20,9 @@ use super::{EngineError, PageSink, PageSource};
 
 const IN_FLIGHT: usize = 16;
 const BRING_IN_FLIGHT: u64 = 1024;
-const BRING_WRITERS: usize = 4;
+/// Writers handing a brought layer in to the host module: the module lays
+/// each write's pages in one pass, and its rate grows up to eight of them.
+const BRING_WRITERS: usize = 8;
 
 /// Time summed into a counter many threads add to.
 #[derive(Default)]

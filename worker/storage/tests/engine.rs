@@ -1952,6 +1952,65 @@ fn memory_far_larger_than_the_pieces_an_engine_holds_is_saved_and_brought_back_w
     }
 }
 
+/// A sink that refuses the write covering byte `refused`, as a module write
+/// that cannot lay its pages does, and hands every other to `inner`.
+struct Refusing {
+    inner: Sink,
+    refused: u64,
+}
+
+impl PageSink for Refusing {
+    fn write(&self, from: u64, data: &[u8]) -> std::io::Result<()> {
+        if (from..from + data.len() as u64).contains(&self.refused) {
+            return Err(std::io::Error::other("the module refuses the write"));
+        }
+        self.inner.write(from, data)
+    }
+
+    fn finish(&self) -> std::io::Result<()> {
+        self.inner.finish()
+    }
+}
+
+/// One write of a bring failing, whichever of its writers makes it, fails
+/// the bring whole: it says so, and the layer is never finished, so no
+/// region is made over it.
+#[test]
+fn a_bring_one_of_whose_writes_fails_fails_whole_and_never_finishes_its_layer() {
+    let place = Place::small();
+    let size = 32 * MIB;
+    let memory = pattern(41, size as usize);
+    let layer = MemoryLayerName::try_from("point-refused").expect("a name");
+    let saver = place.worker_with("worker-0", Arc::clone(&place.pool) as Arc<dyn PoolIo>, 4);
+    let source = Source {
+        pages: vec![Pages {
+            from: Bytes(0),
+            size: Bytes(size),
+        }],
+        memory,
+        fail_after: None,
+        reads: AtomicU64::new(0),
+    };
+    saver.save_memory(&layer, &source).expect("save");
+    let bringer = place.worker_with("worker-1", Arc::clone(&place.pool) as Arc<dyn PoolIo>, 4);
+    let sink = Refusing {
+        inner: Sink {
+            memory: Mutex::new(vec![0; size as usize]),
+            written: Mutex::new(Vec::new()),
+            finished: AtomicBool::new(false),
+        },
+        refused: 17 * MIB + 5,
+    };
+    assert!(
+        bringer.bring_memory(&layer, &sink).is_err(),
+        "a bring one of whose writes failed fails"
+    );
+    assert!(
+        !sink.inner.finished.load(Ordering::SeqCst),
+        "and never finishes its layer"
+    );
+}
+
 fn segments_of(record: &Record, layer: &AnyLayer) -> usize {
     let state = record.state.lock().expect("record");
     state
