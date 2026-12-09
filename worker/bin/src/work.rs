@@ -6038,7 +6038,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         for layer in &run {
             let forgotten = layer.clone();
             if let Err(error) = self
-                .with_memory(move |memory| memory.forget(&forgotten))
+                .off_the_runtime(move |shared| shared.forget_unused(&forgotten, &BTreeSet::new()))
                 .await
             {
                 tracing::warn!(%id, %layer, "a layer of memory merged into another is not forgotten: {error:#}");
@@ -6130,7 +6130,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         for layer in &replaced {
             let forgotten = layer.clone();
             if let Err(error) = self
-                .with_memory(move |memory| memory.forget(&forgotten))
+                .off_the_runtime(move |shared| shared.forget_unused(&forgotten, &BTreeSet::new()))
                 .await
             {
                 tracing::warn!(%id, %layer, "a layer of memory merged into another is not forgotten: {error:#}");
