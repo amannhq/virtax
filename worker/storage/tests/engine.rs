@@ -1970,6 +1970,9 @@ impl PageSink for Refusing {
         }
         if self.refusing.load(Ordering::SeqCst) {
             self.after.fetch_add(1, Ordering::SeqCst);
+            // Held long enough that the refusing writer has set the bring's
+            // stop flag before this writer can start another write.
+            std::thread::sleep(Duration::from_millis(100));
         }
         self.inner.write(from, data)
     }
@@ -2018,9 +2021,14 @@ fn a_bring_one_of_whose_writes_fails_fails_whole_and_never_finishes_its_layer() 
         !sink.inner.finished.load(Ordering::SeqCst),
         "and never finishes its layer"
     );
+    // A write that starts after the refusal passed the stop flag before the
+    // refusing writer set it, a few instructions after its write returned;
+    // each such write is held 100 ms, so each of the seven other writers can
+    // start at most one, unless that writer is kept off the processor for
+    // 100 ms between two adjacent statements.
     assert!(
-        sink.after.load(Ordering::SeqCst) < 8,
-        "the other writers write nothing more once one write failed, but for those under way: {} writes came after",
+        sink.after.load(Ordering::SeqCst) <= 7,
+        "the other writers write nothing more once one write failed, but for one each that passed the flag before it was set: {} writes came after",
         sink.after.load(Ordering::SeqCst)
     );
 }

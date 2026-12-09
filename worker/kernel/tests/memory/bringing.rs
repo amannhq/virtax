@@ -334,6 +334,19 @@ fn a_layer_is_handed_in_faster_by_more_writers() {
     println!("virtax-try: handed in, GB/s by writers: {rates:?}");
 }
 
+/// The descriptors of this process open on the storage device.
+fn storage_descriptors() -> std::collections::BTreeSet<i32> {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("the test machine can do this")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            std::fs::read_link(entry.path())
+                .is_ok_and(|target| target == std::path::Path::new("/dev/virtax-storage"))
+        })
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
 /// Four pages of the caller's buffer, the fourth unreadable.
 struct Faulting(*mut libc::c_void);
 
@@ -398,17 +411,46 @@ fn a_write_that_faults_in_the_middle_of_a_page_lays_only_the_pages_copied_whole(
         .receive(&name, Bytes(16 * PAGE))
         .expect("the test machine can do this")
         .expect("the test machine can do this");
+    let opened = storage_descriptors();
     let incoming = storage
         .incoming(&name)
         .expect("the test machine can do this")
         .expect("the test machine can do this");
+    let fd = *storage_descriptors()
+        .difference(&opened)
+        .next()
+        .expect("the hand-in's own descriptor");
     let buffer = Faulting::new();
     let before = in_memory(&control);
-    let failed = incoming.write(PAGE / 4, buffer.from(0));
+    let bytes = buffer.from(0);
+    // SAFETY: a write from a buffer of `bytes.len()` bytes on the hand-in's own descriptor; the kernel reads the buffer with copy_from_user and stops at the unreadable page.
+    let first = unsafe {
+        libc::pwrite(
+            fd,
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            (PAGE / 4) as libc::off_t,
+        )
+    };
     assert_eq!(
-        failed.map_err(|error| error.raw_os_error()),
-        Err(Some(libc::EFAULT)),
-        "the write cannot read all its bytes"
+        first,
+        (3 * PAGE - PAGE / 4) as isize,
+        "the first write answers exactly the pages it copied whole"
+    );
+    let rest = &bytes[first as usize..];
+    // SAFETY: as above, from where the first write stopped.
+    let second = unsafe {
+        libc::pwrite(
+            fd,
+            rest.as_ptr().cast(),
+            rest.len(),
+            (3 * PAGE) as libc::off_t,
+        )
+    };
+    assert_eq!(
+        (second, std::io::Error::last_os_error().raw_os_error()),
+        (-1, Some(libc::EFAULT)),
+        "the next, starting with the page it can read only in part, fails and lays nothing"
     );
     let laid = control
         .holds(&name)
@@ -543,9 +585,10 @@ fn a_layer_forgotten_during_its_hand_in_gives_every_page_back_when_the_hand_in_e
 }
 
 /// A hand-in cut off, its pages then put away (the layer no longer being
-/// filled): a later hand-in over them stops at the first page put away,
-/// laying what came before it and doubling nothing; forgetting the layer
-/// gives every page and slot back.
+/// filled): a later hand-in over them stops at a page put away, answering
+/// no memory; every page it answered for holds what it wrote, every page
+/// holds wholly what one hand-in wrote, and none is doubled; forgetting the
+/// layer gives every page and slot back.
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn a_hand_in_over_pages_put_away_stops_there_and_doubles_nothing() {
@@ -590,19 +633,61 @@ fn a_hand_in_over_pages_put_away_stops_there_and_doubles_nothing() {
         .put_away(Some(&file.host()), Some(Bytes(2 * size)))
         .expect("the test machine can do this");
     let held = control.held().expect("the test machine can do this");
+    let opened = storage_descriptors();
     let incoming = storage
         .incoming(&name)
         .expect("the test machine can do this")
         .expect("the test machine can do this");
-    let again = incoming.write(0, &whole);
-    assert!(again.is_err(), "a hand-in over a page put away stops there");
+    let fd = *storage_descriptors()
+        .difference(&opened)
+        .next()
+        .expect("the hand-in's own descriptor");
+    let other: Vec<u8> = whole.iter().map(|byte| !byte).collect();
+    let mut at = 0usize;
+    let stopped = loop {
+        // SAFETY: a write of the rest of `other`, which lives through the call, on the hand-in's own descriptor.
+        let wrote = unsafe {
+            libc::pwrite(
+                fd,
+                other[at..].as_ptr().cast(),
+                other.len() - at,
+                at as libc::off_t,
+            )
+        };
+        if wrote < 0 {
+            break std::io::Error::last_os_error();
+        }
+        at += wrote as usize;
+        assert!(
+            at < other.len(),
+            "a hand-in over pages put away cannot finish"
+        );
+    };
+    assert_eq!(
+        stopped.raw_os_error(),
+        Some(libc::ENOMEM),
+        "it stops at a page put away, answering no memory"
+    );
+    let laid = at as u64 / PAGE;
     let now = control.held().expect("the test machine can do this");
     assert_eq!(
         now.in_memory.0 + now.put_away.0,
         held.in_memory.0 + held.put_away.0,
         "no page doubled: every page of the layer is in memory or put away, once"
     );
-    drop(incoming);
+    incoming.finish().expect("the test machine can do this");
+    for (index, page) in read_out(&storage, &name) {
+        let range = (index * PAGE) as usize..((index + 1) * PAGE) as usize;
+        let (new, old) = (page == other[range.clone()], page == whole[range]);
+        assert!(
+            new || old,
+            "page {index} holds wholly what one hand-in wrote"
+        );
+        assert!(
+            new || index >= laid,
+            "page {index}, before where the hand-in stopped ({laid} pages answered), holds what it wrote"
+        );
+    }
     assert!(
         control
             .forget(&name)
