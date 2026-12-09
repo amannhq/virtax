@@ -2,9 +2,8 @@ use virtax_host_module::MemoryLayerName;
 use virtax_machine::VolumeName;
 
 use crate::engine::{
-    AnyLayer, Chain, LayerName, LiveLeft, LocalLayer, NewestCheckpoint, NoSuchLayer, NoSuchPoint,
-    NoSuchVolume, NodeName, PointId, PoolFull, PoolName, SeenFile, Segment, Tail, Told, Use,
-    Volume,
+    AnyLayer, Chain, LayerName, LiveLeft, NewestCheckpoint, NoSuchLayer, NoSuchPoint, NoSuchVolume,
+    NodeName, PointId, PoolFull, PoolName, SeenFile, Segment, Tail, Told, Use, Volume,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -60,25 +59,6 @@ pub fn any_layer_out(layer: &AnyLayer) -> crate::AnyLayer {
             AnyLayer::Disk(name) => crate::any_layer::Kind::Disk(name.as_str().to_owned()),
             AnyLayer::Memory(name) => crate::any_layer::Kind::Memory(name.as_str().to_owned()),
             AnyLayer::State(point) => crate::any_layer::Kind::State(point.as_str().to_owned()),
-        }),
-    }
-}
-
-fn local_layer(layer: crate::AnyLayer) -> Result<LocalLayer, Unreadable> {
-    match any_layer(Some(layer))? {
-        AnyLayer::Disk(name) => Ok(LocalLayer::Disk(name)),
-        AnyLayer::Memory(name) => Ok(LocalLayer::Memory(name)),
-        AnyLayer::State(_) => Err(Unreadable(
-            "a point's state, which this worker keeps nothing of on its own disk",
-        )),
-    }
-}
-
-pub fn local_layer_out(layer: &LocalLayer) -> crate::AnyLayer {
-    crate::AnyLayer {
-        kind: Some(match layer {
-            LocalLayer::Disk(name) => crate::any_layer::Kind::Disk(name.as_str().to_owned()),
-            LocalLayer::Memory(name) => crate::any_layer::Kind::Memory(name.as_str().to_owned()),
         }),
     }
 }
@@ -382,7 +362,10 @@ pub enum Order {
         volume: VolumeName,
         size: u64,
     },
-    Forget(Vec<LocalLayer>),
+    /// Forget the layers, and the points' states, the worker names: what is
+    /// kept here of a layer of disk or memory, and what was told of any of
+    /// them, which is told again no more.
+    Forget(Vec<AnyLayer>),
     Local,
     Release(VolumeName),
     Resume(VolumeName),
@@ -433,7 +416,7 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
         Some(crate::ordered::Order::Forget(forget)) => forget
             .layers
             .into_iter()
-            .map(local_layer)
+            .map(|layer| any_layer(Some(layer)))
             .collect::<Result<_, _>>()
             .map(Order::Forget),
         Some(crate::ordered::Order::Local(crate::OrderLocal {})) => Ok(Order::Local),
@@ -509,6 +492,7 @@ fn places_out(places: Option<&[(PoolName, u64)]>) -> Option<crate::Places> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::LocalLayer;
 
     fn kept() -> Vec<LocalLayer> {
         vec![
@@ -530,7 +514,12 @@ mod tests {
             })),
             trace: None,
         };
-        assert_eq!(order(forget), Ok(Order::Forget(kept())));
+        assert_eq!(
+            order(forget),
+            Ok(Order::Forget(
+                kept().into_iter().map(AnyLayer::from).collect()
+            ))
+        );
         let local = crate::Ordered {
             order: Some(crate::ordered::Order::Local(crate::OrderLocal {})),
             trace: None,
@@ -542,7 +531,11 @@ mod tests {
             })),
             trace: None,
         };
-        assert!(order(state).is_err());
+        assert_eq!(
+            order(state),
+            Ok(Order::Forget(vec![AnyLayer::State(PointId::from("p1"))])),
+            "a point's state is forgotten too: what was told of it is told again no more"
+        );
     }
 
     #[test]

@@ -141,6 +141,21 @@ pub trait Cluster: Send + Sync + 'static {
         async {}
     }
 
+    /// Whether a report of this node's own that `thing` (a layer, or a point's
+    /// state) is whole or kept is on its way to the cluster: proposed, and not
+    /// agreed or refused yet. Its view may show it applied already.
+    fn own_report_pending(&self, _thing: &AnyLayer) -> bool {
+        false
+    }
+
+    /// Whether this worker follows the cluster now, as [`Cluster::follows`]
+    /// waits for: its view has applied a report of this program, so every
+    /// report of an earlier run of it that the cluster agreed is in the view,
+    /// and it is not held up.
+    fn follows_now(&self) -> bool {
+        self.held().is_none()
+    }
+
     /// The incarnation and sequence of this worker's last report the cluster
     /// has agreed; nothing before it has agreed one.
     fn agreed_reports(&self) -> (u64, u64) {

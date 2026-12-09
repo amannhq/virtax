@@ -395,17 +395,24 @@ impl Link {
         }
     }
 
-    /// Forgets what was told of layers this worker no longer keeps, so that a
-    /// worker opening the link again is not told they are here.
-    pub fn forgot(&self, layers: &[crate::engine::LocalLayer]) {
+    /// Forgets what was told of layers this worker no longer keeps, and of
+    /// layers and points' states the cluster has no record of any more, so
+    /// that a worker opening the link again is not told of them: that they
+    /// are here, whole, kept, or gave places back.
+    pub fn forgot(&self, layers: &[AnyLayer]) {
         let mut state = self.state();
         for layer in layers {
-            if let crate::engine::LocalLayer::Memory(memory) = layer {
-                state.said.here.remove(memory);
+            match layer {
+                AnyLayer::Memory(memory) => {
+                    state.said.here.remove(memory);
+                }
+                AnyLayer::State(point) => {
+                    state.said.kept.remove(point);
+                }
+                AnyLayer::Disk(_) => {}
             }
-            let layer = AnyLayer::from(layer.clone());
-            state.said.whole.remove(&layer);
-            state.said.given_back.remove(&layer);
+            state.said.whole.remove(layer);
+            state.said.given_back.remove(layer);
         }
     }
 
