@@ -122,7 +122,9 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
     let mut held = crate::state::State::from(generator::start(rules, seed));
     for (at, change) in changes.iter().enumerate() {
         let outcome = apply::apply_to(&mut held, change.clone());
-        if digest(shape, held.agreed()) != afresh[at].0 || told(shape, &outcome) != afresh[at].2 {
+        if digest(shape, &held.clone().into_proto()) != afresh[at].0
+            || told(shape, &outcome) != afresh[at].2
+        {
             differ.push(format!(
                 "seed {seed}, rules {rules}: one state kept across the log differs at change {at}"
             ));
@@ -157,7 +159,9 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
             repository.register(change.clone());
         }
         let view = repository.merged();
-        if digest(shape, view.agreed()) != digest(shape, &view_afresh(&agreed_before, batch)) {
+        if digest(shape, &view.as_ref().clone().into_proto())
+            != digest(shape, &view_afresh(&agreed_before, batch))
+        {
             differ.push(format!(
                 "seed {seed}, rules {rules}: the view with its own changes laid over differs before change {next}"
             ));
@@ -184,7 +188,7 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
             .expect("applied");
         next = last;
         let current = machine.shared().current();
-        if digest(shape, current.state.agreed()) != afresh[next - 1].0 {
+        if digest(shape, &current.state.as_ref().clone().into_proto()) != afresh[next - 1].0 {
             differ.push(format!(
                 "seed {seed}, rules {rules}: what readers are handed differs after change {}",
                 next - 1
@@ -201,7 +205,8 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
                 (log, machine) = open(directory.path()).await;
                 let opened = machine.shared().current();
                 if opened.at.0 != next as u64
-                    || digest(shape, opened.state.agreed()) != afresh[next - 1].0
+                    || digest(shape, &opened.state.as_ref().clone().into_proto())
+                        != afresh[next - 1].0
                 {
                     differ.push(format!(
                         "seed {seed}, rules {rules}: the node opened again at change {} differs",
