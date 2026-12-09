@@ -19,6 +19,8 @@ pub struct Held(pub String);
 
 pub struct Repository {
     shared: Option<Arc<Shared>>,
+    /// This node's name, which its own changes are agreed under.
+    node: String,
     overrides: Mutex<Overrides>,
     merged: Mutex<Option<Merged>>,
     light: Mutex<Option<Merged>>,
@@ -60,9 +62,10 @@ struct Merged {
 }
 
 impl Repository {
-    pub(crate) fn new(shared: Option<Arc<Shared>>) -> Self {
+    pub(crate) fn new(shared: Option<Arc<Shared>>, node: &str) -> Self {
         Self {
             shared,
+            node: String::from(node),
             overrides: Mutex::new(Overrides::default()),
             merged: Mutex::new(None),
             light: Mutex::new(None),
@@ -169,7 +172,7 @@ impl Repository {
         };
         let state = match changes.is_empty() {
             true => Arc::clone(&agreed),
-            false => Arc::new(merge(|| changes, || Arc::clone(&agreed))),
+            false => Arc::new(merge(|| changes, || Arc::clone(&agreed), &self.node)),
         };
         *merged = Some(Merged {
             agreed,
@@ -225,7 +228,7 @@ impl Repository {
         };
         let state = match changes.is_empty() {
             true => Arc::clone(&agreed),
-            false => Arc::new(merge(|| changes, || Arc::clone(&agreed))),
+            false => Arc::new(merge(|| changes, || Arc::clone(&agreed), &self.node)),
         };
         *light = Some(Merged {
             agreed,
@@ -346,15 +349,22 @@ mod until_tests;
 /// The agreed state with `overrides` on top, reading the overrides first: a
 /// change leaves them only once it is agreed, so what is read holds every
 /// change in one or the other.
-fn merge(overrides: impl FnOnce() -> Vec<Change>, agreed: impl FnOnce() -> Arc<State>) -> State {
+fn merge(
+    overrides: impl FnOnce() -> Vec<Change>,
+    agreed: impl FnOnce() -> Arc<State>,
+    node: &str,
+) -> State {
     let overrides = overrides();
     let agreed = agreed();
     let mut state = State::clone(&agreed);
     for change in overrides {
-        let _ = apply::apply(&mut state, change);
+        let _ = apply::apply_own(&mut state, change, node);
     }
     state
 }
+
+#[cfg(test)]
+mod own_tests;
 
 #[cfg(test)]
 mod merged_tests {
@@ -423,6 +433,7 @@ mod merged_tests {
                 false => Arc::clone(&before),
                 true => Arc::clone(&after),
             },
+            "worker-0",
         );
         assert!(
             holds(&state, 7),
@@ -514,7 +525,7 @@ mod light_tests {
                 .collect(),
             ..Default::default()
         };
-        Repository::new(Some(Arc::new(Shared::holding(state))))
+        Repository::new(Some(Arc::new(Shared::holding(state))), "worker-0")
     }
 
     #[test]

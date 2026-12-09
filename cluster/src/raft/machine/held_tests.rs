@@ -334,7 +334,7 @@ async fn a_wait_for_a_change_this_node_will_never_show_ends_with_what_holds_it_u
         Machine::open_applying(&directory.path().join("state.sqlite"), &mut log, FIRST)
             .await
             .expect("the state opens");
-    let repository = crate::Repository::new(Some(machine.shared()));
+    let repository = crate::Repository::new(Some(machine.shared()), "w1");
     let waiting = tokio::spawn(async move { repository.reached(Position(3)).await });
     let entries = || vec![joined(1), raised(2, 2), joined(3)];
     written(&mut log, entries()).await;
@@ -352,7 +352,7 @@ async fn a_wait_for_a_change_this_node_will_never_show_ends_with_what_holds_it_u
         matches!(&ended, Err(crate::Held(why)) if why.contains("rules 2")),
         "{ended:?}"
     );
-    let again = crate::Repository::new(Some(machine.shared()));
+    let again = crate::Repository::new(Some(machine.shared()), "w1");
     assert!(
         again.reached(Position(1)).await.is_ok(),
         "what it does show is reached"

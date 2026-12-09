@@ -154,12 +154,13 @@ impl Cluster {
             None,
             Arc::clone(&heard),
         )?;
+        let repository = Arc::new(Repository::new(None, node.name().as_str()));
         Ok(Self {
             node,
             common,
             proof,
             raft: None,
-            repository: Arc::new(Repository::new(None)),
+            repository,
             proposer: Arc::new(proposer),
             usage: Usages::default(),
             seen: Seen::default(),
@@ -200,7 +201,7 @@ impl Cluster {
             Some(raft.clone()),
             Arc::clone(&heard),
         )?;
-        let repository = Arc::new(Repository::new(Some(shared)));
+        let repository = Arc::new(Repository::new(Some(shared), node.name().as_str()));
         let raft_metrics = raft::metrics::observe(&raft, &common.controls, Arc::clone(&repository));
         let leader = follow_leader(&raft, raft::id(node.name()), Arc::clone(&heard));
         Ok(Self {
