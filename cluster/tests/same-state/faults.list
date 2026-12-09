@@ -23,3 +23,5 @@ move-hands-nothing|cluster/src/apply/pool/segments.rs|a move hands no place over
 whole-frees-other-holders|cluster/src/apply/pool/segments.rs|a whole naming its places frees every other holder's too|s/\} else if held\.by == by \{/} else {/
 give-back-frees-nothing|cluster/src/apply/pool/segments.rs|a give-back frees nothing|s/if theirs \{/if theirs \&\& by.is_empty() {/
 no-layer-held|cluster/src/apply/pool/segments.rs|no layer is ever held|s/(pub\(crate\) fn hold\(&mut self, on: &str, at: u64, held: &Use\) \{)/$1 let held = \&Use::Free(proto::segment::Free {});/
+is-held-never|cluster/src/apply/pool/segments.rs|no layer is ever said held (the read not_let_go asks)|s/self\.held_for\(layer\)\.next\(\)\.is_some\(\)/false/
+collect-skips-non-members|cluster/src/apply/pool.rs|the collection keeps places held by a node that is no member|s/!holds\(layer\) && \(!members\.contains\(held\.by\.as_str\(\)\) \|\| named_first\(layer\)\)/!holds(layer) \&\& named_first(layer)/

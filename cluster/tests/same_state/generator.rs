@@ -793,6 +793,10 @@ pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
         described: None,
         range: None,
     }));
+    log.waiting_for_room();
+    log.leaving_with_places();
+    log.room_over_free_places();
+    log.gateway_on_held_addresses();
     for _ in 0..steps {
         log.step();
     }
@@ -889,7 +893,11 @@ impl Log {
                 true => self.addresses(),
                 false => self.room(),
             },
-            20 | 21 => self.images(),
+            20 => self.images(),
+            21 => match self.dice.roll(3) {
+                0 => self.acme(),
+                _ => self.images(),
+            },
             22 => match self.dice.roll(3) {
                 0 => self.memory(),
                 _ => self.burst(),
@@ -1425,7 +1433,10 @@ impl Log {
                 self.push(C::CreateHost(proto::CreateHost {
                     id: format!("host{id}"),
                     made: self.time(),
-                    hostname: format!("h{id}.zone{zone}.example"),
+                    hostname: match self.dice.roll(4) {
+                        0 => format!("w{id}.h3.zone2.example"),
+                        _ => format!("h{id}.zone{zone}.example"),
+                    },
                     mode: mode as i32,
                     to: Some(proto::HostTarget {
                         machine,
@@ -1535,64 +1546,214 @@ impl Log {
     }
 
     fn addresses(&mut self) {
-        let node = String::from(self.worker());
+        let node = String::from(match self.dice.roll(4) {
+            0 => "i1",
+            _ => self.worker(),
+        });
         let held = (0..self.dice.roll(3))
             .map(|_| proto::RangeHeld {
-                range: String::from("web"),
+                range: String::from(self.dice.pick(&["web", "web2", "edge"])),
                 address: format!("198.51.100.{}", 1 + self.dice.roll(10)),
                 ..Default::default()
             })
             .collect();
-        self.push(C::HoldAddresses(proto::HoldAddresses {
-            node,
-            held,
-            dns: None,
-        }));
+        let dns = self.dice.chance().then(|| proto::Dns {
+            address: format!("198.51.100.{}", 50 + self.dice.roll(4)),
+            name: format!("ns{}.example", self.dice.roll(4)),
+        });
+        self.push(C::HoldAddresses(proto::HoldAddresses { node, held, dns }));
     }
 
-    fn images(&mut self) {
+    /// The issuer's account, and proofs of the names of the certificates
+    /// hosts asked for.
+    fn acme(&mut self) {
         match self.dice.roll(3) {
-            0 | 1 => {
-                let i = self.disks;
-                self.disks += 1;
-                let image = self.some(IMAGES);
-                if image == self.made[IMAGES] {
-                    self.another(IMAGES);
-                }
-                let described = self.described();
-                self.from_image.push((format!("d{i}"), image));
-                self.push(C::DiskFromImage(proto::DiskFromImage {
-                    id: format!("d{i}"),
-                    made: self.time(),
-                    image: format!("registry.example/image{image}:1"),
-                    credentials: None,
-                    described,
-                    live: format!("d{i}-live"),
-                    credential: String::new(),
-                }));
-            }
-            2 if self.dice.chance() && !self.from_image.is_empty() => {
-                let at = self.dice.roll(self.from_image.len() as u64) as usize;
-                let (disk, image) = self.from_image[at].clone();
-                self.report(Reported::Resolved(proto::reported::Resolved {
-                    disk,
-                    digest: format!("sha256:{image:064x}"),
-                }));
-            }
+            0 => self.push(C::AcmeAccount(proto::AcmeAccount {
+                issuer: format!("issuer{}", self.dice.roll(3)),
+                directory: String::from("https://acme.example/directory"),
+                credentials: vec![1 + self.dice.roll(200) as u8; 16],
+            })),
             _ => {
-                let disk = self.some_disk();
-                let image = self.some(IMAGES);
-                self.report(Reported::Ready(proto::ReadyDisk {
-                    disk,
-                    size: 1 << 30,
-                    says: Some(model::ImageSays {
-                        image: format!("registry.example/image{image}:1"),
-                        command: vec![String::from("/bin/sh")],
-                        ..Default::default()
-                    }),
+                let host = self.some(HOSTS);
+                let token = self.dice.roll(1 << 20);
+                self.push(C::Prove(proto::Prove {
+                    certificate: format!("cert{host}"),
+                    dns: Vec::new(),
+                    http: vec![proto::Http01 {
+                        token: format!("token{token}"),
+                        answer: format!("answer{token}"),
+                        hostname: format!("h{host}.zone{}.example", self.dice.roll(3)),
+                        certificate: format!("cert{host}"),
+                    }],
                 }));
             }
         }
+    }
+
+    /// Machines that wait for room together, and a stop that frees room for
+    /// exactly one of them: two machines run on w1 and stop, so that w1 holds
+    /// their disks; a larger one fills w1; both are asked to start again, and
+    /// wait for w1, which holds their disks; the larger one stops.
+    fn waiting_for_room(&mut self) {
+        for worker in WORKERS {
+            self.push(C::Capacity(proto::Capacity {
+                node: String::from(worker),
+                cpus: 64,
+                memory_total: 512 << 30,
+                memory_in_use: Some(0),
+                overcommit: Some(proto::Overcommit {
+                    most: Some(proto::overcommit::Most::Times(1.0)),
+                }),
+                segment: 64 << 20,
+                ..Default::default()
+            }));
+        }
+        let mut made = Vec::new();
+        for memory in [300u64, 300, 400] {
+            let i = self.disks;
+            self.disks += 1;
+            let m = self.machines;
+            self.machines += 1;
+            let machine = format!("m{m}");
+            self.push(C::CreateDisk(proto::CreateDisk {
+                id: format!("d{i}"),
+                made: self.time(),
+                size: 1 << 30,
+                described: None,
+                live: format!("d{i}-live"),
+                base: format!("d{i}-base"),
+            }));
+            self.report(Reported::Ready(proto::ReadyDisk {
+                disk: format!("d{i}"),
+                size: 0,
+                says: None,
+            }));
+            self.push(C::CreateMachine(proto::CreateMachine {
+                id: machine.clone(),
+                made: self.time(),
+                start: Some(model::Start {
+                    from: Some(model::start::From::Efi(model::FromEfi {
+                        disk: format!("d{i}"),
+                        size: Some(model::Size {
+                            cpus: 1,
+                            memory: memory << 30,
+                            most: None,
+                        }),
+                    })),
+                }),
+                described: None,
+                devices: Vec::new(),
+                on: String::from("w1"),
+            }));
+            self.transition(&machine, model::Phase::Running, "w1");
+            if memory == 300 {
+                self.push(C::StopMachine(proto::StopMachine {
+                    machine: machine.clone(),
+                    force: true,
+                    grace: 0,
+                }));
+                self.transition(&machine, model::Phase::Stopped, "w1");
+            }
+            made.push(machine);
+        }
+        for machine in &made[..2] {
+            self.push(C::StartMachine(proto::StartMachine {
+                machine: machine.clone(),
+                on: String::new(),
+            }));
+        }
+        self.push(C::StopMachine(proto::StopMachine {
+            machine: made[2].clone(),
+            force: true,
+            grace: 0,
+        }));
+        self.transition(&made[2], model::Phase::Stopped, "w1");
+    }
+
+    /// A gateway given an address from the range for ports: on the seeded
+    /// states every such address is held by two nodes, so the node it is
+    /// held by is the first holder the cluster finds.
+    fn gateway_on_held_addresses(&mut self) {
+        let id = self.another(GATEWAYS);
+        self.push(C::CreateGateway(proto::CreateGateway {
+            id: format!("gw{id}"),
+            made: self.time(),
+            ask: Some(proto::Allocation {
+                seed: 7,
+                ..self.allocation()
+            }),
+            to: None,
+            from: None,
+            keys: Vec::new(),
+            host_key: Some(proto::gateway::HostKey {
+                key: format!("ssh-ed25519 KEY{id}"),
+                fingerprint: format!("SHA256:{id}"),
+            }),
+            sealed_host_key: vec![id as u8; 16],
+            described: None,
+        }));
+    }
+
+    /// A worker gives back room in which the only places listed are free:
+    /// it is granted a place, gives it back, and then gives back the piece of
+    /// room around it, which the cluster takes since nothing there is used.
+    fn room_over_free_places(&mut self) {
+        let place = proto::Segment {
+            on: String::from("storage-1"),
+            at: 30 << 26,
+            r#use: None,
+        };
+        let layer = memory_layer("room-mem");
+        self.grant_these(layer.clone(), "w1", vec![place.clone()]);
+        self.report(Reported::GivenBack(proto::reported::GivenBack {
+            layer: Some(layer),
+            segments: vec![Log::at(&place)],
+            node: String::from("w1"),
+        }));
+        self.report(Reported::RoomGiven(proto::reported::RoomGiven {
+            node: String::from("w1"),
+            piece: Some(proto::PoolStretch {
+                pool: String::from("storage-1"),
+                from: 30 << 26,
+                to: 31 << 26,
+            }),
+        }));
+    }
+
+    /// A worker that joins, is granted places for a layer of memory and a
+    /// layer of a point's state that nothing refers to, and drains and
+    /// leaves holding them: only its leaving frees them.
+    fn leaving_with_places(&mut self) {
+        let node = "w6";
+        self.push(C::Join(proto::JoinNode {
+            name: String::from(node),
+            at: String::from("10.0.0.6"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: Some(proto::Applies { from: 1, to: 4 }),
+        }));
+        self.push(C::Health(proto::FoundHealth {
+            node: String::from(node),
+            found: proto::Found::Alive as i32,
+        }));
+        for (at, layer) in [memory_layer("orphan-mem0"), state_layer("orphan-point")]
+            .into_iter()
+            .enumerate()
+        {
+            let places = (0..2)
+                .map(|k| proto::Segment {
+                    on: String::from(POOLS[at % 2]),
+                    at: ((1 << 13) + at as u64 * 4 + k) << 26,
+                    r#use: None,
+                })
+                .collect();
+            self.grant_these(layer, node, places);
+        }
+        self.push(C::Drain(proto::DrainNode {
+            node: String::from(node),
+        }));
+        self.push(C::Leave(proto::LeaveNode {
+            node: String::from(node),
+        }));
     }
 
     /// Machines asked for without a worker, several at once and large, so
@@ -1731,6 +1892,51 @@ impl Log {
         }
     }
 
+    fn images(&mut self) {
+        match self.dice.roll(3) {
+            0 | 1 => {
+                let i = self.disks;
+                self.disks += 1;
+                let image = self.some(IMAGES);
+                if image == self.made[IMAGES] {
+                    self.another(IMAGES);
+                }
+                let described = self.described();
+                self.from_image.push((format!("d{i}"), image));
+                self.push(C::DiskFromImage(proto::DiskFromImage {
+                    id: format!("d{i}"),
+                    made: self.time(),
+                    image: format!("registry.example/image{image}:1"),
+                    credentials: None,
+                    described,
+                    live: format!("d{i}-live"),
+                    credential: String::new(),
+                }));
+            }
+            2 if self.dice.chance() && !self.from_image.is_empty() => {
+                let at = self.dice.roll(self.from_image.len() as u64) as usize;
+                let (disk, image) = self.from_image[at].clone();
+                self.report(Reported::Resolved(proto::reported::Resolved {
+                    disk,
+                    digest: format!("sha256:{image:064x}"),
+                }));
+            }
+            _ => {
+                let disk = self.some_disk();
+                let image = self.some(IMAGES);
+                self.report(Reported::Ready(proto::ReadyDisk {
+                    disk,
+                    size: 1 << 30,
+                    says: Some(model::ImageSays {
+                        image: format!("registry.example/image{image}:1"),
+                        command: vec![String::from("/bin/sh")],
+                        ..Default::default()
+                    }),
+                }));
+            }
+        }
+    }
+
     fn raise(&mut self) {
         self.push(C::RaiseRules(proto::RaiseRules {
             to: 2 + self.dice.roll(3) as u32,
@@ -1786,9 +1992,87 @@ pub fn start(rules: u32, seed: u64) -> proto::State {
         segments.push(place("storage-1", (13 << 26) + 4096, held("w3", "d1-live")));
         segments.push(place("storage-2", (1 << 50) + (2 << 26), sealed("d2-base")));
     }
-    proto::State {
+    let mut state = proto::State {
         rules,
         segments,
         ..Default::default()
+    };
+    if matches!(seed, 6..=8) || seed >= 10 {
+        seeded_beside(&mut state);
+    }
+    state
+}
+
+/// What a state kept by builds before the refusals that keep them out may
+/// hold beside its places: two images made and named by no volume, so that
+/// both get a fresh name in one pass; two zones, one inside the other; and
+/// every address of a range for ports held by two nodes.
+fn seeded_beside(state: &mut proto::State) {
+    for name in ["a", "b", "c"] {
+        let digest = format!("sha256:{}", name.repeat(64));
+        let layer = format!("image{name}-1");
+        let disk = format!("dimage-{name}");
+        state.images.push(proto::ImageLayer {
+            digest: digest.clone(),
+            generation: 1,
+            layer: layer.clone(),
+            made: false,
+            size: 0,
+            says: None,
+            maker: disk.clone(),
+        });
+        state.disks.push(model::Disk {
+            id: disk.clone(),
+            size: 1 << 30,
+            ..Default::default()
+        });
+        state.volumes.push(proto::Volume {
+            name: disk.clone(),
+            size: 1 << 30,
+            chain: vec![
+                proto::ChainLayer {
+                    layer,
+                    is: proto::chain_layer::Is::Frozen as i32,
+                },
+                proto::ChainLayer {
+                    layer: format!("{disk}-live"),
+                    is: proto::chain_layer::Is::Live as i32,
+                },
+            ],
+            ..Default::default()
+        });
+        state.making.push(proto::Making {
+            disk,
+            from: Some(proto::making::From::Image(format!(
+                "registry.example/image{name}:1"
+            ))),
+            credentials: None,
+            digest,
+        });
+    }
+    state.image_names = 3;
+    for (id, domain) in [
+        ("zone-outer", "zone2.example"),
+        ("zone-inner", "h3.zone2.example"),
+    ] {
+        state.zones.push(proto::Zone {
+            id: String::from(id),
+            domain: String::from(domain),
+            ..Default::default()
+        });
+    }
+    for (name, by) in [("ports", "i1"), ("ports-b", "w1")] {
+        state.ranges.push(proto::Range {
+            name: String::from(name),
+            r#use: proto::RangeUse::Ports as i32,
+            blocks: vec![String::from("203.0.113.0/28")],
+            held: (0..16)
+                .map(|at| proto::range::Held {
+                    address: format!("203.0.113.{at}"),
+                    by: String::from(by),
+                })
+                .collect(),
+            ..Default::default()
+        });
     }
 }
