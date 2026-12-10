@@ -203,8 +203,9 @@ impl LogProcessor for MachineLogs {
 #[derive(Clone)]
 pub struct VmmTelemetry {
     sink: VmmSink,
-    tracer_provider: SdkTracerProvider,
-    logger_provider: SdkLoggerProvider,
+    /// What exports the vmm's own spans and logs; none for a vmm that has no
+    /// service.instance.id of its own and so exports nothing.
+    providers: Option<(SdkTracerProvider, SdkLoggerProvider)>,
 }
 
 impl VmmTelemetry {
@@ -231,10 +232,22 @@ impl VmmTelemetry {
             .build();
         let handle = Self {
             sink,
-            tracer_provider: tracer_provider.clone(),
-            logger_provider: logger_provider.clone(),
+            providers: Some((tracer_provider.clone(), logger_provider.clone())),
         };
         (handle, tracer_provider, logger_provider)
+    }
+
+    /// A vmm's telemetry that exports nothing of its own.
+    pub(crate) fn silent() -> Self {
+        Self {
+            sink: VmmSink::default(),
+            providers: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exports(&self) -> bool {
+        self.providers.is_some()
     }
 
     pub fn sink(&self) -> VmmSink {
@@ -246,14 +259,18 @@ impl VmmTelemetry {
     }
 
     pub fn close(&self) {
-        let _ = self.tracer_provider.force_flush();
-        let _ = self.logger_provider.force_flush();
+        if let Some((tracer_provider, logger_provider)) = &self.providers {
+            let _ = tracer_provider.force_flush();
+            let _ = logger_provider.force_flush();
+        }
         self.sink.close();
     }
 
     pub fn shutdown(self) {
         self.sink.close();
-        let _ = self.tracer_provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT);
-        let _ = self.logger_provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT);
+        if let Some((tracer_provider, logger_provider)) = self.providers {
+            let _ = tracer_provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT);
+            let _ = logger_provider.shutdown_with_timeout(SHUTDOWN_TIMEOUT);
+        }
     }
 }

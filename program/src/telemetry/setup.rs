@@ -150,37 +150,39 @@ pub(crate) fn trace_span_filter() -> EnvFilter {
     filter
 }
 
+/// The vmm's telemetry for `instance`, its service.instance.id: with none,
+/// nothing is built to export, so nothing leaves the vmm under an id that is
+/// not its own.
+pub(crate) fn vmm_telemetry(
+    instance: Option<String>,
+) -> (VmmTelemetry, Option<(SdkTracerProvider, SdkLoggerProvider)>) {
+    let Some(instance) = instance else {
+        return (VmmTelemetry::silent(), None);
+    };
+    let resource = Resource::builder_empty()
+        .with_attributes([
+            KeyValue::new("service.name", Service::Vmm.as_str()),
+            KeyValue::new("service.version", crate::BUILD),
+            KeyValue::new("service.instance.id", instance),
+        ])
+        .build();
+    let (handle, tracer_provider, logger_provider) = VmmTelemetry::build(resource);
+    (handle, Some((tracer_provider, logger_provider)))
+}
+
 pub fn init_vmm() -> VmmTelemetry {
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::Layer;
 
-    let instance = generate_instance_id();
-    let mut attributes = vec![
-        KeyValue::new("service.name", Service::Vmm.as_str()),
-        KeyValue::new("service.version", crate::BUILD),
-    ];
-    if let Some(instance) = &instance {
-        attributes.push(KeyValue::new("service.instance.id", instance.clone()));
-    }
-    let resource = Resource::builder_empty()
-        .with_attributes(attributes)
-        .build();
-    let (handle, tracer_provider, logger_provider) = VmmTelemetry::build(resource);
-    if instance.is_none() {
-        tracing_subscriber::registry()
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .with_writer(io::stderr)
-                    .with_filter(virtax_log_filter()),
-            )
-            .init();
-        return handle;
-    }
-    let tracer = tracer_provider.tracer(Service::Vmm.as_str());
-
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(io::stderr)
         .with_filter(virtax_log_filter());
+    let (handle, providers) = vmm_telemetry(generate_instance_id());
+    let Some((tracer_provider, logger_provider)) = providers else {
+        tracing_subscriber::registry().with(fmt_layer).init();
+        return handle;
+    };
+    let tracer = tracer_provider.tracer(Service::Vmm.as_str());
     let trace_layer = tracing_opentelemetry::layer()
         .with_tracer(tracer)
         .with_filter(trace_span_filter());
@@ -437,6 +439,19 @@ mod tests {
     use super::super::export::{self, VmmForwarder, WarnGate};
     use super::Telemetry;
     use crate::telemetry::{BatchKind, VmmBatch};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_vmm_with_no_instance_id_builds_nothing_to_export() {
+        let (handle, providers) = super::vmm_telemetry(None);
+        assert!(providers.is_none());
+        assert!(!handle.exports());
+        let (handle, providers) = super::vmm_telemetry(Some("an-id".to_owned()));
+        assert!(providers.is_some());
+        assert!(handle.exports());
+        tokio::task::spawn_blocking(move || handle.shutdown())
+            .await
+            .expect("the vmm's telemetry shuts down");
+    }
 
     #[test]
     fn a_process_the_system_gives_no_random_bytes_has_no_instance_id_rather_than_a_shared_one() {
