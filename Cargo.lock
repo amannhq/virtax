@@ -5242,6 +5242,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "clap",
+ "getrandom 0.4.3",
  "hickory-proto",
  "http",
  "http-body-util",

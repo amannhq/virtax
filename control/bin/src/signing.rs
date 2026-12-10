@@ -128,8 +128,8 @@ impl Signing {
 
     pub async fn begin(&self, provider: &Provider) -> Result<(String, String, String), Status> {
         let discovered = self.discover(provider).await?;
-        let attempt = new_id(Kind::Attempt);
-        let nonce = new_id(Kind::Nonce);
+        let attempt = new_id(Kind::Attempt)?;
+        let nonce = new_id(Kind::Nonce)?;
         let mut at = url::Url::parse(&discovered.authorization_endpoint).map_err(unreachable)?;
         at.query_pairs_mut()
             .append_pair("response_type", "code")

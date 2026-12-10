@@ -39,7 +39,7 @@ impl Service for Api {
         };
         let by = request.described.unwrap_or_default();
         let credential = RegistryCredential {
-            id: new_id(Kind::Credential),
+            id: new_id(Kind::Credential)?,
             registry: request.registry,
             username: request.username,
             secret,

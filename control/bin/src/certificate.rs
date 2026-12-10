@@ -99,7 +99,7 @@ impl Service for Api {
             })
         })?;
         self.propose(Change::GivenCertificate(GivenCertificate {
-            id: new_id(Kind::Certificate),
+            id: new_id(Kind::Certificate)?,
             made: Some(now()),
             certificate: Some(certificate),
             key: Some(key),
@@ -118,7 +118,7 @@ impl Service for Api {
         let request = request.into_inner();
         let issuer = self.chosen(&request.issuer)?;
         self.propose(Change::IssueCertificate(IssueCertificate {
-            id: new_id(Kind::Certificate),
+            id: new_id(Kind::Certificate)?,
             made: Some(now()),
             hostnames: request.hostnames,
             issuer: Some(issuer),

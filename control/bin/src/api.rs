@@ -130,23 +130,28 @@ impl Kind {
     }
 }
 
-pub fn random_hex(bytes: usize) -> String {
-    let mut random = vec![0u8; bytes];
-    // SAFETY: the buffer is valid for writes of its whole length for the duration of the call.
-    let filled = unsafe { libc::getrandom(random.as_mut_ptr().cast(), random.len(), 0) };
-    if usize::try_from(filled).ok() != Some(random.len()) {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
-        for (at, byte) in random.iter_mut().enumerate() {
-            *byte = nanos.to_le_bytes()[at % 16] ^ u8::try_from(at % 256).unwrap_or(0);
-        }
-    }
-    random.iter().map(|byte| format!("{byte:02x}")).collect()
+/// `bytes` random bytes from the system, written in hex. A node never makes
+/// an id, a token or a secret from anything else: when the system cannot
+/// give them in full, the call that needed them fails.
+pub fn random_hex(bytes: usize) -> Result<String, Status> {
+    random_hex_with(bytes, getrandom::fill)
 }
 
-pub fn new_id(kind: Kind) -> String {
-    format!("{}_{}", kind.starts(), random_hex(10))
+fn random_hex_with(
+    bytes: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<String, Status> {
+    let mut random = vec![0u8; bytes];
+    fill(&mut random).map_err(|error| {
+        Status::unavailable(format!(
+            "this node cannot get random bytes from the system: {error}"
+        ))
+    })?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+pub fn new_id(kind: Kind) -> Result<String, Status> {
+    Ok(format!("{}_{}", kind.starts(), random_hex(10)?))
 }
 
 impl Api {
@@ -214,3 +219,6 @@ impl Api {
         )
     }
 }
+
+#[cfg(test)]
+mod randomness_tests;
