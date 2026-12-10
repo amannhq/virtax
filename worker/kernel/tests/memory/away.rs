@@ -1287,10 +1287,6 @@ fn the_module_reader_and_a_merge_read_pages_put_away_whatever_state_their_batch_
     stop_putting_away(&control);
 }
 
-/// Freezes (each write-protecting the region's writable runs a stretch at a
-/// time) while threads write and pages are put away all along, eviction
-/// zapping them: each frozen layer reads out the same before and after the
-/// writes go on, and every page written is told written.
 /// Sets its flag when dropped, as a scope's closure ends or unwinds.
 struct StopOnDrop<'a>(&'a AtomicBool);
 
@@ -1300,6 +1296,10 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 
+/// Freezes (each write-protecting the region's writable runs a stretch at a
+/// time) while threads write and pages are put away all along, eviction
+/// zapping them: each frozen layer reads out the same before and after the
+/// writes go on, and every page written is told written.
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_written() {
