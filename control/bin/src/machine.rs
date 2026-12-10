@@ -263,18 +263,25 @@ fn crossed(refused: &Status) -> bool {
 /// blocks are read again and the capture is asked again, for as long as that
 /// happens. Each try is a change of its own, decided whole, so a caller that
 /// gives up between tries leaves nothing half-done.
+///
+/// Whether the machine is there, and whether its disks are let go and whole,
+/// is applying the capture's to say, not this node's copy of the state, which
+/// may be behind: a machine this node has not seen is asked for with no
+/// disks, and if the cluster has it with blocks, that refusal is a crossing
+/// like any other. Before the fourth rules applying does not judge the disks,
+/// so this node does.
 pub(crate) async fn captured(
     agrees: &impl Agrees,
     request: CaptureRequest,
 ) -> Result<Point, Status> {
     loop {
         let state = agrees.state();
-        let machine = state
+        let disks = state
             .machines
             .iter()
             .find(|machine| machine.id == request.machine)
-            .ok_or_else(|| no_such_machine(&request.machine))?;
-        let disks = block_names(machine)
+            .map(block_names)
+            .unwrap_or_default()
             .into_iter()
             .map(|name| {
                 Ok(CapturedDisk {
@@ -284,7 +291,9 @@ pub(crate) async fn captured(
                 })
             })
             .collect::<Result<Vec<_>, Status>>()?;
-        if let Some(refusal) = virtax_cluster::apply::capture_refused(&state, &request.machine) {
+        if !virtax_cluster::rules::fourth(&state)
+            && let Some(refusal) = virtax_cluster::apply::capture_refused(&state, &request.machine)
+        {
             return Err(failure::of_refusal(refusal));
         }
         drop(state);
