@@ -7,6 +7,7 @@ use crate::{Egress, NetRoute, NetworkId, Place, Position};
 fn net(address: [u8; 4], owner: &str) -> NetRoute {
     NetRoute {
         owner: owner.to_owned(),
+        name: String::new(),
         address: Ipv4Addr::from(address),
         network: NetworkId::new("n"),
         place: Place::On {

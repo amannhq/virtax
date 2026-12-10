@@ -21,8 +21,9 @@ use virtax_control_api::range::range_client::RangeClient;
 use virtax_control_api::secret::secret_client::SecretClient;
 use virtax_control_api::{PORT, cluster, disk, machine, network, range, secret};
 use virtax_machine::proto::{
-    BlockDevice, Described, Device, DiskInUse, FromOci, Inside, Matching, NetDevice, Phase, Run,
-    SecretRef, Size, Start, device, start,
+    BlockDevice, Described, Device, DiskInUse, Egress, FromOci, FromPoint, Inside, Matching,
+    NetDevice, OverLimit, Phase, PortOrRange, PortRange, Rule, Rules, Run, SecretRef, Size, Start,
+    device, egress, over_limit, port_or_range, start,
 };
 use virtax_program::testing::{Running, loopback, tcp};
 
@@ -854,6 +855,201 @@ async fn every_control_node_says_when_the_raise_is_due_and_one_that_cannot_ask_t
             unknown.is_ok(),
             "with the leader gone, the other control node says the raise without when it is due"
         );
+    })
+    .await
+    .expect("the test ends in time");
+}
+
+/// Rules that count as `counted`: one rule naming no port, one naming a
+/// span, and one naming the rest port by port.
+fn rules_counting(counted: u32) -> Option<Egress> {
+    let rule = |to: &str, ports: Vec<port_or_range::PortOrRange>| Rule {
+        to: to.to_owned(),
+        ports: ports
+            .into_iter()
+            .map(|ports| PortOrRange {
+                port_or_range: Some(ports),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    Some(Egress {
+        egress: Some(egress::Egress::Rules(Rules {
+            rules: vec![
+                rule("10.9.0.0/16", Vec::new()),
+                rule(
+                    "10.8.0.0/16",
+                    vec![port_or_range::PortOrRange::Ports(PortRange {
+                        from: 8000,
+                        to: 8999,
+                    })],
+                ),
+                rule(
+                    "10.7.0.0/16",
+                    (0..counted - 2)
+                        .map(|at| port_or_range::PortOrRange::Port(1000 + at))
+                        .collect(),
+                ),
+            ],
+        })),
+    })
+}
+
+fn over_the_rules(refused: &tonic::Status) {
+    assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+    let detail: OverLimit = virtax_program::failure_detail(refused, "virtax.machine.OverLimit")
+        .expect("the refusal says what is over");
+    assert_eq!(detail.what(), over_limit::What::Rules);
+}
+
+#[tokio::test]
+async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_refuses_what_is_over()
+ {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = start(&config);
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let key: NodeKey = toml::Value::String("node-key".to_owned())
+            .try_into()
+            .unwrap();
+        let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
+        let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+
+        let network = NetworkClient::with_interceptor(api.clone(), proof.clone())
+            .create(network::CreateRequest {
+                described: named("front"),
+                range: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        ClusterClient::with_interceptor(api.clone(), proof.clone())
+            .join(cluster::JoinRequest {
+                node: Some(Learner {
+                    kind: Some(learner::Kind::Worker(Worker {
+                        name: "worker-0".to_owned(),
+                        at: "127.0.0.1".to_owned(),
+                    })),
+                }),
+                applies: None,
+            })
+            .await
+            .unwrap();
+        up.usage(UsageRequest {
+            from: "worker-0".to_owned(),
+            build: virtax_cluster::BUILD.to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut disks = DiskClient::with_interceptor(api.clone(), proof.clone());
+        let disk = disks
+            .create(disk::CreateRequest {
+                size: 1 << 30,
+                described: named("root"),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        report(
+            &mut up,
+            reported::Reported::Ready(ReadyDisk {
+                disk: disk.id.clone(),
+                size: 0,
+                says: None,
+            }),
+        )
+        .await;
+
+        let net = |name: &str, counted: u32| Device {
+            kind: Some(device::Kind::Net(NetDevice {
+                name: name.to_owned(),
+                network: network.id.clone(),
+                address: None,
+                egress: rules_counting(counted),
+                names: Vec::new(),
+            })),
+        };
+        let oci = |counted: u32| machine::CreateRequest {
+            start: Some(Start {
+                from: Some(start::From::Oci(Box::new(FromOci {
+                    disk: disk.id.clone(),
+                    size: Some(Size {
+                        cpus: 1,
+                        memory: 1 << 30,
+                        most: None,
+                    }),
+                    inside: Some(Inside {
+                        run: Some(Run {
+                            command: vec!["sleep".to_owned(), "infinity".to_owned()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                }))),
+            }),
+            described: named("counted"),
+            devices: vec![net("eth0", counted)],
+            on: None,
+        };
+        let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
+
+        over_the_rules(&machines.create(oci(33)).await.unwrap_err());
+        let from_point = machine::CreateRequest {
+            start: Some(Start {
+                from: Some(start::From::Point(FromPoint {
+                    point: "pnt_none".to_owned(),
+                    disk: disk.id.clone(),
+                })),
+            }),
+            ..oci(33)
+        };
+        over_the_rules(&machines.create(from_point).await.unwrap_err());
+
+        let placed = machines.create(oci(32)).await.unwrap().into_inner();
+        let egress_of = |placed: &virtax_cluster::proto::Placed, name: &str| {
+            placed
+                .shape
+                .iter()
+                .flat_map(|shape| &shape.devices)
+                .find_map(|device| match &device.kind {
+                    Some(device::Kind::Net(net)) if net.name == name => net.egress.clone(),
+                    _ => None,
+                })
+        };
+        assert_eq!(egress_of(&placed, "eth0"), rules_counting(32));
+
+        let plugging = |counted: u32| machine::PlugRequest {
+            machine: placed.id.clone(),
+            device: Some(net("eth1", counted)),
+        };
+        over_the_rules(&machines.plug(plugging(33)).await.unwrap_err());
+        let plugged = machines.plug(plugging(32)).await.unwrap().into_inner();
+        assert_eq!(egress_of(&plugged, "eth1"), rules_counting(32));
+
+        let setting = |counted: u32| machine::EgressRequest {
+            machine: placed.id.clone(),
+            net: "eth0".to_owned(),
+            egress: rules_counting(counted),
+        };
+        over_the_rules(&machines.egress(setting(33)).await.unwrap_err());
+        let set = machines.egress(setting(3)).await.unwrap().into_inner();
+        assert_eq!(egress_of(&set, "eth0"), rules_counting(3));
+        let set = machines.egress(setting(32)).await.unwrap().into_inner();
+        assert_eq!(egress_of(&set, "eth0"), rules_counting(32));
+        let kept = machines
+            .get(machine::GetRequest {
+                machine: placed.id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(egress_of(&kept, "eth0"), rules_counting(32));
+        assert_eq!(egress_of(&kept, "eth1"), rules_counting(32));
     })
     .await
     .expect("the test ends in time");

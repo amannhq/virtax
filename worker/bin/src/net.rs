@@ -130,6 +130,7 @@ pub fn routes(
                 };
                 Some(NetRoute {
                     owner: machine.id.clone(),
+                    name: net.name.clone(),
                     address: address(net.address.as_deref()?)?,
                     network: NetworkId::new(net.network.as_str()),
                     place,
@@ -269,6 +270,10 @@ mod tests {
             }
         );
         assert_eq!(routes.nets[0].egress, Egress::Nothing);
+        assert_eq!(
+            (routes.nets[0].owner.as_str(), routes.nets[0].name.as_str()),
+            ("mch_a", "eth0")
+        );
         assert_eq!(routes.nets[1].at, Position(7));
         assert_eq!(routes.hosts.len(), 1);
         assert_eq!(routes.hosts[0].underlay, Ipv4Addr::new(10, 1, 0, 2));

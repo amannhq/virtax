@@ -436,7 +436,7 @@ impl Network {
         }
         let public = entries::public_ports(&routes.public)?;
         let mut nets = HashMap::new();
-        let mut egresses = HashMap::new();
+        let mut located_nets = Vec::new();
         let mut untapped = None;
         for net in &routes.nets {
             let address = net.address.octets();
@@ -452,7 +452,26 @@ impl Network {
                 address,
                 entries::net(entries::number(&net.network), located, net.at, false),
             );
-            egresses.insert(address, entries::egress(net.address, &net.egress)?);
+            located_nets.push(net);
+        }
+        let (egresses, closed) = entries::egresses(located_nets);
+        for entries::Closed { net, why } in &closed {
+            match net.place {
+                Place::Here { .. } => warn!(
+                    machine = %net.owner,
+                    net = %net.name,
+                    address = %net.address,
+                    network = %net.network,
+                    "{why}: the net lets nothing out until its rules can be carried out; every other net is routed"
+                ),
+                Place::On { worker } => debug!(
+                    machine = %net.owner,
+                    net = %net.name,
+                    address = %net.address,
+                    %worker,
+                    "{why}: the net of a machine on another worker lets nothing out here"
+                ),
+            }
         }
         let this = maps::Host {
             underlay: self.settings.underlay.octets(),
