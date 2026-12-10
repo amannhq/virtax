@@ -402,6 +402,9 @@ impl Fake {
         self: &std::sync::Arc<Self>,
         path: String,
     ) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
+        if self.before_users() {
+            return self.listen_ignoring_the_user(path).await;
+        }
         let directory = std::path::Path::new(&path)
             .parent()
             .map(std::path::Path::to_path_buf)
@@ -426,6 +429,20 @@ impl Fake {
                 tracing::debug!(%error, "the socket's directory was not removed");
             }
         });
+        Ok(out)
+    }
+
+    /// As an init from before sockets were made for a user does with one: the
+    /// user is not heard, and the socket is made at its path as given, which
+    /// fails where its directory does not exist.
+    async fn listen_ignoring_the_user(
+        self: &std::sync::Arc<Self>,
+        path: String,
+    ) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
+        let listener = UnixListener::bind(&path)
+            .map_err(|error| ListenFailed::Unreachable(Unreachable(error.to_string())))?;
+        let (arrived, out) = mpsc::channel(16);
+        tokio::spawn(std::sync::Arc::clone(self).listen_unix(listener, path, arrived));
         Ok(out)
     }
 

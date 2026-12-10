@@ -185,6 +185,7 @@ async fn listened(
 
 fn said(status: &tonic::Status) -> String {
     let named = [
+        "virtax.init.NoUserSaid",
         "virtax.init.NoSuchUser",
         "virtax.init.NothingListens",
         "virtax.init.NotAllowed",
@@ -419,6 +420,34 @@ async fn a_forward_through_the_vmm_is_made_as_the_sessions_user() {
     let peer = output(behind_link).await;
     assert!(peer.contains(&format!("peer uid {SESSION_UID} ")), "{peer}");
     drop((reached, linked));
+
+    let mut plain = Talk::once(
+        &vmm,
+        "/virtax.init.Init/Listen",
+        &init::ListenRequest {
+            at: Some(socket("/tmp/virtax-agent-18f0d1e2c3b4a596-0.sock")),
+            r#for: None,
+            r#as: None,
+        },
+    )
+    .await;
+    match plain.opened().await {
+        Ok(()) => panic!("a socket that names no user was listened on"),
+        Err(status) => {
+            println!(
+                "virtax-try: a socket that names no user, as an older gateway asks for its agent: {}",
+                said(&status)
+            );
+            assert!(
+                virtax_program::failure_detail::<init::NoUserSaid>(
+                    &status,
+                    "virtax.init.NoUserSaid"
+                )
+                .is_some(),
+                "{status:?}"
+            );
+        }
+    }
 
     let low = listened(
         &vmm,

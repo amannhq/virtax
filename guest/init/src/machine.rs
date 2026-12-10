@@ -563,19 +563,6 @@ impl Machine {
         Arc::clone(&self.waiting)
     }
 
-    pub fn owner(&self) -> Option<(u32, u32)> {
-        let user = self
-            .state()
-            .begun
-            .as_ref()?
-            .run
-            .as_ref()
-            .and_then(|run| run.user.clone());
-        users::find(Path::new("/"), user.as_deref())
-            .ok()
-            .map(|user| (user.identity.uid, user.identity.gid))
-    }
-
     pub fn place(&self) -> Result<files::Place, Status> {
         let (dropped, pid, user) = {
             let state = self.state();

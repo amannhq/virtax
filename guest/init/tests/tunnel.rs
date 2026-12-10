@@ -260,6 +260,7 @@ async fn a_listen_on_a_socket_takes_connections_and_removes_the_socket_when_it_e
     let mut said = InitClient::new(channel.clone())
         .listen(ListenRequest {
             at: Some(to_socket(&path)),
+            r#as: Some(me().0.to_string()),
             ..Default::default()
         })
         .await
@@ -929,5 +930,66 @@ async fn as_root_what_another_user_put_at_a_name_a_session_let_go_is_never_remov
         std::fs::symlink_metadata(&own).expect("still there").uid(),
         OTHER.0
     );
+    drop(running);
+}
+
+#[tokio::test]
+async fn a_socket_that_names_no_user_or_both_is_refused_and_nothing_is_made() {
+    let tmp = tempfile::tempdir().expect("a directory like /tmp");
+    let (uid, _) = me();
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let olders = tmp.path().join("virtax-agent-18f0d1e2c3b4a596-0.sock");
+    let both = tmp.path().join("both.sock");
+    for (path, request, what) in [
+        (
+            &olders,
+            ListenRequest {
+                at: Some(to_socket(&olders)),
+                ..Default::default()
+            },
+            "an older gateway's agent socket, which names no user",
+        ),
+        (
+            &both,
+            ListenRequest {
+                at: Some(to_socket(&both)),
+                r#for: Some(uid.to_string()),
+                r#as: Some(uid.to_string()),
+            },
+            "a socket that names both",
+        ),
+    ] {
+        let refused = InitClient::new(channel.clone())
+            .listen(request)
+            .await
+            .map(|_| ())
+            .expect_err(what);
+        assert_eq!(refused.code(), Code::InvalidArgument, "{what}: {refused:?}");
+        assert!(
+            virtax_program::failure_detail::<virtax_init_proto::init::NoUserSaid>(
+                &refused,
+                "virtax.init.NoUserSaid"
+            )
+            .is_some(),
+            "{what}: {refused:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(path).is_err(),
+            "{what}: nothing is made"
+        );
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("a port")
+        .local_addr()
+        .expect("a bound port")
+        .port();
+    InitClient::new(channel)
+        .listen(ListenRequest {
+            at: Some(to_port(port)),
+            ..Default::default()
+        })
+        .await
+        .expect("a port that names no user is listened on as before");
     drop(running);
 }
