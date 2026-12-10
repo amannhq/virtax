@@ -30,7 +30,9 @@ for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\
     sudo -n "$tests" --ignored as_root
 done
 built=$(cargo test --package virtax-init --test tunnel --no-run --message-format=json)
-for tests in $(printf '%s\n' "$built" | grep '"kind":\["test"\]' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
+found=$(printf '%s\n' "$built" | grep '"kind":\["test"\]' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+test -n "$found"
+for tests in $found; do
     sudo -n "$tests" --ignored as_root
 done
 cargo test --release --package virtax-console

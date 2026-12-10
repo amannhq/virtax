@@ -523,3 +523,93 @@ async fn as_root_another_user_can_neither_make_a_users_socket_first_nor_reach_it
     assert!(gone(&own).await, "the directory goes when the listen ends");
     drop(running);
 }
+
+/// How many sockets the race below asks init for.
+const RACE_ROUNDS: usize = 3000;
+
+/// Swaps every agent socket it can reach under the directory for a link to the
+/// victim, until told to stop, and writes how many it swapped.
+const ATTACKER: &str = r#"
+import os, sys
+tmp, victim, stop, counted = sys.argv[1:5]
+swapped = 0
+while not os.path.exists(stop):
+    try:
+        names = os.listdir(tmp)
+    except OSError:
+        continue
+    for name in names:
+        if not name.startswith("ssh-race-"):
+            continue
+        socket = os.path.join(tmp, name, "agent.sock")
+        try:
+            os.unlink(socket)
+            os.symlink(victim, socket)
+            swapped += 1
+        except OSError:
+            pass
+with open(counted, "w") as out:
+    out.write(str(swapped))
+"#;
+
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_user_racing_the_socket_made_for_them_never_changes_a_file_outside_it() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    assert_eq!(me().0, 0, "the test acts as two users, so it runs as root");
+    let (uid, gid, name) = SESSION;
+    let tmp = tempfile::tempdir().expect("a directory like /tmp");
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o1777))
+        .expect("anyone may make things in it, as in /tmp");
+    let victim = tmp.path().join("victim");
+    std::fs::write(&victim, b"root's").expect("a file of root's");
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644))
+        .expect("readable by all");
+    let stop = tmp.path().join("stop");
+    let counted = tmp.path().join("counted");
+    std::fs::write(&counted, b"").expect("a place for the count");
+    std::os::unix::fs::chown(&counted, Some(uid), Some(gid)).expect("the attacker's to write");
+    let mut attacker = std::os::unix::process::CommandExt::gid(
+        std::os::unix::process::CommandExt::uid(&mut std::process::Command::new("python3"), uid),
+        gid,
+    )
+    .args([
+        "-c".as_ref(),
+        ATTACKER.as_ref(),
+        tmp.path().as_os_str(),
+        victim.as_os_str(),
+        stop.as_os_str(),
+        counted.as_os_str(),
+    ])
+    .spawn()
+    .expect("the attacker starts");
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let mut refused = 0;
+    for round in 0..RACE_ROUNDS {
+        let path = tmp
+            .path()
+            .join(format!("ssh-race-{round}"))
+            .join("agent.sock");
+        match InitClient::new(channel.clone())
+            .listen(listen_for(&path, name))
+            .await
+        {
+            Ok(said) => drop(said),
+            Err(_) => refused += 1,
+        }
+    }
+    std::fs::write(&stop, b"").expect("the attacker is told to stop");
+    let ended = attacker.wait().expect("the attacker ends");
+    assert!(ended.success(), "the attacker ran to its end");
+    let swapped = std::fs::read_to_string(&counted).expect("the count");
+    eprintln!("{RACE_ROUNDS} rounds, {refused} refused, the attacker swapped {swapped} sockets");
+    let seen = std::fs::symlink_metadata(&victim).expect("the victim is there");
+    assert_eq!(
+        (seen.uid(), seen.gid(), seen.permissions().mode() & 0o7777),
+        (0, 0, 0o644),
+        "init never changes a file outside the directory it made"
+    );
+    assert_eq!(std::fs::read(&victim).expect("readable"), b"root's");
+    drop(running);
+}
