@@ -469,3 +469,127 @@ fn a_pairing_whose_code_another_has_is_refused_whatever_its_id() {
         ["p1"]
     );
 }
+
+/// A state with a zone and the certificates `ids`, each for a name of its
+/// own under it, proved over HTTP.
+fn with_certificates(ids: &[&str]) -> State {
+    let mut state = State::default();
+    let create = Change::CreateZone(proto::CreateZone {
+        id: "z".into(),
+        domain: "example.com".into(),
+        ..Default::default()
+    });
+    assert!(refusal(&applied(&mut state, create, |_, _, _| {})).is_none());
+    for id in ids {
+        let issue = Change::IssueCertificate(proto::IssueCertificate {
+            id: (*id).into(),
+            hostnames: vec![format!("{id}.example.com")],
+            issuer: Some(proto::IssuerChosen {
+                name: "le".into(),
+                proof: proto::Proof::Http01 as i32,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(refusal(&applied(&mut state, issue, |_, _, _| {})), None);
+    }
+    state
+}
+
+#[test]
+fn challenges_proved_and_let_go_are_the_list_they_were_row_for_row() {
+    use crate::state::{ChallengeByCertificate, Challenges};
+    let certificates = ["c0", "c1", "c2", "c3"];
+    let mut state = with_certificates(&certificates);
+    let mut list: Vec<proto::Http01> = Vec::new();
+    let mut dice = 17u64;
+    let mut proved = 0;
+    for step in 0..2_000u64 {
+        let roll = xorshift(&mut dice);
+        let certificate = certificates[(roll % 4) as usize].to_owned();
+        let change = match roll / 4 % 5 {
+            0 => Change::Proved(proto::Proved {
+                certificate: certificate.clone(),
+            }),
+            _ => Change::Prove(proto::Prove {
+                certificate: certificate.clone(),
+                dns: Vec::new(),
+                http: (0..roll / 20 % 3)
+                    .map(|one| proto::Http01 {
+                        token: format!("t{}", (roll / 60 + one) % 13),
+                        answer: format!("a{step}"),
+                        hostname: format!("{certificate}.example.com"),
+                        certificate: String::new(),
+                    })
+                    .collect(),
+            }),
+        };
+        let outcome = applied(&mut state, change.clone(), |before, after, touched| {
+            agrees::<Challenges, ChallengeByCertificate>(after.table::<Challenges>(), "challenges");
+            follows::<Challenges>(before, after, touched, "challenges");
+        });
+        assert_eq!(refusal(&outcome), None);
+        match change {
+            Change::Prove(prove) => {
+                for http in prove.http {
+                    list.retain(|known| known.token != http.token);
+                    list.push(proto::Http01 {
+                        certificate: prove.certificate.clone(),
+                        ..http
+                    });
+                }
+            }
+            Change::Proved(done) => {
+                proved += usize::from(
+                    list.iter()
+                        .any(|known| known.certificate == done.certificate),
+                );
+                list.retain(|known| known.certificate != done.certificate);
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            state
+                .table::<Challenges>()
+                .in_order()
+                .cloned()
+                .collect::<Vec<_>>(),
+            list,
+            "the challenges, in the list's order"
+        );
+    }
+    assert!(proved > 50, "certificates proved with challenges: {proved}");
+}
+
+#[test]
+fn a_certificate_removed_takes_its_challenges_and_no_other() {
+    use crate::state::Challenges;
+    let mut state = with_certificates(&["c0", "c1"]);
+    for (certificate, token) in [("c0", "t1"), ("c1", "t2"), ("c0", "t3")] {
+        let prove = Change::Prove(proto::Prove {
+            certificate: certificate.into(),
+            dns: Vec::new(),
+            http: vec![proto::Http01 {
+                token: token.into(),
+                answer: "a".into(),
+                hostname: format!("{certificate}.example.com"),
+                certificate: String::new(),
+            }],
+        });
+        assert_eq!(refusal(&applied(&mut state, prove, |_, _, _| {})), None);
+    }
+    let remove = Change::RemoveCertificate(proto::RemoveCertificate {
+        certificate: "c0".into(),
+    });
+    let outcome = applied(&mut state, remove, |before, after, touched| {
+        follows::<Challenges>(before, after, touched, "challenges");
+    });
+    assert_eq!(refusal(&outcome), None);
+    assert_eq!(
+        state
+            .table::<Challenges>()
+            .in_order()
+            .map(|challenge| challenge.token.clone())
+            .collect::<Vec<_>>(),
+        ["t2"]
+    );
+}

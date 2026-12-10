@@ -75,7 +75,6 @@ lists!(
     own_names,
     stores,
     keys,
-    challenges,
     volumes,
     segments,
     layers,

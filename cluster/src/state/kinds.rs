@@ -15,6 +15,7 @@ pub struct Tables {
     sessions: Table<Sessions>,
     attempts: Table<Attempts>,
     pairings: Table<Pairings>,
+    challenges: Table<Challenges>,
 }
 
 /// A kind held in [`Tables`].
@@ -189,6 +190,49 @@ impl Held for Pairings {
     }
 }
 
+/// The HTTP challenges of certificates being proved, by token: a proof puts
+/// each of its challenges last, taking out any of its token, and a
+/// certificate proved or removed takes out all of its own
+/// (`apply::public`).
+pub struct Challenges;
+
+crate::index!(
+    /// A challenge by the certificate it proves.
+    pub ChallengeByCertificate on Challenges: String = |challenge: &proto::Http01| Some(
+        challenge.certificate.clone()
+    )
+);
+crate::indexes!(pub ChallengeIndexes for Challenges { ChallengeByCertificate });
+
+impl Kind for Challenges {
+    const FIELD: &'static str = "challenges";
+    type Key = String;
+    type Row = proto::Http01;
+    type Indexes = ChallengeIndexes;
+
+    fn key(row: &proto::Http01) -> String {
+        row.token.clone()
+    }
+}
+
+impl Held for Challenges {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.challenges
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.challenges
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.challenges()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.challenges_mut()
+    }
+}
+
 /// The field number of `field` in the agreed state, as its descriptor
 /// declares it.
 fn number(field: &str) -> u32 {
@@ -260,11 +304,13 @@ impl Tables {
         touched.whole::<Sessions>();
         touched.whole::<Attempts>();
         touched.whole::<Pairings>();
+        touched.whole::<Challenges>();
         Ok(Self {
             accounts: Table::of(read::<Accounts>(whole)?)?,
             sessions: Table::of(read::<Sessions>(whole)?)?,
             attempts: Table::of(read::<Attempts>(whole)?)?,
             pairings: Table::of(read::<Pairings>(whole)?)?,
+            challenges: Table::of(read::<Challenges>(whole)?)?,
         })
     }
 
@@ -275,6 +321,7 @@ impl Tables {
         touched.whole::<Sessions>();
         touched.whole::<Attempts>();
         touched.whole::<Pairings>();
+        touched.whole::<Challenges>();
         Self::default()
     }
 
@@ -289,11 +336,14 @@ impl Tables {
         written(&self.attempts, &mut attempts);
         let mut pairings = Vec::new();
         written(&self.pairings, &mut pairings);
+        let mut challenges = Vec::new();
+        written(&self.challenges, &mut challenges);
         let mut fields = vec![
             (number(Accounts::FIELD), accounts),
             (number(Sessions::FIELD), sessions),
             (number(Attempts::FIELD), attempts),
             (number(Pairings::FIELD), pairings),
+            (number(Challenges::FIELD), challenges),
         ];
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
@@ -306,6 +356,7 @@ impl Tables {
             + length(&self.sessions)
             + length(&self.attempts)
             + length(&self.pairings)
+            + length(&self.challenges)
     }
 
     /// The agreed state written whole: `rest` (the agreed state without the

@@ -1597,7 +1597,7 @@ pub(super) fn renew_certificate(
 }
 
 pub(super) fn remove_certificate(
-    state: &mut proto::State,
+    state: &mut crate::state::State,
     change: proto::RemoveCertificate,
 ) -> Applied {
     let at = certificate_at(state, &change.certificate)?;
@@ -1654,7 +1654,7 @@ pub(super) fn acme_account(
     Ok(Answer::of(&proto::Noted {}))
 }
 
-pub(super) fn prove(state: &mut proto::State, prove: proto::Prove) -> Applied {
+pub(super) fn prove(state: &mut crate::state::State, prove: proto::Prove) -> Applied {
     let at = certificate_at(state, &prove.certificate)?;
     let mut records: Vec<(usize, String, String)> = Vec::with_capacity(prove.dns.len());
     for proof in &prove.dns {
@@ -1695,8 +1695,8 @@ pub(super) fn prove(state: &mut proto::State, prove: proto::Prove) -> Applied {
         }
     }
     for http in prove.http {
-        state.challenges.retain(|known| known.token != http.token);
-        state.challenges.push(proto::Http01 {
+        state.delete::<crate::state::Challenges>(&http.token);
+        let Ok(_) = state.put::<crate::state::Challenges>(proto::Http01 {
             certificate: prove.certificate.clone(),
             ..http
         });
@@ -1704,17 +1704,22 @@ pub(super) fn prove(state: &mut proto::State, prove: proto::Prove) -> Applied {
     Ok(certificate_answer(state, at))
 }
 
-pub(super) fn proved(state: &mut proto::State, certificate: &str) -> Applied {
+pub(super) fn proved(state: &mut crate::state::State, certificate: &str) -> Applied {
     let at = certificate_at(state, certificate)?;
     let hostnames = hostnames_of(state, at);
     unprove(state, certificate, &hostnames);
     Ok(certificate_answer(state, at))
 }
 
-fn unprove(state: &mut proto::State, certificate: &str, hostnames: &[String]) {
-    state
-        .challenges
-        .retain(|challenge| challenge.certificate != certificate);
+fn unprove(state: &mut crate::state::State, certificate: &str, hostnames: &[String]) {
+    let proving: Vec<String> = state
+        .table::<crate::state::Challenges>()
+        .on::<crate::state::ChallengeByCertificate>(&certificate.to_owned())
+        .map(|challenge| challenge.token.clone())
+        .collect();
+    for token in &proving {
+        state.delete::<crate::state::Challenges>(token);
+    }
     let names: Vec<String> = hostnames.iter().map(|name| proof_name(name)).collect();
     for zone in &mut state.zones {
         zone.records.retain(|record| {
@@ -2290,8 +2295,8 @@ mod tests {
 
     #[test]
     fn an_acme_proof_is_kept_in_the_zone_and_the_challenges_until_the_certificate_is_proved() {
-        let mut state = proto::State::default();
-        done::<proto::Zone>(run(
+        let mut state = crate::state::State::default();
+        done::<proto::Zone>(run_held(
             &mut state,
             Change::CreateZone(proto::CreateZone {
                 id: String::from("z-1"),
@@ -2299,7 +2304,7 @@ mod tests {
                 ..Default::default()
             }),
         ));
-        done::<proto::Certificate>(run(
+        done::<proto::Certificate>(run_held(
             &mut state,
             Change::IssueCertificate(proto::IssueCertificate {
                 id: String::from("c-1"),
@@ -2315,7 +2320,7 @@ mod tests {
             name: String::from("_acme-challenge.Example.com."),
             value: String::from(value),
         };
-        let outside = refused(run(
+        let outside = refused(run_held(
             &mut state,
             Change::Prove(proto::Prove {
                 certificate: String::from("c-1"),
@@ -2327,7 +2332,7 @@ mod tests {
             }),
         ));
         assert_eq!(outside.detail_type, "virtax.cluster.OutsideZones");
-        done::<proto::Certificate>(run(
+        done::<proto::Certificate>(run_held(
             &mut state,
             Change::Prove(proto::Prove {
                 certificate: String::from("c-1"),
@@ -2349,16 +2354,23 @@ mod tests {
         assert_eq!(txt[0].name, "_acme-challenge.example.com");
         assert_eq!(txt[0].values, ["apex", "wild"]);
         assert_eq!(txt[0].by(), By::Cluster);
-        assert_eq!(state.challenges[0].certificate, "c-1");
-        done::<proto::Certificate>(run(
+        assert_eq!(
+            state
+                .table::<crate::state::Challenges>()
+                .in_order()
+                .next()
+                .map(|challenge| challenge.certificate.as_str()),
+            Some("c-1")
+        );
+        done::<proto::Certificate>(run_held(
             &mut state,
             Change::Proved(proto::Proved {
                 certificate: String::from("c-1"),
             }),
         ));
         assert!(state.zones[0].records.is_empty());
-        assert!(state.challenges.is_empty());
-        let mut held = crate::state::State::from(state.clone());
+        assert!(state.table::<crate::state::Challenges>().is_empty());
+        let mut held = state.clone();
         done::<proto::Noted>(run_held(
             &mut held,
             Change::AcmeAccount(proto::AcmeAccount {

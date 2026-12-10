@@ -22,7 +22,7 @@ fn current(repository: &Repository, kek: Option<&SecretKey>, ranges: &[RangeConf
     configured(
         View {
             at: at.0,
-            ..view(&repository.state(), kek)
+            ..view(&repository.merged(), kek)
         },
         ranges,
     )
@@ -86,7 +86,7 @@ pub fn learn(
     learned
 }
 
-pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
+pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> View {
     View {
         ranges: state.ranges.iter().filter_map(range).collect(),
         workers: state.members.iter().filter_map(worker).collect(),
@@ -104,8 +104,8 @@ pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
             .filter_map(|kept| gateway(kept, kek))
             .collect(),
         challenges: state
-            .challenges
-            .iter()
+            .table::<virtax_cluster::state::Challenges>()
+            .in_order()
             .map(|challenge| Challenge {
                 token: challenge.token.clone(),
                 answer: challenge.answer.clone(),
@@ -457,7 +457,19 @@ mod tests {
         toml::Value::String("kek".to_owned()).try_into().unwrap()
     }
 
-    fn state() -> proto::State {
+    fn state() -> virtax_cluster::state::State {
+        let mut state = virtax_cluster::state::State::from(rest());
+        let Ok(_) = state.put::<virtax_cluster::state::Challenges>(proto::Http01 {
+            token: "t".to_owned(),
+            answer: "t.print".to_owned(),
+            hostname: "a.example.test".to_owned(),
+            certificate: String::new(),
+        });
+        state
+    }
+
+    /// The state but its kinds held as tables.
+    fn rest() -> proto::State {
         let kek = kek();
         proto::State {
             ranges: vec![proto::Range {
@@ -551,12 +563,6 @@ mod tests {
                     ..Default::default()
                 }],
                 ..Default::default()
-            }],
-            challenges: vec![proto::Http01 {
-                token: "t".to_owned(),
-                answer: "t.print".to_owned(),
-                hostname: "a.example.test".to_owned(),
-                certificate: String::new(),
             }],
             own_names: vec![
                 proto::OwnName {

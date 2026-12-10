@@ -432,7 +432,7 @@ fn around() -> proto::State {
         ..Default::default()
     };
     rest.members.push(proto::Member::default());
-    rest.challenges.push(proto::Http01::default());
+    rest.keys.push(proto::KeptKey::default());
     rest.volumes.push(proto::Volume::default());
     rest.own_names.push(proto::OwnName::default());
     rest.stores.push(proto::KeptStore::default());
@@ -444,7 +444,7 @@ fn around() -> proto::State {
 fn below() -> proto::State {
     let mut rest = proto::State::default();
     rest.members.push(proto::Member::default());
-    rest.challenges.push(proto::Http01::default());
+    rest.keys.push(proto::KeptKey::default());
     rest
 }
 
@@ -525,6 +525,18 @@ const OTHER_THINGS: &[(&str, &str)] = &[
     ("worker/bin/src/work/tests/last/receiving.rs", "attempts"),
     // the pool volume's tries of a command
     ("worker/storage/pool/src/volume.rs", "attempts"),
+    // an issuer's ACME challenge kinds, as configured and as the API says them
+    ("cli/src/certificates.rs", "challenges"),
+    ("cluster/src/configuration.rs", "challenges"),
+    (
+        "cluster/src/configuration/challenges_tests.rs",
+        "challenges",
+    ),
+    ("control/bin/src/acme.rs", "challenges"),
+    ("control/bin/src/issuer.rs", "challenges"),
+    ("sdk/rust/src/json.rs", "challenges"),
+    // the ingress's view of what it serves, made from the state
+    ("ingress/bin/src/state.rs", "challenges"),
 ];
 
 #[test]
