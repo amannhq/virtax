@@ -1,3 +1,4 @@
+const abi = @import("abi.zig");
 const kernel = @import("kernel.zig");
 const Away = @import("Away.zig");
 const Chain = @import("Chain.zig");
@@ -68,6 +69,7 @@ const Scratch = struct {
     into: [group]*kernel.Page,
     done: [group]bool,
     writer: runs.Writer,
+    gathered: [runs.Writer.gathered]abi.Pages,
 };
 
 /// Reads the group's pages put away, each run of them from one store in
@@ -117,7 +119,8 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
     if (first > region.pages or count > region.pages - first) return -E.INVAL;
     const scratch = kernel.heap.make(Scratch) orelse return -E.NOMEM;
     defer kernel.heap.free(scratch);
-    scratch.* = .{ .bounces = @splat(null), .held = undefined, .aways = @splat(null), .indices = undefined, .slots = undefined, .into = undefined, .done = undefined, .writer = .{ .to = zeros, .capacity = capacity } };
+    scratch.* = .{ .bounces = @splat(null), .held = undefined, .aways = @splat(null), .indices = undefined, .slots = undefined, .into = undefined, .done = undefined, .writer = .{ .to = zeros, .capacity = capacity, .held = &.{} }, .gathered = undefined };
+    scratch.writer.held = &scratch.gathered;
     defer for (scratch.bounces) |bounce| {
         if (bounce) |page| kernel.page.put(page);
     };

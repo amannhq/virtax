@@ -15,7 +15,7 @@ pub const Writer = struct {
     count: u64 = 0,
     start: u64 = 0,
     end: u64 = 0,
-    held: [128]abi.Pages = undefined,
+    held: []abi.Pages,
     pending: u64 = 0,
     copied: u64 = 0,
     failed: c_int = 0,
@@ -23,6 +23,13 @@ pub const Writer = struct {
     /// The most runs a caller adds between two drains: 64 pages make at
     /// most 33.
     pub const between_drains = 64;
+
+    /// How many runs a writer gathers on the heap before it copies them.
+    pub const gathered = 128;
+
+    /// How many it gathers on the stack when the heap has no room for those:
+    /// it then copies each run as it is closed, slower and never refused.
+    pub const few = 8;
 
     pub fn add(writer: *Writer, first: u64, count: u64) void {
         if (writer.end != writer.start and first == writer.end) {
@@ -55,7 +62,7 @@ pub const Writer = struct {
 
     fn copy(writer: *Writer) void {
         if (writer.pending == 0) return;
-        if (writer.failed == 0) writer.failed = kernel.heap.copyToUser(writer.to + writer.copied * @sizeOf(abi.Pages), &writer.held, writer.pending * @sizeOf(abi.Pages));
+        if (writer.failed == 0) writer.failed = kernel.heap.copyToUser(writer.to + writer.copied * @sizeOf(abi.Pages), writer.held.ptr, writer.pending * @sizeOf(abi.Pages));
         writer.copied += writer.pending;
         writer.pending = 0;
     }
@@ -72,15 +79,17 @@ pub const Writer = struct {
 };
 
 /// The runs of pages `layer` holds; with no lock held and the layer held.
-/// The writer is on the heap, as written's runs are: what it gathers would
-/// take 2 KiB of a stack frame.
+/// What the writer gathers is on the heap (2 KiB would be too much for a
+/// stack frame), or, when the heap has no room for it, a few runs on the
+/// stack: a listing is never refused for want of memory.
 pub fn ofLayer(layer: *Layer, to: u64, capacity: u64, count: *u64) c_int {
-    const writer = kernel.heap.make(Writer) orelse return -E.NOMEM;
-    defer kernel.heap.free(writer);
-    writer.* = .{ .to = to, .capacity = capacity };
+    var few: [Writer.few]abi.Pages = undefined;
+    const many: ?[*]abi.Pages = if (kernel.hooks.refuseRunsBuffer()) null else kernel.heap.many(abi.Pages, Writer.gathered);
+    defer if (many) |made| kernel.heap.free(made);
+    var writer: Writer = .{ .to = to, .capacity = capacity, .held = if (many) |made| made[0..Writer.gathered] else &few };
     var failed = switch (layer.origin) {
-        .file => inFile(writer, layer),
-        .received, .kept => inStore(writer, layer),
+        .file => inFile(&writer, layer),
+        .received, .kept => inStore(&writer, layer),
     };
     if (failed == 0) failed = writer.finish();
     count.* = writer.count;

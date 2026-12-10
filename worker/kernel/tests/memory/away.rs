@@ -1651,7 +1651,7 @@ fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_ro
 
 /// The parameter `name` of the module's test hooks, which only a module
 /// built with VIRTAX_MODULE_TEST_HOOKS=1 has (the rig builds it so).
-fn hook(name: &str) -> PathBuf {
+pub(crate) fn hook(name: &str) -> PathBuf {
     let path = PathBuf::from("/sys/module/virtax_host/parameters").join(name);
     assert!(
         path.exists(),
@@ -1671,6 +1671,7 @@ pub(crate) fn test_hooks() {
     hook("fail_writebacks");
     hook("hold_writebacks");
     hook("probe_stack");
+    hook("refuse_runs_buffer");
 }
 
 pub(crate) fn fail_writebacks(count: u32) {

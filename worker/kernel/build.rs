@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "src/frames.rs"]
+mod frames;
+
 const MODULE: &str = "virtax_host";
 const SOURCES: [&str; 3] = ["Kbuild", "c", "zig"];
 const HEADERS: &str = "VIRTAX_KERNEL_HEADERS";
@@ -8,12 +11,6 @@ const HEADERS: &str = "VIRTAX_KERNEL_HEADERS";
 /// parameters its tests drive (`fail_writebacks`, `hold_writebacks`). Unset,
 /// it has neither; a release never sets it.
 const TEST_HOOKS: &str = "VIRTAX_MODULE_TEST_HOOKS";
-/// The largest stack frame any function of the module may have, in bytes:
-/// the kernels' own CONFIG_FRAME_WARN. A fault may run the module deep in a
-/// system call's own stack, and its Zig part is compiled where no
-/// -Wframe-larger-than reaches, so every build reads the frames from the
-/// module it made and fails on a larger one.
-const MOST_FRAME: u64 = 1024;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-env-changed={HEADERS}");
@@ -27,6 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let out = PathBuf::from(std::env::var("OUT_DIR")?).join("module");
     std::fs::create_dir_all(&out)?;
+    println!("cargo::rerun-if-changed=src/frames.rs");
     for source in SOURCES {
         println!("cargo::rerun-if-changed={source}");
         copy(Path::new(source), &out.join(source))?;
@@ -99,11 +97,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !module.exists() {
         return Err(format!("{} was not built", module.display()).into());
     }
-    let larger = larger_frames(&module, clang.major)?;
+    // Every build reads the frames of the module it made, and fails on one
+    // larger than the kernels' mark or one it cannot read (src/frames.rs);
+    // what it read is said in `frames` beside the module.
+    let read = frames::read(&disassembled(&module, clang.major)?)
+        .map_err(|unreadable| format!("{}: {unreadable}", module.display()))?;
+    let said = format!(
+        "{MODULE}.ko: {} functions read, {} with a frame, largest {}\n",
+        read.functions,
+        read.taken.len(),
+        read.largest()
+            .map_or("none".to_owned(), |(name, bytes)| format!("{name} {bytes}"))
+    );
+    let mut every = read.taken.clone();
+    every.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let listed: String = every
+        .iter()
+        .map(|(name, bytes)| format!("{bytes} {name}\n"))
+        .collect();
+    std::fs::write(out.join("frames"), format!("{said}{listed}"))?;
+    let larger = read.larger();
     if !larger.is_empty() {
         return Err(format!(
-            "{} has functions whose stack frame is larger than {MOST_FRAME} bytes: {}",
+            "{} has functions whose stack frame is larger than {} bytes: {}",
             module.display(),
+            frames::MOST_FRAME,
             larger
                 .iter()
                 .map(|(name, bytes)| format!("{name} {bytes}"))
@@ -115,14 +133,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Each function of `module` whose frame, the stack its prologue takes with
-/// `sub $N,%rsp` before any call, jump or return, is larger than
-/// [`MOST_FRAME`], with its size.
-fn larger_frames(
-    module: &Path,
-    llvm: u32,
-) -> Result<Vec<(String, u64)>, Box<dyn std::error::Error>> {
-    let disassembled = [
+/// The disassembly of `module`, by the first of llvm-objdump-<llvm>,
+/// llvm-objdump and objdump that is here.
+fn disassembled(module: &Path, llvm: u32) -> Result<String, Box<dyn std::error::Error>> {
+    let output = [
         format!("llvm-objdump-{llvm}"),
         "llvm-objdump".to_owned(),
         "objdump".to_owned(),
@@ -137,56 +151,7 @@ fn larger_frames(
             .filter(|output| output.status.success())
     })
     .ok_or("no objdump here reads the module's frames (llvm-objdump or objdump)")?;
-    let text = String::from_utf8(disassembled.stdout)?;
-    let mut larger = Vec::new();
-    let mut read = 0;
-    let mut function: Option<&str> = None;
-    for line in text.lines() {
-        if let Some(name) = line
-            .strip_suffix(">:")
-            .and_then(|head| head.split_once(" <"))
-            .map(|(_, name)| name)
-        {
-            function = Some(name);
-            continue;
-        }
-        let Some(name) = function else { continue };
-        // objdump says `sub $0x20,%rsp`, llvm-objdump `subq $0x20, %rsp`.
-        let instruction: String = line
-            .split_once(':')
-            .map_or("", |(_, rest)| rest)
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .collect();
-        if let Some(bytes) = instruction
-            .strip_prefix("subq")
-            .or_else(|| instruction.strip_prefix("sub"))
-            .and_then(|rest| rest.strip_prefix("$0x"))
-            .and_then(|rest| rest.strip_suffix(",%rsp"))
-            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        {
-            read += 1;
-            if bytes > MOST_FRAME {
-                larger.push((name.to_owned(), bytes));
-            }
-            function = None;
-        } else if ["call", "jmp", "ret", "j"]
-            .iter()
-            .any(|ends| instruction.starts_with(ends))
-        {
-            function = None;
-        }
-    }
-    if read == 0 {
-        return Err(format!(
-            "no stack frame was read from {}: the disassembly is not in a form this build knows",
-            module.display()
-        )
-        .into());
-    }
-    Ok(larger)
+    Ok(String::from_utf8(output.stdout)?)
 }
 
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
