@@ -38,7 +38,7 @@ fn new_key(
 ) -> Result<NewSshKey, Status> {
     let Parsed { key, fingerprint } = parsed(text)?;
     Ok(NewSshKey {
-        id: new_id(Kind::SshKey),
+        id: new_id(Kind::SshKey)?,
         made: Some(now()),
         key,
         fingerprint,
@@ -89,7 +89,7 @@ impl Service for Api {
             .collect::<Result<Vec<_>, _>>()?;
         let (host_key, sealed_host_key) = self.host_key()?;
         self.propose(Change::CreateGateway(CreateGateway {
-            id: new_id(Kind::Gateway),
+            id: new_id(Kind::Gateway)?,
             made: Some(now()),
             ask: Some(Allocation {
                 range: Some(range),

@@ -275,11 +275,14 @@ pub async fn revoke(config: &Path, key: String) -> anyhow::Result<()> {
 }
 
 pub async fn key(config: &Path, name: Option<String>) -> anyhow::Result<()> {
-    let secret = format!("vxk_{}", random_hex(32));
+    let secret = format!(
+        "vxk_{}",
+        random_hex(32).map_err(|status| anyhow::anyhow!("{}", status.message()))?
+    );
     let outcome = propose(
         config,
         change::Change::CreateKey(CreateKey {
-            id: new_id(Kind::Key),
+            id: new_id(Kind::Key).map_err(|status| anyhow::anyhow!("{}", status.message()))?,
             of: OPERATOR.to_owned(),
             made: Some(now()),
             expires: None,

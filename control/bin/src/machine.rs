@@ -237,7 +237,7 @@ impl Service for Api {
         }
         let devices = self.new_devices(&state, request.devices)?;
         self.propose(Change::CreateMachine(CreateMachine {
-            id: new_id(Kind::Machine),
+            id: new_id(Kind::Machine)?,
             made: Some(now()),
             start: request.start,
             described: request.described,
@@ -368,14 +368,17 @@ impl Service for Api {
             .iter()
             .flat_map(|shape| &shape.devices)
             .filter_map(|device| match &device.kind {
-                Some(device::Kind::Block(block)) => Some(CapturedDisk {
-                    name: block.name.clone(),
-                    disk: new_id(Kind::Disk),
-                    live: new_id(Kind::Layer),
-                }),
+                Some(device::Kind::Block(block)) => Some(block),
                 _ => None,
             })
-            .collect();
+            .map(|block| {
+                Ok(CapturedDisk {
+                    name: block.name.clone(),
+                    disk: new_id(Kind::Disk)?,
+                    live: new_id(Kind::Layer)?,
+                })
+            })
+            .collect::<Result<Vec<_>, Status>>()?;
         if let Some(refusal) =
             virtax_cluster::apply::capture_refused(&self.state(), &request.machine)
         {
@@ -383,7 +386,7 @@ impl Service for Api {
         }
         self.propose(Change::CaptureMachine(CaptureMachine {
             machine: request.machine,
-            point: new_id(Kind::Point),
+            point: new_id(Kind::Point)?,
             made: Some(now()),
             described: request.described,
             disks,

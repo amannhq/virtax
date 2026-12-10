@@ -66,7 +66,7 @@ impl Service for Api {
             }
         }
         self.propose(Change::CreateNetwork(CreateNetwork {
-            id: new_id(Kind::Network),
+            id: new_id(Kind::Network)?,
             made: Some(now()),
             described: request.described,
             range: request.range,

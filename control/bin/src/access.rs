@@ -61,8 +61,8 @@ fn no_such_key(key: &str) -> Status {
     )
 }
 
-fn secret(kind: &str) -> String {
-    format!("{kind}_{}", random_hex(32))
+fn secret(kind: &str) -> Result<String, Status> {
+    Ok(format!("{kind}_{}", random_hex(32)?))
 }
 
 fn person_caller(caller: &Caller) -> Result<&str, Status> {
@@ -89,7 +89,7 @@ fn person_of(api: &Api, id: &str) -> Person {
 
 impl Api {
     pub async fn sign_in(&self, person: Person) -> Result<Session, Status> {
-        let token = secret("vxs");
+        let token = secret("vxs")?;
         let lasts = Duration::from_secs(self.cluster.common().sessions_last.0);
         let until = prost_types::Timestamp::from(SystemTime::now() + lasts);
         let started: Started = self
@@ -194,8 +194,8 @@ impl Service for Api {
         let mut tries = 0;
         loop {
             tries += 1;
-            let pairing = new_id(Kind::Pairing);
-            let code = random_hex(4).to_uppercase();
+            let pairing = new_id(Kind::Pairing)?;
+            let code = random_hex(4)?.to_uppercase();
             let paired: Result<WaitingPairing, Status> = self
                 .propose(Change::Pair(Pair {
                     pairing: Some(WaitingPairing {
@@ -253,7 +253,7 @@ impl Service for Api {
         let caller = gate::of(&request)?;
         let person = person_caller(&caller)?.to_owned();
         let code = request.into_inner().code;
-        let token = secret("vxs");
+        let token = secret("vxs")?;
         let lasts = Duration::from_secs(self.cluster.common().sessions_last.0);
         let _: Started = self
             .propose(Change::ApprovePairing(ApprovePairing {
@@ -352,10 +352,10 @@ impl Service for Api {
         let caller = gate::of(&request)?;
         let person = person_caller(&caller)?.to_owned();
         let request = request.into_inner();
-        let secret = secret("vxk");
+        let secret = secret("vxk")?;
         let key: ApiKey = self
             .propose(Change::CreateKey(CreateKey {
-                id: new_id(Kind::Key),
+                id: new_id(Kind::Key)?,
                 of: person,
                 made: Some(now()),
                 expires: request.expires,
