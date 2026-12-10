@@ -107,7 +107,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         hosts: one(),
         zones: one(),
         certificates: one(),
-        own_names: one(),
         stores: one(),
         keys: one(),
         volumes: one(),
@@ -163,6 +162,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             vec![proto::WaitingPairing::default().encode_to_vec()],
         ),
         ("challenges", vec![proto::Http01::default().encode_to_vec()]),
+        ("own_names", vec![proto::OwnName::default().encode_to_vec()]),
     ];
     let reference = prost_whole_with(&rest, &accounts, &others);
     let state = State::decode(&reference).expect("read");

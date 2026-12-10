@@ -423,9 +423,9 @@ fn the_cost_counts_reads_writes_and_walks() {
 }
 
 /// The agreed state's other fields around the accounts (24): prost writes
-/// fields by number, not as the descriptor lists them (own_names, 25, is
-/// declared before stores, 12). One map entry only, as the reference writes
-/// a map's entries in an order of its own.
+/// fields by number, not as the descriptor lists them (reported, 29, is
+/// declared after control_builds, 30). One map entry only, as the reference
+/// writes a map's entries in an order of its own.
 fn around() -> proto::State {
     let mut rest = proto::State {
         rules: 4,
@@ -434,7 +434,7 @@ fn around() -> proto::State {
     rest.members.push(proto::Member::default());
     rest.keys.push(proto::KeptKey::default());
     rest.volumes.push(proto::Volume::default());
-    rest.own_names.push(proto::OwnName::default());
+    rest.reported.push(proto::ReportsUpTo::default());
     rest.stores.push(proto::KeptStore::default());
     rest.control_builds.insert("ctl-0".into(), "b".into());
     rest
@@ -537,6 +537,7 @@ const OTHER_THINGS: &[(&str, &str)] = &[
     ("sdk/rust/src/json.rs", "challenges"),
     // the ingress's view of what it serves, made from the state
     ("ingress/bin/src/state.rs", "challenges"),
+    ("ingress/bin/src/state.rs", "own_names"),
 ];
 
 #[test]

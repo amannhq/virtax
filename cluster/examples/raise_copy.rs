@@ -66,7 +66,6 @@ fn main() -> std::io::Result<()> {
         hosts,
         zones,
         certificates,
-        own_names,
         stores,
         keys,
         volumes,

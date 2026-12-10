@@ -113,7 +113,11 @@ pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> Vi
             .collect(),
         ports: state.ports.iter().filter_map(port).collect(),
         ingresses: state.members.iter().filter_map(ingress).collect(),
-        own_names: state.own_names.iter().filter_map(own_name).collect(),
+        own_names: state
+            .table::<virtax_cluster::state::OwnNames>()
+            .in_order()
+            .filter_map(own_name)
+            .collect(),
         at: 0,
     }
 }
@@ -465,6 +469,22 @@ mod tests {
             hostname: "a.example.test".to_owned(),
             certificate: String::new(),
         });
+        for own in [
+            proto::OwnName {
+                program: proto::own_name::Program::Api.into(),
+                hostname: "api.example.test".to_owned(),
+                certificate: "c1".to_owned(),
+                from: vec!["192.0.2.0/24".to_owned()],
+            },
+            proto::OwnName {
+                program: proto::own_name::Program::Console.into(),
+                hostname: "not a name".to_owned(),
+                certificate: "c1".to_owned(),
+                from: Vec::new(),
+            },
+        ] {
+            let Ok(_) = state.put::<virtax_cluster::state::OwnNames>(own);
+        }
         state
     }
 
@@ -564,20 +584,6 @@ mod tests {
                 }],
                 ..Default::default()
             }],
-            own_names: vec![
-                proto::OwnName {
-                    program: proto::own_name::Program::Api.into(),
-                    hostname: "api.example.test".to_owned(),
-                    certificate: "c1".to_owned(),
-                    from: vec!["192.0.2.0/24".to_owned()],
-                },
-                proto::OwnName {
-                    program: proto::own_name::Program::Console.into(),
-                    hostname: "not a name".to_owned(),
-                    certificate: "c1".to_owned(),
-                    from: Vec::new(),
-                },
-            ],
             ..Default::default()
         }
     }
@@ -617,8 +623,9 @@ mod tests {
         assert_eq!(view.gateways[0].keys[0].users, None);
         assert_eq!(view.zones[0].records.len(), 1);
         assert_eq!(view.challenge("t").unwrap().answer, "t.print");
-        assert_eq!(view.own_names.len(), 1);
-        let api = &view.own_names[0];
+        let View { own_names, .. } = &view;
+        assert_eq!(own_names.len(), 1);
+        let api = &own_names[0];
         assert_eq!(api.program, Program::Api);
         assert_eq!(api.certificate, CertificateId::from("c1"));
         assert_eq!(api.from.as_ref().map(Vec::len), Some(1));

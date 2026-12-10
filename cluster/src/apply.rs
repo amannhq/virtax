@@ -1768,7 +1768,7 @@ mod second_tests;
 #[cfg(test)]
 mod built_tests;
 
-fn hold_addresses(state: &mut proto::State, hold: proto::HoldAddresses) -> Applied {
+fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
     given(&hold.node, "the node that holds the addresses")?;
     let before = state.listeners.clone();
     state

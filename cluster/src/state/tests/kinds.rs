@@ -593,3 +593,83 @@ fn a_certificate_removed_takes_its_challenges_and_no_other() {
         ["t2"]
     );
 }
+
+#[test]
+fn own_names_set_again_and_again_are_the_change_s_list_and_give_records_in_its_order() {
+    use crate::state::OwnNames;
+    let mut state = State::from(proto::State {
+        ranges: vec![proto::Range {
+            name: "web".into(),
+            r#use: proto::RangeUse::Hosts as i32,
+            blocks: vec!["198.51.100.10".into()],
+            held: vec![proto::range::Held {
+                address: "198.51.100.10".into(),
+                by: "ingress-0".into(),
+            }],
+            only: Vec::new(),
+        }],
+        ..Default::default()
+    });
+    let create = Change::CreateZone(proto::CreateZone {
+        id: "z".into(),
+        domain: "example.com".into(),
+        ..Default::default()
+    });
+    assert_eq!(refusal(&applied(&mut state, create, |_, _, _| {})), None);
+    let mut dice = 19u64;
+    let mut done = 0;
+    for _ in 0..400 {
+        let roll = xorshift(&mut dice);
+        let count = roll % 4;
+        let names: Vec<proto::set_own_names::Named> = (0..count)
+            .map(|one| {
+                let host = format!("n{}.example.com", (roll / 4 + one * 3) % 6);
+                let mut name = proto::OwnName {
+                    program: 0,
+                    hostname: host.clone(),
+                    certificate: format!("c-{host}"),
+                    from: Vec::new(),
+                };
+                name.set_program(if one % 2 == 0 {
+                    proto::own_name::Program::Api
+                } else {
+                    proto::own_name::Program::Console
+                });
+                proto::set_own_names::Named {
+                    name: Some(name),
+                    issuer: Some(proto::IssuerChosen {
+                        name: "le".into(),
+                        proof: proto::Proof::Http01 as i32,
+                    }),
+                }
+            })
+            .collect();
+        let wanted: Vec<proto::OwnName> = names
+            .iter()
+            .filter_map(|named| named.name.clone())
+            .collect();
+        let was: Vec<proto::OwnName> = state.table::<OwnNames>().in_order().cloned().collect();
+        let outcome = applied(
+            &mut state,
+            Change::SetOwnNames(proto::SetOwnNames { names, made: None }),
+            |before, after, touched| follows::<OwnNames>(before, after, touched, "own names"),
+        );
+        let now: Vec<proto::OwnName> = state.table::<OwnNames>().in_order().cloned().collect();
+        match refusal(&outcome) {
+            None => {
+                done += 1;
+                assert_eq!(now, wanted, "the change's names, in its order");
+                let recorded: Vec<String> = state.zones[0]
+                    .records
+                    .iter()
+                    .filter(|record| record.kind() == proto::RecordKind::A)
+                    .map(|record| record.name.clone())
+                    .collect();
+                let named: Vec<String> = wanted.iter().map(|own| own.hostname.clone()).collect();
+                assert_eq!(recorded, named, "their records, in the names' order");
+            }
+            Some(_) => assert_eq!(now, was, "a refused change leaves the names"),
+        }
+    }
+    assert!(done > 100, "changes done: {done}");
+}

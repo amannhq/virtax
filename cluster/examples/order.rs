@@ -72,7 +72,6 @@ lists!(
     hosts,
     zones,
     certificates,
-    own_names,
     stores,
     keys,
     volumes,

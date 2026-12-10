@@ -16,6 +16,7 @@ pub struct Tables {
     attempts: Table<Attempts>,
     pairings: Table<Pairings>,
     challenges: Table<Challenges>,
+    own_names: Table<OwnNames>,
 }
 
 /// A kind held in [`Tables`].
@@ -233,6 +234,40 @@ impl Held for Challenges {
     }
 }
 
+/// The names the cluster's own programs are served under, by hostname: a
+/// change of them takes every one out and puts the new ones in its order
+/// (`apply::public::set_own_names`).
+pub struct OwnNames;
+
+impl Kind for OwnNames {
+    const FIELD: &'static str = "own_names";
+    type Key = String;
+    type Row = proto::OwnName;
+    type Indexes = NoIndexes;
+
+    fn key(row: &proto::OwnName) -> String {
+        row.hostname.clone()
+    }
+}
+
+impl Held for OwnNames {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.own_names
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.own_names
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.own_names()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.own_names_mut()
+    }
+}
+
 /// The field number of `field` in the agreed state, as its descriptor
 /// declares it.
 fn number(field: &str) -> u32 {
@@ -305,12 +340,14 @@ impl Tables {
         touched.whole::<Attempts>();
         touched.whole::<Pairings>();
         touched.whole::<Challenges>();
+        touched.whole::<OwnNames>();
         Ok(Self {
             accounts: Table::of(read::<Accounts>(whole)?)?,
             sessions: Table::of(read::<Sessions>(whole)?)?,
             attempts: Table::of(read::<Attempts>(whole)?)?,
             pairings: Table::of(read::<Pairings>(whole)?)?,
             challenges: Table::of(read::<Challenges>(whole)?)?,
+            own_names: Table::of(read::<OwnNames>(whole)?)?,
         })
     }
 
@@ -322,6 +359,7 @@ impl Tables {
         touched.whole::<Attempts>();
         touched.whole::<Pairings>();
         touched.whole::<Challenges>();
+        touched.whole::<OwnNames>();
         Self::default()
     }
 
@@ -338,12 +376,15 @@ impl Tables {
         written(&self.pairings, &mut pairings);
         let mut challenges = Vec::new();
         written(&self.challenges, &mut challenges);
+        let mut own_names = Vec::new();
+        written(&self.own_names, &mut own_names);
         let mut fields = vec![
             (number(Accounts::FIELD), accounts),
             (number(Sessions::FIELD), sessions),
             (number(Attempts::FIELD), attempts),
             (number(Pairings::FIELD), pairings),
             (number(Challenges::FIELD), challenges),
+            (number(OwnNames::FIELD), own_names),
         ];
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
@@ -357,6 +398,7 @@ impl Tables {
             + length(&self.attempts)
             + length(&self.pairings)
             + length(&self.challenges)
+            + length(&self.own_names)
     }
 
     /// The agreed state written whole: `rest` (the agreed state without the
