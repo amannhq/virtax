@@ -222,7 +222,7 @@ function hostOut(wire: W): Host {
     id: outward("host", wire["id"]),
     hostname: wire["hostname"],
     mode: word(wire["mode"], "mode") as HostMode,
-    to: { machine: outward("machine", wire["to"]["machine"]), port: wire["to"]["port"] },
+    ...(present(wire, "to") ? { to: { machine: outward("machine", wire["to"]["machine"]), port: wire["to"]["port"] } } : {}),
     ...(present(wire, "certificate") && wire["certificate"] !== "" ? { certificate: outward("certificate", wire["certificate"]) } : {}),
     ...fromOut(wire),
     ...(present(wire, "proxy_protocol") ? { proxyProtocol: Boolean(wire["proxy_protocol"]) } : {}),

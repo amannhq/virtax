@@ -662,6 +662,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       const blocks = (m["shape"]["devices"] as W[]).filter((device) => device["block"]).map((device) => device["block"]);
       const left = [...blocks.filter((block) => block["name"] === "boot"), ...blocks.filter((block) => block["name"] !== "boot")].map((block) => block["disk"]);
       state.machines.delete(m["id"]);
+      for (const h of state.hosts.values()) if (h["to"]?.["machine"] === m["id"]) h["to"] = null;
       happen({ machine_removed: { machine: m["id"] } });
       return { removed: m["id"], left };
     },
@@ -1072,7 +1073,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
     "Host.Create": ({ request }) => {
       if ([...state.hosts.values()].some((h) => h["hostname"] === request["hostname"])) throw new Failed("conflict", "another host has this name in DNS", { hostname: request["hostname"] });
-      machine(request["to"]["machine"]);
+      if (request["to"]) machine(request["to"]["machine"]);
       const mode = request["mode"] ?? "MODE_HTTP";
       const choice: W | null = request["certificate"];
       let certificate: string | undefined;
@@ -1091,7 +1092,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         id: newId("hst"),
         hostname: request["hostname"],
         mode,
-        to: request["to"],
+        to: request["to"] ?? null,
         ...(certificate ? { certificate } : {}),
         from: request["from"]?.["blocks"] ?? [],
         ...(request["proxy_protocol"] !== undefined ? { proxy_protocol: request["proxy_protocol"] } : {}),
@@ -1107,13 +1108,13 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Host.Get": ({ request }) => get("host", state.hosts, request["host"]),
     "Host.List": ({ request }) => ({
-      hosts: listOf(state.hosts, request, (h) => (request["machine"] === undefined || h["to"]["machine"] === request["machine"]) && (request["certificate"] === undefined || h["certificate"] === request["certificate"])),
+      hosts: listOf(state.hosts, request, (h) => (request["machine"] === undefined || h["to"]?.["machine"] === request["machine"]) && (request["certificate"] === undefined || h["certificate"] === request["certificate"])),
     }),
     "Host.Ready": ({ request }) => get("host", state.hosts, request["host"]),
     "Host.Point": ({ request }) => {
       const h = get("host", state.hosts, request["host"]);
-      machine(request["to"]["machine"]);
-      h["to"] = request["to"];
+      if (request["to"]) machine(request["to"]["machine"]);
+      h["to"] = request["to"] ?? null;
       return h;
     },
     "Host.Allow": ({ request }) => {
