@@ -28,6 +28,9 @@ struct Held {
     bytes: usize,
     /// How many followers hear each number next.
     following: BTreeMap<u64, usize>,
+    /// Whether the node is gone: set under the same lock as every change
+    /// told, so a follower that finds it set has every change told before.
+    closed: bool,
 }
 
 impl Held {
@@ -82,6 +85,16 @@ pub struct Sender {
     told: watch::Sender<u64>,
 }
 
+/// The node is gone: said under the lock, after every change it told, and
+/// before the followers' waits are woken (the watch goes after this).
+impl Drop for Sender {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.held.lock() {
+            held.closed = true;
+        }
+    }
+}
+
 impl Default for Sender {
     fn default() -> Self {
         Self::new()
@@ -96,6 +109,7 @@ impl Sender {
                 changes: VecDeque::new(),
                 bytes: 0,
                 following: BTreeMap::new(),
+                closed: false,
             })),
             told: watch::Sender::new(0),
         }
@@ -164,15 +178,14 @@ impl Receiver {
                 held.moved(self.next, self.next + 1);
                 self.next += 1;
             }
-            heard
+            // Read under the lock with the changes: closed only once every
+            // change told before the node went is heard.
+            heard.ok_or(match held.closed {
+                true => TryRecvError::Closed,
+                false => TryRecvError::Empty,
+            })
         };
-        match heard {
-            Some(agreed) => Ok(Arc::unwrap_or_clone(agreed)),
-            None => match self.told.has_changed() {
-                Ok(_) => Err(TryRecvError::Empty),
-                Err(_) => Err(TryRecvError::Closed),
-            },
-        }
+        heard.map(Arc::unwrap_or_clone)
     }
 
     /// Waits for the next change told, as [`Self::try_recv`] says.
