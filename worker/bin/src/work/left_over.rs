@@ -108,6 +108,55 @@ fn store(left: &LeftOvers, path: &Path) -> anyhow::Result<()> {
 /// no region has it, and the entry is found by its machine, never by it.
 const KEPT: &str = "kept";
 
+/// How long a forget the host module refused waits before it is tried again
+/// when no region was removed or merged meanwhile: the backstop for a failure
+/// that passes on a retry.
+#[cfg(not(test))]
+const RETRY_REFUSED: std::time::Duration = std::time::Duration::from_secs(300);
+#[cfg(test)]
+const RETRY_REFUSED: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// How many forgets done lately are remembered, by name, for `add_kept`.
+const RECENT_FORGETS: usize = 4096;
+
+/// The layers being forgotten now, and the last ones forgotten, each with
+/// its number: a name is written in the file only for a layer that is
+/// neither (`add_kept`), so that the file never names a layer that went.
+#[derive(Default)]
+pub struct Forgets {
+    marked: BTreeSet<MemoryLayerName>,
+    pub(super) done: u64,
+    recent: std::collections::VecDeque<(MemoryLayerName, u64)>,
+}
+
+impl Forgets {
+    /// Marks `layer` as being forgotten.
+    pub(super) fn mark(&mut self, layer: &MemoryLayerName) {
+        self.marked.insert(layer.clone());
+    }
+
+    /// Clears the mark of `layer`, counting it as forgotten when it was.
+    pub(super) fn ended(&mut self, layer: &MemoryLayerName, forgotten: bool) {
+        self.marked.remove(layer);
+        if forgotten {
+            self.done += 1;
+            self.recent.push_back((layer.clone(), self.done));
+            if self.recent.len() > RECENT_FORGETS {
+                self.recent.pop_front();
+            }
+        }
+    }
+
+    /// Whether `layer` is being forgotten, or was forgotten after `since`.
+    fn going(&self, layer: &MemoryLayerName, since: u64) -> bool {
+        self.marked.contains(layer)
+            || self
+                .recent
+                .iter()
+                .any(|(forgotten, at)| forgotten == layer && *at > since)
+    }
+}
+
 /// Why layers whose forget the host module refused or failed are kept: the
 /// next sweep tries them again.
 const REFUSED: &str = "their forget was refused or failed, and is tried again";
@@ -171,12 +220,22 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if layers.is_empty() {
             return false;
         }
-        let mut left = lock(&self.left_over);
+        // Asked of the module before the lock, which no module call waits
+        // under; a layer being forgotten, or forgotten since this began, is
+        // going and never named (the machine brings it again if it needs it).
+        let since = lock(&self.forgets).done;
         let held: Vec<MemoryLayerName> = layers
             .iter()
             .filter(|layer| self.parts.memory.held(layer).is_ok())
             .cloned()
             .collect();
+        let mut left = lock(&self.left_over);
+        let held: Vec<MemoryLayerName> = {
+            let forgets = lock(&self.forgets);
+            held.into_iter()
+                .filter(|layer| !forgets.going(layer, since))
+                .collect()
+        };
         if held.is_empty() {
             return false;
         }
@@ -237,11 +296,23 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             return;
         }
         let regions: BTreeSet<RegionName> = region.into_iter().cloned().collect();
-        let refused = self.give_up_layers_with(&regions, layers, Some(id));
+        // Refusals are said the first time only, not at each try again.
+        let tried_before = lock(&self.left_over).get(id).is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.kept.as_deref() == Some(REFUSED))
+        });
+        let outcome = self.give_up_layers_with(&regions, layers, Some(id), !tried_before);
+        let refused = outcome.refused;
+        // Out of the machine's entry: whatever is not refused, forgotten now
+        // or held by another (a region, another machine's entry).
         let gone: BTreeSet<&MemoryLayerName> = layers
             .iter()
             .filter(|layer| !refused.contains(*layer))
             .collect();
+        if !refused.is_empty() {
+            lock(&self.refused_tried).insert(id.clone(), std::time::Instant::now());
+        }
         let at = self
             .regions_removed
             .load(std::sync::atomic::Ordering::Acquire);
@@ -284,8 +355,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             self.keep_left_over(&left);
         }
         drop(left);
-        if !gone.is_empty() {
-            tracing::info!(%id, layers = ?gone, reason = self.given_up_because(id), "the layers of memory kept for the machine are given up");
+        if !outcome.forgotten.is_empty() {
+            tracing::info!(%id, layers = ?outcome.forgotten, reason = self.given_up_because(id), "the layers of memory kept for the machine are given up");
         }
     }
 
@@ -507,8 +578,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let removed = self
             .regions_removed
             .load(std::sync::atomic::Ordering::Acquire);
+        let waited = lock(&self.refused_tried)
+            .get(id)
+            .is_none_or(|tried| tried.elapsed() >= RETRY_REFUSED);
         if entry.kept.as_deref() == Some(REFUSED)
             && entry.refused_at == Some(removed)
+            && !waited
             && self.kept_for(id).is_none()
         {
             return;

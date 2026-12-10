@@ -367,6 +367,14 @@ pub type Sockets = Arc<RwLock<BTreeMap<MachineId, PathBuf>>>;
 /// run yet, nor failed to: what is asked of one of them waits for it.
 pub type Landing = Arc<Mutex<BTreeSet<MachineId>>>;
 
+/// What a give-up came to: the layers the module forgot, and the ones whose
+/// forget it refused or that failed.
+#[derive(Debug, Default)]
+pub(super) struct GivenUp {
+    pub(super) forgotten: BTreeSet<MemoryLayerName>,
+    pub(super) refused: BTreeSet<MemoryLayerName>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeldRegion {
     pub name: RegionName,
@@ -805,6 +813,11 @@ struct Shared<C, P> {
     /// started: a forget the module refused is tried again only after one more
     /// went, since only a region going can make the module allow it.
     regions_removed: std::sync::atomic::AtomicU64,
+    /// The layers being forgotten now and the last ones forgotten, for the
+    /// names written in the file of what is left over (`add_kept`).
+    forgets: Mutex<left_over::Forgets>,
+    /// When each machine's refused forgets were last tried.
+    refused_tried: Mutex<BTreeMap<MachineId, Instant>>,
     /// One lock for each machine whose pages are being received: making its
     /// regions here, which may wait for an earlier attempt's write or for
     /// layers brought from the pool, holds that machine's lock alone, never
@@ -1782,6 +1795,8 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 attempts: Mutex::new(BTreeMap::new()),
                 left_over: Mutex::new(left),
                 regions_removed: std::sync::atomic::AtomicU64::new(0),
+                forgets: Mutex::new(left_over::Forgets::default()),
+                refused_tried: Mutex::new(BTreeMap::new()),
                 receives: Mutex::new(BTreeMap::new()),
                 silences: Silences::default(),
                 #[cfg(test)]
@@ -3707,14 +3722,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             tracing::debug!(%layer, "a layer of memory is kept, not forgotten: a machine expected here needs it");
             return Ok(None);
         }
-        // What the file of what is left over names, read now and held through
-        // the forget: a region left over that lies on it, other than those
-        // being given up, or what is kept for a machine, other than the one
-        // whose kept layers go. Whoever names a layer in the file does so
-        // under this lock, and only while the module holds it (add_kept), so
-        // no name appears for a layer this forget takes. The module's forget
-        // takes none of the worker's locks, and nothing holds this lock while
-        // it waits for another, so the hold cannot deadlock.
+        // What the file of what is left over names, read under its lock: a
+        // region left over that lies on it, other than those being given up,
+        // or what is kept for a machine, other than the one whose kept layers
+        // go. Unnamed, the layer is marked as being forgotten before the lock
+        // goes, and the module's forget runs with no lock held: whoever names
+        // a layer (add_kept) leaves a marked one, or one forgotten meanwhile,
+        // unnamed, so no name outlives its layer and nothing waits for the
+        // module.
         let left = lock(&self.left_over);
         let named = left.iter().any(|(machine, entries)| {
             entries.iter().any(|entry| {
@@ -3729,9 +3744,11 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             tracing::debug!(%layer, "a layer of memory is kept, not forgotten: it is kept for a machine, or a region left over lies on it");
             return Ok(None);
         }
-        let forgot = self.parts.memory.forget(layer).map(Some);
+        lock(&self.forgets).mark(layer);
         drop(left);
-        forgot
+        let forgot = self.parts.memory.forget(layer);
+        lock(&self.forgets).ended(layer, matches!(forgot, Ok(Outcome::Done)));
+        forgot.map(Some)
     }
 
     /// Waits until none of `layers` is being forgotten (`forget_unused`),
@@ -3944,7 +3961,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         regions: &BTreeSet<RegionName>,
         layers: &BTreeSet<MemoryLayerName>,
         kept_of: Option<&MachineId>,
-    ) -> BTreeSet<MemoryLayerName> {
+        say_refused: bool,
+    ) -> GivenUp {
         let mut used: BTreeSet<MemoryLayerName> = lock(&self.held)
             .0
             .values()
@@ -3962,7 +3980,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let state = self.parts.cluster.state();
         let node = self.node();
         let mut gone = Vec::new();
-        let mut refused = BTreeSet::new();
+        let mut given_up = GivenUp::default();
         for layer in layers.iter().filter(|layer| !used.contains(*layer)) {
             let found = state.memory.get(layer);
             let whole = found.is_some_and(|found| found.whole);
@@ -3985,6 +4003,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             match forgot {
                 Ok(Outcome::Done) => {
                     tracing::info!(%layer, "a layer of memory only a region given up here had is given up with it");
+                    given_up.forgotten.insert(layer.clone());
                     lock(&self.saving).remove(layer);
                     gone.push(LocalLayer::Memory(layer.clone()));
                     if found.is_some_and(|found| found.here.contains(&node)) {
@@ -3996,19 +4015,23 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 }
                 Ok(Outcome::Missing) => {}
                 Ok(Outcome::InUse) => {
-                    tracing::warn!(%layer, "a layer of memory a region given up here had is still in use in the host module, under a region this worker does not hold: it is kept");
-                    refused.insert(layer.clone());
+                    if say_refused {
+                        tracing::warn!(%layer, "a layer of memory a region given up here had is still in use in the host module, under a region this worker does not hold: it is kept");
+                    }
+                    given_up.refused.insert(layer.clone());
                 }
                 Err(error) => {
-                    tracing::warn!(%layer, "a layer of memory a region given up here had is not given up: {error:#}");
-                    refused.insert(layer.clone());
+                    if say_refused {
+                        tracing::warn!(%layer, "a layer of memory a region given up here had is not given up: {error:#}");
+                    }
+                    given_up.refused.insert(layer.clone());
                 }
             }
         }
         if !gone.is_empty() {
             self.parts.link.order(Order::Forget(gone));
         }
-        refused
+        given_up
     }
 
     fn keep_held(&self) {
@@ -5033,14 +5056,18 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         for region in regions {
             // Named before the region that holds them goes, so that no pass
             // forgets them before they are given up or kept for the machine.
-            self.add_kept(
-                id,
-                &region.under.iter().cloned().collect(),
-                "its region is being removed",
-            );
             let name = region.name.clone();
-            let shared = Arc::clone(self);
-            match blocking(move || shared.remove_counted(&name)).await {
+            let (shared, machine, under) = (
+                Arc::clone(self),
+                id.clone(),
+                region.under.iter().cloned().collect::<BTreeSet<_>>(),
+            );
+            match blocking(move || {
+                shared.add_kept(&machine, &under, "its region is being removed");
+                shared.remove_counted(&name)
+            })
+            .await
+            {
                 Ok(Outcome::InUse) => {
                     tracing::warn!(%id, region = %region.name, "a region made for a coming machine's pages is still in use and is left over: it is removed once nothing maps it");
                     self.leave_over(id, region);
@@ -5824,7 +5851,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .get(id)
             .map(|expected| expected.layers.iter().cloned().collect())
             .unwrap_or_default();
-        self.add_kept(id, &brought, "it is being let go of as no longer coming");
+        let machine = id.clone();
+        self.off_the_runtime(move |shared| {
+            shared.add_kept(
+                &machine,
+                &brought,
+                "it is being let go of as no longer coming",
+            );
+        })
+        .await;
         let removed = lock(&self.expecting).remove(id);
         if let Some(socket) = removed.as_ref().and_then(|expected| expected.vmm.as_ref())
             && let Err(error) = async {
@@ -6226,6 +6261,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 .await
                 .context("the host module does not merge them")?
         };
+        // A merge lowers how many regions lie on the layers it replaced, as a
+        // removal does: what the module refused to forget may be allowed now.
+        self.regions_removed
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if let Some(entry) = lock(&self.held).0.get_mut(id) {
             for found in entry
                 .regions
@@ -8867,7 +8906,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .cloned()
             .collect();
         self.off_the_runtime(move |shared| {
-            let _ = shared.give_up_layers_with(&regions, &layers, None);
+            let _ = shared.give_up_layers_with(&regions, &layers, None, true);
         })
         .await;
         for tap in &held.taps {

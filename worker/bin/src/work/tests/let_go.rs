@@ -317,6 +317,7 @@ async fn layers_kept_for_a_machine_placed_here_go_with_its_own_region_when_it_ha
         &BTreeSet::from([running.name.clone()]),
         &BTreeSet::from([under.clone(), running.own.clone()]),
         None,
+        true,
     );
     assert_eq!(
         alone.left_in_module(),
@@ -812,4 +813,108 @@ async fn refused_forgets_after_a_removal_or_of_brought_layers_stay_named() {
         .shared
         .give_up_or_keep_brought(&brought_for, &BTreeSet::from([brought.clone()]));
     assert_eq!(alone.kept(&brought_for), vec![(vec![brought], refused)]);
+}
+
+/// While a slow forget goes on, nothing else waits for it: a receive's look
+/// at what is left over, a region left over recorded, a layer kept for a
+/// machine, and a timer on the runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_waits_for_a_slow_forget() {
+    let alone = Alone::start();
+    let (going, other) = (MachineId::from("mch_y"), MachineId::from("mch_z"));
+    let layer = alone.brought("mch_y.18ed0001");
+    alone.add_kept_now(&going, &layer);
+    let kept = alone.brought("mch_z.18ed0001");
+    let region = alone.made_over(&kept, "mch_z.18ed0002");
+    alone.memory.0.lock().unwrap().gives_up_takes = Some(Duration::from_millis(1500));
+    let shared = Arc::clone(&alone.worker.shared);
+    let sweeping = tokio::task::spawn_blocking(move || shared.sweep_left_over());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let timer = Instant::now();
+    let ticked = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        timer.elapsed()
+    });
+    let began = Instant::now();
+    alone.worker.shared.remove_left_over(&other).unwrap();
+    alone.worker.shared.leave_over(&other, &region);
+    alone
+        .worker
+        .shared
+        .add_kept(&other, &BTreeSet::from([kept]), "a test keeps it");
+    let took = began.elapsed();
+    let ticked = ticked.await.unwrap();
+    assert!(
+        took < Duration::from_millis(300),
+        "a receive's work took {took:?}"
+    );
+    assert!(
+        ticked < Duration::from_millis(300),
+        "a 10 ms timer took {ticked:?}"
+    );
+    sweeping.await.unwrap();
+}
+
+/// A forget the module refused is tried again after a while even when no
+/// region goes, for a failure that passes on a retry.
+#[tokio::test]
+async fn a_refused_forget_is_tried_again_after_a_while() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_aa");
+    let layer = alone.brought("mch_aa.18ed0001");
+    alone
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .forget_fails
+        .insert(layer.clone());
+    alone
+        .worker
+        .shared
+        .give_up_or_keep_brought(&id, &BTreeSet::from([layer.clone()]));
+    assert_eq!(alone.kept(&id).len(), 1, "refused, kept");
+    alone.memory.0.lock().unwrap().forget_fails.clear();
+    alone.worker.shared.sweep_left_over();
+    assert_eq!(alone.kept(&id).len(), 1, "not tried again at once");
+    std::thread::sleep(Duration::from_millis(350));
+    alone.worker.shared.sweep_left_over();
+    assert!(alone.kept(&id).is_empty(), "tried again after a while");
+    assert_eq!(alone.left_in_module(), (0, BTreeSet::new()));
+}
+
+/// While a region let go is being removed, the layers under it are named
+/// in the file already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_layers_under_a_region_let_go_are_named_while_it_is_removed() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_ab");
+    alone.place(&id, Some("worker-0"), Phase::Running);
+    let under = alone.brought("mch_ab.18ed0001");
+    let region = alone.made_over(&under, "mch_ab.18ed0002");
+    alone.memory.0.lock().unwrap().gives_up_takes = Some(Duration::from_millis(400));
+    let shared = Arc::clone(&alone.worker.shared);
+    let machine = id.clone();
+    let letting_go = tokio::spawn(async move { shared.let_go_of(&machine, &[region]).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        alone.kept(&id),
+        vec![(
+            vec![under.clone()],
+            Some("its region is being removed".to_owned())
+        )]
+    );
+    letting_go.await.unwrap();
+}
+
+/// The pass leaves out the layers the file names: it never tries them.
+#[tokio::test]
+async fn the_pass_leaves_out_what_the_file_names() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_ac");
+    let layer = alone.brought("mch_ac.18ed0001");
+    listed_whole(&alone, &layer);
+    alone.add_kept_now(&id, &layer);
+    let (_, forgettable) = alone.worker.shared.unused_now();
+    assert!(!forgettable.contains(&layer), "{forgettable:?}");
 }
