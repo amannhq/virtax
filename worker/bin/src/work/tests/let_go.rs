@@ -410,3 +410,42 @@ async fn at_a_start_what_was_kept_or_left_over_for_machines_gone_is_given_up() {
         "nothing is left in the host module"
     );
 }
+
+/// The same, the stop going through the worker's own path: a machine whose
+/// layer was kept for it runs here on a region over that layer, then stops
+/// (give_up_machine): its region and every layer under it go, and nothing is
+/// left in the host module or kept.
+#[tokio::test]
+async fn a_machine_kept_for_that_runs_here_and_stops_leaves_nothing_held() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_i");
+    alone.place(&id, Some("worker-0"), Phase::Running);
+    let under = alone.brought("mch_i.18ed0001");
+    let region = alone.made_over(&under, "mch_i.18ed0002");
+    alone.worker.shared.let_go_of(&id, &[region]).await;
+    assert_eq!(alone.kept(&id).len(), 1, "kept first");
+    let running = alone.made_over(&under, "mch_i.18ed0003");
+    lock(&alone.worker.shared.held).0.insert(
+        id.clone(),
+        HeldMachine {
+            regions: vec![running],
+            taps: Vec::new(),
+            volumes: Vec::new(),
+            left: Vec::new(),
+        },
+    );
+    alone.worker.shared.sweep_left_over();
+    assert!(alone.kept(&id).is_empty(), "nothing kept once it runs here");
+    alone.place(&id, Some("worker-0"), Phase::Stopped);
+    alone
+        .hand()
+        .give_up_machine(&id, Leaving::Stays)
+        .await
+        .expect("the machine is given up");
+    assert!(alone.kept(&id).is_empty());
+    assert_eq!(
+        alone.left_in_module(),
+        (0, BTreeSet::new()),
+        "its region and the layer under it are gone"
+    );
+}
