@@ -12,8 +12,8 @@ use tonic::transport::Channel;
 use virtax_cluster::proto as cl;
 use virtax_control_api::proof::Proof;
 use virtax_control_api::{
-    PORT, certificate, disk, fs, gateway, host, inside, issuer, machine, network, point, port,
-    range, zone,
+    PORT, access, certificate, cluster, disk, fs, gateway, guest_service, host, host_service,
+    inside, issuer, machine, network, point, port, range, registry, secret, zone,
 };
 use virtax_machine::proto as model;
 use virtax_program::testing::{Running, loopback, tcp};
@@ -1293,4 +1293,210 @@ async fn certificate_network_point_and_disk_requests_name_what_they_leave_out() 
             size: 0,
         })
     );
+}
+
+#[tokio::test]
+async fn secret_registry_access_cluster_and_service_requests_name_what_they_leave_out() {
+    use access::access_client::AccessClient;
+    use cluster::cluster_client::ClusterClient;
+    use guest_service::guest_service_client::GuestServiceClient;
+    use host_service::host_service_client::HostServiceClient;
+    use registry::registry_credential_client::RegistryCredentialClient;
+    use secret::secret_client::SecretClient;
+    let bench = bench().await;
+    let mut st = SecretClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut rc = RegistryCredentialClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut a = AccessClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut cs = ClusterClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut hs = HostServiceClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut gs = GuestServiceClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+
+    case!(
+        r#"secrets[""]"#,
+        st.create_store(secret::CreateStoreRequest {
+            secrets: [(s("A"), b"1".to_vec()), (s(""), b"2".to_vec())].into(),
+            described: None,
+        })
+    );
+    case!("store", st.get_store(secret::GetStoreRequest::default()));
+    case!(
+        "store",
+        st.update_store(secret::UpdateStoreRequest::default())
+    );
+    case!(
+        "store",
+        st.remove_store(secret::RemoveStoreRequest::default())
+    );
+    case!("store", st.list(secret::ListRequest::default()));
+    case!("store", st.set_all(secret::SetAllRequest::default()));
+    case!(
+        "secrets",
+        st.set_all(secret::SetAllRequest {
+            store: s("sto_x"),
+            secrets: Default::default(),
+        })
+    );
+    case!(
+        r#"secrets[""]"#,
+        st.set_all(secret::SetAllRequest {
+            store: s("sto_x"),
+            secrets: [(s(""), b"2".to_vec())].into(),
+        })
+    );
+    let refs = [
+        ("secret", None),
+        ("secret.store", secret_ref("", "N")),
+        ("secret.name", secret_ref("sto_x", "")),
+    ];
+    for (field, secret) in refs.clone() {
+        case!(
+            field,
+            st.set(secret::SetRequest {
+                secret: secret.clone(),
+                value: b"v".to_vec(),
+            })
+        );
+        case!(
+            field,
+            st.remove(secret::RemoveRequest {
+                secret: secret.clone()
+            })
+        );
+        case!(field, st.get(secret::GetRequest { secret }));
+    }
+
+    let password =
+        |secret: Option<model::SecretRef>| secret.map(registry::create_request::Password::Secret);
+    case!("registry", rc.create(registry::CreateRequest::default()));
+    case!(
+        "username",
+        rc.create(registry::CreateRequest {
+            registry: s("ghcr.io"),
+            ..Default::default()
+        })
+    );
+    case!(
+        "password",
+        rc.create(registry::CreateRequest {
+            registry: s("ghcr.io"),
+            username: s("ada"),
+            password: None,
+            described: None,
+        })
+    );
+    for (field, secret) in [
+        ("secret.store", secret_ref("", "PW")),
+        ("secret.name", secret_ref("sto_x", "")),
+    ] {
+        case!(
+            field,
+            rc.create(registry::CreateRequest {
+                registry: s("ghcr.io"),
+                username: s("ada"),
+                password: password(secret.clone()),
+                described: None,
+            })
+        );
+        case!(
+            field,
+            rc.update(registry::UpdateRequest {
+                credential: s("rgc_x"),
+                username: None,
+                password: secret.map(registry::update_request::Password::Secret),
+                described: None,
+            })
+        );
+    }
+    case!("credential", rc.get(registry::GetRequest::default()));
+    case!("credential", rc.remove(registry::RemoveRequest::default()));
+    case!("credential", rc.update(registry::UpdateRequest::default()));
+    case!(
+        "username",
+        rc.update(registry::UpdateRequest {
+            credential: s("rgc_x"),
+            username: Some(s("")),
+            ..Default::default()
+        })
+    );
+    case!(
+        "registry",
+        rc.list(registry::ListRequest {
+            matching: None,
+            registry: Some(s("")),
+        })
+    );
+
+    case!("attempt", a.finish(access::FinishRequest::default()));
+    case!(
+        "answer",
+        a.finish(access::FinishRequest {
+            attempt: s("att_x"),
+            answer: s(""),
+        })
+    );
+    case!("pairing", a.paired(access::PairedRequest::default()));
+    case!("key", a.get_key(access::GetKeyRequest::default()));
+
+    let worker = |name: &str, at: &str| {
+        Some(cl::Learner {
+            kind: Some(cl::learner::Kind::Worker(cl::Worker {
+                name: s(name),
+                at: s(at),
+            })),
+        })
+    };
+    let ingress = |name: &str, at: &str| {
+        Some(cl::Learner {
+            kind: Some(cl::learner::Kind::Ingress(cl::Ingress {
+                name: s(name),
+                at: s(at),
+            })),
+        })
+    };
+    let applies = |from: u32, to: u32| Some(cl::Applies { from, to });
+    for (field, node, applied) in [
+        ("node", None, None),
+        ("node.kind", Some(cl::Learner { kind: None }), None),
+        ("node.worker.name", worker("", "10.0.0.9"), None),
+        ("node.worker.at", worker("worker-9", ""), None),
+        ("node.ingress.name", ingress("", "10.0.0.9"), None),
+        ("node.ingress.at", ingress("ingress-9", ""), None),
+        (
+            "applies.from",
+            worker("worker-9", "10.0.0.9"),
+            applies(0, 2),
+        ),
+        ("applies.to", worker("worker-9", "10.0.0.9"), applies(1, 0)),
+    ] {
+        case!(
+            field,
+            cs.join(cluster::JoinRequest {
+                node,
+                applies: applied,
+            })
+        );
+    }
+    case!("node", cs.drain(cluster::DrainRequest::default()));
+    case!("node", cs.exclude(cluster::ExcludeRequest::default()));
+    case!("node", cs.include(cluster::IncludeRequest::default()));
+    case!("node", cs.leave(cluster::LeaveRequest::default()));
+    case!("node", cs.node(cluster::NodeRequest::default()));
+    case!("node", cs.undrain(cluster::UndrainRequest::default()));
+    case!(
+        "machine",
+        cs.events(cluster::EventsRequest {
+            machine: Some(s("")),
+            ..Default::default()
+        })
+    );
+    case!(
+        "node",
+        cs.events(cluster::EventsRequest {
+            node: Some(s("")),
+            ..Default::default()
+        })
+    );
+
+    case!("service", hs.get(host_service::GetRequest::default()));
+    case!("service", gs.get(guest_service::GetRequest::default()));
 }

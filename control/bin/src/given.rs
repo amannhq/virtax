@@ -4,10 +4,10 @@
 //! or a size of 0), before anything else is looked at.
 
 use tonic::Status;
-use virtax_cluster::proto::{HostTarget, Target};
+use virtax_cluster::proto::{HostTarget, Learner, Target, learner};
 use virtax_control_api::{
-    certificate, disk, fs, gateway, host, inside, issuer, machine, network, point, port, range,
-    zone,
+    access, certificate, cluster, disk, fs, gateway, guest_service, host, host_service, inside,
+    issuer, machine, network, point, port, range, registry, secret, zone,
 };
 use virtax_machine::proto::{
     Device, Egress, Environment, PortOrRange, SecretRef, Size, Start, UsesService, device,
@@ -250,6 +250,26 @@ ids! {
     disk::ReadyRequest => disk;
     disk::RemoveRequest => disk;
     disk::FromUrlRequest => url;
+    secret::GetStoreRequest => store;
+    secret::UpdateStoreRequest => store;
+    secret::RemoveStoreRequest => store;
+    secret::ListRequest => store;
+    registry::GetRequest => credential;
+    registry::RemoveRequest => credential;
+    access::PairingRequest => code;
+    access::ApproveRequest => code;
+    access::PairedRequest => pairing;
+    access::GetKeyRequest => key;
+    access::UpdateKeyRequest => key;
+    access::RevokeKeyRequest => key;
+    cluster::DrainRequest => node;
+    cluster::ExcludeRequest => node;
+    cluster::IncludeRequest => node;
+    cluster::LeaveRequest => node;
+    cluster::NodeRequest => node;
+    cluster::UndrainRequest => node;
+    host_service::GetRequest => service;
+    guest_service::GetRequest => service;
 }
 
 impl Given for machine::CreateRequest {
@@ -668,5 +688,107 @@ impl Given for disk::GrowRequest {
     fn given(&self) -> Result<(), Status> {
         filled(&self.disk, &of("disk"))?;
         more_than_nothing(self.size, &of("size"))
+    }
+}
+
+fn secrets_named<V>(secrets: &std::collections::HashMap<String, V>) -> Result<(), Status> {
+    match secrets.contains_key("") {
+        true => Err(not_given(&of("secrets").key(""))),
+        false => Ok(()),
+    }
+}
+
+impl Given for secret::CreateStoreRequest {
+    fn given(&self) -> Result<(), Status> {
+        secrets_named(&self.secrets)
+    }
+}
+
+impl Given for secret::SetRequest {
+    fn given(&self) -> Result<(), Status> {
+        secret_given(self.secret.as_ref(), &of("secret"))
+    }
+}
+
+impl Given for secret::SetAllRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.store, &of("store"))?;
+        if self.secrets.is_empty() {
+            return Err(not_given(&of("secrets")));
+        }
+        secrets_named(&self.secrets)
+    }
+}
+
+impl Given for secret::RemoveRequest {
+    fn given(&self) -> Result<(), Status> {
+        secret_given(self.secret.as_ref(), &of("secret"))
+    }
+}
+
+impl Given for secret::GetRequest {
+    fn given(&self) -> Result<(), Status> {
+        secret_given(self.secret.as_ref(), &of("secret"))
+    }
+}
+
+impl Given for registry::CreateRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.registry, &of("registry"))?;
+        filled(&self.username, &of("username"))?;
+        match given(self.password.as_ref(), &of("password"))? {
+            registry::create_request::Password::Text(_) => Ok(()),
+            registry::create_request::Password::Secret(secret) => secret_ref(secret, &of("secret")),
+        }
+    }
+}
+
+impl Given for registry::ListRequest {
+    fn given(&self) -> Result<(), Status> {
+        some_filled(self.registry.as_ref(), &of("registry"))
+    }
+}
+
+impl Given for registry::UpdateRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.credential, &of("credential"))?;
+        some_filled(self.username.as_ref(), &of("username"))?;
+        match &self.password {
+            Some(registry::update_request::Password::Secret(secret)) => {
+                secret_ref(secret, &of("secret"))
+            }
+            Some(registry::update_request::Password::Text(_)) | None => Ok(()),
+        }
+    }
+}
+
+impl Given for access::FinishRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.attempt, &of("attempt"))?;
+        filled(&self.answer, &of("answer"))
+    }
+}
+
+impl Given for cluster::JoinRequest {
+    fn given(&self) -> Result<(), Status> {
+        let node: &Learner = given(self.node.as_ref(), &of("node"))?;
+        let (name, at, which) = match given(node.kind.as_ref(), &of("node").then("kind"))? {
+            learner::Kind::Ingress(ingress) => (&ingress.name, &ingress.at, "ingress"),
+            learner::Kind::Worker(worker) => (&worker.name, &worker.at, "worker"),
+        };
+        filled(name, &of("node").then(which).then("name"))?;
+        filled(at, &of("node").then(which).then("at"))?;
+        if let Some(applies) = &self.applies {
+            more_than_nothing(applies.from.into(), &of("applies").then("from"))?;
+            more_than_nothing(applies.to.into(), &of("applies").then("to"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Given for cluster::EventsRequest {
+    fn given(&self) -> Result<(), Status> {
+        some_filled(self.machine.as_ref(), &of("machine"))?;
+        some_filled(self.node.as_ref(), &of("node"))
     }
 }
