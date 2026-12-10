@@ -56,7 +56,7 @@ enum How {
 /// for the second.
 macro_rules! lists {
     (rest: $($list:ident),* $(,)?; held: $($kind:ty),* $(,)?) => {
-        const LISTS: &[&str] = &[$(stringify!($list),)* $(<$kind as virtax_cluster::state::Kind>::FIELD,)*];
+        const NAMES: &[&str] = &[$(stringify!($list),)* $(<$kind as virtax_cluster::state::Kind>::FIELD,)*];
         const HELD: &[&str] = &[$(<$kind as virtax_cluster::state::Kind>::FIELD,)*];
 
         fn length(state: &State, list: &str) -> usize {
@@ -79,6 +79,17 @@ macro_rules! lists {
             }
         }
     };
+}
+
+/// The lists in the order the agreed state declares its fields, whether a
+/// kind is in the rest or held as a table, so that every list draws the same
+/// dice before and after a kind becomes a table, and two builds' runs can be
+/// compared line by line.
+fn lists() -> Vec<&'static str> {
+    proto::STATE_FIELDS
+        .iter()
+        .filter_map(|(field, _)| NAMES.iter().find(|name| *name == field).copied())
+        .collect()
 }
 
 /// Every row of `K` taken out and put back in another order, as its own
@@ -244,7 +255,7 @@ fn run(
         );
         let kind = kind(&change);
         let mut tries: Vec<(&'static str, How)> = Vec::new();
-        for list in LISTS {
+        for list in lists() {
             if length(&state, list) >= 2 {
                 tries.push((list, How::Reversed));
                 tries.push((list, How::Shuffled));
@@ -340,9 +351,9 @@ fn main() {
         }
     }
     let never: Vec<&&str> = tried_lists.difference(&deciding).collect();
-    let untried: Vec<&&str> = LISTS
-        .iter()
-        .filter(|list| !tried_lists.contains(*list))
+    let untried: Vec<&str> = lists()
+        .into_iter()
+        .filter(|list| !tried_lists.contains(list))
         .collect();
     println!("lists whose order decided nothing: {never:?}");
     println!("lists never long enough to try: {untried:?}");
