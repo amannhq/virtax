@@ -35,6 +35,14 @@ From then on the leader sends it every change, and it reports back what happens 
 
 Each start of a worker's program comes after the worker's last start the cluster has applied, whatever the host's clock says. A worker's program that finds the cluster has applied a later start of the same worker, such as a second program running for it, reports nothing more: it logs `the cluster has a later start of this worker` as an error once and waits until it is started again.
 
+## A worker's own disk
+
+A worker keeps on its own disk, in the directory `[worker.storage] local` names, what its machines write until it is in the pool, and copies of what they read from the pool. It keeps 20 GiB of that file system free for itself, or 2% of it when that is more.
+
+When the free room comes within a sixty-fourth of the disk of that reserve, the worker makes room, least recently read first: it drops what it keeps of layers that are already in the pool, which are then read from the pool (`a layer's local copy is dropped; it is read from the pool`). What is not in the pool yet is never dropped. While it has less than two sixty-fourths above the reserve free, it keeps no copies of what machines read (`the worker's disk is short: fetched chunks are not kept`, and `the worker's disk has room again: fetched chunks are kept` once it has).
+
+When the free room is under the reserve all the same, the machines' writes on that worker wait until there is room. They are not refused, and nothing that was written is lost. The writes of one disk also wait while its layer has more not in the pool yet than the worker allows a layer. Each disk that waits says why in its storage server's log, `the disk's writes wait for room` with `the worker's disk has … MiB free, under the … MiB it keeps` or `its live layer has … MiB not yet in the pool, past its … MiB`, and `the disk's writes go on` when they do. When the writes go on waiting for half a second, the storage server warns once, with how short the disk is and how much it could let go of, such as `the worker's disk is short by … MiB of its reserve and nothing here can be let go of: its writes wait`, and says `the worker's disk has room again: its writes go on` once they go on.
+
 ## Builds and rules
 
 Every node works out its copy of the state from the changes, with the program it runs. A cluster is upgraded one node at a time, so for a while its nodes run different builds. What keeps their copies the same is the cluster's rules: a number that says how changes are applied. Each build says which rules it can apply, oldest to newest (the `RULES` column, such as `1-3`), and the cluster applies changes by one of them. Rules can also change how a node keeps its copy of the changes and sends it to the other nodes, where a build before could not read the new way: rules 3 do that for the log (see [Upgrading](installing.md#from-012-to-013)).
