@@ -918,3 +918,51 @@ async fn the_pass_leaves_out_what_the_file_names() {
     let (_, forgettable) = alone.worker.shared.unused_now();
     assert!(!forgettable.contains(&layer), "{forgettable:?}");
 }
+
+/// Two forgets of one layer at once: the one that ends first, finding it
+/// missing, leaves the layer marked while the other still frees it.
+#[test]
+fn a_layer_two_forgets_race_on_stays_marked_until_the_last_ends() {
+    let mut forgets = crate::work::left_over::Forgets::default();
+    let layer = MemoryLayerName::from("mch_ad.18ed0001");
+    forgets.mark(&layer);
+    forgets.mark(&layer);
+    forgets.ended(&layer, false);
+    assert!(forgets.going(&layer, forgets.done), "still being forgotten");
+    let before = forgets.done;
+    forgets.ended(&layer, true);
+    assert!(forgets.going(&layer, before), "forgotten since");
+    assert!(
+        !forgets.going(&layer, forgets.done),
+        "and nothing under way now"
+    );
+}
+
+/// A layer whose holding was read just before it was forgotten is not
+/// named: what add_kept counts as gone runs from before its read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_layer_forgotten_while_its_holding_is_read_is_not_named() {
+    let alone = Alone::start();
+    let (going, other) = (MachineId::from("mch_ae"), MachineId::from("mch_af"));
+    let layer = alone.brought("mch_ae.18ed0001");
+    alone.add_kept_now(&going, &layer);
+    alone.memory.0.lock().unwrap().held_takes = Some(Duration::from_millis(400));
+    let shared = Arc::clone(&alone.worker.shared);
+    let naming = {
+        let (other, layer) = (other.clone(), layer.clone());
+        std::thread::spawn(move || {
+            shared.add_kept(&other, &BTreeSet::from([layer]), "a test names it")
+        })
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    alone.memory.0.lock().unwrap().held_takes = None;
+    alone.worker.shared.sweep_left_over();
+    naming.join().unwrap();
+    let held = alone.left_in_module().1.contains(&layer);
+    let named = alone
+        .kept(&other)
+        .iter()
+        .any(|(layers, _)| layers.contains(&layer));
+    assert!(!held, "the layer was forgotten");
+    assert_eq!(named, held, "named only while held");
+}

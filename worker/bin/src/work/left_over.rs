@@ -119,25 +119,37 @@ const RETRY_REFUSED: std::time::Duration = std::time::Duration::from_millis(300)
 /// How many forgets done lately are remembered, by name, for `add_kept`.
 const RECENT_FORGETS: usize = 4096;
 
-/// The layers being forgotten now, and the last ones forgotten, each with
-/// its number: a name is written in the file only for a layer that is
-/// neither (`add_kept`), so that the file never names a layer that went.
+/// The layers being forgotten now, each with how many forgets of it are
+/// under way (two may race, and the one that finds it missing at once must
+/// not clear the other's mark), and the last ones forgotten, each with its
+/// number: a name is written in the file only for a layer that is neither
+/// (`add_kept`), so that the file never names a layer that went. Past the
+/// last [`RECENT_FORGETS`], a forget is no longer remembered: a name added by
+/// an `add_kept` that began before it and took that long would be stale, and
+/// is found missing by the next decision on it (held() answers no such layer)
+/// and dropped there.
 #[derive(Default)]
 pub struct Forgets {
-    marked: BTreeSet<MemoryLayerName>,
+    marked: BTreeMap<MemoryLayerName, u32>,
     pub(super) done: u64,
     recent: std::collections::VecDeque<(MemoryLayerName, u64)>,
 }
 
 impl Forgets {
-    /// Marks `layer` as being forgotten.
+    /// Marks `layer` as being forgotten, once more.
     pub(super) fn mark(&mut self, layer: &MemoryLayerName) {
-        self.marked.insert(layer.clone());
+        *self.marked.entry(layer.clone()).or_default() += 1;
     }
 
-    /// Clears the mark of `layer`, counting it as forgotten when it was.
+    /// Ends one forget of `layer`, counting it as forgotten when it was; the
+    /// mark goes with the last forget under way.
     pub(super) fn ended(&mut self, layer: &MemoryLayerName, forgotten: bool) {
-        self.marked.remove(layer);
+        if let Some(under_way) = self.marked.get_mut(layer) {
+            *under_way -= 1;
+            if *under_way == 0 {
+                self.marked.remove(layer);
+            }
+        }
         if forgotten {
             self.done += 1;
             self.recent.push_back((layer.clone(), self.done));
@@ -148,8 +160,8 @@ impl Forgets {
     }
 
     /// Whether `layer` is being forgotten, or was forgotten after `since`.
-    fn going(&self, layer: &MemoryLayerName, since: u64) -> bool {
-        self.marked.contains(layer)
+    pub(super) fn going(&self, layer: &MemoryLayerName, since: u64) -> bool {
+        self.marked.contains_key(layer)
             || self
                 .recent
                 .iter()
