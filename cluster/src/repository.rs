@@ -24,11 +24,18 @@ pub struct Repository {
     overrides: Mutex<Overrides>,
     merged: Mutex<Option<Merged>>,
     light: Mutex<Option<Merged>>,
+    /// How many of this node's own changes making its views has looked at.
+    #[cfg(test)]
+    looked: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
 struct Overrides {
     changes: Vec<Change>,
+    /// The changes that are not of the pool, in their order: the light
+    /// view's, kept as they come and go so that reading it never goes
+    /// through the pool's.
+    light: Vec<Change>,
     /// Moves with every change forgotten: a view made before is then made
     /// again, where an appended change is only applied to it.
     forgotten: u64,
@@ -79,11 +86,14 @@ enum Making {
 
 /// The view of `agreed` with this node's `changes` on top, from the one made
 /// before (`made`): see [`Repository::merged`].
+/// It looks at no change when the view made before holds them all, at the
+/// appended ones alone when some were appended, and at every one only when
+/// the version moved or a change was forgotten.
 fn making(
     made: &Option<Merged>,
     agreed: &Arc<State>,
     forgotten: u64,
-    changes: Vec<&Change>,
+    changes: &[Change],
 ) -> Making {
     match made {
         Some(made)
@@ -93,16 +103,12 @@ fn making(
         {
             match made.applied == changes.len() {
                 true => Making::Made(Arc::clone(&made.state)),
-                false => Making::Appended(
-                    Arc::clone(&made.state),
-                    changes[made.applied..]
-                        .iter()
-                        .map(|change| (*change).clone())
-                        .collect(),
-                ),
+                false => {
+                    Making::Appended(Arc::clone(&made.state), changes[made.applied..].to_vec())
+                }
             }
         }
-        _ => Making::Anew(changes.into_iter().cloned().collect()),
+        _ => Making::Anew(changes.to_vec()),
     }
 }
 
@@ -125,11 +131,16 @@ impl Repository {
             overrides: Mutex::new(Overrides::default()),
             merged: Mutex::new(None),
             light: Mutex::new(None),
+            #[cfg(test)]
+            looked: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     pub fn register(&self, change: Change) {
         if let Ok(mut overrides) = self.overrides.lock() {
+            if !of_the_pool(&change) {
+                overrides.light.push(change.clone());
+            }
             overrides.changes.push(change);
         }
     }
@@ -144,6 +155,13 @@ impl Repository {
             overrides.changes.remove(at);
             overrides.forgotten += 1;
             if !of_the_pool(change) {
+                if let Some(at) = overrides
+                    .light
+                    .iter()
+                    .position(|registered| registered == change)
+                {
+                    overrides.light.remove(at);
+                }
                 overrides.light_forgotten += 1;
             }
         }
@@ -220,12 +238,7 @@ impl Repository {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (_, agreed) = self.agreed();
-            let making = making(
-                &merged,
-                &agreed,
-                overrides.forgotten,
-                overrides.changes.iter().collect(),
-            );
+            let making = making(&merged, &agreed, overrides.forgotten, &overrides.changes);
             (overrides.forgotten, overrides.changes.len(), making, agreed)
         };
         self.made(&mut merged, agreed, forgotten, count, making)
@@ -239,6 +252,14 @@ impl Repository {
         applied: usize,
         making: Making,
     ) -> Arc<State> {
+        #[cfg(test)]
+        self.looked.fetch_add(
+            match &making {
+                Making::Made(_) => 0,
+                Making::Appended(_, changes) | Making::Anew(changes) => changes.len() as u64,
+            },
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let state = match making {
             Making::Made(state) => state,
             Making::Appended(from, changes) => Arc::new(self::applied(&from, changes, &self.node)),
@@ -284,13 +305,8 @@ impl Repository {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (_, agreed) = self.agreed();
-            let changes: Vec<&Change> = overrides
-                .changes
-                .iter()
-                .filter(|change| !of_the_pool(change))
-                .collect();
-            let count = changes.len();
-            let making = making(&light, &agreed, overrides.light_forgotten, changes);
+            let count = overrides.light.len();
+            let making = making(&light, &agreed, overrides.light_forgotten, &overrides.light);
             (overrides.light_forgotten, count, making, agreed)
         };
         self.made(&mut light, agreed, forgotten, count, making)
@@ -685,3 +701,7 @@ mod light_tests {
 
 #[cfg(test)]
 mod view_tests;
+
+#[cfg(test)]
+mod forget_tests;
+

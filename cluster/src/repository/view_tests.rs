@@ -128,3 +128,46 @@ fn a_change_appended_is_applied_alone_to_the_view_made_before() {
         "the light view too applies an appended change alone"
     );
 }
+
+fn looked(repository: &Repository) -> u64 {
+    repository.looked.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[test]
+fn reading_a_view_with_nothing_new_looks_at_no_change_and_a_burst_at_its_own() {
+    let shared = Arc::new(Shared::holding(proto::State::default()));
+    let repository = Repository::new(Some(Arc::clone(&shared)), "worker-0");
+    for n in 0..10_000u64 {
+        repository.register(granted(n * 4096));
+    }
+    for n in 0..100u8 {
+        repository.register(account(&format!("i{n}"), n));
+    }
+    let _ = repository.merged();
+    let _ = repository.merged_light();
+    let made = looked(&repository);
+    assert_eq!(
+        made,
+        10_100 + 100,
+        "made once: every change, and the light view's own"
+    );
+    for _ in 0..100 {
+        let _ = repository.merged();
+        let _ = repository.merged_light();
+    }
+    assert_eq!(
+        looked(&repository),
+        made,
+        "read again with nothing new: no change looked at"
+    );
+    for n in 0..1_000u64 {
+        repository.register(granted((10_000 + n) * 4096));
+        let _ = repository.merged_light();
+        let _ = repository.merged();
+    }
+    assert_eq!(
+        looked(&repository),
+        made + 1_000,
+        "a burst of pool changes: the full view looks at each once, the light view at none"
+    );
+}
