@@ -362,6 +362,7 @@ mod hibernation;
 mod lacking;
 mod last;
 mod layers;
+mod let_go;
 mod machines;
 mod overtaken;
 mod pages;
@@ -402,6 +403,12 @@ struct Module {
     /// takes, as freeing a large layer's pages does; slept outside the
     /// module's own lock.
     gives_up_takes: Option<Duration>,
+    /// How long `held` takes after it has read its answer, as listing a big
+    /// layer's runs does.
+    held_takes: Option<Duration>,
+    /// How many regions were removed and how many merges were made.
+    removed: u64,
+    merged: u64,
     /// A forget panics, once it has taken its time.
     forget_panics: bool,
     /// Layers whose forget fails.
@@ -555,6 +562,7 @@ impl Memory for FakeMemory {
         merged.push(as_.clone());
         merged.extend_from_slice(&under[at + layers.len()..]);
         module.layers.insert(as_.clone());
+        module.merged += 1;
         module
             .regions
             .insert(region.clone(), (merged.clone(), own.clone()));
@@ -623,6 +631,7 @@ impl Memory for FakeMemory {
         }
         Ok(match module.regions.remove(region) {
             Some(_) => {
+                module.removed += 1;
                 if let Some(memory) = module.mapped.remove(region) {
                     module.pages.retain(|(of, _), _| *of != memory);
                 }
@@ -664,14 +673,24 @@ impl Memory for FakeMemory {
     }
 
     fn held(&self, layer: &MemoryLayerName) -> anyhow::Result<u64> {
-        let mut module = self.0.lock().unwrap();
-        if !module.layers.contains(layer) && !module.regions.values().any(|(_, own)| own == layer) {
-            bail!("no such layer of memory {layer}");
+        let (answer, takes) = {
+            let mut module = self.0.lock().unwrap();
+            let answer = if !module.layers.contains(layer)
+                && !module.regions.values().any(|(_, own)| own == layer)
+            {
+                Err(anyhow!("no such layer of memory {layer}"))
+            } else {
+                Ok(match module.written.is_empty() {
+                    true => 0,
+                    false => module.written.remove(0),
+                })
+            };
+            (answer, module.held_takes)
+        };
+        if let Some(takes) = takes {
+            std::thread::sleep(takes);
         }
-        Ok(match module.written.is_empty() {
-            true => 0,
-            false => module.written.remove(0),
-        })
+        answer
     }
 
     fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome> {
@@ -5526,6 +5545,8 @@ async fn a_live_layer_the_state_froze_under_a_running_machine_is_frozen_and_made
 /// A worker of its own with a fake storage server whose answers `here` can
 /// hold back.
 struct Bench {
+    /// The worker's state shared by its tasks, for what a test reads of it.
+    shared: Arc<Shared<Local, FakeProcesses>>,
     _directory: tempfile::TempDir,
     local: Arc<Local>,
     /// What the worker knows of whether it runs each machine, as Reach.Runs
@@ -5598,8 +5619,10 @@ impl Bench {
         .with_silences(silences);
         let runs = crate::work::runs::Runs::default();
         let worker = worker.with_runs(runs.clone());
+        let shared = Arc::clone(&worker.shared);
         let working = tokio::spawn(worker.work(stop.clone()));
         Self {
+            shared,
             _directory: directory,
             local,
             runs,

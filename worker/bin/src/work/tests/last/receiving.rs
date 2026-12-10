@@ -115,9 +115,79 @@ async fn a_region_left_over_is_kept_and_removed_once_nothing_maps_it_with_no_nex
         poke(&coming);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // The record goes after the region: the worker removes the region from
+    // the module, gives up or keeps the layers under it, and only then
+    // rewrites the file, so that a stop in between leaves a record of a
+    // region that is gone (swept again at the start), never a region nothing
+    // records. The machine is still on its way here, so the layer its region
+    // lay on is kept for it, named in the file with why.
+    let kept_for_m = |coming: &Coming| -> Option<Vec<crate::work::left_over::LeftOver>> {
+        let left = crate::work::left_over::load(&left_over_file(coming));
+        let entries = left.get(&MachineId::from("m"))?.clone();
+        entries
+            .iter()
+            .all(|entry| entry.kept.is_some())
+            .then_some(entries)
+    };
+    let kept = loop {
+        if let Some(kept) = kept_for_m(&coming) {
+            break kept;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the region left over is recorded as gone, its layers kept"
+        );
+        poke(&coming);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        kept.iter()
+            .map(|entry| (entry.under.clone(), entry.kept.clone()))
+            .collect::<Vec<_>>(),
+        vec![(
+            vec![MemoryLayerName::from("m.base")],
+            Some("it is on its way here".to_owned())
+        )],
+        "the layer its region lay on is kept for the machine, with why"
+    );
     assert!(
-        !left_over_file(&coming).exists(),
-        "nothing is kept as left over any more"
+        coming
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .layers
+            .contains(&MemoryLayerName::from("m.base")),
+        "and the host module still holds it"
+    );
+    // The cluster no longer moves the machine here: what was kept for it is
+    // given up, and nothing is left over any more.
+    coming
+        .local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.moving = None;
+            }
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while left_over_file(&coming).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "nothing is kept as left over any more"
+        );
+        poke(&coming);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !coming
+            .memory
+            .0
+            .lock()
+            .unwrap()
+            .layers
+            .contains(&MemoryLayerName::from("m.base")),
+        "the layer kept for it is given up"
     );
     coming.end().await;
 }
@@ -184,7 +254,10 @@ fn what_is_left_over_is_read_back_from_its_file() {
         .push(crate::work::left_over::LeftOver {
             region: RegionName::from("region-7"),
             own: MemoryLayerName::from("m.own"),
+            under: vec![MemoryLayerName::from("m.point")],
             attempt: Some("first".into()),
+            kept: None,
+            refused_at: None,
         });
     std::fs::write(&path, serde_json::to_vec(&left).unwrap()).unwrap();
     assert_eq!(crate::work::left_over::load(&path), left);
