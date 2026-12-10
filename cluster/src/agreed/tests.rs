@@ -252,6 +252,26 @@ async fn follows(
     }
 }
 
+/// Follows from before the first change and reads nothing until every change
+/// is told, so that it MUST fall behind past the bound: it hears `Lagged` of
+/// exactly the changes let go, then every change still held, in order, then
+/// `Closed`.
+async fn asleep_until_all_told(mut asleep: super::Receiver, held: usize) {
+    let missed = STRESSED - held as u64;
+    assert_eq!(
+        asleep.recv().await.map(|agreed| agreed.at.0),
+        Err(RecvError::Lagged(missed)),
+        "a follower that read nothing hears exactly how many were let go"
+    );
+    for index in missed + 1..=STRESSED {
+        assert_eq!(asleep.recv().await.map(|agreed| agreed.at.0), Ok(index));
+    }
+    assert_eq!(
+        asleep.recv().await.map(|agreed| agreed.at.0),
+        Err(RecvError::Closed)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn followers_of_every_kind_hear_every_change_in_order_or_exactly_how_many_they_missed() {
     use std::sync::Arc;
@@ -263,10 +283,12 @@ async fn followers_of_every_kind_hear_every_change_in_order_or_exactly_how_many_
         Reads::Trying,
         Reads::GivingUp,
     ];
-    let mut lags = 0;
+    // Round 0 tells small changes only, so the bound by count lets go; the
+    // others tell some of the largest, so the bound by bytes does.
     for round in 0..3 {
         let told = Arc::new(Sender::new());
         let sent = Arc::new(AtomicU64::new(0));
+        let asleep = told.subscribe();
         let followers: Vec<_> = (0..12u64)
             .map(|follower| {
                 tokio::spawn(follows(
@@ -279,9 +301,10 @@ async fn followers_of_every_kind_hear_every_change_in_order_or_exactly_how_many_
             .collect();
         let mut dice = Dice(round + 99);
         for index in 1..=STRESSED {
-            let bytes = match dice.roll(50) {
-                0 => LARGEST_CHANGE,
-                1..=5 => 256 << 10,
+            let bytes = match (round, dice.roll(50)) {
+                (0, _) => 200,
+                (_, 0) => LARGEST_CHANGE,
+                (_, 1..=5) => 256 << 10,
                 _ => 200,
             };
             told.send(change(index, bytes));
@@ -292,12 +315,22 @@ async fn followers_of_every_kind_hear_every_change_in_order_or_exactly_how_many_
                 tokio::task::yield_now().await;
             }
         }
+        // The follower asleep since the first change holds every change from
+        // its place on, so only the bounds have let any go.
+        let (held, bytes) = told.holding();
+        match round {
+            0 => assert_eq!(held, MOST_CHANGES, "round 0 is held to the bound by count"),
+            _ => assert!(
+                held < MOST_CHANGES && bytes <= MOST_BYTES.max(LARGEST_CHANGE),
+                "round {round} is held to the bound by bytes: {held} changes of {bytes} bytes"
+            ),
+        }
         drop(told);
+        asleep_until_all_told(asleep, held).await;
         for follower in followers {
-            lags += follower.await.expect("a follower ends well");
+            follower.await.expect("a follower ends well");
         }
     }
-    assert!(lags > 0, "no follower fell behind: the lags were not tried");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
