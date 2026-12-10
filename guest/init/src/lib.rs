@@ -24,6 +24,7 @@ mod signals;
 mod spawn;
 mod tunnel;
 mod users;
+mod way;
 
 use std::ffi::c_uint;
 use std::panic::AssertUnwindSafe;

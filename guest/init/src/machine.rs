@@ -254,10 +254,37 @@ pub fn plan(
 }
 
 fn runtime_directory(user: &User) -> io::Result<()> {
-    let directory = PathBuf::from(format!("/run/user/{}", user.identity.uid));
-    std::fs::create_dir_all(&directory)?;
-    std::os::unix::fs::chown(&directory, Some(user.identity.uid), Some(user.identity.gid))?;
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+    runtime_directory_in(Path::new("/"), user)
+}
+
+/// Makes `/run/user/UID` under `root` the user's alone (0700), reaching it by
+/// descriptor: a link put at its place is refused, never followed.
+fn runtime_directory_in(root: &Path, user: &User) -> io::Result<()> {
+    use nix::fcntl::OFlag;
+    let top = nix::fcntl::open(
+        root,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )?;
+    let users = crate::way::directory(&top, b"run/user")?;
+    let name = user.identity.uid.to_string();
+    match nix::sys::stat::mkdirat(&users, name.as_str(), nix::sys::stat::Mode::S_IRWXU) {
+        Ok(()) | Err(nix::errno::Errno::EEXIST) => {}
+        Err(errno) => return Err(errno.into()),
+    }
+    let directory = nix::fcntl::openat(
+        &users,
+        name.as_str(),
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )?;
+    nix::unistd::fchown(
+        &directory,
+        Some(nix::unistd::Uid::from_raw(user.identity.uid)),
+        Some(nix::unistd::Gid::from_raw(user.identity.gid)),
+    )?;
+    nix::sys::stat::fchmod(&directory, nix::sys::stat::Mode::S_IRWXU)?;
+    Ok(())
 }
 
 fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -276,17 +303,33 @@ fn write_files(files: &[virtax_init_proto::init::File]) -> io::Result<()> {
     Ok(())
 }
 
+/// Writes `file` at its path under `root` and nowhere else: its directory is
+/// reached by descriptor ([`crate::way::directory`]), and the file is made
+/// there under a staged name, given its owner and mode, written whole and
+/// only then renamed to its own name, all by that directory's descriptor.
 fn write_file(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<()> {
+    write_file_whole(root, file).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("the file {} is not written: {error}", file.path),
+        )
+    })
+}
+
+fn write_file_whole(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<()> {
     use std::io::Write;
 
-    let path = root.join(file.path.trim_start_matches('/'));
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other(format!("{} is not a file's path", file.path)))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other(format!("{} is not a file's path", file.path)))?;
-    std::fs::create_dir_all(parent)?;
+    let path = file.path.trim_start_matches('/').as_bytes();
+    let (parent, name) = match path.iter().rposition(|byte| *byte == b'/') {
+        Some(at) => (&path[..at], &path[at + 1..]),
+        None => (&path[..0], path),
+    };
+    if name.is_empty() || name == b"." || name == b".." {
+        return Err(io::Error::other(format!(
+            "{} is not a file's path",
+            file.path
+        )));
+    }
     let owner = match &file.user {
         Some(user) => Some(
             users::find(root, Some(user)).map_err(|users::NoSuchUser(user)| {
@@ -295,29 +338,46 @@ fn write_file(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<(
         ),
         None => None,
     };
+    let top = nix::fcntl::open(
+        root,
+        nix::fcntl::OFlag::O_PATH | nix::fcntl::OFlag::O_DIRECTORY | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )?;
+    let directory = crate::way::directory(&top, parent)?;
     let mode = file.mode.unwrap_or(0o644);
-    let mut staged_name = std::ffi::OsString::from(".");
-    staged_name.push(name);
-    staged_name.push(format!(".virtax-{}", std::process::id()));
-    let staged = parent.join(staged_name);
-    let _ = std::fs::remove_file(&staged);
+    let mut staged = b".".to_vec();
+    staged.extend_from_slice(name);
+    staged.extend_from_slice(format!(".virtax-{}", std::process::id()).as_bytes());
+    let gone = || {
+        let _ = nix::unistd::unlinkat(
+            &directory,
+            staged.as_slice(),
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        );
+    };
+    gone();
     let written = (|| {
-        let mut handle = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&staged)?;
+        let mut handle = std::fs::File::from(nix::fcntl::openat(
+            &directory,
+            staged.as_slice(),
+            nix::fcntl::OFlag::O_WRONLY
+                | nix::fcntl::OFlag::O_CREAT
+                | nix::fcntl::OFlag::O_EXCL
+                | nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )?);
         if let Some(owner) = &owner {
             std::os::unix::fs::fchown(&handle, Some(owner.identity.uid), Some(owner.identity.gid))?;
         }
         handle.set_permissions(std::fs::Permissions::from_mode(mode))?;
         handle.write_all(&file.bytes)?;
         handle.sync_all()?;
-        std::fs::rename(&staged, &path)
+        nix::fcntl::renameat(&directory, staged.as_slice(), &directory, name)?;
+        Ok(())
     })();
     if written.is_err() {
-        let _ = std::fs::remove_file(&staged);
+        gone();
     }
     written
 }
@@ -1119,6 +1179,176 @@ mod writing {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(left, vec![std::ffi::OsString::from("token")]);
+    }
+
+    #[test]
+    fn a_file_whose_way_runs_through_a_link_someone_else_put_there_is_not_written() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("home/ada")).unwrap();
+        std::fs::create_dir(root.path().join("etc")).unwrap();
+        std::os::unix::fs::symlink("../../etc", root.path().join("home/ada/.config")).unwrap();
+        let refused = write_file(
+            root.path(),
+            &file("/home/ada/.config/token", b"secret", Some(0o600)),
+        )
+        .expect_err("the way cannot be trusted");
+        assert_eq!(
+            refused.to_string(),
+            "the file /home/ada/.config/token is not written: the way to /home/ada/.config \
+             cannot be trusted: /home/ada/.config is a link in a directory someone other than \
+             root can change"
+        );
+        assert_eq!(
+            std::fs::read_dir(root.path().join("etc")).unwrap().count(),
+            0
+        );
+    }
+
+    /// The session's user of the race below, and how many times init writes.
+    const NOBODY: (u32, u32) = (65534, 65534);
+    const RACE_ROUNDS: usize = 3000;
+    const RACE_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// Turns `.config` from a directory into a link to `etc` and back, as fast
+    /// as it can, until told to stop.
+    const ATTACKER: &str = r#"
+import itertools, os, sys
+home, stop, started = sys.argv[1:4]
+config = os.path.join(home, ".config")
+for turn in itertools.count():
+    if turn == 1:
+        open(started, "w").close()
+    if os.path.exists(stop):
+        break
+    try:
+        if os.path.islink(config):
+            os.unlink(config)
+        elif os.path.exists(config):
+            os.rename(config, os.path.join(home, "moved-%d" % turn))
+    except OSError:
+        pass
+    try:
+        if turn % 2:
+            os.symlink("../../etc", config)
+        else:
+            os.mkdir(config)
+    except OSError:
+        pass
+"#;
+
+    #[test]
+    #[ignore = "needs root: ./check runs it with sudo"]
+    fn as_root_a_user_racing_the_way_to_a_file_never_has_it_written_elsewhere() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        assert_eq!(
+            std::fs::metadata("/proc/self").unwrap().uid(),
+            0,
+            "the test acts as two users, so it runs as root"
+        );
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = root.path().join("home/nobody");
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::chown(&home, Some(NOBODY.0), Some(NOBODY.1)).unwrap();
+        std::fs::create_dir(root.path().join("etc")).unwrap();
+        let stop = root.path().join("stop");
+        let mut attacker = std::process::Command::new("python3")
+            .uid(NOBODY.0)
+            .gid(NOBODY.1)
+            .args([
+                "-c".as_ref(),
+                ATTACKER.as_ref(),
+                home.as_os_str(),
+                stop.as_os_str(),
+                home.join("started").as_os_str(),
+            ])
+            .spawn()
+            .unwrap();
+        let waiting = std::time::Instant::now();
+        while !home.join("started").exists() {
+            assert!(
+                waiting.elapsed() < std::time::Duration::from_secs(30),
+                "the attacker starts"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let racing = std::time::Instant::now();
+        let mut written = 0;
+        let mut refused = 0;
+        while written + refused < RACE_ROUNDS || racing.elapsed() < RACE_FOR {
+            match write_file(
+                root.path(),
+                &file("/home/nobody/.config/token", b"secret", Some(0o600)),
+            ) {
+                Ok(()) => written += 1,
+                Err(_) => refused += 1,
+            }
+        }
+        std::fs::write(&stop, b"").unwrap();
+        assert!(attacker.wait().unwrap().success());
+        eprintln!(
+            "{} rounds in {:?}: {written} written, {refused} refused",
+            written + refused,
+            racing.elapsed()
+        );
+        let leaked: Vec<_> = std::fs::read_dir(root.path().join("etc"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "nothing is ever written through the link: {leaked:?}"
+        );
+    }
+
+    fn me() -> User {
+        let this = std::fs::metadata("/proc/self").unwrap();
+        User {
+            name: String::from("me"),
+            identity: crate::spawn::Identity {
+                uid: this.uid(),
+                gid: this.gid(),
+                groups: Vec::new(),
+            },
+            home: PathBuf::from("/"),
+        }
+    }
+
+    #[test]
+    fn a_users_runtime_directory_is_theirs_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let user = me();
+        runtime_directory_in(root.path(), &user).unwrap();
+        let made =
+            std::fs::symlink_metadata(root.path().join(format!("run/user/{}", user.identity.uid)))
+                .unwrap();
+        assert!(made.is_dir());
+        assert_eq!(made.mode() & 0o7777, 0o700);
+        assert_eq!(made.uid(), user.identity.uid);
+    }
+
+    #[test]
+    fn a_link_put_at_a_users_runtime_directory_is_refused_and_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let user = me();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(root.path().join("run/user")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../elsewhere",
+            root.path().join(format!("run/user/{}", user.identity.uid)),
+        )
+        .unwrap();
+        runtime_directory_in(root.path(), &user).expect_err("a link is not followed");
+        let left = std::fs::metadata(&elsewhere).unwrap();
+        assert_eq!(
+            left.mode() & 0o7777,
+            0o755,
+            "what the link points at is left alone"
+        );
     }
 
     #[test]
