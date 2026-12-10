@@ -9,8 +9,9 @@ use std::net::SocketAddr;
 
 use tonic::Code;
 use tonic::transport::Channel;
+use virtax_cluster::proto as cl;
 use virtax_control_api::proof::Proof;
-use virtax_control_api::{PORT, fs, inside, machine};
+use virtax_control_api::{PORT, fs, gateway, host, inside, machine, port, range, zone};
 use virtax_machine::proto as model;
 use virtax_program::testing::{Running, loopback, tcp};
 
@@ -776,5 +777,335 @@ async fn inside_and_file_requests_name_what_they_leave_out() {
             user: Some(s("")),
             ..Default::default()
         })))
+    );
+}
+
+#[tokio::test]
+async fn host_gateway_port_range_and_zone_requests_name_what_they_leave_out() {
+    use gateway::gateway_client::GatewayClient;
+    use host::host_client::HostClient;
+    use port::port_client::PortClient;
+    use range::range_client::RangeClient;
+    use zone::zone_client::ZoneClient;
+    let bench = bench().await;
+    let mut h = HostClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut g = GatewayClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut p = PortClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut r = RangeClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut z = ZoneClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+
+    let host_target = |machine: &str, port: u32| {
+        Some(cl::HostTarget {
+            machine: s(machine),
+            port,
+        })
+    };
+    let choice =
+        |choice: Option<host::certificate_choice::Choice>| Some(host::CertificateChoice { choice });
+    let create = |hostname: &str| host::CreateRequest {
+        hostname: s(hostname),
+        ..Default::default()
+    };
+    case!("hostname", h.create(create("")));
+    case!(
+        "to.machine",
+        h.create(host::CreateRequest {
+            to: host_target("", 80),
+            ..create("a.example.com")
+        })
+    );
+    case!(
+        "to.port",
+        h.create(host::CreateRequest {
+            to: host_target("mch_x", 0),
+            ..create("a.example.com")
+        })
+    );
+    for (field, given) in [
+        ("certificate.choice", choice(None)),
+        (
+            "certificate.certificate",
+            choice(Some(host::certificate_choice::Choice::Certificate(s("")))),
+        ),
+        (
+            "certificate.issuer",
+            choice(Some(host::certificate_choice::Choice::Issuer(s("")))),
+        ),
+    ] {
+        case!(
+            field,
+            h.create(host::CreateRequest {
+                certificate: given.clone(),
+                ..create("a.example.com")
+            })
+        );
+        case!(
+            field,
+            h.certify(host::CertifyRequest {
+                host: s("hst_x"),
+                certificate: given,
+            })
+        );
+    }
+    case!("host", h.get(host::GetRequest::default()));
+    case!("host", h.update(host::UpdateRequest::default()));
+    case!("host", h.allow(host::AllowRequest::default()));
+    case!(
+        "host",
+        h.proxy_protocol(host::ProxyProtocolRequest::default())
+    );
+    case!("host", h.ready(host::ReadyRequest::default()));
+    case!("host", h.remove(host::RemoveRequest::default()));
+    case!(
+        "machine",
+        h.list(host::ListRequest {
+            machine: Some(s("")),
+            ..Default::default()
+        })
+    );
+    case!(
+        "certificate",
+        h.list(host::ListRequest {
+            certificate: Some(s("")),
+            ..Default::default()
+        })
+    );
+    case!("host", h.point(host::PointRequest::default()));
+    case!(
+        "to.machine",
+        h.point(host::PointRequest {
+            host: s("hst_x"),
+            to: host_target("", 80),
+        })
+    );
+    case!(
+        "to.port",
+        h.point(host::PointRequest {
+            host: s("hst_x"),
+            to: host_target("mch_x", 0),
+        })
+    );
+    case!("host", h.certify(host::CertifyRequest::default()));
+    case!(
+        "certificate",
+        h.certify(host::CertifyRequest {
+            host: s("hst_x"),
+            certificate: None,
+        })
+    );
+
+    let ports = |port_or_range: Option<model::port_or_range::PortOrRange>| {
+        Some(model::PortOrRange { port_or_range })
+    };
+    let span = |from: u32, to: u32| {
+        Some(model::port_or_range::PortOrRange::Ports(model::PortRange {
+            from,
+            to,
+        }))
+    };
+    let port_cases = [
+        ("port.port_or_range", ports(None)),
+        ("port.ports.from", ports(span(0, 80))),
+        ("port.ports.to", ports(span(80, 0))),
+    ];
+    let gateway = || gateway::CreateRequest {
+        range: s("ports"),
+        ..Default::default()
+    };
+    case!("range", g.create(gateway::CreateRequest::default()));
+    case!(
+        "address",
+        g.create(gateway::CreateRequest {
+            address: Some(s("")),
+            ..gateway()
+        })
+    );
+    for (field, port) in port_cases {
+        case!(
+            field,
+            g.create(gateway::CreateRequest { port, ..gateway() })
+        );
+    }
+    case!(
+        "to",
+        g.create(gateway::CreateRequest {
+            to: Some(s("")),
+            ..gateway()
+        })
+    );
+    case!(
+        "keys[0].key",
+        g.create(gateway::CreateRequest {
+            keys: vec![gateway::GatewayKey::default()],
+            ..gateway()
+        })
+    );
+    case!(
+        "keys[0].users[0]",
+        g.create(gateway::CreateRequest {
+            keys: vec![gateway::GatewayKey {
+                key: s("ssh-ed25519 AAAA"),
+                users: vec![s("")],
+                name: None,
+            }],
+            ..gateway()
+        })
+    );
+    case!("gateway", g.get(gateway::GetRequest::default()));
+    case!("gateway", g.update(gateway::UpdateRequest::default()));
+    case!("gateway", g.allow(gateway::AllowRequest::default()));
+    case!("gateway", g.remove(gateway::RemoveRequest::default()));
+    case!(
+        "range",
+        g.list(gateway::ListRequest {
+            range: Some(s("")),
+            ..Default::default()
+        })
+    );
+    case!(
+        "machine",
+        g.list(gateway::ListRequest {
+            machine: Some(s("")),
+            ..Default::default()
+        })
+    );
+    case!("gateway", g.point(gateway::PointRequest::default()));
+    case!(
+        "to",
+        g.point(gateway::PointRequest {
+            gateway: s("gtw_x"),
+            to: Some(s("")),
+        })
+    );
+    case!("gateway", g.authorize(gateway::AuthorizeRequest::default()));
+    case!(
+        "key",
+        g.authorize(gateway::AuthorizeRequest {
+            gateway: s("gtw_x"),
+            ..Default::default()
+        })
+    );
+    case!(
+        "users[0]",
+        g.authorize(gateway::AuthorizeRequest {
+            gateway: s("gtw_x"),
+            key: s("ssh-ed25519 AAAA"),
+            users: vec![s("")],
+            described: None,
+        })
+    );
+    case!("gateway", g.revoke(gateway::RevokeRequest::default()));
+    case!(
+        "key",
+        g.revoke(gateway::RevokeRequest {
+            gateway: s("gtw_x"),
+            key: s(""),
+        })
+    );
+
+    let target = |machine: &str, net: &str, port: u32| {
+        Some(cl::Target {
+            machine: s(machine),
+            net: s(net),
+            port,
+        })
+    };
+    let target_cases = [
+        ("to.machine", target("", "eth0", 80)),
+        ("to.net", target("mch_x", "", 80)),
+        ("to.port", target("mch_x", "eth0", 0)),
+    ];
+    let allocate = || port::AllocateRequest {
+        range: s("ports"),
+        ..Default::default()
+    };
+    case!("range", p.allocate(port::AllocateRequest::default()));
+    case!(
+        "address",
+        p.allocate(port::AllocateRequest {
+            address: Some(s("")),
+            ..allocate()
+        })
+    );
+    for (field, port) in port_cases {
+        case!(
+            field,
+            p.allocate(port::AllocateRequest { port, ..allocate() })
+        );
+    }
+    for (field, to) in target_cases.clone() {
+        case!(
+            field,
+            p.allocate(port::AllocateRequest { to, ..allocate() })
+        );
+    }
+    case!("port", p.get(port::GetRequest::default()));
+    case!("port", p.update(port::UpdateRequest::default()));
+    case!("port", p.allow(port::AllowRequest::default()));
+    case!("port", p.release(port::ReleaseRequest::default()));
+    case!(
+        "range",
+        p.list(port::ListRequest {
+            range: Some(s("")),
+            ..Default::default()
+        })
+    );
+    case!(
+        "machine",
+        p.list(port::ListRequest {
+            machine: Some(s("")),
+            ..Default::default()
+        })
+    );
+    case!("port", p.point(port::PointRequest::default()));
+    for (field, to) in target_cases {
+        case!(
+            field,
+            p.point(port::PointRequest {
+                port: s("prt_x"),
+                to,
+            })
+        );
+    }
+
+    case!("range", r.get(range::GetRequest::default()));
+
+    case!("domain", z.create(zone::CreateRequest::default()));
+    case!("zone", z.get(zone::GetRequest::default()));
+    case!("zone", z.update(zone::UpdateRequest::default()));
+    case!("zone", z.remove(zone::RemoveRequest::default()));
+    case!("zone", z.set(zone::SetRequest::default()));
+    case!(
+        "name",
+        z.set(zone::SetRequest {
+            zone: s("zon_x"),
+            ..Default::default()
+        })
+    );
+    case!(
+        "values",
+        z.set(zone::SetRequest {
+            zone: s("zon_x"),
+            name: s("www"),
+            ttl: 60,
+            ..Default::default()
+        })
+    );
+    case!(
+        "ttl",
+        z.set(zone::SetRequest {
+            zone: s("zon_x"),
+            name: s("www"),
+            values: vec![s("192.0.2.1")],
+            ..Default::default()
+        })
+    );
+    case!("zone", z.unset(zone::UnsetRequest::default()));
+    case!(
+        "name",
+        z.unset(zone::UnsetRequest {
+            zone: s("zon_x"),
+            ..Default::default()
+        })
     );
 }

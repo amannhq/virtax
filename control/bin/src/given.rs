@@ -4,10 +4,11 @@
 //! or a size of 0), before anything else is looked at.
 
 use tonic::Status;
-
-use virtax_control_api::{certificate, fs, inside, machine};
+use virtax_cluster::proto::{HostTarget, Target};
+use virtax_control_api::{certificate, fs, gateway, host, inside, machine, port, range, zone};
 use virtax_machine::proto::{
-    Device, Egress, Environment, SecretRef, Size, Start, UsesService, device, env_value, start,
+    Device, Egress, Environment, PortOrRange, SecretRef, Size, Start, UsesService, device,
+    env_value, port_or_range, start,
 };
 
 use crate::failure::{Field, given, not_given};
@@ -61,6 +62,27 @@ fn secret_ref(secret: &SecretRef, field: &Field) -> Result<(), Status> {
 
 fn secret_given(secret: Option<&SecretRef>, field: &Field) -> Result<(), Status> {
     secret_ref(given(secret, field)?, field)
+}
+
+fn port_or_range(ports: &PortOrRange, field: &Field) -> Result<(), Status> {
+    match given(ports.port_or_range.as_ref(), &field.then("port_or_range"))? {
+        port_or_range::PortOrRange::Port(_) => Ok(()),
+        port_or_range::PortOrRange::Ports(span) => {
+            more_than_nothing(span.from.into(), &field.then("ports").then("from"))?;
+            more_than_nothing(span.to.into(), &field.then("ports").then("to"))
+        }
+    }
+}
+
+fn target(to: &Target, field: &Field) -> Result<(), Status> {
+    filled(&to.machine, &field.then("machine"))?;
+    filled(&to.net, &field.then("net"))?;
+    more_than_nothing(to.port.into(), &field.then("port"))
+}
+
+fn host_target(to: &HostTarget, field: &Field) -> Result<(), Status> {
+    filled(&to.machine, &field.then("machine"))?;
+    more_than_nothing(to.port.into(), &field.then("port"))
 }
 
 fn size(size: Option<&Size>, field: &Field) -> Result<(), Status> {
@@ -187,6 +209,25 @@ ids! {
     machine::BackRequest => machine;
     machine::MovingRequest => machine;
     inside::LogsRequest => machine;
+    host::GetRequest => host;
+    host::UpdateRequest => host;
+    host::AllowRequest => host;
+    host::ProxyProtocolRequest => host;
+    host::ReadyRequest => host;
+    host::RemoveRequest => host;
+    gateway::GetRequest => gateway;
+    gateway::UpdateRequest => gateway;
+    gateway::AllowRequest => gateway;
+    gateway::RemoveRequest => gateway;
+    port::GetRequest => port;
+    port::UpdateRequest => port;
+    port::AllowRequest => port;
+    port::ReleaseRequest => port;
+    range::GetRequest => range;
+    zone::CreateRequest => domain;
+    zone::GetRequest => zone;
+    zone::UpdateRequest => zone;
+    zone::RemoveRequest => zone;
 }
 
 impl Given for machine::CreateRequest {
@@ -405,6 +446,140 @@ impl Given for fs::RenameRequest {
         bytes_filled(&self.from, &of("from"))?;
         bytes_filled(&self.to, &of("to"))?;
         some_filled(self.user.as_ref(), &of("user"))
+    }
+}
+
+fn certificate_choice(choice: &host::CertificateChoice, field: &Field) -> Result<(), Status> {
+    match given(choice.choice.as_ref(), &field.then("choice"))? {
+        host::certificate_choice::Choice::Certificate(id) => filled(id, &field.then("certificate")),
+        host::certificate_choice::Choice::Issuer(name) => filled(name, &field.then("issuer")),
+    }
+}
+
+impl Given for host::CreateRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.hostname, &of("hostname"))?;
+        if let Some(to) = &self.to {
+            host_target(to, &of("to"))?;
+        }
+        self.certificate.as_ref().map_or(Ok(()), |choice| {
+            certificate_choice(choice, &of("certificate"))
+        })
+    }
+}
+
+impl Given for host::ListRequest {
+    fn given(&self) -> Result<(), Status> {
+        some_filled(self.machine.as_ref(), &of("machine"))?;
+        some_filled(self.certificate.as_ref(), &of("certificate"))
+    }
+}
+
+impl Given for host::PointRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.host, &of("host"))?;
+        self.to
+            .as_ref()
+            .map_or(Ok(()), |to| host_target(to, &of("to")))
+    }
+}
+
+impl Given for host::CertifyRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.host, &of("host"))?;
+        certificate_choice(
+            given(self.certificate.as_ref(), &of("certificate"))?,
+            &of("certificate"),
+        )
+    }
+}
+
+impl Given for gateway::CreateRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.range, &of("range"))?;
+        some_filled(self.address.as_ref(), &of("address"))?;
+        if let Some(port) = &self.port {
+            port_or_range(port, &of("port"))?;
+        }
+        some_filled(self.to.as_ref(), &of("to"))?;
+        for (index, key) in self.keys.iter().enumerate() {
+            let at = of("keys").at(index);
+            filled(&key.key, &at.then("key"))?;
+            each_filled(&key.users, &at.then("users"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Given for gateway::ListRequest {
+    fn given(&self) -> Result<(), Status> {
+        some_filled(self.range.as_ref(), &of("range"))?;
+        some_filled(self.machine.as_ref(), &of("machine"))
+    }
+}
+
+impl Given for gateway::PointRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.gateway, &of("gateway"))?;
+        some_filled(self.to.as_ref(), &of("to"))
+    }
+}
+
+impl Given for gateway::AuthorizeRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.gateway, &of("gateway"))?;
+        filled(&self.key, &of("key"))?;
+        each_filled(&self.users, &of("users"))
+    }
+}
+
+impl Given for gateway::RevokeRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.gateway, &of("gateway"))?;
+        filled(&self.key, &of("key"))
+    }
+}
+
+impl Given for port::AllocateRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.range, &of("range"))?;
+        some_filled(self.address.as_ref(), &of("address"))?;
+        if let Some(port) = &self.port {
+            port_or_range(port, &of("port"))?;
+        }
+        self.to.as_ref().map_or(Ok(()), |to| target(to, &of("to")))
+    }
+}
+
+impl Given for port::ListRequest {
+    fn given(&self) -> Result<(), Status> {
+        some_filled(self.range.as_ref(), &of("range"))?;
+        some_filled(self.machine.as_ref(), &of("machine"))
+    }
+}
+
+impl Given for port::PointRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.port, &of("port"))?;
+        self.to.as_ref().map_or(Ok(()), |to| target(to, &of("to")))
+    }
+}
+
+impl Given for zone::SetRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.zone, &of("zone"))?;
+        filled(&self.name, &of("name"))?;
+        if self.values.is_empty() {
+            return Err(not_given(&of("values")));
+        }
+        more_than_nothing(self.ttl, &of("ttl"))
+    }
+}
+
+impl Given for zone::UnsetRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.zone, &of("zone"))?;
+        filled(&self.name, &of("name"))
     }
 }
 
