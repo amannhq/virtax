@@ -999,6 +999,15 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
         let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
 
         over_the_rules(&machines.create(oci(33)).await.unwrap_err());
+        over_the_rules(
+            &machines
+                .create(machine::CreateRequest {
+                    devices: vec![net("eth0", 32), net("eth1", 33)],
+                    ..oci(32)
+                })
+                .await
+                .unwrap_err(),
+        );
         let from_point = machine::CreateRequest {
             start: Some(Start {
                 from: Some(start::From::Point(FromPoint {
@@ -1053,26 +1062,69 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
 
         use port_or_range::PortOrRange::{Port, Ports};
         let span = |from, to| Ports(PortRange { from, to });
-        let unread: Vec<(&str, Vec<port_or_range::PortOrRange>, rule_not_read::What)> = vec![
-            ("", Vec::new(), rule_not_read::What::To),
-            ("10.0.0.0/33", Vec::new(), rule_not_read::What::To),
-            ("10.0.0/8", Vec::new(), rule_not_read::What::To),
-            ("example.com", Vec::new(), rule_not_read::What::To),
-            ("10.9.0.0/16", vec![Port(0)], rule_not_read::What::Ports),
-            ("10.9.0.0/16", vec![Port(70000)], rule_not_read::What::Ports),
-            ("10.9.0.0/16", vec![span(0, 80)], rule_not_read::What::Ports),
+        let tcp = rule::Protocol::Tcp as i32;
+        let unread: Vec<(
+            i32,
+            &str,
+            i32,
+            Vec<port_or_range::PortOrRange>,
+            rule_not_read::What,
+        )> = vec![
             (
+                7,
                 "10.9.0.0/16",
+                tcp,
+                Vec::new(),
+                rule_not_read::What::Action,
+            ),
+            (
+                0,
+                "10.9.0.0/16",
+                9,
+                Vec::new(),
+                rule_not_read::What::Protocol,
+            ),
+            (0, "", tcp, Vec::new(), rule_not_read::What::To),
+            (0, "10.0.0.0/33", tcp, Vec::new(), rule_not_read::What::To),
+            (0, "10.0.0/8", tcp, Vec::new(), rule_not_read::What::To),
+            (0, "example.com", tcp, Vec::new(), rule_not_read::What::To),
+            (
+                0,
+                "10.9.0.0/16",
+                tcp,
+                vec![Port(0)],
+                rule_not_read::What::Ports,
+            ),
+            (
+                0,
+                "10.9.0.0/16",
+                tcp,
+                vec![Port(70000)],
+                rule_not_read::What::Ports,
+            ),
+            (
+                0,
+                "10.9.0.0/16",
+                tcp,
+                vec![span(0, 80)],
+                rule_not_read::What::Ports,
+            ),
+            (
+                0,
+                "10.9.0.0/16",
+                tcp,
                 vec![span(80, 65536)],
                 rule_not_read::What::Ports,
             ),
             (
+                0,
                 "10.9.0.0/16",
+                tcp,
                 vec![span(90, 80)],
                 rule_not_read::What::Ports,
             ),
         ];
-        for (to, ports, what) in unread {
+        for (action, to, protocol, ports, what) in unread {
             let written = Some(Egress {
                 egress: Some(egress::Egress::Rules(Rules {
                     rules: vec![
@@ -1081,15 +1133,15 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
                             ..Default::default()
                         },
                         Rule {
+                            action,
                             to: to.to_owned(),
-                            protocol: Some(rule::Protocol::Tcp as i32),
+                            protocol: Some(protocol),
                             ports: ports
                                 .into_iter()
                                 .map(|ports| PortOrRange {
                                     port_or_range: Some(ports),
                                 })
                                 .collect(),
-                            ..Default::default()
                         },
                     ],
                 })),
@@ -1113,7 +1165,7 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
             not_read(
                 machines
                     .create(machine::CreateRequest {
-                        devices: vec![net.clone()],
+                        devices: [oci(32).devices, vec![net.clone()]].concat(),
                         ..oci(32)
                     })
                     .await

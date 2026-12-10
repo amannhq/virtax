@@ -389,6 +389,60 @@ mod tests {
     }
 
     #[test]
+    fn the_api_and_the_worker_count_a_nets_rules_alike_and_bound_them_alike() {
+        assert_eq!(virtax_machine::MOST_RULES, virtax_network::MOST_RULES);
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |below: u32| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u32::try_from(seed >> 33).unwrap_or(0) % below
+        };
+        for _ in 0..5_000 {
+            let rules: Vec<model::Rule> = (0..next(12))
+                .map(|_| {
+                    let ports = (0..next(6))
+                        .map(|_| {
+                            let from = 1 + next(60_000);
+                            model::PortOrRange {
+                                port_or_range: Some(match next(2) {
+                                    0 => model::port_or_range::PortOrRange::Port(from),
+                                    _ => {
+                                        model::port_or_range::PortOrRange::Ports(model::PortRange {
+                                            from,
+                                            to: from + next(5_000),
+                                        })
+                                    }
+                                }),
+                            }
+                        })
+                        .collect();
+                    model::Rule {
+                        action: i32::try_from(next(2)).unwrap_or(0),
+                        to: format!("10.{}.0.0/{}", next(256), 8 + next(25)),
+                        protocol: match next(4) {
+                            0 => None,
+                            protocol => Some(i32::try_from(protocol - 1).unwrap_or(0)),
+                        },
+                        ports,
+                    }
+                })
+                .collect();
+            let read = egress(Some(&model::Egress {
+                egress: Some(model::egress::Egress::Rules(model::Rules {
+                    rules: rules.clone(),
+                })),
+            }));
+            assert!(matches!(read, Egress::Rules(_)), "{rules:?}");
+            assert_eq!(
+                virtax_machine::rules_counted(&rules),
+                virtax_network::egress_entries(&read),
+                "{rules:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_rule_about_ipv6_addresses_is_read_as_matching_nothing_a_machine_sends() {
         let state = cluster::State {
             members: vec![worker("worker-0", "10.1.0.1")],
