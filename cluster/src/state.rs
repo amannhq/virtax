@@ -24,7 +24,7 @@ pub mod touched;
 
 pub use kinds::{Accounts, Held, Tables};
 pub use table::{Cost, Counted, Entries, Has, Index, Indexes, Kind, NoIndexes, SameKey, Table};
-pub use touched::{Rows, Touched};
+pub use touched::{Rows, Touched, Written};
 
 /// The agreed state with what is worked out from it beside it.
 ///

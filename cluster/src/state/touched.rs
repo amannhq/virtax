@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 
 use super::table::Kind;
 
+/// Each key written, with its row before the first write and after the last.
+pub type Written<K> =
+    BTreeMap<<K as Kind>::Key, (Option<<K as Kind>::Row>, Option<<K as Kind>::Row>)>;
+
 /// What a kind's rows came to since the last take.
 pub enum Rows<K: Kind> {
     /// The kind was taken in whole (a state loaded, a snapshot installed):
@@ -13,7 +17,7 @@ pub enum Rows<K: Kind> {
     Whole,
     /// Each key written, with its row before the first write and after the
     /// last (`None` where there was none).
-    Changed(BTreeMap<K::Key, (Option<K::Row>, Option<K::Row>)>),
+    Changed(Written<K>),
 }
 
 impl<K: Kind> Clone for Rows<K> {

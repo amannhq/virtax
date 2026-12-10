@@ -120,7 +120,7 @@ fn a_put_keeps_a_row_s_place_a_delete_takes_it_out_and_a_new_row_goes_last() {
 #[test]
 fn a_list_with_two_rows_of_one_key_is_refused_whole() {
     let refused = Table::<Accounts>::of(vec![account("a", "x", 1), account("a", "y", 2)]);
-    let same = refused.err().expect("refused");
+    let same = refused.expect_err("refused");
     assert_eq!(same.field, "accounts");
     let mut agreed = proto::State::default();
     *Accounts::list(&mut agreed) = vec![account("a", "x", 1), account("a", "y", 2)];
@@ -343,6 +343,10 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
     }
 }
 
+/// The fields of the agreed state held as tables: each kind's pull request
+/// adds its own.
+const HELD: &[&str] = &[Accounts::FIELD];
+
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -363,7 +367,7 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         }
         let text = std::fs::read_to_string(&file).expect("read");
         for (at, line) in text.lines().enumerate() {
-            for field in [Accounts::FIELD] {
+            for field in HELD {
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {

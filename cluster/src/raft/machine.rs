@@ -965,6 +965,9 @@ impl Drop for Machine {
 mod agreed_tests;
 
 #[cfg(test)]
+mod versions_tests;
+
+#[cfg(test)]
 mod answered_tests;
 
 #[cfg(test)]
