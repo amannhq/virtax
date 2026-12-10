@@ -1,0 +1,70 @@
+#!/bin/bash
+# leftover-layers, tested on this machine with a fake node directory (a worker log and a storage server log
+# that name memory layers, some more than once) and stand-in looks, so that nothing reaches a host or a module:
+# the names the module holds are printed with their runs and bytes and summed, and the forget it would take is
+# said; a module holding a layer the logs never named is said to be not all named; with a region held, no
+# forget is offered; a look that does not know holds is refused.
+#
+# usage: leftover-layers-test [LEFTOVER-LAYERS]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016 # each case's check is a string run by eval
+set -uo pipefail
+script=${1:-$(cd "$(dirname "$0")" && pwd)/leftover-layers}
+here=$(mktemp -d)
+node=$here/node
+mkdir -p "$node/run/worker-9/worker" "$node/bin"
+a=mch_78e9609a869e1c280eba.18ee83ceaff9b595
+b=mch_92546b9aa4cfa43d928b.18eecfcd540e0545
+c=mch_16e9ce8c2f9cc80e02ae.18efdb24b0732603
+printf 'INFO merged into one merged=%s layers=2\nINFO granted layer=memory layer %s\nINFO other %s\n' "$a" "$a" "$c" > "$node/run/worker-9/worker/worker.log"
+printf 'INFO a layer of memory is whole in the pool layer=%s bytes=4665344\n' "$b" > "$node/run/worker-9/storage.log"
+
+# A stand-in look: held says HELD; holds answers held for the names in HOLDS, with their bytes.
+stand_in() {
+    cat > "$here/look" <<LOOK
+#!/bin/bash
+case "\${1:-}" in
+held) echo '$1' ;;
+holds)
+    shift
+    [ \$# -gt 0 ] || { echo "no memory layer is named" >&2; echo "usage: virtax-module-look held | regions | holds LAYER... | forget LAYER..." >&2; exit 2; }
+    for name in "\$@"; do
+        case " $2 " in
+        *" \$name="*) bytes=\$(tr ' ' '\\n' <<<"$2" | sed -n "s/^\$name=//p"); echo "{\\"layer\\":\\"\$name\\",\\"held\\":true,\\"runs\\":3,\\"bytes\\":\$bytes}" ;;
+        *) echo "{\\"layer\\":\\"\$name\\",\\"held\\":false}" ;;
+        esac
+    done
+    ;;
+*) echo "usage: virtax-module-look held|regions" >&2; exit 2 ;;
+esac
+LOOK
+    chmod +x "$here/look"
+}
+run() { LEFTOVER_HERE=1 LEFTOVER_NODE_DIR=$node LEFTOVER_LOOK=$here/look bash "$script" worker-9 > "$here/out" 2>&1; status=$?; }
+result() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; sed 's/^/  /' "$here/out"; failed=1; fi; }
+failed=0
+
+stand_in '{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers":2,"regions":0}' "$a=4370432 $b=4665344"; run
+result "the names held are printed, summed, and the forget offered" '[ $status = 0 ] && grep -q "held: $a, 3 runs, 4370432 bytes" "$here/out" && grep -q "held: $b, 3 runs, 4665344 bytes" "$here/out" && grep -q "2 of 3 names are held: 9035776 bytes in all" "$here/out" && grep -q "virtax-module-look forget $a $b" "$here/out"'
+result "each name is asked once, from both logs" 'grep -q "memory layer names in .*worker.log .*storage.log: 3" "$here/out"'
+
+stand_in '{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers":3,"regions":0}' "$a=4370432 $b=4665344"; run
+result "a layer the logs never named is said" 'grep -q "NOT ALL NAMED: the module holds 3 layers, and the logs name 2 of them" "$here/out"'
+
+stand_in '{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers":2,"regions":1}' "$a=4370432"; run
+result "with a region held no forget is offered" '! grep -q "virtax-module-look forget" "$here/out"'
+
+cat > "$here/look" <<'LOOK'
+#!/bin/bash
+echo "usage: virtax-module-look held|regions" >&2; exit 2
+LOOK
+run
+result "a look that does not know holds is refused" '[ $status = 2 ] && grep -q "no virtax-module-look that knows holds" "$here/out"'
+
+rm -rf "$here"
+if [ $failed = 0 ]; then
+    echo PASS
+else
+    echo FAIL
+    exit 1
+fi
