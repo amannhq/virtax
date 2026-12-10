@@ -228,7 +228,9 @@ function hostOut(wire: W): Host {
     ...(present(wire, "proxy_protocol") ? { proxyProtocol: Boolean(wire["proxy_protocol"]) } : {}),
     wakes: Boolean(wire["wakes"]),
     dns: wire["dns"] === "cluster" ? { by: "cluster", zone: outward("zone", wire["cluster"]["zone"]) } : { by: "owner", addresses: list(wire["owner"]?.["addresses"]) },
+    resolves: Boolean(wire["resolves"]),
     ready: Boolean(wire["ready"]),
+    made: time(wire["made"]),
   };
 }
 

@@ -67,7 +67,11 @@ export interface Host extends Described {
   /** Whether a connection that arrives while its machine is hibernated wakes the machine. */
   readonly wakes: boolean;
   readonly dns: { readonly by: "cluster"; readonly zone: ZoneId } | { readonly by: "owner"; readonly addresses: readonly string[] };
+  /** Whether the name resolves, from the outside, to the addresses for hosts: at once for a name in a zone handed to the cluster. */
+  readonly resolves: boolean;
+  /** Whether the name resolves and, unless the host passes TLS through, its certificate is issued. */
   readonly ready: boolean;
+  readonly made: Date;
 }
 
 export interface Hosts {

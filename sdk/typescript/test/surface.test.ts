@@ -270,3 +270,39 @@ test("a host made or pointed nowhere has no target, and loses it with the machin
   await client.machine.remove(machine);
   expect((await client.host.get(there)).to).toBeUndefined();
 });
+
+test("a public port and a gateway that point at a removed machine point at nothing from then on", async () => {
+  const machine = await aMachine();
+  const kept = await aMachine("kept");
+  const port = await client.port.allocate({ range: "public", protocol: "tcp", to: { machine, net: "net0", port: 80 } });
+  const other = await client.port.allocate({ range: "public", protocol: "tcp", to: { machine: kept, net: "net0", port: 80 } });
+  const gateway = await client.gateway.create({ range: "public", port: 2222, to: machine });
+  const stays = await client.gateway.create({ range: "public", port: 2223, to: kept });
+  await client.machine.stop(machine);
+  await client.machine.remove(machine);
+  expect((await client.port.get(port)).to).toBeUndefined();
+  expect((await client.gateway.get(gateway)).to).toBeUndefined();
+  expect((await client.port.get(other)).to).toEqual({ machine: kept.id, net: "net0", port: 80 });
+  expect((await client.gateway.get(stays)).to).toBe(kept.id);
+});
+
+test("the fake refuses a host or a public port that points at a port that is not one, as the cluster does", async () => {
+  const machine = await aMachine();
+  const host = await client.host.create({ hostname: "ports.example.com" });
+  for (const port of [0, 65536]) {
+    const refusals = [
+      client.host.create({ hostname: `p${port}.example.com`, to: { machine, port } }),
+      client.host.point(host, { machine, port }),
+      client.port.allocate({ range: "public", protocol: "tcp", to: { machine, net: "net0", port } }),
+    ];
+    for (const refused of refusals) {
+      const error = await refused.then(
+        () => undefined,
+        (caught: unknown) => caught,
+      );
+      expect(error).toBeInstanceOf(VirtaxError);
+      expect((error as VirtaxError).failure).toMatchObject({ class: "invalid", code: "malformed", what: "a port from 1 to 65535" });
+    }
+  }
+  expect((await client.host.point(host, { machine, port: 65535 })).to).toEqual({ machine: machine.id, port: 65535 });
+});

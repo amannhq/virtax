@@ -305,3 +305,19 @@ test("a host that points nowhere reads with no target, as the control API answer
   expect((await c.host.get("hst_h1")).to).toBeUndefined();
   expect((await c.host.point("hst_h1", undefined)).to).toBeUndefined();
 });
+
+test("a host reads whether its name resolves and when it was made, as the control API answers it", async () => {
+  const waiting = { id: "hst_h1", hostname: "a.example.com", mode: "MODE_HTTP", to: { machine: "mch_m1", port: 80 }, from: [], wakes: false, dns: "owner", owner: { addresses: ["192.0.2.1"] }, resolves: false, ready: false, labels: {}, tags: [], made: { seconds: 1796900000, nanos: 500000000 } };
+  const resolved = { ...waiting, id: "hst_h2", hostname: "b.example.com", resolves: true };
+  await serve({
+    "Host.List": () => ({ hosts: [waiting, resolved] }),
+    "Host.Get": () => resolved,
+  });
+  const c = await client();
+  const hosts = await c.host.list();
+  expect(hosts.map((host) => [host.resolves, host.ready, host.made.getTime()])).toEqual([
+    [false, false, 1796900000500],
+    [true, false, 1796900000500],
+  ]);
+  expect((await c.host.get("hst_h2")).resolves).toBe(true);
+});
