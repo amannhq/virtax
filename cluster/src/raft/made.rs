@@ -2,41 +2,72 @@
 //! so that a node stopped at any instant of the making finds at its place
 //! either nothing or a whole database. fjall makes a database in several
 //! steps and refuses for good one it was stopped in the middle of.
+//!
+//! What a making leaves on disk, in order: fjall's create_new makes `lock`,
+//! `keyspaces/`, the first journal `0.jnl` (its length set, nothing written
+//! in it) and `version`, which it syncs, and then its own list of keyspaces,
+//! `keyspaces/0`; the keyspaces the store asks for follow, each a
+//! `keyspaces/N` holding `current`, `v0` and an empty `tables/`. Nothing is
+//! written into the database before all of that is done and the open has
+//! returned. So a directory holding only those, whatever subset of them, never
+//! acknowledged a write and is removed and made again; a directory holding
+//! anything else is never removed, and the node does not start until a person
+//! has looked. A directory with `version` is taken as made: one an older build
+//! made in place and was stopped in after `version` fails at its open and
+//! holds the node the same way.
 
-use std::fs::{self, File};
-use std::io;
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-/// The file fjall 3 writes, and syncs, last when it makes a database, before
-/// its open returns: a directory without it never acknowledged a write.
+/// The file fjall 3 writes and syncs while it makes a database, before its
+/// open returns: at the place, it says the making there was finished.
 const MADE: &str = "version";
+
+/// What a directory without fjall's version holds.
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    /// Nothing but what a making stopped part way leaves (see the module).
+    Unfinished,
+    /// The first thing found beyond that, in words.
+    More(String),
+}
 
 /// Makes sure a whole database is at `at`: when none is, `make` makes one in
 /// a directory beside it, which is synced and renamed into place. A directory
-/// at `at` that fjall never finished making is removed first.
+/// at `at`, or beside it, that holds nothing but an unfinished making is
+/// removed first; one that holds more is refused, and nothing is removed.
 pub(crate) fn whole(at: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     if at.join(MADE).try_exists()? {
         return Ok(());
     }
-    let (parent, making) = beside(at)?;
-    fs::create_dir_all(&parent)?;
-    if at.try_exists()? {
-        tracing::warn!(
-            at = %at.display(),
-            "a database that fjall never finished making is removed and made again: it never acknowledged a write"
-        );
-        fs::remove_dir_all(at)?;
+    let (parent, making, lock) = beside(at)?;
+    directories(&parent)?;
+    let held = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock)?;
+    held.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => io::Error::other(format!(
+            "another start is making the database at {} ({} is held)",
+            at.display(),
+            lock.display()
+        )),
+        TryLockError::Error(error) => error,
+    })?;
+    if at.join(MADE).try_exists()? {
+        return Ok(());
     }
-    if making.try_exists()? {
-        fs::remove_dir_all(&making)?;
-    }
+    cleared(at)?;
+    cleared(&making)?;
     make(&making)?;
     synced(&making)?;
     fs::rename(&making, at)?;
     File::open(&parent)?.sync_all()
 }
 
-fn beside(at: &Path) -> io::Result<(PathBuf, PathBuf)> {
+fn beside(at: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
     let name = at
         .file_name()
         .ok_or_else(|| io::Error::other(format!("{} names no directory", at.display())))?;
@@ -44,10 +75,122 @@ fn beside(at: &Path) -> io::Result<(PathBuf, PathBuf)> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let mut making = name.to_owned();
-    making.push(".making");
-    let making = parent.join(making);
-    Ok((parent, making))
+    let named = |suffix: &str| {
+        let mut named = name.to_owned();
+        named.push(suffix);
+        parent.join(named)
+    };
+    let (making, lock) = (named(".making"), named(".making.lock"));
+    Ok((parent, making, lock))
+}
+
+/// Makes `dir` and every directory above it that is missing, each synced into
+/// the directory it is in.
+fn directories(dir: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut up = Some(dir);
+    while let Some(at) = up.filter(|at| !at.as_os_str().is_empty()) {
+        if at.try_exists()? {
+            break;
+        }
+        missing.push(at.to_path_buf());
+        up = at.parent();
+    }
+    fs::create_dir_all(dir)?;
+    for made in missing.iter().rev() {
+        if let Some(above) = made.parent().filter(|above| !above.as_os_str().is_empty()) {
+            File::open(above)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes `dir` when it holds an unfinished making; refuses when it holds
+/// more.
+fn cleared(dir: &Path) -> io::Result<()> {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    match found(dir)? {
+        Found::Unfinished => {
+            tracing::warn!(
+                at = %dir.display(),
+                "a database that fjall was stopped while making is removed and made again: it holds nothing written"
+            );
+            fs::remove_dir_all(dir)
+        }
+        Found::More(what) => Err(io::Error::other(format!(
+            "{} has no fjall version file ({MADE}) but holds {what}, more than a making stopped part way leaves, so it may hold what this node said it kept: it is not opened and nothing is removed; a person must look at it",
+            dir.display()
+        ))),
+    }
+}
+
+fn found(dir: &Path) -> io::Result<Found> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type()?.is_dir();
+        match (name.as_str(), is_dir) {
+            ("lock" | MADE, false) => {}
+            ("0.jnl", false) => {
+                if !blank(&entry.path())? {
+                    return Ok(Found::More("a journal with writes in it (0.jnl)".into()));
+                }
+            }
+            ("keyspaces", true) => {
+                if let Found::More(what) = keyspaces(&entry.path())? {
+                    return Ok(Found::More(what));
+                }
+            }
+            _ => return Ok(Found::More(name)),
+        }
+    }
+    Ok(Found::Unfinished)
+}
+
+/// fjall's own list of keyspaces (keyspace 0) holds only their names; any
+/// other keyspace must be at its first version, without a table.
+fn keyspaces(dir: &Path) -> io::Result<Found> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type()?.is_dir() || !name.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(Found::More(format!("keyspaces/{name}")));
+        }
+        if name == "0" {
+            continue;
+        }
+        for inner in fs::read_dir(entry.path())? {
+            let inner = inner?;
+            let file = inner.file_name().to_string_lossy().into_owned();
+            let fits = match (file.as_str(), inner.file_type()?.is_dir()) {
+                ("current" | "v0", false) => true,
+                ("tables", true) => fs::read_dir(inner.path())?.next().is_none(),
+                _ => false,
+            };
+            if !fits {
+                return Ok(Found::More(format!("keyspaces/{name}/{file}")));
+            }
+        }
+    }
+    Ok(Found::Unfinished)
+}
+
+/// Whether every byte of the file is zero, as fjall leaves a journal it made
+/// and never wrote a batch in.
+fn blank(path: &Path) -> io::Result<bool> {
+    let mut file = File::open(path)?;
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(true);
+        }
+        if buffer[..read].iter().any(|byte| *byte != 0) {
+            return Ok(false);
+        }
+    }
 }
 
 /// Syncs every file and directory under `at`, `at` itself last.
