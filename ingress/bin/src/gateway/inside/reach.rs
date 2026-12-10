@@ -399,10 +399,30 @@ impl Reach {
     }
 
     pub async fn listen(&self, at: Place) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
-        let (send, said) = mpsc::channel(1);
-        let request = wire::ListenRequest {
+        self.listening(wire::ListenRequest {
             at: Some(place(at)),
-        };
+            r#for: None,
+        })
+        .await
+    }
+
+    pub async fn listen_for(
+        &self,
+        path: String,
+        user: String,
+    ) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
+        self.listening(wire::ListenRequest {
+            at: Some(place(Place::Socket(path))),
+            r#for: Some(user),
+        })
+        .await
+    }
+
+    async fn listening(
+        &self,
+        request: wire::ListenRequest,
+    ) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
+        let (send, said) = mpsc::channel(1);
         let _ = send.send(Bytes::from(request.encode_to_vec())).await;
         let mut answers =
             self.call(Method::Listen, said)

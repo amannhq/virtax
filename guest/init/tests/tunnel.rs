@@ -213,6 +213,7 @@ async fn a_listen_on_a_port_says_each_connection_and_accept_carries_it_both_ways
     let mut said = InitClient::new(channel.clone())
         .listen(ListenRequest {
             at: Some(to_port(port)),
+            ..Default::default()
         })
         .await
         .expect("the listen works")
@@ -257,6 +258,7 @@ async fn a_listen_on_a_socket_takes_connections_and_removes_the_socket_when_it_e
     let mut said = InitClient::new(channel.clone())
         .listen(ListenRequest {
             at: Some(to_socket(&path)),
+            ..Default::default()
         })
         .await
         .expect("the listen works")
@@ -296,6 +298,7 @@ async fn a_listen_where_something_listens_is_in_use() {
     let refused = InitClient::new(channel)
         .listen(ListenRequest {
             at: Some(to_port(port)),
+            ..Default::default()
         })
         .await
         .expect_err("the port is taken");
@@ -303,5 +306,220 @@ async fn a_listen_where_something_listens_is_in_use() {
     let detail: InUse = virtax_program::failure_detail(&refused, "virtax.init.InUse")
         .expect("the failure names InUse");
     assert_eq!(detail, InUse {});
+    drop(running);
+}
+
+fn listen_for(path: &std::path::Path, user: &str) -> ListenRequest {
+    ListenRequest {
+        at: Some(to_socket(path)),
+        r#for: Some(user.to_owned()),
+    }
+}
+
+fn in_use(status: &tonic::Status) {
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+    let detail: InUse = virtax_program::failure_detail(status, "virtax.init.InUse")
+        .expect("the failure names InUse");
+    assert_eq!(detail, InUse {});
+}
+
+async fn gone(path: &std::path::Path) -> bool {
+    for _ in 0..100 {
+        if std::fs::symlink_metadata(path).is_err() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+fn me() -> (u32, u32) {
+    let this = std::fs::metadata("/proc/self").expect("this process");
+    (
+        std::os::unix::fs::MetadataExt::uid(&this),
+        std::os::unix::fs::MetadataExt::gid(&this),
+    )
+}
+
+#[tokio::test]
+async fn a_socket_for_a_user_is_in_a_directory_made_for_it_that_is_theirs_alone_and_goes_with_it() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let tmp = tempfile::tempdir().expect("a directory like /tmp");
+    let own = tmp.path().join("ssh-a1b2c3");
+    let path = own.join("agent.sock");
+    let (uid, gid) = me();
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let mut said = InitClient::new(channel.clone())
+        .listen(listen_for(&path, &uid.to_string()))
+        .await
+        .expect("the listen works")
+        .into_inner();
+    let directory = std::fs::symlink_metadata(&own).expect("the directory is made");
+    assert!(directory.is_dir());
+    assert_eq!(directory.permissions().mode() & 0o7777, 0o700);
+    assert_eq!((directory.uid(), directory.gid()), (uid, gid));
+    let socket = std::fs::symlink_metadata(&path).expect("the socket is made");
+    assert_eq!(socket.permissions().mode() & 0o7777, 0o600);
+    assert_eq!((socket.uid(), socket.gid()), (uid, gid));
+    let client = tokio::net::UnixStream::connect(&path)
+        .await
+        .expect("the user reaches the socket");
+    let client = tokio::spawn(answer(client));
+    let arrived = said
+        .message()
+        .await
+        .expect("the listen says connections")
+        .expect("a connection");
+    let came = accept(channel.clone(), arrived.connection, &[b"hi"])
+        .await
+        .expect("the accept works");
+    assert_eq!(came, b"from inside");
+    assert_eq!(client.await.expect("the client ends"), b"hi");
+    let again = InitClient::new(channel.clone())
+        .listen(listen_for(&path, &uid.to_string()))
+        .await
+        .expect_err("the directory is there already");
+    in_use(&again);
+    drop(said);
+    assert!(gone(&path).await, "the socket is gone once the listen ends");
+    assert!(gone(&own).await, "its directory is gone too");
+    drop(running);
+}
+
+#[tokio::test]
+async fn a_socket_for_a_user_where_anything_is_already_is_refused_and_that_thing_is_left_as_it_is()
+{
+    let tmp = tempfile::tempdir().expect("a directory like /tmp");
+    let made_first = tmp.path().join("ssh-made-first");
+    std::fs::create_dir(&made_first).expect("someone makes the directory first");
+    let pointing = tmp.path().join("ssh-pointing");
+    let elsewhere = tempfile::tempdir().expect("a directory elsewhere");
+    std::os::unix::fs::symlink(elsewhere.path(), &pointing).expect("someone points it elsewhere");
+    let (uid, _) = me();
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    for taken in [&made_first, &pointing] {
+        let refused = InitClient::new(channel.clone())
+            .listen(listen_for(&taken.join("agent.sock"), &uid.to_string()))
+            .await
+            .expect_err("something is there already");
+        in_use(&refused);
+    }
+    assert!(made_first.is_dir());
+    assert_eq!(std::fs::read_dir(&made_first).expect("readable").count(), 0);
+    assert!(std::fs::symlink_metadata(&pointing).is_ok_and(|it| it.file_type().is_symlink()));
+    assert_eq!(
+        std::fs::read_dir(elsewhere.path())
+            .expect("readable")
+            .count(),
+        0
+    );
+    drop(running);
+}
+
+#[tokio::test]
+async fn a_socket_for_a_user_the_machine_does_not_have_is_no_such_user() {
+    let tmp = tempfile::tempdir().expect("a directory like /tmp");
+    let own = tmp.path().join("ssh-nobody-has");
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let refused = InitClient::new(channel)
+        .listen(listen_for(&own.join("agent.sock"), "no-such-user-here"))
+        .await
+        .expect_err("no such user");
+    assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+    assert!(
+        virtax_program::failure_detail::<virtax_init_proto::init::NoSuchUser>(
+            &refused,
+            "virtax.init.NoSuchUser"
+        )
+        .is_some(),
+        "{refused:?}"
+    );
+    assert!(std::fs::symlink_metadata(&own).is_err(), "nothing is made");
+    drop(running);
+}
+
+/// The user the session runs as and a second user of the same machine.
+const SESSION: (u32, u32, &str) = (65534, 65534, "nobody");
+const OTHER: (u32, u32) = (1, 1);
+
+fn as_user((uid, gid): (u32, u32), program: &str, args: &[&std::ffi::OsStr]) -> bool {
+    std::os::unix::process::CommandExt::gid(
+        std::os::unix::process::CommandExt::uid(&mut std::process::Command::new(program), uid),
+        gid,
+    )
+    .args(args)
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .status()
+    .is_ok_and(|status| status.success())
+}
+
+fn reaches(user: (u32, u32), path: &std::path::Path) -> bool {
+    as_user(
+        user,
+        "python3",
+        &[
+            "-c".as_ref(),
+            "import socket, sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])".as_ref(),
+            path.as_os_str(),
+        ],
+    )
+}
+
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_another_user_can_neither_make_a_users_socket_first_nor_reach_it() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    assert_eq!(me().0, 0, "the test acts as two users, so it runs as root");
+    let (uid, gid, name) = SESSION;
+    let tmp = tempfile::tempdir().expect("a directory like /tmp");
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o1777))
+        .expect("anyone may make things in it, as in /tmp");
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+
+    let taken = tmp.path().join("ssh-taken");
+    assert!(
+        as_user(OTHER, "mkdir", &[taken.as_os_str()]),
+        "the other user makes it first"
+    );
+    let refused = InitClient::new(channel.clone())
+        .listen(listen_for(&taken.join("agent.sock"), name))
+        .await
+        .expect_err("a directory made first is never used");
+    in_use(&refused);
+    let left = std::fs::symlink_metadata(&taken).expect("left as it was");
+    assert_eq!((left.uid(), left.gid()), OTHER);
+    assert_eq!(std::fs::read_dir(&taken).expect("readable").count(), 0);
+
+    let own = tmp.path().join("ssh-own");
+    let path = own.join("agent.sock");
+    let mut said = InitClient::new(channel.clone())
+        .listen(listen_for(&path, name))
+        .await
+        .expect("the listen works")
+        .into_inner();
+    let made = std::fs::symlink_metadata(&own).expect("the directory is made");
+    assert_eq!((made.uid(), made.gid()), (uid, gid));
+    assert_eq!(made.permissions().mode() & 0o7777, 0o700);
+    assert!(
+        !reaches(OTHER, &path),
+        "the other user cannot reach the socket"
+    );
+    assert!(
+        !as_user(OTHER, "touch", &[own.join("planted").as_os_str()]),
+        "nor put anything beside it"
+    );
+    assert!(reaches((uid, gid), &path), "the session's user reaches it");
+    let arrived = tokio::time::timeout(std::time::Duration::from_secs(10), said.message())
+        .await
+        .expect("the connection is said in time")
+        .expect("the listen says connections");
+    assert!(arrived.is_some());
+    drop(said);
+    assert!(gone(&own).await, "the directory goes when the listen ends");
     drop(running);
 }

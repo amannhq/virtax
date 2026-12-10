@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use russh::server::{Handle, Msg};
@@ -9,7 +8,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::forward;
-use super::inside::{Exec, ExecFailed, Exited, JoinFailed, Place, Signal, Size, Typed, Written};
+use super::inside::{Exec, ExecFailed, Exited, JoinFailed, Signal, Size, Typed, Written};
 use super::scp::{self, Scp};
 use super::server::Signed;
 use super::sftp;
@@ -21,24 +20,24 @@ const ERRORS: u32 = 1;
 const TYPED_WAITING: usize = 64;
 const SFTP_PIPE: usize = 256 * 1024;
 
-static AGENT_SOCKETS: AtomicU64 = AtomicU64::new(0);
-static NAMES: AtomicU64 = AtomicU64::new(0);
-
 /// How soon a join that found nobody inside to answer is tried again.
 const AGAIN: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// `bytes` random bytes from the system, in hex; none when it gives none.
+fn random_hex(bytes: usize) -> Option<String> {
+    let mut random = vec![0u8; bytes];
+    getrandom::fill(&mut random).ok()?;
+    Some(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// What the gateway says when the system gives it no random bytes.
+const NO_RANDOM_BYTES: &str = "this gateway cannot get random bytes from the system";
+
 /// A name of the gateway's own for a command a person starts, by which it is
-/// joined again where the machine lands.
-fn named() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    format!(
-        "gw-{:x}-{:x}-{}",
-        now,
-        std::process::id(),
-        NAMES.fetch_add(1, Ordering::Relaxed)
-    )
+/// joined again where the machine lands; made from the system's random
+/// bytes, so that no one can guess it.
+fn named() -> Option<String> {
+    random_hex(16).map(|hex| format!("gw-{hex}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,13 +199,12 @@ async fn end(writing: &ChannelWriteHalf<Msg>, status: Option<u32>) {
     let _ = writing.close().await;
 }
 
-fn agent_socket() -> String {
-    let made = AGENT_SOCKETS.fetch_add(1, Ordering::Relaxed);
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("/tmp/virtax-agent-{at:x}-{made}.sock")
+/// Where a session's agent is forwarded to inside the machine: a socket in a
+/// directory init makes for the session's user alone, at a path made from the
+/// system's random bytes, so that nobody inside the machine can guess it or
+/// make it first; none when the system gives no random bytes.
+fn agent_socket() -> Option<String> {
+    random_hex(16).map(|hex| format!("/tmp/ssh-{hex}/agent.sock"))
 }
 
 /// What runs for a shell or a command a person starts over SSH.
@@ -227,6 +225,7 @@ fn person(
     user: String,
     env: BTreeMap<String, String>,
     terminal: Option<Size>,
+    name: String,
 ) -> Exec {
     Exec {
         command,
@@ -236,7 +235,7 @@ fn person(
         terminal,
         timeout: None,
         keep: true,
-        name: Some(named()),
+        name: Some(name),
     }
 }
 
@@ -254,31 +253,43 @@ async fn exec(
         env.insert("TERM".to_owned(), terminal.name.clone());
     }
     if asking.agent == Agent::Forwarded {
-        let path = agent_socket();
-        match signed.init.listen(Place::Socket(path.clone())).await {
-            Ok(arrivals) => {
-                tokio::spawn(forward::agent(
-                    signed.init.clone(),
-                    arrivals,
-                    handle.clone(),
-                    ends.clone(),
-                ));
-                env.insert("SSH_AUTH_SOCK".to_owned(), path);
-            }
-            Err(error) => tracing::info!(%error, "the agent is not forwarded"),
+        match agent_socket() {
+            None => tracing::warn!("the agent is not forwarded: {NO_RANDOM_BYTES}"),
+            Some(path) => match signed
+                .init
+                .listen_for(path.clone(), signed.user.clone())
+                .await
+            {
+                Ok(arrivals) => {
+                    tokio::spawn(forward::agent(
+                        signed.init.clone(),
+                        arrivals,
+                        handle.clone(),
+                        ends.clone(),
+                    ));
+                    env.insert("SSH_AUTH_SOCK".to_owned(), path);
+                }
+                Err(error) => tracing::info!(%error, "the agent is not forwarded"),
+            },
         }
     }
+    let (reading, writing) = channel.split();
+    let Some(name) = named() else {
+        let said = format!("{NO_RANDOM_BYTES}\r\n");
+        let _ = writing.extended_data_bytes(ERRORS, Bytes::from(said)).await;
+        end(&writing, Some(FAILED)).await;
+        return;
+    };
     let exec = person(
         command,
         signed.user.clone(),
         env,
         asking.terminal.map(|terminal| terminal.size),
+        name.clone(),
     );
-    let name = exec.name.clone().unwrap_or_else(named);
     let (typing, typed) = mpsc::channel(TYPED_WAITING);
     let (first, inside) = mpsc::channel(TYPED_WAITING);
     let (target, aimed) = tokio::sync::watch::channel(first);
-    let (reading, writing) = channel.split();
     let mut written = match signed.init.exec(exec, inside).await {
         Ok(written) => written,
         Err(error) => {
@@ -454,11 +465,40 @@ fn sig(name: &str) -> Sig {
 mod keeping {
     use super::*;
 
+    fn random_hex_of(text: &str, length: usize) -> bool {
+        text.len() == length && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
+    #[test]
+    fn a_kept_command_and_an_agent_socket_are_named_from_random_bytes_nobody_can_guess() {
+        let names = [named(), named()].map(|name| name.expect("random bytes"));
+        assert_ne!(names[0], names[1]);
+        for name in &names {
+            let random = name.strip_prefix("gw-").unwrap_or_default();
+            assert!(random_hex_of(random, 32), "{name}");
+        }
+        let sockets = [agent_socket(), agent_socket()].map(|path| path.expect("random bytes"));
+        assert_ne!(sockets[0], sockets[1]);
+        for path in &sockets {
+            let random = path
+                .strip_prefix("/tmp/ssh-")
+                .and_then(|rest| rest.strip_suffix("/agent.sock"))
+                .unwrap_or_default();
+            assert!(random_hex_of(random, 32), "{path}");
+        }
+    }
+
     #[test]
     fn a_shell_and_a_command_a_person_starts_are_both_kept() {
         for asked in [Asked::Shell, Asked::Command("make && ./run".to_owned())] {
             let command = started(&asked).expect("a shell or a command runs");
-            let exec = person(command, "root".to_owned(), BTreeMap::new(), None);
+            let exec = person(
+                command,
+                "root".to_owned(),
+                BTreeMap::new(),
+                None,
+                "gw-test".to_owned(),
+            );
             assert!(exec.keep);
         }
         assert_eq!(

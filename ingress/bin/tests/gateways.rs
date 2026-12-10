@@ -227,6 +227,8 @@ struct Heard {
     forwarded: mpsc::Receiver<russh::Channel<client::Msg>>,
     /// The window the gateway granted each channel the client opened.
     granted: mpsc::UnboundedReceiver<u32>,
+    /// Each agent connection the gateway opened to the client.
+    agents: mpsc::UnboundedReceiver<()>,
 }
 
 struct Client {
@@ -234,6 +236,7 @@ struct Client {
     disconnected: Option<oneshot::Sender<String>>,
     forwarded: mpsc::Sender<russh::Channel<client::Msg>>,
     granted: mpsc::UnboundedSender<u32>,
+    agents: mpsc::UnboundedSender<()>,
 }
 
 impl Client {
@@ -241,17 +244,20 @@ impl Client {
         let (told, disconnected) = oneshot::channel();
         let (forward, forwarded) = mpsc::channel(4);
         let (grant, granted) = mpsc::unbounded_channel();
+        let (agent, agents) = mpsc::unbounded_channel();
         (
             Self {
                 host,
                 disconnected: Some(told),
                 forwarded: forward,
                 granted: grant,
+                agents: agent,
             },
             Heard {
                 disconnected,
                 forwarded,
                 granted,
+                agents,
             },
         )
     }
@@ -295,6 +301,17 @@ impl client::Handler for Client {
         Ok(())
     }
 
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        _channel: russh::Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        let _ = self.agents.send(());
+        Ok(())
+    }
+
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
         channel: russh::Channel<client::Msg>,
@@ -312,7 +329,14 @@ impl client::Handler for Client {
 }
 
 async fn run(handle: &Handle<Client>, command: &str) -> (Vec<u8>, Option<u32>) {
+    run_with(handle, command, false).await
+}
+
+async fn run_with(handle: &Handle<Client>, command: &str, agent: bool) -> (Vec<u8>, Option<u32>) {
     let mut channel = handle.channel_open_session().await.unwrap();
+    if agent {
+        channel.agent_forward(true).await.unwrap();
+    }
     channel.exec(true, command).await.unwrap();
     let mut output = Vec::new();
     let mut status = None;
@@ -529,5 +553,55 @@ async fn ends_the_connection_when_the_machine_stops() {
         .unwrap();
     assert_eq!(told, "the machine m1 is stopped");
     drop(handle);
+    gateways.stop().await;
+}
+
+#[tokio::test]
+async fn forwards_the_agent_to_a_socket_only_the_session_user_reaches_at_a_path_nobody_can_guess() {
+    let gateways = Gateways::start().await;
+    let (handle, mut heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .expect("the known key signs in");
+    let script = concat!(
+        "echo \"$SSH_AUTH_SOCK\"; ",
+        "stat -c %a \"$(dirname \"$SSH_AUTH_SOCK\")\"; ",
+        "python3 -c 'import socket, os; socket.socket(socket.AF_UNIX).connect(os.environ[\"SSH_AUTH_SOCK\"])'"
+    );
+    let (output, status) = run_with(&handle, script, true).await;
+    let output = String::from_utf8(output).unwrap();
+    assert_eq!(status, Some(0), "{output}");
+    let mut lines = output.lines();
+    let path = lines.next().unwrap_or_default().to_owned();
+    let random = path
+        .strip_prefix("/tmp/ssh-")
+        .and_then(|rest| rest.strip_suffix("/agent.sock"))
+        .unwrap_or_default();
+    assert!(
+        random.len() == 32 && random.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "the socket's directory is named from random bytes: {path}"
+    );
+    assert_eq!(
+        lines.next(),
+        Some("700"),
+        "its directory is the user's alone"
+    );
+    tokio::time::timeout(Duration::from_secs(10), heard.agents.recv())
+        .await
+        .expect("a connection to the socket reaches the client's agent in time")
+        .expect("the gateway opens an agent channel");
+    let directory = std::path::Path::new(&path)
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    let mut left = true;
+    for _ in 0..100 {
+        left = std::fs::symlink_metadata(&directory).is_ok();
+        if !left {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!left, "the socket and its directory go with the session");
     gateways.stop().await;
 }

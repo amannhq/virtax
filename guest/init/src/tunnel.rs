@@ -352,7 +352,7 @@ fn in_use() -> Status {
 
 fn unbindable(error: &io::Error) -> Status {
     match Errno::from_raw(error.raw_os_error().unwrap_or(0)) {
-        Errno::EADDRINUSE => in_use(),
+        Errno::EADDRINUSE | Errno::EEXIST => in_use(),
         Errno::ENAMETOOLONG => too_long(),
         Errno::EADDRNOTAVAIL => {
             Status::invalid_argument(format!("the machine has no such address: {error}"))
@@ -369,6 +369,8 @@ enum Listener {
     Unix {
         listener: UnixListener,
         socket: Socket,
+        /// The directory made for the socket, in the directory that holds it.
+        made: Option<Socket>,
     },
 }
 
@@ -389,12 +391,19 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        if let Self::Unix { socket, .. } = self {
+        if let Self::Unix { socket, made, .. } = self {
             let _ = nix::unistd::unlinkat(
                 &socket.directory,
                 socket.name.as_slice(),
                 nix::unistd::UnlinkatFlags::NoRemoveDir,
             );
+            if let Some(made) = made {
+                let _ = nix::unistd::unlinkat(
+                    &made.directory,
+                    made.name.as_slice(),
+                    nix::unistd::UnlinkatFlags::RemoveDir,
+                );
+            }
         }
     }
 }
@@ -419,9 +428,86 @@ async fn bind(
             .map_err(|error| Status::internal(error.to_string()))?
             .map_err(|error| unbindable(&error))?
             .ok_or_else(|| Status::invalid_argument("a socket needs a name"))?;
-            Ok(Listener::Unix { listener, socket })
+            Ok(Listener::Unix {
+                listener,
+                socket,
+                made: None,
+            })
         }
     }
+}
+
+/// A socket at `path` that is `owner`'s alone: the directory that holds it is
+/// made anew, is the owner's and lets nobody else in, and is refused when
+/// anything is at its path already; the socket in it is the owner's too.
+async fn bind_alone(
+    world: Option<i32>,
+    owner: (u32, u32),
+    path: Vec<u8>,
+) -> Result<Listener, Status> {
+    let Some((directory, name)) = path
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .map(|at| (path[..at].to_vec(), path[at + 1..].to_vec()))
+        .filter(|(directory, name)| !directory.is_empty() && !name.is_empty())
+    else {
+        return Err(Status::invalid_argument(
+            "a socket for a user is named inside a directory made for it",
+        ));
+    };
+    tokio::task::spawn_blocking(move || {
+        let made =
+            locate(world, &directory)?.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+        let own = made_alone(&made, owner)?;
+        let socket = Socket {
+            directory: own,
+            name,
+        };
+        match socket.bind(Some(owner)) {
+            Ok(listener) => Ok(Listener::Unix {
+                listener,
+                socket,
+                made: Some(made),
+            }),
+            Err(error) => {
+                let _ = nix::unistd::unlinkat(
+                    &made.directory,
+                    made.name.as_slice(),
+                    nix::unistd::UnlinkatFlags::RemoveDir,
+                );
+                Err(error)
+            }
+        }
+    })
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?
+    .map_err(|error| unbindable(&error))
+}
+
+/// Makes the directory `made` names, failing when anything is there already,
+/// and gives it to `owner` alone (0700); an open handle to it.
+fn made_alone(made: &Socket, (uid, gid): (u32, u32)) -> io::Result<OwnedFd> {
+    let name = made.name.as_slice();
+    nix::sys::stat::mkdirat(&made.directory, name, Mode::S_IRWXU)?;
+    let given = nix::fcntl::openat(
+        &made.directory,
+        name,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .and_then(|directory| {
+        nix::unistd::fchown(
+            &directory,
+            Some(nix::unistd::Uid::from_raw(uid)),
+            Some(nix::unistd::Gid::from_raw(gid)),
+        )?;
+        nix::sys::stat::fchmod(&directory, Mode::S_IRWXU)?;
+        Ok(directory)
+    });
+    given.map_err(|errno| {
+        let _ = nix::unistd::unlinkat(&made.directory, name, nix::unistd::UnlinkatFlags::RemoveDir);
+        io::Error::from(errno)
+    })
 }
 
 pub async fn listen(
@@ -429,7 +515,17 @@ pub async fn listen(
     request: ListenRequest,
 ) -> Result<BoxStream<ListenAnswer>, Status> {
     let spot = Spot::parse(request.at)?;
-    let listener = bind(machine.pid(), machine.owner(), spot).await?;
+    let listener = match (request.r#for, spot) {
+        (None, spot) => bind(machine.pid(), machine.owner(), spot).await?,
+        (Some(user), Spot::Socket(path)) => {
+            let user = crate::users::find(Path::new("/"), Some(&user))
+                .map_err(crate::exec::no_such_user)?;
+            bind_alone(machine.pid(), (user.identity.uid, user.identity.gid), path).await?
+        }
+        (Some(_), Spot::Port(_)) => {
+            return Err(Status::invalid_argument("only a socket is for a user"));
+        }
+    };
     let waiting = machine.waiting();
     let (send, receive) = mpsc::channel(16);
     tokio::spawn(async move {

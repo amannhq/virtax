@@ -278,6 +278,19 @@ impl Init {
         }
     }
 
+    /// Listens on a socket at `path` that is `user`'s alone: init makes its
+    /// directory anew for the call, and refuses when anything is there.
+    pub async fn listen_for(
+        &self,
+        path: String,
+        user: String,
+    ) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
+        match self {
+            Self::Fake(fake, _) => fake.listen_for(path).await,
+            Self::Reach(reach) => reach.listen_for(path, user).await,
+        }
+    }
+
     pub async fn accept(&self, connection: ConnectionId) -> Result<Connection, AcceptFailed> {
         match self {
             Self::Fake(fake, _) => fake.accept(connection).await,

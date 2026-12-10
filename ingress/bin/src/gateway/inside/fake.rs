@@ -365,6 +365,39 @@ impl Fake {
         Ok(out)
     }
 
+    /// As init does for a socket that is a user's alone: its directory is
+    /// made anew (0700), refused when anything is there, and goes with it.
+    pub async fn listen_for(
+        self: &std::sync::Arc<Self>,
+        path: String,
+    ) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
+        let directory = std::path::Path::new(&path)
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .ok_or_else(|| {
+                ListenFailed::Unreachable(Unreachable("a socket needs a directory".to_owned()))
+            })?;
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&directory)
+            .map_err(|error| match error.kind() {
+                ErrorKind::AlreadyExists => ListenFailed::InUse,
+                _ => ListenFailed::Unreachable(Unreachable(error.to_string())),
+            })?;
+        let listener = UnixListener::bind(&path).map_err(|error| {
+            let _ = std::fs::remove_dir(&directory);
+            ListenFailed::Unreachable(Unreachable(error.to_string()))
+        })?;
+        let (arrived, out) = mpsc::channel(16);
+        let fake = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            fake.listen_unix(listener, path, arrived).await;
+            if let Err(error) = tokio::fs::remove_dir(&directory).await {
+                tracing::debug!(%error, "the socket's directory was not removed");
+            }
+        });
+        Ok(out)
+    }
+
     async fn listen_tcp(
         self: std::sync::Arc<Self>,
         listener: TcpListener,
