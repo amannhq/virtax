@@ -10,7 +10,7 @@ use virtax_control_api::disk::{
 };
 use virtax_machine::proto::{Disk, NoSuchDisk};
 
-use crate::api::{Api, Kind, new_id, now};
+use crate::api::{Agrees, Api, Kind, new_id, now};
 use crate::failure;
 use crate::things::matches;
 
@@ -98,20 +98,7 @@ impl Service for Api {
     }
 
     async fn copy(&self, request: Request<CopyRequest>) -> Result<Response<Disk>, Status> {
-        let request = request.into_inner();
-        if let Some(refusal) = virtax_cluster::apply::copy_refused(&self.state(), &request.disk) {
-            return Err(failure::of_refusal(refusal));
-        }
-        self.propose(Change::CopyDisk(CopyDisk {
-            id: new_id(Kind::Disk)?,
-            made: Some(now()),
-            disk: request.disk,
-            described: request.described,
-            live: new_id(Kind::Layer)?,
-            source_live: new_id(Kind::Layer)?,
-        }))
-        .await
-        .map(Response::new)
+        copied(self, request.into_inner()).await.map(Response::new)
     }
 
     async fn grow(&self, request: Request<GrowRequest>) -> Result<Response<Disk>, Status> {
@@ -198,4 +185,27 @@ impl Service for Api {
                 })
             })
     }
+}
+
+/// A copy as the cluster decides it. Under the fourth rules applying the copy
+/// refuses a disk not let go or not made whole, so this node's copy of the
+/// state, which may be behind, is not asked; before them it is the only one
+/// that refuses.
+pub(crate) async fn copied(agrees: &impl Agrees, request: CopyRequest) -> Result<Disk, Status> {
+    let state = agrees.state();
+    if !virtax_cluster::rules::fourth(&state)
+        && let Some(refusal) = virtax_cluster::apply::copy_refused(&state, &request.disk)
+    {
+        return Err(failure::of_refusal(refusal));
+    }
+    agrees
+        .propose(Change::CopyDisk(CopyDisk {
+            id: new_id(Kind::Disk)?,
+            made: Some(now()),
+            disk: request.disk,
+            described: request.described,
+            live: new_id(Kind::Layer)?,
+            source_live: new_id(Kind::Layer)?,
+        }))
+        .await
 }
