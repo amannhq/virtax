@@ -17,10 +17,10 @@ use virtax_control_api::machine::{
     ResizeRequest, ResumeRequest, StartRequest, StopRequest, UnplugRequest, UpdateRequest,
     WakeRequest, console_request,
 };
-use virtax_machine::proto::{Device, NoSuchMachine, Point, device, start};
+use virtax_machine::proto::{Device, NoSuchMachine, Point, Start, device, start};
 
 use crate::api::{Agrees, Api, Kind, new_id, now};
-use crate::failure;
+use crate::failure::{self, given, not_given};
 use crate::things::matches;
 
 pub fn no_such_machine(machine: &str) -> Status {
@@ -52,7 +52,11 @@ fn addresses(block: &str) -> Result<(Ipv4Addr, u32), Status> {
 }
 
 impl Api {
-    fn new_devices(&self, _state: &State, devices: Vec<Device>) -> Result<Vec<NewDevice>, Status> {
+    fn new_devices(
+        &self,
+        _state: &State,
+        devices: Vec<device::Kind>,
+    ) -> Result<Vec<NewDevice>, Status> {
         let common = self.cluster.common();
         let block = common.addresses.as_str().to_owned();
         addresses(&block)?;
@@ -67,9 +71,9 @@ impl Api {
         devices
             .into_iter()
             .map(|device| {
-                let kind = match device.kind {
-                    Some(device::Kind::Block(block)) => new_device::Kind::Block(block),
-                    Some(device::Kind::Net(net)) => new_device::Kind::Net(NewNet {
+                let kind = match device {
+                    device::Kind::Block(block) => new_device::Kind::Block(block),
+                    device::Kind::Net(net) => new_device::Kind::Net(NewNet {
                         name: net.name,
                         network: net.network,
                         address: net.address.unwrap_or_default(),
@@ -78,7 +82,6 @@ impl Api {
                         pick_from: block.clone(),
                         kept: kept.clone(),
                     }),
-                    None => return Err(Status::invalid_argument("a device is a block or a net")),
                 };
                 Ok(NewDevice { kind: Some(kind) })
             })
@@ -340,10 +343,54 @@ fn as_back_answers(refused: Status) -> Status {
 
 type Typed = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 
+/// What a create starts from, each part it needs given: a size of no
+/// processors or no memory, an environment value that is neither a value nor
+/// a secret, and a secret file without its secret are refused as not given.
+fn start_given(start: Option<&Start>) -> Result<(), Status> {
+    let from = given(given(start, "start")?.from.as_ref(), "from")?;
+    let (size, inside) = match from {
+        start::From::Oci(oci) => (Some(oci.size.as_ref()), oci.inside.as_ref()),
+        start::From::Efi(efi) => (Some(efi.size.as_ref()), None),
+        start::From::Point(_) => (None, None),
+    };
+    if let Some(size) = size {
+        let size = given(size, "size")?;
+        if size.cpus == 0 {
+            return Err(not_given("cpus"));
+        }
+        if size.memory == 0 {
+            return Err(not_given("memory"));
+        }
+    }
+    if let Some(environment) = inside.and_then(|inside| inside.environment.as_ref()) {
+        if environment
+            .env
+            .values()
+            .any(|value| value.env_value.is_none())
+        {
+            return Err(not_given("env"));
+        }
+        if environment.files.iter().any(|file| file.secret.is_none()) {
+            return Err(not_given("secret"));
+        }
+    }
+    Ok(())
+}
+
+/// Each device's kind, refused as not given where a device names none.
+fn kinds(devices: &[Device]) -> Result<Vec<device::Kind>, Status> {
+    devices
+        .iter()
+        .map(|device| given(device.kind.clone(), "kind"))
+        .collect()
+}
+
 #[tonic::async_trait]
 impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        start_given(request.start.as_ref())?;
+        let kinds = kinds(&request.devices)?;
         let state = self.state();
         crate::limits::devices(&request.devices)?;
         if let Some(start::From::Oci(oci)) =
@@ -351,7 +398,7 @@ impl Service for Api {
         {
             self.known_services(oci.inside.iter().flat_map(|inside| &inside.services))?;
         }
-        let devices = self.new_devices(&state, request.devices)?;
+        let devices = self.new_devices(&state, kinds)?;
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine)?,
             made: Some(now()),
@@ -566,11 +613,13 @@ impl Service for Api {
 
     async fn plug(&self, request: Request<PlugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        let kinds = kinds(std::slice::from_ref(crate::failure::given(
+            request.device.as_ref(),
+            "device",
+        )?))?;
         crate::limits::devices(&request.device)?;
         let state = self.state();
-        let device = self
-            .new_devices(&state, request.device.into_iter().collect())?
-            .pop();
+        let device = self.new_devices(&state, kinds)?.pop();
         self.propose(Change::PlugDevice(PlugDevice {
             machine: request.machine,
             device,
