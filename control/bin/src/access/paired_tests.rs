@@ -1,9 +1,12 @@
 use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use tonic::Status;
 use virtax_cluster::proto::{ApprovedPairing, WaitingPairing};
 
-use super::{no_such_pairing, taken_once_approved};
+use super::{UNSEEN_AT_ONCE, no_such_pairing, taken_once_approved};
 
 /// Where a pairing stands: not there, waiting, or approved.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -66,7 +69,13 @@ impl Follower {
     }
 
     async fn paired(&self) -> Result<WaitingPairing, Status> {
-        taken_once_approved(|| self.approved(), || self.appears(), || self.take()).await
+        taken_once_approved(
+            &AtomicUsize::new(0),
+            || self.approved(),
+            || self.appears(),
+            || self.take(),
+        )
+        .await
     }
 }
 
@@ -119,6 +128,7 @@ async fn a_pairing_the_cluster_does_not_have_is_answered_as_before_and_nothing_i
 async fn a_pairing_that_has_lasted_its_time_is_answered_as_before() {
     let taken = Cell::new(0);
     let refused = taken_once_approved(
+        &AtomicUsize::new(0),
         || std::future::ready(None),
         || std::future::ready(true),
         || {
@@ -130,4 +140,65 @@ async fn a_pairing_that_has_lasted_its_time_is_answered_as_before() {
     .expect_err("it lasted its time");
     same(&refused, &no_such_pairing());
     assert_eq!(taken.get(), 0);
+}
+
+async fn junk(waiting: Arc<AtomicUsize>) -> Result<WaitingPairing, Status> {
+    taken_once_approved(
+        &waiting,
+        || std::future::ready(Some(false)),
+        std::future::pending::<bool>,
+        || std::future::ready(Err(Status::internal("never asked"))),
+    )
+    .await
+}
+
+async fn settled(waiting: &AtomicUsize, at: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while waiting.load(Ordering::Acquire) != at {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the count settles");
+}
+
+#[tokio::test]
+async fn made_up_pairings_beyond_the_most_waited_for_at_once_are_answered_at_once() {
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let held: Vec<_> = (0..UNSEEN_AT_ONCE)
+        .map(|_| tokio::spawn(junk(Arc::clone(&waiting))))
+        .collect();
+    settled(&waiting, UNSEEN_AT_ONCE).await;
+    let beyond = tokio::time::timeout(Duration::from_secs(1), junk(Arc::clone(&waiting)))
+        .await
+        .expect("answered at once")
+        .expect_err("there is none");
+    same(&beyond, &no_such_pairing());
+    assert_eq!(waiting.load(Ordering::Acquire), UNSEEN_AT_ONCE);
+    for call in &held {
+        call.abort();
+    }
+    for call in held {
+        assert!(call.await.is_err_and(|ended| ended.is_cancelled()));
+    }
+    assert_eq!(
+        waiting.load(Ordering::Acquire),
+        0,
+        "a call given up lets its wait go"
+    );
+}
+
+#[tokio::test]
+async fn a_wait_for_a_pairing_that_never_comes_is_let_go_when_it_ends() {
+    let waiting = AtomicUsize::new(0);
+    let refused = taken_once_approved(
+        &waiting,
+        || std::future::ready(Some(false)),
+        || std::future::ready(false),
+        || std::future::ready(Err(Status::internal("never asked"))),
+    )
+    .await
+    .expect_err("there is none");
+    same(&refused, &no_such_pairing());
+    assert_eq!(waiting.load(Ordering::Acquire), 0);
 }
