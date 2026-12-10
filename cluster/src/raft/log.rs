@@ -53,6 +53,11 @@ impl Opened {
     }
 
     fn open_with(at: &Path, journal: u64) -> io::Result<Self> {
+        super::made::whole(at, |making| Self::found(making, journal).map(drop))?;
+        Self::found(at, journal)
+    }
+
+    fn found(at: &Path, journal: u64) -> io::Result<Self> {
         let database = Database::builder(at)
             .cache_size(CACHE)
             .max_journaling_size(journal)
