@@ -14,13 +14,18 @@ use crate::failure;
 pub struct Lagging {
     pub seen: Mutex<proto::State>,
     pub leader: Mutex<proto::State>,
+    /// What others get agreed just before each change proposed here.
+    pub crossing: Mutex<Crossing>,
 }
+
+pub type Crossing = Box<dyn FnMut(&mut proto::State) + Send>;
 
 impl Lagging {
     pub fn new(seen: proto::State, leader: proto::State) -> Self {
         Self {
             seen: Mutex::new(seen),
             leader: Mutex::new(leader),
+            crossing: Mutex::new(Box::new(|_| {})),
         }
     }
 
@@ -40,6 +45,7 @@ impl Agrees for Lagging {
         change: change::Change,
     ) -> impl Future<Output = Result<A, Status>> + Send {
         let mut leader = self.leader.lock().expect("leader");
+        (self.crossing.lock().expect("crossing"))(&mut leader);
         let outcome = apply(
             &mut leader,
             proto::Change {
@@ -53,6 +59,9 @@ impl Agrees for Lagging {
                 .map_err(|error| Status::internal(error.to_string())),
             Outcome::Refused(refusal) => Err(failure::of_refusal(refusal)),
         };
-        std::future::ready(answer)
+        async move {
+            tokio::task::yield_now().await;
+            answer
+        }
     }
 }
