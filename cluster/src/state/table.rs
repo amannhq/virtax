@@ -39,7 +39,9 @@ pub trait Kind: Sized + 'static {
     fn list(state: &mut proto::State) -> &mut Vec<Self::Row>;
 }
 
-/// One index a kind declares: the values a row is found under.
+/// One index a kind declares: the values a row is found under. Derived and
+/// never kept: see "How to add an index" in [`crate::state`], and declare one
+/// with [`index!`](crate::index).
 pub trait Index<K: Kind>: 'static {
     const NAME: &'static str;
     /// Whether at most one row may hold a value; a clash is found with
@@ -47,7 +49,10 @@ pub trait Index<K: Kind>: 'static {
     const UNIQUE: bool;
     type Value: Ord + Clone + Debug + Send + Sync + 'static;
 
-    fn values(row: &K::Row) -> Vec<Self::Value>;
+    /// The values `row` is found under: none (the row is not in this index),
+    /// one, or several. Anything that iterates, so that a put builds nothing
+    /// for it: an `Option` for one or none, an iterator for several.
+    fn values(row: &K::Row) -> impl IntoIterator<Item = Self::Value>;
 }
 
 /// The indexes a kind declares, kept with its rows in the same put and
@@ -143,9 +148,8 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
             return Ok(());
         }
         match I::values(row)
-            .iter()
-            .flat_map(|value| self.holding(value))
-            .find(|held| *held != key)
+            .into_iter()
+            .find_map(|value| self.holding(&value).find(|held| *held != key).cloned())
         {
             Some(holder) => Err(Clash {
                 index: I::NAME,
@@ -153,6 +157,29 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
             }),
             None => Ok(()),
         }
+    }
+
+    /// How many rows hold `value`: kept with the keys, not counted.
+    pub fn count(&self, value: &I::Value) -> u64 {
+        self.by.get(value).map_or(0, |keys| keys.size() as u64)
+    }
+
+    /// The keys after `cursor` (a value and a key) in value-then-key order.
+    fn after<'a>(
+        &'a self,
+        value: &'a I::Value,
+        key: &'a K::Key,
+    ) -> impl Iterator<Item = &'a K::Key> + 'a {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        self.by
+            .range((Included(value.clone()), Unbounded))
+            .flat_map(move |(held, keys)| {
+                let from = match held == value {
+                    true => Excluded(key),
+                    false => Unbounded,
+                };
+                keys.range((from, Unbounded))
+            })
     }
 
     /// The keys holding `value`.
@@ -189,73 +216,9 @@ impl<K: Kind, I: Index<K>> Debug for Entries<K, I> {
     }
 }
 
-/// How many rows hold each value of one index: an aggregate kept in the same
-/// put and delete as the rows, never worked out by going through them.
-pub struct Counted<K: Kind, I: Index<K>> {
-    counts: RedBlackTreeMapSync<I::Value, u64>,
-}
-
-impl<K: Kind, I: Index<K>> Counted<K, I> {
-    pub fn put(&mut self, _: &K::Key, row: &K::Row) {
-        for value in I::values(row) {
-            let count = self.counts.get(&value).copied().unwrap_or(0);
-            self.counts.insert_mut(value, count + 1);
-        }
-    }
-
-    pub fn delete(&mut self, _: &K::Key, row: &K::Row) {
-        for value in I::values(row) {
-            match self.counts.get(&value).copied() {
-                Some(1) | None => {
-                    self.counts.remove_mut(&value);
-                }
-                Some(count) => self.counts.insert_mut(value, count - 1),
-            }
-        }
-    }
-
-    /// How many rows hold `value`.
-    pub fn count(&self, value: &I::Value) -> u64 {
-        self.counts.get(value).copied().unwrap_or(0)
-    }
-}
-
-impl<K: Kind, I: Index<K>> Default for Counted<K, I> {
-    fn default() -> Self {
-        Self {
-            counts: RedBlackTreeMapSync::new_sync(),
-        }
-    }
-}
-
-impl<K: Kind, I: Index<K>> Clone for Counted<K, I> {
-    fn clone(&self) -> Self {
-        Self {
-            counts: self.counts.clone(),
-        }
-    }
-}
-
-impl<K: Kind, I: Index<K>> PartialEq for Counted<K, I> {
-    fn eq(&self, other: &Self) -> bool {
-        self.counts == other.counts
-    }
-}
-
-impl<K: Kind, I: Index<K>> Debug for Counted<K, I> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_map().entries(self.counts.iter()).finish()
-    }
-}
-
 /// The indexes of a kind that hold the entries of index `I`.
 pub trait Has<K: Kind, I: Index<K>> {
     fn entries(&self) -> &Entries<K, I>;
-}
-
-/// The indexes of a kind that hold the counts of index `I`.
-pub trait Counts<K: Kind, I: Index<K>> {
-    fn counted(&self) -> &Counted<K, I>;
 }
 
 /// What reads and writes a table had since its counts were last taken, for
@@ -269,12 +232,21 @@ pub struct Tally {
     pub walks: std::sync::atomic::AtomicU64,
 }
 
-/// What a table's reads and writes came to: see [`Tally`].
+/// What a table's reads and writes came to, as test builds and the
+/// `counted` feature count them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cost {
     pub read: u64,
     pub written: u64,
     pub walks: u64,
+}
+
+impl Cost {
+    /// Whether it read and wrote at most `rows` rows and walked a whole kind
+    /// at most `walks` times.
+    pub fn fits(&self, rows: u64, walks: u64) -> bool {
+        self.read + self.written <= rows && self.walks <= walks
+    }
 }
 
 /// A kind's rows by key, in blob order, with the indexes it declares.
@@ -474,13 +446,57 @@ impl<K: Kind> Table<K> {
         found.into_iter().map(|(_, row)| row)
     }
 
-    /// How many rows hold `value` of the counted index `I`.
+    /// How many rows hold `value` of index `I`.
     pub fn count<I: Index<K>>(&self, value: &I::Value) -> u64
     where
-        K::Indexes: Counts<K, I>,
+        K::Indexes: Has<K, I>,
     {
         self.tallied(1, 0, 0);
-        self.indexes.counted().count(value)
+        self.indexes.entries().count(value)
+    }
+
+    /// The rows holding exactly `value` of index `I`, in key order.
+    pub fn on<I: Index<K>>(&self, value: &I::Value) -> impl Iterator<Item = &K::Row>
+    where
+        K::Indexes: Has<K, I>,
+    {
+        self.indexes
+            .entries()
+            .holding(value)
+            .filter_map(|key| self.get(key))
+    }
+
+    /// The rows from `value` of index `I` on, in value-then-key order: a
+    /// prefix of a composite value is `from` its first value `take_while`
+    /// the prefix holds.
+    pub fn from<I: Index<K>>(&self, value: I::Value) -> impl Iterator<Item = &K::Row>
+    where
+        K::Indexes: Has<K, I>,
+    {
+        self.indexes
+            .entries()
+            .keys(value..)
+            .filter_map(|key| self.get(key))
+    }
+
+    /// A page of index `I`: up to `count` rows after `cursor`, the value and
+    /// key of the last row of the page before, in value-then-key order. The
+    /// cursor is a place in that order, not a row: if its row changed value
+    /// or went away since, the page still starts right after where it stood,
+    /// so a row that did not change since the page before is neither skipped
+    /// nor given again; one that changed is given where it now stands, which
+    /// can be before the cursor (then not again) or after it (then again).
+    pub fn after<I: Index<K>>(&self, cursor: (&I::Value, &K::Key), count: usize) -> Vec<&K::Row>
+    where
+        K::Indexes: Has<K, I>,
+    {
+        let (value, key) = cursor;
+        self.indexes
+            .entries()
+            .after(value, key)
+            .filter_map(|key| self.get(key))
+            .take(count)
+            .collect()
     }
 
     /// The row other than `key`'s that already holds a value `row` would
@@ -490,10 +506,15 @@ impl<K: Kind> Table<K> {
         K::Indexes: Has<K, I>,
     {
         I::values(row)
-            .iter()
-            .flat_map(|value| self.indexes.entries().holding(value))
-            .find(|held| *held != key)
-            .and_then(|held| self.get(held))
+            .into_iter()
+            .find_map(|value| {
+                self.indexes
+                    .entries()
+                    .holding(&value)
+                    .find(|held| *held != key)
+                    .cloned()
+            })
+            .and_then(|held| self.get(&held))
     }
 
     /// Every row in blob order: a walk of the whole kind, which a change is

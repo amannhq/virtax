@@ -13,19 +13,60 @@
 //! [`State::put`] and [`State::delete`], and given back at its place in the
 //! agreed state whenever the state is given out whole ([`State::whole`],
 //! [`State::encode`], [`State::into_proto`]).
+//!
+//! # How to add an index
+//!
+//! An index finds a kind's rows by a value worked out from each row. It is
+//! derived: built from the rows whenever a state is taken in, kept in the
+//! same put and delete as the rows, and never written anywhere, so adding,
+//! changing or removing one needs no migration and no raise of the rules,
+//! unless an outcome of applying a change comes to depend on it (then that
+//! change of outcome needs the raise, not the index). Each value a row is
+//! found under costs one entry: the value and the key, and about 60 bytes
+//! of tree around them.
+//!
+//! Declare it with [`index!`](crate::index) next to the kind, list it in the
+//! kind's [`indexes!`](crate::indexes), and ask it through the kind's
+//! [`Table`]:
+//!
+//! ```ignore
+//! // plain: one value a row
+//! index!(ByWorker on Machines: String = |m| Some(m.on.clone()));
+//! // composite, for a paged list in creation order
+//! index!(ByMade on Disks: (u64, String) = |d| Some((made_secs(d), d.id.clone())));
+//! // several values a row: one entry each
+//! index!(ByLabel on Machines: (String, String) = |m| labels(m).map(|(k, v)| (k.clone(), v.clone())));
+//! // partial: a row with no value is not in the index
+//! index!(FreeByVolume on Places: String = |p| free(p).then(|| p.on.clone()));
+//! // unique: a put that would make two rows hold one value is refused
+//! index!(unique ByHostname on Hosts: String = |h| Some(h.hostname.clone()));
+//!
+//! indexes!(MachineIndexes for Machines { ByWorker, ByLabel });
+//! indexes!(HostIndexes for Hosts { ByZone; unique ByHostname });
+//!
+//! let on_w1 = state.table::<Machines>().on::<ByWorker>(&"w1".into());
+//! let page = state.table::<Disks>().after::<ByMade>((&last_made, &last_id), 50);
+//! let free = state.table::<Places>().count::<FreeByVolume>(&"storage-1".into());
+//! ```
+//!
+//! Return an `Option` or an iterator from the closure, never a `Vec`: a put
+//! then builds nothing for the index but its entry. A read that needs two
+//! conditions goes through the narrower index and filters the other. And a
+//! test of a read or a change says what it may touch:
+//! `assert!(state.cost_of(|| list()).fits(20, 0))`, at most 20 rows and no
+//! walk of a whole kind.
 
 use std::ops::{Deref, DerefMut};
 
 use crate::proto;
 
+pub mod declare;
 pub mod kinds;
 pub mod table;
 pub mod touched;
 
 pub use kinds::{Accounts, Held, Tables};
-pub use table::{
-    Clash, Cost, Counted, Entries, Has, Index, Indexes, Kind, NoIndexes, SameKey, Table,
-};
+pub use table::{Clash, Cost, Entries, Has, Index, Indexes, Kind, NoIndexes, SameKey, Table};
 pub use touched::{Rows, Touched, Written};
 
 /// The agreed state with what is worked out from it beside it.
@@ -173,6 +214,16 @@ impl State {
             self.touched.wrote::<K>(key.clone(), before.clone(), None);
         }
         before
+    }
+
+    /// What `call` read and wrote of this state's tables (and of every copy
+    /// that shares them): for the tests that hold a read or a change to what
+    /// it touches, e.g. `assert!(state.cost_of(|| list()).fits(20, 0))`.
+    #[cfg(any(test, feature = "counted"))]
+    pub fn cost_of(&self, call: impl FnOnce()) -> Cost {
+        let _ = self.tables.cost();
+        call();
+        self.tables.cost()
     }
 
     /// What the writes touched since the last take, or since the state was

@@ -4,6 +4,8 @@
 use prost::Message;
 use prost::encoding::{WireType, decode_key, decode_varint, encoded_len_varint, key_len};
 
+#[cfg(any(test, feature = "counted"))]
+use super::table::Cost;
 use super::table::{Kind, NoIndexes, SameKey, Table};
 use super::touched::Touched;
 use crate::proto;
@@ -104,6 +106,17 @@ impl Tables {
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
         fields
+    }
+
+    /// What every table read and wrote since this was last asked.
+    #[cfg(any(test, feature = "counted"))]
+    pub(super) fn cost(&self) -> Cost {
+        let tables = [self.accounts.cost()];
+        tables.into_iter().fold(Cost::default(), |all, one| Cost {
+            read: all.read + one.read,
+            written: all.written + one.written,
+            walks: all.walks + one.walks,
+        })
     }
 
     /// How long the fields held as tables are, written.

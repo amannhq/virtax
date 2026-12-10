@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use prost::Message;
 
-use super::table::{Counted, Counts, Entries, Has, Index, Indexes, Kind, Table};
+use super::table::{Index, Kind, Table};
 use super::{Accounts, Rows, State};
 use crate::proto;
 
@@ -19,60 +19,9 @@ fn issuers<K: Kind<Row = proto::AcmeAccount>>(table: &Table<K>) -> Vec<String> {
     table.in_order().map(|row| row.issuer.clone()).collect()
 }
 
-/// Accounts again, with an index by directory, unique, and its counts: a
-/// kind to prove the indexes on.
+/// Accounts again, with an index by directory: a kind to prove the indexes
+/// on, declared as any kind declares them.
 struct ByDirectoryKind;
-
-struct ByDirectory;
-
-impl Index<ByDirectoryKind> for ByDirectory {
-    const NAME: &'static str = "by directory";
-    const UNIQUE: bool = false;
-    type Value = String;
-
-    fn values(row: &proto::AcmeAccount) -> Vec<String> {
-        match row.directory.is_empty() {
-            true => Vec::new(),
-            false => vec![row.directory.clone()],
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-struct DirectoryIndexes {
-    entries: Entries<ByDirectoryKind, ByDirectory>,
-    counted: Counted<ByDirectoryKind, ByDirectory>,
-}
-
-impl Indexes<ByDirectoryKind> for DirectoryIndexes {
-    type Clash = super::Clash;
-
-    fn clash(&self, key: &String, row: &proto::AcmeAccount) -> Result<(), super::Clash> {
-        self.entries.clash(key, row)
-    }
-
-    fn put(&mut self, key: &String, row: &proto::AcmeAccount) {
-        self.entries.put(key, row);
-        self.counted.put(key, row);
-    }
-
-    fn delete(&mut self, key: &String, row: &proto::AcmeAccount) {
-        self.entries.delete(key, row);
-        self.counted.delete(key, row);
-    }
-}
-
-impl Has<ByDirectoryKind, ByDirectory> for DirectoryIndexes {
-    fn entries(&self) -> &Entries<ByDirectoryKind, ByDirectory> {
-        &self.entries
-    }
-}
-
-impl Counts<ByDirectoryKind, ByDirectory> for DirectoryIndexes {
-    fn counted(&self) -> &Counted<ByDirectoryKind, ByDirectory> {
-        &self.counted
-    }
-}
 
 impl Kind for ByDirectoryKind {
     const FIELD: &'static str = "accounts";
@@ -90,45 +39,13 @@ impl Kind for ByDirectoryKind {
     }
 }
 
+crate::index!(ByDirectory on ByDirectoryKind: String = |row| {
+    (!row.directory.is_empty()).then(|| row.directory.clone())
+});
+crate::indexes!(DirectoryIndexes for ByDirectoryKind { ByDirectory });
+
 /// Accounts again, whose directory is unique.
 struct UniqueKind;
-
-struct UniqueDirectory;
-
-impl Index<UniqueKind> for UniqueDirectory {
-    const NAME: &'static str = "unique directory";
-    const UNIQUE: bool = true;
-    type Value = String;
-
-    fn values(row: &proto::AcmeAccount) -> Vec<String> {
-        vec![row.directory.clone()]
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-struct UniqueIndexes(Entries<UniqueKind, UniqueDirectory>);
-
-impl Indexes<UniqueKind> for UniqueIndexes {
-    type Clash = super::Clash;
-
-    fn clash(&self, key: &String, row: &proto::AcmeAccount) -> Result<(), super::Clash> {
-        self.0.clash(key, row)
-    }
-
-    fn put(&mut self, key: &String, row: &proto::AcmeAccount) {
-        self.0.put(key, row);
-    }
-
-    fn delete(&mut self, key: &String, row: &proto::AcmeAccount) {
-        self.0.delete(key, row);
-    }
-}
-
-impl Has<UniqueKind, UniqueDirectory> for UniqueIndexes {
-    fn entries(&self) -> &Entries<UniqueKind, UniqueDirectory> {
-        &self.0
-    }
-}
 
 impl Kind for UniqueKind {
     const FIELD: &'static str = "accounts";
@@ -146,6 +63,9 @@ impl Kind for UniqueKind {
     }
 }
 
+crate::index!(unique UniqueDirectory on UniqueKind: String = |row| Some(row.directory.clone()));
+crate::indexes!(UniqueIndexes for UniqueKind { ; unique UniqueDirectory });
+
 #[test]
 fn a_put_that_would_break_a_unique_index_is_refused_and_changes_nothing() {
     let mut table = Table::<UniqueKind>::default();
@@ -156,7 +76,7 @@ fn a_put_that_would_break_a_unique_index_is_refused_and_changes_nothing() {
     let refused = table
         .put(account("b", "x", 3))
         .expect_err("b would hold x as well");
-    assert_eq!(refused.index, "unique directory");
+    assert_eq!(refused.index, "UniqueDirectory");
     assert_eq!(refused.holder, "\"a\"");
     assert_eq!(issuers(&table), ["a"], "nothing changed");
     assert_eq!(table.clone().into_rows()[0].credentials, [2]);
@@ -236,7 +156,7 @@ fn every_index_agrees_with_a_scan_after_every_write() {
         }
         let mut scanned: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for row in table.scan(..) {
-            for value in ByDirectory::values(row) {
+            for value in <ByDirectory as Index<ByDirectoryKind>>::values(row) {
                 scanned.entry(value).or_default().push(row.issuer.clone());
             }
         }
@@ -572,4 +492,189 @@ fn by_in_order_gives_the_rows_under_an_index_in_blob_order() {
         ["z", "m", "a"],
         "by_in_order gives the order they were put in"
     );
+}
+
+fn issuers_of<'a>(rows: impl IntoIterator<Item = &'a proto::AcmeAccount>) -> Vec<String> {
+    rows.into_iter().map(|row| row.issuer.clone()).collect()
+}
+
+#[test]
+fn on_and_from_give_a_value_s_rows_and_a_range_from_a_value_on() {
+    let mut table = Table::<ByDirectoryKind>::default();
+    for (issuer, directory) in [("b", "x"), ("a", "x"), ("c", "y"), ("d", "z")] {
+        table.put(account(issuer, directory, 1)).expect("put");
+    }
+    assert_eq!(issuers_of(table.on::<ByDirectory>(&"x".into())), ["a", "b"]);
+    assert_eq!(
+        issuers_of(table.on::<ByDirectory>(&"w".into())),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        issuers_of(table.from::<ByDirectory>("y".into())),
+        ["c", "d"],
+        "from a value on, in value then key order"
+    );
+    assert_eq!(table.count::<ByDirectory>(&"x".into()), 2);
+}
+
+#[test]
+fn a_page_after_a_cursor_skips_and_repeats_nothing_that_did_not_change() {
+    let mut table = Table::<ByDirectoryKind>::default();
+    for n in 0..10u8 {
+        table
+            .put(account(&format!("i{n}"), &format!("d{}", n % 3), n))
+            .expect("put");
+    }
+    let first = issuers_of(table.after::<ByDirectory>((&String::new(), &String::new()), 4));
+    assert_eq!(first, ["i0", "i3", "i6", "i9"], "d0's rows, in key order");
+    let cursor = (String::from("d0"), String::from("i9"));
+    table.delete(&"i9".into());
+    table
+        .put(account("i3", "d2", 3))
+        .expect("moved on, past the cursor");
+    table
+        .put(account("i4", "d0", 4))
+        .expect("moved back, before the cursor");
+    let second = issuers_of(table.after::<ByDirectory>((&cursor.0, &cursor.1), 4));
+    assert_eq!(
+        second,
+        ["i1", "i7", "i2", "i3"],
+        "the cursor's row gone: the page starts where it stood; i3 moved after it and is given again; i4 moved before it and is not"
+    );
+    let all_after: Vec<String> =
+        issuers_of(table.after::<ByDirectory>((&cursor.0, &cursor.1), 100));
+    for unchanged in ["i1", "i7", "i2", "i5", "i8"] {
+        assert_eq!(
+            all_after
+                .iter()
+                .filter(|issuer| *issuer == unchanged)
+                .count(),
+            1,
+            "{unchanged}, which did not change, is given once"
+        );
+    }
+}
+
+#[test]
+fn the_cost_of_a_call_says_what_it_read_and_whether_it_walked() {
+    let mut agreed = proto::State::default();
+    *Accounts::list(&mut agreed) = (0..50u8)
+        .map(|n| account(&format!("i{n}"), "x", n))
+        .collect();
+    let state = State::taken(agreed).expect("taken");
+    let copy = state.clone();
+    let looked = state.cost_of(|| {
+        let _ = copy.table::<Accounts>().get(&"i7".into());
+    });
+    assert!(
+        looked.fits(1, 0),
+        "one get through a copy is counted: {looked:?}"
+    );
+    let walked = state.cost_of(|| {
+        let _ = copy.table::<Accounts>().in_order().count();
+    });
+    assert!(
+        !walked.fits(100, 0),
+        "a walk does not fit no walks: {walked:?}"
+    );
+}
+
+mod allocations {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    use super::{Kind, Table, account, proto};
+
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static COUNTED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    // SAFETY: every call is passed on to the system allocator unchanged; the
+    // count is a thread-local cell, which allocates nothing.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if COUNTING.with(Cell::get) {
+                COUNTED.with(|counted| counted.set(counted.get() + 1));
+            }
+            // SAFETY: as the caller asked of this allocator.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: as the caller asked of this allocator.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    fn counted(call: impl FnOnce()) -> u64 {
+        COUNTED.with(|counted| counted.set(0));
+        COUNTING.with(|counting| counting.set(true));
+        call();
+        COUNTING.with(|counting| counting.set(false));
+        COUNTED.with(Cell::get)
+    }
+
+    macro_rules! accounts_kind {
+        ($kind:ident, $indexes:ident) => {
+            struct $kind;
+
+            impl Kind for $kind {
+                const FIELD: &'static str = "accounts";
+                type Key = String;
+                type Row = proto::AcmeAccount;
+                type Indexes = $indexes;
+
+                fn key(row: &proto::AcmeAccount) -> String {
+                    row.issuer.clone()
+                }
+
+                #[allow(deprecated, reason = "a kind for the count of allocations")]
+                fn list(state: &mut proto::State) -> &mut Vec<proto::AcmeAccount> {
+                    &mut state.accounts
+                }
+            }
+        };
+    }
+
+    accounts_kind!(OptionKind, OptionIndexes);
+    crate::index!(ODirectory on OptionKind: String = |row| Some(row.directory.clone()));
+    crate::index!(OCredential on OptionKind: u8 = |row| row.credentials.first().copied());
+    crate::index!(OLength on OptionKind: usize = |row| Some(row.issuer.len()));
+    crate::indexes!(OptionIndexes for OptionKind { ODirectory, OCredential, OLength });
+
+    accounts_kind!(VecKind, VecIndexes);
+    crate::index!(VDirectory on VecKind: String = |row| vec![row.directory.clone()]);
+    crate::index!(VCredential on VecKind: u8 = |row| row.credentials.first().copied().into_iter().collect::<Vec<_>>());
+    crate::index!(VLength on VecKind: usize = |row| vec![row.issuer.len()]);
+    crate::indexes!(VecIndexes for VecKind { VDirectory, VCredential, VLength });
+
+    #[test]
+    fn a_put_builds_nothing_for_its_values_beyond_the_values_and_the_maps() {
+        let rows: Vec<proto::AcmeAccount> = (0..200u8)
+            .map(|n| account(&format!("i{n:03}"), &format!("d{}", n % 7), n))
+            .collect();
+        let mut by_option = Table::<OptionKind>::default();
+        let mut by_vec = Table::<VecKind>::default();
+        let option = counted(|| {
+            for row in rows.clone() {
+                let _ = by_option.put(row);
+            }
+        });
+        let vec = counted(|| {
+            for row in rows.clone() {
+                let _ = by_vec.put(row);
+            }
+        });
+        assert_eq!(
+            vec - option,
+            3 * 200,
+            "declared with Vecs, each put builds one Vec per index; declared with Options, none ({option} against {vec})"
+        );
+    }
 }
