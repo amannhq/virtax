@@ -61,3 +61,31 @@ fn holds_lists_what_a_layer_has_of_its_own() {
     forgotten(&control, [&sparse]);
     std::fs::remove_file(&path).unwrap();
 }
+
+/// A layer's runs are told whole when the heap has no room for what the
+/// listing gathers: it gathers a few on the stack and copies each as it goes,
+/// never answering that there is no memory.
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_layers_runs_are_told_whole_when_the_heap_has_no_room_to_gather_them() {
+    crate::away::test_hooks();
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let (many, scattered) = mapped(&control, 4096, &[], &format!("refused-{run}"));
+    for index in (0..4096).step_by(2) {
+        scattered.write(index, 1);
+    }
+    let gathered = pages(&control.holds(&many.chain.own).unwrap().unwrap());
+    assert_eq!(gathered.len(), 2048);
+    let refuse = crate::away::hook("refuse_runs_buffer");
+    std::fs::write(&refuse, "1\n").expect("the module takes the test's refusal");
+    let told = pages(&control.holds(&many.chain.own).unwrap().unwrap());
+    let left: u32 = std::fs::read_to_string(&refuse)
+        .expect("the module says its refusals left")
+        .trim()
+        .parse()
+        .expect("a number");
+    assert_eq!(left, 0, "the listing found no room on the heap");
+    assert_eq!(told, gathered, "and told every run as with room");
+    removed(&control, vec![(many, scattered)]);
+}

@@ -1,6 +1,7 @@
 mod abi;
 mod control;
 mod failures;
+pub mod frames;
 mod memory;
 mod names;
 mod pages;

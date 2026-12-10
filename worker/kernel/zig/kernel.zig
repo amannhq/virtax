@@ -199,6 +199,13 @@ pub const fault = struct {
     pub const nopage = virtax_fault_nopage;
 };
 
+/// The module's test hooks (VIRTAX_MODULE_TEST_HOOKS): each answers as a
+/// module without them would, unless a test set it.
+pub const hooks = struct {
+    extern fn virtax_refuse_runs_buffer() bool;
+    pub const refuseRunsBuffer = virtax_refuse_runs_buffer;
+};
+
 pub const away = struct {
     extern fn virtax_kept_add(slot: u64, page: *Page) void;
     extern fn virtax_kept_get(slot: u64) ?*Page;

@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "src/frames.rs"]
+mod frames;
+
 const MODULE: &str = "virtax_host";
 const SOURCES: [&str; 3] = ["Kbuild", "c", "zig"];
 const HEADERS: &str = "VIRTAX_KERNEL_HEADERS";
@@ -21,6 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let out = PathBuf::from(std::env::var("OUT_DIR")?).join("module");
     std::fs::create_dir_all(&out)?;
+    println!("cargo::rerun-if-changed=src/frames.rs");
     for source in SOURCES {
         println!("cargo::rerun-if-changed={source}");
         copy(Path::new(source), &out.join(source))?;
@@ -93,7 +97,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !module.exists() {
         return Err(format!("{} was not built", module.display()).into());
     }
+    // Every build reads the frames of the module it made, and fails on one
+    // larger than the kernels' mark or one it cannot read (src/frames.rs);
+    // what it read is said in `frames` beside the module.
+    let read = frames::read(&disassembled(&module, clang.major)?)
+        .map_err(|unreadable| format!("{}: {unreadable}", module.display()))?;
+    let said = format!(
+        "{MODULE}.ko: {} functions read, {} with a frame, {} of them moving the stack pointer, largest {}\n",
+        read.functions,
+        read.taken.len(),
+        read.moving,
+        read.largest()
+            .map_or("none".to_owned(), |(name, bytes)| format!("{name} {bytes}"))
+    );
+    let mut every = read.taken.clone();
+    every.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let listed: String = every
+        .iter()
+        .map(|(name, bytes)| format!("{bytes} {name}\n"))
+        .collect();
+    std::fs::write(out.join("frames"), format!("{said}{listed}"))?;
+    let larger = read.larger();
+    if !larger.is_empty() {
+        return Err(format!(
+            "{} has functions whose stack frame is larger than {} bytes: {}",
+            module.display(),
+            frames::MOST_FRAME,
+            larger
+                .iter()
+                .map(|(name, bytes)| format!("{name} {bytes}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .into());
+    }
     Ok(())
+}
+
+/// The disassembly of `module`, by the first of llvm-objdump-<llvm>,
+/// llvm-objdump and objdump that is here.
+fn disassembled(module: &Path, llvm: u32) -> Result<String, Box<dyn std::error::Error>> {
+    let output = [
+        format!("llvm-objdump-{llvm}"),
+        "llvm-objdump".to_owned(),
+        "objdump".to_owned(),
+    ]
+    .iter()
+    .find_map(|tool| {
+        Command::new(tool)
+            .args(["-d", "--no-show-raw-insn"])
+            .arg(module)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+    })
+    .ok_or("no objdump here reads the module's frames (llvm-objdump or objdump)")?;
+    Ok(String::from_utf8(output.stdout)?)
 }
 
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {

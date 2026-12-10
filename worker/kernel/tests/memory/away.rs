@@ -1,3 +1,4 @@
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -1650,7 +1651,7 @@ fn with_the_file_full_the_module_answers_held_at_once_while_a_fault_waits_for_ro
 
 /// The parameter `name` of the module's test hooks, which only a module
 /// built with VIRTAX_MODULE_TEST_HOOKS=1 has (the rig builds it so).
-fn hook(name: &str) -> PathBuf {
+pub(crate) fn hook(name: &str) -> PathBuf {
     let path = PathBuf::from("/sys/module/virtax_host/parameters").join(name);
     assert!(
         path.exists(),
@@ -1669,6 +1670,8 @@ pub(crate) fn test_hooks() {
     );
     hook("fail_writebacks");
     hook("hold_writebacks");
+    hook("probe_stack");
+    hook("refuse_runs_buffer");
 }
 
 pub(crate) fn fail_writebacks(count: u32) {
@@ -1709,6 +1712,124 @@ fn writebacks_left_to_fail() -> u32 {
         .trim()
         .parse()
         .expect("the module says a number")
+}
+
+/// The stack probe of the module's test hooks: faults mark their task's
+/// stack while it is on, and the most found in use is read and started again.
+struct StackProbe;
+
+impl StackProbe {
+    fn on() -> Self {
+        std::fs::write(hook("probe_stack"), "1\n").expect("the module probes its faults' stacks");
+        let probe = Self;
+        probe.started_again();
+        probe
+    }
+
+    fn read(name: &str) -> u64 {
+        std::fs::read_to_string(hook(name))
+            .expect("the module says what its stack probe found")
+            .trim()
+            .parse()
+            .expect("the module says a number")
+    }
+
+    fn started_again(&self) {
+        for name in ["stack_at_fault", "stack_deepest"] {
+            std::fs::write(hook(name), "0\n").expect("the module starts its stack probe again");
+        }
+    }
+
+    /// The most bytes in use as a fault came in, and at the deepest point
+    /// under one, since the probe was started; then starts it again.
+    fn taken(&self) -> (u64, u64) {
+        let found = (Self::read("stack_at_fault"), Self::read("stack_deepest"));
+        self.started_again();
+        found
+    }
+}
+
+impl Drop for StackProbe {
+    fn drop(&mut self) {
+        let _ = std::fs::write(hook("probe_stack"), "0\n");
+    }
+}
+
+/// How deep the module's deepest fault path goes on a task's stack, measured:
+/// faults beyond keep, which put pages away through the file system before
+/// they are answered, taken from user space and from inside system calls that
+/// copy to and from the mapping (write(2) from it, read(2) into it).
+#[test]
+#[ignore = "needs root and the host module loaded"]
+fn a_fault_that_puts_pages_away_inside_a_system_call_leaves_a_quarter_of_the_stack() {
+    test_hooks();
+    const REGION: u64 = 64 * MIB / PAGE;
+    let run = std::process::id();
+    let control = Control::open().unwrap();
+    let file = File::made("stack", 256 * MIB);
+    let _away = put_away(&control, &file, 8 * MIB);
+    let (region, mapping) = mapped(&control, REGION, &[], &format!("away-stack-{run}"));
+    let size = StackProbe::read("stack_size");
+    let probe = StackProbe::on();
+    for index in 0..REGION {
+        fill(&mapping, 41, index);
+    }
+    let from_user = probe.taken();
+    let copy = File::made("stack-copy", 0);
+    let bytes = usize::try_from(REGION * PAGE).expect("the test machine can do this");
+    let out = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&copy.0)
+        .expect("the test machine can do this");
+    // SAFETY: the whole live mapping, which the kernel reads to write the file.
+    let written = unsafe { libc::pwrite(out.as_raw_fd(), mapping.address().0.cast(), bytes, 0) };
+    assert_eq!(
+        written,
+        isize::try_from(bytes).unwrap(),
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let writing = probe.taken();
+    for index in 0..REGION {
+        fill(&mapping, 42, index);
+    }
+    probe.taken();
+    // SAFETY: the whole live, writable mapping, which the kernel writes from the file.
+    let read = unsafe { libc::pread(out.as_raw_fd(), mapping.address().0.cast(), bytes, 0) };
+    assert_eq!(
+        read,
+        isize::try_from(bytes).unwrap(),
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let reading = probe.taken();
+    drop(probe);
+    println!(
+        "virtax-try: a task's stack is {size} bytes; most in use as a fault came in / at the deepest point under it: from user space {} / {}, inside write(2) from the mapping {} / {}, inside read(2) into the mapping {} / {}",
+        from_user.0, from_user.1, writing.0, writing.1, reading.0, reading.1
+    );
+    assert_eq!(
+        whole(&mapping, 41, REGION),
+        0,
+        "every page reads as it was written to the file"
+    );
+    for (said, (at, deepest)) in [
+        ("from user space", from_user),
+        ("inside write(2)", writing),
+        ("inside read(2)", reading),
+    ] {
+        assert!(
+            at > 0 && deepest >= at,
+            "faults {said} were probed: {at} / {deepest}"
+        );
+        assert!(
+            deepest <= size * 3 / 4,
+            "a fault {said} left a quarter of the stack: {deepest} of {size} bytes used"
+        );
+    }
+    removed(&control, vec![(region, mapping)]);
+    stop_putting_away(&control);
 }
 
 /// What the kernel log has said since the test began, from /dev/kmsg.
