@@ -152,3 +152,70 @@ async fn a_caller_that_gives_up_while_plugs_keep_crossing_ends_the_call_with_not
     assert!(leader.points.is_empty(), "no try was taken in part");
     assert!(leader.disks.is_empty(), "no disk of a capture is left");
 }
+
+fn nothing() -> proto::State {
+    proto::State {
+        rules: 4,
+        ..Default::default()
+    }
+}
+
+fn arriving(blocks: &[&str]) -> proto::State {
+    let mut state = running(blocks);
+    state.machines[0].arriving = Some(proto::Arriving {
+        from: "w0".to_owned(),
+    });
+    state
+}
+
+fn same(answered: &tonic::Status, before: &tonic::Status) {
+    assert_eq!(answered.code(), before.code());
+    assert_eq!(answered.message(), before.message());
+    assert_eq!(answered.details(), before.details());
+}
+
+#[tokio::test]
+async fn a_capture_asked_of_a_follower_that_has_not_seen_the_machine_is_decided_by_the_cluster() {
+    let follower = Lagging::new(nothing(), running(&["root", "data"]));
+    let point = captured(&follower, capture())
+        .await
+        .map_err(|status| status.message().to_owned());
+    assert_eq!(
+        point.map(|point| point.disks.len()),
+        Ok(2),
+        "the cluster has the machine, and its blocks are read once this node has seen it"
+    );
+}
+
+#[tokio::test]
+async fn a_capture_of_a_machine_the_cluster_does_not_have_is_answered_as_before() {
+    let refused = captured(&Lagging::level(nothing()), capture())
+        .await
+        .expect_err("no such machine");
+    same(&refused, &super::no_such_machine("mch_m"));
+}
+
+#[tokio::test]
+async fn a_follower_that_still_sees_the_machine_arriving_leaves_the_capture_to_the_cluster() {
+    let follower = Lagging::new(arriving(&["root"]), running(&["root"]));
+    let point = captured(&follower, capture())
+        .await
+        .map_err(|status| failure::detail_name(&status));
+    assert_eq!(
+        point.map(|point| point.disks.len()),
+        Ok(1),
+        "the cluster has let the disks go"
+    );
+}
+
+#[tokio::test]
+async fn a_capture_the_cluster_refuses_for_disks_not_let_go_is_answered_as_before() {
+    let held = arriving(&["root"]);
+    let before = failure::of_refusal(
+        virtax_cluster::apply::capture_refused(&held.clone().into(), "mch_m").expect("refused"),
+    );
+    let refused = captured(&Lagging::level(held), capture())
+        .await
+        .expect_err("not let go");
+    same(&refused, &before);
+}
