@@ -14,9 +14,30 @@ use aya::programs::SchedClassifier;
 use aya::{Ebpf, EbpfLoader, Pod};
 use tempfile::TempDir;
 use virtax_network_maps::{
-    Address, Block, Config, Hardware, Host, MOST_BLOCKS, MOST_NAME_SERVERS, Net, PortKey, Public,
-    Tap, Trace, flags, host, names, place, protocol,
+    Address, Block, Config, Egress, Hardware, Host, MOST_BLOCKS, MOST_NAME_SERVERS, MOST_RULES,
+    Net, PortKey, Public, Rule, Tap, Trace, flags, host, names, place, protocol, verdict,
 };
+
+/// The verdict a worker writes for a net with no rules: everything leaves.
+fn everything() -> Egress {
+    let none = Rule {
+        block: Block {
+            address: [0; 4],
+            mask: [0; 4],
+        },
+        first: 0,
+        last: 0,
+        protocol: protocol::ANY,
+        allow: 0,
+        _pad: [0; 2],
+    };
+    Egress {
+        verdict: verdict::EVERYTHING,
+        count: 0,
+        _pad: [0; 2],
+        rules: [none; MOST_RULES],
+    }
+}
 
 // BPF_PROG_TEST_RUN in the bpf command enum of linux/bpf.h.
 const TEST_RUN: libc::c_long = 10;
@@ -323,6 +344,10 @@ impl Bench {
             ),
         ] {
             nets.insert(&address, &net, 0).expect("net");
+        }
+        let mut egress = hash::<Address, Egress>(ebpf, names::EGRESS);
+        for address in [MACHINE, REMOTE, MOVED, FOREIGN] {
+            egress.insert(&address, &everything(), 0).expect("egress");
         }
         for map in [names::HOSTS, names::UNDERLAYS] {
             let mut known = hash::<Address, Host>(ebpf, map);
