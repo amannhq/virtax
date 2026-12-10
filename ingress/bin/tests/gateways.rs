@@ -312,6 +312,18 @@ impl client::Handler for Client {
         Ok(())
     }
 
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _socket_path: &str,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        let _ = self.forwarded.send(channel).await;
+        Ok(())
+    }
+
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
         channel: russh::Channel<client::Msg>,
@@ -603,5 +615,114 @@ async fn forwards_the_agent_to_a_socket_only_the_session_user_reaches_at_a_path_
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!left, "the socket and its directory go with the session");
+    gateways.stop().await;
+}
+
+async fn pong(inside: tokio::net::UnixListener) {
+    let (mut socket, _) = inside.accept().await.unwrap();
+    let mut asked = [0; 4];
+    socket.read_exact(&mut asked).await.unwrap();
+    socket.write_all(b"pong").await.unwrap();
+}
+
+#[tokio::test]
+async fn forwards_a_socket_into_the_machine_and_one_back_out_as_the_sessions_user() {
+    let gateways = Gateways::start().await;
+    let (handle, mut heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let sockets = tempfile::tempdir().unwrap();
+    let inside = sockets.path().join("inside.sock");
+    tokio::spawn(pong(tokio::net::UnixListener::bind(&inside).unwrap()));
+    let channel = handle
+        .channel_open_direct_streamlocal(inside.to_str().unwrap())
+        .await
+        .expect("the socket is forwarded into the machine");
+    let mut stream = channel.into_stream();
+    stream.write_all(b"ping").await.unwrap();
+    let mut answer = [0; 4];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"pong");
+
+    let back = sockets.path().join("back.sock");
+    handle
+        .streamlocal_forward(back.to_str().unwrap())
+        .await
+        .expect("a socket is forwarded back");
+    let mut made = tokio::net::UnixStream::connect(&back).await.unwrap();
+    made.write_all(b"from inside").await.unwrap();
+    let forwarded = tokio::time::timeout(Duration::from_secs(5), heard.forwarded.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut forwarded = forwarded.into_stream();
+    let mut heard_back = [0; 11];
+    forwarded.read_exact(&mut heard_back).await.unwrap();
+    assert_eq!(&heard_back, b"from inside");
+    drop(handle);
+    gateways.stop().await;
+}
+
+#[tokio::test]
+async fn refuses_a_socket_forward_into_a_machine_whose_init_makes_it_as_root_to_a_user_other_than_root()
+ {
+    let gateways = Gateways::start().await;
+    std::fs::write(gateways.root.join(".before-users"), b"").unwrap();
+    let sockets = tempfile::tempdir().unwrap();
+    let inside = sockets.path().join("inside.sock");
+    tokio::spawn(pong(tokio::net::UnixListener::bind(&inside).unwrap()));
+
+    let (anyone, _heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    assert!(
+        anyone
+            .channel_open_direct_streamlocal(inside.to_str().unwrap())
+            .await
+            .is_err(),
+        "a socket is not forwarded into the machine"
+    );
+    assert!(
+        anyone
+            .streamlocal_forward(sockets.path().join("back.sock").to_str().unwrap())
+            .await
+            .is_err(),
+        "nor one back out"
+    );
+    let port = TcpListener::bind(SocketAddr::new(gateways.address, 0))
+        .await
+        .unwrap();
+    let at = port.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = port.accept().await.unwrap();
+        let mut asked = [0; 4];
+        socket.read_exact(&mut asked).await.unwrap();
+        socket.write_all(b"pong").await.unwrap();
+    });
+    let channel = anyone
+        .channel_open_direct_tcpip(at.ip().to_string(), u32::from(at.port()), "127.0.0.1", 1)
+        .await
+        .expect("its ports are forwarded as before");
+    let mut stream = channel.into_stream();
+    stream.write_all(b"ping").await.unwrap();
+    let mut answer = [0; 4];
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"pong");
+
+    let (root, _heard) = gateways
+        .sign_in(gateways.open, "root", &gateways.known)
+        .await
+        .unwrap();
+    let channel = root
+        .channel_open_direct_streamlocal(inside.to_str().unwrap())
+        .await
+        .expect("a root session is not affected");
+    let mut stream = channel.into_stream();
+    stream.write_all(b"ping").await.unwrap();
+    stream.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"pong");
+    drop((anyone, root));
     gateways.stop().await;
 }

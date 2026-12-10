@@ -71,6 +71,12 @@ pub enum Written {
     Taken,
 }
 
+/// A user no machine has: a name with a control character in it.
+pub const PROBE_USER: &str = "\u{1}virtax-probe";
+
+/// A place where nothing can listen: nothing can be made in /proc.
+pub const PROBE_PLACE: &str = "/proc/self/virtax-probe-nothing-listens";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
     Port { port: u16, address: Option<String> },
@@ -118,6 +124,8 @@ pub enum JoinFailed {
 pub enum TunnelFailed {
     #[error("nothing listens there inside the machine")]
     NothingListens,
+    #[error("the machine has no such user: {0}")]
+    NoSuchUser(String),
     #[error(transparent)]
     Unreachable(#[from] Unreachable),
 }
@@ -126,6 +134,10 @@ pub enum TunnelFailed {
 pub enum ListenFailed {
     #[error("something inside the machine listens there already")]
     InUse,
+    #[error("the user may not listen there: {0}")]
+    NotAllowed(String),
+    #[error("the machine has no such user: {0}")]
+    NoSuchUser(String),
     #[error(transparent)]
     Unreachable(#[from] Unreachable),
 }
@@ -264,17 +276,43 @@ impl Init {
         }
     }
 
-    pub async fn tunnel(&self, to: Place) -> Result<Connection, TunnelFailed> {
+    /// A connection made inside the machine to `to`, as `user` when given.
+    pub async fn tunnel(
+        &self,
+        to: Place,
+        user: Option<String>,
+    ) -> Result<Connection, TunnelFailed> {
         match self {
-            Self::Fake(fake, _) => fake.tunnel(to).await,
-            Self::Reach(reach) => reach.tunnel(to).await,
+            Self::Fake(fake, _) => fake.tunnel(to, user).await,
+            Self::Reach(reach) => reach.tunnel(to, user).await,
         }
     }
 
-    pub async fn listen(&self, at: Place) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
+    /// Whether init in the machine makes a forward as a user. An init from
+    /// before that ignores the user and makes it as root. It is asked with a
+    /// tunnel as a user no machine has, to a place where nothing can be: an
+    /// init that knows users answers that there is no such user, one that
+    /// does not answers that nothing listens there.
+    pub async fn knows_users(&self) -> bool {
+        matches!(
+            self.tunnel(
+                Place::Socket(PROBE_PLACE.to_owned()),
+                Some(PROBE_USER.to_owned())
+            )
+            .await,
+            Err(TunnelFailed::NoSuchUser(_))
+        )
+    }
+
+    /// Listens inside the machine at `at`, as `user` when given.
+    pub async fn listen(
+        &self,
+        at: Place,
+        user: Option<String>,
+    ) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
         match self {
-            Self::Fake(fake, _) => fake.listen(at).await,
-            Self::Reach(reach) => reach.listen(at).await,
+            Self::Fake(fake, _) => fake.listen(at, user).await,
+            Self::Reach(reach) => reach.listen(at, user).await,
         }
     }
 

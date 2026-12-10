@@ -14,8 +14,15 @@ pub async fn bridge(channel: Channel<Msg>, mut inside: Connection) {
     }
 }
 
-pub async fn tunnel(init: Init, to: Place, channel: Channel<Msg>, reply: ChannelOpenHandle) {
-    match init.tunnel(to).await {
+/// A connection forwarded into the machine, made there as `user`.
+pub async fn tunnel(
+    init: Init,
+    to: Place,
+    user: String,
+    channel: Channel<Msg>,
+    reply: ChannelOpenHandle,
+) {
+    match init.tunnel(to, Some(user)).await {
         Ok(inside) => {
             reply.accept().await;
             bridge(channel, inside).await;
@@ -38,11 +45,17 @@ fn originator(arrived: &Arrived) -> (String, u32) {
         )
 }
 
+/// Where the client asked to be forwarded from inside the machine.
+#[derive(Debug, Clone)]
+pub enum Back {
+    Port { address: String, port: u32 },
+    Socket(String),
+}
+
 pub async fn back(
     init: Init,
     mut arrivals: mpsc::Receiver<Arrived>,
-    address: String,
-    port: u32,
+    from: Back,
     handle: Handle,
     forwarding: CancellationToken,
 ) {
@@ -54,10 +67,10 @@ pub async fn back(
         let Some(arrived) = arrived else {
             return;
         };
-        let (from, from_port) = originator(&arrived);
+        let (origin, origin_port) = originator(&arrived);
         let init = init.clone();
         let handle = handle.clone();
-        let address = address.clone();
+        let from = from.clone();
         tokio::spawn(async move {
             let inside = match init.accept(arrived.connection).await {
                 Ok(inside) => inside,
@@ -66,10 +79,15 @@ pub async fn back(
                     return;
                 }
             };
-            match handle
-                .channel_open_forwarded_tcpip(address, port, from, from_port)
-                .await
-            {
+            let opened = match from {
+                Back::Port { address, port } => {
+                    handle
+                        .channel_open_forwarded_tcpip(address, port, origin, origin_port)
+                        .await
+                }
+                Back::Socket(path) => handle.channel_open_forwarded_streamlocal(path).await,
+            };
+            match opened {
                 Ok(channel) => bridge(channel, inside).await,
                 Err(error) => tracing::debug!(%error, "the client took no forwarded connection"),
             }

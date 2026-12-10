@@ -35,6 +35,7 @@ fn sent(bytes: &[u8]) -> TunnelRequest {
         sent: Some(Chunk {
             bytes: bytes.to_vec(),
         }),
+        r#as: None,
     }
 }
 
@@ -43,6 +44,7 @@ async fn tunnel(channel: Channel, to: Place, then: &[&[u8]]) -> Result<Vec<u8>, 
     send.send(TunnelRequest {
         to: Some(to),
         sent: None,
+        r#as: None,
     })
     .await
     .expect("the tunnel takes its request");
@@ -313,6 +315,7 @@ fn listen_for(path: &std::path::Path, user: &str) -> ListenRequest {
     ListenRequest {
         at: Some(to_socket(path)),
         r#for: Some(user.to_owned()),
+        r#as: None,
     }
 }
 
@@ -611,5 +614,320 @@ async fn as_root_a_user_racing_the_socket_made_for_them_never_changes_a_file_out
         "init never changes a file outside the directory it made"
     );
     assert_eq!(std::fs::read(&victim).expect("readable"), b"root's");
+    drop(running);
+}
+
+async fn tunnel_as(
+    channel: Channel,
+    to: Place,
+    user: &str,
+) -> Result<(tonic::Streaming<Chunk>, mpsc::Sender<TunnelRequest>), tonic::Status> {
+    let (send, receive) = mpsc::channel(16);
+    send.send(TunnelRequest {
+        to: Some(to),
+        sent: None,
+        r#as: Some(user.to_owned()),
+    })
+    .await
+    .expect("the tunnel takes its request");
+    let answers = InitClient::new(channel)
+        .tunnel(ReceiverStream::new(receive))
+        .await?
+        .into_inner();
+    Ok((answers, send))
+}
+
+fn listen_as(at: Place, user: &str) -> ListenRequest {
+    ListenRequest {
+        at: Some(at),
+        r#for: None,
+        r#as: Some(user.to_owned()),
+    }
+}
+
+fn not_allowed(status: &tonic::Status, user: &str) {
+    assert_eq!(status.code(), Code::PermissionDenied, "{status:?}");
+    let detail: virtax_init_proto::init::NotAllowed =
+        virtax_program::failure_detail(status, "virtax.init.NotAllowed")
+            .expect("the failure names NotAllowed");
+    assert_eq!(detail.user, user);
+}
+
+#[tokio::test]
+async fn an_init_that_makes_forwards_as_a_user_says_it_has_no_user_no_machine_could_have() {
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let refused = tunnel_as(
+        channel,
+        Place {
+            at: Some(place::At::Socket(
+                "/proc/self/virtax-probe-nothing-listens".to_owned(),
+            )),
+        },
+        "\u{1}virtax-probe",
+    )
+    .await
+    .map(|_| ())
+    .expect_err("no machine has that user");
+    assert!(
+        virtax_program::failure_detail::<virtax_init_proto::init::NoSuchUser>(
+            &refused,
+            "virtax.init.NoSuchUser"
+        )
+        .is_some(),
+        "{refused:?}"
+    );
+    drop(running);
+}
+
+#[tokio::test]
+async fn a_user_other_than_root_takes_no_port_below_1024_whatever_the_kernel_allows() {
+    let (uid, _) = me();
+    if uid == 0 {
+        return;
+    }
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let refused = InitClient::new(channel)
+        .listen(listen_as(
+            Place {
+                at: Some(place::At::Port(Port {
+                    port: 80,
+                    address: None,
+                })),
+            },
+            &uid.to_string(),
+        ))
+        .await
+        .expect_err("port 80 is root's");
+    not_allowed(&refused, &uid.to_string());
+    drop(running);
+}
+
+#[tokio::test]
+async fn a_socket_listened_on_as_a_user_is_theirs_and_reached_as_them() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (uid, gid) = me();
+    let tmp = tempfile::tempdir().expect("a directory");
+    let path = tmp.path().join("forwarded.sock");
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let mut said = InitClient::new(channel.clone())
+        .listen(listen_as(to_socket(&path), &uid.to_string()))
+        .await
+        .expect("the listen works")
+        .into_inner();
+    let socket = std::fs::symlink_metadata(&path).expect("the socket is made");
+    assert_eq!((socket.uid(), socket.gid()), (uid, gid));
+    assert_eq!(socket.permissions().mode() & 0o7777, 0o600);
+    let (_answers, _open) = tunnel_as(channel, to_socket(&path), &uid.to_string())
+        .await
+        .expect("the user reaches their own socket");
+    let arrived = said.message().await.expect("the listen says connections");
+    assert!(arrived.is_some());
+    drop(running);
+}
+
+fn peer_uid(stream: &std::os::unix::net::UnixStream) -> u32 {
+    use std::os::fd::AsRawFd;
+    let mut seen = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut size = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the pointer and size describe `seen`, which outlives the call.
+    let done = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(seen).cast(),
+            &mut size,
+        )
+    };
+    assert_eq!(done, 0, "the peer's credentials are read");
+    seen.uid
+}
+
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_connection_made_as_a_user_reaches_only_what_they_may_and_names_them_its_peer() {
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(me().0, 0, "the test acts as two users, so it runs as root");
+    let (uid, gid, name) = SESSION;
+    let tmp = tempfile::tempdir().expect("a directory");
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755))
+        .expect("anyone may pass");
+    let roots = tmp.path().join("roots.sock");
+    let _roots = std::os::unix::net::UnixListener::bind(&roots).expect("root's socket");
+    std::fs::set_permissions(&roots, std::fs::Permissions::from_mode(0o600)).expect("root's alone");
+    let private = tmp.path().join("private");
+    std::fs::create_dir(&private).expect("a directory of root's");
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))
+        .expect("closed to others");
+    let behind = private.join("open.sock");
+    let _behind = std::os::unix::net::UnixListener::bind(&behind).expect("a socket behind it");
+    std::fs::set_permissions(&behind, std::fs::Permissions::from_mode(0o666))
+        .expect("open to all, but behind a closed directory");
+    let theirs = tmp.path().join("theirs.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&theirs).expect("the user's socket");
+    std::os::unix::fs::chown(&theirs, Some(uid), Some(gid)).expect("the user's");
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    for (unreachable, why) in [
+        (&roots, "root's alone"),
+        (&behind, "in a directory closed to them"),
+    ] {
+        let refused = tunnel_as(channel.clone(), to_socket(unreachable), name)
+            .await
+            .map(|_| ())
+            .expect_err(why);
+        nothing_listens(&refused);
+    }
+    let (_answers, _open) = tunnel_as(channel.clone(), to_socket(&theirs), name)
+        .await
+        .expect("the user reaches their own socket");
+    let (accepted, _) = listener.accept().expect("the connection arrives");
+    assert_eq!(
+        peer_uid(&accepted),
+        uid,
+        "the peer is the session's user, not root"
+    );
+    drop(running);
+}
+
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_a_socket_listened_on_as_a_user_is_made_only_where_they_may() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    assert_eq!(me().0, 0, "the test acts as two users, so it runs as root");
+    let (uid, gid, name) = SESSION;
+    let tmp = tempfile::tempdir().expect("a directory");
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o1777))
+        .expect("anyone may make things in it, as in /tmp");
+    let closed = tmp.path().join("roots");
+    std::fs::create_dir(&closed).expect("a directory of root's");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755))
+        .expect("nobody else writes in it");
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+    let path = tmp.path().join("forwarded.sock");
+    let said = InitClient::new(channel.clone())
+        .listen(listen_as(to_socket(&path), name))
+        .await
+        .expect("the user may make a socket here");
+    let made = std::fs::symlink_metadata(&path).expect("the socket is made");
+    assert_eq!(
+        (made.uid(), made.gid()),
+        (uid, gid),
+        "the socket is the user's"
+    );
+    assert_eq!(made.permissions().mode() & 0o7777, 0o600);
+    let refused = InitClient::new(channel.clone())
+        .listen(listen_as(to_socket(&closed.join("forwarded.sock")), name))
+        .await
+        .expect_err("the user may not make a socket in root's directory");
+    not_allowed(&refused, name);
+    assert!(std::fs::symlink_metadata(closed.join("forwarded.sock")).is_err());
+    let low = InitClient::new(channel)
+        .listen(listen_as(to_port(80), name))
+        .await
+        .expect_err("port 80 is root's");
+    not_allowed(&low, name);
+    drop(said);
+    drop(running);
+}
+
+async fn gone_or_kept(path: &std::path::Path) -> bool {
+    for _ in 0..50 {
+        if std::fs::symlink_metadata(path).is_err() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_what_another_user_put_at_a_name_a_session_let_go_is_never_removed_for_it() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    assert_eq!(me().0, 0, "the test acts as two users, so it runs as root");
+    let (uid, gid, name) = SESSION;
+    let tmp = tempfile::tempdir().expect("a directory like /tmp");
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o1777))
+        .expect("anyone may make things in it, as in /tmp");
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+
+    let plain = tmp.path().join("plain.sock");
+    let said = InitClient::new(channel.clone())
+        .listen(listen_as(to_socket(&plain), name))
+        .await
+        .expect("the listen works");
+    drop(said);
+    assert!(gone_or_kept(&plain).await, "a socket let go is removed");
+
+    let named = tmp.path().join("f.sock");
+    let said = InitClient::new(channel.clone())
+        .listen(listen_as(to_socket(&named), name))
+        .await
+        .expect("the listen works");
+    assert!(
+        as_user(
+            (uid, gid),
+            "mv",
+            &[named.as_os_str(), tmp.path().join("away.sock").as_os_str()]
+        ),
+        "the session's user renames its socket away"
+    );
+    assert!(
+        as_user(
+            OTHER,
+            "sh",
+            &[
+                "-c".as_ref(),
+                "echo theirs > \"$0\"".as_ref(),
+                named.as_os_str()
+            ]
+        ),
+        "another user puts a file of its own at the name"
+    );
+    drop(said);
+    assert!(
+        !gone_or_kept(&named).await,
+        "the other user's file is never removed"
+    );
+    let kept = std::fs::symlink_metadata(&named).expect("still there");
+    assert_eq!((kept.uid(), kept.gid()), OTHER);
+    assert_eq!(std::fs::read(&named).expect("readable"), b"theirs\n");
+
+    let own = tmp.path().join("ssh-let-go");
+    let said = InitClient::new(channel.clone())
+        .listen(listen_for(&own.join("agent.sock"), name))
+        .await
+        .expect("the agent's listen works");
+    assert!(
+        as_user(
+            (uid, gid),
+            "mv",
+            &[own.as_os_str(), tmp.path().join("ssh-away").as_os_str()]
+        ),
+        "the session's user renames its own directory away"
+    );
+    assert!(
+        as_user(OTHER, "mkdir", &[own.as_os_str()]),
+        "another user makes one of its own there"
+    );
+    drop(said);
+    assert!(
+        !gone_or_kept(&own).await,
+        "the other user's directory is never removed"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&own).expect("still there").uid(),
+        OTHER.0
+    );
     drop(running);
 }
