@@ -123,6 +123,13 @@ impl Alone {
             .unwrap();
     }
 
+    /// Names `layer` as kept for machine `id`, whatever the machine is.
+    fn add_kept_now(&self, id: &MachineId, layer: &MemoryLayerName) {
+        self.worker
+            .shared
+            .add_kept(id, &BTreeSet::from([layer.clone()]), "a test keeps it");
+    }
+
     /// What is kept for machine `id`: each entry's layers and why.
     fn kept(&self, id: &MachineId) -> Vec<(Vec<MemoryLayerName>, Option<String>)> {
         crate::work::left_over::load(&crate::work::left_over::path(
@@ -536,8 +543,8 @@ async fn a_region_s_own_layer_left_behind_is_kept_and_given_up_with_the_rest() {
     assert!(alone.kept(&id).is_empty());
 }
 
-/// A kept layer whose forget the module refuses stays named, with why, and
-/// goes once a later sweep forgets it.
+/// A kept layer whose forget the module refuses stays named, with why; it is
+/// tried again only once a region went, and goes then.
 #[tokio::test]
 async fn a_refused_forget_keeps_its_layer_named_until_it_goes() {
     let alone = Alone::start();
@@ -564,7 +571,15 @@ async fn a_refused_forget_keeps_its_layer_named_until_it_goes() {
     );
     alone.memory.0.lock().unwrap().forget_fails.clear();
     alone.worker.shared.sweep_left_over();
-    assert!(alone.kept(&id).is_empty());
+    assert_eq!(
+        alone.kept(&id).len(),
+        1,
+        "not tried again while no region went"
+    );
+    let other = alone.made_over(&under, "mch_n.18ed0003");
+    alone.worker.shared.remove_counted(&other.name).unwrap();
+    alone.worker.shared.sweep_left_over();
+    assert!(alone.kept(&id).is_empty(), "tried again once a region went");
     assert_eq!(alone.left_in_module(), (0, BTreeSet::new()));
 }
 
@@ -642,4 +657,159 @@ async fn regions_being_removed_stay_in_the_file_meanwhile() {
         "the region being removed is still named: {file:?}"
     );
     removing.join().unwrap().unwrap();
+}
+
+/// Makes `layer` listed here and whole in the pool, as any layer brought
+/// from the pool is, so that the periodic pass would take it.
+fn listed_whole(alone: &Alone, layer: &MemoryLayerName) {
+    alone
+        .local
+        .change(|state| {
+            state.memory.insert(
+                layer.clone(),
+                crate::state::MemoryLayer {
+                    size: 64 * MIB,
+                    segments: Vec::new(),
+                    whole: true,
+                    here: BTreeSet::from([NodeName::from("worker-0")]),
+                },
+            );
+        })
+        .unwrap();
+}
+
+/// A pass while an expected machine is being let go of (here: its receive
+/// lock held, as a write in progress holds it) finds the layers brought for
+/// it named, and leaves them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_while_an_expected_machine_is_let_go_of_leaves_what_was_brought_for_it() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_s");
+    alone.place(&id, Some("worker-0"), Phase::Running);
+    let brought = alone.brought("mch_s.18ed0001");
+    listed_whole(&alone, &brought);
+    lock(&alone.worker.shared.expecting).insert(
+        id.clone(),
+        Expected {
+            from: NodeName::from("worker-1"),
+            attempt: String::new(),
+            built: None,
+            nets: Vec::new(),
+            vmm: None,
+            layers: BTreeSet::from([brought.clone()]),
+            carried: None,
+            shows: false,
+        },
+    );
+    let receiving = alone.worker.shared.receive_lock(&id);
+    let held_up = receiving.lock().await;
+    let mut hand = alone.hand();
+    let machine = id.clone();
+    let forgetting = tokio::spawn(async move {
+        hand.forget_coming(&machine, &NodeName::from("worker-1"))
+            .await;
+    });
+    while lock(&alone.worker.shared.expecting).contains_key(&id) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let shared = Arc::clone(&alone.worker.shared);
+    tokio::task::spawn_blocking(move || shared.give_up_unused())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        alone.left_in_module(),
+        (0, BTreeSet::from([brought.clone()])),
+        "the pass meanwhile left the layer brought for it"
+    );
+    drop(held_up);
+    forgetting.await.unwrap();
+    assert_eq!(alone.kept(&id).len(), 1, "kept for it afterwards");
+}
+
+/// A layer named for a machine while a slow forget of it goes on is either
+/// still held and named, or gone and not named: never named and gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_added_during_a_slow_forget_never_outlives_the_layer() {
+    let alone = Alone::start();
+    let (going, other) = (MachineId::from("mch_t"), MachineId::from("mch_u"));
+    let layer = alone.brought("mch_t.18ed0001");
+    alone.add_kept_now(&going, &layer);
+    alone.memory.0.lock().unwrap().gives_up_takes = Some(Duration::from_millis(600));
+    let shared = Arc::clone(&alone.worker.shared);
+    let sweeping = std::thread::spawn(move || shared.sweep_left_over());
+    std::thread::sleep(Duration::from_millis(200));
+    let shared = Arc::clone(&alone.worker.shared);
+    let naming = {
+        let (other, layer) = (other.clone(), layer.clone());
+        std::thread::spawn(move || {
+            shared.add_kept(&other, &BTreeSet::from([layer]), "a test names it")
+        })
+    };
+    sweeping.join().unwrap();
+    naming.join().unwrap();
+    let held = alone.left_in_module().1.contains(&layer);
+    let named = alone
+        .kept(&other)
+        .iter()
+        .any(|(layers, _)| layers.contains(&layer));
+    assert_eq!(named, held, "named only while held");
+}
+
+/// A region left over names the layers it lay on until it is swept, even
+/// once the region is gone from the module: no forget takes them meanwhile.
+#[tokio::test]
+async fn a_left_over_region_s_entry_holds_its_layers_until_it_is_swept() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_v");
+    let under = alone.brought("mch_v.18ed0001");
+    let region = alone.made_over(&under, "mch_v.18ed0002");
+    alone.worker.shared.leave_over(&id, &region);
+    alone.memory.remove(&region.name).unwrap();
+    assert!(matches!(
+        alone
+            .worker
+            .shared
+            .forget_unused(&under, &BTreeSet::new(), None),
+        Ok(None)
+    ));
+    assert_eq!(alone.left_in_module(), (0, BTreeSet::from([under])));
+}
+
+/// What the module refuses to forget stays named, with why: after a region
+/// left over is removed, and when layers brought for a machine are given up.
+#[tokio::test]
+async fn refused_forgets_after_a_removal_or_of_brought_layers_stay_named() {
+    let refused = Some("their forget was refused or failed, and is tried again".to_owned());
+    let alone = Alone::start();
+    let id = MachineId::from("mch_w");
+    let under = alone.brought("mch_w.18ed0001");
+    let region = alone.made_over(&under, "mch_w.18ed0002");
+    alone.worker.shared.leave_over(&id, &region);
+    alone
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .forget_fails
+        .insert(under.clone());
+    alone.worker.shared.sweep_left_over();
+    assert_eq!(
+        alone.kept(&id),
+        vec![(vec![under.clone()], refused.clone())]
+    );
+    let brought_for = MachineId::from("mch_x");
+    let brought = alone.brought("mch_x.18ed0001");
+    alone
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .forget_fails
+        .insert(brought.clone());
+    alone
+        .worker
+        .shared
+        .give_up_or_keep_brought(&brought_for, &BTreeSet::from([brought.clone()]));
+    assert_eq!(alone.kept(&brought_for), vec![(vec![brought], refused)]);
 }

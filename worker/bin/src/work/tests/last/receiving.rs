@@ -257,6 +257,7 @@ fn what_is_left_over_is_read_back_from_its_file() {
             under: vec![MemoryLayerName::from("m.point")],
             attempt: Some("first".into()),
             kept: None,
+            refused_at: None,
         });
     std::fs::write(&path, serde_json::to_vec(&left).unwrap()).unwrap();
     assert_eq!(crate::work::left_over::load(&path), left);
