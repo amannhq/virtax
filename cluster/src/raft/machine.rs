@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio_stream::StreamExt;
 
 use super::{Applied, Log, Types, io};
-use crate::proto::{self, Change};
+use crate::proto::Change;
 use crate::state::State;
 use crate::{Agreed, Position, apply};
 
@@ -254,14 +254,6 @@ fn purge_bound(kept: Option<&LogIdOf<Types>>, base: Option<u64>) -> u64 {
 }
 
 /// Whether a build that applies `applies` can work on a state at `rules`.
-/// Why a node cannot take in `state` whole, if it cannot: a kind held as a
-/// table lists two rows of one key.
-fn unreadable(snapshot: &[u8]) -> Option<String> {
-    State::decode(snapshot)
-        .err()
-        .map(|unread| format!("the snapshot: {unread}"))
-}
-
 fn can_follow(applies: crate::proto::Applies, rules: u32) -> Result<(), String> {
     if applies.from <= rules && rules <= applies.to {
         return Ok(());
@@ -461,10 +453,10 @@ impl Machine {
         let told = crate::told::Told::default();
         let mut replayed = 0;
         let mut held = match &set_aside {
-            Some((_, snapshot)) => proto::State::decode(snapshot.as_slice())
-                .ok()
-                .and_then(|state| can_follow(applies, crate::rules_of(&state)).err())
-                .or_else(|| unreadable(snapshot)),
+            Some((_, snapshot)) => match State::decode(snapshot) {
+                Ok(state) => can_follow(applies, crate::rules_of(&state)).err(),
+                Err(unread) => Some(format!("the snapshot: {unread}")),
+            },
             None => None,
         }
         .or_else(|| can_follow(applies, crate::rules_of(&kept.state)).err());

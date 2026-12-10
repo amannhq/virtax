@@ -332,3 +332,70 @@ async fn a_learner_hears_each_change_with_the_trace_it_was_proposed_with() {
     .await
     .expect("the test finishes within two minutes");
 }
+
+fn account(issuer: &str, credential: u8) -> Change {
+    Change {
+        change: Some(change::Change::AcmeAccount(
+            virtax_cluster::proto::AcmeAccount {
+                issuer: issuer.to_owned(),
+                directory: format!("https://{issuer}.example/dir"),
+                credentials: vec![credential],
+            },
+        )),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_account_it_holds() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let keep = tempfile::tempdir().expect("a directory");
+        let all = addresses(17);
+        let common = common(&all[14..15]);
+        let control = up(&common, 0, keep.path()).await;
+        let at = all[16];
+        let worker = learner(&common, at, keep.path()).await;
+        propose(&control.cluster, account("le", 1)).await;
+        propose(&control.cluster, account("zs", 2)).await;
+        control
+            .cluster
+            .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
+                name: virtax_cluster::NodeName::from("worker-0".to_owned()),
+                at: virtax_cluster::NodeAddress::from(at.to_string()),
+            }))
+            .await
+            .expect("the leader takes the learner");
+        let last = propose(&control.cluster, network("net-0")).await;
+        reached(&worker.cluster, last).await;
+        worker.stop.cancel();
+        drop(worker);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::remove_dir_all(keep.path().join("worker-0")).expect("the copy is wiped");
+        compact(&common, all[14]).await;
+
+        let again = learner(&common, at, keep.path()).await;
+        reached(&again.cluster, last).await;
+        let (_, leader) = control.cluster.repository().agreed();
+        let (_, learned) = again.cluster.repository().agreed();
+        let issuers = |state: &virtax_cluster::state::State| -> Vec<String> {
+            state
+                .table::<virtax_cluster::state::Accounts>()
+                .in_order()
+                .map(|account| account.issuer.clone())
+                .collect()
+        };
+        assert_eq!(issuers(&leader), ["le", "zs"]);
+        assert_eq!(
+            issuers(&learned),
+            issuers(&leader),
+            "the snapshot carried every account"
+        );
+        assert!(
+            *learned == *leader,
+            "the learner holds the leader's state whole"
+        );
+        again.stop.cancel();
+        control.stop.cancel();
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}

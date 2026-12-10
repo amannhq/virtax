@@ -224,15 +224,13 @@ impl RaftNetworkV2<Types> for Peer {
         let at = snapshot.meta.last_log_id.as_ref().map_or(0, |id| id.index);
         let raft = serde_json::to_vec(&(vote, snapshot.meta))
             .map_err(|error| StreamingError::Network(NetworkError::new(&error)))?;
-        let state = prost::Message::decode(snapshot.snapshot.as_slice())
-            .map_err(|error| StreamingError::Network(NetworkError::new(&error)))?;
         let replica = self
             .replica
             .as_mut()
             .map_err(|why| StreamingError::Unreachable(Unreachable::new(&Failed(why.clone()))))?;
         let answer = replica
             .restore(RestoreRequest {
-                state: Some(state),
+                state: snapshot.snapshot,
                 at,
                 raft,
             })
