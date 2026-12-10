@@ -116,7 +116,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         layers: one(),
         taken: one(),
         regions: one(),
-        attempts: one(),
         pairings: one(),
         making: one(),
         images: one(),
@@ -152,10 +151,16 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         account("a", "x", 2),
         account("c", "x", 3),
     ];
-    let others = [(
-        "sessions",
-        vec![proto::KeptSession::default().encode_to_vec()],
-    )];
+    let others = [
+        (
+            "sessions",
+            vec![proto::KeptSession::default().encode_to_vec()],
+        ),
+        (
+            "attempts",
+            vec![proto::SignInAttempt::default().encode_to_vec()],
+        ),
+    ];
     let reference = prost_whole_with(&rest, &accounts, &others);
     let state = State::decode(&reference).expect("read");
     let bytes = state.encode();

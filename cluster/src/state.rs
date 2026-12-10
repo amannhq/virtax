@@ -88,7 +88,9 @@ pub mod kinds;
 pub mod table;
 pub mod touched;
 
-pub use kinds::{Accounts, Held, SessionByPerson, SessionIndexes, Sessions, Tables, Unreadable};
+pub use kinds::{
+    Accounts, Attempts, Held, SessionByPerson, SessionIndexes, Sessions, Tables, Unreadable,
+};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{

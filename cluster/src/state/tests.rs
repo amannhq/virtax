@@ -518,6 +518,13 @@ const OTHER_THINGS: &[(&str, &str)] = &[
     // the console's own sign-in sessions
     ("console/bin/src/questions.rs", "sessions"),
     ("console/bin/src/lib.rs", "sessions"),
+    // the console's sign-ins under way in a browser
+    ("console/bin/src/sessions.rs", "attempts"),
+    // the worker's attempts at laying a machine's layers
+    ("worker/bin/src/work/laying.rs", "attempts"),
+    ("worker/bin/src/work/tests/last/receiving.rs", "attempts"),
+    // the pool volume's tries of a command
+    ("worker/storage/pool/src/volume.rs", "attempts"),
 ];
 
 #[test]

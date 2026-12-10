@@ -1,5 +1,5 @@
 use super::{Answer, Applied, given, malformed, proto, start_session};
-use crate::state::State;
+use crate::state::{Attempts, State};
 
 fn later(until: Option<&prost_types::Timestamp>, made: Option<&prost_types::Timestamp>) -> bool {
     let at = |time: Option<&prost_types::Timestamp>| time.map(|time| (time.seconds, time.nanos));
@@ -11,9 +11,15 @@ fn later(until: Option<&prost_types::Timestamp>, made: Option<&prost_types::Time
 }
 
 fn prune(state: &mut State, made: Option<&prost_types::Timestamp>) {
-    state
-        .attempts
-        .retain(|attempt| later(attempt.until.as_ref(), made));
+    let gone: Vec<String> = state
+        .table::<Attempts>()
+        .in_order()
+        .filter(|attempt| !later(attempt.until.as_ref(), made))
+        .map(|attempt| attempt.id.clone())
+        .collect();
+    for id in &gone {
+        state.delete::<Attempts>(id);
+    }
     state
         .pairings
         .retain(|pairing| later(pairing.until.as_ref(), made));
@@ -33,21 +39,16 @@ pub fn begin_sign_in(state: &mut State, change: proto::BeginSignIn) -> Applied {
     if attempt.until.is_none() {
         return Err(malformed("when the sign-in is forgotten"));
     }
-    state.attempts.retain(|known| known.id != attempt.id);
-    state.attempts.push(attempt.clone());
+    state.delete::<Attempts>(&attempt.id);
+    let Ok(_) = state.put::<Attempts>(attempt.clone());
     Ok(Answer::of(&attempt))
 }
 
 pub fn take_sign_in(state: &mut State, change: proto::TakeSignIn) -> Applied {
     prune(state, change.made.as_ref());
-    let Some(at) = state
-        .attempts
-        .iter()
-        .position(|attempt| attempt.id == change.attempt)
-    else {
+    let Some(attempt) = state.delete::<Attempts>(&change.attempt) else {
         return not_waiting();
     };
-    let attempt = state.attempts.remove(at);
     Ok(Answer::of(&attempt))
 }
 
@@ -174,7 +175,7 @@ mod tests {
             refused_with(run(&mut state, take("a-2", at(700)))),
             "virtax.cluster.NotWaiting"
         );
-        assert!(state.attempts.is_empty());
+        assert!(state.table::<Attempts>().is_empty());
     }
 
     #[test]

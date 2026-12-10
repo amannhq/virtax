@@ -217,3 +217,80 @@ fn sessions_started_and_signed_out_keep_their_index_their_touched_and_their_copi
     }
     assert!(!state.table::<Sessions>().is_empty());
 }
+
+fn at(seconds: i64) -> Option<prost_types::Timestamp> {
+    Some(prost_types::Timestamp { seconds, nanos: 0 })
+}
+
+/// Whether a waiting row lasting `until` is still kept by a change made at
+/// `made`, as the waiting changes judge it.
+fn lasts(until: Option<&prost_types::Timestamp>, made: Option<&prost_types::Timestamp>) -> bool {
+    let at = |time: Option<&prost_types::Timestamp>| time.map(|time| (time.seconds, time.nanos));
+    match (at(until), at(made)) {
+        (Some(until), Some(made)) => until > made,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+#[test]
+fn sign_ins_begun_taken_and_pruned_are_the_list_they_were_row_for_row() {
+    let mut state = State::default();
+    let mut list: Vec<proto::SignInAttempt> = Vec::new();
+    let mut dice = 5u64;
+    let mut clock = 1_000i64;
+    for _ in 0..1_500 {
+        let roll = xorshift(&mut dice);
+        clock += (roll % 7) as i64;
+        let id = format!("a{}", roll % 17);
+        let made = at(clock);
+        let change = match roll / 17 % 3 {
+            0 => Change::TakeSignIn(proto::TakeSignIn {
+                attempt: id.clone(),
+                made,
+            }),
+            _ => Change::BeginSignIn(proto::BeginSignIn {
+                attempt: Some(proto::SignInAttempt {
+                    id: id.clone(),
+                    nonce: format!("n{roll}"),
+                    until: at(clock + (roll % 60) as i64),
+                }),
+                made,
+            }),
+        };
+        list.retain(|attempt| lasts(attempt.until.as_ref(), made.as_ref()));
+        let outcome = applied(&mut state, change.clone(), |before, after, touched| {
+            follows::<crate::state::Attempts>(before, after, touched, "attempts");
+        });
+        match change {
+            Change::BeginSignIn(begin) => {
+                let attempt = begin.attempt.expect("an attempt");
+                list.retain(|known| known.id != attempt.id);
+                list.push(attempt);
+                assert!(matches!(outcome, Outcome::Done(_)));
+            }
+            Change::TakeSignIn(take) => {
+                match list.iter().position(|known| known.id == take.attempt) {
+                    Some(found) => {
+                        let taken = list.remove(found);
+                        let Outcome::Done(answer) = outcome else {
+                            panic!("refused a sign-in that waits");
+                        };
+                        assert_eq!(answer.decode::<proto::SignInAttempt>().ok(), Some(taken));
+                    }
+                    None => assert!(matches!(outcome, Outcome::Refused(_))),
+                }
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            state
+                .table::<crate::state::Attempts>()
+                .in_order()
+                .cloned()
+                .collect::<Vec<_>>(),
+            list,
+            "the attempts, in the list's order"
+        );
+    }
+}

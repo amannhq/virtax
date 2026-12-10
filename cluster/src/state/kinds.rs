@@ -13,6 +13,7 @@ use crate::proto;
 pub struct Tables {
     accounts: Table<Accounts>,
     sessions: Table<Sessions>,
+    attempts: Table<Attempts>,
 }
 
 /// A kind held in [`Tables`].
@@ -110,6 +111,40 @@ impl Held for Sessions {
     }
 }
 
+/// The sign-ins under way, by id: a begin puts its attempt last, taking out
+/// any of its id; each waiting change first takes out those whose time is
+/// up (`apply::waiting`).
+pub struct Attempts;
+
+impl Kind for Attempts {
+    const FIELD: &'static str = "attempts";
+    type Key = String;
+    type Row = proto::SignInAttempt;
+    type Indexes = NoIndexes;
+
+    fn key(row: &proto::SignInAttempt) -> String {
+        row.id.clone()
+    }
+}
+
+impl Held for Attempts {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.attempts
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.attempts
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.attempts()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.attempts_mut()
+    }
+}
+
 /// The field number of `field` in the agreed state, as its descriptor
 /// declares it.
 fn number(field: &str) -> u32 {
@@ -179,9 +214,11 @@ impl Tables {
     pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
         touched.whole::<Accounts>();
         touched.whole::<Sessions>();
+        touched.whole::<Attempts>();
         Ok(Self {
             accounts: Table::of(read::<Accounts>(whole)?)?,
             sessions: Table::of(read::<Sessions>(whole)?)?,
+            attempts: Table::of(read::<Attempts>(whole)?)?,
         })
     }
 
@@ -190,6 +227,7 @@ impl Tables {
     pub(super) fn none(touched: &mut Touched) -> Self {
         touched.whole::<Accounts>();
         touched.whole::<Sessions>();
+        touched.whole::<Attempts>();
         Self::default()
     }
 
@@ -200,9 +238,12 @@ impl Tables {
         written(&self.accounts, &mut accounts);
         let mut sessions = Vec::new();
         written(&self.sessions, &mut sessions);
+        let mut attempts = Vec::new();
+        written(&self.attempts, &mut attempts);
         let mut fields = vec![
             (number(Accounts::FIELD), accounts),
             (number(Sessions::FIELD), sessions),
+            (number(Attempts::FIELD), attempts),
         ];
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
@@ -211,7 +252,7 @@ impl Tables {
 
     /// How long the fields held as tables are, written.
     pub(super) fn encoded_len(&self) -> usize {
-        length(&self.accounts) + length(&self.sessions)
+        length(&self.accounts) + length(&self.sessions) + length(&self.attempts)
     }
 
     /// The agreed state written whole: `rest` (the agreed state without the

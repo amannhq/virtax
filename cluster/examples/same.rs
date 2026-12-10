@@ -9,7 +9,7 @@
     reason = "a tool that compares two agreed states read from files, field by field"
 )]
 
-use virtax_cluster::state::{Accounts, Sessions, State};
+use virtax_cluster::state::{Accounts, Attempts, Sessions, State};
 
 fn read(path: &str) -> std::io::Result<State> {
     State::decode(&std::fs::read(path)?).map_err(std::io::Error::other)
@@ -117,7 +117,6 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
         layers,
         taken,
         regions,
-        attempts,
         pairings,
         making,
         images,
@@ -139,6 +138,9 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
     }
     if a.table::<Sessions>() != b.table::<Sessions>() {
         differ.push("sessions");
+    }
+    if a.table::<Attempts>() != b.table::<Attempts>() {
+        differ.push("attempts");
     }
     differ
 }
