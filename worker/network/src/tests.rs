@@ -451,6 +451,7 @@ fn routes(first: &TapName) -> Routes {
         nets: vec![
             NetRoute {
                 owner: String::new(),
+                name: String::new(),
                 address: Ipv4Addr::new(10, 1, 2, 3),
                 network: NetworkId::new("network-a"),
                 place: Place::Here { tap: first.clone() },
@@ -467,6 +468,7 @@ fn routes(first: &TapName) -> Routes {
             },
             NetRoute {
                 owner: String::new(),
+                name: String::new(),
                 address: Ipv4Addr::new(10, 1, 2, 4),
                 network: NetworkId::new("network-a"),
                 place: Place::On { worker: OTHER },
@@ -720,6 +722,82 @@ fn a_move_holds_until_the_cluster_has_the_net_in_the_same_place() {
             ),
             Err(crate::Error::NoNet(_))
         ));
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_net_whose_rules_cannot_be_carried_out_is_closed_and_every_other_net_is_routed() {
+    isolated("closed", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let first = tap("vx-closed");
+        network
+            .tap(&first, Ipv4Addr::new(10, 1, 2, 3))
+            .expect("the tap");
+        let device = system::index(DEVICE).expect("the device");
+        let ports: Vec<Ports> = (1..=33)
+            .map(|port| Ports::one(port).expect("a port"))
+            .collect();
+        let allow = |ports: &[Ports]| {
+            Egress::Rules(vec![Rule {
+                action: Action::Allow,
+                to: Block::new(Ipv4Addr::new(10, 9, 0, 0), 16).expect("a block"),
+                protocol: Some(Protocol::Tcp),
+                ports: ports.to_vec(),
+            }])
+        };
+        let mut given = routes(&first);
+        given.nets[0].owner = "mch_closed".to_owned();
+        given.nets[0].name = "eth0".to_owned();
+        given.nets[0].egress = allow(&ports);
+        for (last, egress) in [(5, Egress::Nothing), (6, allow(&ports[..32]))] {
+            given.nets.push(NetRoute {
+                address: Ipv4Addr::new(10, 1, 2, last),
+                egress,
+                ..given.nets[1].clone()
+            });
+        }
+        let verdicts = |network: &mut Network| {
+            let egress: Vec<(Address, maps::Egress)> = ordered(network, names::EGRESS);
+            egress
+                .iter()
+                .map(|(address, egress)| (address[3], egress.verdict, egress.count))
+                .collect::<Vec<_>>()
+        };
+
+        network
+            .apply(&given)
+            .expect("one net's rules hold up no other");
+        assert_eq!(
+            verdicts(&mut network),
+            [
+                (3, maps::verdict::NOTHING, 0),
+                (4, maps::verdict::EVERYTHING, 0),
+                (5, maps::verdict::NOTHING, 0),
+                (6, maps::verdict::RULES, 32),
+            ]
+        );
+        let nets: Vec<(Address, maps::Net)> = ordered(&mut network, names::NETS);
+        assert_eq!(nets.len(), 4, "the closed net is routed too");
+        let mut routed = network.netlink.routes(device).expect("routes");
+        routed.sort_unstable();
+        assert_eq!(
+            routed,
+            [3, 4, 5, 6].map(|last| Ipv4Addr::new(10, 1, 2, last))
+        );
+
+        given.nets[0].egress = allow(&ports[..32]);
+        network.apply(&given).expect("apply the corrected list");
+        assert_eq!(
+            verdicts(&mut network),
+            [
+                (3, maps::verdict::RULES, 32),
+                (4, maps::verdict::EVERYTHING, 0),
+                (5, maps::verdict::NOTHING, 0),
+                (6, maps::verdict::RULES, 32),
+            ],
+            "the corrected list opens the net again"
+        );
     });
 }
 

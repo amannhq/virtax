@@ -5,7 +5,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use virtax_network_maps::{self as maps, MOST_BLOCKS, MOST_RULES};
 
 use crate::{
-    Action, Block, Egress, Error, Flow, NetworkId, Position, Protocol, PublicRoute, Rule, Transport,
+    Action, Block, Egress, Error, Flow, NetRoute, NetworkId, Position, Protocol, PublicRoute, Rule,
+    Transport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,13 +62,43 @@ const NO_RULE: maps::Rule = maps::Rule {
     _pad: [0; 2],
 };
 
-pub(crate) fn egress(address: Ipv4Addr, egress: &Egress) -> Result<maps::Egress, Error> {
-    let mut entry = maps::Egress {
-        verdict: maps::verdict::EVERYTHING,
+fn verdict(verdict: u8) -> maps::Egress {
+    maps::Egress {
+        verdict,
         count: 0,
         _pad: [0; 2],
         rules: [NO_RULE; MOST_RULES],
-    };
+    }
+}
+
+/// A net whose rules cannot be carried out, and why.
+pub(crate) struct Closed<'a> {
+    pub(crate) net: &'a NetRoute,
+    pub(crate) why: Error,
+}
+
+/// Each net's egress entry by its address. A net whose rules cannot be
+/// carried out lets nothing out, and is among the closed; every other net
+/// gets its own entry as if that one were not there.
+pub(crate) fn egresses<'a>(
+    nets: impl IntoIterator<Item = &'a NetRoute>,
+) -> (HashMap<maps::Address, maps::Egress>, Vec<Closed<'a>>) {
+    let mut closed = Vec::new();
+    let entries = nets
+        .into_iter()
+        .map(|net| {
+            let entry = egress(net.address, &net.egress).unwrap_or_else(|why| {
+                closed.push(Closed { net, why });
+                verdict(maps::verdict::NOTHING)
+            });
+            (net.address.octets(), entry)
+        })
+        .collect();
+    (entries, closed)
+}
+
+pub(crate) fn egress(address: Ipv4Addr, egress: &Egress) -> Result<maps::Egress, Error> {
+    let mut entry = verdict(maps::verdict::EVERYTHING);
     match egress {
         Egress::Everything => {}
         Egress::Nothing => entry.verdict = maps::verdict::NOTHING,
@@ -319,8 +350,10 @@ mod tests {
 
     use virtax_network_maps::{self as maps, MOST_RULES};
 
-    use super::{Changes, Located, always, changes, egress, net, number, replaces};
-    use crate::{Action, Block, Egress, Error, NetworkId, Ports, Position, Protocol, Rule};
+    use super::{Changes, Located, always, changes, egress, egresses, net, number, replaces};
+    use crate::{
+        Action, Block, Egress, Error, NetRoute, NetworkId, Place, Ports, Position, Protocol, Rule,
+    };
 
     fn rule(
         action: Action,
@@ -449,6 +482,100 @@ mod tests {
             panic!("33 entries cannot fit in {MOST_RULES}");
         };
         assert_eq!(entries, 33);
+    }
+
+    fn route(last: u8, egress: Egress) -> NetRoute {
+        NetRoute {
+            address: Ipv4Addr::new(10, 0, 0, last),
+            network: NetworkId::new("n"),
+            place: Place::On {
+                worker: Ipv4Addr::new(10, 20, 0, 1),
+            },
+            egress,
+            at: Position(1),
+            owner: format!("mch_{last}"),
+            name: "eth0".to_owned(),
+        }
+    }
+
+    fn verdicts(entries: &HashMap<maps::Address, maps::Egress>) -> Vec<(u8, u8, u8)> {
+        let mut seen: Vec<_> = entries
+            .iter()
+            .map(|(address, entry)| (address[3], entry.verdict, entry.count))
+            .collect();
+        seen.sort_unstable();
+        seen
+    }
+
+    #[test]
+    fn a_net_whose_rules_cannot_be_carried_out_lets_nothing_out_and_holds_up_no_other() {
+        let ports: Vec<(u16, u16)> = (1..=33).map(|port| (port, port)).collect();
+        let over = |last| {
+            Egress::Rules(vec![rule(
+                Action::Allow,
+                (Ipv4Addr::new(10, 0, 0, last), 32),
+                None,
+                &ports,
+            )])
+        };
+        let fits = Egress::Rules(vec![rule(
+            Action::Deny,
+            (Ipv4Addr::new(192, 168, 0, 0), 16),
+            Some(Protocol::Tcp),
+            &[(22, 22), (80, 90)],
+        )]);
+        let mut nets = vec![
+            route(2, Egress::Everything),
+            route(3, over(3)),
+            route(4, fits.clone()),
+            route(5, Egress::Nothing),
+        ];
+        let (entries, closed) = egresses(&nets);
+        assert_eq!(
+            verdicts(&entries),
+            [
+                (2, maps::verdict::EVERYTHING, 0),
+                (3, maps::verdict::NOTHING, 0),
+                (4, maps::verdict::RULES, 2),
+                (5, maps::verdict::NOTHING, 0),
+            ]
+        );
+        let closed: Vec<_> = closed
+            .iter()
+            .map(|closed| {
+                (
+                    closed.net.owner.as_str(),
+                    closed.net.name.as_str(),
+                    &closed.why,
+                )
+            })
+            .collect();
+        assert!(
+            matches!(
+                closed.as_slice(),
+                [("mch_3", "eth0", Error::Rules { entries: 33, .. })]
+            ),
+            "only the net over the limit is closed, named by machine and net"
+        );
+
+        nets[1].egress = Egress::Rules(vec![rule(
+            Action::Allow,
+            (Ipv4Addr::new(10, 0, 0, 3), 32),
+            None,
+            &ports[..32],
+        )]);
+        let (entries, closed) = egresses(&nets);
+        assert!(closed.is_empty());
+        assert_eq!(
+            verdicts(&entries),
+            [
+                (2, maps::verdict::EVERYTHING, 0),
+                (3, maps::verdict::RULES, 32),
+                (4, maps::verdict::RULES, 2),
+                (5, maps::verdict::NOTHING, 0),
+            ],
+            "the corrected list opens the net again"
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use tonic::{Code, Status};
 use virtax_cluster::proto::{Malformed, RecordKind};
 use virtax_machine::proto::{
-    AddressBlocks, Device, Egress, NotAName, OverLimit, device, egress, over_limit,
+    AddressBlocks, Device, Egress, NotAName, OverLimit, Rule, device, egress, over_limit,
 };
 
 use crate::failure;
@@ -21,9 +21,15 @@ fn over(what: over_limit::What) -> Status {
     )
 }
 
+/// How many rules a list counts as: a rule once for each port or span of
+/// ports it names, and once when it names none.
+fn counted(rules: &[Rule]) -> usize {
+    rules.iter().map(|rule| rule.ports.len().max(1)).sum()
+}
+
 pub fn rules(egress: Option<&Egress>) -> Result<(), Status> {
     match egress.and_then(|egress| egress.egress.as_ref()) {
-        Some(egress::Egress::Rules(rules)) if rules.rules.len() > RULES => {
+        Some(egress::Egress::Rules(rules)) if counted(&rules.rules) > RULES => {
             Err(over(over_limit::What::Rules))
         }
         _ => Ok(()),
@@ -145,7 +151,90 @@ fn malformed(what: &str) -> Status {
 
 #[cfg(test)]
 mod tests {
+    use virtax_machine::proto::{PortOrRange, PortRange, Rules, port_or_range};
+
     use super::*;
+
+    fn port(port: u32) -> PortOrRange {
+        PortOrRange {
+            port_or_range: Some(port_or_range::PortOrRange::Port(port)),
+        }
+    }
+
+    fn span(from: u32, to: u32) -> PortOrRange {
+        PortOrRange {
+            port_or_range: Some(port_or_range::PortOrRange::Ports(PortRange { from, to })),
+        }
+    }
+
+    fn rule(ports: Vec<PortOrRange>) -> Rule {
+        Rule {
+            to: "10.0.0.0/8".to_owned(),
+            ports,
+            ..Default::default()
+        }
+    }
+
+    fn given(rules: Vec<Rule>) -> Egress {
+        Egress {
+            egress: Some(egress::Egress::Rules(Rules { rules })),
+        }
+    }
+
+    fn refused_as_rules(refused: Status) {
+        assert_eq!(refused.code(), Code::InvalidArgument);
+        let detail: OverLimit =
+            virtax_program::failure_detail(&refused, "virtax.machine.OverLimit")
+                .expect("the refusal says what is over");
+        assert_eq!(detail.what(), over_limit::What::Rules);
+    }
+
+    #[test]
+    fn a_rule_counts_once_for_each_port_or_span_it_names_and_once_when_it_names_none() {
+        let ports = |count: u32| (0..count).map(|at| port(1000 + at)).collect::<Vec<_>>();
+        let at_most = given(vec![
+            rule(Vec::new()),
+            rule(vec![span(80, 90)]),
+            rule(ports(30)),
+        ]);
+        assert!(rules(Some(&at_most)).is_ok(), "1 + 1 + 30 is 32");
+        let one_more = given(vec![
+            rule(Vec::new()),
+            rule(vec![span(80, 90)]),
+            rule(ports(31)),
+        ]);
+        refused_as_rules(rules(Some(&one_more)).unwrap_err());
+
+        let one_rule_over = given(vec![rule(ports(33))]);
+        refused_as_rules(rules(Some(&one_rule_over)).unwrap_err());
+        let no_ports = given((0..32).map(|_| rule(Vec::new())).collect());
+        assert!(rules(Some(&no_ports)).is_ok());
+        let spans = given(vec![rule(
+            (0..32).map(|at| span(at * 10 + 1, at * 10 + 9)).collect(),
+        )]);
+        assert!(
+            rules(Some(&spans)).is_ok(),
+            "a span counts once, whatever it spans"
+        );
+        let spans_over = given(vec![rule(
+            (0..33).map(|at| span(at * 10 + 1, at * 10 + 9)).collect(),
+        )]);
+        refused_as_rules(rules(Some(&spans_over)).unwrap_err());
+    }
+
+    #[test]
+    fn a_device_list_is_refused_when_any_of_its_nets_has_rules_over_the_count() {
+        let net = |rules: Vec<Rule>| Device {
+            kind: Some(device::Kind::Net(virtax_machine::proto::NetDevice {
+                name: "eth0".to_owned(),
+                egress: Some(given(rules)),
+                ..Default::default()
+            })),
+        };
+        let ports = (0..33).map(|at| port(1000 + at)).collect::<Vec<_>>();
+        assert!(devices(&[net(vec![rule(ports[..32].to_vec())])]).is_ok());
+        refused_as_rules(devices(&[net(vec![rule(ports)])]).unwrap_err());
+    }
 
     #[test]
     fn a_nets_names_are_names_dns_allows_kept_in_lower_case() {

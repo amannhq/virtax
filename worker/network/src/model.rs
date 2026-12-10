@@ -140,6 +140,8 @@ pub struct NetRoute {
     /// connection this worker keeps for it forgotten: a machine never
     /// inherits the connections of one that had its address before.
     pub owner: String,
+    /// The net's name in its machine; empty when the routes do not say.
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
