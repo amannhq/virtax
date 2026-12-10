@@ -155,6 +155,12 @@ pub enum Egress {
     Everything,
     Nothing,
     Rules(Vec<Rule>),
+    /// Rules of which the one at `rule`, counted from 0, cannot be read:
+    /// the net lets nothing out rather than carry out a part of them.
+    Unread {
+        rule: usize,
+        why: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

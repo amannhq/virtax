@@ -102,6 +102,13 @@ pub(crate) fn egress(address: Ipv4Addr, egress: &Egress) -> Result<maps::Egress,
     match egress {
         Egress::Everything => {}
         Egress::Nothing => entry.verdict = maps::verdict::NOTHING,
+        Egress::Unread { rule, why } => {
+            return Err(Error::RuleNotRead {
+                address,
+                rule: *rule,
+                why: why.clone(),
+            });
+        }
         Egress::Rules(rules) => {
             let flat: Vec<maps::Rule> = rules.iter().flat_map(flatten).collect();
             let count = u8::try_from(flat.len())
@@ -576,6 +583,31 @@ mod tests {
             ],
             "the corrected list opens the net again"
         );
+    }
+
+    #[test]
+    fn a_net_with_a_rule_that_cannot_be_read_lets_nothing_out_and_holds_up_no_other() {
+        let unread = Egress::Unread {
+            rule: 1,
+            why: "70000 is not a port".to_owned(),
+        };
+        let nets = vec![route(2, Egress::Everything), route(3, unread)];
+        let (entries, closed) = egresses(&nets);
+        assert_eq!(
+            verdicts(&entries),
+            [
+                (2, maps::verdict::EVERYTHING, 0),
+                (3, maps::verdict::NOTHING, 0)
+            ]
+        );
+        assert!(matches!(
+            closed.as_slice(),
+            [super::Closed {
+                why: Error::RuleNotRead { rule: 1, .. },
+                ..
+            }]
+        ));
+        assert_eq!(closed[0].net.owner, "mch_3");
     }
 
     #[test]

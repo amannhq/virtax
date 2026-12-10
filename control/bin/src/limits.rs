@@ -1,9 +1,10 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use tonic::{Code, Status};
 use virtax_cluster::proto::{Malformed, RecordKind};
 use virtax_machine::proto::{
-    AddressBlocks, Device, Egress, NotAName, OverLimit, Rule, device, egress, over_limit,
+    AddressBlocks, Device, Egress, NotAName, OverLimit, PortOrRange, Rule, RuleNotRead, device,
+    egress, over_limit, port_or_range, rule_not_read,
 };
 
 use crate::failure;
@@ -27,10 +28,68 @@ fn counted(rules: &[Rule]) -> usize {
     rules.iter().map(|rule| rule.ports.len().max(1)).sum()
 }
 
+/// Whether `to` is a block of addresses: an address and a prefix length no
+/// longer than the address, or an address alone, a block of one.
+fn a_block(to: &str) -> bool {
+    let (address, prefix) = match to.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (to, None),
+    };
+    let longest = match address.parse::<IpAddr>() {
+        Ok(IpAddr::V4(_)) => 32,
+        Ok(IpAddr::V6(_)) => 128,
+        Err(_) => return false,
+    };
+    prefix.is_none_or(|prefix| prefix.parse::<u8>().is_ok_and(|length| length <= longest))
+}
+
+fn a_port(port: u32) -> bool {
+    (1..=u32::from(u16::MAX)).contains(&port)
+}
+
+/// Whether each port is one, from 1 to 65535, and each span goes from a
+/// port to the same or a later one.
+fn ports_read(ports: &[PortOrRange]) -> bool {
+    ports.iter().all(|ports| match &ports.port_or_range {
+        Some(port_or_range::PortOrRange::Port(port)) => a_port(*port),
+        Some(port_or_range::PortOrRange::Ports(span)) => {
+            a_port(span.from) && a_port(span.to) && span.from <= span.to
+        }
+        None => false,
+    })
+}
+
+fn not_read(rule: usize, what: rule_not_read::What) -> Status {
+    failure::failure(
+        Code::InvalidArgument,
+        "a rule's addresses or ports cannot be read",
+        "virtax.machine.RuleNotRead",
+        &RuleNotRead {
+            rule: u32::try_from(rule).unwrap_or(u32::MAX),
+            what: what as i32,
+        },
+    )
+}
+
+/// The first rule that cannot be read, whole, before the list is counted.
+fn read(rules: &[Rule]) -> Result<(), Status> {
+    rules.iter().enumerate().try_for_each(|(at, rule)| {
+        match (a_block(&rule.to), ports_read(&rule.ports)) {
+            (false, _) => Err(not_read(at, rule_not_read::What::To)),
+            (true, false) => Err(not_read(at, rule_not_read::What::Ports)),
+            (true, true) => Ok(()),
+        }
+    })
+}
+
 pub fn rules(egress: Option<&Egress>) -> Result<(), Status> {
     match egress.and_then(|egress| egress.egress.as_ref()) {
-        Some(egress::Egress::Rules(rules)) if counted(&rules.rules) > RULES => {
-            Err(over(over_limit::What::Rules))
+        Some(egress::Egress::Rules(rules)) => {
+            read(&rules.rules)?;
+            if counted(&rules.rules) > RULES {
+                return Err(over(over_limit::What::Rules));
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -220,6 +279,101 @@ mod tests {
             (0..33).map(|at| span(at * 10 + 1, at * 10 + 9)).collect(),
         )]);
         refused_as_rules(rules(Some(&spans_over)).unwrap_err());
+    }
+
+    fn not_read_as(refused: Status, rule: u32, what: rule_not_read::What) {
+        assert_eq!(refused.code(), Code::InvalidArgument);
+        let detail: RuleNotRead =
+            virtax_program::failure_detail(&refused, "virtax.machine.RuleNotRead")
+                .expect("the refusal says which rule");
+        assert_eq!((detail.rule, detail.what()), (rule, what));
+    }
+
+    fn to(to: &str, ports: Vec<PortOrRange>) -> Rule {
+        Rule {
+            to: to.to_owned(),
+            ..rule(ports)
+        }
+    }
+
+    #[test]
+    fn a_rule_whose_addresses_or_ports_cannot_be_read_is_refused_by_its_place_in_the_list() {
+        let fine = || to("10.0.0.0/8", vec![port(80)]);
+        for read in [
+            "10.0.0.0/8",
+            "203.0.113.7",
+            "0.0.0.0/0",
+            "203.0.113.7/32",
+            "2001:db8::/32",
+            "::/0",
+        ] {
+            assert!(
+                rules(Some(&given(vec![to(read, Vec::new())]))).is_ok(),
+                "{read}"
+            );
+        }
+        for block in [
+            "",
+            " ",
+            "10.0.0.0/33",
+            "10.0.0.0/",
+            "10.0.0/8",
+            "10.0.0.0/8/8",
+            "10.0.0.0/-1",
+            "example.com",
+            "2001:db8::/129",
+        ] {
+            not_read_as(
+                rules(Some(&given(vec![fine(), to(block, Vec::new())]))).unwrap_err(),
+                1,
+                rule_not_read::What::To,
+            );
+        }
+        for (ports, wrong) in [
+            (
+                vec![port(1), port(65535), span(1, 65535), span(80, 80)],
+                false,
+            ),
+            (vec![port(0)], true),
+            (vec![port(65536)], true),
+            (vec![port(70000)], true),
+            (vec![span(0, 80)], true),
+            (vec![span(80, 65536)], true),
+            (vec![span(90, 80)], true),
+            (
+                vec![
+                    port(80),
+                    PortOrRange {
+                        port_or_range: None,
+                    },
+                ],
+                true,
+            ),
+        ] {
+            let given = given(vec![fine(), fine(), to("10.0.0.0/8", ports.clone())]);
+            match wrong {
+                false => assert!(rules(Some(&given)).is_ok(), "{ports:?}"),
+                true => not_read_as(
+                    rules(Some(&given)).unwrap_err(),
+                    2,
+                    rule_not_read::What::Ports,
+                ),
+            }
+        }
+        not_read_as(
+            rules(Some(&given(vec![to("nowhere", vec![port(0)])]))).unwrap_err(),
+            0,
+            rule_not_read::What::To,
+        );
+        let unread_and_long = given(vec![
+            to("10.0.0.0/8", (1..=40).map(port).collect()),
+            to("10.0.0.0/8", vec![port(0)]),
+        ]);
+        not_read_as(
+            rules(Some(&unread_and_long)).unwrap_err(),
+            1,
+            rule_not_read::What::Ports,
+        );
     }
 
     #[test]

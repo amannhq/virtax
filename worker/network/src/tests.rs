@@ -750,7 +750,11 @@ fn a_net_whose_rules_cannot_be_carried_out_is_closed_and_every_other_net_is_rout
         given.nets[0].owner = "mch_closed".to_owned();
         given.nets[0].name = "eth0".to_owned();
         given.nets[0].egress = allow(&ports);
-        for (last, egress) in [(5, Egress::Nothing), (6, allow(&ports[..32]))] {
+        let unread = Egress::Unread {
+            rule: 0,
+            why: "70000 is not a port".to_owned(),
+        };
+        for (last, egress) in [(5, Egress::Nothing), (6, allow(&ports[..32])), (7, unread)] {
             given.nets.push(NetRoute {
                 address: Ipv4Addr::new(10, 1, 2, last),
                 egress,
@@ -775,19 +779,21 @@ fn a_net_whose_rules_cannot_be_carried_out_is_closed_and_every_other_net_is_rout
                 (4, maps::verdict::EVERYTHING, 0),
                 (5, maps::verdict::NOTHING, 0),
                 (6, maps::verdict::RULES, 32),
+                (7, maps::verdict::NOTHING, 0),
             ]
         );
         let nets: Vec<(Address, maps::Net)> = ordered(&mut network, names::NETS);
-        assert_eq!(nets.len(), 4, "the closed net is routed too");
+        assert_eq!(nets.len(), 5, "the closed nets are routed too");
         let mut routed = network.netlink.routes(device).expect("routes");
         routed.sort_unstable();
         assert_eq!(
             routed,
-            [3, 4, 5, 6].map(|last| Ipv4Addr::new(10, 1, 2, last))
+            [3, 4, 5, 6, 7].map(|last| Ipv4Addr::new(10, 1, 2, last))
         );
 
         given.nets[0].egress = allow(&ports[..32]);
-        network.apply(&given).expect("apply the corrected list");
+        given.nets[4].egress = allow(&ports[..1]);
+        network.apply(&given).expect("apply the corrected lists");
         assert_eq!(
             verdicts(&mut network),
             [
@@ -795,6 +801,7 @@ fn a_net_whose_rules_cannot_be_carried_out_is_closed_and_every_other_net_is_rout
                 (4, maps::verdict::EVERYTHING, 0),
                 (5, maps::verdict::NOTHING, 0),
                 (6, maps::verdict::RULES, 32),
+                (7, maps::verdict::RULES, 1),
             ],
             "the corrected list opens the net again"
         );

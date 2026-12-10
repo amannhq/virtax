@@ -39,33 +39,55 @@ fn block(text: &str) -> Option<Block> {
     Block::new(address.parse().ok()?, prefix).ok()
 }
 
-fn ports(ports: &model::PortOrRange) -> Option<Ports> {
-    match ports.port_or_range.as_ref()? {
-        model::port_or_range::PortOrRange::Port(port) => {
-            Ports::one(u16::try_from(*port).ok()?).ok()
+fn ports(ports: &model::PortOrRange) -> Result<Ports, String> {
+    let port = |port: u32| u16::try_from(port).map_err(|_| format!("{port} is not a port"));
+    match ports.port_or_range.as_ref() {
+        Some(model::port_or_range::PortOrRange::Port(one)) => {
+            Ports::one(port(*one)?).map_err(|error| error.to_string())
         }
-        model::port_or_range::PortOrRange::Ports(range) => Ports::new(
-            u16::try_from(range.from).ok()?,
-            u16::try_from(range.to).ok()?,
-        )
-        .ok(),
+        Some(model::port_or_range::PortOrRange::Ports(range)) => {
+            Ports::new(port(range.from)?, port(range.to)?).map_err(|error| error.to_string())
+        }
+        None => Err("a port that is neither a port nor a span".to_owned()),
     }
 }
 
-fn rule(rule: &model::Rule) -> Option<Rule> {
-    Some(Rule {
-        action: match rule.action() {
-            model::rule::Action::Allow => Action::Allow,
-            model::rule::Action::Deny => Action::Deny,
-        },
-        to: block(&rule.to)?,
-        protocol: rule.protocol.map(|_| match rule.protocol() {
-            model::rule::Protocol::Tcp => Protocol::Tcp,
-            model::rule::Protocol::Udp => Protocol::Udp,
-            model::rule::Protocol::Icmp => Protocol::Icmp,
-        }),
-        ports: rule.ports.iter().filter_map(ports).collect(),
-    })
+/// A rule as written, or why it cannot be read; `None` for a rule about
+/// IPv6 addresses, which match nothing a machine can send.
+fn rule(rule: &model::Rule) -> Result<Option<Rule>, String> {
+    let action = match model::rule::Action::try_from(rule.action) {
+        Ok(model::rule::Action::Allow) => Action::Allow,
+        Ok(model::rule::Action::Deny) => Action::Deny,
+        Err(_) => return Err(format!("{} is not an action", rule.action)),
+    };
+    let protocol = match rule.protocol.map(model::rule::Protocol::try_from) {
+        None => None,
+        Some(Ok(model::rule::Protocol::Tcp)) => Some(Protocol::Tcp),
+        Some(Ok(model::rule::Protocol::Udp)) => Some(Protocol::Udp),
+        Some(Ok(model::rule::Protocol::Icmp)) => Some(Protocol::Icmp),
+        Some(Err(_)) => return Err(format!("{:?} is not a protocol", rule.protocol)),
+    };
+    let ports = rule.ports.iter().map(ports).collect::<Result<_, _>>()?;
+    let to = match block(&rule.to) {
+        Some(to) => to,
+        None if ipv6_block(&rule.to) => return Ok(None),
+        None => return Err(format!("{:?} is not a block of addresses", rule.to)),
+    };
+    Ok(Some(Rule {
+        action,
+        to,
+        protocol,
+        ports,
+    }))
+}
+
+fn ipv6_block(text: &str) -> bool {
+    let (address, prefix) = match text.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (text, None),
+    };
+    address.parse::<std::net::Ipv6Addr>().is_ok()
+        && prefix.is_none_or(|prefix| prefix.parse::<u8>().is_ok_and(|length| length <= 128))
 }
 
 fn egress(egress: Option<&model::Egress>) -> Egress {
@@ -73,7 +95,15 @@ fn egress(egress: Option<&model::Egress>) -> Egress {
         None | Some(model::egress::Egress::Everything(true)) => Egress::Everything,
         Some(model::egress::Egress::Everything(false)) => Egress::Nothing,
         Some(model::egress::Egress::Rules(rules)) => {
-            Egress::Rules(rules.rules.iter().filter_map(rule).collect())
+            let mut read = Vec::with_capacity(rules.rules.len());
+            for (at, written) in rules.rules.iter().enumerate() {
+                match rule(written) {
+                    Ok(Some(rule)) => read.push(rule),
+                    Ok(None) => {}
+                    Err(why) => return Egress::Unread { rule: at, why },
+                }
+            }
+            Egress::Rules(read)
         }
     }
 }
@@ -238,6 +268,149 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    fn with_rules(mut placed: cluster::Placed, rules: Vec<model::Rule>) -> cluster::Placed {
+        if let Some(model::device::Kind::Net(net)) = placed
+            .shape
+            .as_mut()
+            .and_then(|shape| shape.devices.first_mut())
+            .and_then(|device| device.kind.as_mut())
+        {
+            net.egress = Some(model::Egress {
+                egress: Some(model::egress::Egress::Rules(model::Rules { rules })),
+            });
+        }
+        placed
+    }
+
+    fn written(
+        action: model::rule::Action,
+        to: &str,
+        ports: Vec<model::port_or_range::PortOrRange>,
+    ) -> model::Rule {
+        model::Rule {
+            action: action as i32,
+            to: to.into(),
+            protocol: Some(model::rule::Protocol::Tcp as i32),
+            ports: ports
+                .into_iter()
+                .map(|ports| model::PortOrRange {
+                    port_or_range: Some(ports),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_rule_an_older_build_let_in_that_cannot_be_read_shuts_its_net_and_no_other() {
+        use model::port_or_range::PortOrRange::{Port, Ports as Span};
+        use model::rule::Action::{Allow, Deny};
+        let span = |from, to| Span(model::PortRange { from, to });
+        let deny_all = written(Deny, "0.0.0.0/0", Vec::new());
+        let unread: Vec<(Vec<model::Rule>, usize)> = vec![
+            (
+                vec![
+                    written(Allow, "10.9.0.0/16", vec![Port(70000)]),
+                    deny_all.clone(),
+                ],
+                0,
+            ),
+            (vec![written(Allow, "10.9.0.0/16", vec![Port(0)])], 0),
+            (vec![written(Allow, "10.9.0.0/16", vec![span(90, 80)])], 0),
+            (vec![written(Allow, "10.9.0.0/16", vec![span(0, 80)])], 0),
+            (
+                vec![written(Allow, "10.9.0.0/16", vec![span(80, 65536)])],
+                0,
+            ),
+            (vec![deny_all.clone(), written(Deny, "", Vec::new())], 1),
+            (vec![written(Deny, "10.0.0.0/33", Vec::new())], 0),
+            (vec![written(Deny, "nowhere", Vec::new())], 0),
+            (
+                vec![model::Rule {
+                    action: 7,
+                    ..written(Deny, "10.9.0.0/16", Vec::new())
+                }],
+                0,
+            ),
+            (
+                vec![model::Rule {
+                    protocol: Some(9),
+                    ..written(Deny, "10.9.0.0/16", Vec::new())
+                }],
+                0,
+            ),
+            (
+                vec![model::Rule {
+                    ports: vec![model::PortOrRange {
+                        port_or_range: None,
+                    }],
+                    ..written(Deny, "10.9.0.0/16", Vec::new())
+                }],
+                0,
+            ),
+        ];
+        for (rules, at) in unread {
+            let state = cluster::State {
+                members: vec![worker("worker-0", "10.1.0.1")],
+                machines: vec![
+                    with_rules(machine("mch_a", "worker-0", "10.64.0.2"), rules.clone()),
+                    with_rules(
+                        machine("mch_b", "worker-0", "10.64.0.3"),
+                        vec![written(
+                            Allow,
+                            "10.9.0.0/16",
+                            vec![Port(443), span(8000, 8099)],
+                        )],
+                    ),
+                    machine("mch_c", "worker-0", "10.64.0.4"),
+                ],
+                ..Default::default()
+            };
+            let routes = routes(&state, 7, &"worker-0".into(), &|machine, net| {
+                format!("t-{machine}-{net}")
+            });
+            assert!(
+                matches!(&routes.nets[0].egress, Egress::Unread { rule, .. } if *rule == at),
+                "{rules:?} gives {:?}",
+                routes.nets[0].egress
+            );
+            assert_eq!(
+                routes.nets[1].egress,
+                Egress::Rules(vec![Rule {
+                    action: Action::Allow,
+                    to: Block::new(Ipv4Addr::new(10, 9, 0, 0), 16).unwrap(),
+                    protocol: Some(Protocol::Tcp),
+                    ports: vec![Ports::one(443).unwrap(), Ports::new(8000, 8099).unwrap()],
+                }])
+            );
+            assert_eq!(routes.nets[2].egress, Egress::Nothing);
+        }
+    }
+
+    #[test]
+    fn a_rule_about_ipv6_addresses_is_read_as_matching_nothing_a_machine_sends() {
+        let state = cluster::State {
+            members: vec![worker("worker-0", "10.1.0.1")],
+            machines: vec![with_rules(
+                machine("mch_a", "worker-0", "10.64.0.2"),
+                vec![
+                    written(model::rule::Action::Deny, "::/0", Vec::new()),
+                    written(model::rule::Action::Deny, "10.9.0.0/16", Vec::new()),
+                ],
+            )],
+            ..Default::default()
+        };
+        let routes = routes(&state, 7, &"worker-0".into(), &|machine, net| {
+            format!("t-{machine}-{net}")
+        });
+        let Egress::Rules(rules) = &routes.nets[0].egress else {
+            panic!("{:?}", routes.nets[0].egress);
+        };
+        assert_eq!(
+            rules.iter().map(|rule| rule.to).collect::<Vec<_>>(),
+            [Block::new(Ipv4Addr::new(10, 9, 0, 0), 16).unwrap()]
+        );
     }
 
     #[test]

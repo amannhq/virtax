@@ -48,6 +48,18 @@ message NotAName {
   string name = 1;
 }
 
+// A rule whose block of addresses is none, or that names a port that is not
+// one or a span that ends before it begins: no rule is taken in part.
+message RuleNotRead {
+  enum What {
+    WHAT_TO = 0;
+    WHAT_PORTS = 1;
+  }
+  // Which of the rules, counted from the first as 0.
+  uint32 rule = 1;
+  What what = 2;
+}
+
 message Network {
   string id = 1;
   string name = 2;
