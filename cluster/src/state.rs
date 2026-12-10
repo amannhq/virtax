@@ -183,3 +183,6 @@ impl DerefMut for State {
         &mut self.agreed
     }
 }
+
+#[cfg(test)]
+mod tests;

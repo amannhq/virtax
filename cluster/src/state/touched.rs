@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use super::table::Kind;
 
 /// What a kind's rows came to since the last take.
-#[derive(Debug, Clone, PartialEq)]
 pub enum Rows<K: Kind> {
     /// The kind was taken in whole (a state loaded, a snapshot installed):
     /// every row counts as touched.
@@ -15,6 +14,34 @@ pub enum Rows<K: Kind> {
     /// Each key written, with its row before the first write and after the
     /// last (`None` where there was none).
     Changed(BTreeMap<K::Key, (Option<K::Row>, Option<K::Row>)>),
+}
+
+impl<K: Kind> Clone for Rows<K> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Whole => Self::Whole,
+            Self::Changed(changed) => Self::Changed(changed.clone()),
+        }
+    }
+}
+
+impl<K: Kind> PartialEq for Rows<K> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Whole, Self::Whole) => true,
+            (Self::Changed(one), Self::Changed(other)) => one == other,
+            _ => false,
+        }
+    }
+}
+
+impl<K: Kind> std::fmt::Debug for Rows<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Whole => f.write_str("Whole"),
+            Self::Changed(changed) => f.debug_map().entries(changed.iter()).finish(),
+        }
+    }
 }
 
 /// What every kind's rows came to since the last take.
