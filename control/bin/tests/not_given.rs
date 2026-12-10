@@ -11,7 +11,10 @@ use tonic::Code;
 use tonic::transport::Channel;
 use virtax_cluster::proto as cl;
 use virtax_control_api::proof::Proof;
-use virtax_control_api::{PORT, fs, gateway, host, inside, machine, port, range, zone};
+use virtax_control_api::{
+    PORT, certificate, disk, fs, gateway, host, inside, issuer, machine, network, point, port,
+    range, zone,
+};
 use virtax_machine::proto as model;
 use virtax_program::testing::{Running, loopback, tcp};
 
@@ -1106,6 +1109,188 @@ async fn host_gateway_port_range_and_zone_requests_name_what_they_leave_out() {
         z.unset(zone::UnsetRequest {
             zone: s("zon_x"),
             ..Default::default()
+        })
+    );
+}
+
+#[tokio::test]
+async fn certificate_network_point_and_disk_requests_name_what_they_leave_out() {
+    use certificate::certificate_client::CertificateClient;
+    use disk::disk_client::DiskClient;
+    use issuer::issuer_client::IssuerClient;
+    use network::network_client::NetworkClient;
+    use point::point_client::PointClient;
+    let bench = bench().await;
+    let mut c = CertificateClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut i = IssuerClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut n = NetworkClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut p = PointClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut d = DiskClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+
+    for (field, request) in [
+        ("certificate", certificate::GivenRequest::default()),
+        (
+            "certificate.store",
+            certificate::GivenRequest {
+                certificate: secret_ref("", "CERT"),
+                ..Default::default()
+            },
+        ),
+        (
+            "certificate.name",
+            certificate::GivenRequest {
+                certificate: secret_ref("sto_x", ""),
+                ..Default::default()
+            },
+        ),
+        (
+            "key",
+            certificate::GivenRequest {
+                certificate: secret_ref("sto_x", "CERT"),
+                ..Default::default()
+            },
+        ),
+        (
+            "key.store",
+            certificate::GivenRequest {
+                certificate: secret_ref("sto_x", "CERT"),
+                key: secret_ref("", "KEY"),
+                described: None,
+            },
+        ),
+        (
+            "key.name",
+            certificate::GivenRequest {
+                certificate: secret_ref("sto_x", "CERT"),
+                key: secret_ref("sto_x", ""),
+                described: None,
+            },
+        ),
+    ] {
+        case!(field, c.given(request));
+    }
+    case!("hostnames", c.issue(certificate::IssueRequest::default()));
+    case!(
+        "hostnames[1]",
+        c.issue(certificate::IssueRequest {
+            hostnames: vec![s("a.example.com"), s("")],
+            ..Default::default()
+        })
+    );
+    case!(
+        "issuer",
+        c.issue(certificate::IssueRequest {
+            hostnames: vec![s("a.example.com")],
+            ..Default::default()
+        })
+    );
+    case!("certificate", c.get(certificate::GetRequest::default()));
+    case!(
+        "certificate",
+        c.update(certificate::UpdateRequest::default())
+    );
+    case!("certificate", c.ready(certificate::ReadyRequest::default()));
+    case!("certificate", c.renew(certificate::RenewRequest::default()));
+    case!(
+        "certificate",
+        c.remove(certificate::RemoveRequest::default())
+    );
+    case!(
+        "issuer",
+        c.list(certificate::ListRequest {
+            issuer: Some(s("")),
+            ..Default::default()
+        })
+    );
+    case!(
+        "covering",
+        c.list(certificate::ListRequest {
+            covering: Some(s("")),
+            ..Default::default()
+        })
+    );
+    case!("issuer", i.get(issuer::GetRequest::default()));
+
+    case!(
+        "range",
+        n.create(network::CreateRequest {
+            described: None,
+            range: Some(s("")),
+        })
+    );
+    case!("network", n.get(network::GetRequest::default()));
+    case!("network", n.update(network::UpdateRequest::default()));
+    case!("network", n.remove(network::RemoveRequest::default()));
+
+    case!("point", p.get(point::GetRequest::default()));
+    case!("point", p.update(point::UpdateRequest::default()));
+    case!("point", p.ready(point::ReadyRequest::default()));
+    case!("point", p.remove(point::RemoveRequest::default()));
+    case!(
+        "of",
+        p.list(point::ListRequest {
+            of: Some(s("")),
+            matching: None,
+        })
+    );
+
+    case!("size", d.create(disk::CreateRequest::default()));
+    let image =
+        |credentials: Option<disk::Credentials>, credential: Option<&str>| disk::FromImageRequest {
+            image: s("docker.io/library/alpine:3"),
+            credentials,
+            credential: credential.map(s),
+            described: None,
+        };
+    let credentials = |username: &str, password: Option<disk::credentials::Password>| {
+        Some(disk::Credentials {
+            username: s(username),
+            password,
+        })
+    };
+    let secret_password = |store: &str, name: &str| {
+        Some(disk::credentials::Password::Secret(model::SecretRef {
+            store: s(store),
+            name: s(name),
+        }))
+    };
+    case!("image", d.from_image(disk::FromImageRequest::default()));
+    for (field, request) in [
+        (
+            "credentials.username",
+            image(
+                credentials("", Some(disk::credentials::Password::Text(s("pw")))),
+                None,
+            ),
+        ),
+        (
+            "credentials.password",
+            image(credentials("ada", None), None),
+        ),
+        (
+            "credentials.secret.store",
+            image(credentials("ada", secret_password("", "PW")), None),
+        ),
+        (
+            "credentials.secret.name",
+            image(credentials("ada", secret_password("sto_x", "")), None),
+        ),
+        ("credential", image(None, Some(""))),
+    ] {
+        case!(field, d.from_image(request));
+    }
+    case!("url", d.from_url(disk::FromUrlRequest::default()));
+    case!("disk", d.copy(disk::CopyRequest::default()));
+    case!("disk", d.get(disk::GetRequest::default()));
+    case!("disk", d.update(disk::UpdateRequest::default()));
+    case!("disk", d.ready(disk::ReadyRequest::default()));
+    case!("disk", d.remove(disk::RemoveRequest::default()));
+    case!("disk", d.grow(disk::GrowRequest::default()));
+    case!(
+        "size",
+        d.grow(disk::GrowRequest {
+            disk: s("dsk_x"),
+            size: 0,
         })
     );
 }

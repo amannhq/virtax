@@ -5,7 +5,10 @@
 
 use tonic::Status;
 use virtax_cluster::proto::{HostTarget, Target};
-use virtax_control_api::{certificate, fs, gateway, host, inside, machine, port, range, zone};
+use virtax_control_api::{
+    certificate, disk, fs, gateway, host, inside, issuer, machine, network, point, port, range,
+    zone,
+};
 use virtax_machine::proto::{
     Device, Egress, Environment, PortOrRange, SecretRef, Size, Start, UsesService, device,
     env_value, port_or_range, start,
@@ -228,6 +231,25 @@ ids! {
     zone::GetRequest => zone;
     zone::UpdateRequest => zone;
     zone::RemoveRequest => zone;
+    certificate::GetRequest => certificate;
+    certificate::UpdateRequest => certificate;
+    certificate::ReadyRequest => certificate;
+    certificate::RenewRequest => certificate;
+    certificate::RemoveRequest => certificate;
+    issuer::GetRequest => issuer;
+    network::GetRequest => network;
+    network::UpdateRequest => network;
+    network::RemoveRequest => network;
+    point::GetRequest => point;
+    point::UpdateRequest => point;
+    point::ReadyRequest => point;
+    point::RemoveRequest => point;
+    disk::CopyRequest => disk;
+    disk::GetRequest => disk;
+    disk::UpdateRequest => disk;
+    disk::ReadyRequest => disk;
+    disk::RemoveRequest => disk;
+    disk::FromUrlRequest => url;
 }
 
 impl Given for machine::CreateRequest {
@@ -587,5 +609,64 @@ impl Given for certificate::GivenRequest {
     fn given(&self) -> Result<(), Status> {
         secret_given(self.certificate.as_ref(), &of("certificate"))?;
         secret_given(self.key.as_ref(), &of("key"))
+    }
+}
+
+impl Given for certificate::IssueRequest {
+    fn given(&self) -> Result<(), Status> {
+        if self.hostnames.is_empty() {
+            return Err(not_given(&of("hostnames")));
+        }
+        each_filled(&self.hostnames, &of("hostnames"))?;
+        filled(&self.issuer, &of("issuer"))
+    }
+}
+
+impl Given for certificate::ListRequest {
+    fn given(&self) -> Result<(), Status> {
+        some_filled(self.issuer.as_ref(), &of("issuer"))?;
+        some_filled(self.covering.as_ref(), &of("covering"))
+    }
+}
+
+impl Given for network::CreateRequest {
+    fn given(&self) -> Result<(), Status> {
+        some_filled(self.range.as_ref(), &of("range"))
+    }
+}
+
+impl Given for point::ListRequest {
+    fn given(&self) -> Result<(), Status> {
+        some_filled(self.of.as_ref(), &of("of"))
+    }
+}
+
+impl Given for disk::CreateRequest {
+    fn given(&self) -> Result<(), Status> {
+        more_than_nothing(self.size, &of("size"))
+    }
+}
+
+impl Given for disk::FromImageRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.image, &of("image"))?;
+        if let Some(credentials) = &self.credentials {
+            let at = of("credentials");
+            filled(&credentials.username, &at.then("username"))?;
+            match given(credentials.password.as_ref(), &at.then("password"))? {
+                disk::credentials::Password::Text(_) => {}
+                disk::credentials::Password::Secret(secret) => {
+                    secret_ref(secret, &at.then("secret"))?;
+                }
+            }
+        }
+        some_filled(self.credential.as_ref(), &of("credential"))
+    }
+}
+
+impl Given for disk::GrowRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.disk, &of("disk"))?;
+        more_than_nothing(self.size, &of("size"))
     }
 }
