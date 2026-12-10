@@ -1,0 +1,517 @@
+//! Every operation of the API refuses a request that leaves out a field it
+//! needs, or holds a default its type does not allow, as NotGiven naming the
+//! field by its path from the top of the request, before anything else is
+//! looked at: each case leaves out one field and gives every field before it.
+
+mod common;
+
+use std::net::SocketAddr;
+
+use tonic::Code;
+use tonic::transport::Channel;
+use virtax_control_api::proof::Proof;
+use virtax_control_api::{PORT, machine};
+use virtax_machine::proto as model;
+use virtax_program::testing::{Running, loopback, tcp};
+
+struct Bench {
+    api: Channel,
+    proof: Proof,
+    _running: Running,
+    _directory: tempfile::TempDir,
+}
+
+async fn bench() -> Bench {
+    let directory = tempfile::tempdir().expect("a directory");
+    let address = loopback();
+    let config = directory.path().join("control.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "{address}" }}]
+            kek = "kek"
+            node_key = "node-key"
+            ranges = [{{ name = "ports", use = "ports", blocks = ["10.99.0.0/30"] }}]
+
+            [own]
+            name = "ctl-0"
+            at = "{address}"
+            listen = "{address}"
+            keep = "{keep}"
+            "#,
+            keep = directory.path().join("keep").display()
+        ),
+    )
+    .expect("the configuration is written");
+    let mut running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-control"),
+        &["--config", config.to_str().expect("the path is UTF-8")],
+    );
+    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+    let proof = common::operator(&config).await;
+    Bench {
+        api,
+        proof,
+        _running: running,
+        _directory: directory,
+    }
+}
+
+#[track_caller]
+fn not_given(field: &str, refused: tonic::Status) {
+    assert_eq!(
+        refused.code(),
+        Code::InvalidArgument,
+        "{field}: {refused:?}"
+    );
+    assert_eq!(
+        refused.message(),
+        format!("the request leaves out {field}"),
+        "{refused:?}"
+    );
+    let detail: virtax_machine::refused::NotGiven =
+        virtax_program::failure_detail(&refused, "virtax.NotGiven")
+            .expect("the refusal names the field");
+    assert_eq!(detail.field, field);
+}
+
+macro_rules! case {
+    ($field:expr, $call:expr) => {
+        not_given($field, $call.await.expect_err($field))
+    };
+}
+
+fn s(text: &str) -> String {
+    text.to_owned()
+}
+
+fn secret_ref(store: &str, name: &str) -> Option<model::SecretRef> {
+    Some(model::SecretRef {
+        store: s(store),
+        name: s(name),
+    })
+}
+
+fn size(cpus: u32, memory: u64) -> Option<model::Size> {
+    Some(model::Size {
+        cpus,
+        memory,
+        most: None,
+    })
+}
+
+fn oci(size: Option<model::Size>, inside: Option<model::Inside>) -> Option<model::Start> {
+    Some(model::Start {
+        from: Some(model::start::From::Oci(Box::new(model::FromOci {
+            disk: s("dsk_x"),
+            size,
+            inside,
+        }))),
+    })
+}
+
+fn environment(environment: model::Environment) -> Option<model::Inside> {
+    Some(model::Inside {
+        environment: Some(environment),
+        ..Default::default()
+    })
+}
+
+fn value(value: &str) -> model::EnvValue {
+    model::EnvValue {
+        env_value: Some(model::env_value::EnvValue::Value(s(value))),
+    }
+}
+
+fn file(path: &str, secret: Option<model::SecretRef>, user: Option<&str>) -> model::SecretFile {
+    model::SecretFile {
+        path: s(path),
+        secret,
+        mode: None,
+        user: user.map(s),
+    }
+}
+
+fn net(name: &str, network: &str, address: Option<&str>) -> model::NetDevice {
+    model::NetDevice {
+        name: s(name),
+        network: s(network),
+        address: address.map(s),
+        egress: None,
+        names: Vec::new(),
+    }
+}
+
+fn devices(kind: Option<model::device::Kind>) -> model::Device {
+    model::Device { kind }
+}
+
+/// The device cases, each a device that leaves out one field, with the path
+/// under `at` it is refused for.
+fn device_cases(at: &str) -> Vec<(String, model::Device)> {
+    use model::device::Kind;
+    let block = |name: &str, disk: &str| {
+        devices(Some(Kind::Block(model::BlockDevice {
+            name: s(name),
+            disk: s(disk),
+            mount_at: None,
+        })))
+    };
+    vec![
+        (format!("{at}.kind"), devices(None)),
+        (format!("{at}.block.name"), block("", "dsk_x")),
+        (format!("{at}.block.disk"), block("data", "")),
+        (
+            format!("{at}.net.name"),
+            devices(Some(Kind::Net(net("", "net_x", None)))),
+        ),
+        (
+            format!("{at}.net.network"),
+            devices(Some(Kind::Net(net("eth0", "", None)))),
+        ),
+        (
+            format!("{at}.net.address"),
+            devices(Some(Kind::Net(net("eth0", "net_x", Some(""))))),
+        ),
+        (
+            format!("{at}.net.egress"),
+            devices(Some(Kind::Net(model::NetDevice {
+                egress: Some(model::Egress { egress: None }),
+                ..net("eth0", "net_x", None)
+            }))),
+        ),
+        (
+            format!("{at}.net.names[0]"),
+            devices(Some(Kind::Net(model::NetDevice {
+                names: vec![s("")],
+                ..net("eth0", "net_x", None)
+            }))),
+        ),
+    ]
+}
+
+/// The environment cases under `at`, each with the path it is refused for.
+fn environment_cases(at: &str) -> Vec<(String, model::Environment)> {
+    let with_env = |value: model::EnvValue| model::Environment {
+        env: [(s("A"), value)].into(),
+        ..Default::default()
+    };
+    let with_file = |file: model::SecretFile| model::Environment {
+        files: vec![file],
+        ..Default::default()
+    };
+    vec![
+        (
+            format!(r#"{at}.env["A"]"#),
+            with_env(model::EnvValue { env_value: None }),
+        ),
+        (
+            format!(r#"{at}.env["A"].secret.store"#),
+            with_env(model::EnvValue {
+                env_value: Some(model::env_value::EnvValue::Secret(model::SecretRef {
+                    store: s(""),
+                    name: s("N"),
+                })),
+            }),
+        ),
+        (
+            format!(r#"{at}.env["A"].secret.name"#),
+            with_env(model::EnvValue {
+                env_value: Some(model::env_value::EnvValue::Secret(model::SecretRef {
+                    store: s("sto_x"),
+                    name: s(""),
+                })),
+            }),
+        ),
+        (
+            format!("{at}.env_from[0]"),
+            model::Environment {
+                env: [(s("A"), value("1"))].into(),
+                env_from: vec![s("")],
+                ..Default::default()
+            },
+        ),
+        (
+            format!("{at}.files[0].path"),
+            with_file(file("", secret_ref("sto_x", "F"), None)),
+        ),
+        (
+            format!("{at}.files[0].secret"),
+            with_file(file("/run/f", None, None)),
+        ),
+        (
+            format!("{at}.files[0].secret.store"),
+            with_file(file("/run/f", secret_ref("", "F"), None)),
+        ),
+        (
+            format!("{at}.files[0].secret.name"),
+            with_file(file("/run/f", secret_ref("sto_x", ""), None)),
+        ),
+        (
+            format!("{at}.files[0].user"),
+            with_file(file("/run/f", secret_ref("sto_x", "F"), Some(""))),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn machine_requests_name_what_they_leave_out() {
+    use machine::machine_client::MachineClient;
+    let bench = bench().await;
+    let mut m = MachineClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let create = |start: Option<model::Start>| machine::CreateRequest {
+        start,
+        described: None,
+        devices: Vec::new(),
+        on: None,
+    };
+
+    case!("start", m.create(create(None)));
+    case!(
+        "start.from",
+        m.create(create(Some(model::Start { from: None })))
+    );
+    case!(
+        "start.oci.disk",
+        m.create(create(Some(model::Start {
+            from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                disk: s(""),
+                size: size(1, 1 << 30),
+                inside: None,
+            }))),
+        })))
+    );
+    case!("start.oci.size", m.create(create(oci(None, None))));
+    case!(
+        "start.oci.size.cpus",
+        m.create(create(oci(size(0, 1 << 30), None)))
+    );
+    case!(
+        "start.oci.size.memory",
+        m.create(create(oci(size(1, 0), None)))
+    );
+    for (field, most) in [
+        (
+            "start.oci.size.most.cpus",
+            model::MostGiven {
+                cpus: Some(0),
+                memory: None,
+            },
+        ),
+        (
+            "start.oci.size.most.memory",
+            model::MostGiven {
+                cpus: None,
+                memory: Some(0),
+            },
+        ),
+    ] {
+        case!(
+            field,
+            m.create(create(oci(
+                Some(model::Size {
+                    cpus: 1,
+                    memory: 1 << 30,
+                    most: Some(most),
+                }),
+                None,
+            )))
+        );
+    }
+    case!(
+        "start.oci.inside.run.user",
+        m.create(create(oci(
+            size(1, 1 << 30),
+            Some(model::Inside {
+                run: Some(model::Run {
+                    user: Some(s("")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )))
+    );
+    for (field, given) in environment_cases("start.oci.inside.environment") {
+        case!(
+            &field,
+            m.create(create(oci(size(1, 1 << 30), environment(given))))
+        );
+    }
+    case!(
+        "start.oci.inside.services[0].service",
+        m.create(create(oci(
+            size(1, 1 << 30),
+            Some(model::Inside {
+                services: vec![model::UsesService {
+                    service: s(""),
+                    config: None,
+                }],
+                ..Default::default()
+            }),
+        )))
+    );
+    let efi = |disk: &str, size: Option<model::Size>| {
+        create(Some(model::Start {
+            from: Some(model::start::From::Efi(model::FromEfi {
+                disk: s(disk),
+                size,
+            })),
+        }))
+    };
+    case!("start.efi.disk", m.create(efi("", size(1, 1 << 30))));
+    case!("start.efi.size", m.create(efi("dsk_x", None)));
+    case!(
+        "start.efi.size.cpus",
+        m.create(efi("dsk_x", size(0, 1 << 30)))
+    );
+    case!("start.efi.size.memory", m.create(efi("dsk_x", size(1, 0))));
+    let from_point = |point: &str, disk: &str| {
+        create(Some(model::Start {
+            from: Some(model::start::From::Point(model::FromPoint {
+                point: s(point),
+                disk: s(disk),
+            })),
+        }))
+    };
+    case!("start.point.point", m.create(from_point("", "dsk_x")));
+    case!("start.point.disk", m.create(from_point("pnt_x", "")));
+    for (field, device) in device_cases("devices[1]") {
+        let given = devices(Some(model::device::Kind::Net(net("eth9", "net_x", None))));
+        case!(
+            &field,
+            m.create(machine::CreateRequest {
+                devices: vec![given, device],
+                ..create(oci(size(1, 1 << 30), None))
+            })
+        );
+    }
+    case!(
+        "on",
+        m.create(machine::CreateRequest {
+            on: Some(s("")),
+            ..create(oci(size(1, 1 << 30), None))
+        })
+    );
+
+    case!(
+        "on",
+        m.list(machine::ListRequest {
+            on: Some(s("")),
+            ..Default::default()
+        })
+    );
+    case!(
+        "network",
+        m.list(machine::ListRequest {
+            network: Some(s("")),
+            ..Default::default()
+        })
+    );
+    case!(
+        "disk",
+        m.list(machine::ListRequest {
+            disk: Some(s("")),
+            ..Default::default()
+        })
+    );
+
+    case!("machine", m.get(machine::GetRequest::default()));
+    case!("machine", m.update(machine::UpdateRequest::default()));
+    case!("machine", m.remove(machine::RemoveRequest::default()));
+    case!("machine", m.start(machine::StartRequest::default()));
+    case!("machine", m.stop(machine::StopRequest::default()));
+    case!("machine", m.pause(machine::PauseRequest::default()));
+    case!("machine", m.resume(machine::ResumeRequest::default()));
+    case!("machine", m.hibernate(machine::HibernateRequest::default()));
+    case!("machine", m.wake(machine::WakeRequest::default()));
+    case!("machine", m.capture(machine::CaptureRequest::default()));
+    case!("machine", m.back(machine::BackRequest::default()));
+    case!("machine", m.moving(machine::MovingRequest::default()));
+    case!("machine", m.r#move(machine::MoveRequest::default()));
+    case!(
+        "to",
+        m.r#move(machine::MoveRequest {
+            machine: s("mch_x"),
+            to: Some(s("")),
+            held_still_at_most: None,
+        })
+    );
+    case!("machine", m.resize(machine::ResizeRequest::default()));
+    case!(
+        "cpus",
+        m.resize(machine::ResizeRequest {
+            machine: s("mch_x"),
+            cpus: Some(0),
+            memory: None,
+        })
+    );
+    case!(
+        "memory",
+        m.resize(machine::ResizeRequest {
+            machine: s("mch_x"),
+            cpus: None,
+            memory: Some(0),
+        })
+    );
+    case!("machine", m.plug(machine::PlugRequest::default()));
+    case!(
+        "device",
+        m.plug(machine::PlugRequest {
+            machine: s("mch_x"),
+            device: None,
+        })
+    );
+    for (field, device) in device_cases("device") {
+        case!(
+            &field,
+            m.plug(machine::PlugRequest {
+                machine: s("mch_x"),
+                device: Some(device),
+            })
+        );
+    }
+    case!("machine", m.unplug(machine::UnplugRequest::default()));
+    case!(
+        "name",
+        m.unplug(machine::UnplugRequest {
+            machine: s("mch_x"),
+            name: s(""),
+        })
+    );
+    case!("machine", m.names(machine::NamesRequest::default()));
+    case!(
+        "net",
+        m.names(machine::NamesRequest {
+            machine: s("mch_x"),
+            ..Default::default()
+        })
+    );
+    case!(
+        "names[1]",
+        m.names(machine::NamesRequest {
+            machine: s("mch_x"),
+            net: s("eth0"),
+            names: vec![s("db"), s("")],
+        })
+    );
+    case!("machine", m.egress(machine::EgressRequest::default()));
+    case!(
+        "net",
+        m.egress(machine::EgressRequest {
+            machine: s("mch_x"),
+            ..Default::default()
+        })
+    );
+    for egress in [None, Some(model::Egress { egress: None })] {
+        case!(
+            "egress",
+            m.egress(machine::EgressRequest {
+                machine: s("mch_x"),
+                net: s("eth0"),
+                egress,
+            })
+        );
+    }
+}

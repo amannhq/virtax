@@ -90,8 +90,9 @@ fn state_of(certificate: &Certificate) -> State {
 impl Service for Api {
     async fn given(&self, request: Request<GivenRequest>) -> Result<Response<Certificate>, Status> {
         let request = request.into_inner();
-        let certificate = crate::failure::given(request.certificate, "certificate")?;
-        let key = crate::failure::given(request.key, "key")?;
+        crate::given::Given::given(&request)?;
+        let certificate = request.certificate.unwrap_or_default();
+        let key = request.key.unwrap_or_default();
         let read = read(&self.secret(&certificate)?, &self.secret(&key)?).ok_or_else(|| {
             refused(&NotACertificate {
                 certificate: Some(certificate.clone()),

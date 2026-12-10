@@ -1,0 +1,254 @@
+//! What every operation of the API needs given: each request is refused as
+//! not given for the first field, in field order, that it leaves out, or
+//! that holds a default its type does not allow (an empty id or name, a port
+//! or a size of 0), before anything else is looked at.
+
+use tonic::Status;
+
+use virtax_control_api::{certificate, machine};
+use virtax_machine::proto::{
+    Device, Egress, Environment, SecretRef, Size, Start, UsesService, device, env_value, start,
+};
+
+use crate::failure::{Field, given, not_given};
+
+/// A request whose fields can be checked as given.
+pub trait Given {
+    fn given(&self) -> Result<(), Status>;
+}
+
+fn of(name: &str) -> Field {
+    Field::of(name)
+}
+
+fn filled(value: &str, field: &Field) -> Result<(), Status> {
+    match value.is_empty() {
+        true => Err(not_given(field)),
+        false => Ok(()),
+    }
+}
+
+/// An optional id, name or address: "" is never taken as not given.
+fn some_filled(value: Option<&String>, field: &Field) -> Result<(), Status> {
+    value.map_or(Ok(()), |value| filled(value, field))
+}
+
+fn more_than_nothing(value: u64, field: &Field) -> Result<(), Status> {
+    match value {
+        0 => Err(not_given(field)),
+        _ => Ok(()),
+    }
+}
+
+fn each_filled(values: &[String], field: &Field) -> Result<(), Status> {
+    values
+        .iter()
+        .enumerate()
+        .try_for_each(|(at, value)| filled(value, &field.at(at)))
+}
+
+fn secret_ref(secret: &SecretRef, field: &Field) -> Result<(), Status> {
+    filled(&secret.store, &field.then("store"))?;
+    filled(&secret.name, &field.then("name"))
+}
+
+fn secret_given(secret: Option<&SecretRef>, field: &Field) -> Result<(), Status> {
+    secret_ref(given(secret, field)?, field)
+}
+
+fn size(size: Option<&Size>, field: &Field) -> Result<(), Status> {
+    let size = given(size, field)?;
+    more_than_nothing(size.cpus.into(), &field.then("cpus"))?;
+    more_than_nothing(size.memory, &field.then("memory"))?;
+    if let Some(most) = &size.most {
+        let at = field.then("most");
+        most.cpus.map_or(Ok(()), |cpus| {
+            more_than_nothing(cpus.into(), &at.then("cpus"))
+        })?;
+        most.memory.map_or(Ok(()), |memory| {
+            more_than_nothing(memory, &at.then("memory"))
+        })?;
+    }
+    Ok(())
+}
+
+fn environment(environment: &Environment, field: &Field) -> Result<(), Status> {
+    let mut keys: Vec<&String> = environment.env.keys().collect();
+    keys.sort();
+    for key in keys {
+        let at = field.then("env").key(key);
+        match given(environment.env[key].env_value.as_ref(), &at)? {
+            env_value::EnvValue::Value(_) => {}
+            env_value::EnvValue::Secret(secret) => secret_ref(secret, &at.then("secret"))?,
+        }
+    }
+    each_filled(&environment.env_from, &field.then("env_from"))?;
+    for (index, file) in environment.files.iter().enumerate() {
+        let at = field.then("files").at(index);
+        filled(&file.path, &at.then("path"))?;
+        secret_given(file.secret.as_ref(), &at.then("secret"))?;
+        some_filled(file.user.as_ref(), &at.then("user"))?;
+    }
+    Ok(())
+}
+
+fn services(services: &[UsesService], field: &Field) -> Result<(), Status> {
+    services
+        .iter()
+        .enumerate()
+        .try_for_each(|(at, uses)| filled(&uses.service, &field.at(at).then("service")))
+}
+
+fn start(start: Option<&Start>, field: &Field) -> Result<(), Status> {
+    let start = given(start, field)?;
+    match given(start.from.as_ref(), &field.then("from"))? {
+        start::From::Oci(oci) => {
+            let at = field.then("oci");
+            filled(&oci.disk, &at.then("disk"))?;
+            size(oci.size.as_ref(), &at.then("size"))?;
+            if let Some(inside) = &oci.inside {
+                let at = at.then("inside");
+                if let Some(run) = &inside.run {
+                    some_filled(run.user.as_ref(), &at.then("run").then("user"))?;
+                }
+                if let Some(given) = &inside.environment {
+                    environment(given, &at.then("environment"))?;
+                }
+                services(&inside.services, &at.then("services"))?;
+            }
+            Ok(())
+        }
+        start::From::Efi(efi) => {
+            let at = field.then("efi");
+            filled(&efi.disk, &at.then("disk"))?;
+            size(efi.size.as_ref(), &at.then("size"))
+        }
+        start::From::Point(point) => {
+            let at = field.then("point");
+            filled(&point.point, &at.then("point"))?;
+            filled(&point.disk, &at.then("disk"))
+        }
+    }
+}
+
+/// An egress that says nothing is one left out.
+fn egress(egress: &Egress, field: &Field) -> Result<(), Status> {
+    given(egress.egress.as_ref(), field).map(|_| ())
+}
+
+fn device(device: &Device, field: &Field) -> Result<(), Status> {
+    match given(device.kind.as_ref(), &field.then("kind"))? {
+        device::Kind::Block(block) => {
+            let at = field.then("block");
+            filled(&block.name, &at.then("name"))?;
+            filled(&block.disk, &at.then("disk"))
+        }
+        device::Kind::Net(net) => {
+            let at = field.then("net");
+            filled(&net.name, &at.then("name"))?;
+            filled(&net.network, &at.then("network"))?;
+            some_filled(net.address.as_ref(), &at.then("address"))?;
+            if let Some(given) = &net.egress {
+                egress(given, &at.then("egress"))?;
+            }
+            each_filled(&net.names, &at.then("names"))
+        }
+    }
+}
+
+macro_rules! ids {
+    ($($request:ty => $($field:ident).+;)*) => {$(
+        impl Given for $request {
+            fn given(&self) -> Result<(), Status> {
+                filled(&self.$($field).+, &of(stringify!($($field).+)))
+            }
+        }
+    )*};
+}
+
+ids! {
+    machine::GetRequest => machine;
+    machine::UpdateRequest => machine;
+    machine::RemoveRequest => machine;
+    machine::StartRequest => machine;
+    machine::StopRequest => machine;
+    machine::PauseRequest => machine;
+    machine::ResumeRequest => machine;
+    machine::HibernateRequest => machine;
+    machine::WakeRequest => machine;
+    machine::CaptureRequest => machine;
+    machine::BackRequest => machine;
+    machine::MovingRequest => machine;
+}
+
+impl Given for machine::CreateRequest {
+    fn given(&self) -> Result<(), Status> {
+        start(self.start.as_ref(), &of("start"))?;
+        for (index, given) in self.devices.iter().enumerate() {
+            device(given, &of("devices").at(index))?;
+        }
+        some_filled(self.on.as_ref(), &of("on"))
+    }
+}
+
+impl Given for machine::ListRequest {
+    fn given(&self) -> Result<(), Status> {
+        some_filled(self.on.as_ref(), &of("on"))?;
+        some_filled(self.network.as_ref(), &of("network"))?;
+        some_filled(self.disk.as_ref(), &of("disk"))
+    }
+}
+
+impl Given for machine::MoveRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.machine, &of("machine"))?;
+        some_filled(self.to.as_ref(), &of("to"))
+    }
+}
+
+impl Given for machine::ResizeRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.machine, &of("machine"))?;
+        self.cpus
+            .map_or(Ok(()), |cpus| more_than_nothing(cpus.into(), &of("cpus")))?;
+        self.memory
+            .map_or(Ok(()), |memory| more_than_nothing(memory, &of("memory")))
+    }
+}
+
+impl Given for machine::PlugRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.machine, &of("machine"))?;
+        device(given(self.device.as_ref(), &of("device"))?, &of("device"))
+    }
+}
+
+impl Given for machine::UnplugRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.machine, &of("machine"))?;
+        filled(&self.name, &of("name"))
+    }
+}
+
+impl Given for machine::NamesRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.machine, &of("machine"))?;
+        filled(&self.net, &of("net"))?;
+        each_filled(&self.names, &of("names"))
+    }
+}
+
+impl Given for machine::EgressRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.machine, &of("machine"))?;
+        filled(&self.net, &of("net"))?;
+        egress(given(self.egress.as_ref(), &of("egress"))?, &of("egress"))
+    }
+}
+
+impl Given for certificate::GivenRequest {
+    fn given(&self) -> Result<(), Status> {
+        secret_given(self.certificate.as_ref(), &of("certificate"))?;
+        secret_given(self.key.as_ref(), &of("key"))
+    }
+}
