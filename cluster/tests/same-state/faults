@@ -2,7 +2,9 @@
 # Seeds each fault listed, one at a time, into a checkout of this tree, runs
 # the same_state test against the fixtures, and says whether it was caught
 # and at which change of which run first. A fault it does not catch is a gap
-# in the harness.
+# in the harness. A fault whose name ends in @FILTER (a filter of the crate's
+# own tests) is run against those tests instead, and is caught when one of
+# them fails.
 #
 #   cluster/tests/same-state/faults [NAME...]
 set -euo pipefail
@@ -25,6 +27,11 @@ git -C "$root" worktree add --quiet --detach "$tree" HEAD
 missed=0
 for fault in "${faults[@]}"; do
     IFS='|' read -r name file what substitution <<<"$fault"
+    tests=
+    if [[ "$name" == *@* ]]; then
+        tests=${name#*@}
+        name=${name%%@*}
+    fi
     if [ "$#" -gt 0 ] && ! printf '%s\n' "$@" | grep -qx "$name"; then
         continue
     fi
@@ -37,6 +44,20 @@ for fault in "${faults[@]}"; do
     if git -C "$tree" diff --quiet; then
         echo "$name: NOT SEEDED (the code it changes moved): $what"
         missed=$((missed + 1))
+        continue
+    fi
+    if [ -n "${tests:-}" ]; then
+        if said=$(CARGO_TARGET_DIR="${SAME_STATE_TARGET:-$root/target/same-state-faults}" \
+            cargo test --quiet --manifest-path "$tree/Cargo.toml" -p virtax-cluster --lib "$tests" 2>&1); then
+            echo "$name: NOT CAUGHT by the tests $tests: $what"
+            missed=$((missed + 1))
+        elif printf '%s\n' "$said" | grep -q 'error\[\|error: could not compile'; then
+            echo "$name: DID NOT BUILD: $what"
+            missed=$((missed + 1))
+        else
+            failed=$(printf '%s\n' "$said" | grep -o '^test [^ ]* \.\.\. FAILED' | awk '{print $2}' | paste -sd, -)
+            echo "$name: caught by $failed: $what"
+        fi
         continue
     fi
     said=$(CARGO_TARGET_DIR="${SAME_STATE_TARGET:-$root/target/same-state-faults}" \

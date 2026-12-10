@@ -22,7 +22,13 @@ pub fn apply(held: &mut Held, change: proto::Change) -> Outcome {
     apply_to(held, change)
 }
 
-/// The agreed state `held` stands for, whole.
+/// The agreed state `held` stands for, whole, as its keep writes it: read
+/// back from the bytes, so that every change's chain covers what is kept.
 pub fn whole(held: &Held) -> proto::State {
-    held.clone().into_proto()
+    prost::Message::decode(held.encode().as_slice()).expect("the kept state reads back")
+}
+
+/// Whether the length the state says it writes is the length it writes.
+pub fn length_holds(held: &Held) -> bool {
+    held.encoded_len() == held.encode().len()
 }

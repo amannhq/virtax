@@ -1,0 +1,10 @@
+# The access layer's (P0's) seeded faults: name[@tests it must fail]|file|what it does|perl substitution (no @: the same_state run)
+put-moves-last@state::tests|cluster/src/state/table.rs|a put of a key held moves its row last|s/Some\(\(number, before\)\) => \(\*number, Some\(before\.clone\(\)\)\),/Some((number, before)) => { let _ = number; let number = self.next; self.next += 1; self.order.insert_mut(number, key.clone()); (number, Some(before.clone())) }/
+index-delete-lost@state::tests|cluster/src/state/table.rs|a row deleted stays in its index|0,s/    pub fn delete\(&mut self, key: &K::Key, row: &K::Row\) \{/    pub fn delete(\&mut self, key: \&K::Key, row: \&K::Row) { return;/
+encoder-at-end@state::tests|cluster/src/state/kinds.rs|a kind's rows are written after every other field|s/fields\.next_if\(\|\(held, _\)\| \*held < number\)/fields.next_if(|_| false)/
+length-without-tables|cluster/src/state.rs|the state's length leaves out its tables|s/prost::Message::encoded_len\(&self\.agreed\) \+ self\.tables\.encoded_len\(\)/prost::Message::encoded_len(\&self.agreed)/
+touched-before-lost@state::tests|cluster/src/state/touched.rs|a row written twice is noted with the second write's before|s/\.and_modify\(\|\(_, last\)\| \*last = after\.clone\(\)\)/.and_modify(|(first, last)| { *first = last.clone(); *last = after.clone() })/
+same-key-kept-one@state::tests|cluster/src/state/table.rs|a list with two rows of one key keeps the last|s/if table\.rows\.contains_key\(&key\) \{/if false \&\& table.rows.contains_key(\&key) {/
+writes-not-counted@state::tests|cluster/src/state/table.rs|a write is not counted|0,s/self\.tallied\(0, 1, 0\);\n        let key = K::key\(&row\);/let key = K::key(\&row);/
+view-misses-appended@repository::view_tests|cluster/src/repository.rs|a view does not take a change appended|s/true => Making::Made\(Arc::clone\(&made\.state\)\),/_ => Making::Made(Arc::clone(\&made.state)),/
+account-replaced-in-place|cluster/src/apply/public.rs|a replaced account keeps its place in the blob|s/    state\.delete::<crate::state::Accounts>\(&account\.issuer\);\n//
