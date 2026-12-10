@@ -306,9 +306,10 @@ async fn layers_kept_for_a_machine_placed_here_go_with_its_own_region_when_it_ha
     );
     alone.memory.remove(&running.name).unwrap();
     lock(&alone.worker.shared.held).0.remove(&id);
-    alone.worker.shared.give_up_layers_with(
+    let _ = alone.worker.shared.give_up_layers_with(
         &BTreeSet::from([running.name.clone()]),
         &BTreeSet::from([under.clone(), running.own.clone()]),
+        None,
     );
     assert_eq!(
         alone.left_in_module(),
@@ -448,4 +449,197 @@ async fn a_machine_kept_for_that_runs_here_and_stops_leaves_nothing_held() {
         (0, BTreeSet::new()),
         "its region and the layer under it are gone"
     );
+}
+
+/// A layer the cluster lists here and the pool has whole, as any layer
+/// brought from the pool is, stays kept for its machine through the
+/// periodic pass that gives up what nothing here uses.
+#[tokio::test]
+async fn a_kept_layer_the_pool_has_whole_outlives_the_periodic_pass() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_j");
+    alone.place(&id, Some("worker-0"), Phase::Running);
+    let under = alone.brought("mch_j.18ed0001");
+    alone
+        .local
+        .change(|state| {
+            state.memory.insert(
+                under.clone(),
+                crate::state::MemoryLayer {
+                    size: 64 * MIB,
+                    segments: Vec::new(),
+                    whole: true,
+                    here: BTreeSet::from([NodeName::from("worker-0")]),
+                },
+            );
+        })
+        .unwrap();
+    let region = alone.made_over(&under, "mch_j.18ed0002");
+    alone.worker.shared.let_go_of(&id, &[region]).await;
+    alone.worker.shared.give_up_unused().unwrap();
+    assert_eq!(alone.kept(&id).len(), 1, "still kept for the machine");
+    assert_eq!(
+        alone.left_in_module(),
+        (0, BTreeSet::from([under])),
+        "and still held"
+    );
+}
+
+/// Two machines with one layer brought for both: giving up what is kept for
+/// one never gives up what is kept for the other.
+#[tokio::test]
+async fn what_is_kept_for_one_machine_is_not_given_up_with_anothers() {
+    let alone = Alone::start();
+    let (first, second) = (MachineId::from("mch_k"), MachineId::from("mch_l"));
+    let shared = alone.brought("mch_k.18ed0001");
+    for id in [&first, &second] {
+        alone.place(id, Some("worker-0"), Phase::Running);
+        alone
+            .worker
+            .shared
+            .give_up_or_keep_brought(id, &BTreeSet::from([shared.clone()]));
+    }
+    alone.place(&first, Some("worker-1"), Phase::Running);
+    alone.worker.shared.sweep_left_over();
+    assert!(alone.kept(&first).is_empty());
+    assert_eq!(alone.kept(&second).len(), 1, "kept for the other");
+    assert_eq!(alone.left_in_module(), (0, BTreeSet::from([shared])));
+    alone.place(&second, Some("worker-1"), Phase::Running);
+    alone.worker.shared.sweep_left_over();
+    assert_eq!(alone.left_in_module(), (0, BTreeSet::new()));
+}
+
+/// A region whose own layer the module still holds after its removal (a
+/// region frozen first) keeps that layer for its machine with the others,
+/// and gives it up with them.
+#[tokio::test]
+async fn a_region_s_own_layer_left_behind_is_kept_and_given_up_with_the_rest() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_m");
+    alone.place(&id, Some("worker-0"), Phase::Running);
+    let under = alone.brought("mch_m.18ed0001");
+    let region = alone.made_over(&under, "mch_m.18ed0002");
+    alone.memory.receive(&region.own, 64 * MIB).unwrap();
+    let own = region.own.clone();
+    alone.worker.shared.let_go_of(&id, &[region]).await;
+    assert_eq!(
+        alone
+            .kept(&id)
+            .first()
+            .map(|(layers, _)| layers.iter().cloned().collect::<BTreeSet<_>>()),
+        Some(BTreeSet::from([under.clone(), own])),
+        "its own is kept with what it lay on"
+    );
+    alone.place(&id, Some("worker-1"), Phase::Running);
+    alone.worker.shared.sweep_left_over();
+    assert_eq!(alone.left_in_module(), (0, BTreeSet::new()));
+    assert!(alone.kept(&id).is_empty());
+}
+
+/// A kept layer whose forget the module refuses stays named, with why, and
+/// goes once a later sweep forgets it.
+#[tokio::test]
+async fn a_refused_forget_keeps_its_layer_named_until_it_goes() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_n");
+    alone.place(&id, Some("worker-0"), Phase::Running);
+    let under = alone.brought("mch_n.18ed0001");
+    let region = alone.made_over(&under, "mch_n.18ed0002");
+    alone.worker.shared.let_go_of(&id, &[region]).await;
+    alone
+        .memory
+        .0
+        .lock()
+        .unwrap()
+        .forget_fails
+        .insert(under.clone());
+    alone.place(&id, Some("worker-1"), Phase::Running);
+    alone.worker.shared.sweep_left_over();
+    assert_eq!(
+        alone.kept(&id),
+        vec![(
+            vec![under.clone()],
+            Some("their forget was refused or failed, and is tried again".to_owned())
+        )]
+    );
+    alone.memory.0.lock().unwrap().forget_fails.clear();
+    alone.worker.shared.sweep_left_over();
+    assert!(alone.kept(&id).is_empty());
+    assert_eq!(alone.left_in_module(), (0, BTreeSet::new()));
+}
+
+/// The reason in the file is what holds the layer now; and a machine has
+/// one entry for what is kept for it, however many attempts were let go.
+#[tokio::test]
+async fn the_reason_is_said_anew_and_a_machine_has_one_kept_entry() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_o");
+    let (one, two) = (
+        alone.brought("mch_o.18ed0001"),
+        alone.brought("mch_o.18ed0002"),
+    );
+    alone.local.hold(Some("a test holds it up"));
+    let first = alone.made_over(&one, "mch_o.18ed0003");
+    alone.worker.shared.let_go_of(&id, &[first]).await;
+    let second = alone.made_over(&two, "mch_o.18ed0004");
+    alone.worker.shared.let_go_of(&id, &[second]).await;
+    let kept = alone.kept(&id);
+    assert_eq!(kept.len(), 1, "one entry: {kept:?}");
+    assert_eq!(kept[0].0, vec![one.clone(), two.clone()]);
+    assert_eq!(
+        kept[0].1.as_deref(),
+        Some("this worker does not follow the cluster yet")
+    );
+    alone.place(&id, Some("worker-0"), Phase::Running);
+    alone.local.hold(None);
+    alone.worker.shared.sweep_left_over();
+    assert_eq!(
+        alone.kept(&id)[0].1.as_deref(),
+        Some("it is placed here and has not run here yet"),
+        "the reason now"
+    );
+}
+
+/// A region left over that is found gone already (removed by another path)
+/// still gives up the layers it lay on.
+#[tokio::test]
+async fn a_left_over_region_found_gone_gives_up_what_it_lay_on() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_p");
+    let under = alone.brought("mch_p.18ed0001");
+    let region = alone.made_over(&under, "mch_p.18ed0002");
+    alone.worker.shared.leave_over(&id, &region);
+    alone.memory.remove(&region.name).unwrap();
+    alone.worker.shared.sweep_left_over();
+    assert_eq!(alone.left_in_module(), (0, BTreeSet::new()));
+    assert!(alone.kept(&id).is_empty());
+}
+
+/// While a machine's regions left over are being removed, the file still
+/// names them: another write of the file meanwhile never leaves them out.
+#[tokio::test]
+async fn regions_being_removed_stay_in_the_file_meanwhile() {
+    let alone = Alone::start();
+    let (id, other) = (MachineId::from("mch_q"), MachineId::from("mch_r"));
+    let under = alone.brought("mch_q.18ed0001");
+    let region = alone.made_over(&under, "mch_q.18ed0002");
+    alone.worker.shared.leave_over(&id, &region);
+    alone.memory.0.lock().unwrap().gives_up_takes = Some(Duration::from_millis(400));
+    let shared = Arc::clone(&alone.worker.shared);
+    let (removing, machine) = (
+        std::thread::spawn(move || shared.remove_left_over(&MachineId::from("mch_q"))),
+        id.clone(),
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let other_region = alone.made_over(&under, "mch_r.18ed0001");
+    alone.worker.shared.leave_over(&other, &other_region);
+    let file = crate::work::left_over::load(&crate::work::left_over::path(
+        &alone.directory.path().join("held.json"),
+    ));
+    assert!(
+        file.get(&machine)
+            .is_some_and(|entries| !entries.is_empty()),
+        "the region being removed is still named: {file:?}"
+    );
+    removing.join().unwrap().unwrap();
 }

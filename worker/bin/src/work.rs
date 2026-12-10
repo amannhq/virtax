@@ -3679,6 +3679,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         &self,
         layer: &MemoryLayerName,
         given_up: &BTreeSet<RegionName>,
+        kept_of: Option<&MachineId>,
     ) -> anyhow::Result<Option<Outcome>> {
         let held = lock(&self.held).0.values().any(|machine| {
             machine.regions.iter().any(|region| {
@@ -3699,6 +3700,22 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .any(|expected| expected.layers.contains(layer));
         if expected {
             tracing::debug!(%layer, "a layer of memory is kept, not forgotten: a machine expected here needs it");
+            return Ok(None);
+        }
+        // What the file of what is left over names, read now: a region left
+        // over that lies on it, other than those being given up, or what is
+        // kept for a machine, other than the one whose kept layers go.
+        let left = lock(&self.left_over).iter().any(|(machine, entries)| {
+            entries.iter().any(|entry| {
+                let going = match entry.kept {
+                    Some(_) => kept_of == Some(machine),
+                    None => given_up.contains(&entry.region),
+                };
+                !going && entry.layers().any(|named| named == layer)
+            })
+        });
+        if left {
+            tracing::debug!(%layer, "a layer of memory is kept, not forgotten: it is kept for a machine, or a region left over lies on it");
             return Ok(None);
         }
         self.parts.memory.forget(layer).map(Some)
@@ -3776,7 +3793,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         // Listed then unlisted, in the pass's one order.
         let mut gone = Vec::new();
         for layer in forgettable {
-            let outcome = match self.forget_unused(&layer, &none) {
+            let outcome = match self.forget_unused(&layer, &none, None) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(%layer, "a layer of memory is not given up: {error:#}");
@@ -3795,7 +3812,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             }
         }
         for layer in self.saved_for_nothing(state) {
-            let outcome = match self.forget_unused(&layer, &none) {
+            let outcome = match self.forget_unused(&layer, &none, None) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(%layer, "a layer of memory saved for a point that is gone is not given up: {error:#}");
@@ -3901,7 +3918,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         &self,
         regions: &BTreeSet<RegionName>,
         layers: &BTreeSet<MemoryLayerName>,
-    ) {
+        kept_of: Option<&MachineId>,
+    ) -> BTreeSet<MemoryLayerName> {
         let mut used: BTreeSet<MemoryLayerName> = lock(&self.held)
             .0
             .values()
@@ -3916,17 +3934,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .values()
                 .flat_map(|expected| expected.layers.iter().cloned()),
         );
-        used.extend(
-            lock(&self.left_over)
-                .values()
-                .flatten()
-                .filter(|left| !regions.contains(&left.region))
-                .flat_map(left_over::LeftOver::layers)
-                .cloned(),
-        );
         let state = self.parts.cluster.state();
         let node = self.node();
         let mut gone = Vec::new();
+        let mut refused = BTreeSet::new();
         for layer in layers.iter().filter(|layer| !used.contains(*layer)) {
             let found = state.memory.get(layer);
             let whole = found.is_some_and(|found| found.whole);
@@ -3938,7 +3949,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 tracing::info!(%layer, "a layer of memory still being saved to the pool is kept here: it is given up once the pool has it");
                 continue;
             }
-            let forgot = match self.forget_unused(layer, regions) {
+            let forgot = match self.forget_unused(layer, regions, kept_of) {
                 Ok(None) => {
                     tracing::info!(%layer, "a layer of memory a region given up here had is used again: it is kept");
                     continue;
@@ -3961,15 +3972,18 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 Ok(Outcome::Missing) => {}
                 Ok(Outcome::InUse) => {
                     tracing::warn!(%layer, "a layer of memory a region given up here had is still in use in the host module, under a region this worker does not hold: it is kept");
+                    refused.insert(layer.clone());
                 }
                 Err(error) => {
                     tracing::warn!(%layer, "a layer of memory a region given up here had is not given up: {error:#}");
+                    refused.insert(layer.clone());
                 }
             }
         }
         if !gone.is_empty() {
             self.parts.link.order(Order::Forget(gone));
         }
+        refused
     }
 
     fn keep_held(&self) {
@@ -5017,11 +5031,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         let (shared, machine) = (Arc::clone(self), id.clone());
         blocking(move || {
-            let kept: Vec<left_over::LeftOver> = removed
-                .iter()
-                .filter_map(|region| shared.give_up_or_keep(&machine, region))
-                .collect();
-            shared.add_kept(&machine, kept);
+            for region in &removed {
+                shared.give_up_or_keep(&machine, region);
+            }
         })
         .await;
     }
@@ -8804,8 +8816,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             .flat_map(|region| region.under.iter().chain(std::iter::once(&region.own)))
             .cloned()
             .collect();
-        self.off_the_runtime(move |shared| shared.give_up_layers_with(&regions, &layers))
-            .await;
+        self.off_the_runtime(move |shared| {
+            let _ = shared.give_up_layers_with(&regions, &layers, None);
+        })
+        .await;
         for tap in &held.taps {
             self.untap(tap);
         }
@@ -8950,7 +8964,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         for layer in layers {
             let forgotten = layer.clone();
             match self
-                .off_the_runtime(move |shared| shared.forget_unused(&forgotten, &BTreeSet::new()))
+                .off_the_runtime(move |shared| {
+                    shared.forget_unused(&forgotten, &BTreeSet::new(), None)
+                })
                 .await
             {
                 Ok(Some(outcome)) if outcome != Outcome::InUse => {
