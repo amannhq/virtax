@@ -5,7 +5,6 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -123,15 +122,17 @@ impl Socket {
         UnixStream::from_std(stream)
     }
 
+    /// Binds the socket with its mode, and gives it to `owner` through a
+    /// descriptor of it: nothing here is done to the socket by a name that
+    /// could have been swapped for a link meanwhile.
     fn bind(&self, owner: Option<(u32, u32)>) -> io::Result<UnixListener> {
         let listener = self.within(|name| {
+            nix::sys::stat::umask(Mode::from_bits_truncate(0o777 & !SOCKET_MODE));
             let listener = std::os::unix::net::UnixListener::bind(name)?;
-            let given =
-                std::fs::set_permissions(name, std::fs::Permissions::from_mode(SOCKET_MODE))
-                    .and_then(|()| match owner {
-                        Some((uid, gid)) => std::os::unix::fs::lchown(name, Some(uid), Some(gid)),
-                        None => Ok(()),
-                    });
+            let given = match owner {
+                Some(owner) => given_to(name, owner),
+                None => Ok(()),
+            };
             match given {
                 Ok(()) => Ok(listener),
                 Err(error) => {
@@ -143,6 +144,36 @@ impl Socket {
         listener.set_nonblocking(true)?;
         UnixListener::from_std(listener)
     }
+}
+
+/// Gives what is at `name` to `uid` and `gid` when it is a socket, through a
+/// descriptor opened without following a link: a link put in its place is
+/// neither followed nor given away, and neither is anything but a socket.
+fn given_to(name: &Path, (uid, gid): (u32, u32)) -> io::Result<()> {
+    let socket = nix::fcntl::open(
+        name,
+        OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let seen = nix::sys::stat::fstat(&socket)?;
+    if seen.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+    }
+    // SAFETY: the descriptor is this function's own and the name is an empty C
+    // string; AT_EMPTY_PATH makes fchownat act on the descriptor itself.
+    let done = unsafe {
+        libc::fchownat(
+            socket.as_raw_fd(),
+            c"".as_ptr(),
+            uid,
+            gid,
+            libc::AT_EMPTY_PATH,
+        )
+    };
+    if done != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn locate(world: Option<i32>, path: &[u8]) -> io::Result<Option<Socket>> {
@@ -352,7 +383,7 @@ fn in_use() -> Status {
 
 fn unbindable(error: &io::Error) -> Status {
     match Errno::from_raw(error.raw_os_error().unwrap_or(0)) {
-        Errno::EADDRINUSE => in_use(),
+        Errno::EADDRINUSE | Errno::EEXIST => in_use(),
         Errno::ENAMETOOLONG => too_long(),
         Errno::EADDRNOTAVAIL => {
             Status::invalid_argument(format!("the machine has no such address: {error}"))
@@ -369,6 +400,8 @@ enum Listener {
     Unix {
         listener: UnixListener,
         socket: Socket,
+        /// The directory made for the socket, in the directory that holds it.
+        made: Option<Socket>,
     },
 }
 
@@ -389,12 +422,19 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        if let Self::Unix { socket, .. } = self {
+        if let Self::Unix { socket, made, .. } = self {
             let _ = nix::unistd::unlinkat(
                 &socket.directory,
                 socket.name.as_slice(),
                 nix::unistd::UnlinkatFlags::NoRemoveDir,
             );
+            if let Some(made) = made {
+                let _ = nix::unistd::unlinkat(
+                    &made.directory,
+                    made.name.as_slice(),
+                    nix::unistd::UnlinkatFlags::RemoveDir,
+                );
+            }
         }
     }
 }
@@ -419,9 +459,106 @@ async fn bind(
             .map_err(|error| Status::internal(error.to_string()))?
             .map_err(|error| unbindable(&error))?
             .ok_or_else(|| Status::invalid_argument("a socket needs a name"))?;
-            Ok(Listener::Unix { listener, socket })
+            Ok(Listener::Unix {
+                listener,
+                socket,
+                made: None,
+            })
         }
     }
+}
+
+/// A socket at `path` that is `owner`'s alone: the directory that holds it is
+/// made anew, is the owner's and lets nobody else in, and is refused when
+/// anything is at its path already; the socket in it is the owner's too.
+async fn bind_alone(
+    world: Option<i32>,
+    owner: (u32, u32),
+    path: Vec<u8>,
+) -> Result<Listener, Status> {
+    let Some((directory, name)) = path
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .map(|at| (path[..at].to_vec(), path[at + 1..].to_vec()))
+        .filter(|(directory, name)| !directory.is_empty() && !name.is_empty())
+    else {
+        return Err(Status::invalid_argument(
+            "a socket for a user is named inside a directory made for it",
+        ));
+    };
+    tokio::task::spawn_blocking(move || {
+        let made =
+            locate(world, &directory)?.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+        let own = made_closed(&made)?;
+        let socket = Socket {
+            directory: own,
+            name,
+        };
+        let given = socket.bind(Some(owner)).and_then(|listener| {
+            handed_over(&socket.directory, owner)?;
+            Ok(listener)
+        });
+        match given {
+            Ok(listener) => Ok(Listener::Unix {
+                listener,
+                socket,
+                made: Some(made),
+            }),
+            Err(error) => {
+                let _ = nix::unistd::unlinkat(
+                    &socket.directory,
+                    socket.name.as_slice(),
+                    nix::unistd::UnlinkatFlags::NoRemoveDir,
+                );
+                let _ = nix::unistd::unlinkat(
+                    &made.directory,
+                    made.name.as_slice(),
+                    nix::unistd::UnlinkatFlags::RemoveDir,
+                );
+                Err(error)
+            }
+        }
+    })
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?
+    .map_err(|error| unbindable(&error))
+}
+
+/// Makes the directory `made` names, failing when anything is there already,
+/// and opens it without following a link. What is opened must be this
+/// program's own, empty and closed to everyone else, the directory just made:
+/// a directory someone else put there meanwhile is refused and left as it is.
+/// It stays this program's alone until [`handed_over`].
+fn made_closed(made: &Socket) -> io::Result<OwnedFd> {
+    let name = made.name.as_slice();
+    nix::sys::stat::mkdirat(&made.directory, name, Mode::S_IRWXU)?;
+    let directory = nix::fcntl::openat(
+        &made.directory,
+        name,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let seen = nix::sys::stat::fstat(&directory)?;
+    let ours = seen.st_mode & libc::S_IFMT == libc::S_IFDIR
+        && seen.st_uid == nix::unistd::geteuid().as_raw()
+        && seen.st_nlink == 2
+        && seen.st_mode & 0o077 == 0;
+    if !ours {
+        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+    }
+    Ok(directory)
+}
+
+/// Gives the directory to `owner` alone, by its descriptor, once everything in
+/// it is as it will stay.
+fn handed_over(directory: &OwnedFd, (uid, gid): (u32, u32)) -> io::Result<()> {
+    nix::sys::stat::fchmod(directory, Mode::S_IRWXU)?;
+    nix::unistd::fchown(
+        directory,
+        Some(nix::unistd::Uid::from_raw(uid)),
+        Some(nix::unistd::Gid::from_raw(gid)),
+    )?;
+    Ok(())
 }
 
 pub async fn listen(
@@ -429,7 +566,17 @@ pub async fn listen(
     request: ListenRequest,
 ) -> Result<BoxStream<ListenAnswer>, Status> {
     let spot = Spot::parse(request.at)?;
-    let listener = bind(machine.pid(), machine.owner(), spot).await?;
+    let listener = match (request.r#for, spot) {
+        (None, spot) => bind(machine.pid(), machine.owner(), spot).await?,
+        (Some(user), Spot::Socket(path)) => {
+            let user = crate::users::find(Path::new("/"), Some(&user))
+                .map_err(crate::exec::no_such_user)?;
+            bind_alone(machine.pid(), (user.identity.uid, user.identity.gid), path).await?
+        }
+        (Some(_), Spot::Port(_)) => {
+            return Err(Status::invalid_argument("only a socket is for a user"));
+        }
+    };
     let waiting = machine.waiting();
     let (send, receive) = mpsc::channel(16);
     tokio::spawn(async move {

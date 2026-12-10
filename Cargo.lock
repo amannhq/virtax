@@ -5345,6 +5345,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "getrandom 0.4.3",
  "hickory-proto",
  "http",
  "http-body-util",
