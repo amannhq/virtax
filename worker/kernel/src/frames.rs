@@ -14,13 +14,13 @@ pub const MOST_FRAME: u64 = 1024;
 pub struct Frames {
     /// How many functions were read.
     pub functions: usize,
-    /// Each function that takes stack of its own, with how much: the most
-    /// the stack pointer is moved down anywhere in its body, by `sub`, a
-    /// negative `add`, `lea -N(%rsp)` or an alignment, plus 8 bytes for each
-    /// push in its body.
+    /// Each function that takes stack of its own, with how much at most: every
+    /// move of the stack pointer down anywhere in its body added up (`sub`, a
+    /// negative `add`, `lea -N(%rsp)`, an alignment), plus 8 bytes for each
+    /// push in its body. A part named NAME.cold is counted with NAME.
     pub taken: Vec<(String, u64)>,
-    /// How many of those move the stack pointer down themselves (`sub`, a
-    /// negative `add`, `lea`, an alignment), not only push.
+    /// How many of those move the stack pointer down themselves, not only
+    /// push.
     pub moving: usize,
 }
 
@@ -63,8 +63,8 @@ const PROBES: [&str; 4] = [
     "__rust_probestack",
 ];
 
-/// One function as it is read: its name, the most its stack pointer moved
-/// down at once, its pushes, and a push not yet known to be undone by the
+/// One function as it is read: its name, every move of its stack pointer
+/// down added up, its pushes, and a push not yet known to be undone by the
 /// very next instruction (`push $imm; pop %reg` loads a constant and leaves
 /// the stack where it was).
 struct Reading {
@@ -74,17 +74,28 @@ struct Reading {
     pending: bool,
 }
 
-impl Reading {
-    fn bytes(&self) -> u64 {
-        self.moved + 8 * (self.pushes + u64::from(self.pending))
-    }
+/// The function a part belongs to: NAME for NAME.cold (gcc's cold parts, as
+/// NAME.cold or NAME.cold.N), which runs on NAME's frame.
+fn whole_name(name: &str) -> &str {
+    name.find(".cold").map_or(name, |at| &name[..at])
+}
+
+/// What each function holds, its parts added up: moves down, and pushes.
+type Holding = std::collections::BTreeMap<String, (u64, u64)>;
+
+fn keep(done: Reading, holding: &mut Holding) {
+    let pushes = done.pushes + u64::from(done.pending);
+    let held = holding
+        .entry(whole_name(&done.name).to_owned())
+        .or_default();
+    held.0 = held.0.saturating_add(done.moved);
+    held.1 += pushes;
 }
 
 /// Reads every function of a disassembly.
 pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
     let mut functions = 0;
-    let mut moving = 0;
-    let mut taken = Vec::new();
+    let mut holding = Holding::new();
     let mut current: Option<Reading> = None;
     for line in disassembly.lines() {
         if let Some(name) = line
@@ -93,10 +104,7 @@ pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
             .map(|(_, name)| name)
         {
             if let Some(done) = current.take() {
-                moving += usize::from(done.moved > 0);
-                if done.bytes() > 0 {
-                    taken.push((done.name.clone(), done.bytes()));
-                }
+                keep(done, &mut holding);
             }
             functions += 1;
             current = Some(Reading {
@@ -134,7 +142,7 @@ pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
             reading.pushes += 1;
         }
         match stack_move(&instruction) {
-            Move::Down(bytes) => reading.moved = reading.moved.max(bytes),
+            Move::Down(bytes) => reading.moved = reading.moved.saturating_add(bytes),
             Move::Push => reading.pending = true,
             Move::None => {}
             Move::Unknown => {
@@ -147,16 +155,27 @@ pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
         }
     }
     if let Some(done) = current.take() {
-        moving += usize::from(done.moved > 0);
-        if done.bytes() > 0 {
-            taken.push((done.name.clone(), done.bytes()));
-        }
+        keep(done, &mut holding);
     }
     if functions == 0 {
         return Err(Unreadable(
             "no function was read: the disassembly is not in a form this build knows".into(),
         ));
     }
+    let moving = holding.values().filter(|(moved, _)| *moved > 0).count();
+    // The module always has functions that take a frame (36 in December
+    // 2026): reading none is a disassembly in another form (Intel syntax),
+    // whose frames would all go unseen.
+    if moving == 0 {
+        return Err(Unreadable(format!(
+            "{functions} functions were read and none moves the stack pointer: the disassembly is not in the form this build reads (AT&T syntax)"
+        )));
+    }
+    let taken = holding
+        .into_iter()
+        .map(|(name, (moved, pushes))| (name, moved.saturating_add(8 * pushes)))
+        .filter(|(_, bytes)| *bytes > 0)
+        .collect();
     Ok(Frames {
         functions,
         taken,
@@ -245,6 +264,9 @@ fn displacement(text: &str) -> Option<i64> {
     Some(if negative { -signed } else { signed })
 }
 
+/// Known limit: a symbol in the middle of a function is read as a function
+/// of its own, so two halves of one frame are judged apart; a NAME.cold part
+/// is the one kind of part counted with its function.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,8 +373,55 @@ mod tests {
 
     #[test]
     fn a_compare_with_the_stack_pointer_moves_nothing() {
-        let text = "0000000000000010 <f>:\n  10:\tcmp    %rcx,%rsp\n  13:\ttest   %rax,%rsp\n      16:      \tcmpq\t%rcx, %rsp\n";
-        assert_eq!(frames_of(text).unwrap().taken, vec![]);
+        let text = "0000000000000010 <f>:\n  10:\tsub    $0x10,%rsp\n  14:\tcmp    %rcx,%rsp\n  17:\ttest   %rax,%rsp\n      1a:      \tcmpq\t%rcx, %rsp\n";
+        assert_eq!(frames_of(text).unwrap().taken, vec![("f".to_owned(), 0x10)]);
+    }
+
+    #[test]
+    fn every_move_down_is_added_up() {
+        let twice =
+            "0000000000000010 <twice>:\n  10:\tsub    $0x400,%rsp\n  17:\tsub    $0x400,%rsp\n";
+        assert_eq!(
+            frames_of(twice).unwrap().larger(),
+            vec![("twice".to_owned(), 2048)]
+        );
+        let three = "\
+0000000000000010 <three>:
+  10:\tsub    $0x3e8,%rsp
+  17:\tlea    -0x3e8(%rsp),%rsp
+  1f:\tadd    $0xfffffffffffffc18,%rsp
+";
+        assert_eq!(
+            frames_of(three).unwrap().larger(),
+            vec![("three".to_owned(), 3000)]
+        );
+    }
+
+    #[test]
+    fn a_cold_part_is_counted_with_its_function() {
+        let text = "\
+0000000000000010 <f>:
+  10:\tsub    $0x3f0,%rsp
+0000000000000100 <f.cold>:
+ 100:\tsub    $0x3f0,%rsp
+";
+        let frames = frames_of(text).unwrap();
+        assert_eq!(frames.functions, 2);
+        assert_eq!(frames.larger(), vec![("f".to_owned(), 2016)]);
+    }
+
+    #[test]
+    fn intel_syntax_is_refused_as_a_form_it_does_not_read() {
+        let text = "\
+0000000000000010 <f>:
+  10:\tpush   rbp
+  11:\tsub    rsp,0x1008
+";
+        let refused = frames_of(text).unwrap_err();
+        assert!(
+            refused.0.contains("none moves the stack pointer"),
+            "{refused}"
+        );
     }
 
     #[test]
