@@ -1,0 +1,112 @@
+#!/bin/bash
+# Boots a machine under this host's KVM with init from this checkout and
+# makes forwards through the vmm as the user a session runs as
+# (worker/vmm/tests/forwards.rs): a socket that user may not reach, their own
+# socket and what its listener sees of them, a port below 1024, a socket
+# listened on as them, and the probe the gateway asks an init. Given
+# VIRTAX_TRY_OLDER_TREE, a checkout of an init from before users, it asks that
+# one the probe too. Needs KVM, docker, zig and sudo; the guest kernel comes
+# from guest/linux/build. Nothing leaves this host.
+set -euo pipefail
+export PATH="$PATH:/usr/sbin:/sbin"
+
+root_url=https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.4-x86_64.tar.gz
+root_sha256=cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012
+
+here=$(cd "$(dirname "$0")" && pwd)
+repository=$(cd "$here/../.." && pwd)
+kernel=${1:-$repository/target/linux/bzImage}
+cache=${VIRTAX_TRY_CACHE:-$repository/target/virtax-forwards}
+test -f "$kernel" || { echo "no guest kernel at $kernel: run guest/linux/build" >&2; exit 1; }
+
+mkdir -p "$cache/work"
+if ! echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --status 2>/dev/null; then
+    curl -fsSL --retry 3 -o "$cache/alpine.tar.gz" "$root_url"
+    echo "$root_sha256  $cache/alpine.tar.gz" | sha256sum --check --quiet
+fi
+tree=$(mktemp -d)
+trap 'rm -rf "$tree"' EXIT
+tar -xzf "$cache/alpine.tar.gz" -C "$tree" 2>/dev/null || true
+cat >"$tree/peer.c" <<'PEER'
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+/* peer PATH MODE: listens on a socket at PATH with MODE, takes one
+   connection and says which user and group made it. */
+int main(int argc, char **argv) {
+    if (argc != 3) {
+        fprintf(stderr, "usage: peer PATH MODE\n");
+        return 2;
+    }
+    int listening = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un at = {.sun_family = AF_UNIX};
+    strncpy(at.sun_path, argv[1], sizeof at.sun_path - 1);
+    unlink(argv[1]);
+    if (listening < 0 || bind(listening, (struct sockaddr *)&at, sizeof at) != 0 ||
+        chmod(argv[1], (mode_t)strtol(argv[2], NULL, 8)) != 0 || listen(listening, 1) != 0) {
+        perror("peer");
+        return 1;
+    }
+    printf("listening as uid %d at %s\n", (int)getuid(), argv[1]);
+    fflush(stdout);
+    int connection = accept(listening, NULL, NULL);
+    struct ucred made;
+    socklen_t size = sizeof made;
+    if (connection < 0 || getsockopt(connection, SOL_SOCKET, SO_PEERCRED, &made, &size) != 0) {
+        perror("peer");
+        return 1;
+    }
+    printf("peer uid %d gid %d\n", (int)made.uid, (int)made.gid);
+    return 0;
+}
+PEER
+zig cc -target x86_64-linux-musl -static -O2 -o "$tree/peer" "$tree/peer.c"
+rm "$tree/peer.c"
+rm -f "$cache/boot.ext4"
+mkfs.ext4 -q -F -L virtax-boot -d "$tree" "$cache/boot.ext4" 256M
+
+# Init's assets from the checkout $1 into $2; another checkout builds in a
+# target of its own, $3, so that nothing built from one is taken for the other.
+assets() {
+    rm -rf "$2"
+    if [ -n "${3:-}" ]; then
+        (cd "$1" && CARGO_TARGET_DIR="$3" guest/init/try/assets "$2" | tail -1)
+    else
+        (cd "$1" && guest/init/try/assets "$2" | tail -1)
+    fi
+}
+
+cd "$repository"
+cargo build --release --package virtax-vmm
+built=$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release
+test=$(cargo test --release --package virtax-vmm --test forwards --no-run --message-format=json |
+    grep -o '"executable":"[^"]*/forwards-[^"]*"' | cut -d'"' -f4)
+test -n "$test"
+
+asked() {
+    sudo -n env \
+        VIRTAX_LOG="${VIRTAX_LOG:-info}" \
+        VIRTAX_TRY_VMM="$built/virtax-vmm" \
+        VIRTAX_TRY_KERNEL="$kernel" \
+        VIRTAX_TRY_BOOT="$cache/boot.ext4" \
+        VIRTAX_TRY_ASSETS="$1" \
+        VIRTAX_TRY_LIBRARY="$2" \
+        VIRTAX_TRY_WORK="$cache/work" \
+        VIRTAX_TRY_OLDER="${3:-}" \
+        "$test" --ignored --nocapture
+}
+
+library=$(assets "$repository" "$cache/assets")
+echo "virtax-try: this checkout's init, library $library"
+asked "$cache/assets" "$library"
+if [ -n "${VIRTAX_TRY_OLDER_TREE:-}" ]; then
+    older=$(assets "$VIRTAX_TRY_OLDER_TREE" "$cache/assets-older" "$cache/older-target")
+    echo "virtax-try: the older init of $VIRTAX_TRY_OLDER_TREE, library $older"
+    asked "$cache/assets-older" "$older" older
+fi
