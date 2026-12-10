@@ -3205,6 +3205,15 @@ fn services(state: &mut proto::State, change: proto::SetServices) -> Applied {
     Ok(Answer::of(machine))
 }
 
+/// What a capture's disks are refused for when they do not name the
+/// machine's blocks as the capture finds them: a block with no disk, or a
+/// disk with no block. Only a plug or an unplug agreed after the disks were
+/// named gives either.
+pub const CAPTURE_CROSSED: [&str; 2] = [
+    "a disk for every block of the machine",
+    "a disk for every block of the machine and no more",
+];
+
 fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
     if crate::rules::fourth(state)
         && let Some(refusal) = capture_refused(state, &change.machine)
@@ -3237,7 +3246,7 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
     let mut new = HashSet::new();
     for block in &blocks {
         let Some(captured) = change.disks.iter().find(|disk| disk.name == block.name) else {
-            return Err(malformed("a disk for every block of the machine"));
+            return Err(malformed(CAPTURE_CROSSED[0]));
         };
         fresh_id(state, &captured.disk)?;
         given(&captured.live, "the disk's new live layer")?;
@@ -3247,9 +3256,7 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
         }
     }
     if change.disks.len() != blocks.len() {
-        return Err(malformed(
-            "a disk for every block of the machine and no more",
-        ));
+        return Err(malformed(CAPTURE_CROSSED[1]));
     }
     let mut disks = Vec::with_capacity(blocks.len());
     for block in &blocks {

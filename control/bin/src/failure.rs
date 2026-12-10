@@ -100,6 +100,14 @@ pub fn detail_name(status: &Status) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The detail `status` carries, when it is a `T`.
+pub fn detail_of<T: virtax_cluster::apply::Named + Default>(status: &Status) -> Option<T> {
+    let detail = decoded(status)?.details.into_iter().next()?;
+    (detail.type_url.strip_prefix("type.googleapis.com/") == Some(T::NAME))
+        .then(|| T::decode(detail.value.as_slice()).ok())
+        .flatten()
+}
+
 pub fn renamed(status: &Status, name: &str) -> Status {
     let detail = decoded(status)
         .and_then(|decoded| decoded.details.into_iter().next())

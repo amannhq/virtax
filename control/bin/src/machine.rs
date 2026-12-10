@@ -235,6 +235,75 @@ pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<
         .await
 }
 
+/// The names of a machine's blocks, in the order of its devices.
+fn block_names(machine: &Placed) -> Vec<String> {
+    machine
+        .shape
+        .iter()
+        .flat_map(|shape| &shape.devices)
+        .filter_map(|device| match &device.kind {
+            Some(device::Kind::Block(block)) => Some(block.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether applying a capture refused its disks because a plug or an unplug
+/// of the machine was agreed between the read that named them and the
+/// capture.
+fn crossed(refused: &Status) -> bool {
+    failure::detail_of::<virtax_cluster::proto::Malformed>(refused).is_some_and(|malformed| {
+        virtax_cluster::apply::CAPTURE_CROSSED.contains(&malformed.what.as_str())
+    })
+}
+
+/// A capture of the machine with a disk for each of its blocks. A plug or an
+/// unplug agreed between the read and the capture makes applying it refuse
+/// the disks; this node has reached that refusal when it is answered, so the
+/// blocks are read again and the capture is asked again, for as long as that
+/// happens. Each try is a change of its own, decided whole, so a caller that
+/// gives up between tries leaves nothing half-done.
+pub(crate) async fn captured(
+    agrees: &impl Agrees,
+    request: CaptureRequest,
+) -> Result<Point, Status> {
+    loop {
+        let state = agrees.state();
+        let machine = state
+            .machines
+            .iter()
+            .find(|machine| machine.id == request.machine)
+            .ok_or_else(|| no_such_machine(&request.machine))?;
+        let disks = block_names(machine)
+            .into_iter()
+            .map(|name| {
+                Ok(CapturedDisk {
+                    name,
+                    disk: new_id(Kind::Disk)?,
+                    live: new_id(Kind::Layer)?,
+                })
+            })
+            .collect::<Result<Vec<_>, Status>>()?;
+        if let Some(refusal) = virtax_cluster::apply::capture_refused(&state, &request.machine) {
+            return Err(failure::of_refusal(refusal));
+        }
+        drop(state);
+        match agrees
+            .propose(Change::CaptureMachine(CaptureMachine {
+                machine: request.machine.clone(),
+                point: new_id(Kind::Point)?,
+                made: Some(now()),
+                described: request.described.clone(),
+                disks,
+            }))
+            .await
+        {
+            Err(refused) if crossed(&refused) => {}
+            answered => return answered,
+        }
+    }
+}
+
 type Typed = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 
 #[tonic::async_trait]
@@ -374,38 +443,9 @@ impl Service for Api {
     }
 
     async fn capture(&self, request: Request<CaptureRequest>) -> Result<Response<Point>, Status> {
-        let request = request.into_inner();
-        let machine = self.machine(&request.machine)?;
-        let disks = machine
-            .shape
-            .iter()
-            .flat_map(|shape| &shape.devices)
-            .filter_map(|device| match &device.kind {
-                Some(device::Kind::Block(block)) => Some(block),
-                _ => None,
-            })
-            .map(|block| {
-                Ok(CapturedDisk {
-                    name: block.name.clone(),
-                    disk: new_id(Kind::Disk)?,
-                    live: new_id(Kind::Layer)?,
-                })
-            })
-            .collect::<Result<Vec<_>, Status>>()?;
-        if let Some(refusal) =
-            virtax_cluster::apply::capture_refused(&self.state(), &request.machine)
-        {
-            return Err(failure::of_refusal(refusal));
-        }
-        self.propose(Change::CaptureMachine(CaptureMachine {
-            machine: request.machine,
-            point: new_id(Kind::Point)?,
-            made: Some(now()),
-            described: request.described,
-            disks,
-        }))
-        .await
-        .map(Response::new)
+        captured(self, request.into_inner())
+            .await
+            .map(Response::new)
     }
 
     async fn r#move(&self, request: Request<MoveRequest>) -> Result<Response<Placed>, Status> {
@@ -633,3 +673,6 @@ mod back_tests;
 
 #[cfg(test)]
 mod left_tests;
+
+#[cfg(test)]
+mod capture_tests;
