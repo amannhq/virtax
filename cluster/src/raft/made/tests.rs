@@ -438,3 +438,36 @@ async fn files_a_stop_leaves_half_written_are_taken_for_a_stopped_making() {
     written(&short).await;
     holds_what_was_written(&short, "after a short version").await;
 }
+
+#[test]
+fn a_file_at_the_place_is_refused_in_words() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let at = directory.path().join("log");
+    fs::write(&at, b"a file").expect("a file");
+    let refused = Log::open(&at).err().expect("refused");
+    assert!(
+        refused.to_string().contains("is a file"),
+        "says so: {refused}"
+    );
+    assert_eq!(fs::read(&at).expect("kept"), b"a file");
+}
+
+#[test]
+fn a_making_set_aside_and_not_yet_removed_is_removed_at_the_next_start_if_it_holds_no_more() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let at = directory.path().join("log");
+    let aside = directory.path().join("log.unfinished-1");
+    unfinished_log(&aside);
+    let held = directory.path().join("log.unfinished-2");
+    unfinished_log(&held);
+    fs::create_dir_all(held.join("keyspaces/1/tables")).expect("made");
+    fs::write(held.join("keyspaces/1/tables/0"), b"a table").expect("a table");
+    let before = listed(&held);
+    assert!(Log::open(&at).is_ok(), "the log is made");
+    assert!(!aside.exists(), "a stopped making set aside is removed");
+    assert_eq!(
+        listed(&held),
+        before,
+        "one that holds more is left where it is, byte for byte"
+    );
+}

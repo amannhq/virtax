@@ -81,6 +81,7 @@ pub(crate) fn whole(at: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io
     if finished(at)? {
         return Ok(());
     }
+    swept(at, &parent)?;
     let judged = [
         (at, judged(at, &parent)?),
         (making.as_path(), judged(&making, &parent)?),
@@ -150,6 +151,35 @@ fn judged(dir: &Path, parent: &Path) -> io::Result<Place> {
             "has no fjall version file ({MADE}) but holds {what}, more than a making stopped part way leaves, so it may hold what this node said it kept"
         )),
     }
+}
+
+/// Removes what an earlier start set aside and was stopped before it had
+/// removed, when it still holds nothing but what a stopped making leaves;
+/// anything else of that name is left where it is, and said.
+fn swept(at: &Path, parent: &Path) -> io::Result<()> {
+    let Some(name) = at
+        .file_name()
+        .map(|name| format!("{}.unfinished-", name.to_string_lossy()))
+    else {
+        return Ok(());
+    };
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with(&name) {
+            continue;
+        }
+        let aside = entry.path();
+        let leftover = entry.file_type()?.is_dir() && found(&aside)? == Found::Unfinished;
+        if leftover {
+            fs::remove_dir_all(&aside)?;
+        } else {
+            tracing::warn!(
+                at = %aside.display(),
+                "something set aside under a stopped making's name holds more than such a making leaves: it is left where it is"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Moves a leftover of a stopped making aside in one rename, so that a
