@@ -1305,3 +1305,96 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
     .await
     .expect("the test ends in time");
 }
+
+#[tokio::test]
+async fn a_request_that_leaves_out_a_field_its_operation_needs_is_refused_as_not_given_first() {
+    use virtax_control_api::certificate::{self, certificate_client::CertificateClient};
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = start(&config);
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let not_given = |field: &str, refused: tonic::Status| {
+            assert_eq!(
+                refused.code(),
+                Code::InvalidArgument,
+                "{field}: {refused:?}"
+            );
+            assert_eq!(refused.message(), format!("the request leaves out {field}"));
+            let detail: virtax_machine::refused::NotGiven =
+                virtax_program::failure_detail(&refused, "virtax.NotGiven")
+                    .expect("the refusal names the field");
+            assert_eq!(detail.field, field);
+        };
+
+        let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
+        for start in [None, Some(Start { from: None })] {
+            not_given(
+                "start",
+                machines
+                    .create(machine::CreateRequest {
+                        start,
+                        described: named("m"),
+                        devices: vec![Device { kind: None }],
+                        on: Some("worker-9".to_owned()),
+                    })
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        not_given(
+            "device",
+            machines
+                .plug(machine::PlugRequest {
+                    machine: "mch_none".to_owned(),
+                    device: None,
+                })
+                .await
+                .unwrap_err(),
+        );
+
+        let mut certificates = CertificateClient::with_interceptor(api.clone(), proof.clone());
+        let secret = |name: &str| {
+            Some(SecretRef {
+                store: "sto_none".to_owned(),
+                name: name.to_owned(),
+            })
+        };
+        not_given(
+            "certificate",
+            certificates
+                .given(certificate::GivenRequest {
+                    certificate: None,
+                    key: secret("KEY"),
+                    described: None,
+                })
+                .await
+                .unwrap_err(),
+        );
+        not_given(
+            "key",
+            certificates
+                .given(certificate::GivenRequest {
+                    certificate: secret("CERT"),
+                    key: None,
+                    described: None,
+                })
+                .await
+                .unwrap_err(),
+        );
+        let missing = certificates
+            .given(certificate::GivenRequest {
+                certificate: secret("CERT"),
+                key: secret("KEY"),
+                described: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), Code::NotFound, "both given: {missing:?}");
+    })
+    .await
+    .expect("the test ends in time");
+}

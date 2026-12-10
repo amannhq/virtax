@@ -344,6 +344,8 @@ type Typed = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        let start = crate::failure::given(request.start.as_ref(), "start")?;
+        crate::failure::given(start.from.as_ref(), "start")?;
         let state = self.state();
         crate::limits::devices(&request.devices)?;
         if let Some(start::From::Oci(oci)) =
@@ -566,6 +568,7 @@ impl Service for Api {
 
     async fn plug(&self, request: Request<PlugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::failure::given(request.device.as_ref(), "device")?;
         crate::limits::devices(&request.device)?;
         let state = self.state();
         let device = self
