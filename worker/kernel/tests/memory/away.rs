@@ -1236,9 +1236,22 @@ fn the_module_reader_and_a_merge_read_pages_put_away_whatever_state_their_batch_
 /// time) while threads write and pages are put away all along, eviction
 /// zapping them: each frozen layer reads out the same before and after the
 /// writes go on, and every page written is told written.
+/// Sets its flag when dropped, as a scope's closure ends or unwinds.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_written() {
+    /// How long the writers may take to write anything between two freezes
+    /// before the test fails: they write without pause, so only a rig or a
+    /// module that holds them up takes this long.
+    const WRITTEN_WITHIN: Duration = Duration::from_secs(5);
     const BUSY: u64 = 4096;
     const THREADS: u64 = 4;
     let run = std::process::id();
@@ -1254,6 +1267,12 @@ fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_writ
     let mut frozen = Vec::new();
     let mut reported = std::collections::BTreeSet::new();
     std::thread::scope(|scope| {
+        // The writers stop however this ends: a failed check below unwinds
+        // through this guard before the scope waits for them, so the test
+        // fails instead of waiting for writers that never stop. A writer stuck
+        // inside a fault the module never answers cannot be stopped from
+        // here, and the test then waits for it.
+        let _stopping = StopOnDrop(&stop);
         for thread in 0..THREADS {
             let (address, stop) = (mapping.address(), &stop);
             scope.spawn(move || {
@@ -1266,20 +1285,50 @@ fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_writ
                 }
             });
         }
-        for _ in 0..6 {
+        let own_holds = |region: &virtax_host_module::Region| -> u64 {
+            control
+                .holds(&region.chain.own)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|run| run.size.0 / PAGE)
+                .sum()
+        };
+        for freezing in 1..=6 {
             std::thread::sleep(Duration::from_millis(50));
+            // Each freeze after the first comes only once the writers have
+            // written since the last one: a busy host may hold them past the
+            // sleep, and a freeze of nothing written tests nothing.
+            let deadline = Instant::now() + WRITTEN_WITHIN;
+            while own_holds(&region) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the writers wrote nothing in {WRITTEN_WITHIN:?} before freeze {freezing} (a writer stuck inside a fault would keep this test from ending)"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
             for run in control.written(&region.name, region.size).unwrap().unwrap() {
                 reported.extend(run.from.0 / PAGE..(run.from.0 + run.size.0) / PAGE);
             }
+            // What the region's own layer holds right before it is frozen:
+            // it only grows until the freeze, so the frozen layer holds at
+            // least this.
+            let held = own_holds(&region);
             region = freeze(&control, &region);
             let shared = frozen_layer(&region);
             let first = read_out(&storage, &shared);
-            frozen.push((shared, first));
+            frozen.push((shared, first, held));
         }
-        stop.store(true, Ordering::Relaxed);
     });
-    for (shared, first) in &frozen {
-        assert!(!first.is_empty());
+    // A freeze keeps what was written since the last one: every layer held
+    // pages right before its freeze, and reads out at least those.
+    for (shared, first, held) in &frozen {
+        assert!(!first.is_empty(), "{shared} reads out no page");
+        assert!(
+            first.len() as u64 >= *held,
+            "{shared} held {held} pages right before its freeze, and reads out {}",
+            first.len()
+        );
         assert_eq!(
             &read_out(&storage, shared),
             first,
@@ -1301,7 +1350,7 @@ fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_writ
         now.put_away.0 / MIB
     );
     removed(&control, vec![(region, mapping)]);
-    forgotten(&control, frozen.iter().rev().map(|(shared, _)| shared));
+    forgotten(&control, frozen.iter().rev().map(|(shared, _, _)| shared));
     drop(away);
     assert_eq!(
         held(&control).put_away,
