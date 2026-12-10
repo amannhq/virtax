@@ -155,14 +155,14 @@ impl std::error::Error for Error {
 
 /// Writes the API's sentence, then the fields that were given, as `sentence (name value, name value)`.
 struct Said<'a> {
-    sentence: &'a str,
+    sentence: std::borrow::Cow<'a, str>,
     fields: Vec<(&'static str, String)>,
 }
 
 impl<'a> Said<'a> {
-    fn new(sentence: &'a str) -> Self {
+    fn new(sentence: impl Into<std::borrow::Cow<'a, str>>) -> Self {
         Self {
-            sentence,
+            sentence: sentence.into(),
             fields: Vec::new(),
         }
     }
@@ -182,7 +182,7 @@ impl<'a> Said<'a> {
 
 impl fmt::Display for Said<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.sentence)?;
+        f.write_str(&self.sentence)?;
         for (index, (name, value)) in self.fields.iter().enumerate() {
             let open = if index == 0 { " (" } else { ", " };
             write!(f, "{open}{name} {value}")?;
@@ -218,6 +218,20 @@ words! {
     }
 }
 
+words! {
+    /// The part of a rule that cannot be read.
+    RulePart, "part" {
+        /// Allow or deny.
+        Action => "action",
+        /// The block of addresses.
+        To => "to",
+        /// The protocol.
+        Protocol => "protocol",
+        /// The ports.
+        Ports => "ports",
+    }
+}
+
 /// The request is wrong in itself: the same request fails again until it is changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -246,6 +260,20 @@ pub enum Invalid {
     OverLimit {
         /// What is too long or too many.
         what: Limited,
+    },
+    /// A part of a rule cannot be read: its action or protocol is none a
+    /// rule may have, its block of addresses is none, or it names a port
+    /// that is not one or a span that ends before it begins.
+    RuleNotRead {
+        /// Which of the rules, counted from the first as 0.
+        rule: u32,
+        /// The part that cannot be read.
+        what: RulePart,
+    },
+    /// The request leaves out a field its operation does not mark optional.
+    NotGiven {
+        /// The field's name.
+        field: String,
     },
     /// A name of a net is not one DNS allows: letters, digits, hyphens and dots.
     NotAName {
@@ -393,6 +421,8 @@ impl Invalid {
             Self::OverLimit { .. } => {
                 "a name, a label or a tag is longer than it may be, or there are too many of something"
             }
+            Self::RuleNotRead { .. } => "a part of a rule cannot be read",
+            Self::NotGiven { .. } => "the request leaves out a field",
             Self::NotAName { .. } => {
                 "a name of a net is not one DNS allows: letters, digits, hyphens and dots, labels of at most 63 and 253 in all"
             }
@@ -443,6 +473,10 @@ impl fmt::Display for Invalid {
             Self::NotSmaller { size } => Said::new(self.reason()).field("size", size),
             Self::NotASignal { signal } => Said::new(self.reason()).field("signal", signal),
             Self::OverLimit { what } => Said::new(self.reason()).field("what", what),
+            Self::RuleNotRead { rule, what } => Said::new(self.reason())
+                .field("rule", rule)
+                .field("what", what),
+            Self::NotGiven { field } => Said::new(format!("the request leaves out {field}")),
             Self::NotAName { name } => Said::new(self.reason()).field("name", name),
             Self::OverMost { most } => Said::new(self.reason()).field("most", most),
             Self::NotAStep { below, above } => Said::new(self.reason())
@@ -1279,6 +1313,22 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             Error::Invalid(Invalid::OverLimit {
                 what: limited(it.what),
             })
+        }
+        "virtax.machine.RuleNotRead" => {
+            let it: model::RuleNotRead = decoded(bytes)?;
+            Error::Invalid(Invalid::RuleNotRead {
+                rule: it.rule,
+                what: match model::rule_not_read::What::try_from(it.what) {
+                    Ok(model::rule_not_read::What::Action) | Err(_) => RulePart::Action,
+                    Ok(model::rule_not_read::What::To) => RulePart::To,
+                    Ok(model::rule_not_read::What::Protocol) => RulePart::Protocol,
+                    Ok(model::rule_not_read::What::Ports) => RulePart::Ports,
+                },
+            })
+        }
+        "virtax.NotGiven" => {
+            let it: virtax_machine::refused::NotGiven = decoded(bytes)?;
+            Error::Invalid(Invalid::NotGiven { field: it.field })
         }
         "virtax.machine.NotAName" => {
             let it: model::NotAName = decoded(bytes)?;

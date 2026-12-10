@@ -404,6 +404,11 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
         Invalid::NotSmaller { size } => out.field("size", size),
         Invalid::NotASignal { signal } => out.field("signal", signal),
         Invalid::OverLimit { what } => out.field("what", what),
+        Invalid::NotGiven { field } => out.field("field", field),
+        Invalid::RuleNotRead { rule, what } => {
+            out.field("rule", rule)?;
+            out.field("what", what)
+        }
         Invalid::OverMost { most } => out.field("most", most),
         Invalid::NotAStep { below, above } => {
             out.field("below", below)?;

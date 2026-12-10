@@ -9,7 +9,7 @@ use prost::Message;
 use tonic::{Code, Status};
 use virtax::{
     Bytes, Class, Conflict, Error, Exhausted, Forbidden, Invalid, Limited, Missing, Phase,
-    Transport, Unavailable, Unready,
+    RulePart, Transport, Unavailable, Unready,
 };
 use virtax_client::api;
 use virtax_cluster_proto as cluster;
@@ -87,6 +87,39 @@ fn table() -> Vec<Sent> {
                     e,
                     Error::Invalid(Invalid::OverLimit {
                         what: Limited::Tags
+                    })
+                )
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "the request leaves out egress",
+            name: "virtax.NotGiven",
+            detail: virtax_machine::refused::NotGiven {
+                field: "egress".into(),
+            }
+            .encode_to_vec(),
+            shown: &[],
+            class: Class::Invalid,
+            is: |e| matches!(e, Error::Invalid(Invalid::NotGiven { field }) if field == "egress"),
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "a part of a rule cannot be read",
+            name: "virtax.machine.RuleNotRead",
+            detail: model::RuleNotRead {
+                rule: 2,
+                what: model::rule_not_read::What::Ports.into(),
+            }
+            .encode_to_vec(),
+            shown: &["rule 2", "what ports"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::RuleNotRead {
+                        rule: 2,
+                        what: RulePart::Ports
                     })
                 )
             },

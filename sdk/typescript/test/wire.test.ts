@@ -321,3 +321,21 @@ test("a host reads whether its name resolves and when it was made, as the contro
   ]);
   expect((await c.host.get("hst_h2")).resolves).toBe(true);
 });
+
+test("a net's rule that cannot be read and a request that leaves out a field are typed failures, as the control API answers them", async () => {
+  const answers = [
+    new Failed("invalid", "a part of a rule cannot be read", { rule: 1, what: "WHAT_PORTS" }, "virtax.machine.RuleNotRead"),
+    new Failed("invalid", "a part of a rule cannot be read", { rule: 0, what: "WHAT_ACTION" }, "virtax.machine.RuleNotRead"),
+    new Failed("invalid", "the request leaves out egress", { field: "egress" }, "virtax.NotGiven"),
+  ];
+  await serve({
+    "Machine.Egress": () => {
+      throw answers.shift();
+    },
+  });
+  const c = await client();
+  const failure = async () => ((await c.machine.setEgress("mch_m1", "eth0", [{ action: "allow", to: "10.0.0.0/8" }]).catch((caught: unknown) => caught)) as VirtaxError).failure as unknown;
+  expect(await failure()).toEqual({ class: "invalid", code: "rule-not-read", rule: 1, what: "ports", message: "a part of a rule cannot be read" });
+  expect(await failure()).toEqual({ class: "invalid", code: "rule-not-read", rule: 0, what: "action", message: "a part of a rule cannot be read" });
+  expect(await failure()).toEqual({ class: "invalid", code: "not-given", field: "egress", message: "the request leaves out egress" });
+});

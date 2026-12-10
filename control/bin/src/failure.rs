@@ -36,6 +36,24 @@ pub fn failure(code: Code, reason: &str, name: &str, detail: &impl Message) -> S
     encoded(code, reason, name, detail.encode_to_vec())
 }
 
+/// The refusal of a request that leaves out `field`, a field its operation
+/// does not mark optional: it is never read as its default.
+pub fn not_given(field: &str) -> Status {
+    failure(
+        Code::InvalidArgument,
+        &format!("the request leaves out {field}"),
+        "virtax.NotGiven",
+        &virtax_machine::refused::NotGiven {
+            field: field.to_owned(),
+        },
+    )
+}
+
+/// `value`, or the refusal of a request that leaves out `field`.
+pub fn given<T>(value: Option<T>, field: &str) -> Result<T, Status> {
+    value.ok_or_else(|| not_given(field))
+}
+
 pub fn no_leader() -> Status {
     failure(
         Code::Unavailable,

@@ -603,6 +603,7 @@ impl Service for Api {
 
     async fn egress(&self, request: Request<EgressRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::limits::said(crate::failure::given(request.egress.as_ref(), "egress")?)?;
         crate::limits::rules(request.egress.as_ref())?;
         self.propose(Change::SetEgress(SetEgress {
             machine: request.machine,

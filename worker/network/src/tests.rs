@@ -773,6 +773,12 @@ fn a_net_whose_rules_cannot_be_carried_out_is_closed_and_every_other_net_is_rout
             .apply(&given)
             .expect("one net's rules hold up no other");
         assert_eq!(
+            network.shut.said, 1,
+            "the shut net here is said, the one elsewhere not"
+        );
+        network.apply(&given).expect("apply again");
+        assert_eq!(network.shut.said, 1, "not again while it stays shut");
+        assert_eq!(
             verdicts(&mut network),
             [
                 (3, maps::verdict::NOTHING, 0),
@@ -789,6 +795,20 @@ fn a_net_whose_rules_cannot_be_carried_out_is_closed_and_every_other_net_is_rout
         assert_eq!(
             routed,
             [3, 4, 5, 6, 7].map(|last| Ipv4Addr::new(10, 1, 2, last))
+        );
+
+        let coming = tap("vx-closed7");
+        network
+            .tap(&coming, Ipv4Addr::new(10, 1, 2, 7))
+            .expect("the tap");
+        given.nets[4].place = Place::Here { tap: coming };
+        given.nets[4].at = Position(6);
+        network
+            .apply(&given)
+            .expect("the shut net's machine comes here");
+        assert_eq!(
+            network.shut.said, 2,
+            "said when a shut net's machine comes here"
         );
 
         given.nets[0].egress = allow(&ports[..32]);
