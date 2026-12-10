@@ -249,6 +249,8 @@ message NotAllowed {
   string user = 1;
 }
 
+message NoUserSaid {}
+
 message NoSuchConnection {
   string connection = 1;
 }

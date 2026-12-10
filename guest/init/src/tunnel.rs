@@ -20,8 +20,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Code, Status, Streaming};
 use virtax_init_proto::init::{
-    AcceptRequest, Chunk, InUse, ListenAnswer, ListenRequest, NoSuchConnection, NotAllowed,
-    NothingListens, Place, Port, TunnelRequest, place,
+    AcceptRequest, Chunk, InUse, ListenAnswer, ListenRequest, NoSuchConnection, NoUserSaid,
+    NotAllowed, NothingListens, Place, Port, TunnelRequest, place,
 };
 
 use crate::machine::Machine;
@@ -128,21 +128,12 @@ impl Socket {
     /// Binds the socket with its mode, and gives it to `owner` through a
     /// descriptor of it: nothing here is done to the socket by a name that
     /// could have been swapped for a link meanwhile.
-    fn bind(&self, owner: Option<(u32, u32)>) -> io::Result<UnixListener> {
+    fn bind(&self, owner: (u32, u32)) -> io::Result<UnixListener> {
         let listener = self.within(|name| {
             nix::sys::stat::umask(Mode::from_bits_truncate(0o777 & !SOCKET_MODE));
             let listener = std::os::unix::net::UnixListener::bind(name)?;
-            let given = match owner {
-                Some(owner) => given_to(name, owner),
-                None => Ok(()),
-            };
-            match given {
-                Ok(()) => Ok(listener),
-                Err(error) => {
-                    let _ = std::fs::remove_file(name);
-                    Err(error)
-                }
-            }
+            given_to(name, owner)?;
+            Ok(listener)
         })?;
         listener.set_nonblocking(true)?;
         UnixListener::from_std(listener)
@@ -361,6 +352,18 @@ async fn connect_as(
     connection.map_err(|error| unreachable(&error))
 }
 
+/// A socket that names neither the user it is for nor the user it is
+/// listened on as, or names both: init never makes a socket as root at a
+/// path a caller gave, and never removes one by its name as root.
+fn no_user_said() -> Status {
+    virtax_guest_program::failure(
+        Code::InvalidArgument,
+        "a socket is listened on for a user or as a user, one of the two",
+        "virtax.init.NoUserSaid",
+        &NoUserSaid {},
+    )
+}
+
 fn not_allowed(user: String) -> Status {
     virtax_guest_program::failure(
         Code::PermissionDenied,
@@ -428,7 +431,7 @@ async fn bind_as(
                     listener,
                     socket,
                     made: None,
-                    theirs: Some(theirs),
+                    theirs,
                 })
                 .map_err(|error| unbindable(&error))
         }
@@ -639,8 +642,9 @@ enum Listener {
         made: Option<Socket>,
         /// The user whose the socket (and the directory made for it) is: they
         /// are removed with that user's own rights, so that a name the user
-        /// has put something else at is never removed for them by root.
-        theirs: Option<crate::spawn::Identity>,
+        /// has put something else at is never removed for them by root. Every
+        /// socket init listens on is a user's.
+        theirs: crate::spawn::Identity,
     },
 }
 
@@ -683,10 +687,7 @@ impl Drop for Listener {
                 }
                 Ok(())
             };
-            let _ = match theirs.as_ref() {
-                Some(user) => as_user(user, None, remove),
-                None => remove(),
-            };
+            let _ = as_user(theirs, None, remove);
         }
     }
 }
@@ -699,34 +700,12 @@ fn copied(user: &crate::spawn::Identity) -> crate::spawn::Identity {
     }
 }
 
-async fn bind(
-    world: Option<i32>,
-    owner: Option<(u32, u32)>,
-    spot: Spot,
-) -> Result<Listener, Status> {
-    match spot {
-        Spot::Port(address) => TcpListener::bind(address)
-            .await
-            .map(Listener::Tcp)
-            .map_err(|error| unbindable(&error)),
-        Spot::Socket(path) => {
-            let (listener, socket) = tokio::task::spawn_blocking(move || {
-                locate(world, &path)?
-                    .map(|socket| socket.bind(owner).map(|listener| (listener, socket)))
-                    .transpose()
-            })
-            .await
-            .map_err(|error| Status::internal(error.to_string()))?
-            .map_err(|error| unbindable(&error))?
-            .ok_or_else(|| Status::invalid_argument("a socket needs a name"))?;
-            Ok(Listener::Unix {
-                listener,
-                socket,
-                made: None,
-                theirs: None,
-            })
-        }
-    }
+/// A port listened on by init itself.
+async fn bind_port(address: SocketAddr) -> Result<Listener, Status> {
+    TcpListener::bind(address)
+        .await
+        .map(Listener::Tcp)
+        .map_err(|error| unbindable(&error))
 }
 
 /// A socket at `path` that is `owner`'s alone: the directory that holds it is
@@ -756,7 +735,7 @@ async fn bind_alone(
             directory: own,
             name,
         };
-        let given = socket.bind(Some(owner)).and_then(|listener| {
+        let given = socket.bind(owner).and_then(|listener| {
             handed_over(&socket.directory, owner)?;
             Ok(listener)
         });
@@ -765,7 +744,7 @@ async fn bind_alone(
                 listener,
                 socket,
                 made: Some(made),
-                theirs: Some(user),
+                theirs: user,
             }),
             Err(error) => {
                 let _ = nix::unistd::unlinkat(
@@ -830,17 +809,13 @@ pub async fn listen(
 ) -> Result<BoxStream<ListenAnswer>, Status> {
     let spot = Spot::parse(request.at)?;
     let listener = match (request.r#for, request.r#as, spot) {
-        (Some(_), Some(_), _) => {
-            return Err(Status::invalid_argument(
-                "a socket is either for a user or made as one",
-            ));
-        }
+        (Some(_), Some(_), _) | (None, None, Spot::Socket(_)) => return Err(no_user_said()),
         (None, Some(named), spot) => {
             let user = crate::users::find(Path::new("/"), Some(&named))
                 .map_err(crate::exec::no_such_user)?;
             bind_as(machine.pid(), user.identity, named, spot).await?
         }
-        (None, None, spot) => bind(machine.pid(), machine.owner(), spot).await?,
+        (None, None, Spot::Port(address)) => bind_port(address).await?,
         (Some(user), None, Spot::Socket(path)) => {
             let user = crate::users::find(Path::new("/"), Some(&user))
                 .map_err(crate::exec::no_such_user)?;

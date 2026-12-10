@@ -726,3 +726,22 @@ async fn refuses_a_socket_forward_into_a_machine_whose_init_makes_it_as_root_to_
     drop((anyone, root));
     gateways.stop().await;
 }
+
+#[tokio::test]
+async fn a_session_into_a_machine_whose_init_makes_no_socket_for_a_user_starts_without_the_agent() {
+    let gateways = Gateways::start().await;
+    std::fs::write(gateways.root.join(".before-users"), b"").unwrap();
+    let (handle, _heard) = gateways
+        .sign_in(gateways.open, "anyone", &gateways.known)
+        .await
+        .unwrap();
+    let (output, status) = run_with(&handle, "printf '[%s]' \"$SSH_AUTH_SOCK\"", true).await;
+    assert_eq!(status, Some(0), "the session starts");
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "[]",
+        "with no agent's socket named"
+    );
+    drop(handle);
+    gateways.stop().await;
+}
