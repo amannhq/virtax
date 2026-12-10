@@ -3,6 +3,15 @@
 //! kept in a file beside what the worker holds, so that a worker started again
 //! still knows them, and removed as soon as nothing maps them any more, by
 //! whichever path the machine comes back, or never comes back, here.
+//!
+//! The layers of memory under such a region, and under any region made for a
+//! machine that did not come to run here, are given up with it, except while
+//! the machine is still this worker's to run without having run here yet
+//! (placed here, on its way here or expected here): the worker it comes from
+//! may send it again over those layers. Those are kept in the same file under
+//! the machine's name, with why, and given up as soon as the machine runs here
+//! (its own regions then hold them), or is placed elsewhere, stops or is gone.
+//! Nothing is given up while this worker does not follow the cluster.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -16,7 +25,10 @@ use crate::names::{MachineId, MemoryLayerName, RegionName};
 
 /// One region left over, the layer of its own that holds its pages, the
 /// layers it lies on, and the attempt of the move it was made for: none in a
-/// file of a build before, which kept no layers under it either.
+/// file of a build before, which kept no layers under it either. Once the
+/// region is removed while its machine is still this worker's to run, it is
+/// kept with why (`kept`): the region and its own layer are gone from the host
+/// module, and the layers it lay on (`under`) are kept for the machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeftOver {
     pub region: RegionName,
@@ -25,6 +37,8 @@ pub struct LeftOver {
     pub under: Vec<MemoryLayerName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
 }
 
 impl LeftOver {
@@ -36,6 +50,9 @@ impl LeftOver {
 
 /// Every machine's regions left over here.
 pub type LeftOvers = BTreeMap<MachineId, Vec<LeftOver>>;
+
+/// Entries of the file, each with its machine.
+type Listed = Vec<(MachineId, LeftOver)>;
 
 /// The attempts whose regions a test has swept for left-overs right after
 /// they are made, before they are among those being received.
@@ -83,15 +100,22 @@ fn store(left: &LeftOvers, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What became of one region left over when it was asked to go.
+/// The region name of an entry that keeps layers brought for a machine
+/// before any region was made over them: no region has it.
+const BROUGHT: &str = "brought";
+
+/// What became of one region left over when it was asked to go: removed and
+/// its layers given up; removed and its layers kept for its machine (the
+/// entry to keep); still mapped; or not removed.
 enum Removal {
     Removed,
+    KeptFor(LeftOver),
     StillMapped,
     Kept,
 }
 
 impl<C: Cluster, P: Processes> Shared<C, P> {
-    fn keep_left_over(&self, left: &LeftOvers) {
+    pub(super) fn keep_left_over(&self, left: &LeftOvers) {
         if let Err(error) = store(left, &left_over_path(self)) {
             tracing::error!("cannot keep the regions left over: {error:#}");
         }
@@ -109,8 +133,122 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             own: region.own.clone(),
             under: region.under.clone(),
             attempt,
+            kept: None,
         });
         self.keep_left_over(&left);
+    }
+
+    /// Adds `kept` to what is kept for machine `id`, each region once: a
+    /// region may be found removed by more than one path.
+    pub(super) fn add_kept(&self, id: &MachineId, kept: Vec<LeftOver>) {
+        if kept.is_empty() {
+            return;
+        }
+        let mut left = lock(&self.left_over);
+        let entries = left.entry(id.clone()).or_default();
+        for entry in kept {
+            if !entries.iter().any(|known| {
+                known.kept.is_some() && known.region == entry.region && known.under == entry.under
+            }) {
+                entries.push(entry);
+            }
+        }
+        self.keep_left_over(&left);
+    }
+
+    /// Why the layers under a region removed for machine `id` are kept for
+    /// it, read from the cluster's state and what this worker expects: while
+    /// it is still this worker's to run without having run here yet. None
+    /// when they may be given up; and nothing is given up while this worker
+    /// does not follow the cluster.
+    pub(super) fn kept_for(&self, id: &MachineId) -> Option<String> {
+        if !self.parts.cluster.follows_now() {
+            return Some("this worker does not follow the cluster yet".into());
+        }
+        if lock(&self.expecting).contains_key(id) {
+            return Some("it is expected here".into());
+        }
+        let state = self.parts.cluster.state();
+        let node = self.node();
+        let machine = state.machines.get(id)?;
+        if machine.moving.as_ref() == Some(&node) {
+            return Some("it is on its way here".into());
+        }
+        let runs_here = lock(&self.held)
+            .0
+            .get(id)
+            .is_some_and(|held| !held.regions.is_empty());
+        (machine.on.as_ref() == Some(&node)
+            && matches!(
+                machine.phase,
+                crate::state::Phase::Running | crate::state::Phase::Paused
+            )
+            && !runs_here)
+            .then(|| "it is placed here and has not run here yet".into())
+    }
+
+    /// Why layers kept for machine `id` are given up now, said with them.
+    fn given_up_because(&self, id: &MachineId) -> &'static str {
+        let state = self.parts.cluster.state();
+        let node = self.node();
+        let runs_here = lock(&self.held)
+            .0
+            .get(id)
+            .is_some_and(|held| !held.regions.is_empty());
+        match state.machines.get(id) {
+            None => "it is gone",
+            Some(_) if runs_here => "it runs here, and its own regions hold what it uses",
+            Some(machine) if machine.on.as_ref() != Some(&node) => "it is placed elsewhere",
+            Some(machine) if machine.phase == crate::state::Phase::Stopped => "it is stopped",
+            Some(_) => "it is no longer coming to run here",
+        }
+    }
+
+    /// After region `left` of machine `id` is removed from the host module
+    /// (or found gone): its layers are given up, or, while the machine is
+    /// still this worker's to run (`kept_for`), kept for it: the entry to
+    /// keep in the file, said in the log.
+    pub(super) fn give_up_or_keep(&self, id: &MachineId, left: &LeftOver) -> Option<LeftOver> {
+        if let Some(reason) = self.kept_for(id).filter(|_| !left.under.is_empty()) {
+            tracing::info!(%id, region = %left.region, layers = ?left.under, %reason, "the region is removed, and the layers of memory under it are kept for the machine");
+            return Some(LeftOver {
+                kept: Some(reason),
+                ..left.clone()
+            });
+        }
+        self.give_up_layers_with(
+            &std::iter::once(left.region.clone()).collect(),
+            &left.layers().cloned().collect(),
+        );
+        None
+    }
+
+    /// Keeps `layers`, brought here for machine `id`'s pages before any
+    /// region was made over them, for the machine while it is still this
+    /// worker's to run (`kept_for`), else gives them up.
+    pub(super) fn give_up_or_keep_brought(
+        &self,
+        id: &MachineId,
+        layers: &BTreeSet<MemoryLayerName>,
+    ) {
+        if layers.is_empty() {
+            return;
+        }
+        let Some(reason) = self.kept_for(id) else {
+            self.give_up_layers_with(&BTreeSet::new(), layers);
+            return;
+        };
+        tracing::info!(%id, layers = ?layers, %reason, "the layers of memory brought for the machine are kept for it");
+        self.add_kept(
+            id,
+            vec![LeftOver {
+                region: RegionName::from(BROUGHT),
+                own: MemoryLayerName::from(BROUGHT),
+                under: layers.iter().cloned().collect(),
+                attempt: None,
+                kept: Some(reason),
+            }],
+        );
     }
 
     /// No longer keeps `regions` of machine `id` as left over: the machine
@@ -148,19 +286,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             Ok(Outcome::InUse) => Removal::StillMapped,
             Ok(Outcome::Done) => {
                 tracing::info!(%id, region = %left.region, own = %left.own, bytes = ?bytes, "a region left over from an earlier attempt's pages is removed");
-                self.give_up_layers_with(
-                    &std::iter::once(left.region.clone()).collect(),
-                    &left.layers().cloned().collect(),
-                );
-                Removal::Removed
+                self.give_up_or_keep(id, left)
+                    .map_or(Removal::Removed, Removal::KeptFor)
             }
             Ok(Outcome::Missing) => {
                 tracing::info!(%id, region = %left.region, "a region left over from an earlier attempt's pages is not there any more");
-                self.give_up_layers_with(
-                    &std::iter::once(left.region.clone()).collect(),
-                    &left.layers().cloned().collect(),
-                );
-                Removal::Removed
+                self.give_up_or_keep(id, left)
+                    .map_or(Removal::Removed, Removal::KeptFor)
             }
             Err(error) => {
                 tracing::warn!(%id, region = %left.region, "a region left over from an earlier attempt's pages is not removed: {error:#}");
@@ -179,20 +311,34 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         let Some(regions) = lock(&self.left_over).remove(id) else {
             return Ok(());
         };
+        // Layers kept for the machine stay kept: this attempt may lie over
+        // them.
+        let (layers_kept, regions): (Vec<LeftOver>, Vec<LeftOver>) =
+            regions.into_iter().partition(|left| left.kept.is_some());
         let (current, earlier): (Vec<LeftOver>, Vec<LeftOver>) = regions
             .into_iter()
             .partition(|region| self.current(id, region));
-        let still: Vec<LeftOver> = earlier
-            .into_iter()
-            .filter(|region| !matches!(self.remove_one(id, region), Removal::Removed))
-            .collect();
+        let mut still = Vec::new();
+        let mut kept_now = Vec::new();
+        for region in earlier {
+            match self.remove_one(id, &region) {
+                Removal::Removed => {}
+                Removal::KeptFor(kept) => kept_now.push(kept),
+                Removal::StillMapped | Removal::Kept => still.push(region),
+            }
+        }
         let names = still
             .iter()
             .map(|region| region.region.0.clone())
             .collect::<Vec<_>>()
             .join(", ");
         let any = !still.is_empty();
-        let kept: Vec<LeftOver> = current.into_iter().chain(still).collect();
+        let kept: Vec<LeftOver> = current
+            .into_iter()
+            .chain(still)
+            .chain(layers_kept)
+            .chain(kept_now)
+            .collect();
         let mut left = lock(&self.left_over);
         if !kept.is_empty() {
             left.entry(id.clone()).or_default().extend(kept);
@@ -239,19 +385,60 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             .iter()
             .flat_map(|(id, regions)| regions.iter().map(|region| (id.clone(), region.clone())))
             .collect();
-        let removed: Vec<(MachineId, RegionName)> = listed
+        let (layers_kept, regions): (Listed, Listed) = listed
             .into_iter()
-            .filter(|(id, region)| !ours.contains(&region.region) && !self.current(id, region))
-            .filter(|(id, region)| matches!(self.remove_one(id, region), Removal::Removed))
-            .map(|(id, region)| (id, region.region))
+            .partition(|(_, left)| left.kept.is_some());
+        // Each entry that goes, and the one that takes its place, if any.
+        let mut changed: Vec<(MachineId, LeftOver, Option<LeftOver>)> = Vec::new();
+        for (id, region) in regions {
+            if ours.contains(&region.region) || self.current(&id, &region) {
+                continue;
+            }
+            match self.remove_one(&id, &region) {
+                Removal::Removed => changed.push((id, region, None)),
+                Removal::KeptFor(kept) => changed.push((id, region, Some(kept))),
+                Removal::StillMapped | Removal::Kept => {}
+            }
+        }
+        // Layers kept for a machine that is no longer this worker's to run:
+        // given up, all at once, each machine's said with why.
+        let going: Vec<(MachineId, LeftOver)> = layers_kept
+            .into_iter()
+            .filter(|(id, _)| self.kept_for(id).is_none())
             .collect();
-        if removed.is_empty() {
+        if !going.is_empty() {
+            for (id, kept) in &going {
+                tracing::info!(%id, layers = ?kept.under, reason = self.given_up_because(id), "the layers of memory kept for the machine are given up");
+            }
+            self.give_up_layers_with(
+                &going.iter().map(|(_, kept)| kept.region.clone()).collect(),
+                &going
+                    .iter()
+                    .flat_map(|(_, kept)| kept.under.iter().cloned())
+                    .collect(),
+            );
+            changed.extend(going.into_iter().map(|(id, kept)| (id, kept, None)));
+        }
+        if changed.is_empty() {
             return;
         }
         let mut left = lock(&self.left_over);
-        for (id, region) in &removed {
-            if let Some(regions) = left.get_mut(id) {
-                regions.retain(|kept| kept.region != *region);
+        for (id, gone, instead) in changed {
+            let entries = left.entry(id).or_default();
+            if let Some(at) = entries.iter().position(|entry| *entry == gone) {
+                let known = |kept: &LeftOver| {
+                    entries.iter().any(|entry| {
+                        entry.kept.is_some()
+                            && entry.region == kept.region
+                            && entry.under == kept.under
+                    })
+                };
+                match instead {
+                    Some(kept) if !known(&kept) => entries[at] = kept,
+                    _ => {
+                        entries.remove(at);
+                    }
+                }
             }
         }
         left.retain(|_, regions| !regions.is_empty());

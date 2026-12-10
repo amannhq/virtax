@@ -5,13 +5,19 @@ use super::*;
 struct Alone {
     worker: Worker<Local, FakeProcesses>,
     memory: FakeMemory,
+    local: Arc<Local>,
     stop: CancellationToken,
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
 impl Alone {
     fn start() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        Self::start_over(tempfile::tempdir().unwrap(), FakeMemory::default())
+    }
+
+    /// A worker started again over `directory` (what it holds, what is left
+    /// over) and a host module that kept what it held.
+    fn start_over(directory: tempfile::TempDir, memory: FakeMemory) -> Self {
         let local = Arc::new(
             Local::open(
                 "worker-0".into(),
@@ -37,10 +43,9 @@ impl Alone {
             )
             .await
         });
-        let memory = FakeMemory::default();
         let worker = Worker::new(Parts {
             cluster: local.clone(),
-            link: Link::open(link_at, local),
+            link: Link::open(link_at, local.clone()),
             memory: Arc::new(memory.clone()),
             processes: Arc::new(FakeProcesses::default()),
             paths: Paths {
@@ -60,9 +65,77 @@ impl Alone {
         Self {
             worker,
             memory,
+            local,
             stop,
-            _directory: directory,
+            directory,
         }
+    }
+
+    /// Stops this worker and starts another over what it left.
+    fn started_again(mut self) -> Self {
+        let directory = std::mem::replace(&mut self.directory, tempfile::tempdir().unwrap());
+        let memory = self.memory.clone();
+        drop(self);
+        Self::start_over(directory, memory)
+    }
+
+    /// Places machine `id` in the cluster's state: on `on`, in `phase`.
+    fn place(&self, id: &MachineId, on: Option<&str>, phase: Phase) {
+        self.local
+            .change(|state| {
+                state.machines.insert(
+                    id.clone(),
+                    Machine {
+                        most: None,
+                        shape: Shape {
+                            cpus: 1,
+                            memory: 64 * MIB,
+                            boot: "root".into(),
+                            nets: Vec::new(),
+                        },
+                        boot: Boot::Kernel {
+                            kernel: "/kernel".into(),
+                            command_line: String::new(),
+                            assets: None,
+                        },
+                        disks: Vec::new(),
+                        on: on.map(NodeName::from),
+                        phase,
+                        wanted: phase,
+                        from: None,
+                        begin: None,
+                        regions: Vec::new(),
+                        moving: None,
+                        gently: None,
+                        held_still_at_most: None,
+                        arriving: None,
+                    },
+                );
+            })
+            .unwrap();
+    }
+
+    fn forget_machine(&self, id: &MachineId) {
+        self.local
+            .change(|state| {
+                state.machines.remove(id);
+            })
+            .unwrap();
+    }
+
+    /// What is kept for machine `id`: each entry's layers and why.
+    fn kept(&self, id: &MachineId) -> Vec<(Vec<MemoryLayerName>, Option<String>)> {
+        crate::work::left_over::load(&crate::work::left_over::path(
+            &self.directory.path().join("held.json"),
+        ))
+        .get(id)
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| (entry.under.clone(), entry.kept.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     /// A layer brought here for a coming machine, as from the pool.
@@ -186,5 +259,154 @@ async fn an_expected_machine_forgotten_gives_up_the_layers_brought_for_it() {
         alone.left_in_module(),
         (0, BTreeSet::new()),
         "the layer brought for the machine is gone from the host module"
+    );
+}
+
+/// A region let go for a machine placed here that has not run here yet keeps
+/// the layer it lay on for the machine, said with why; once the machine runs
+/// here its own regions hold that layer, and when it stops the layer goes with
+/// its region: nothing is left in the host module.
+#[tokio::test]
+async fn layers_kept_for_a_machine_placed_here_go_with_its_own_region_when_it_has_run_and_stopped()
+{
+    let alone = Alone::start();
+    let id = MachineId::from("mch_d");
+    alone.place(&id, Some("worker-0"), Phase::Running);
+    let under = alone.brought("mch_d.18ed0001");
+    let region = alone.made_over(&under, "mch_d.18ed0002");
+    alone.worker.shared.let_go_of(&id, &[region]).await;
+    assert_eq!(
+        alone.kept(&id),
+        vec![(
+            vec![under.clone()],
+            Some("it is placed here and has not run here yet".to_owned())
+        )],
+        "the layer is kept for the machine, with why"
+    );
+    assert_eq!(alone.left_in_module(), (0, BTreeSet::from([under.clone()])));
+    let running = alone.made_over(&under, "mch_d.18ed0003");
+    lock(&alone.worker.shared.held).0.insert(
+        id.clone(),
+        HeldMachine {
+            regions: vec![running.clone()],
+            taps: Vec::new(),
+            volumes: Vec::new(),
+            left: Vec::new(),
+        },
+    );
+    alone.worker.shared.sweep_left_over();
+    assert!(
+        alone.kept(&id).is_empty(),
+        "nothing is kept once it runs here"
+    );
+    assert_eq!(
+        alone.left_in_module(),
+        (1, BTreeSet::from([under.clone()])),
+        "its own region holds the layer"
+    );
+    alone.memory.remove(&running.name).unwrap();
+    lock(&alone.worker.shared.held).0.remove(&id);
+    alone.worker.shared.give_up_layers_with(
+        &BTreeSet::from([running.name.clone()]),
+        &BTreeSet::from([under.clone(), running.own.clone()]),
+    );
+    assert_eq!(
+        alone.left_in_module(),
+        (0, BTreeSet::new()),
+        "stopped, the layer goes with its region"
+    );
+}
+
+/// Layers kept for a machine are given up once it is placed elsewhere, once
+/// it stops, and once it is gone: nothing is kept, nothing held.
+#[tokio::test]
+async fn layers_kept_for_a_machine_go_once_it_is_placed_elsewhere_stops_or_is_gone() {
+    for change in ["placed elsewhere", "stopped", "gone"] {
+        let alone = Alone::start();
+        let id = MachineId::from("mch_e");
+        alone.place(&id, Some("worker-0"), Phase::Running);
+        let under = alone.brought("mch_e.18ed0001");
+        let region = alone.made_over(&under, "mch_e.18ed0002");
+        alone.worker.shared.let_go_of(&id, &[region]).await;
+        assert_eq!(alone.kept(&id).len(), 1, "{change}: kept first");
+        match change {
+            "placed elsewhere" => alone.place(&id, Some("worker-1"), Phase::Running),
+            "stopped" => alone.place(&id, Some("worker-0"), Phase::Stopped),
+            _ => alone.forget_machine(&id),
+        }
+        alone.worker.shared.sweep_left_over();
+        assert!(alone.kept(&id).is_empty(), "{change}: nothing kept");
+        assert_eq!(
+            alone.left_in_module(),
+            (0, BTreeSet::new()),
+            "{change}: nothing held"
+        );
+    }
+}
+
+/// While the worker does not follow the cluster, nothing is given up on a
+/// guess: the layer is kept, and given up once it follows again.
+#[tokio::test]
+async fn nothing_is_given_up_while_the_worker_does_not_follow_the_cluster() {
+    let alone = Alone::start();
+    let id = MachineId::from("mch_f");
+    let under = alone.brought("mch_f.18ed0001");
+    let region = alone.made_over(&under, "mch_f.18ed0002");
+    alone.local.hold(Some("a test holds it up"));
+    alone.worker.shared.let_go_of(&id, &[region]).await;
+    assert_eq!(
+        alone.kept(&id),
+        vec![(
+            vec![under.clone()],
+            Some("this worker does not follow the cluster yet".to_owned())
+        )]
+    );
+    assert_eq!(alone.left_in_module(), (0, BTreeSet::from([under])));
+    alone.local.hold(None);
+    alone.worker.shared.sweep_left_over();
+    assert!(alone.kept(&id).is_empty());
+    assert_eq!(alone.left_in_module(), (0, BTreeSet::new()));
+}
+
+/// At a start: what an earlier run kept for a machine that has gone since,
+/// and a region left over with the merged layers it lay on for a machine
+/// removed days ago (the leftovers of worker-0 at a roll), are given up by
+/// the first sweep: nothing is left in the host module.
+#[tokio::test]
+async fn at_a_start_what_was_kept_or_left_over_for_machines_gone_is_given_up() {
+    let alone = Alone::start();
+    let kept_for = MachineId::from("mch_g");
+    alone.place(&kept_for, Some("worker-0"), Phase::Running);
+    let under = alone.brought("mch_g.18ed0001");
+    let region = alone.made_over(&under, "mch_g.18ed0002");
+    alone.worker.shared.let_go_of(&kept_for, &[region]).await;
+    assert_eq!(alone.kept(&kept_for).len(), 1);
+    let removed = MachineId::from("mch_h");
+    let merged = [
+        alone.brought("mch_h.18ed0001"),
+        alone.brought("mch_h.18ed0002"),
+    ];
+    let made = alone
+        .memory
+        .create(64 * MIB, &merged, &"mch_h.18ed0003".into())
+        .unwrap();
+    alone.worker.shared.leave_over(
+        &removed,
+        &HeldRegion {
+            name: made.name,
+            at: 0,
+            size: 64 * MIB,
+            under: made.under,
+            own: made.own,
+        },
+    );
+    alone.forget_machine(&kept_for);
+    let alone = alone.started_again();
+    alone.worker.shared.sweep_left_over();
+    assert!(alone.kept(&kept_for).is_empty() && alone.kept(&removed).is_empty());
+    assert_eq!(
+        alone.left_in_module(),
+        (0, BTreeSet::new()),
+        "nothing is left in the host module"
     );
 }

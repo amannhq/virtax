@@ -4985,12 +4985,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     /// Removes regions made here for machine `id`'s pages, and gives up the
-    /// layers they lay on that nothing else here has (give_up_layers_with);
-    /// one still mapped is left over, and removed once nothing maps it, with
-    /// the layers under it.
+    /// layers they lay on that nothing else here has (give_up_layers_with), or
+    /// keeps those for the machine while it is still this worker's to run
+    /// (left_over::kept_for); one still mapped is left over, and removed once
+    /// nothing maps it, with the layers under it.
     async fn let_go_of(self: &Arc<Self>, id: &MachineId, regions: &[HeldRegion]) {
-        let mut removed = BTreeSet::new();
-        let mut layers = BTreeSet::new();
+        let mut removed = Vec::new();
         for region in regions {
             let name = region.name.clone();
             match self.with_memory(move |memory| memory.remove(&name)).await {
@@ -4999,24 +4999,31 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     self.leave_over(id, region);
                 }
                 Ok(Outcome::Done | Outcome::Missing) => {
-                    removed.insert(region.name.clone());
-                    layers.extend(
-                        region
-                            .under
-                            .iter()
-                            .chain(std::iter::once(&region.own))
-                            .cloned(),
-                    );
+                    removed.push(left_over::LeftOver {
+                        region: region.name.clone(),
+                        own: region.own.clone(),
+                        under: region.under.clone(),
+                        attempt: None,
+                        kept: None,
+                    });
                 }
                 Err(error) => {
                     tracing::warn!(%id, region = %region.name, "a region made for a coming machine's pages is not removed: {error:#}");
                 }
             }
         }
-        if !layers.is_empty() {
-            let shared = Arc::clone(self);
-            blocking(move || shared.give_up_layers_with(&removed, &layers)).await;
+        if removed.is_empty() {
+            return;
         }
+        let (shared, machine) = (Arc::clone(self), id.clone());
+        blocking(move || {
+            let kept: Vec<left_over::LeftOver> = removed
+                .iter()
+                .filter_map(|region| shared.give_up_or_keep(&machine, region))
+                .collect();
+            shared.add_kept(&machine, kept);
+        })
+        .await;
     }
 
     /// The lock machine `id`'s pages are received under.
@@ -5778,14 +5785,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         }
         // The layers brought here for it, which no region may lie on yet:
-        // what nothing else here has is given up, never kept for nothing.
+        // what nothing else here has is given up, or kept for the machine
+        // while it is still this worker's to run (left_over::kept_for).
         let layers: BTreeSet<MemoryLayerName> = expected.layers.iter().cloned().collect();
-        if !layers.is_empty() {
-            self.off_the_runtime(move |shared| {
-                shared.give_up_layers_with(&BTreeSet::new(), &layers)
-            })
+        let machine = id.clone();
+        self.off_the_runtime(move |shared| shared.give_up_or_keep_brought(&machine, &layers))
             .await;
-        }
         if let (Some(network), Some(carried)) = (&self.parts.network, &expected.carried) {
             let undone = network
                 .lock()
