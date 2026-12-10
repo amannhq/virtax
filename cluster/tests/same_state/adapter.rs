@@ -73,12 +73,14 @@ fn in_field_order(kept: &[u8]) -> bool {
 
 /// The agreed state `held` stands for, whole, as its keep writes it, so that
 /// every change's chain covers what is kept. Bytes that do not read back to
-/// themselves, whose fields are not in the order of their numbers, or whose
-/// length is not the one the state says, give a state no build leaves, so
-/// that the change after which they went wrong is the first that differs.
+/// the state they were written from, whose fields are not in the order of
+/// their numbers, or whose length is not the one the state says, give a
+/// state no build leaves, so that the change after which they went wrong is
+/// the first that differs. (Read back, not written again: prost writes a
+/// map's entries in an order of its own each time.)
 pub fn whole(held: &Held) -> Whole {
     let kept = held.encode();
-    let reads_back = State::decode(&kept).is_ok_and(|again| again.encode() == kept);
+    let reads_back = State::decode(&kept).is_ok_and(|again| again == *held);
     if kept.len() != held.encoded_len() || !in_field_order(&kept) || !reads_back {
         return Whole(prost::Message::encode_to_vec(&proto::State {
             rules: u32::MAX,
