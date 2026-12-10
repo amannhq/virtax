@@ -861,17 +861,41 @@ for _, path, worker, klass, mbps in rows:
         best["outside"] = max(best["outside"], float(mbps))
     elif klass == "inside":
         best["inside"] = max(best["inside"], float(mbps))
+# A path's figure is its bulk: the lesser of its two directions, each direction its best of 1, 8 and 64 connections
+# (the greatest median of its repetitions). A floor catches a path that cannot carry bulk at all, not a slow single
+# connection: those are figures, compared by the nightly as shares of the baseline beside them.
+lowest = {}
 for _, path, worker, klass, mbps in rows:
+    if klass in best and (klass not in lowest or float(mbps) < lowest[klass][1]):
+        lowest[klass] = (path, float(mbps))
     if klass in best and best[klass] and float(mbps) < floor * best[klass]:
-        print(f"FLOOR {path} on {worker}: bulk {float(mbps):.0f} Mb/s is under {floor} of the best {klass} path's {best[klass]:.0f} Mb/s: FAIL")
-print(f"FLOORS best inside {best['inside']:.0f} Mb/s, baseline (outside) {best['outside']:.0f} Mb/s; a path under {floor} of its class FAILS")
+        print(f"FLOOR {path} on {worker} ({klass}): bulk {float(mbps):.0f} Mb/s, its lesser direction at its best of "
+              f"1/8/64 connections, is under the {klass} floor of {floor * best[klass]:.0f} Mb/s ({floor} of the best "
+              f"{klass} path's {best[klass]:.0f} Mb/s): FAIL")
+print(f"FLOORS best inside {best['inside']:.0f} Mb/s, baseline (outside) {best['outside']:.0f} Mb/s; floors inside "
+      f"{floor * best['inside']:.0f} and outside {floor * best['outside']:.0f} Mb/s ({floor} of each), on each path's "
+      f"lesser direction at its best of 1/8/64 connections; lowest "
+      + ", ".join(f"{klass} {path} {mbps:.0f} Mb/s" for klass, (path, mbps) in sorted(lowest.items())))
 PY
 echo
 cat "$state/results"
 cat "$state/drops"
 echo "notes in $state; outside servers were in $outside_dir on $outside_ssh"
-if grep -q -E "FAIL" "$state/results"; then
-    echo "FAIL"
+# The run's verdict, by the same lines the nightly's network stage judges (worker/try/nightly/network, judge()):
+# each path's own verdict, the last field of its line, and each FLOOR line. A FAIL names what failed.
+failed=$(python3 -I - "$state/results" <<'PY'
+import sys
+failed = []
+for line in open(sys.argv[1]).read().splitlines():
+    if " | " in line and line.rsplit(" | ", 1)[-1].strip() != "PASS":
+        failed.append("path " + line.split(" | ", 1)[0].strip())
+    elif line.startswith("FLOOR ") and line.endswith("FAIL"):
+        failed.append("floor " + line[len("FLOOR "):].split(":", 1)[0])
+print("; ".join(failed))
+PY
+)
+if [ -n "$failed" ]; then
+    echo "FAIL: $failed"
     exit 1
 fi
 echo "PASS"
