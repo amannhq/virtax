@@ -37,10 +37,27 @@ const CACHE: u64 = 8 << 20;
 /// before they are flushed to disk. Kept with a keyspace when it is made:
 /// a log made before keeps the size it was made with.
 const MEMTABLE: u64 = 8 << 20;
+/// How much journal the log keeps on disk before fjall flushes the partitions
+/// that still hold the oldest journal file, so that it can be let go. It is
+/// fjall's least, and the length fjall gives each journal file at once: the
+/// log holds the file being written and, until that flush, the one before it.
+/// Without it the meta partition, whose few small writes rarely fill a
+/// memtable, holds every journal file until fjall's default of 512 MiB, and
+/// an open replays all of them. Not kept on disk: an older build opens the
+/// same log.
+const JOURNAL: u64 = 64 << 20;
 
 impl Opened {
     fn open(at: &Path) -> io::Result<Self> {
-        let database = Database::builder(at).cache_size(CACHE).open().map_err(io)?;
+        Self::open_with(at, JOURNAL)
+    }
+
+    fn open_with(at: &Path, journal: u64) -> io::Result<Self> {
+        let database = Database::builder(at)
+            .cache_size(CACHE)
+            .max_journaling_size(journal)
+            .open()
+            .map_err(io)?;
         let made = || KeyspaceCreateOptions::default().max_memtable_size(MEMTABLE);
         let entries = database.keyspace("entries", made).map_err(io)?;
         let meta = database.keyspace("meta", made).map_err(io)?;
@@ -95,7 +112,11 @@ fn after(index: u64) -> u64 {
 
 impl Log {
     pub fn open(at: &Path) -> io::Result<Self> {
-        let opened = Opened::open(at)?;
+        Self::open_with(at, JOURNAL)
+    }
+
+    fn open_with(at: &Path, journal: u64) -> io::Result<Self> {
+        let opened = Opened::open_with(at, journal)?;
         let last = last_in(&opened)?;
         Ok(Self {
             at: at.to_owned(),
@@ -433,6 +454,9 @@ impl Log {
 
 #[cfg(test)]
 mod kept_tests;
+
+#[cfg(test)]
+mod journal_tests;
 
 #[cfg(test)]
 mod tests {
