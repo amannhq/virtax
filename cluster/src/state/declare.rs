@@ -99,22 +99,35 @@ macro_rules! indexes {
                 ::core::result::Result::Ok(())
             }
 
-            fn put(
+            fn write(
                 &mut self,
                 key: &<$kind as $crate::state::Kind>::Key,
-                row: &<$kind as $crate::state::Kind>::Row,
+                before: ::core::option::Option<&<$kind as $crate::state::Kind>::Row>,
+                after: ::core::option::Option<&<$kind as $crate::state::Kind>::Row>,
             ) {
-                $(self.$index.put(key, row);)*
-                $(self.$unique.put(key, row);)*
-            }
-
-            fn delete(
-                &mut self,
-                key: &<$kind as $crate::state::Kind>::Key,
-                row: &<$kind as $crate::state::Kind>::Row,
-            ) {
-                $(self.$index.delete(key, row);)*
-                $(self.$unique.delete(key, row);)*
+                #[allow(non_snake_case, reason = "each field is named by its index")]
+                struct Worked {
+                    $($index: (
+                        $crate::state::Values<<$index as $crate::state::Index<$kind>>::Value>,
+                        $crate::state::Values<<$index as $crate::state::Index<$kind>>::Value>,
+                    ),)*
+                    $($unique: (
+                        $crate::state::Values<<$unique as $crate::state::Index<$kind>>::Value>,
+                        $crate::state::Values<<$unique as $crate::state::Index<$kind>>::Value>,
+                    ),)*
+                }
+                let worked = Worked {
+                    $($index: (
+                        $crate::state::Entries::<$kind, $index>::values(before),
+                        $crate::state::Entries::<$kind, $index>::values(after),
+                    ),)*
+                    $($unique: (
+                        $crate::state::Entries::<$kind, $unique>::values(before),
+                        $crate::state::Entries::<$kind, $unique>::values(after),
+                    ),)*
+                };
+                $(self.$index.write(key, worked.$index.0, worked.$index.1);)*
+                $(self.$unique.write(key, worked.$unique.0, worked.$unique.1);)*
             }
         }
 

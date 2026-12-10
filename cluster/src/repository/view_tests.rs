@@ -4,7 +4,7 @@ use super::{Change, Repository, of_the_pool};
 use crate::apply;
 use crate::proto;
 use crate::raft::Shared;
-use crate::state::{Accounts, State};
+use crate::state::{Accounts, State, cost_of};
 
 fn account(issuer: &str, credential: u8) -> Change {
     Change {
@@ -106,25 +106,27 @@ fn each_view_is_its_changes_applied_to_the_version_through_appends_forgets_and_n
 fn a_change_appended_is_applied_alone_to_the_view_made_before() {
     let shared = Arc::new(Shared::holding(proto::State::default()));
     let repository = Repository::new(Some(Arc::clone(&shared)), "worker-0");
-    let _ = repository.merged().table::<Accounts>().cost();
+    let _ = repository.merged();
     let count = 200u64;
-    for n in 0..count {
-        repository.register(account(&format!("i{n}"), 1));
-        let view = repository.merged();
-        assert_eq!(view.table::<Accounts>().len() as u64, n + 1);
-    }
-    let cost = repository.merged().table::<Accounts>().cost();
+    let cost = cost_of(|| {
+        for n in 0..count {
+            repository.register(account(&format!("i{n}"), 1));
+            let view = repository.merged();
+            assert_eq!(view.table::<Accounts>().len() as u64, n + 1);
+        }
+    });
     assert_eq!(
         cost.written,
         2 * count,
         "each appended change wrote its own delete and put once, not every change before it again"
     );
-    let _ = repository.merged_light().table::<Accounts>().cost();
-    repository.register(account("one more", 1));
     let _ = repository.merged_light();
+    let cost = cost_of(|| {
+        repository.register(account("one more", 1));
+        let _ = repository.merged_light();
+    });
     assert_eq!(
-        repository.merged_light().table::<Accounts>().cost().written,
-        2,
+        cost.written, 2,
         "the light view too applies an appended change alone"
     );
 }

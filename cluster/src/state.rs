@@ -53,7 +53,7 @@
 //! then builds nothing for the index but its entry. A read that needs two
 //! conditions goes through the narrower index and filters the other. And a
 //! test of a read or a change says what it may touch:
-//! `assert!(state.cost_of(|| list()).fits(20, 0))`, at most 20 rows and no
+//! `assert!(cost_of(|| list()).fits(20, 0))`, at most 20 rows and no
 //! walk of a whole kind.
 
 use std::ops::{Deref, DerefMut};
@@ -66,8 +66,12 @@ pub mod table;
 pub mod touched;
 
 pub use kinds::{Accounts, Held, Tables, Unreadable};
-pub use table::{Clash, Cost, Entries, Has, Index, Indexes, Kind, NoIndexes, SameKey, Table};
-pub use touched::{Rows, Touched, Written};
+#[cfg(any(test, feature = "counted"))]
+pub use table::cost_of;
+pub use table::{
+    Clash, ClashOf, Cost, Entries, Has, Index, Indexes, Kind, NoIndexes, SameKey, Table, Values,
+};
+pub use touched::{Placed, Rows, Touched, Written, Wrote};
 
 /// The agreed state with what is worked out from it beside it.
 ///
@@ -209,33 +213,29 @@ impl State {
     /// Puts `row` under its key, as [`Table`] says, and notes it touched.
     /// A kind with a unique index can be refused, and its change's code then
     /// refuses the change in its own words; a kind without one cannot.
-    pub fn put<K: Held>(
-        &mut self,
-        row: K::Row,
-    ) -> Result<Option<K::Row>, <K::Indexes as Indexes<K>>::Clash> {
+    pub fn put<K: Held>(&mut self, row: K::Row) -> Result<Option<K::Row>, ClashOf<K>> {
         let key = K::key(&row);
-        let before = K::table_mut(&mut self.tables).put(row.clone())?;
-        self.touched.wrote::<K>(key, before.clone(), Some(row));
+        let (at, before) = K::table_mut(&mut self.tables).put(row.clone())?;
+        self.touched.wrote::<K>(
+            key,
+            before.clone().map(|row| Placed { at, row }),
+            Some(Placed { at, row }),
+        );
         Ok(before)
     }
 
     /// Takes the row of `key` out, as [`Table`] says, and notes it touched.
     pub fn delete<K: Held>(&mut self, key: &K::Key) -> Option<K::Row> {
-        let before = K::table_mut(&mut self.tables).delete(key);
-        if before.is_some() {
-            self.touched.wrote::<K>(key.clone(), before.clone(), None);
-        }
-        before
-    }
-
-    /// What `call` read and wrote of this state's tables (and of every copy
-    /// that shares them): for the tests that hold a read or a change to what
-    /// it touches, e.g. `assert!(state.cost_of(|| list()).fits(20, 0))`.
-    #[cfg(any(test, feature = "counted"))]
-    pub fn cost_of(&self, call: impl FnOnce()) -> Cost {
-        let _ = self.tables.cost();
-        call();
-        self.tables.cost()
+        let (at, before) = K::table_mut(&mut self.tables).delete(key)?;
+        self.touched.wrote::<K>(
+            key.clone(),
+            Some(Placed {
+                at,
+                row: before.clone(),
+            }),
+            None,
+        );
+        Some(before)
     }
 
     /// What the writes touched since the last take, or since the state was

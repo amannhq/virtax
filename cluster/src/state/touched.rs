@@ -1,22 +1,38 @@
 //! What the writes to a state's tables touched since it was last asked, kind
-//! by kind, for what follows a change and for keeping only what changed.
+//! by kind: what a store that keeps each row at its place has to write to
+//! follow a change, and nothing more.
 
 use std::any::Any;
 use std::collections::BTreeMap;
 
 use super::table::Kind;
 
-/// Each key written, with its row before the first write and after the last.
-pub type Written<K> =
-    BTreeMap<<K as Kind>::Key, (Option<<K as Kind>::Row>, Option<<K as Kind>::Row>)>;
+/// A row with the number of its place in blob order. Rows are written in
+/// the order of these numbers, so a row put again keeps its number and a row
+/// taken out and put back gets a new, last one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placed<R> {
+    pub at: u64,
+    pub row: R,
+}
+
+/// One key's row, at its place, before the first write since the last take
+/// and after the last one: `None` where there was none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wrote<R> {
+    pub before: Option<Placed<R>>,
+    pub after: Option<Placed<R>>,
+}
+
+/// Each key written whose row or place is not what it was.
+pub type Written<K> = BTreeMap<<K as Kind>::Key, Wrote<<K as Kind>::Row>>;
 
 /// What a kind's rows came to since the last take.
 pub enum Rows<K: Kind> {
     /// The kind was taken in whole (a state loaded, a snapshot installed):
     /// every row counts as touched.
     Whole,
-    /// Each key written, with its row before the first write and after the
-    /// last (`None` where there was none).
+    /// Each key written whose row or place is not what it was.
     Changed(Written<K>),
 }
 
@@ -48,7 +64,14 @@ impl<K: Kind> std::fmt::Debug for Rows<K> {
     }
 }
 
-/// What every kind's rows came to since the last take.
+/// What every kind's rows came to since the last take: for a store that
+/// keeps each row at its place, so that it writes a change's rows and no
+/// other. A copy of the rows before, with each key's `before` taken out and
+/// its `after` put in at its place, is the rows after, row for row and place
+/// for place. [`crate::apply::apply_noting`] takes it as every change ends,
+/// so it holds one change; it never holds more keys than there were rows
+/// before and after, as a key whose row and place came back to what they
+/// were is dropped.
 #[derive(Default)]
 pub struct Touched {
     kinds: BTreeMap<&'static str, Box<dyn Any + Send + Sync>>,
@@ -78,8 +101,8 @@ impl Touched {
     pub(super) fn wrote<K: Kind>(
         &mut self,
         key: K::Key,
-        before: Option<K::Row>,
-        after: Option<K::Row>,
+        before: Option<Placed<K::Row>>,
+        after: Option<Placed<K::Row>>,
     ) {
         let rows = self
             .kinds
@@ -87,11 +110,18 @@ impl Touched {
             .or_insert_with(|| Box::new(Rows::<K>::Changed(BTreeMap::new())))
             .downcast_mut::<Rows<K>>()
             .expect("a kind's field names that kind alone");
-        if let Rows::Changed(changed) = rows {
-            changed
-                .entry(key)
-                .and_modify(|(_, last)| *last = after.clone())
-                .or_insert((before, after));
+        let Rows::Changed(changed) = rows else {
+            return;
+        };
+        let wrote = changed
+            .entry(key.clone())
+            .and_modify(|wrote| wrote.after = after.clone())
+            .or_insert(Wrote { before, after });
+        if wrote.before == wrote.after {
+            changed.remove(&key);
+        }
+        if changed.is_empty() {
+            self.kinds.remove(K::FIELD);
         }
     }
 }

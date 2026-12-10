@@ -2386,6 +2386,20 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "the change writes a table")]
+    fn an_account_is_never_applied_to_the_rest_of_a_state_alone() {
+        let mut rest = proto::State::default();
+        let _ = run(
+            &mut rest,
+            Change::AcmeAccount(proto::AcmeAccount {
+                issuer: String::from("le"),
+                directory: String::from("https://x.example/dir"),
+                credentials: vec![1],
+            }),
+        );
+    }
+
+    #[test]
     fn an_account_made_again_for_its_issuer_goes_last() {
         let mut held = crate::state::State::default();
         for (issuer, credential) in [("a", 1u8), ("b", 2), ("a", 3)] {

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use prost::Message;
 
 use super::table::{Index, Kind, Table};
-use super::{Accounts, Rows, State};
+use super::{Accounts, Placed, Rows, State, Wrote, cost_of};
 use crate::proto;
 
 fn account(issuer: &str, directory: &str, credential: u8) -> proto::AcmeAccount {
@@ -307,12 +307,24 @@ fn touched_says_whole_after_a_take_and_each_row_before_and_after_its_writes() {
     let Some(Rows::Changed(changed)) = touched.of::<Accounts>() else {
         panic!("accounts were written: {touched:?}");
     };
-    assert_eq!(changed.len(), 2, "a and b, not a key never held");
+    assert_eq!(
+        changed.len(),
+        1,
+        "a: not b, which came back to none, nor a key never held"
+    );
     assert_eq!(
         changed["a"],
-        (Some(account("a", "x", 1)), Some(account("a", "x", 3)))
+        Wrote {
+            before: Some(Placed {
+                at: 0,
+                row: account("a", "x", 1)
+            }),
+            after: Some(Placed {
+                at: 0,
+                row: account("a", "x", 3)
+            }),
+        }
     );
-    assert_eq!(changed["b"], (None, None));
     assert!(
         state.clone().take_touched().is_empty(),
         "a copy carries none"
@@ -323,22 +335,27 @@ fn touched_says_whole_after_a_take_and_each_row_before_and_after_its_writes() {
 fn the_cost_counts_reads_writes_and_walks() {
     let mut table =
         Table::<Accounts>::of(vec![account("a", "x", 1), account("b", "x", 1)]).expect("taken");
-    table.cost();
-    table.get(&"a".into());
-    table.put(account("c", "x", 1)).expect("put");
-    table.delete(&"b".into());
+    let cost = cost_of(|| {
+        table.get(&"a".into());
+        table.put(account("c", "x", 1)).expect("put");
+        table.delete(&"b".into());
+    });
     assert_eq!(
-        table.cost(),
+        cost,
         super::Cost {
             read: 1,
             written: 2,
             walks: 0
         }
     );
-    let _ = table.in_order().count();
-    assert_eq!(table.cost().walks, 1, "every row, in order, is a walk");
-    let _ = table.scan("a".to_string()..).take(1).count();
-    assert_eq!(table.cost().read, 1, "a page of a scan reads what it gives");
+    let walked = cost_of(|| {
+        let _ = table.in_order().count();
+    });
+    assert_eq!(walked.walks, 1, "every row, in order, is a walk");
+    let paged = cost_of(|| {
+        let _ = table.scan("a".to_string()..).take(1).count();
+    });
+    assert_eq!(paged.read, 1, "a page of a scan reads what it gives");
 }
 
 /// The agreed state's other fields around the accounts (24): prost writes
@@ -628,14 +645,14 @@ fn the_cost_of_a_call_says_what_it_read_and_whether_it_walked() {
     ))
     .expect("taken");
     let copy = state.clone();
-    let looked = state.cost_of(|| {
+    let looked = cost_of(|| {
         let _ = copy.table::<Accounts>().get(&"i7".into());
     });
     assert!(
         looked.fits(1, 0),
         "one get through a copy is counted: {looked:?}"
     );
-    let walked = state.cost_of(|| {
+    let walked = cost_of(|| {
         let _ = copy.table::<Accounts>().in_order().count();
     });
     assert!(
@@ -738,3 +755,6 @@ mod allocations {
         );
     }
 }
+
+mod bytes;
+mod writes;

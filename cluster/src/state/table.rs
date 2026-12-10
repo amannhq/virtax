@@ -46,7 +46,8 @@ pub trait Index<K: Kind>: 'static {
 
     /// The values `row` is found under: none (the row is not in this index),
     /// one, or several. Anything that iterates, so that a put builds nothing
-    /// for it: an `Option` for one or none, an iterator for several.
+    /// for it: an `Option` for one or none, an iterator for several. Given
+    /// one row it gives the same values every time.
     fn values(row: &K::Row) -> impl IntoIterator<Item = Self::Value>;
 }
 
@@ -62,9 +63,15 @@ pub trait Indexes<K: Kind>: Default + Clone + PartialEq + Debug + Send + Sync {
     /// Refuses `row` under `key` if another row holds one of its values
     /// under a unique index.
     fn clash(&self, key: &K::Key, row: &K::Row) -> Result<(), Self::Clash>;
-    fn put(&mut self, key: &K::Key, row: &K::Row);
-    fn delete(&mut self, key: &K::Key, row: &K::Row);
+
+    /// Moves `key` from the values of `before` to those of `after` in every
+    /// index: each index's values of both rows are worked out before any
+    /// entry changes, so a declaration that panics changes nothing.
+    fn write(&mut self, key: &K::Key, before: Option<&K::Row>, after: Option<&K::Row>);
 }
+
+/// What a put of a row of kind `K` is refused with.
+pub type ClashOf<K> = <<K as Kind>::Indexes as Indexes<K>>::Clash;
 
 /// A kind that declares no index.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -77,9 +84,12 @@ impl<K: Kind> Indexes<K> for NoIndexes {
         Ok(())
     }
 
-    fn put(&mut self, _: &K::Key, _: &K::Row) {}
-    fn delete(&mut self, _: &K::Key, _: &K::Row) {}
+    fn write(&mut self, _: &K::Key, _: Option<&K::Row>, _: Option<&K::Row>) {}
 }
+
+/// One row's values under one index, worked out before a write: held in
+/// place for one value, as most rows have one or none.
+pub type Values<V> = smallvec::SmallVec<[V; 1]>;
 
 /// A row that would hold a value of a unique index another row holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,8 +105,29 @@ pub struct Entries<K: Kind, I: Index<K>> {
 }
 
 impl<K: Kind, I: Index<K>> Entries<K, I> {
-    pub fn put(&mut self, key: &K::Key, row: &K::Row) {
-        for value in I::values(row) {
+    /// The values `row` is found under, worked out whole.
+    pub fn values(row: Option<&K::Row>) -> Values<I::Value> {
+        row.map(|row| I::values(row).into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Moves `key` from the values `gone` to the values `made`: a value in
+    /// both keeps its entry as it is.
+    pub fn write(&mut self, key: &K::Key, gone: Values<I::Value>, made: Values<I::Value>) {
+        for value in gone.iter().filter(|value| !made.contains(value)) {
+            if let Some(keys) = self.by.get(value) {
+                let mut keys = keys.clone();
+                keys.remove_mut(key);
+                match keys.is_empty() {
+                    true => self.by.remove_mut(value),
+                    false => {
+                        self.by.insert_mut(value.clone(), keys);
+                        true
+                    }
+                };
+            }
+        }
+        for value in made.into_iter().filter(|value| !gone.contains(value)) {
             let mut keys = self
                 .by
                 .get(&value)
@@ -104,22 +135,6 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
                 .unwrap_or_else(RedBlackTreeSetSync::new_sync);
             keys.insert_mut(key.clone());
             self.by.insert_mut(value, keys);
-        }
-    }
-
-    pub fn delete(&mut self, key: &K::Key, row: &K::Row) {
-        for value in I::values(row) {
-            if let Some(keys) = self.by.get(&value) {
-                let mut keys = keys.clone();
-                keys.remove_mut(key);
-                match keys.is_empty() {
-                    true => self.by.remove_mut(&value),
-                    false => {
-                        self.by.insert_mut(value, keys);
-                        true
-                    }
-                };
-            }
         }
     }
 
@@ -216,15 +231,26 @@ pub trait Has<K: Kind, I: Index<K>> {
     fn entries(&self) -> &Entries<K, I>;
 }
 
-/// What reads and writes a table had since its counts were last taken, for
-/// the tests that prove a change costs by what it touches.
 #[cfg(any(test, feature = "counted"))]
-#[derive(Debug, Default)]
-pub struct Tally {
-    pub read: std::sync::atomic::AtomicU64,
-    pub written: std::sync::atomic::AtomicU64,
-    /// Reads that went through every row of the kind.
-    pub walks: std::sync::atomic::AtomicU64,
+thread_local! {
+    static COUNTING: std::cell::Cell<Option<Cost>> = const { std::cell::Cell::new(None) };
+}
+
+/// What `call` read and wrote of any table on this thread, and nothing else:
+/// not what came before it, nor what other threads did meanwhile, through
+/// copies or not. For the tests that hold a read or a change to what it
+/// touches, e.g. `assert!(cost_of(|| list()).fits(20, 0))`.
+#[cfg(any(test, feature = "counted"))]
+pub fn cost_of(call: impl FnOnce()) -> Cost {
+    let outer = COUNTING.replace(Some(Cost::default()));
+    call();
+    let inner = COUNTING.get().unwrap_or_default();
+    COUNTING.set(outer.map(|outer| Cost {
+        read: outer.read + inner.read,
+        written: outer.written + inner.written,
+        walks: outer.walks + inner.walks,
+    }));
+    inner
 }
 
 /// What a table's reads and writes came to, as test builds and the
@@ -250,8 +276,6 @@ pub struct Table<K: Kind> {
     order: RedBlackTreeMapSync<u64, K::Key>,
     next: u64,
     indexes: K::Indexes,
-    #[cfg(any(test, feature = "counted"))]
-    tally: std::sync::Arc<Tally>,
 }
 
 impl<K: Kind> Default for Table<K> {
@@ -261,8 +285,6 @@ impl<K: Kind> Default for Table<K> {
             order: RedBlackTreeMapSync::new_sync(),
             next: 0,
             indexes: K::Indexes::default(),
-            #[cfg(any(test, feature = "counted"))]
-            tally: std::sync::Arc::default(),
         }
     }
 }
@@ -274,8 +296,6 @@ impl<K: Kind> Clone for Table<K> {
             order: self.order.clone(),
             next: self.next,
             indexes: self.indexes.clone(),
-            #[cfg(any(test, feature = "counted"))]
-            tally: std::sync::Arc::clone(&self.tally),
         }
     }
 }
@@ -352,25 +372,19 @@ impl<K: Kind> Table<K> {
 
     #[cfg(any(test, feature = "counted"))]
     fn tallied(&self, read: u64, written: u64, walks: u64) {
-        use std::sync::atomic::Ordering::Relaxed;
-        self.tally.read.fetch_add(read, Relaxed);
-        self.tally.written.fetch_add(written, Relaxed);
-        self.tally.walks.fetch_add(walks, Relaxed);
+        COUNTING.with(|counting| {
+            if let Some(cost) = counting.get() {
+                counting.set(Some(Cost {
+                    read: cost.read + read,
+                    written: cost.written + written,
+                    walks: cost.walks + walks,
+                }));
+            }
+        });
     }
 
     #[cfg(not(any(test, feature = "counted")))]
     fn tallied(&self, _: u64, _: u64, _: u64) {}
-
-    /// The reads and writes since the last time they were taken.
-    #[cfg(any(test, feature = "counted"))]
-    pub fn cost(&self) -> Cost {
-        use std::sync::atomic::Ordering::Relaxed;
-        Cost {
-            read: self.tally.read.swap(0, Relaxed),
-            written: self.tally.written.swap(0, Relaxed),
-            walks: self.tally.walks.swap(0, Relaxed),
-        }
-    }
 
     pub fn get(&self, key: &K::Key) -> Option<&K::Row> {
         self.tallied(1, 0, 0);
@@ -521,40 +535,48 @@ impl<K: Kind> Table<K> {
     }
 
     /// Puts `row` under its key: one already held keeps its place in blob
-    /// order, a new one goes last. Answers the row it replaced; refused, with
-    /// nothing changed, when another row holds one of its values under a
-    /// unique index.
-    pub(crate) fn put(
-        &mut self,
-        row: K::Row,
-    ) -> Result<Option<K::Row>, <K::Indexes as Indexes<K>>::Clash> {
+    /// order, a new one goes last. Answers the row's place and the row it
+    /// replaced; refused, with nothing changed, when another row holds one
+    /// of its values under a unique index. Everything the kind declares (the
+    /// key, the clash, every index's values) is worked out before anything
+    /// changes.
+    pub(crate) fn put(&mut self, row: K::Row) -> Result<(u64, Option<K::Row>), ClashOf<K>> {
         self.tallied(0, 1, 0);
         let key = K::key(&row);
         self.indexes.clash(&key, &row)?;
-        let (number, before) = match self.rows.get(&key) {
-            Some((number, before)) => (*number, Some(before.clone())),
+        let held = self.rows.get(&key).cloned();
+        self.indexes
+            .write(&key, held.as_ref().map(|(_, before)| before), Some(&row));
+        let number = match &held {
+            Some((number, _)) => *number,
             None => {
                 let number = self.next;
                 self.next += 1;
                 self.order.insert_mut(number, key.clone());
-                (number, None)
+                number
             }
         };
-        if let Some(before) = &before {
-            self.indexes.delete(&key, before);
-        }
-        self.indexes.put(&key, &row);
         self.rows.insert_mut(key, (number, row));
-        Ok(before)
+        Ok((number, held.map(|(_, before)| before)))
     }
 
-    /// Takes the row of `key` out, with its place in blob order.
-    pub(crate) fn delete(&mut self, key: &K::Key) -> Option<K::Row> {
+    /// Takes the row of `key` out, with its place in blob order, and answers
+    /// both.
+    pub(crate) fn delete(&mut self, key: &K::Key) -> Option<(u64, K::Row)> {
         self.tallied(0, 1, 0);
         let (number, row) = self.rows.get(key).cloned()?;
-        self.indexes.delete(key, &row);
+        self.indexes.write(key, Some(&row), None);
         self.rows.remove_mut(key);
         self.order.remove_mut(&number);
-        Some(row)
+        Some((number, row))
+    }
+
+    /// The rows in blob order with the number of each one's place, for the
+    /// tests that follow a table by what its writes touched.
+    #[cfg(test)]
+    pub(crate) fn placed(&self) -> impl Iterator<Item = (u64, &K::Row)> {
+        self.order
+            .iter()
+            .filter_map(|(number, key)| self.rows.get(key).map(|(_, row)| (*number, row)))
     }
 }
