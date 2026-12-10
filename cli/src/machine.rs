@@ -929,7 +929,24 @@ fn has_devices(machine: &Placed) -> View {
 }
 
 impl Plug {
+    fn for_the_other_kind(&self) -> Option<&'static str> {
+        match self.kind {
+            DeviceKind::Block => [
+                (self.address.is_some(), "--address is for a net"),
+                (!self.known_as.is_empty(), "--known-as is for a net"),
+                (self.none, "--none is for a net"),
+                (!self.rule.is_empty(), "--rule is for a net"),
+            ]
+            .into_iter()
+            .find_map(|(given, refused)| given.then_some(refused)),
+            DeviceKind::Net => self.mount.is_some().then_some("--mount is for a block"),
+        }
+    }
+
     async fn run(self, cx: &mut Cx) -> Ran {
+        if let Some(refused) = self.for_the_other_kind() {
+            return Err(Failure::invalid(refused));
+        }
         if self.none && !self.rule.is_empty() {
             return Err(Failure::invalid("give --none or --rule, not both"));
         }
@@ -943,15 +960,6 @@ impl Plug {
             ))
         };
         let device = match self.kind {
-            DeviceKind::Block if !self.known_as.is_empty() => {
-                return Err(Failure::invalid("--known-as is for a net"));
-            }
-            DeviceKind::Block if self.none => {
-                return Err(Failure::invalid("--none is for a net"));
-            }
-            DeviceKind::Block if !self.rule.is_empty() => {
-                return Err(Failure::invalid("--rule is for a net"));
-            }
             DeviceKind::Block => Device::Block(making::block(&words::BlockDevice {
                 name: self.name,
                 disk: self.thing,
