@@ -24,11 +24,18 @@ pub fn apply(held: &mut Held, change: proto::Change) -> Outcome {
 
 /// The agreed state `held` stands for, whole, as its keep writes it: read
 /// back from the bytes, so that every change's chain covers what is kept.
+/// Bytes that are not, byte for byte, what prost writes for the state given
+/// out whole, or a length the state does not write, give a state no build
+/// leaves, so that the change after which they went wrong is the first that
+/// differs.
 pub fn whole(held: &Held) -> proto::State {
-    prost::Message::decode(held.encode().as_slice()).expect("the kept state reads back")
-}
-
-/// Whether the length the state says it writes is the length it writes.
-pub fn length_holds(held: &Held) -> bool {
-    held.encoded_len() == held.encode().len()
+    let kept = held.encode();
+    let given = held.clone().into_proto();
+    if kept.len() != held.encoded_len() || kept != prost::Message::encode_to_vec(&given) {
+        return proto::State {
+            rules: u32::MAX,
+            ..Default::default()
+        };
+    }
+    prost::Message::decode(kept.as_slice()).expect("the kept state reads back")
 }

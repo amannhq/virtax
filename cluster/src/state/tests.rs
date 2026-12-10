@@ -27,7 +27,7 @@ struct ByDirectory;
 
 impl Index<ByDirectoryKind> for ByDirectory {
     const NAME: &'static str = "by directory";
-    const UNIQUE: bool = true;
+    const UNIQUE: bool = false;
     type Value = String;
 
     fn values(row: &proto::AcmeAccount) -> Vec<String> {
@@ -45,6 +45,12 @@ struct DirectoryIndexes {
 }
 
 impl Indexes<ByDirectoryKind> for DirectoryIndexes {
+    type Clash = super::Clash;
+
+    fn clash(&self, key: &String, row: &proto::AcmeAccount) -> Result<(), super::Clash> {
+        self.entries.clash(key, row)
+    }
+
     fn put(&mut self, key: &String, row: &proto::AcmeAccount) {
         self.entries.put(key, row);
         self.counted.put(key, row);
@@ -84,6 +90,81 @@ impl Kind for ByDirectoryKind {
     }
 }
 
+/// Accounts again, whose directory is unique.
+struct UniqueKind;
+
+struct UniqueDirectory;
+
+impl Index<UniqueKind> for UniqueDirectory {
+    const NAME: &'static str = "unique directory";
+    const UNIQUE: bool = true;
+    type Value = String;
+
+    fn values(row: &proto::AcmeAccount) -> Vec<String> {
+        vec![row.directory.clone()]
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct UniqueIndexes(Entries<UniqueKind, UniqueDirectory>);
+
+impl Indexes<UniqueKind> for UniqueIndexes {
+    type Clash = super::Clash;
+
+    fn clash(&self, key: &String, row: &proto::AcmeAccount) -> Result<(), super::Clash> {
+        self.0.clash(key, row)
+    }
+
+    fn put(&mut self, key: &String, row: &proto::AcmeAccount) {
+        self.0.put(key, row);
+    }
+
+    fn delete(&mut self, key: &String, row: &proto::AcmeAccount) {
+        self.0.delete(key, row);
+    }
+}
+
+impl Has<UniqueKind, UniqueDirectory> for UniqueIndexes {
+    fn entries(&self) -> &Entries<UniqueKind, UniqueDirectory> {
+        &self.0
+    }
+}
+
+impl Kind for UniqueKind {
+    const FIELD: &'static str = "accounts";
+    type Key = String;
+    type Row = proto::AcmeAccount;
+    type Indexes = UniqueIndexes;
+
+    fn key(row: &proto::AcmeAccount) -> String {
+        row.issuer.clone()
+    }
+
+    #[allow(deprecated, reason = "a kind for the tests of a unique index")]
+    fn list(state: &mut proto::State) -> &mut Vec<proto::AcmeAccount> {
+        &mut state.accounts
+    }
+}
+
+#[test]
+fn a_put_that_would_break_a_unique_index_is_refused_and_changes_nothing() {
+    let mut table = Table::<UniqueKind>::default();
+    table.put(account("a", "x", 1)).expect("the first");
+    table
+        .put(account("a", "x", 2))
+        .expect("a row keeps its own value");
+    let refused = table
+        .put(account("b", "x", 3))
+        .expect_err("b would hold x as well");
+    assert_eq!(refused.index, "unique directory");
+    assert_eq!(refused.holder, "\"a\"");
+    assert_eq!(issuers(&table), ["a"], "nothing changed");
+    assert_eq!(table.clone().into_rows()[0].credentials, [2]);
+    table.put(account("b", "y", 3)).expect("another value");
+    let same = Table::<UniqueKind>::of(vec![account("a", "x", 1), account("b", "x", 2)]);
+    assert!(same.is_err(), "a state that breaks it is not taken in");
+}
+
 #[test]
 fn a_put_keeps_a_row_s_place_a_delete_takes_it_out_and_a_new_row_goes_last() {
     let mut table = Table::<Accounts>::of(vec![
@@ -93,7 +174,7 @@ fn a_put_keeps_a_row_s_place_a_delete_takes_it_out_and_a_new_row_goes_last() {
     ])
     .expect("three keys");
     assert_eq!(issuers(&table), ["a", "b", "c"], "taken in in list order");
-    table.put(account("b", "y", 2));
+    table.put(account("b", "y", 2)).expect("put");
     assert_eq!(
         issuers(&table),
         ["a", "b", "c"],
@@ -105,10 +186,10 @@ fn a_put_keeps_a_row_s_place_a_delete_takes_it_out_and_a_new_row_goes_last() {
     );
     table.delete(&"a".into());
     assert_eq!(issuers(&table), ["b", "c"], "a delete leaves no gap");
-    table.put(account("a", "x", 3));
+    table.put(account("a", "x", 3)).expect("put");
     assert_eq!(issuers(&table), ["b", "c", "a"], "a new row goes last");
     table.delete(&"b".into());
-    table.put(account("b", "x", 4));
+    table.put(account("b", "x", 4)).expect("put");
     assert_eq!(
         issuers(&table),
         ["c", "a", "b"],
@@ -148,7 +229,9 @@ fn every_index_agrees_with_a_scan_after_every_write() {
                     0 => String::new(),
                     d => format!("d{d}"),
                 };
-                table.put(account(&issuer, &directory, step as u8));
+                table
+                    .put(account(&issuer, &directory, step as u8))
+                    .expect("put");
             }
         }
         let mut scanned: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -181,23 +264,23 @@ fn every_index_agrees_with_a_scan_after_every_write() {
 
 #[test]
 fn a_unique_index_finds_the_row_a_put_would_clash_with() {
-    let mut table = Table::<ByDirectoryKind>::default();
-    table.put(account("a", "x", 1));
+    let mut table = Table::<UniqueKind>::default();
+    table.put(account("a", "x", 1)).expect("put");
     assert_eq!(
         table
-            .clashes::<ByDirectory>(&"b".into(), &account("b", "x", 2))
+            .clashes::<UniqueDirectory>(&"b".into(), &account("b", "x", 2))
             .map(|row| row.issuer.clone()),
         Some(String::from("a"))
     );
     assert!(
         table
-            .clashes::<ByDirectory>(&"a".into(), &account("a", "x", 2))
+            .clashes::<UniqueDirectory>(&"a".into(), &account("a", "x", 2))
             .is_none(),
         "a row does not clash with itself"
     );
     assert!(
         table
-            .clashes::<ByDirectory>(&"b".into(), &account("b", "y", 2))
+            .clashes::<UniqueDirectory>(&"b".into(), &account("b", "y", 2))
             .is_none()
     );
 }
@@ -206,7 +289,9 @@ fn a_unique_index_finds_the_row_a_put_would_clash_with() {
 fn a_version_held_is_never_changed_by_later_writes() {
     let mut table = Table::<ByDirectoryKind>::default();
     for n in 0..100u8 {
-        table.put(account(&format!("i{n}"), &format!("d{}", n % 5), n));
+        table
+            .put(account(&format!("i{n}"), &format!("d{}", n % 5), n))
+            .expect("put");
     }
     let held = table.clone();
     let before = held.clone().into_rows();
@@ -217,7 +302,9 @@ fn a_version_held_is_never_changed_by_later_writes() {
                 table.delete(&issuer);
             }
             _ => {
-                table.put(account(&issuer, &format!("d{}", n % 9), n as u8));
+                table
+                    .put(account(&issuer, &format!("d{}", n % 9), n as u8))
+                    .expect("put");
             }
         }
     }
@@ -237,9 +324,9 @@ fn touched_says_whole_after_a_take_and_each_row_before_and_after_its_writes() {
     let mut state = State::taken(agreed).expect("taken");
     assert_eq!(state.take_touched().of::<Accounts>(), Some(&Rows::Whole));
     assert!(state.take_touched().is_empty(), "taken once");
-    state.put::<Accounts>(account("a", "x", 2));
-    state.put::<Accounts>(account("a", "x", 3));
-    state.put::<Accounts>(account("b", "x", 4));
+    let Ok(_) = state.put::<Accounts>(account("a", "x", 2));
+    let Ok(_) = state.put::<Accounts>(account("a", "x", 3));
+    let Ok(_) = state.put::<Accounts>(account("b", "x", 4));
     state.delete::<Accounts>(&"b".into());
     state.delete::<Accounts>(&"nobody".into());
     let touched = state.take_touched();
@@ -264,7 +351,7 @@ fn the_cost_counts_reads_writes_and_walks() {
         Table::<Accounts>::of(vec![account("a", "x", 1), account("b", "x", 1)]).expect("taken");
     table.cost();
     table.get(&"a".into());
-    table.put(account("c", "x", 1));
+    table.put(account("c", "x", 1)).expect("put");
     table.delete(&"b".into());
     assert_eq!(
         table.cost(),
@@ -388,5 +475,101 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     assert!(
         named.is_empty(),
         "read outside its kind, where it is empty: {named:#?}"
+    );
+}
+
+#[test]
+fn a_change_s_touched_holds_its_own_writes_and_the_state_keeps_none_between_changes() {
+    let made = |issuer: &str| proto::Change {
+        change: Some(proto::change::Change::AcmeAccount(account(
+            issuer,
+            "https://x.example/d",
+            1,
+        ))),
+    };
+    let mut agreed = proto::State::default();
+    *Accounts::list(&mut agreed) = vec![account("a", "x", 1)];
+    let mut state = State::taken(agreed).expect("taken");
+    let first = crate::apply::apply_noting(&mut state, made("b"));
+    assert_eq!(
+        first.touched.of::<Accounts>(),
+        Some(&Rows::Whole),
+        "the first change after a state taken in whole says so"
+    );
+    assert!(state.take_touched().is_empty(), "the state keeps none");
+    let second = crate::apply::apply_noting(&mut state, made("c"));
+    let Some(Rows::Changed(changed)) = second.touched.of::<Accounts>() else {
+        panic!("the second change wrote accounts");
+    };
+    assert_eq!(
+        changed.keys().collect::<Vec<_>>(),
+        ["c"],
+        "its own write alone"
+    );
+    assert!(state.take_touched().is_empty(), "the state keeps none");
+}
+
+#[test]
+#[allow(
+    deprecated,
+    reason = "proves the shadowing methods write and read the state whole"
+)]
+fn prost_s_other_ways_reach_the_whole_state_not_the_bare_one() {
+    let agreed = agreed_with(vec![account("a", "x", 1), account("b", "x", 2)]);
+    let state = State::taken(agreed.clone()).expect("taken");
+    let mut raw = Vec::new();
+    state.encode_raw(&mut raw);
+    assert_eq!(
+        raw,
+        agreed.encode_to_vec(),
+        "encode_raw writes the tables too"
+    );
+    assert_eq!(
+        state.encode_length_delimited_to_vec(),
+        agreed.encode_length_delimited_to_vec()
+    );
+    let mut delimited = Vec::new();
+    state
+        .encode_length_delimited(&mut delimited)
+        .expect("written");
+    assert_eq!(delimited, agreed.encode_length_delimited_to_vec());
+    let mut merged = State::default();
+    merged
+        .merge(agreed.encode_to_vec().as_slice())
+        .expect("merged");
+    assert_eq!(merged.whole(), agreed, "merge takes the tables in");
+    let mut again = State::default();
+    again
+        .merge_length_delimited(agreed.encode_length_delimited_to_vec().as_slice())
+        .expect("merged");
+    assert_eq!(again.whole(), agreed);
+    merged.clear();
+    assert_eq!(
+        merged.whole(),
+        proto::State::default(),
+        "clear empties the tables too"
+    );
+}
+
+#[test]
+fn by_in_order_gives_the_rows_under_an_index_in_blob_order() {
+    let mut table = Table::<ByDirectoryKind>::default();
+    for issuer in ["z", "m", "a"] {
+        table.put(account(issuer, "x", 1)).expect("put");
+    }
+    table.put(account("q", "y", 1)).expect("put");
+    let by_key: Vec<String> = table
+        .by::<ByDirectory>(String::from("x")..=String::from("x"))
+        .map(|row| row.issuer.clone())
+        .collect();
+    assert_eq!(by_key, ["a", "m", "z"], "by gives key order");
+    let in_order: Vec<String> = table
+        .by_in_order::<ByDirectory>(String::from("x")..=String::from("x"))
+        .map(|row| row.issuer.clone())
+        .collect();
+    assert_eq!(
+        in_order,
+        ["z", "m", "a"],
+        "by_in_order gives the order they were put in"
     );
 }

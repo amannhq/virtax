@@ -254,6 +254,14 @@ fn purge_bound(kept: Option<&LogIdOf<Types>>, base: Option<u64>) -> u64 {
 }
 
 /// Whether a build that applies `applies` can work on a state at `rules`.
+/// Why a node cannot take in `state` whole, if it cannot: a kind held as a
+/// table lists two rows of one key.
+fn unreadable(state: proto::State) -> Option<String> {
+    State::taken(state)
+        .err()
+        .map(|same| format!("the snapshot lists {same}"))
+}
+
 fn can_follow(applies: crate::proto::Applies, rules: u32) -> Result<(), String> {
     if applies.from <= rules && rules <= applies.to {
         return Ok(());
@@ -313,7 +321,9 @@ fn applied_one_noting(
         EntryPayload::Normal(proposal) => {
             let change = Change::decode(proposal.change.as_slice()).map_err(io)?;
             let repeats = crate::told::repeats(&kept.state, &change);
-            let (outcome, collected) = apply::apply_noting(&mut kept.state, change.clone());
+            let apply::Noted {
+                outcome, collected, ..
+            } = apply::apply_noting(&mut kept.state, change.clone());
             (
                 Some(told.answered(&change, &repeats, outcome)),
                 Some(Agreed {
@@ -388,9 +398,12 @@ impl Machine {
             Some((applied, membership, state)) => Kept {
                 applied: serde_json::from_str(&applied).map_err(io)?,
                 membership: serde_json::from_str(&membership).map_err(io)?,
-                state: proto::State::decode(state.as_slice())
-                    .map(State::from)
-                    .map_err(io)?,
+                state: State::taken(proto::State::decode(state.as_slice()).map_err(io)?)
+                    .map_err(|same| {
+                        io::Error::other(format!(
+                            "the kept state cannot be read: it lists {same}; it is not opened, and a person must look at it"
+                        ))
+                    })?,
             },
             None => Kept {
                 applied: None,
@@ -408,10 +421,10 @@ impl Machine {
         let mut installed_aside = false;
         if let Some((meta, snapshot)) = aside {
             let meta: SnapshotMetaOf<Types> = serde_json::from_str(&meta).map_err(io)?;
-            let state = proto::State::decode(snapshot.as_slice())
-                .map(State::from)
-                .map_err(io)?;
-            if can_follow(applies, crate::rules_of(&state)).is_ok() {
+            let state = State::taken(proto::State::decode(snapshot.as_slice()).map_err(io)?);
+            if let Ok(state) = state
+                && can_follow(applies, crate::rules_of(&state)).is_ok()
+            {
                 kept = Kept {
                     applied: meta.last_log_id,
                     membership: meta.last_membership.clone(),
@@ -449,9 +462,15 @@ impl Machine {
         let told = crate::told::Told::default();
         let mut replayed = 0;
         let mut held = match &set_aside {
-            Some((_, snapshot)) => proto::State::decode(snapshot.as_slice())
-                .ok()
-                .and_then(|state| can_follow(applies, crate::rules_of(&state)).err()),
+            Some((_, snapshot)) => {
+                proto::State::decode(snapshot.as_slice())
+                    .ok()
+                    .and_then(|state| {
+                        can_follow(applies, crate::rules_of(&state))
+                            .err()
+                            .or_else(|| unreadable(state))
+                    })
+            }
             None => None,
         }
         .or_else(|| can_follow(applies, crate::rules_of(&kept.state)).err());
@@ -912,16 +931,20 @@ impl RaftStateMachine<Types> for Machine {
         meta: &SnapshotMetaOf<Types>,
         snapshot: Vec<u8>,
     ) -> Result<(), io::Error> {
-        let state = proto::State::decode(snapshot.as_slice())
-            .map(State::from)
-            .map_err(io)?;
-        if let Err(why) = can_follow(self.applies, crate::rules_of(&state)) {
-            tracing::error!(at = ?meta.last_log_id, "this node is held up: the snapshot it was sent is set aside for a build that can follow it: {why}");
-            self.set_snapshot_aside(meta, snapshot)?;
-            self.shared.held.send_replace(Some(why.clone()));
-            self.held = Some(why);
-            return Ok(());
-        }
+        let decoded = proto::State::decode(snapshot.as_slice()).map_err(io)?;
+        let followed = can_follow(self.applies, crate::rules_of(&decoded));
+        let state = match followed.and_then(|()| {
+            State::taken(decoded).map_err(|same| format!("the snapshot lists {same}"))
+        }) {
+            Ok(state) => state,
+            Err(why) => {
+                tracing::error!(at = ?meta.last_log_id, "this node is held up: the snapshot it was sent is set aside for a build that can follow it: {why}");
+                self.set_snapshot_aside(meta, snapshot)?;
+                self.shared.held.send_replace(Some(why.clone()));
+                self.held = Some(why);
+                return Ok(());
+            }
+        };
         if self.set_aside.is_some() {
             self.forget_aside()?;
         }
@@ -966,6 +989,9 @@ mod agreed_tests;
 
 #[cfg(test)]
 mod versions_tests;
+
+#[cfg(test)]
+mod same_key_tests;
 
 #[cfg(test)]
 mod answered_tests;

@@ -70,8 +70,6 @@ fn kind(change: &proto::Change) -> String {
 /// one way.
 struct Run {
     marks: Vec<u8>,
-    /// The first change after which the state's length was not what it wrote.
-    wrong_length: Option<usize>,
     done: std::collections::BTreeMap<String, (usize, usize)>,
     last: proto::State,
 }
@@ -81,8 +79,7 @@ fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change
     let mut chain = [0u8; 32];
     let mut marks = Vec::with_capacity(changes.len() * 4);
     let mut done = std::collections::BTreeMap::new();
-    let mut wrong_length = None;
-    for (at, change) in changes.iter().enumerate() {
+    for change in changes {
         let tally: &mut (usize, usize) = done.entry(kind(change)).or_default();
         let mut next = Sha256::new();
         next.update(chain);
@@ -110,15 +107,11 @@ fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change
             }
         }
         next.update(canonical::canonical(shape, &adapter::whole(&state)));
-        if wrong_length.is_none() && !adapter::length_holds(&state) {
-            wrong_length = Some(at);
-        }
         chain = next.finalize().into();
         marks.extend_from_slice(&chain[..4]);
     }
     Run {
         marks,
-        wrong_length,
         done,
         last: adapter::whole(&state),
     }
@@ -180,12 +173,6 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
                 .position(|(now, then)| now != then)
                 .or((ran.marks.len() != before.len())
                     .then(|| before.len().min(ran.marks.len()) / 4));
-            if let Some(at) = ran.wrong_length {
-                differ.push(format!(
-                    "seed {seed}, rules {rules}: first differs at change {at} of {} (the length the state says it writes)",
-                    changes.len()
-                ));
-            }
             if let Some(at) = at {
                 differ.push(format!(
                     "seed {seed}, rules {rules}: first differs at change {at} of {} ({})",

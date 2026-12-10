@@ -27,6 +27,14 @@ pub trait Kind: Sized + 'static {
 
     fn key(row: &Self::Row) -> Self::Key;
 
+    /// Whether `row` has a key at all: a kind whose rows can lack what makes
+    /// their key (a member without its node) says so, and a state listing
+    /// such a row is not taken in.
+    fn keyed(row: &Self::Row) -> bool {
+        let _ = row;
+        true
+    }
+
     /// The kind's list in a bare agreed state, to take it in or give it back.
     fn list(state: &mut proto::State) -> &mut Vec<Self::Row>;
 }
@@ -45,6 +53,15 @@ pub trait Index<K: Kind>: 'static {
 /// The indexes a kind declares, kept with its rows in the same put and
 /// delete.
 pub trait Indexes<K: Kind>: Default + Clone + PartialEq + Debug + Send + Sync {
+    /// What a put that would make two rows hold one value of a unique index
+    /// is refused with: `Infallible` for a kind without one, so that its
+    /// puts cannot fail, and something the change's code has to answer for
+    /// a kind with one.
+    type Clash: Debug;
+
+    /// Refuses `row` under `key` if another row holds one of its values
+    /// under a unique index.
+    fn clash(&self, key: &K::Key, row: &K::Row) -> Result<(), Self::Clash>;
     fn put(&mut self, key: &K::Key, row: &K::Row);
     fn delete(&mut self, key: &K::Key, row: &K::Row);
 }
@@ -54,8 +71,22 @@ pub trait Indexes<K: Kind>: Default + Clone + PartialEq + Debug + Send + Sync {
 pub struct NoIndexes;
 
 impl<K: Kind> Indexes<K> for NoIndexes {
+    type Clash = std::convert::Infallible;
+
+    fn clash(&self, _: &K::Key, _: &K::Row) -> Result<(), Self::Clash> {
+        Ok(())
+    }
+
     fn put(&mut self, _: &K::Key, _: &K::Row) {}
     fn delete(&mut self, _: &K::Key, _: &K::Row) {}
+}
+
+/// A row that would hold a value of a unique index another row holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clash {
+    pub index: &'static str,
+    /// The key of the row that holds it.
+    pub holder: String,
 }
 
 /// The rows of a kind by one index's values.
@@ -104,6 +135,24 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
             .iter()
             .map(|(value, keys)| (value.clone(), keys.iter().cloned().collect()))
             .collect()
+    }
+
+    /// For a unique index: the clash `row` under `key` would make.
+    pub fn clash(&self, key: &K::Key, row: &K::Row) -> Result<(), Clash> {
+        if !I::UNIQUE {
+            return Ok(());
+        }
+        match I::values(row)
+            .iter()
+            .flat_map(|value| self.holding(value))
+            .find(|held| *held != key)
+        {
+            Some(holder) => Err(Clash {
+                index: I::NAME,
+                holder: format!("{holder:?}"),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// The keys holding `value`.
@@ -292,6 +341,12 @@ impl<K: Kind> Table<K> {
     pub(crate) fn of(rows: Vec<K::Row>) -> Result<Self, SameKey> {
         let mut table = Self::default();
         for row in rows {
+            if !K::keyed(&row) {
+                return Err(SameKey {
+                    field: K::FIELD,
+                    key: String::from("none: a row without a key"),
+                });
+            }
             let key = K::key(&row);
             if table.rows.contains_key(&key) {
                 return Err(SameKey {
@@ -299,7 +354,14 @@ impl<K: Kind> Table<K> {
                     key: format!("{key:?}"),
                 });
             }
-            table.put(row);
+            if let Err(clash) = table.put(row) {
+                return Err(SameKey {
+                    field: K::FIELD,
+                    key: format!(
+                        "{key:?}, whose value of its unique index {clash:?} another row holds"
+                    ),
+                });
+            }
         }
         Ok(table)
     }
@@ -388,6 +450,30 @@ impl<K: Kind> Table<K> {
         self.indexes.entries().all()
     }
 
+    /// The rows found under index `I`'s values in `values`, in blob order:
+    /// for a reader that takes the first of several, as a walk of the list
+    /// would have.
+    pub fn by_in_order<I: Index<K>>(
+        &self,
+        values: impl RangeBounds<I::Value>,
+    ) -> impl Iterator<Item = &K::Row>
+    where
+        K::Indexes: Has<K, I>,
+    {
+        let mut found: Vec<(u64, &K::Row)> = self
+            .indexes
+            .entries()
+            .keys(values)
+            .filter_map(|key| {
+                self.tallied(1, 0, 0);
+                self.rows.get(key).map(|(number, row)| (*number, row))
+            })
+            .collect();
+        found.sort_by_key(|(number, _)| *number);
+        found.dedup_by_key(|(number, _)| *number);
+        found.into_iter().map(|(_, row)| row)
+    }
+
     /// How many rows hold `value` of the counted index `I`.
     pub fn count<I: Index<K>>(&self, value: &I::Value) -> u64
     where
@@ -418,10 +504,16 @@ impl<K: Kind> Table<K> {
     }
 
     /// Puts `row` under its key: one already held keeps its place in blob
-    /// order, a new one goes last. Answers the row it replaced.
-    pub(crate) fn put(&mut self, row: K::Row) -> Option<K::Row> {
+    /// order, a new one goes last. Answers the row it replaced; refused, with
+    /// nothing changed, when another row holds one of its values under a
+    /// unique index.
+    pub(crate) fn put(
+        &mut self,
+        row: K::Row,
+    ) -> Result<Option<K::Row>, <K::Indexes as Indexes<K>>::Clash> {
         self.tallied(0, 1, 0);
         let key = K::key(&row);
+        self.indexes.clash(&key, &row)?;
         let (number, before) = match self.rows.get(&key) {
             Some((number, before)) => (*number, Some(before.clone())),
             None => {
@@ -436,7 +528,7 @@ impl<K: Kind> Table<K> {
         }
         self.indexes.put(&key, &row);
         self.rows.insert_mut(key, (number, row));
-        before
+        Ok(before)
     }
 
     /// Takes the row of `key` out, with its place in blob order.

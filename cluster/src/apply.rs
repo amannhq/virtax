@@ -389,19 +389,34 @@ pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
 }
 
 pub fn apply_to(state: &mut State, change: proto::Change) -> Outcome {
-    apply_noting(state, change).0
+    apply_noting(state, change).outcome
 }
 
-/// Applies `change` as [`apply`] does, and says whether the collection that
-/// ends it changed anything.
-pub fn apply_noting(state: &mut State, change: proto::Change) -> (Outcome, Collected) {
+/// What applying one change came to, beside its outcome.
+pub struct Noted {
+    pub outcome: Outcome,
+    /// Whether the collection that ends it changed anything.
+    pub collected: Collected,
+    /// What the change wrote to the state's tables, and nothing else: taken
+    /// from the state as the change ends, so the state holds none between
+    /// changes. The first change after a state is taken in whole says so.
+    pub touched: crate::state::Touched,
+}
+
+/// Applies `change` as [`apply`] does, and says what it came to: see [`Noted`].
+pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
     let applied = match change.change {
         Some(change) => applied(state, change),
         None => Err(malformed("the change is empty")),
     };
-    match applied {
+    let (outcome, collected) = match applied {
         Ok(answer) => (Outcome::Done(answer), settle(state)),
         Err(refusal) => (Outcome::Refused(refusal), Collected::Nothing),
+    };
+    Noted {
+        outcome,
+        collected,
+        touched: state.take_touched(),
     }
 }
 
@@ -430,13 +445,15 @@ pub(crate) fn apply_own(state: &mut State, change: proto::Change, node: &str) ->
         }
         _ => return apply_to(state, change),
     };
-    match self::reported(state, own) {
+    let outcome = match self::reported(state, own) {
         Ok(answer) => {
             settle(state);
             Outcome::Done(answer)
         }
         Err(refusal) => Outcome::Refused(refusal),
-    }
+    };
+    drop(state.take_touched());
+    outcome
 }
 
 /// Applies `change` again to a copy that is where the state was when the
@@ -455,7 +472,7 @@ pub fn apply_again(state: &mut State, change: proto::Change, collected: Collecte
         Some(change) => applied(state, change),
         None => Err(malformed("the change is empty")),
     };
-    match applied {
+    let outcome = match applied {
         Ok(answer) => {
             let (_, passes) = SETTLE
                 .split_last()
@@ -466,7 +483,9 @@ pub fn apply_again(state: &mut State, change: proto::Change, collected: Collecte
             Outcome::Done(answer)
         }
         Err(refusal) => Outcome::Refused(refusal),
-    }
+    };
+    drop(state.take_touched());
+    outcome
 }
 
 pub use pool::Collected;

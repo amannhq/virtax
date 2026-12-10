@@ -23,7 +23,9 @@ pub mod table;
 pub mod touched;
 
 pub use kinds::{Accounts, Held, Tables};
-pub use table::{Cost, Counted, Entries, Has, Index, Indexes, Kind, NoIndexes, SameKey, Table};
+pub use table::{
+    Clash, Cost, Counted, Entries, Has, Index, Indexes, Kind, NoIndexes, SameKey, Table,
+};
 pub use touched::{Rows, Touched, Written};
 
 /// The agreed state with what is worked out from it beside it.
@@ -90,6 +92,57 @@ impl State {
         self.encode()
     }
 
+    /// prost's other ways to write or read a message, which through `Deref`
+    /// would reach the bare agreed state without its tables: shadowed here,
+    /// written whole, and deprecated so that a caller does not build.
+    #[deprecated(note = "write the state with State::encode")]
+    pub fn encode_raw(&self, into: &mut impl prost::bytes::BufMut) {
+        into.put_slice(&self.encode());
+    }
+
+    #[deprecated(note = "write the state with State::encode")]
+    pub fn encode_length_delimited_to_vec(&self) -> Vec<u8> {
+        let whole = self.encode();
+        let mut into = Vec::with_capacity(whole.len() + 10);
+        prost::encoding::encode_varint(whole.len() as u64, &mut into);
+        into.extend_from_slice(&whole);
+        into
+    }
+
+    #[deprecated(note = "write the state with State::encode")]
+    pub fn encode_length_delimited(
+        &self,
+        into: &mut impl prost::bytes::BufMut,
+    ) -> Result<(), prost::EncodeError> {
+        #[allow(deprecated, reason = "the one way it is written")]
+        into.put_slice(&self.encode_length_delimited_to_vec());
+        Ok(())
+    }
+
+    #[deprecated(note = "take a state in whole with State::taken")]
+    pub fn merge(&mut self, from: impl prost::bytes::Buf) -> Result<(), prost::DecodeError> {
+        let mut whole = self.whole();
+        prost::Message::merge(&mut whole, from)?;
+        *self = Self::from(whole);
+        Ok(())
+    }
+
+    #[deprecated(note = "take a state in whole with State::taken")]
+    pub fn merge_length_delimited(
+        &mut self,
+        from: impl prost::bytes::Buf,
+    ) -> Result<(), prost::DecodeError> {
+        let mut whole = self.whole();
+        prost::Message::merge_length_delimited(&mut whole, from)?;
+        *self = Self::from(whole);
+        Ok(())
+    }
+
+    #[deprecated(note = "make an empty state with State::default")]
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     /// How long [`State::encode`] is, without writing it.
     pub fn encoded_len(&self) -> usize {
         prost::Message::encoded_len(&self.agreed) + self.tables.encoded_len()
@@ -101,11 +154,16 @@ impl State {
     }
 
     /// Puts `row` under its key, as [`Table`] says, and notes it touched.
-    pub fn put<K: Held>(&mut self, row: K::Row) -> Option<K::Row> {
+    /// A kind with a unique index can be refused, and its change's code then
+    /// refuses the change in its own words; a kind without one cannot.
+    pub fn put<K: Held>(
+        &mut self,
+        row: K::Row,
+    ) -> Result<Option<K::Row>, <K::Indexes as Indexes<K>>::Clash> {
         let key = K::key(&row);
-        let before = K::table_mut(&mut self.tables).put(row.clone());
+        let before = K::table_mut(&mut self.tables).put(row.clone())?;
         self.touched.wrote::<K>(key, before.clone(), Some(row));
-        before
+        Ok(before)
     }
 
     /// Takes the row of `key` out, as [`Table`] says, and notes it touched.

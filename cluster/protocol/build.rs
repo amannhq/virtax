@@ -54,6 +54,11 @@ fn state_fields(
             .iter()
             .filter(|message| message.name() == "State")
         {
+            if !message.oneof_decl.is_empty() {
+                return Err(std::io::Error::other(
+                    "the agreed state has a oneof: prost writes it at its lowest number whatever variant is set, which the one encoder of the kinds held as tables does not follow",
+                ));
+            }
             for field in &message.field {
                 table.push_str(&format!(
                     "    (\"{}\", {}),\n",

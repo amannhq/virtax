@@ -1650,7 +1650,7 @@ pub(super) fn acme_account(
         return Err(malformed("the account's sealed credentials"));
     }
     state.delete::<crate::state::Accounts>(&account.issuer);
-    state.put::<crate::state::Accounts>(account);
+    let Ok(_) = state.put::<crate::state::Accounts>(account);
     Ok(Answer::of(&proto::Noted {}))
 }
 
@@ -2373,6 +2373,32 @@ mod tests {
                 .get(&String::from("le"))
                 .map(|account| account.credentials.clone()),
             Some(vec![4])
+        );
+    }
+
+    #[test]
+    fn an_account_made_again_for_its_issuer_goes_last() {
+        let mut state = proto::State::default();
+        for (issuer, credential) in [("a", 1u8), ("b", 2), ("a", 3)] {
+            done::<proto::Noted>(run(
+                &mut state,
+                Change::AcmeAccount(proto::AcmeAccount {
+                    issuer: String::from(issuer),
+                    directory: String::from("https://x.example/dir"),
+                    credentials: vec![credential],
+                }),
+            ));
+        }
+        let held = crate::state::State::from(state);
+        let order: Vec<(String, Vec<u8>)> = held
+            .table::<crate::state::Accounts>()
+            .in_order()
+            .map(|account| (account.issuer.clone(), account.credentials.clone()))
+            .collect();
+        assert_eq!(
+            order,
+            [(String::from("b"), vec![2]), (String::from("a"), vec![3])],
+            "the account made again replaces the old one and goes last"
         );
     }
 

@@ -12,13 +12,16 @@ use virtax_cluster::proto::{self, Change, change, reported};
 use virtax_cluster::state::State;
 use virtax_machine::proto as model;
 
-/// The shapes, by name and machines. Staging's count is the one it had when
-/// this was written; set it again from `vx machine list` when it moves.
-pub const SHAPES: [(&str, usize); 4] = [
-    ("staging", 120),
-    ("1,000", 1_000),
-    ("10,000", 10_000),
-    ("25,000", 25_000),
+/// The shapes, by name, machines and the pool's places listed beyond the
+/// four each machine's disk holds. Staging at rest is today's kept state
+/// (3 machines, 19,823 places listed, 570 of them in use, 562,110 bytes);
+/// in a nightly it holds some hundreds of machines for minutes.
+pub const SHAPES: [(&str, usize, usize); 5] = [
+    ("staging at rest", 3, 19_823),
+    ("staging in a nightly", 300, 19_823),
+    ("1,000", 1_000, 0),
+    ("10,000", 10_000, 0),
+    ("25,000", 25_000, 0),
 ];
 
 fn made(what: change::Change) -> Change {
@@ -90,12 +93,21 @@ pub fn machine(n: usize) -> Vec<Change> {
     changes
 }
 
-/// The state with `machines` machines.
-pub fn shaped(machines: usize) -> State {
-    let mut state = State::from(proto::State {
-        rules: 4,
-        ..Default::default()
+/// The state with `machines` machines and `listed` places of the pool listed
+/// free beyond theirs.
+pub fn shaped(machines: usize, listed: usize) -> State {
+    let free = (0..listed as u64).map(|n| proto::Segment {
+        on: String::from("pool-1"),
+        at: n << 26,
+        r#use: Some(proto::segment::Use::Free(proto::segment::Free {})),
     });
+    let mut state = State::from_ordered(
+        proto::State {
+            rules: 4,
+            ..Default::default()
+        },
+        free,
+    );
     let setup = [
         made(change::Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -125,8 +137,8 @@ fn timed<T>(what: impl FnOnce() -> T) -> (T, Duration) {
 #[test]
 #[ignore = "a measurement, run in release"]
 fn what_holding_the_state_costs_at_each_shape() {
-    for (name, machines) in SHAPES {
-        let (state, made) = timed(|| shaped(machines));
+    for (name, machines, listed) in SHAPES {
+        let (state, made) = timed(|| shaped(machines, listed));
         let (copy, cloned) = timed(|| state.clone());
         let (bytes, encoded) = timed(|| state.encode());
         let mut next = copy;
@@ -146,6 +158,8 @@ fn what_holding_the_state_costs_at_each_shape() {
 
 #[test]
 fn the_staging_shape_has_its_machines() {
-    let state = shaped(SHAPES[0].1);
-    assert_eq!(state.machines.len(), SHAPES[0].1);
+    let (_, machines, listed) = SHAPES[0];
+    let state = shaped(machines, listed);
+    assert_eq!(state.machines.len(), machines);
+    assert_eq!(state.segments().len(), listed + 4 * machines);
 }
