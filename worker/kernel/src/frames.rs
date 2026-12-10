@@ -74,10 +74,20 @@ struct Reading {
     pending: bool,
 }
 
-/// The function a part belongs to: NAME for NAME.cold (gcc's cold parts, as
-/// NAME.cold or NAME.cold.N), which runs on NAME's frame.
+/// The function a part belongs to: NAME for NAME.cold or NAME.cold.N (gcc's
+/// cold parts), which runs on NAME's frame; any other name is its own.
 fn whole_name(name: &str) -> &str {
-    name.find(".cold").map_or(name, |at| &name[..at])
+    if let Some(base) = name.strip_suffix(".cold") {
+        return base;
+    }
+    match name.rsplit_once(".cold.") {
+        Some((base, number))
+            if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => name,
+    }
 }
 
 /// What each function holds, its parts added up: moves down, and pushes.
@@ -408,6 +418,30 @@ mod tests {
         let frames = frames_of(text).unwrap();
         assert_eq!(frames.functions, 2);
         assert_eq!(frames.larger(), vec![("f".to_owned(), 2016)]);
+    }
+
+    #[test]
+    fn a_name_that_only_begins_with_cold_is_its_own_function() {
+        let text = "\
+0000000000000010 <Away.coldest>:
+  10:\tsub    $0x300,%rsp
+0000000000000100 <Away.colder>:
+ 100:\tsub    $0x300,%rsp
+0000000000000200 <f.cold.12>:
+ 200:\tsub    $0x10,%rsp
+0000000000000300 <f>:
+ 300:\tsub    $0x10,%rsp
+";
+        let frames = frames_of(text).unwrap();
+        assert!(frames.larger().is_empty(), "{:?}", frames.taken);
+        assert_eq!(
+            frames.taken,
+            vec![
+                ("Away.colder".to_owned(), 0x300),
+                ("Away.coldest".to_owned(), 0x300),
+                ("f".to_owned(), 0x20)
+            ]
+        );
     }
 
     #[test]
