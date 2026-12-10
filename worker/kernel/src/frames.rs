@@ -19,6 +19,9 @@ pub struct Frames {
     /// negative `add`, `lea -N(%rsp)` or an alignment, plus 8 bytes for each
     /// push in its body.
     pub taken: Vec<(String, u64)>,
+    /// How many of those move the stack pointer down themselves (`sub`, a
+    /// negative `add`, `lea`, an alignment), not only push.
+    pub moving: usize,
 }
 
 impl Frames {
@@ -80,6 +83,7 @@ impl Reading {
 /// Reads every function of a disassembly.
 pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
     let mut functions = 0;
+    let mut moving = 0;
     let mut taken = Vec::new();
     let mut current: Option<Reading> = None;
     for line in disassembly.lines() {
@@ -88,10 +92,11 @@ pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
             .and_then(|head| head.split_once(" <"))
             .map(|(_, name)| name)
         {
-            if let Some(done) = current.take()
-                && done.bytes() > 0
-            {
-                taken.push((done.name.clone(), done.bytes()));
+            if let Some(done) = current.take() {
+                moving += usize::from(done.moved > 0);
+                if done.bytes() > 0 {
+                    taken.push((done.name.clone(), done.bytes()));
+                }
             }
             functions += 1;
             current = Some(Reading {
@@ -141,17 +146,22 @@ pub fn read(disassembly: &str) -> Result<Frames, Unreadable> {
             }
         }
     }
-    if let Some(done) = current.take()
-        && done.bytes() > 0
-    {
-        taken.push((done.name.clone(), done.bytes()));
+    if let Some(done) = current.take() {
+        moving += usize::from(done.moved > 0);
+        if done.bytes() > 0 {
+            taken.push((done.name.clone(), done.bytes()));
+        }
     }
     if functions == 0 {
         return Err(Unreadable(
             "no function was read: the disassembly is not in a form this build knows".into(),
         ));
     }
-    Ok(Frames { functions, taken })
+    Ok(Frames {
+        functions,
+        taken,
+        moving,
+    })
 }
 
 enum Move {

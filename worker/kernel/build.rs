@@ -103,9 +103,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let read = frames::read(&disassembled(&module, clang.major)?)
         .map_err(|unreadable| format!("{}: {unreadable}", module.display()))?;
     let said = format!(
-        "{MODULE}.ko: {} functions read, {} with a frame, largest {}\n",
+        "{MODULE}.ko: {} functions read, {} with a frame, {} of them moving the stack pointer, largest {}\n",
         read.functions,
         read.taken.len(),
+        read.moving,
         read.largest()
             .map_or("none".to_owned(), |(name, bytes)| format!("{name} {bytes}"))
     );
