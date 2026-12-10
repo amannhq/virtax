@@ -30,11 +30,67 @@ fn main() -> std::io::Result<()> {
 }
 
 /// The parts in which `a` and `b` differ, by field; none when they are the
-/// same state, its tables included.
+/// same state, its tables included. Two states that differ in no part the
+/// list below names are told apart by their written fields, so a field the
+/// list misses still reads as different.
 fn differing(a: &State, b: &State) -> Vec<&'static str> {
+    differing_by(a, b, listed)
+}
+
+fn differing_by(
+    a: &State,
+    b: &State,
+    listed: fn(&State, &State) -> Vec<&'static str>,
+) -> Vec<&'static str> {
     if a == b {
         return Vec::new();
     }
+    let differ = listed(a, b);
+    if !differ.is_empty() {
+        return differ;
+    }
+    let written = by_field(a, b);
+    if !written.is_empty() {
+        return written;
+    }
+    vec!["a part not listed"]
+}
+
+/// The fields whose records differ in `a` and `b` written out, each field's
+/// records taken in sorted order, as a map's entries come in no set one.
+fn by_field(a: &State, b: &State) -> Vec<&'static str> {
+    use std::collections::BTreeMap;
+    let records = |state: &State| {
+        let whole = state.encode();
+        let mut fields: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
+        let mut left = whole.as_slice();
+        while !left.is_empty() {
+            let before = left;
+            let Ok((number, wire)) = prost::encoding::decode_key(&mut left) else {
+                break;
+            };
+            if prost::encoding::skip_field(wire, number, &mut left, Default::default()).is_err() {
+                break;
+            }
+            fields
+                .entry(number)
+                .or_default()
+                .push(before[..before.len() - left.len()].to_vec());
+        }
+        for records in fields.values_mut() {
+            records.sort();
+        }
+        fields
+    };
+    let (a, b) = (records(a), records(b));
+    virtax_cluster::proto::STATE_FIELDS
+        .iter()
+        .filter(|(_, number)| a.get(number) != b.get(number))
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+fn listed(a: &State, b: &State) -> Vec<&'static str> {
     let mut differ = Vec::new();
     macro_rules! part {
         ($($name:ident),*) => { $( if a.$name != b.$name { differ.push(stringify!($name)); } )* };
@@ -110,6 +166,16 @@ mod tests {
             Vec::<&str>::new()
         );
         assert_eq!(super::differing(&with("le"), &with("zs")), ["accounts"]);
+    }
+
+    #[test]
+    fn two_states_differing_in_a_part_the_list_misses_are_still_different() {
+        let a = with("le");
+        let mut b = with("le");
+        b.rules = 5;
+        let nothing = |_: &State, _: &State| Vec::new();
+        assert_eq!(super::differing_by(&a, &b, nothing), ["rules"]);
+        assert_eq!(super::differing_by(&a, &a, nothing), Vec::<&str>::new());
     }
 
     #[test]

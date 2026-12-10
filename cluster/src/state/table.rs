@@ -301,7 +301,9 @@ thread_local! {
 /// What `call` read and wrote of any table on this thread, and nothing else:
 /// not what came before it, nor what other threads did meanwhile, through
 /// copies or not. For the tests that hold a read or a change to what it
-/// touches, e.g. `assert!(cost_of(|| list()).fits(20, 0))`.
+/// touches, e.g. `assert!(cost_of(|| list()).fits(20, 0))`. A lazy
+/// iterator the call returns and that is read after it is not counted:
+/// read it out inside the call.
 #[cfg(any(test, feature = "counted"))]
 pub fn cost_of(call: impl FnOnce()) -> Cost {
     let outer = COUNTING.replace(Some(Cost::default()));

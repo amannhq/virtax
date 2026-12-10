@@ -340,4 +340,4 @@ impl DerefMut for State {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

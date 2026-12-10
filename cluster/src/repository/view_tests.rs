@@ -163,11 +163,24 @@ fn reading_a_view_with_nothing_new_looks_at_no_change_and_a_burst_at_its_own() {
             "read again with nothing new: no change looked at, applied or sorted"
         );
     }
+    let copied = crate::state::tests::allocations::counted(|| {
+        let _ = repository.merged();
+        let _ = repository.merged_light();
+    });
+    assert_eq!(copied, 0, "read again with nothing new: nothing copied");
     let mut burst = 0;
+    let mut light_copied = 0;
     for n in 0..1_000u64 {
         repository.register(granted((10_000 + n) * 4096));
+        light_copied += crate::state::tests::allocations::counted(|| {
+            let _ = repository.merged_light();
+        });
         burst += read(&repository);
     }
+    assert_eq!(
+        light_copied, 0,
+        "a light read after each pool change copies nothing: the pool's changes are not its"
+    );
     assert_eq!(
         burst, 1_000,
         "a burst of pool changes: the full view looks at each once, the light view at none"

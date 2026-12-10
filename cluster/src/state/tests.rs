@@ -520,12 +520,152 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     );
 }
 
+/// Where `text` (a source file) reads bytes into the generated agreed
+/// state, or could without naming it: a decode or merge that names no type,
+/// one that names the generated state (by path, trait-qualified, or as a
+/// bare `State` the file imports from the protocol), and an alias or a
+/// renaming import of it. Whitespace and line breaks do not hide one.
+/// `crate::proto` is the protocol's only in the cluster's own crate.
+fn bare_state_reads(text: &str, in_the_cluster_crate: bool) -> Vec<String> {
+    let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut protocol = vec!["virtax_cluster::proto", "virtax_cluster_proto"];
+    if in_the_cluster_crate {
+        protocol.push("crate::proto");
+    }
+    if in_the_cluster_crate
+        || squeezed.contains("virtax_cluster::proto;")
+        || squeezed.contains("virtax_cluster::proto::{self")
+    {
+        protocol.push("proto");
+    }
+    if squeezed.contains("virtax_cluster::protoascluster") {
+        protocol.push("cluster");
+    }
+    let names_the_protocol = |path: &str| {
+        protocol.iter().any(|prefix| {
+            path == *prefix
+                || path.ends_with(&format!("::{prefix}"))
+                || path.ends_with(&format!("<{prefix}"))
+        })
+    };
+    let reads = [
+        "decode(",
+        "decode_length_delimited(",
+        "merge(",
+        "merge_length_delimited(",
+    ];
+    let mut messages = vec![String::from("Message")];
+    for (at, _) in squeezed.match_indices("Messageas") {
+        let alias: String = squeezed[at + "Messageas".len()..]
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let statement = squeezed[..at].rfind(';').map_or(0, |end| end + 1);
+        if !alias.is_empty() && alias != "_" && squeezed[statement..at].contains("prost") {
+            messages.push(alias);
+        }
+    }
+    let mut found = Vec::new();
+    for read in reads {
+        for message in &messages {
+            let unnamed = format!("{message}::{read}");
+            for (at, _) in squeezed.match_indices(&unnamed) {
+                let before = squeezed[..at].chars().next_back();
+                if !before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    found.push(format!("a {read} through {message} that names no type"));
+                }
+            }
+            let qualified = format!("{message}>::{read}");
+            for (at, _) in squeezed.match_indices(&qualified) {
+                let opened = squeezed[..at].rfind('<').map_or(0, |lt| lt + 1);
+                let named = &squeezed[opened..at];
+                if let Some(state) = named.find("Stateas") {
+                    let path = named[..state].trim_end_matches("::");
+                    if path.is_empty() || names_the_protocol(path) {
+                        found.push(format!(
+                            "<{named}{qualified}: the generated state, trait-qualified"
+                        ));
+                    }
+                }
+            }
+        }
+        let call = format!("::State::{read}");
+        for (at, _) in squeezed.match_indices(&call) {
+            let start = squeezed[..at]
+                .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                .map_or(0, |found| found + 1);
+            if names_the_protocol(&squeezed[start..at]) {
+                found.push(format!("{}{call}", &squeezed[start..at]));
+            }
+        }
+    }
+    let statements: Vec<&str> = collapsed.split(';').map(str::trim).collect();
+    let used = |statement: &str| statement.split(' ').any(|token| token == "use");
+    let imports_bare = statements.iter().any(|statement| {
+        used(statement) && {
+            let squeezed: String = statement.chars().filter(|c| !c.is_whitespace()).collect();
+            protocol.iter().any(|prefix| {
+                squeezed.ends_with(&format!("{prefix}::State"))
+                    || [",State}", "{State}", "{State,", ",State,"]
+                        .iter()
+                        .any(|inside| {
+                            squeezed.contains(&format!("{prefix}::{{")) && squeezed.contains(inside)
+                        })
+            })
+        }
+    });
+    if imports_bare {
+        for read in reads {
+            let call = format!("State::{read}");
+            for (at, _) in squeezed.match_indices(&call) {
+                let before = squeezed[..at].chars().next_back();
+                if !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == ':') {
+                    found.push(format!("{call} on the State imported from the protocol"));
+                }
+            }
+        }
+    }
+    for statement in &statements {
+        let squeezed: String = statement.chars().filter(|c| !c.is_whitespace()).collect();
+        let tokens: Vec<&str> = statement.split(' ').collect();
+        if let Some(at) = tokens.iter().position(|token| *token == "type") {
+            let rest: String = tokens[at..].concat();
+            if let Some((_, aliased)) = rest.split_once('=')
+                && let Some(path) = aliased.strip_suffix("::State")
+                && names_the_protocol(path)
+            {
+                found.push(format!("an alias of the generated state: {statement}"));
+            }
+        }
+        if used(statement) {
+            for (at, _) in squeezed.match_indices("Stateas") {
+                let before = &squeezed[..at];
+                let path = match before.strip_suffix("::") {
+                    Some(path) => path,
+                    None => before
+                        .rfind('{')
+                        .map_or("", |brace| before[..brace].trim_end_matches("::")),
+                };
+                let path = path.rsplit([' ', '{', ',']).next().unwrap_or(path);
+                if names_the_protocol(path) {
+                    found.push(format!(
+                        "the generated state imported under another name: {statement}"
+                    ));
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Every prost decode in the workspace names the type it reads, and only the
 /// state layer names the generated agreed state, which lacks the kinds held
 /// as tables: a decode into it loses them (a snapshot sent to another node
 /// once did). With no message holding a field of that type (the protocol's
-/// build refuses one) and its own decode and merge deprecated, this leaves
-/// no way to read a whole state but `State::decode`.
+/// build refuses one) and its own decode and merge deprecated, which the
+/// workspace denies, this leaves no way to read a whole state but
+/// `State::decode`, but for a generic helper inferred to it.
 #[test]
 fn only_the_state_layer_reads_bytes_into_the_generated_agreed_state() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -539,54 +679,77 @@ fn only_the_state_layer_reads_bytes_into_the_generated_agreed_state() {
             || relative == Path::new("cluster/protocol/src/lib.rs")
     };
     let for_older_builds = Path::new("worker/try/rollout-replay/same.rs");
-    let unnamed = [
-        "decode(",
-        "decode_length_delimited(",
-        "merge(",
-        "merge_length_delimited(",
-    ]
-    .map(|call| format!("{}::{call}", "Message"));
-    let bare = ["proto::State", "cluster::State", "cluster_proto::State"];
-    let reads = [
-        "::decode(",
-        "::decode_length_delimited(",
-        "::merge(",
-        "::merge_length_delimited(",
-        " as prost::Message>",
-        " as Message>",
-    ];
     let mut found = Vec::new();
     for file in files {
         let relative = file.strip_prefix(workspace).expect("under it");
-        if relative == for_older_builds {
+        if layer(relative) || relative == for_older_builds {
             continue;
         }
         let text = std::fs::read_to_string(&file).expect("read");
-        for (at, line) in text.lines().enumerate() {
-            let generic = unnamed.iter().any(|call| {
-                line.match_indices(call.as_str())
-                    .any(|(start, _)| !line[..start].ends_with("Dynamic"))
-            });
-            let names_the_bare_state = !layer(relative)
-                && bare.iter().any(|state| {
-                    reads
-                        .iter()
-                        .any(|read| line.contains(&format!("{state}{read}")))
-                });
-            if generic || names_the_bare_state {
-                found.push(format!(
-                    "{}:{}: {}",
-                    relative.display(),
-                    at + 1,
-                    line.trim()
-                ));
-            }
+        for read in bare_state_reads(&text, relative.starts_with("cluster")) {
+            found.push(format!("{}: {read}", relative.display()));
         }
     }
     assert!(
         found.is_empty(),
-        "a decode that names no type, or names the generated agreed state outside the layer: {found:#?}"
+        "reads into the generated agreed state outside the layer: {found:#?}"
     );
+}
+
+#[test]
+fn every_spelling_of_a_read_into_the_generated_state_is_found() {
+    let spellings = [
+        "let state = proto::State::decode(bytes)?;",
+        "let state: proto::State = prost::Message::decode(bytes)?;",
+        "use virtax_cluster::proto::State;\nlet state = <State as Message>::decode(bytes)?;",
+        "let state = <proto::State as ::prost::Message>::decode(bytes)?;",
+        "let state = <proto::State\n    as ::prost::Message>\n    ::decode(bytes)?;",
+        "type Rest = virtax_cluster::proto::State;\nlet state = Rest::decode(bytes)?;",
+        "use virtax_cluster::proto::{self, State as Rest};\nlet state = Rest::decode(bytes)?;",
+        "use crate::proto::State;\nlet state = State::decode(bytes)?;",
+        "use prost::Message as Wire;\nlet state: proto::State = Wire::decode(bytes)?;",
+        "use prost::{Message as Wire, bytes::Buf};\nlet state = <proto::State as Wire>::decode(bytes)?;",
+        "use virtax_cluster::proto as cluster;\nlet state = cluster::State::decode_length_delimited(bytes)?;",
+    ];
+    for spelling in spellings {
+        assert!(
+            !bare_state_reads(spelling, true).is_empty(),
+            "not found: {spelling}"
+        );
+    }
+    for (fine, in_the_cluster_crate) in [
+        ("let state = crate::state::State::decode(&bytes)?;", true),
+        (
+            "let answer = <Answer as prost::Message>::decode(bytes)?;",
+            true,
+        ),
+        (
+            "let status = <RpcStatus as prost::Message>::decode(bytes)?;",
+            true,
+        ),
+        (
+            "use virtax_cluster::state::State;\nlet state = State::decode(&bytes)?;",
+            false,
+        ),
+        (
+            "let found = DynamicMessage::decode(descriptor, bytes)?;",
+            true,
+        ),
+        (
+            "use virtax_cluster::proto::certificate::State as CertificateState;",
+            false,
+        ),
+        (
+            "use crate::proto::State;\nlet saved = State::decode(bytes)?;",
+            false,
+        ),
+    ] {
+        assert_eq!(
+            bare_state_reads(fine, in_the_cluster_crate),
+            Vec::<String>::new(),
+            "{fine}"
+        );
+    }
 }
 
 #[test]
@@ -880,7 +1043,7 @@ fn the_cost_of_a_call_says_what_it_read_and_whether_it_walked() {
     );
 }
 
-mod allocations {
+pub(crate) mod allocations {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
@@ -922,7 +1085,8 @@ mod allocations {
     #[global_allocator]
     static ALLOCATOR: Counting = Counting;
 
-    fn counted(call: impl FnOnce()) -> u64 {
+    /// How many allocations `call` made on this thread.
+    pub(crate) fn counted(call: impl FnOnce()) -> u64 {
         COUNTED.with(|counted| counted.set(0));
         COUNTING.with(|counting| counting.set(true));
         call();

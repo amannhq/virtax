@@ -67,10 +67,11 @@ fn methods(files: &protox::prost_reflect::prost_types::FileDescriptorSet) -> std
     std::fs::write(out.join("methods.rs"), table)
 }
 
-/// Refuses a field of type virtax.cluster.State in any message: the
-/// generated type of the agreed state lacks the kinds held as tables, so the
-/// whole state travels and is kept only as the bytes
-/// `virtax_cluster::state::State` writes and reads (a `bytes` field).
+/// Refuses a field of type virtax.cluster.State in any message, and a
+/// method that takes or answers one: the generated type of the agreed state
+/// lacks the kinds held as tables, so the whole state travels and is kept
+/// only as the bytes `virtax_cluster::state::State` writes and reads (a
+/// `bytes` field).
 fn no_state_field(
     files: &protox::prost_reflect::prost_types::FileDescriptorSet,
 ) -> std::io::Result<()> {
@@ -91,13 +92,24 @@ fn no_state_field(
                     .find_map(|nested| refused(&name, nested))
             })
     }
-    match files.file.iter().find_map(|file| {
-        file.message_type
-            .iter()
-            .find_map(|message| refused(file.package(), message))
+    let method = files.file.iter().find_map(|file| {
+        file.service.iter().find_map(|service| {
+            service.method.iter().find_map(|method| {
+                [method.input_type(), method.output_type()]
+                    .contains(&".virtax.cluster.State")
+                    .then(|| format!("{}.{}.{}", file.package(), service.name(), method.name()))
+            })
+        })
+    });
+    match method.or_else(|| {
+        files.file.iter().find_map(|file| {
+            file.message_type
+                .iter()
+                .find_map(|message| refused(file.package(), message))
+        })
     }) {
         Some(field) => Err(std::io::Error::other(format!(
-            "{field} is of type virtax.cluster.State: the agreed state travels and is kept only as the bytes virtax_cluster::state::State writes, in a bytes field"
+            "{field} carries virtax.cluster.State: the agreed state travels and is kept only as the bytes virtax_cluster::state::State writes, in a bytes field"
         ))),
         None => Ok(()),
     }
