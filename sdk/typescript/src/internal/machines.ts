@@ -396,6 +396,13 @@ export class Machines$ implements Machines {
     }
   }
 
+  async until(machine: Ref<Machine>, phase: Phase, options: Cancel = {}): Promise<Machine> {
+    for await (const now of this.watch(machine, options)) {
+      if (now.phase === phase) return now;
+    }
+    return this.get(ref(machine));
+  }
+
   async net(machine: Ref<Machine>, name: string): Promise<NetState> {
     const found = (await this.get(ref(machine))).devices.find((device) => device.kind === "net" && device.name === name);
     if (!found) throw new VirtaxError({ class: "missing", code: "no-such-device", name, message: "the machine has no block or net of this name" });
