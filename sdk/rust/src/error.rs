@@ -229,6 +229,8 @@ words! {
         Protocol => "protocol",
         /// The ports.
         Ports => "ports",
+        /// A part this build of the SDK does not know.
+        Unknown => "unknown",
     }
 }
 
@@ -1319,7 +1321,8 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             Error::Invalid(Invalid::RuleNotRead {
                 rule: it.rule,
                 what: match model::rule_not_read::What::try_from(it.what) {
-                    Ok(model::rule_not_read::What::Action) | Err(_) => RulePart::Action,
+                    Ok(model::rule_not_read::What::Action) => RulePart::Action,
+                    Err(_) => RulePart::Unknown,
                     Ok(model::rule_not_read::What::To) => RulePart::To,
                     Ok(model::rule_not_read::What::Protocol) => RulePart::Protocol,
                     Ok(model::rule_not_read::What::Ports) => RulePart::Ports,

@@ -339,3 +339,21 @@ test("a net's rule that cannot be read and a request that leaves out a field are
   expect(await failure()).toEqual({ class: "invalid", code: "rule-not-read", rule: 0, what: "action", message: "a part of a rule cannot be read" });
   expect(await failure()).toEqual({ class: "invalid", code: "not-given", field: "egress", message: "the request leaves out egress" });
 });
+
+test("a net whose kept egress says nothing reads as letting nothing out, as a worker carries it out", async () => {
+  const net = (name: string, egress: unknown) => ({ net: { name, network: "net_n1", address: "10.64.0.2", egress, names: [] } });
+  await serve({
+    "Machine.Get": () => ({
+      id: "mch_m1",
+      shape: { cpus: 1, memory: 1 << 30, kind: "KIND_OCI", devices: [net("said-nothing", {}), net("all", { everything: true }), net("none", { everything: false })] },
+      phase: "PHASE_RUNNING",
+      wanted: "PHASE_RUNNING",
+    }),
+  });
+  const machine = await (await client()).machine.get("mch_m1");
+  expect(machine.devices.map((device) => (device.kind === "net" ? [device.name, device.egress] : []))).toEqual([
+    ["said-nothing", false],
+    ["all", true],
+    ["none", false],
+  ]);
+});

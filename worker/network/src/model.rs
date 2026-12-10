@@ -161,6 +161,9 @@ pub enum Egress {
         rule: usize,
         why: String,
     },
+    /// An egress that says nothing, which an older build could store: the
+    /// net lets nothing out, and is said to.
+    Unsaid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

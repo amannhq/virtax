@@ -101,7 +101,7 @@ pub(crate) fn egresses<'a>(
 pub fn egress_entries(egress: &Egress) -> usize {
     match egress {
         Egress::Rules(rules) => rules.iter().map(|rule| flatten(rule).len()).sum(),
-        Egress::Everything | Egress::Nothing | Egress::Unread { .. } => 0,
+        Egress::Everything | Egress::Nothing | Egress::Unread { .. } | Egress::Unsaid => 0,
     }
 }
 
@@ -110,6 +110,7 @@ pub(crate) fn egress(address: Ipv4Addr, egress: &Egress) -> Result<maps::Egress,
     match egress {
         Egress::Everything => {}
         Egress::Nothing => entry.verdict = maps::verdict::NOTHING,
+        Egress::Unsaid => return Err(Error::EgressUnsaid { address }),
         Egress::Unread { rule, why } => {
             return Err(Error::RuleNotRead {
                 address,
@@ -616,6 +617,26 @@ mod tests {
             }]
         ));
         assert_eq!(closed[0].net.owner, "mch_3");
+    }
+
+    #[test]
+    fn a_net_whose_egress_says_nothing_lets_nothing_out_and_is_among_the_closed() {
+        let nets = vec![route(2, Egress::Everything), route(3, Egress::Unsaid)];
+        let (entries, closed) = egresses(&nets);
+        assert_eq!(
+            verdicts(&entries),
+            [
+                (2, maps::verdict::EVERYTHING, 0),
+                (3, maps::verdict::NOTHING, 0)
+            ]
+        );
+        assert!(matches!(
+            closed.as_slice(),
+            [super::Closed {
+                why: Error::EgressUnsaid { .. },
+                ..
+            }]
+        ));
     }
 
     #[test]

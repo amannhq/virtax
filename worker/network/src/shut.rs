@@ -42,7 +42,7 @@ impl Shut {
                             net = %net.name,
                             address = %net.address,
                             network = %net.network,
-                            "{why}: the net lets nothing out until its rules can be carried out; every other net is routed"
+                            "{why}: the net lets nothing out until it is given what it may send out in a way the worker can carry out; every other net is routed"
                         );
                     }
                     here.insert(key);
@@ -128,5 +128,10 @@ mod tests {
         assert_eq!(say(&nets), 4, "not when its machine leaves");
         nets[2].place = net(4, true, Egress::Nothing).place;
         assert_eq!(say(&nets), 5, "said when it comes back");
+        nets.push(net(5, true, Egress::Unsaid));
+        assert_eq!(say(&nets), 6, "an egress that says nothing is said as shut");
+        assert_eq!(say(&nets), 6);
+        nets[3].egress = Egress::Everything;
+        assert_eq!(say(&nets), 6, "and opens when it is given one");
     }
 }

@@ -400,11 +400,14 @@ pub enum Egress {
 }
 
 impl Egress {
+    /// A net's egress as the cluster keeps it. One that says nothing, which
+    /// an older build could keep, is shown as what a worker does with it:
+    /// nothing.
     fn from_wire(egress: Option<model::Egress>) -> Self {
-        match egress.and_then(|egress| egress.egress) {
-            None | Some(model::egress::Egress::Everything(true)) => Self::Everything,
-            Some(model::egress::Egress::Everything(false)) => Self::Nothing,
-            Some(model::egress::Egress::Rules(rules)) => {
+        match egress.map(|egress| egress.egress) {
+            None | Some(Some(model::egress::Egress::Everything(true))) => Self::Everything,
+            Some(None | Some(model::egress::Egress::Everything(false))) => Self::Nothing,
+            Some(Some(model::egress::Egress::Rules(rules))) => {
                 Self::Rules(rules.rules.into_iter().map(Rule::from_wire).collect())
             }
         }

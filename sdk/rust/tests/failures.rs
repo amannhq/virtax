@@ -107,6 +107,23 @@ fn table() -> Vec<Sent> {
             code: Code::InvalidArgument,
             sentence: "a part of a rule cannot be read",
             name: "virtax.machine.RuleNotRead",
+            detail: model::RuleNotRead { rule: 0, what: 9 }.encode_to_vec(),
+            shown: &["rule 0", "what unknown"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::RuleNotRead {
+                        rule: 0,
+                        what: RulePart::Unknown
+                    })
+                )
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "a part of a rule cannot be read",
+            name: "virtax.machine.RuleNotRead",
             detail: model::RuleNotRead {
                 rule: 2,
                 what: model::rule_not_read::What::Ports.into(),

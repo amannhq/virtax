@@ -26,6 +26,8 @@ pub enum Error {
     AnsweredFrom(usize),
     #[error("the egress rules of {address} make {entries} entries, at most {MOST_RULES}")]
     Rules { address: Ipv4Addr, entries: usize },
+    #[error("the egress of {address} says nothing")]
+    EgressUnsaid { address: Ipv4Addr },
     #[error("egress rule {rule} of {address} cannot be read: {why}")]
     RuleNotRead {
         address: Ipv4Addr,

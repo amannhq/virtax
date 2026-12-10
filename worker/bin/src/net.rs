@@ -96,12 +96,14 @@ fn ipv6_block(text: &str) -> bool {
 }
 
 /// What a net may send out, as the state says it. A net whose egress says
-/// nothing lets nothing out: every build stores one when it makes a net
-/// (everything unless asked), so none means a change that gave none.
+/// nothing lets nothing out, and the worker says so: an older build stored
+/// one when an Egress call gave none or an empty one, or a create or a plug
+/// gave an empty one (a net made without one gets everything).
 fn egress(egress: Option<&model::Egress>) -> Egress {
     match egress.and_then(|egress| egress.egress.as_ref()) {
         Some(model::egress::Egress::Everything(true)) => Egress::Everything,
-        None | Some(model::egress::Egress::Everything(false)) => Egress::Nothing,
+        Some(model::egress::Egress::Everything(false)) => Egress::Nothing,
+        None => Egress::Unsaid,
         Some(model::egress::Egress::Rules(rules)) => {
             let mut read = Vec::with_capacity(rules.rules.len());
             for (at, written) in rules.rules.iter().enumerate() {
@@ -451,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn a_net_whose_egress_says_nothing_lets_nothing_out() {
+    fn a_net_whose_egress_says_nothing_is_read_as_said_nothing() {
         let with = |egress: Option<model::Egress>| {
             let mut placed = machine("mch_a", "worker-0", "10.64.0.2");
             if let Some(model::device::Kind::Net(net)) = placed
@@ -474,8 +476,8 @@ mod tests {
                 .egress
                 .clone()
         };
-        assert_eq!(with(Some(model::Egress { egress: None })), Egress::Nothing);
-        assert_eq!(with(None), Egress::Nothing);
+        assert_eq!(with(Some(model::Egress { egress: None })), Egress::Unsaid);
+        assert_eq!(with(None), Egress::Unsaid);
         assert_eq!(
             with(Some(model::Egress {
                 egress: Some(model::egress::Egress::Everything(true)),
