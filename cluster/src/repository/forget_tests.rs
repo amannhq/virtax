@@ -7,7 +7,7 @@ use super::{Change, Repository, of_the_pool};
 use crate::apply;
 use crate::proto;
 use crate::raft::Shared;
-use crate::state::State;
+use crate::state::{Accounts, State};
 
 fn account(issuer: &str, credential: u8) -> Change {
     Change {
@@ -73,7 +73,7 @@ fn granted(at: u64) -> Change {
 /// What a view must be, and write: the changes applied in order to a deep
 /// copy of the version, as this node's own.
 fn expected(agreed: &State, changes: &[Change]) -> State {
-    let mut state = State::from(agreed.whole());
+    let mut state = State::decode(&agreed.encode()).expect("a deep copy");
     for change in changes {
         let _ = apply::apply_own(&mut state, change.clone(), "worker-0");
     }
@@ -92,15 +92,11 @@ fn hold(repository: &Repository, shared: &Shared, pending: &[Change], what: &str
     let agreed = shared.current().state;
     let want = expected(&agreed, pending);
     let view = repository.merged();
-    assert_eq!(
-        view.whole(),
-        want.whole(),
-        "{what}: the view of every own change"
-    );
+    assert_eq!(*view, want, "{what}: the view of every own change");
     assert_eq!(view.encode(), want.encode(), "{what}: the view, written");
     let want = expected(&agreed, &light(pending));
     let view = repository.merged_light();
-    assert_eq!(view.whole(), want.whole(), "{what}: the light view");
+    assert_eq!(*view, want, "{what}: the light view");
     assert_eq!(
         view.encode(),
         want.encode(),
@@ -111,8 +107,8 @@ fn hold(repository: &Repository, shared: &Shared, pending: &[Change], what: &str
 /// Says how a view differs from what it must be, and fails if it does.
 #[allow(deprecated)]
 fn differs(view: &State, want: &State, what: &str) {
-    let (have, must) = (view.whole(), want.whole());
-    if have == must {
+    let (have, must) = (view.rest(), want.rest());
+    if *view == *want {
         if view.encode() != want.encode() {
             println!("rv: {what}: the same state, written with its maps in another order");
         }
@@ -121,9 +117,12 @@ fn differs(view: &State, want: &State, what: &str) {
     macro_rules! part {
         ($($name:ident),*) => { $( if have.$name != must.$name { println!("rv: {what}: differs in {}: view has {}, must have {}", stringify!($name), have.$name.len(), must.$name.len()); } )* };
     }
+    if view.table::<Accounts>() != want.table::<Accounts>() {
+        println!("rv: {what}: differs in accounts");
+    }
     part!(
-        members, machines, networks, disks, points, accounts, volumes, segments, layers, taken,
-        regions, reported, carried, point_on, pools, pool_sizes
+        members, machines, networks, disks, points, volumes, segments, layers, taken, regions,
+        reported, carried, point_on, pools, pool_sizes
     );
     let mut have_sorted = have.segments.clone();
     let mut must_sorted = must.segments.clone();
@@ -227,11 +226,11 @@ fn a_new_version_while_changes_are_on_their_way() {
         &pending,
         "the first version: the drain is refused, w9 is not a member",
     );
-    let mut next = State::from(shared.current().state.whole());
+    let mut next = State::decode(&shared.current().state.encode()).expect("a deep copy");
     let _ = apply::apply_to(&mut next, join("w9"));
     let _ = apply::apply_to(&mut next, account("a", 9));
     let _ = apply::apply_to(&mut next, account("z", 9));
-    shared.hand(7, next.whole());
+    shared.hand(7, next);
     hold(
         &repository,
         &shared,
@@ -247,9 +246,9 @@ fn a_new_version_while_changes_are_on_their_way() {
         "one more on the new version",
     );
     repository.forget(&pending.remove(0));
-    let mut next = State::from(shared.current().state.whole());
+    let mut next = State::decode(&shared.current().state.encode()).expect("a deep copy");
     let _ = apply::apply_to(&mut next, account("q", 1));
-    shared.hand(8, next.whole());
+    shared.hand(8, next);
     hold(
         &repository,
         &shared,
@@ -315,12 +314,13 @@ fn the_two_views_read_out_of_step() {
                 repository.forget(&gone);
             }
             2 => {
-                let mut next = State::from(shared.current().state.whole());
+                let mut next =
+                    State::decode(&shared.current().state.encode()).expect("a deep copy");
                 let _ = apply::apply_to(
                     &mut next,
                     account(&format!("agreed{}", roll(4)), step as u8),
                 );
-                shared.hand(step + 2, next.whole());
+                shared.hand(step + 2, next);
             }
             3 | 4 => {
                 let change = granted(step * 4096);

@@ -6,8 +6,6 @@ use std::ops::RangeBounds;
 
 use rpds::{RedBlackTreeMapSync, RedBlackTreeSetSync};
 
-use crate::proto;
-
 /// A kind of thing in the agreed state, held as a [`Table`] of rows by key.
 ///
 /// Blob order, for the agreed state written whole as it is today: every row
@@ -34,9 +32,6 @@ pub trait Kind: Sized + 'static {
         let _ = row;
         true
     }
-
-    /// The kind's list in a bare agreed state, to take it in or give it back.
-    fn list(state: &mut proto::State) -> &mut Vec<Self::Row>;
 }
 
 /// One index a kind declares: the values a row is found under. Derived and
@@ -339,6 +334,7 @@ impl<K: Kind> Table<K> {
     }
 
     /// The rows in blob order, given out whole.
+    #[cfg(test)]
     pub(crate) fn into_rows(self) -> Vec<K::Row> {
         self.ordered().cloned().collect()
     }

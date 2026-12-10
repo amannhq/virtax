@@ -36,11 +36,11 @@ fn readers_against_the_writer(stop_after: u64) {
         rules: 4,
         ..Default::default()
     };
-    let mut model = vec![start.clone()];
+    let mut model = vec![State::from(start.clone()).encode()];
     let mut alone = State::from(start.clone());
     for n in 0..stop_after {
         let _ = apply_to(&mut alone, change(n));
-        model.push(alone.whole());
+        model.push(alone.encode());
     }
     let model = Arc::new(model);
     let last = stop_after as usize;
@@ -57,7 +57,7 @@ fn readers_against_the_writer(stop_after: u64) {
                     let current = shared.current();
                     let at = current.at.0 as usize;
                     assert_eq!(
-                        current.state.whole(),
+                        current.state.encode(),
                         model[at],
                         "the version at {at} is what one thread made"
                     );
@@ -74,13 +74,13 @@ fn readers_against_the_writer(stop_after: u64) {
                     );
                 }
                 for (at, state) in held {
-                    assert_eq!(state.whole(), model[at], "a version held at {at} never changed");
+                    assert_eq!(state.encode(), model[at], "a version held at {at} never changed");
                 }
                 seen
             })
         })
         .collect();
-    let mut state = State::from(model[0].clone());
+    let mut state = State::decode(&model[0]).expect("the start");
     for n in 0..stop_after {
         let _ = apply_to(&mut state, change(n));
         shared.hand(n + 1, state.clone());

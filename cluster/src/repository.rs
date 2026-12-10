@@ -214,7 +214,7 @@ impl Repository {
     /// The agreed state with this node's own changes on top; see
     /// [`Repository::merged`].
     pub fn state(&self) -> crate::proto::State {
-        self.merged().whole()
+        self.merged().rest()
     }
 
     /// The agreed state with this node's own changes on top: what this node
@@ -704,4 +704,3 @@ mod view_tests;
 
 #[cfg(test)]
 mod forget_tests;
-

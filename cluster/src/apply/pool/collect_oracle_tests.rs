@@ -323,7 +323,7 @@ fn settled_before(state: &mut proto::State) {
 fn on_state(state: &mut proto::State, pass: impl FnOnce(&mut State)) {
     let mut held = State::from(std::mem::take(state));
     pass(&mut held);
-    *state = held.into_proto();
+    *state = held.into_rest();
 }
 
 struct Dice(u64);
@@ -556,7 +556,7 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
 fn said_and_did(start: &proto::State) -> (bool, proto::State) {
     let mut state = State::from(start.clone());
     let said = collect(&mut state);
-    let state = state.into_proto();
+    let state = state.into_rest();
     let differs = state != *start;
     assert_eq!(
         said == Collected::Something,

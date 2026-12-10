@@ -69,7 +69,6 @@ fn main() -> std::io::Result<()> {
         stores,
         keys,
         challenges,
-        accounts,
         volumes,
         segments,
         layers,

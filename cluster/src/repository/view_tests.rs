@@ -4,7 +4,7 @@ use super::{Change, Repository, of_the_pool};
 use crate::apply;
 use crate::proto;
 use crate::raft::Shared;
-use crate::state::{Accounts, Kind, State};
+use crate::state::{Accounts, State};
 
 fn account(issuer: &str, credential: u8) -> Change {
     Change {
@@ -40,12 +40,12 @@ fn granted(at: u64) -> Change {
 
 /// What the view must be: `changes` applied in order to a deep copy of the
 /// agreed state, as this node's own.
-fn expected(agreed: &State, changes: &[Change]) -> proto::State {
-    let mut state = State::from(agreed.whole());
+fn expected(agreed: &State, changes: &[Change]) -> State {
+    let mut state = State::decode(&agreed.encode()).expect("a deep copy");
     for change in changes {
         let _ = apply::apply_own(&mut state, change.clone(), "worker-0");
     }
-    state.into_proto()
+    state
 }
 
 #[test]
@@ -64,12 +64,12 @@ fn each_view_is_its_changes_applied_to_the_version_through_appends_forgets_and_n
                 repository.forget(&gone);
             }
             1 => {
-                let mut next = shared.current().state.whole();
-                *Accounts::list(&mut next) = vec![proto::AcmeAccount {
+                let mut next = State::from(shared.current().state.rest());
+                let Ok(_) = next.put::<Accounts>(proto::AcmeAccount {
                     issuer: format!("agreed-{step}"),
                     directory: "d".into(),
                     credentials: vec![1],
-                }];
+                });
                 shared.hand(step + 2, next);
             }
             2..=4 => {
@@ -85,7 +85,7 @@ fn each_view_is_its_changes_applied_to_the_version_through_appends_forgets_and_n
         }
         let agreed = shared.current().state;
         assert_eq!(
-            repository.merged().whole(),
+            *repository.merged(),
             expected(&agreed, &pending),
             "step {step}: the view of every own change"
         );
@@ -95,7 +95,7 @@ fn each_view_is_its_changes_applied_to_the_version_through_appends_forgets_and_n
             .cloned()
             .collect();
         assert_eq!(
-            repository.merged_light().whole(),
+            *repository.merged_light(),
             expected(&agreed, &light),
             "step {step}: the view of all but the pool's"
         );

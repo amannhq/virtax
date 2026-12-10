@@ -65,7 +65,7 @@ pub mod kinds;
 pub mod table;
 pub mod touched;
 
-pub use kinds::{Accounts, Held, Tables};
+pub use kinds::{Accounts, Held, Tables, Unreadable};
 pub use table::{Clash, Cost, Entries, Has, Index, Indexes, Kind, NoIndexes, SameKey, Table};
 pub use touched::{Rows, Touched, Written};
 
@@ -97,11 +97,14 @@ impl Clone for State {
 }
 
 impl State {
-    /// The agreed state taken in whole; refused when a kind held as a table
-    /// lists two rows of one key.
-    pub fn taken(mut agreed: proto::State) -> Result<Self, SameKey> {
+    /// A whole agreed state written out ([`State::encode`]), taken in: the
+    /// kinds held as tables read into their tables by their field numbers,
+    /// the rest by prost. Refused when the bytes do not read or a kind lists
+    /// two rows of one key.
+    pub fn decode(whole: &[u8]) -> Result<Self, Unreadable> {
+        let agreed = <proto::State as prost::Message>::decode(whole)?;
         let mut touched = Touched::default();
-        let tables = Tables::taken(&mut agreed, &mut touched)?;
+        let tables = Tables::read(whole, &mut touched)?;
         Ok(Self {
             agreed,
             tables,
@@ -109,20 +112,20 @@ impl State {
         })
     }
 
-    /// The agreed state, given out whole.
-    pub fn into_proto(self) -> proto::State {
-        let mut agreed = self.agreed;
-        self.tables.given(&mut agreed);
-        agreed
+    /// The agreed state but its kinds held as tables, which its Rust type
+    /// has no field for: never the whole state ([`State::encode`] is).
+    pub fn into_rest(self) -> proto::State {
+        self.agreed
     }
 
-    /// The agreed state, copied out whole.
-    pub fn whole(&self) -> proto::State {
-        self.clone().into_proto()
+    /// [`State::into_rest`], copied.
+    pub fn rest(&self) -> proto::State {
+        self.agreed.clone()
     }
 
-    /// The agreed state written whole, byte for byte as prost writes the
-    /// state [`State::whole`] gives.
+    /// The agreed state written whole: the rest as prost writes it, with each
+    /// kind held as a table at its place by field number, byte for byte as
+    /// prost writes the agreed state with every field.
     pub fn encode(&self) -> Vec<u8> {
         self.tables.encoded(&self.agreed)
     }
@@ -160,22 +163,31 @@ impl State {
         Ok(())
     }
 
-    #[deprecated(note = "take a state in whole with State::taken")]
-    pub fn merge(&mut self, from: impl prost::bytes::Buf) -> Result<(), prost::DecodeError> {
-        let mut whole = self.whole();
-        prost::Message::merge(&mut whole, from)?;
-        *self = Self::from(whole);
-        Ok(())
+    #[deprecated(note = "take a state in whole with State::decode")]
+    pub fn merge(&mut self, mut from: impl prost::bytes::Buf) -> Result<(), prost::DecodeError> {
+        let mut whole = self.encode();
+        whole.extend_from_slice(&from.copy_to_bytes(from.remaining()));
+        self.merged(&whole)
     }
 
-    #[deprecated(note = "take a state in whole with State::taken")]
+    #[deprecated(note = "take a state in whole with State::decode")]
     pub fn merge_length_delimited(
         &mut self,
-        from: impl prost::bytes::Buf,
+        mut from: impl prost::bytes::Buf,
     ) -> Result<(), prost::DecodeError> {
-        let mut whole = self.whole();
-        prost::Message::merge_length_delimited(&mut whole, from)?;
-        *self = Self::from(whole);
+        let length = prost::encoding::decode_varint(&mut from)? as usize;
+        let mut whole = self.encode();
+        whole.extend_from_slice(&from.copy_to_bytes(length.min(from.remaining())));
+        self.merged(&whole)
+    }
+
+    /// Takes `whole` in, as prost's merge would have left the state.
+    fn merged(&mut self, whole: &[u8]) -> Result<(), prost::DecodeError> {
+        *self = match Self::decode(whole) {
+            Ok(state) => state,
+            Err(Unreadable::Bytes(error)) => return Err(error),
+            Err(Unreadable::SameKey(same)) => panic!("a merged state lists {same}"),
+        };
         Ok(())
     }
 
@@ -256,22 +268,30 @@ impl State {
     }
 }
 
+/// An agreed state given without its kinds held as tables (its Rust type
+/// has no field for them): those tables are empty.
 impl From<proto::State> for State {
     fn from(agreed: proto::State) -> Self {
-        Self::taken(agreed)
-            .unwrap_or_else(|same| panic!("an agreed state a node holds lists {same}"))
+        let mut touched = Touched::default();
+        let tables = Tables::none(&mut touched);
+        Self {
+            agreed,
+            tables,
+            touched,
+        }
     }
 }
-
 impl PartialEq for State {
     fn eq(&self, other: &Self) -> bool {
         self.agreed == other.agreed && self.tables == other.tables
     }
 }
 
+/// The same as an agreed state given without its kinds held as tables when
+/// those are empty here too.
 impl PartialEq<proto::State> for State {
     fn eq(&self, other: &proto::State) -> bool {
-        self.whole() == *other
+        self.tables == Tables::default() && self.agreed == *other
     }
 }
 
@@ -284,9 +304,8 @@ impl Deref for State {
 }
 
 /// Writes every part of the agreed state but its segments, which are
-/// written only by the pool's calls (`apply::pool`), and the kinds held as
-/// tables, which are written with [`State::put`] and [`State::delete`]: their
-/// fields are deprecated, so naming them anywhere else does not build.
+/// written only by the pool's calls (`apply::pool`); the kinds held as tables
+/// have no field here at all.
 impl DerefMut for State {
     fn deref_mut(&mut self) -> &mut proto::State {
         &mut self.agreed

@@ -7,7 +7,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for root in roots {
         println!("cargo::rerun-if-changed={root}");
     }
-    let files = protox::compile(
+    let mut files = protox::compile(
         [
             "virtax/cluster/cluster.proto",
             "virtax/cluster/ingress.proto",
@@ -23,19 +23,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     methods(&files)?;
     state_fields(&files)?;
+    held_out(&mut files);
     tonic_prost_build::configure()
         .field_attribute(
             "virtax.cluster.State.segments",
             "#[deprecated(note = \"the pool's places are read through virtax_cluster::state::State::segments and written only by apply::pool\")]",
         )
-        .field_attribute(
-            "virtax.cluster.State.accounts",
-            "#[deprecated(note = \"a kind held as a table: read and written through virtax_cluster::state::State's table, put and delete\")]",
-        )
         .generate_default_stubs(true)
         .extern_path(".virtax.machine", "::virtax_machine::proto")
         .compile_fds(files)?;
     Ok(())
+}
+
+/// The agreed state's fields that are kinds held as tables in
+/// `virtax_cluster::state`: they keep their numbers on the wire (the state's
+/// one encoder and decoder write and read them there), but the Rust type of
+/// the agreed state has no field for them, so nothing outside the tables can
+/// read or write them in any build. A kind's pull request adds its field.
+const HELD: &[&str] = &["accounts"];
+
+fn held_out(files: &mut protox::prost_reflect::prost_types::FileDescriptorSet) {
+    for file in files
+        .file
+        .iter_mut()
+        .filter(|file| file.package() == "virtax.cluster")
+    {
+        for message in file
+            .message_type
+            .iter_mut()
+            .filter(|message| message.name() == "State")
+        {
+            message.field.retain(|field| !HELD.contains(&field.name()));
+        }
+    }
 }
 
 /// The agreed state's fields as the descriptor declares them: name and field

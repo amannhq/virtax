@@ -377,15 +377,24 @@ fn inherited(
 
 type Applied = Result<Answer, Refusal>;
 
-/// Applies `change` to an agreed state given whole: made into a [`State`]
-/// for the change and given back after it, for what holds a bare agreed
-/// state (tests, tools). A node applies to the [`State`] it keeps, with
-/// [`apply_to`].
+/// Applies `change` to the rest of a state, the part outside every table,
+/// for tests and tools that hold only that. A node applies to the [`State`]
+/// it keeps, with [`apply_to`].
+///
+/// # Panics
+///
+/// When the change writes a table: the rest has nowhere to keep it, so the
+/// caller has to hold a [`State`].
 pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
     let mut held = State::from(std::mem::take(state));
-    let outcome = apply_to(&mut held, change);
-    *state = held.into_proto();
-    outcome
+    let _ = held.take_touched();
+    let noted = apply_noting(&mut held, change);
+    assert!(
+        noted.touched.is_empty(),
+        "the change writes a table, which the rest of a state cannot keep: hold a State and apply with apply_to"
+    );
+    *state = held.into_rest();
+    noted.outcome
 }
 
 pub fn apply_to(state: &mut State, change: proto::Change) -> Outcome {

@@ -1760,6 +1760,15 @@ mod tests {
         )
     }
 
+    fn run_held(state: &mut crate::state::State, change: Change) -> Outcome {
+        super::super::apply_to(
+            state,
+            proto::Change {
+                change: Some(change),
+            },
+        )
+    }
+
     fn done<M: prost::Message + Default>(outcome: Outcome) -> M {
         match outcome {
             Outcome::Done(answer) => answer.decode().unwrap(),
@@ -2349,23 +2358,23 @@ mod tests {
         ));
         assert!(state.zones[0].records.is_empty());
         assert!(state.challenges.is_empty());
-        done::<proto::Noted>(run(
-            &mut state,
+        let mut held = crate::state::State::from(state.clone());
+        done::<proto::Noted>(run_held(
+            &mut held,
             Change::AcmeAccount(proto::AcmeAccount {
                 issuer: String::from("le"),
                 directory: String::from("https://acme.example/dir"),
                 credentials: vec![1, 2, 3],
             }),
         ));
-        done::<proto::Noted>(run(
-            &mut state,
+        done::<proto::Noted>(run_held(
+            &mut held,
             Change::AcmeAccount(proto::AcmeAccount {
                 issuer: String::from("le"),
                 directory: String::from("https://other.example/dir"),
                 credentials: vec![4],
             }),
         ));
-        let held = crate::state::State::from(state.clone());
         let accounts = held.table::<crate::state::Accounts>();
         assert_eq!(accounts.len(), 1);
         assert_eq!(
@@ -2378,10 +2387,10 @@ mod tests {
 
     #[test]
     fn an_account_made_again_for_its_issuer_goes_last() {
-        let mut state = proto::State::default();
+        let mut held = crate::state::State::default();
         for (issuer, credential) in [("a", 1u8), ("b", 2), ("a", 3)] {
-            done::<proto::Noted>(run(
-                &mut state,
+            done::<proto::Noted>(run_held(
+                &mut held,
                 Change::AcmeAccount(proto::AcmeAccount {
                     issuer: String::from(issuer),
                     directory: String::from("https://x.example/dir"),
@@ -2389,7 +2398,6 @@ mod tests {
                 }),
             ));
         }
-        let held = crate::state::State::from(state);
         let order: Vec<(String, Vec<u8>)> = held
             .table::<crate::state::Accounts>()
             .in_order()

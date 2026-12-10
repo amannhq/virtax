@@ -71,7 +71,7 @@ fn kind(change: &proto::Change) -> String {
 struct Run {
     marks: Vec<u8>,
     done: std::collections::BTreeMap<String, (usize, usize)>,
-    last: proto::State,
+    last: adapter::Whole,
 }
 
 fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change]) -> Run {

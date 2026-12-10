@@ -15,6 +15,66 @@ fn account(issuer: &str, directory: &str, credential: u8) -> proto::AcmeAccount 
     }
 }
 
+/// A whole agreed state written out: `rest` with `accounts` at their field.
+fn written(rest: proto::State, accounts: Vec<proto::AcmeAccount>) -> Vec<u8> {
+    let mut state = State::from(rest);
+    for account in accounts {
+        let Ok(_) = state.put::<Accounts>(account);
+    }
+    state.encode()
+}
+
+/// The same with the accounts' records written as they are, two of one
+/// issuer as well: only bytes can hold what no table does.
+fn listed(rest: proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
+    let mut whole = State::from(rest).encode();
+    for account in accounts {
+        prost::encoding::message::encode(24, account, &mut whole);
+    }
+    whole
+}
+
+/// What prost writes for the agreed state with every field (the Rust type
+/// has no field for the accounts any more): written through the protocol's
+/// own descriptors, field by field.
+fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
+    use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value};
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = protox::compile(
+        ["virtax/cluster/cluster.proto"],
+        [here.join("proto"), here.join("../machine/proto")],
+    )
+    .expect("the protocol compiles");
+    let pool = DescriptorPool::from_file_descriptor_set(files).expect("its descriptors");
+    let state = pool
+        .get_message_by_name("virtax.cluster.State")
+        .expect("the state");
+    let account = pool
+        .get_message_by_name("virtax.cluster.AcmeAccount")
+        .expect("an account");
+    let mut whole =
+        DynamicMessage::decode(state.clone(), rest.encode_to_vec().as_slice()).expect("read");
+    let field = state
+        .get_field_by_name("accounts")
+        .expect("the accounts field");
+    whole.set_field(
+        &field,
+        Value::List(
+            accounts
+                .iter()
+                .map(|row| {
+                    Value::Message(
+                        DynamicMessage::decode(account.clone(), row.encode_to_vec().as_slice())
+                            .expect("read"),
+                    )
+                })
+                .collect(),
+        ),
+    );
+    let _ = whole.descriptor();
+    whole.encode_to_vec()
+}
+
 fn issuers<K: Kind<Row = proto::AcmeAccount>>(table: &Table<K>) -> Vec<String> {
     table.in_order().map(|row| row.issuer.clone()).collect()
 }
@@ -31,11 +91,6 @@ impl Kind for ByDirectoryKind {
 
     fn key(row: &proto::AcmeAccount) -> String {
         row.issuer.clone()
-    }
-
-    #[allow(deprecated, reason = "a kind for the tests of the indexes")]
-    fn list(state: &mut proto::State) -> &mut Vec<proto::AcmeAccount> {
-        &mut state.accounts
     }
 }
 
@@ -55,11 +110,6 @@ impl Kind for UniqueKind {
 
     fn key(row: &proto::AcmeAccount) -> String {
         row.issuer.clone()
-    }
-
-    #[allow(deprecated, reason = "a kind for the tests of a unique index")]
-    fn list(state: &mut proto::State) -> &mut Vec<proto::AcmeAccount> {
-        &mut state.accounts
     }
 }
 
@@ -123,10 +173,12 @@ fn a_list_with_two_rows_of_one_key_is_refused_whole() {
     let refused = Table::<Accounts>::of(vec![account("a", "x", 1), account("a", "y", 2)]);
     let same = refused.expect_err("refused");
     assert_eq!(same.field, "accounts");
-    let mut agreed = proto::State::default();
-    *Accounts::list(&mut agreed) = vec![account("a", "x", 1), account("a", "y", 2)];
     assert!(
-        State::taken(agreed).is_err(),
+        State::decode(&listed(
+            proto::State::default(),
+            &[account("a", "x", 1), account("a", "y", 2)]
+        ))
+        .is_err(),
         "a state that lists them is refused, not halved"
     );
 }
@@ -239,9 +291,11 @@ fn a_version_held_is_never_changed_by_later_writes() {
 
 #[test]
 fn touched_says_whole_after_a_take_and_each_row_before_and_after_its_writes() {
-    let mut agreed = proto::State::default();
-    *Accounts::list(&mut agreed) = vec![account("a", "x", 1)];
-    let mut state = State::taken(agreed).expect("taken");
+    let mut state = State::decode(&written(
+        proto::State::default(),
+        vec![account("a", "x", 1)],
+    ))
+    .expect("taken");
     assert_eq!(state.take_touched().of::<Accounts>(), Some(&Rows::Whole));
     assert!(state.take_touched().is_empty(), "taken once");
     let Ok(_) = state.put::<Accounts>(account("a", "x", 2));
@@ -287,55 +341,71 @@ fn the_cost_counts_reads_writes_and_walks() {
     assert_eq!(table.cost().read, 1, "a page of a scan reads what it gives");
 }
 
-/// An agreed state with something in the fields prost writes around the
-/// accounts (it writes fields by number, not as the descriptor lists them:
-/// own_names, 25, is declared before stores, 12).
-fn agreed_with(accounts: Vec<proto::AcmeAccount>) -> proto::State {
-    let mut agreed = proto::State {
+/// The agreed state's other fields around the accounts (24): prost writes
+/// fields by number, not as the descriptor lists them (own_names, 25, is
+/// declared before stores, 12). One map entry only, as the reference writes
+/// a map's entries in an order of its own.
+fn around() -> proto::State {
+    let mut rest = proto::State {
         rules: 4,
         ..Default::default()
     };
-    agreed.members.push(proto::Member::default());
-    agreed.challenges.push(proto::Http01::default());
-    agreed.volumes.push(proto::Volume::default());
-    agreed.own_names.push(proto::OwnName::default());
-    agreed.stores.push(proto::KeptStore::default());
-    agreed.control_builds.insert("ctl-0".into(), "b".into());
-    agreed.control_builds.insert("ctl-1".into(), "c".into());
-    *Accounts::list(&mut agreed) = accounts;
-    agreed
+    rest.members.push(proto::Member::default());
+    rest.challenges.push(proto::Http01::default());
+    rest.volumes.push(proto::Volume::default());
+    rest.own_names.push(proto::OwnName::default());
+    rest.stores.push(proto::KeptStore::default());
+    rest.control_builds.insert("ctl-0".into(), "b".into());
+    rest
+}
+
+/// Fields below the accounts' number alone: nothing follows them.
+fn below() -> proto::State {
+    let mut rest = proto::State::default();
+    rest.members.push(proto::Member::default());
+    rest.challenges.push(proto::Http01::default());
+    rest
 }
 
 #[test]
 fn the_state_is_written_byte_for_byte_as_prost_writes_it_whole() {
-    for count in [0, 1, 3, 50] {
-        let accounts: Vec<_> = (0..count)
-            .map(|n| account(&format!("i{n}"), "https://x.example/d", n as u8))
-            .collect();
-        let agreed = agreed_with(accounts);
-        let state = State::taken(agreed.clone()).expect("taken");
-        let whole = state.whole();
-        assert_eq!(whole, agreed, "{count}: given out whole as taken in");
-        assert_eq!(
-            state.encode(),
-            whole.encode_to_vec(),
-            "{count}: byte for byte"
-        );
-        assert_eq!(
-            state.encode_to_vec(),
-            state.encode(),
-            "{count}: under prost's name"
-        );
-        assert_eq!(
-            state.encoded_len(),
-            state.encode().len(),
-            "{count}: its length"
-        );
-        assert_eq!(
-            proto::State::decode(state.encode().as_slice()).expect("decodes"),
-            agreed,
-            "{count}: decodes to the state"
-        );
+    for (shape, rest) in [
+        ("around", around()),
+        ("below", below()),
+        ("empty", proto::State::default()),
+    ] {
+        for count in [0, 1, 3, 50] {
+            let accounts: Vec<_> = (0..count)
+                .map(|n| account(&format!("i{n}"), "https://x.example/d", n as u8))
+                .collect();
+            let reference = prost_whole(&rest, &accounts);
+            let state = State::decode(&reference).expect("taken in");
+            assert_eq!(state.encode(), reference, "{shape}, {count}: byte for byte");
+            assert_eq!(
+                state.encode_to_vec(),
+                reference,
+                "{shape}, {count}: under prost's name"
+            );
+            assert_eq!(
+                state.encoded_len(),
+                reference.len(),
+                "{shape}, {count}: its length"
+            );
+            assert_eq!(state.rest(), rest, "{shape}, {count}: the rest");
+            assert_eq!(
+                issuers(state.table::<Accounts>()),
+                accounts
+                    .iter()
+                    .map(|row| row.issuer.clone())
+                    .collect::<Vec<_>>(),
+                "{shape}, {count}: the accounts, in order"
+            );
+            let written = State::decode(&written(rest.clone(), accounts.clone())).expect("read");
+            assert!(
+                written == state,
+                "{shape}, {count}: put and read give one state"
+            );
+        }
     }
 }
 
@@ -407,9 +477,11 @@ fn a_change_s_touched_holds_its_own_writes_and_the_state_keeps_none_between_chan
             1,
         ))),
     };
-    let mut agreed = proto::State::default();
-    *Accounts::list(&mut agreed) = vec![account("a", "x", 1)];
-    let mut state = State::taken(agreed).expect("taken");
+    let mut state = State::decode(&written(
+        proto::State::default(),
+        vec![account("a", "x", 1)],
+    ))
+    .expect("taken");
     let first = crate::apply::apply_noting(&mut state, made("b"));
     assert_eq!(
         first.touched.of::<Accounts>(),
@@ -435,40 +507,31 @@ fn a_change_s_touched_holds_its_own_writes_and_the_state_keeps_none_between_chan
     reason = "proves the shadowing methods write and read the state whole"
 )]
 fn prost_s_other_ways_reach_the_whole_state_not_the_bare_one() {
-    let agreed = agreed_with(vec![account("a", "x", 1), account("b", "x", 2)]);
-    let state = State::taken(agreed.clone()).expect("taken");
+    let accounts = vec![account("a", "x", 1), account("b", "x", 2)];
+    let whole = prost_whole(&around(), &accounts);
+    let state = State::decode(&whole).expect("taken in");
     let mut raw = Vec::new();
     state.encode_raw(&mut raw);
-    assert_eq!(
-        raw,
-        agreed.encode_to_vec(),
-        "encode_raw writes the tables too"
-    );
-    assert_eq!(
-        state.encode_length_delimited_to_vec(),
-        agreed.encode_length_delimited_to_vec()
-    );
+    assert_eq!(raw, whole, "encode_raw writes the tables too");
+    let mut delimited_whole = Vec::new();
+    prost::encoding::encode_varint(whole.len() as u64, &mut delimited_whole);
+    delimited_whole.extend_from_slice(&whole);
+    assert_eq!(state.encode_length_delimited_to_vec(), delimited_whole);
     let mut delimited = Vec::new();
     state
         .encode_length_delimited(&mut delimited)
         .expect("written");
-    assert_eq!(delimited, agreed.encode_length_delimited_to_vec());
+    assert_eq!(delimited, delimited_whole);
     let mut merged = State::default();
-    merged
-        .merge(agreed.encode_to_vec().as_slice())
-        .expect("merged");
-    assert_eq!(merged.whole(), agreed, "merge takes the tables in");
+    merged.merge(whole.as_slice()).expect("merged");
+    assert!(merged == state, "merge takes the tables in");
     let mut again = State::default();
     again
-        .merge_length_delimited(agreed.encode_length_delimited_to_vec().as_slice())
+        .merge_length_delimited(delimited_whole.as_slice())
         .expect("merged");
-    assert_eq!(again.whole(), agreed);
+    assert!(again == state);
     merged.clear();
-    assert_eq!(
-        merged.whole(),
-        proto::State::default(),
-        "clear empties the tables too"
-    );
+    assert!(merged == State::default(), "clear empties the tables too");
 }
 
 #[test]
@@ -557,11 +620,13 @@ fn a_page_after_a_cursor_skips_and_repeats_nothing_that_did_not_change() {
 
 #[test]
 fn the_cost_of_a_call_says_what_it_read_and_whether_it_walked() {
-    let mut agreed = proto::State::default();
-    *Accounts::list(&mut agreed) = (0..50u8)
-        .map(|n| account(&format!("i{n}"), "x", n))
-        .collect();
-    let state = State::taken(agreed).expect("taken");
+    let state = State::decode(&written(
+        proto::State::default(),
+        (0..50u8)
+            .map(|n| account(&format!("i{n}"), "x", n))
+            .collect(),
+    ))
+    .expect("taken");
     let copy = state.clone();
     let looked = state.cost_of(|| {
         let _ = copy.table::<Accounts>().get(&"i7".into());
@@ -632,11 +697,6 @@ mod allocations {
 
                 fn key(row: &proto::AcmeAccount) -> String {
                     row.issuer.clone()
-                }
-
-                #[allow(deprecated, reason = "a kind for the count of allocations")]
-                fn list(state: &mut proto::State) -> &mut Vec<proto::AcmeAccount> {
-                    &mut state.accounts
                 }
             }
         };

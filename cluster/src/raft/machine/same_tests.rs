@@ -49,24 +49,32 @@ fn entry(index: u64, change: &proto::Change) -> EntryOf<Types> {
     )
 }
 
-fn digest(shape: &canonical::Shape, state: &proto::State) -> [u8; 32] {
-    Sha256::digest(canonical::canonical(shape, state)).into()
+/// The state written out the one way, from what its keep writes.
+fn digest(shape: &canonical::Shape, state: &crate::state::State) -> [u8; 32] {
+    Sha256::digest(canonical::canonical_message(
+        shape,
+        "virtax.cluster.State",
+        &state.encode(),
+    ))
+    .into()
 }
 
 /// The state after each change, built afresh: the agreed state of the change
-/// before, made into a node's state and given the change.
+/// before, read anew from what it writes, and given the change.
 fn oracle(
     shape: &canonical::Shape,
     seed: u64,
     rules: u32,
     changes: &[proto::Change],
-) -> Vec<([u8; 32], proto::State, [u8; 32])> {
-    let mut state = generator::start(rules, seed);
+) -> Vec<([u8; 32], crate::state::State, [u8; 32])> {
+    let mut before = crate::state::State::from(generator::start(rules, seed)).encode();
     changes
         .iter()
         .map(|change| {
-            let outcome = apply::apply(&mut state, change.clone());
-            (digest(shape, &state), state.clone(), told(shape, &outcome))
+            let mut state = crate::state::State::decode(&before).expect("afresh");
+            let outcome = apply::apply_to(&mut state, change.clone());
+            before = state.encode();
+            (digest(shape, &state), state, told(shape, &outcome))
         })
         .collect()
 }
@@ -97,12 +105,12 @@ fn told(shape: &canonical::Shape, outcome: &apply::Outcome) -> [u8; 32] {
 }
 
 /// The view `state` gives with `own` laid over it, built afresh.
-fn view_afresh(state: &proto::State, own: &[proto::Change]) -> proto::State {
-    let mut view = crate::state::State::from(state.clone());
+fn view_afresh(state: &crate::state::State, own: &[proto::Change]) -> crate::state::State {
+    let mut view = crate::state::State::decode(&state.encode()).expect("afresh");
     for change in own {
         let _ = apply::apply_own(&mut view, change.clone(), OWN);
     }
-    view.into_proto()
+    view
 }
 
 async fn open(directory: &std::path::Path) -> (Log, Machine) {
@@ -122,9 +130,7 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
     let mut held = crate::state::State::from(generator::start(rules, seed));
     for (at, change) in changes.iter().enumerate() {
         let outcome = apply::apply_to(&mut held, change.clone());
-        if digest(shape, &held.clone().into_proto()) != afresh[at].0
-            || told(shape, &outcome) != afresh[at].2
-        {
+        if digest(shape, &held) != afresh[at].0 || told(shape, &outcome) != afresh[at].2 {
             differ.push(format!(
                 "seed {seed}, rules {rules}: one state kept across the log differs at change {at}"
             ));
@@ -151,7 +157,7 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
         let last = (next + 1 + roll(8) as usize).min(changes.len());
         let batch = &changes[next..last];
         let agreed_before = match next {
-            0 => generator::start(rules, seed),
+            0 => crate::state::State::from(generator::start(rules, seed)),
             _ => afresh[next - 1].1.clone(),
         };
         let repository = crate::repository::Repository::new(Some(machine.shared()), OWN);
@@ -159,9 +165,7 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
             repository.register(change.clone());
         }
         let view = repository.merged();
-        if digest(shape, &view.as_ref().clone().into_proto())
-            != digest(shape, &view_afresh(&agreed_before, batch))
-        {
+        if digest(shape, &view) != digest(shape, &view_afresh(&agreed_before, batch)) {
             differ.push(format!(
                 "seed {seed}, rules {rules}: the view with its own changes laid over differs before change {next}"
             ));
@@ -188,7 +192,7 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
             .expect("applied");
         next = last;
         let current = machine.shared().current();
-        if digest(shape, &current.state.as_ref().clone().into_proto()) != afresh[next - 1].0 {
+        if digest(shape, &current.state) != afresh[next - 1].0 {
             differ.push(format!(
                 "seed {seed}, rules {rules}: what readers are handed differs after change {}",
                 next - 1
@@ -204,9 +208,7 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
                 drop(log);
                 (log, machine) = open(directory.path()).await;
                 let opened = machine.shared().current();
-                if opened.at.0 != next as u64
-                    || digest(shape, &opened.state.as_ref().clone().into_proto())
-                        != afresh[next - 1].0
+                if opened.at.0 != next as u64 || digest(shape, &opened.state) != afresh[next - 1].0
                 {
                     differ.push(format!(
                         "seed {seed}, rules {rules}: the node opened again at change {} differs",

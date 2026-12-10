@@ -8,8 +8,6 @@
 //!
 //! cargo run --release -p virtax-cluster --example replay -- COPY_OF_KEEP OUT
 
-use prost::Message;
-
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);

@@ -6,20 +6,27 @@ use openraft::vote::RaftLeaderId;
 
 use super::*;
 use crate::proto;
-use crate::state::{Accounts, Kind};
 
-fn twice() -> proto::State {
-    let mut state = proto::State {
+/// A whole agreed state written out with two accounts of one issuer: only
+/// bytes can say that, as no table holds it.
+fn twice() -> Vec<u8> {
+    let mut whole = State::from(proto::State {
         rules: 4,
         ..Default::default()
-    };
-    let account = |credential: u8| proto::AcmeAccount {
-        issuer: String::from("le"),
-        directory: String::from("https://x.example/d"),
-        credentials: vec![credential],
-    };
-    *Accounts::list(&mut state) = vec![account(1), account(2)];
-    state
+    })
+    .encode();
+    for credential in [1u8, 2] {
+        prost::encoding::message::encode(
+            24,
+            &proto::AcmeAccount {
+                issuer: String::from("le"),
+                directory: String::from("https://x.example/d"),
+                credentials: vec![credential],
+            },
+            &mut whole,
+        );
+    }
+    whole
 }
 
 #[tokio::test]
@@ -38,7 +45,7 @@ async fn a_snapshot_listing_two_rows_of_one_key_is_set_aside_and_holds_the_node_
         last_membership: StoredMembershipOf::<Types>::default(),
     };
     machine
-        .install_snapshot(&meta, twice().encode_to_vec())
+        .install_snapshot(&meta, twice())
         .await
         .expect("taken, set aside, not failed");
     let held = machine.shared().held().expect("the node is held");
@@ -65,7 +72,7 @@ async fn a_kept_state_listing_two_rows_of_one_key_is_not_opened_and_says_why() {
              ON CONFLICT (one) DO UPDATE SET state = ?2",
             rusqlite::params![
                 serde_json::to_string(&StoredMembershipOf::<Types>::default()).expect("written"),
-                twice().encode_to_vec()
+                twice()
             ],
         )
         .expect("written");

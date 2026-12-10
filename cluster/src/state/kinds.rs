@@ -2,7 +2,7 @@
 //! encoder that writes them back at their place in the agreed state.
 
 use prost::Message;
-use prost::encoding::{WireType, decode_key, decode_varint, encoded_len_varint, key_len};
+use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 #[cfg(any(test, feature = "counted"))]
 use super::table::Cost;
@@ -34,14 +34,6 @@ impl Kind for Accounts {
 
     fn key(row: &proto::AcmeAccount) -> String {
         row.issuer.clone()
-    }
-
-    #[allow(
-        deprecated,
-        reason = "the kind's own list, taken in and given back whole"
-    )]
-    fn list(state: &mut proto::State) -> &mut Vec<proto::AcmeAccount> {
-        &mut state.accounts
     }
 }
 
@@ -83,18 +75,48 @@ fn length<K: Kind>(table: &Table<K>) -> usize {
         .sum()
 }
 
+/// Why a whole agreed state written out cannot be taken in.
+#[derive(Debug, thiserror::Error)]
+pub enum Unreadable {
+    #[error("the state cannot be read: {0}")]
+    Bytes(#[from] prost::DecodeError),
+    #[error("the state lists {0}")]
+    SameKey(#[from] SameKey),
+}
+
+/// The rows of `K` in a whole agreed state written out, in the order it
+/// lists them: each a record of the kind's field number.
+fn read<K: Kind>(whole: &[u8]) -> Result<Vec<K::Row>, prost::DecodeError> {
+    let number = number(K::FIELD);
+    let mut rows = Vec::new();
+    let mut left = whole;
+    while !left.is_empty() {
+        let (field, wire) = decode_key(&mut left)?;
+        match (field == number, wire) {
+            (true, WireType::LengthDelimited) => {
+                rows.push(K::Row::decode_length_delimited(&mut left)?);
+            }
+            _ => skip(field, wire, &mut left)?,
+        }
+    }
+    Ok(rows)
+}
+
 impl Tables {
-    /// Takes every kind held as a table out of `state`, in list order.
-    pub(super) fn taken(state: &mut proto::State, touched: &mut Touched) -> Result<Self, SameKey> {
+    /// Every kind held as a table, read from a whole agreed state written
+    /// out, in the order it lists them.
+    pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
         touched.whole::<Accounts>();
         Ok(Self {
-            accounts: Table::of(std::mem::take(Accounts::list(state)))?,
+            accounts: Table::of(read::<Accounts>(whole)?)?,
         })
     }
 
-    /// Gives every kind back to `state`, in blob order.
-    pub(super) fn given(self, state: &mut proto::State) {
-        *Accounts::list(state) = self.accounts.into_rows();
+    /// Every kind taken in whole with none of its rows: the tables of an
+    /// agreed state given without them.
+    pub(super) fn none(touched: &mut Touched) -> Self {
+        touched.whole::<Accounts>();
+        Self::default()
     }
 
     /// The fields held as tables, each with its rows as the agreed state
@@ -138,7 +160,7 @@ impl Tables {
         while !left.is_empty() {
             let start = rest.len() - left.len();
             let (number, wire) = decode_key(&mut left).expect("prost wrote the agreed state");
-            skip(wire, &mut left);
+            skip(number, wire, &mut left).expect("prost wrote the agreed state");
             let end = rest.len() - left.len();
             while let Some((_, bytes)) = fields.next_if(|(held, _)| *held < number) {
                 whole.extend_from_slice(&bytes);
@@ -152,17 +174,11 @@ impl Tables {
     }
 }
 
-fn skip(wire: WireType, left: &mut &[u8]) {
-    match wire {
-        WireType::Varint => {
-            decode_varint(left).expect("prost wrote the agreed state");
-        }
-        WireType::SixtyFourBit => *left = &left[8..],
-        WireType::ThirtyTwoBit => *left = &left[4..],
-        WireType::LengthDelimited => {
-            let length = decode_varint(left).expect("prost wrote the agreed state") as usize;
-            *left = &left[length..];
-        }
-        WireType::StartGroup | WireType::EndGroup => unreachable!("the agreed state has no groups"),
-    }
+fn skip(number: u32, wire: WireType, left: &mut &[u8]) -> Result<(), prost::DecodeError> {
+    prost::encoding::skip_field(
+        wire,
+        number,
+        left,
+        prost::encoding::DecodeContext::default(),
+    )
 }

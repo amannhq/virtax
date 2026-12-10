@@ -437,7 +437,7 @@ fn marked_unready(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>,
         }
         outcomes.push(outcome);
     }
-    (state.into_proto(), outcomes, marked)
+    (state.into_rest(), outcomes, marked)
 }
 
 #[test]

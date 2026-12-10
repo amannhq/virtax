@@ -461,10 +461,7 @@ async fn a_replay_refuses_a_log_purged_past_the_kept_state_and_replays_a_whole_o
         "it starts from the replay base, not the kept state"
     );
     assert_eq!(at, 6);
-    assert_eq!(
-        names(&crate::state::State::from(state.clone())),
-        ["w1", "w2", "w3", "w4", "w5", "w6"]
-    );
+    assert_eq!(names(&state), ["w1", "w2", "w3", "w4", "w5", "w6"]);
     {
         let mut log = Log::open(&keep.join("log")).expect("the log opens");
         written(&mut log, (7..=12).map(joined).collect()).await;
@@ -531,8 +528,5 @@ async fn a_replay_of_a_copy_with_a_snapshot_set_aside_says_it_starts_from_that_s
         "where open started, not the replay base at 1"
     );
     assert_eq!(at, 12);
-    assert_eq!(
-        names(&crate::state::State::from(state.clone())),
-        ["w9", "w11", "w12"]
-    );
+    assert_eq!(names(&state), ["w9", "w11", "w12"]);
 }

@@ -47,7 +47,7 @@ fn collect_at_f18a98c6(state: &mut proto::State) {
     {
         let mut held = State::from(std::mem::take(state));
         crate::apply::images::settle(&mut held);
-        *state = held.into_proto();
+        *state = held.into_rest();
     }
     crate::apply::images::forget_unmade(state);
     let referenced = Referenced::of(Referrers {
@@ -162,7 +162,7 @@ struct Seen {
 fn step(state: &mut proto::State, change: Change, seen: &mut Seen, case: &str) {
     let mut held = State::from(std::mem::take(state));
     let applied = applied(&mut held, change);
-    *state = held.into_proto();
+    *state = held.into_rest();
     if applied.is_err() {
         return;
     }
@@ -173,13 +173,13 @@ fn step(state: &mut proto::State, change: Change, seen: &mut Seen, case: &str) {
     for (_, pass) in passes {
         pass(&mut held);
     }
-    *state = held.into_proto();
+    *state = held.into_rest();
     let mut before = state.clone();
     collect_at_f18a98c6(&mut before);
     let start = std::mem::take(state);
     let mut now = State::from(start.clone());
     collect(&mut now);
-    let now = now.into_proto();
+    let now = now.into_rest();
     assert!(
         now == before,
         "{case}: the collection leaves the state as before"

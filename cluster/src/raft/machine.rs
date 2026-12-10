@@ -256,10 +256,10 @@ fn purge_bound(kept: Option<&LogIdOf<Types>>, base: Option<u64>) -> u64 {
 /// Whether a build that applies `applies` can work on a state at `rules`.
 /// Why a node cannot take in `state` whole, if it cannot: a kind held as a
 /// table lists two rows of one key.
-fn unreadable(state: proto::State) -> Option<String> {
-    State::taken(state)
+fn unreadable(snapshot: &[u8]) -> Option<String> {
+    State::decode(snapshot)
         .err()
-        .map(|same| format!("the snapshot lists {same}"))
+        .map(|unread| format!("the snapshot: {unread}"))
 }
 
 fn can_follow(applies: crate::proto::Applies, rules: u32) -> Result<(), String> {
@@ -398,12 +398,11 @@ impl Machine {
             Some((applied, membership, state)) => Kept {
                 applied: serde_json::from_str(&applied).map_err(io)?,
                 membership: serde_json::from_str(&membership).map_err(io)?,
-                state: State::taken(proto::State::decode(state.as_slice()).map_err(io)?)
-                    .map_err(|same| {
-                        io::Error::other(format!(
-                            "the kept state cannot be read: it lists {same}; it is not opened, and a person must look at it"
-                        ))
-                    })?,
+                state: State::decode(&state).map_err(|unread| {
+                    io::Error::other(format!(
+                        "the kept state cannot be read: {unread}; it is not opened, and a person must look at it"
+                    ))
+                })?,
             },
             None => Kept {
                 applied: None,
@@ -421,7 +420,7 @@ impl Machine {
         let mut installed_aside = false;
         if let Some((meta, snapshot)) = aside {
             let meta: SnapshotMetaOf<Types> = serde_json::from_str(&meta).map_err(io)?;
-            let state = State::taken(proto::State::decode(snapshot.as_slice()).map_err(io)?);
+            let state = State::decode(&snapshot);
             if let Ok(state) = state
                 && can_follow(applies, crate::rules_of(&state)).is_ok()
             {
@@ -462,15 +461,10 @@ impl Machine {
         let told = crate::told::Told::default();
         let mut replayed = 0;
         let mut held = match &set_aside {
-            Some((_, snapshot)) => {
-                proto::State::decode(snapshot.as_slice())
-                    .ok()
-                    .and_then(|state| {
-                        can_follow(applies, crate::rules_of(&state))
-                            .err()
-                            .or_else(|| unreadable(state))
-                    })
-            }
+            Some((_, snapshot)) => proto::State::decode(snapshot.as_slice())
+                .ok()
+                .and_then(|state| can_follow(applies, crate::rules_of(&state)).err())
+                .or_else(|| unreadable(snapshot)),
             None => None,
         }
         .or_else(|| can_follow(applies, crate::rules_of(&kept.state)).err());
@@ -931,11 +925,12 @@ impl RaftStateMachine<Types> for Machine {
         meta: &SnapshotMetaOf<Types>,
         snapshot: Vec<u8>,
     ) -> Result<(), io::Error> {
-        let decoded = proto::State::decode(snapshot.as_slice()).map_err(io)?;
-        let followed = can_follow(self.applies, crate::rules_of(&decoded));
-        let state = match followed.and_then(|()| {
-            State::taken(decoded).map_err(|same| format!("the snapshot lists {same}"))
-        }) {
+        let state = match State::decode(&snapshot) {
+            Err(crate::state::Unreadable::Bytes(error)) => return Err(io(error)),
+            Err(unread) => Err(format!("the snapshot: {unread}")),
+            Ok(state) => can_follow(self.applies, crate::rules_of(&state)).map(|()| state),
+        };
+        let state = match state {
             Ok(state) => state,
             Err(why) => {
                 tracing::error!(at = ?meta.last_log_id, "this node is held up: the snapshot it was sent is set aside for a build that can follow it: {why}");
