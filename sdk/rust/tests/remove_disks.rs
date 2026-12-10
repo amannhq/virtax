@@ -74,3 +74,24 @@ async fn with_its_boot_disk_or_all_its_disks_they_go_after_it() {
     assert_eq!(removed_disks(&fake), ["dsk_boot", "dsk_data"]);
     assert!(removed.left.is_empty());
 }
+
+#[tokio::test]
+async fn with_disks_asked_for_an_answer_that_names_no_disk_removes_none() {
+    let (fake, client) = Fake::start().await;
+    let mut old = placed("mch_1", model::Phase::Stopped);
+    old.shape = None;
+    fake.state.put(old);
+    fake.forget_calls();
+    let failed = client
+        .machine("mch_1")
+        .remove()
+        .disks(RemoveDisks::All)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        failed,
+        virtax::Error::Unavailable(virtax::Unavailable::DisksNotSaid { ref machine })
+            if machine.as_str() == "mch_1"
+    ));
+    assert_eq!(fake.methods(), ["Machine.Remove"]);
+}

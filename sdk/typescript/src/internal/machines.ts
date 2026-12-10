@@ -414,6 +414,9 @@ export class Machines$ implements Machines {
     const removed = outward("machine", answer["removed"]);
     const left: DiskId[] = (answer["left"] ?? []).map((disk: string) => outward("disk", disk));
     if (options === undefined) return { removed, left };
+    if (left.length === 0) {
+      throw new VirtaxError({ class: "unavailable", code: "disks-not-said", machine: removed, message: "the control node did not say which disks the machine had, so none of them was removed" });
+    }
     const going = options.disks === "all" ? left : left.slice(0, 1);
     const disks: DiskId[] = [];
     for (const disk of going) {

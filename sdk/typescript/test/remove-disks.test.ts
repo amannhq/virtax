@@ -43,3 +43,20 @@ test("with disks all, every disk it had is removed after it", async () => {
   expect(calls.slice(calls.indexOf("Machine.Remove"))).toEqual(["Machine.Remove", "Disk.Remove", "Disk.Remove"]);
   expect(await client.disk.list()).toEqual([]);
 });
+
+test("with disks asked for, an answer that names no disk removes none and fails with disks-not-said", async () => {
+  const { fake } = await import("../src/testing/fake.js");
+  const old = await fake({ "Machine.Remove": ({ request }: { request: { machine: string } }) => ({ removed: request.machine }) });
+  const before = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  try {
+    expect(await before.machine.remove("mch_m1")).toEqual({ removed: "mch_m1", left: [] });
+    const error = await before.machine.remove("mch_m1", { disks: "all" }).catch((caught: unknown) => caught);
+    expect((error as { failure: unknown }).failure).toMatchObject({ class: "unavailable", code: "disks-not-said", machine: "mch_m1" });
+    expect(old.calls.map((call) => call.method).filter((method) => method === "Disk.Remove")).toEqual([]);
+  } finally {
+    await before.close();
+    await old.close();
+  }
+  cluster = await control();
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+});

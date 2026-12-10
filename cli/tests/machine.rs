@@ -346,9 +346,14 @@ impl m::machine_server::Machine for Fake {
     ) -> Result<Response<m::RemoveAnswer>, Status> {
         let request = request.into_inner();
         note(&ORDER, format!("remove {}", request.machine));
+        let left = if request.machine == "m-old" {
+            Vec::new()
+        } else {
+            vec!["d-1".to_owned(), "d-2".to_owned()]
+        };
         Ok(Response::new(m::RemoveAnswer {
             removed: request.machine,
-            left: vec!["d-1".to_owned(), "d-2".to_owned()],
+            left,
         }))
     }
 
@@ -1724,4 +1729,17 @@ async fn remove_says_the_disks_it_leaves_and_removes_them_when_asked() {
     assert!(has(&ORDER, "remove d-2"));
     let output = vx(api, &["machine", "remove", "m-1", "--disks", "some"], b"").await;
     assert_eq!(output.status.code(), Some(2));
+
+    let output = vx(api, &["machine", "remove", "m-old"], b"").await;
+    assert_eq!(text(&output.stdout), "Removed the machine m-old.\n");
+    let output = vx(api, &["machine", "remove", "m-old", "--disks", "all"], b"").await;
+    assert_eq!(output.status.code(), Some(7), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains(
+            "the control node did not say which disks the machine had, so none of them was removed"
+        ),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(!has(&ORDER, "remove d-old"));
 }

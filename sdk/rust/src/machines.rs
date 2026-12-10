@@ -1218,7 +1218,9 @@ pub struct Removed {
 ///
 /// [`Conflict::WrongPhase`](crate::Conflict::WrongPhase) when it is running or paused: stop it first. With
 /// [`disks`](Self::disks), the first disk that cannot be removed ends it with that disk's failure; the machine and
-/// the disks before that one are removed by then.
+/// the disks before that one are removed by then; and an answer that names no disk at all, as a control node of a
+/// build before it named them gives, ends it with [`Unavailable::DisksNotSaid`](crate::Unavailable::DisksNotSaid),
+/// no disk removed.
 #[derive(Clone, Debug)]
 #[must_use = "nothing is removed until this is awaited"]
 pub struct RemoveMachine {
@@ -1241,6 +1243,11 @@ sends!(RemoveMachine => Removed, |this| {
     };
     let answer = this.client.services.machine.clone().remove(request).await?.into_inner();
     let mut left: Vec<DiskId> = answer.left.into_iter().map(DiskId::from).collect();
+    if this.disks.is_some() && left.is_empty() {
+        return Err(Error::Unavailable(crate::Unavailable::DisksNotSaid {
+            machine: answer.removed.into(),
+        }));
+    }
     let going = match this.disks {
         None => 0,
         Some(RemoveDisks::Boot) => left.len().min(1),
