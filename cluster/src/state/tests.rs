@@ -157,17 +157,18 @@ fn every_index_agrees_with_a_scan_after_every_write() {
                 scanned.entry(value).or_default().push(row.issuer.clone());
             }
         }
-        let mut indexed: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for row in table.by::<ByDirectory>(..) {
-            for value in ByDirectory::values(row) {
-                indexed.entry(value).or_default().push(row.issuer.clone());
-            }
-        }
-        for issuers in scanned.values_mut().chain(indexed.values_mut()) {
+        for issuers in scanned.values_mut() {
             issuers.sort();
-            issuers.dedup();
         }
-        assert_eq!(indexed, scanned, "step {step}: the index and a scan");
+        let held: BTreeMap<String, Vec<String>> =
+            table.entries::<ByDirectory>().into_iter().collect();
+        assert_eq!(held, scanned, "step {step}: the index's entries and a scan");
+        let found: Vec<String> = table
+            .by::<ByDirectory>(..)
+            .map(|row| row.issuer.clone())
+            .collect();
+        let expected: Vec<String> = scanned.values().flatten().cloned().collect();
+        assert_eq!(found, expected, "step {step}: the rows found by the index");
         for (directory, issuers) in &scanned {
             assert_eq!(
                 table.count::<ByDirectory>(directory),

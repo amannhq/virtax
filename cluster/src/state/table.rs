@@ -96,6 +96,16 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
         self.by.range(values).flat_map(|(_, keys)| keys.iter())
     }
 
+    /// Every value and the keys under it, for the tests that hold the index
+    /// against a scan.
+    #[cfg(test)]
+    pub(crate) fn all(&self) -> Vec<(I::Value, Vec<K::Key>)> {
+        self.by
+            .iter()
+            .map(|(value, keys)| (value.clone(), keys.iter().cloned().collect()))
+            .collect()
+    }
+
     /// The keys holding `value`.
     pub fn holding(&self, value: &I::Value) -> impl Iterator<Item = &K::Key> {
         self.by.get(value).into_iter().flat_map(|keys| keys.iter())
@@ -367,6 +377,15 @@ impl<K: Kind> Table<K> {
             .entries()
             .keys(values)
             .filter_map(|key| self.get(key))
+    }
+
+    /// Index `I`'s entries as they are held, for the tests.
+    #[cfg(test)]
+    pub(crate) fn entries<I: Index<K>>(&self) -> Vec<(I::Value, Vec<K::Key>)>
+    where
+        K::Indexes: Has<K, I>,
+    {
+        self.indexes.entries().all()
     }
 
     /// How many rows hold `value` of the counted index `I`.
