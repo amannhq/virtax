@@ -308,6 +308,15 @@ fn write_files(files: &[virtax_init_proto::init::File]) -> io::Result<()> {
 /// there under a staged name, given its owner and mode, written whole and
 /// only then renamed to its own name, all by that directory's descriptor.
 fn write_file(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<()> {
+    write_file_whole(root, file).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("the file {} is not written: {error}", file.path),
+        )
+    })
+}
+
+fn write_file_whole(root: &Path, file: &virtax_init_proto::init::File) -> io::Result<()> {
     use std::io::Write;
 
     let path = file.path.trim_start_matches('/').as_bytes();
@@ -1183,9 +1192,11 @@ mod writing {
             &file("/home/ada/.config/token", b"secret", Some(0o600)),
         )
         .expect_err("the way cannot be trusted");
-        assert!(
-            refused.to_string().contains("cannot be trusted"),
-            "{refused}"
+        assert_eq!(
+            refused.to_string(),
+            "the file /home/ada/.config/token is not written: the way to /home/ada/.config \
+             cannot be trusted: /home/ada/.config is a link in a directory someone other than \
+             root can change"
         );
         assert_eq!(
             std::fs::read_dir(root.path().join("etc")).unwrap().count(),

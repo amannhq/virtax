@@ -31,8 +31,8 @@ fn parts(path: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
 
 fn untrusted(way: &[u8], at: &[u8]) -> io::Error {
     io::Error::other(format!(
-        "the way to {} cannot be trusted: {} is a link in a directory someone other than root can change",
-        String::from_utf8_lossy(way),
+        "the way to /{} cannot be trusted: {} is a link in a directory someone other than root can change",
+        String::from_utf8_lossy(way.strip_prefix(b"/").unwrap_or(way)),
         String::from_utf8_lossy(at),
     ))
 }
