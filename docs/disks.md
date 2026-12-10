@@ -54,7 +54,7 @@ A disk that cannot be made, because its image or its address cannot be read, sho
 
 ## What a flush keeps
 
-A machine's flush, such as a database's `fsync`, is answered as soon as the storage server on its worker has the write, in memory: it waits neither for the worker's own disk nor for the pool. The worker writes it out and pushes it to the pool in the background. A worker that is told to stop pushes everything it has first, so stopping, draining or upgrading a worker loses nothing. Only a worker that dies without warning loses what it had not pushed yet, and that is never more than what one layer is allowed to have unpushed. Workers are built not to die that way: each has two power feeds, and every stop is announced. There is no setting that makes a disk answer a flush later, once the write is in the pool.
+A machine's flush, such as a database's `fsync`, is answered as soon as the storage server on its worker has the write, in memory: it waits neither for the worker's own disk nor for the pool. The worker writes it out and pushes it to the pool in the background. A worker that is told to stop pushes everything it has first, so stopping, draining or upgrading a worker loses nothing. Only a worker that dies without warning loses what it had not pushed yet, and for each disk that is never more than what the disk's live layer may have unpushed: 2 GiB in this release. A disk whose live layer has that much not yet pushed has its writes wait, and they go on as it is pushed. Workers are built not to die that way: each has two power feeds, and every stop is announced. There is no setting that makes a disk answer a flush later, once the write is in the pool.
 
 So a fast flush in a benchmark measures the worker's memory, not the pool.
 
