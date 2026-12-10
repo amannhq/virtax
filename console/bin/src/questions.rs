@@ -35,9 +35,13 @@ pub async fn sign_in(State(console): State<Console>, headers: HeaderMap) -> Resp
         (Ok(attempt), Ok(at)) => (attempt, at),
         (Err(failure), _) | (_, Err(failure)) => return failure.into_response(),
     };
-    let cookie = console
+    let cookie = match console
         .sessions
-        .attempting(&headers, attempt, Scheme::of(&headers));
+        .attempting(&headers, attempt, Scheme::of(&headers))
+    {
+        Ok(cookie) => cookie,
+        Err(failure) => return failure.into_response(),
+    };
     (cookie.headers(), Json(json!({ "at": at }))).into_response()
 }
 

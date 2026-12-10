@@ -12,6 +12,7 @@ use virtax_cluster::configuration::SecretKey;
 use virtax_cluster::kek;
 
 use crate::api::Token;
+use crate::failure::{Class, Failure};
 use crate::outside::Scheme;
 
 const SESSION: &str = "virtax-console";
@@ -19,14 +20,20 @@ const ATTEMPT: &str = "virtax-console-attempt";
 const ATTEMPT_LIFE: Duration = Duration::from_secs(15 * 60);
 const ID_BYTES: usize = 32;
 
-fn random<const N: usize>() -> [u8; N] {
+/// Where random bytes come from: the system's, but for tests.
+type Fill = fn(&mut [u8]) -> Result<(), getrandom::Error>;
+
+fn random<const N: usize>(fill: Fill) -> Result<[u8; N], getrandom::Error> {
     let mut bytes = [0u8; N];
-    #[expect(
-        clippy::expect_used,
-        reason = "a console that cannot draw random numbers cannot keep anyone's sign-in"
-    )]
-    getrandom::fill(&mut bytes).expect("the system gives random bytes");
-    bytes
+    fill(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn no_random_bytes(error: getrandom::Error) -> Failure {
+    Failure::new(
+        Class::Unavailable,
+        format!("this console cannot get random bytes from the system: {error}"),
+    )
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -36,9 +43,16 @@ fn hex(bytes: &[u8]) -> String {
 pub fn fresh_key() -> SecretKey {
     #[expect(
         clippy::expect_used,
+        reason = "the key is made at start, and a weak key is worse than no start"
+    )]
+    let bytes = random::<32>(getrandom::fill).expect(
+        "a console that cannot draw random numbers cannot make the key it keeps sign-ins with",
+    );
+    #[expect(
+        clippy::expect_used,
         reason = "a key deserializes from any text, and hex digits are text"
     )]
-    serde_json::from_value(Value::String(hex(&random::<32>()))).expect("a key is made of text")
+    serde_json::from_value(Value::String(hex(&bytes))).expect("a key is made of text")
 }
 
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -56,8 +70,10 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 pub struct BrowserId(String);
 
 impl BrowserId {
-    fn fresh() -> Self {
-        Self(hex(&random::<ID_BYTES>()))
+    fn fresh(fill: Fill) -> Result<Self, Failure> {
+        Ok(Self(hex(
+            &random::<ID_BYTES>(fill).map_err(no_random_bytes)?
+        )))
     }
 
     fn of(headers: &HeaderMap) -> Option<Self> {
@@ -99,6 +115,7 @@ struct Attempt {
 pub struct Sessions {
     key: SecretKey,
     attempts: Mutex<HashMap<BrowserId, Attempt>>,
+    fill: Fill,
 }
 
 #[derive(Default)]
@@ -134,6 +151,7 @@ impl Sessions {
         Self {
             key,
             attempts: Mutex::default(),
+            fill: getrandom::fill,
         }
     }
 
@@ -152,14 +170,22 @@ impl Sessions {
         (session.lasts() > Duration::ZERO).then(|| Token::new(session.token))
     }
 
-    pub fn attempting(&self, headers: &HeaderMap, attempt: String, scheme: Scheme) -> Cookies {
+    /// A new sign-in attempt for this browser, or Unavailable when the
+    /// system gives no random bytes to name it with: an attempt is never named
+    /// by anything a caller could guess.
+    pub fn attempting(
+        &self,
+        headers: &HeaderMap,
+        attempt: String,
+        scheme: Scheme,
+    ) -> Result<Cookies, Failure> {
+        let browser = BrowserId::fresh(self.fill)?;
         let at = Instant::now();
         let mut attempts = self.attempts();
         attempts.retain(|_, attempt| at.duration_since(attempt.started) < ATTEMPT_LIFE);
         if let Some(earlier) = BrowserId::of(headers) {
             attempts.remove(&earlier);
         }
-        let browser = BrowserId::fresh();
         let cookie = set(ATTEMPT, &browser.0, ATTEMPT_LIFE, scheme);
         attempts.insert(
             browser,
@@ -168,7 +194,7 @@ impl Sessions {
                 started: at,
             },
         );
-        Cookies(vec![cookie])
+        Ok(Cookies(vec![cookie]))
     }
 
     pub fn attempt(&self, headers: &HeaderMap) -> Option<(BrowserId, String)> {
@@ -205,6 +231,18 @@ impl Sessions {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_sign_in_begun_when_the_system_gives_no_random_bytes_is_unavailable_and_kept_nowhere() {
+        let mut sessions = Sessions::new(fresh_key());
+        sessions.fill = |_| Err(getrandom::Error::UNSUPPORTED);
+        let refused = sessions
+            .attempting(&HeaderMap::new(), "a-1".to_owned(), Scheme::Https)
+            .err()
+            .expect("no attempt without random bytes");
+        assert_eq!(refused.class, Class::Unavailable);
+        assert!(sessions.attempts().is_empty());
+    }
+
     fn texts(cookies: &Cookies) -> Vec<String> {
         cookies
             .0
@@ -225,7 +263,9 @@ mod tests {
     }
 
     fn signed(sessions: &Sessions, until: SystemTime, scheme: Scheme) -> Cookies {
-        let attempt = sessions.attempting(&HeaderMap::new(), "a-1".to_owned(), scheme);
+        let attempt = sessions
+            .attempting(&HeaderMap::new(), "a-1".to_owned(), scheme)
+            .expect("the system gives random bytes");
         let (browser, id) = sessions
             .attempt(&sent(&attempt, ATTEMPT))
             .expect("the attempt is kept");

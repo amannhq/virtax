@@ -70,7 +70,10 @@ fn test_resource(
     let mut attrs = vec![
         KeyValue::new("service.name", service.as_str()),
         KeyValue::new("service.version", crate::BUILD),
-        KeyValue::new("service.instance.id", generate_instance_id()),
+        KeyValue::new(
+            "service.instance.id",
+            generate_instance_id().expect("the system gives random bytes"),
+        ),
     ];
     if let Some(node) = node {
         attrs.push(KeyValue::new("virtax.node.name", node.to_owned()));
