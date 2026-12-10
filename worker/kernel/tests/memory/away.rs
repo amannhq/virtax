@@ -1271,15 +1271,37 @@ fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_writ
             for run in control.written(&region.name, region.size).unwrap().unwrap() {
                 reported.extend(run.from.0 / PAGE..(run.from.0 + run.size.0) / PAGE);
             }
+            // What the region's own layer holds right before it is frozen:
+            // it only grows until the freeze, so the frozen layer holds at
+            // least this.
+            let held: u64 = control
+                .holds(&region.chain.own)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|run| run.size.0 / PAGE)
+                .sum();
             region = freeze(&control, &region);
             let shared = frozen_layer(&region);
             let first = read_out(&storage, &shared);
-            frozen.push((shared, first));
+            frozen.push((shared, first, held));
         }
         stop.store(true, Ordering::Relaxed);
     });
-    for (shared, first) in &frozen {
-        assert!(!first.is_empty());
+    // A freeze keeps what was written since the last one: a layer that held
+    // pages right before its freeze reads out pages. Writers starved for a
+    // whole 50 ms (a busy host) may write nothing between two freezes, and
+    // that layer is rightly empty; but the run as a whole must freeze writes.
+    assert!(
+        frozen.iter().any(|(_, first, _)| !first.is_empty()),
+        "some frozen layer holds the pages written before it"
+    );
+    for (shared, first, held) in &frozen {
+        assert!(
+            *held == 0 || first.len() as u64 >= *held,
+            "{shared} held {held} pages right before its freeze, and reads out {}",
+            first.len()
+        );
         assert_eq!(
             &read_out(&storage, shared),
             first,
@@ -1301,7 +1323,7 @@ fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_writ
         now.put_away.0 / MIB
     );
     removed(&control, vec![(region, mapping)]);
-    forgotten(&control, frozen.iter().rev().map(|(shared, _)| shared));
+    forgotten(&control, frozen.iter().rev().map(|(shared, _, _)| shared));
     drop(away);
     assert_eq!(
         held(&control).put_away,
