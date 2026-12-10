@@ -126,3 +126,198 @@ async fn nothing_is_held_while_no_one_follows() {
     assert_eq!(at(follower.recv().await), 2);
     assert_eq!(told.holding(), (0, 0));
 }
+
+/// Rolls the same numbers from the same seed.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, below: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % below
+    }
+}
+
+/// What one follower heard since it last followed: each change the one after
+/// the last, or after a `Lagged` of exactly the changes it skips.
+struct Heard {
+    next: Option<u64>,
+    lagged: u64,
+}
+
+impl Heard {
+    fn change(&mut self, at: u64, told_before: u64) {
+        match self.next {
+            None => assert!(
+                at > told_before,
+                "a new follower heard {at}, told before it followed ({told_before})"
+            ),
+            Some(next) => assert_eq!(at, next, "heard {at} where {next} was next"),
+        }
+        self.next = Some(at + 1);
+    }
+
+    fn lagged(&mut self, missed: u64) {
+        assert!(missed > 0, "a lag of nothing");
+        self.lagged += 1;
+        if let Some(next) = self.next.as_mut() {
+            *next += missed;
+        }
+    }
+}
+
+const STRESSED: u64 = 6_000;
+
+/// How a follower reads.
+#[derive(Clone, Copy)]
+enum Reads {
+    /// `recv` as fast as it can.
+    Waiting,
+    /// `recv`, with a pause now and then.
+    Slowly,
+    /// `try_recv` only, yielding while there is nothing.
+    Trying,
+    /// `recv` given up at random, and the follower dropped and followed again.
+    GivingUp,
+}
+
+/// Follows until the node is gone; answers how many `Lagged` it heard.
+async fn follows(
+    told: std::sync::Weak<Sender>,
+    sent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    reads: Reads,
+    seed: u64,
+) -> u64 {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let mut dice = Dice(seed | 1);
+    let mut lagged = 0;
+    'following: loop {
+        let told_before = sent.load(Ordering::SeqCst);
+        let Some(sender) = told.upgrade() else {
+            return lagged;
+        };
+        let mut follower = sender.subscribe();
+        drop(sender);
+        let mut heard = Heard {
+            next: None,
+            lagged: 0,
+        };
+        loop {
+            let next = match reads {
+                Reads::Waiting => follower.recv().await,
+                Reads::Slowly => {
+                    if dice.roll(20) == 0 {
+                        tokio::time::sleep(Duration::from_micros(dice.roll(3_000))).await;
+                    }
+                    follower.recv().await
+                }
+                Reads::Trying => loop {
+                    match follower.try_recv() {
+                        Ok(agreed) => break Ok(agreed),
+                        Err(TryRecvError::Lagged(missed)) => break Err(RecvError::Lagged(missed)),
+                        Err(TryRecvError::Closed) => break Err(RecvError::Closed),
+                        Err(TryRecvError::Empty) => tokio::task::yield_now().await,
+                    }
+                },
+                Reads::GivingUp => {
+                    if dice.roll(500) == 0 {
+                        lagged += heard.lagged;
+                        drop(follower);
+                        continue 'following;
+                    }
+                    tokio::select! {
+                        next = follower.recv() => next,
+                        () = tokio::time::sleep(Duration::from_micros(dice.roll(200))) => continue,
+                    }
+                }
+            };
+            match next {
+                Ok(agreed) => heard.change(agreed.at.0, told_before),
+                Err(RecvError::Lagged(missed)) => heard.lagged(missed),
+                Err(RecvError::Closed) => {
+                    if let Some(next) = heard.next {
+                        assert_eq!(
+                            next,
+                            STRESSED + 1,
+                            "closed before the last change was heard"
+                        );
+                    }
+                    return lagged + heard.lagged;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn followers_of_every_kind_hear_every_change_in_order_or_exactly_how_many_they_missed() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let kinds = [
+        Reads::Waiting,
+        Reads::Slowly,
+        Reads::Trying,
+        Reads::GivingUp,
+    ];
+    let mut lags = 0;
+    for round in 0..3 {
+        let told = Arc::new(Sender::new());
+        let sent = Arc::new(AtomicU64::new(0));
+        let followers: Vec<_> = (0..12u64)
+            .map(|follower| {
+                tokio::spawn(follows(
+                    Arc::downgrade(&told),
+                    Arc::clone(&sent),
+                    kinds[follower as usize % kinds.len()],
+                    round * 100 + follower + 7,
+                ))
+            })
+            .collect();
+        let mut dice = Dice(round + 99);
+        for index in 1..=STRESSED {
+            let bytes = match dice.roll(50) {
+                0 => LARGEST_CHANGE,
+                1..=5 => 256 << 10,
+                _ => 200,
+            };
+            told.send(change(index, bytes));
+            sent.store(index, Ordering::SeqCst);
+            assert!(told.holding().0 <= MOST_CHANGES);
+            assert!(told.holding().1 <= MOST_BYTES.max(LARGEST_CHANGE));
+            if dice.roll(8) == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        drop(told);
+        for follower in followers {
+            lags += follower.await.expect("a follower ends well");
+        }
+    }
+    assert!(lags > 0, "no follower fell behind: the lags were not tried");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_change_wakes_a_waiting_follower_with_nothing_told_after_it() {
+    use std::time::Duration;
+
+    let mut dice = Dice(41);
+    for round in 0..500u64 {
+        let told = Sender::new();
+        let mut follower = told.subscribe();
+        let waiting = tokio::spawn(async move { follower.recv().await.map(|agreed| agreed.at.0) });
+        for _ in 0..dice.roll(3) {
+            tokio::task::yield_now().await;
+        }
+        told.send(change(round + 1, 200));
+        let heard = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: the follower was not woken"))
+            .expect("the follower ends well");
+        assert_eq!(heard, Ok(round + 1));
+        drop(told);
+    }
+}
