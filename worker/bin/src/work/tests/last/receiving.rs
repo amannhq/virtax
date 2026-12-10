@@ -115,10 +115,18 @@ async fn a_region_left_over_is_kept_and_removed_once_nothing_maps_it_with_no_nex
         poke(&coming);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(
-        !left_over_file(&coming).exists(),
-        "nothing is kept as left over any more"
-    );
+    // The record goes after the region: the worker removes the region from
+    // the module, gives up the layers under it, and only then rewrites the
+    // file, so that a stop in between leaves a record of a region that is
+    // gone (swept again at the start), never a region nothing records.
+    while left_over_file(&coming).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "nothing is kept as left over any more"
+        );
+        poke(&coming);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     coming.end().await;
 }
 
@@ -184,6 +192,7 @@ fn what_is_left_over_is_read_back_from_its_file() {
         .push(crate::work::left_over::LeftOver {
             region: RegionName::from("region-7"),
             own: MemoryLayerName::from("m.own"),
+            under: vec![MemoryLayerName::from("m.point")],
             attempt: Some("first".into()),
         });
     std::fs::write(&path, serde_json::to_vec(&left).unwrap()).unwrap();
