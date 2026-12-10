@@ -808,6 +808,41 @@ fn what_a_net_may_send_out_is_refused_for_a_block() {
 }
 
 #[test]
+fn a_flag_for_the_other_kind_of_device_is_refused_first_in_the_specs_order() {
+    let refused = |words: &[&str], said: &str| {
+        let mut all = vec!["machine", "plug", "m-1"];
+        all.extend(words);
+        let output = offline(&all);
+        assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
+        assert_eq!(text(&output.stderr), format!("error: {said}\n"));
+    };
+    refused(
+        &["block", "data", "d-1", "--address", "10.0.0.5"],
+        "--address is for a net",
+    );
+    refused(
+        &[
+            "block",
+            "data",
+            "d-1",
+            "--known-as",
+            "db",
+            "--address",
+            "10.0.0.5",
+        ],
+        "--address is for a net",
+    );
+    refused(
+        &["block", "data", "d-1", "--rule", "deny 0.0.0.0/0", "--none"],
+        "--none is for a net",
+    );
+    refused(
+        &["net", "eth1", "n-2", "--mount", "/data"],
+        "--mount is for a block",
+    );
+}
+
+#[test]
 fn egress_takes_exactly_one() {
     let output = offline(&["machine", "egress", "m-1", "eth0", "--all", "--none"]);
     assert_eq!(output.status.code(), Some(2));
