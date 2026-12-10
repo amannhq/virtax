@@ -1239,6 +1239,10 @@ fn the_module_reader_and_a_merge_read_pages_put_away_whatever_state_their_batch_
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_written() {
+    /// How long the writers may take to write anything between two freezes
+    /// before the test fails: they write without pause, so only a rig or a
+    /// module that holds them up takes this long.
+    const WRITTEN_WITHIN: Duration = Duration::from_secs(5);
     const BUSY: u64 = 4096;
     const THREADS: u64 = 4;
     let run = std::process::id();
@@ -1266,21 +1270,35 @@ fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_writ
                 }
             });
         }
-        for _ in 0..6 {
+        let own_holds = |region: &virtax_host_module::Region| -> u64 {
+            control
+                .holds(&region.chain.own)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|run| run.size.0 / PAGE)
+                .sum()
+        };
+        for freezing in 1..=6 {
             std::thread::sleep(Duration::from_millis(50));
+            // Each freeze after the first comes only once the writers have
+            // written since the last one: a busy host may hold them past the
+            // sleep, and a freeze of nothing written tests nothing.
+            let deadline = Instant::now() + WRITTEN_WITHIN;
+            while own_holds(&region) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the writers wrote nothing in {WRITTEN_WITHIN:?} before freeze {freezing}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
             for run in control.written(&region.name, region.size).unwrap().unwrap() {
                 reported.extend(run.from.0 / PAGE..(run.from.0 + run.size.0) / PAGE);
             }
             // What the region's own layer holds right before it is frozen:
             // it only grows until the freeze, so the frozen layer holds at
             // least this.
-            let held: u64 = control
-                .holds(&region.chain.own)
-                .unwrap()
-                .unwrap()
-                .iter()
-                .map(|run| run.size.0 / PAGE)
-                .sum();
+            let held = own_holds(&region);
             region = freeze(&control, &region);
             let shared = frozen_layer(&region);
             let first = read_out(&storage, &shared);
@@ -1288,17 +1306,12 @@ fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_writ
         }
         stop.store(true, Ordering::Relaxed);
     });
-    // A freeze keeps what was written since the last one: a layer that held
-    // pages right before its freeze reads out pages. Writers starved for a
-    // whole 50 ms (a busy host) may write nothing between two freezes, and
-    // that layer is rightly empty; but the run as a whole must freeze writes.
-    assert!(
-        frozen.iter().any(|(_, first, _)| !first.is_empty()),
-        "some frozen layer holds the pages written before it"
-    );
+    // A freeze keeps what was written since the last one: every layer held
+    // pages right before its freeze, and reads out at least those.
     for (shared, first, held) in &frozen {
+        assert!(!first.is_empty(), "{shared} reads out no page");
         assert!(
-            *held == 0 || first.len() as u64 >= *held,
+            first.len() as u64 >= *held,
             "{shared} held {held} pages right before its freeze, and reads out {}",
             first.len()
         );
