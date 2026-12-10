@@ -241,7 +241,7 @@ fn unfinished_log(at: &Path) {
 }
 
 #[test]
-fn each_thing_a_making_leaves_is_removed_alone_and_refused_once_written_in() {
+fn each_thing_a_making_leaves_is_removed_when_it_is_there_alone() {
     let directory = tempfile::tempdir().expect("a directory");
     let members = every_member(&directory.path().join("all"));
     assert!(
@@ -301,4 +301,103 @@ fn the_directories_above_a_log_are_made() {
     let directory = tempfile::tempdir().expect("a directory");
     let at = directory.path().join("a").join("b").join("log");
     assert!(Log::open(&at).is_ok(), "made with the directories above it");
+}
+
+#[tokio::test]
+async fn a_link_at_the_place_is_followed_to_a_whole_log_and_never_removed() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let target = directory.path().join("target");
+    written(&target).await;
+    let at = directory.path().join("log");
+    std::os::unix::fs::symlink(&target, &at).expect("a link");
+    holds_what_was_written(&at, "a link to a whole log").await;
+
+    let unfinished_target = directory.path().join("unfinished");
+    unfinished_log(&unfinished_target);
+    let linked = directory.path().join("linked");
+    std::os::unix::fs::symlink(&unfinished_target, &linked).expect("a link");
+    let before = listed(&unfinished_target);
+    let refused = Log::open(&linked)
+        .err()
+        .expect("a link to no whole log is refused");
+    assert!(
+        refused.to_string().contains("symbolic link"),
+        "says so: {refused}"
+    );
+    assert!(fs::symlink_metadata(&linked).is_ok(), "the link is kept");
+    assert_eq!(
+        listed(&unfinished_target),
+        before,
+        "what it points to is kept byte for byte"
+    );
+
+    let dangling = directory.path().join("dangling");
+    std::os::unix::fs::symlink(directory.path().join("nowhere"), &dangling).expect("a link");
+    let refused = Log::open(&dangling)
+        .err()
+        .expect("a dangling link is refused");
+    assert!(
+        refused.to_string().contains("symbolic link"),
+        "says so: {refused}"
+    );
+    assert!(
+        !directory.path().join("dangling.making").exists(),
+        "nothing is made beside it"
+    );
+}
+
+#[test]
+fn a_file_where_the_log_is_made_beside_is_refused_in_words() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let at = directory.path().join("log");
+    fs::write(beside(&at), b"a file").expect("a file");
+    let refused = Log::open(&at).err().expect("refused");
+    assert!(
+        refused.to_string().contains("is a file"),
+        "says so: {refused}"
+    );
+    assert_eq!(fs::read(beside(&at)).expect("kept"), b"a file");
+    assert!(!at.exists(), "nothing is made");
+}
+
+#[test]
+fn a_leftover_that_cannot_be_moved_aside_refuses_with_nothing_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid takes nothing and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let directory = tempfile::tempdir().expect("a directory");
+    let parent = directory.path().join("keep");
+    let at = parent.join("log");
+    fs::create_dir_all(&parent).expect("made");
+    unfinished_log(&at);
+    fs::write(parent.join("log.making.lock"), b"")
+        .expect("the lock file, as a start before left it");
+    let before = listed(&at);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).expect("read only");
+    let refused = Log::open(&at);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).expect("writable again");
+    assert!(refused.is_err(), "refused");
+    assert_eq!(listed(&at), before, "the leftover is kept whole");
+}
+
+#[test]
+fn a_mount_point_without_a_whole_log_is_refused_in_words() {
+    let judged = super::judged(Path::new("/proc"), Path::new("/")).expect("judged");
+    let super::Place::Refused(why) = judged else {
+        panic!("a mount point is refused, not {judged:?}");
+    };
+    assert!(why.contains("mount point"), "says so: {why}");
+}
+
+#[test]
+fn a_log_fjall_has_just_made_has_its_version() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let at = directory.path().join("log");
+    drop(Log::open(&at).expect("made"));
+    assert!(
+        at.join("version").is_file(),
+        "fjall still writes the file the log's making is judged by"
+    );
 }

@@ -18,6 +18,7 @@
 
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// The file fjall 3 writes and syncs while it makes a database, before its
@@ -33,10 +34,23 @@ enum Found {
     More(String),
 }
 
+/// What is at a name a database is made at, or beside it, when no whole
+/// database is there.
+#[derive(Debug, PartialEq, Eq)]
+enum Place {
+    Nothing,
+    /// A directory holding nothing but what a making stopped part way leaves.
+    Leftover,
+    /// Anything else, in words that name it: it is never removed.
+    Refused(String),
+}
+
 /// Makes sure a whole database is at `at`: when none is, `make` makes one in
-/// a directory beside it, which is synced and renamed into place. A directory
-/// at `at`, or beside it, that holds nothing but an unfinished making is
-/// removed first; one that holds more is refused, and nothing is removed.
+/// a directory beside it, which is synced and renamed into place. Both names
+/// are judged before anything is changed: a leftover of a stopped making is
+/// set aside and removed; anything else refuses the start, and nothing is
+/// removed. A whole database at `at` opens as it is, also behind a symbolic
+/// link or on a mount point.
 pub(crate) fn whole(at: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     if at.join(MADE).try_exists()? {
         return Ok(());
@@ -59,12 +73,81 @@ pub(crate) fn whole(at: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io
     if at.join(MADE).try_exists()? {
         return Ok(());
     }
-    cleared(at)?;
-    cleared(&making)?;
+    let judged = [
+        (at, judged(at, &parent)?),
+        (making.as_path(), judged(&making, &parent)?),
+    ];
+    for (_, place) in &judged {
+        if let Place::Refused(why) = place {
+            return Err(io::Error::other(why.clone()));
+        }
+    }
+    for (dir, place) in &judged {
+        if *place == Place::Leftover {
+            set_aside(dir, &parent)?;
+        }
+    }
     make(&making)?;
     synced(&making)?;
     fs::rename(&making, at)?;
     File::open(&parent)?.sync_all()
+}
+
+fn judged(dir: &Path, parent: &Path) -> io::Result<Place> {
+    let meta = match fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Place::Nothing),
+        meta => meta?,
+    };
+    let refused = |what: String| {
+        Ok(Place::Refused(format!(
+            "{} {what}: it is not opened and nothing is removed; a person must look at it",
+            dir.display()
+        )))
+    };
+    if meta.file_type().is_symlink() {
+        return refused(format!(
+            "is a symbolic link to {} with no whole database behind it, and a link is never removed",
+            fs::read_link(dir)?.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return refused("is a file where a database's directory belongs".into());
+    }
+    if meta.dev() != fs::metadata(parent)?.dev() {
+        return refused(
+            "is a mount point with no whole database in it; a database's place must be a directory inside its file system, not a mount point"
+                .into(),
+        );
+    }
+    match found(dir)? {
+        Found::Unfinished => Ok(Place::Leftover),
+        Found::More(what) => refused(format!(
+            "has no fjall version file ({MADE}) but holds {what}, more than a making stopped part way leaves, so it may hold what this node said it kept"
+        )),
+    }
+}
+
+/// Moves a leftover of a stopped making aside in one rename, so that a
+/// refusal never comes after part of it is gone, then removes it.
+fn set_aside(dir: &Path, parent: &Path) -> io::Result<()> {
+    let name = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let aside = parent.join(format!("{name}.unfinished-{stamp}"));
+    fs::rename(dir, &aside)?;
+    File::open(parent)?.sync_all()?;
+    tracing::warn!(
+        at = %dir.display(),
+        "a database that fjall was stopped while making is removed and made again: it holds nothing written"
+    );
+    if let Err(error) = fs::remove_dir_all(&aside) {
+        tracing::warn!(at = %aside.display(), %error, "a stopped making set aside could not be removed");
+    }
+    Ok(())
 }
 
 fn beside(at: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
@@ -103,27 +186,6 @@ fn directories(dir: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Removes `dir` when it holds an unfinished making; refuses when it holds
-/// more.
-fn cleared(dir: &Path) -> io::Result<()> {
-    if !dir.try_exists()? {
-        return Ok(());
-    }
-    match found(dir)? {
-        Found::Unfinished => {
-            tracing::warn!(
-                at = %dir.display(),
-                "a database that fjall was stopped while making is removed and made again: it holds nothing written"
-            );
-            fs::remove_dir_all(dir)
-        }
-        Found::More(what) => Err(io::Error::other(format!(
-            "{} has no fjall version file ({MADE}) but holds {what}, more than a making stopped part way leaves, so it may hold what this node said it kept: it is not opened and nothing is removed; a person must look at it",
-            dir.display()
-        ))),
-    }
 }
 
 fn found(dir: &Path) -> io::Result<Found> {
