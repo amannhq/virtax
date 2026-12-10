@@ -229,21 +229,28 @@ pub fn locate(world: Option<i32>, path: &[u8]) -> io::Result<Option<Socket>> {
 }
 
 /// Does `work` in a thread of its own that has taken on `user`'s groups, gid
-/// and uid, with a working directory and umask of its own: what `work`
+/// and uid, with a working directory, umask and root of its own: what `work`
 /// reaches, makes or connects to, it does with that user's rights, and the
-/// kernel names that user as the peer of what it connects to. The thread ends
+/// kernel names that user as the peer of what it connects to. Given the
+/// machine's root (`within`), the thread's root is that one, in the mounts
+/// the machine's command and its sessions see: a path, a link's target among
+/// them, is taken as they take it and never leads out of it. The thread ends
 /// with the work, so nothing else of init ever runs as the user.
 fn as_user<T: Send>(
     user: &crate::spawn::Identity,
+    within: Option<&OwnedFd>,
     work: impl FnOnce() -> io::Result<T> + Send,
 ) -> io::Result<T> {
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                // SAFETY: unshare takes a flag; afterwards this thread's working directory and
-                // umask are its own.
+                // SAFETY: unshare takes a flag; afterwards this thread's working directory, root
+                // and umask are its own.
                 if unsafe { libc::unshare(libc::CLONE_FS) } != 0 {
                     return Err(io::Error::last_os_error());
+                }
+                if let Some(root) = within {
+                    rooted(root)?;
                 }
                 taken_on(user)?;
                 work()
@@ -251,6 +258,18 @@ fn as_user<T: Send>(
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("the user's thread failed")))
     })
+}
+
+/// Makes `root` this thread's root. A program that is not root cannot, and
+/// keeps its own, as it keeps its groups.
+fn rooted(root: &OwnedFd) -> io::Result<()> {
+    nix::unistd::fchdir(root)?;
+    // SAFETY: chroot to the working directory just entered, for this thread alone, which has
+    // unshared its filesystem attributes.
+    if unsafe { libc::chroot(c".".as_ptr()) } != 0 && nix::unistd::geteuid().is_root() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Takes `user` on for this thread alone.
@@ -275,8 +294,8 @@ fn taken_on(user: &crate::spawn::Identity) -> io::Result<()> {
 
 /// Enters, as the user this thread has taken on, the directory a socket at
 /// `path` is in, from `root`: every directory on the way is passed with that
-/// user's rights. The socket's own name.
-fn entered(root: &OwnedFd, path: &[u8]) -> io::Result<Vec<u8>> {
+/// user's rights. That directory and the socket's own name.
+fn entered(root: &OwnedFd, path: &[u8]) -> io::Result<(OwnedFd, Vec<u8>)> {
     let (parent, name) = split(path)?.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
     if name.len() > MOST_SOCKET_NAME {
         return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
@@ -284,7 +303,7 @@ fn entered(root: &OwnedFd, path: &[u8]) -> io::Result<Vec<u8>> {
     let directory =
         crate::files::in_root(root, parent.as_c_str(), OFlag::O_PATH | OFlag::O_DIRECTORY)?;
     nix::unistd::fchdir(&directory)?;
-    Ok(name)
+    Ok((directory, name))
 }
 
 fn refused_to_the_user(error: &io::Error) -> bool {
@@ -310,12 +329,12 @@ async fn connect_as(
         Spot::Port(_) => None,
     };
     let made = tokio::task::spawn_blocking(move || {
-        as_user(&user, || match (spot, root) {
+        as_user(&user, root.as_ref(), || match (spot, root.as_ref()) {
             (Spot::Port(address), _) => {
                 std::net::TcpStream::connect_timeout(&address, PATIENCE).map(Made::Tcp)
             }
             (Spot::Socket(path), Some(root)) => {
-                let name = entered(&root, &path)?;
+                let (_, name) = entered(root, &path)?;
                 std::os::unix::net::UnixStream::connect(Path::new(OsStr::from_bytes(&name)))
                     .map(Made::Unix)
             }
@@ -362,7 +381,7 @@ async fn bind_as(
 ) -> Result<Listener, Status> {
     enum Bound {
         Tcp(std::net::TcpListener),
-        Unix(std::os::unix::net::UnixListener, Vec<u8>),
+        Unix(std::os::unix::net::UnixListener, OwnedFd, Vec<u8>),
     }
     if let Spot::Port(address) = &spot
         && address.port() < LOWEST_PORT_OF_ANY_USER
@@ -374,35 +393,21 @@ async fn bind_as(
         Spot::Socket(_) => Some(world_root(world).map_err(|error| unbindable(&error))?),
         Spot::Port(_) => None,
     };
-    let (bound, directory) = tokio::task::spawn_blocking(move || {
-        let directory = match (&spot, &root) {
-            (Spot::Socket(path), Some(root)) => split(path)?
-                .map(|(parent, _)| {
-                    crate::files::in_root(
-                        root,
-                        parent.as_c_str(),
-                        OFlag::O_PATH | OFlag::O_DIRECTORY,
-                    )
-                    .map_err(io::Error::from)
-                })
-                .transpose()?,
-            _ => None,
-        };
-        let bound = as_user(&user, || match (spot, root) {
+    let theirs = copied(&user);
+    let bound = tokio::task::spawn_blocking(move || {
+        as_user(&user, root.as_ref(), || match (spot, root.as_ref()) {
             (Spot::Port(address), _) => std::net::TcpListener::bind(address).map(Bound::Tcp),
             (Spot::Socket(path), Some(root)) => {
-                let name = entered(&root, &path)?;
+                let (directory, name) = entered(root, &path)?;
                 nix::sys::stat::umask(Mode::from_bits_truncate(0o777 & !SOCKET_MODE));
                 std::os::unix::net::UnixListener::bind(Path::new(OsStr::from_bytes(&name)))
-                    .map(|listener| Bound::Unix(listener, name))
+                    .map(|listener| Bound::Unix(listener, directory, name))
             }
             (Spot::Socket(_), None) => Err(io::Error::from_raw_os_error(libc::ENOENT)),
-        });
-        Ok::<_, io::Error>((bound, directory))
+        })
     })
     .await
-    .map_err(|error| Status::internal(error.to_string()))?
-    .map_err(|error| unbindable(&error))?;
+    .map_err(|error| Status::internal(error.to_string()))?;
     let bound = match bound {
         Ok(bound) => bound,
         Err(error) if refused_to_the_user(&error) => return Err(not_allowed(named)),
@@ -414,9 +419,7 @@ async fn bind_as(
             .and_then(|()| TcpListener::from_std(listener))
             .map(Listener::Tcp)
             .map_err(|error| unbindable(&error)),
-        Bound::Unix(listener, name) => {
-            let directory =
-                directory.ok_or_else(|| Status::internal("the socket's directory is gone"))?;
+        Bound::Unix(listener, directory, name) => {
             let socket = Socket { directory, name };
             listener
                 .set_nonblocking(true)
@@ -425,6 +428,7 @@ async fn bind_as(
                     listener,
                     socket,
                     made: None,
+                    theirs: Some(theirs),
                 })
                 .map_err(|error| unbindable(&error))
         }
@@ -633,6 +637,10 @@ enum Listener {
         socket: Socket,
         /// The directory made for the socket, in the directory that holds it.
         made: Option<Socket>,
+        /// The user whose the socket (and the directory made for it) is: they
+        /// are removed with that user's own rights, so that a name the user
+        /// has put something else at is never removed for them by root.
+        theirs: Option<crate::spawn::Identity>,
     },
 }
 
@@ -653,20 +661,41 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        if let Self::Unix { socket, made, .. } = self {
-            let _ = nix::unistd::unlinkat(
-                &socket.directory,
-                socket.name.as_slice(),
-                nix::unistd::UnlinkatFlags::NoRemoveDir,
-            );
-            if let Some(made) = made {
+        if let Self::Unix {
+            socket,
+            made,
+            theirs,
+            ..
+        } = self
+        {
+            let remove = || {
                 let _ = nix::unistd::unlinkat(
-                    &made.directory,
-                    made.name.as_slice(),
-                    nix::unistd::UnlinkatFlags::RemoveDir,
+                    &socket.directory,
+                    socket.name.as_slice(),
+                    nix::unistd::UnlinkatFlags::NoRemoveDir,
                 );
-            }
+                if let Some(made) = made.as_ref() {
+                    let _ = nix::unistd::unlinkat(
+                        &made.directory,
+                        made.name.as_slice(),
+                        nix::unistd::UnlinkatFlags::RemoveDir,
+                    );
+                }
+                Ok(())
+            };
+            let _ = match theirs.as_ref() {
+                Some(user) => as_user(user, None, remove),
+                None => remove(),
+            };
         }
+    }
+}
+
+fn copied(user: &crate::spawn::Identity) -> crate::spawn::Identity {
+    crate::spawn::Identity {
+        uid: user.uid,
+        gid: user.gid,
+        groups: user.groups.clone(),
     }
 }
 
@@ -694,6 +723,7 @@ async fn bind(
                 listener,
                 socket,
                 made: None,
+                theirs: None,
             })
         }
     }
@@ -704,9 +734,10 @@ async fn bind(
 /// anything is at its path already; the socket in it is the owner's too.
 async fn bind_alone(
     world: Option<i32>,
-    owner: (u32, u32),
+    user: crate::spawn::Identity,
     path: Vec<u8>,
 ) -> Result<Listener, Status> {
+    let owner = (user.uid, user.gid);
     let Some((directory, name)) = path
         .iter()
         .rposition(|byte| *byte == b'/')
@@ -734,6 +765,7 @@ async fn bind_alone(
                 listener,
                 socket,
                 made: Some(made),
+                theirs: Some(user),
             }),
             Err(error) => {
                 let _ = nix::unistd::unlinkat(
@@ -812,7 +844,7 @@ pub async fn listen(
         (Some(user), None, Spot::Socket(path)) => {
             let user = crate::users::find(Path::new("/"), Some(&user))
                 .map_err(crate::exec::no_such_user)?;
-            bind_alone(machine.pid(), (user.identity.uid, user.identity.gid), path).await?
+            bind_alone(machine.pid(), user.identity, path).await?
         }
         (Some(_), None, Spot::Port(_)) => {
             return Err(Status::invalid_argument("only a socket is for a user"));

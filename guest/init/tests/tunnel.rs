@@ -838,3 +838,96 @@ async fn as_root_a_socket_listened_on_as_a_user_is_made_only_where_they_may() {
     drop(said);
     drop(running);
 }
+
+async fn gone_or_kept(path: &std::path::Path) -> bool {
+    for _ in 0..50 {
+        if std::fs::symlink_metadata(path).is_err() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+#[tokio::test]
+#[ignore = "needs root: ./check runs it with sudo"]
+async fn as_root_what_another_user_put_at_a_name_a_session_let_go_is_never_removed_for_it() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    assert_eq!(me().0, 0, "the test acts as two users, so it runs as root");
+    let (uid, gid, name) = SESSION;
+    let tmp = tempfile::tempdir().expect("a directory like /tmp");
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o1777))
+        .expect("anyone may make things in it, as in /tmp");
+    let assets = assets();
+    let (running, channel) = start(&assets).await;
+
+    let plain = tmp.path().join("plain.sock");
+    let said = InitClient::new(channel.clone())
+        .listen(listen_as(to_socket(&plain), name))
+        .await
+        .expect("the listen works");
+    drop(said);
+    assert!(gone_or_kept(&plain).await, "a socket let go is removed");
+
+    let named = tmp.path().join("f.sock");
+    let said = InitClient::new(channel.clone())
+        .listen(listen_as(to_socket(&named), name))
+        .await
+        .expect("the listen works");
+    assert!(
+        as_user(
+            (uid, gid),
+            "mv",
+            &[named.as_os_str(), tmp.path().join("away.sock").as_os_str()]
+        ),
+        "the session's user renames its socket away"
+    );
+    assert!(
+        as_user(
+            OTHER,
+            "sh",
+            &[
+                "-c".as_ref(),
+                "echo theirs > \"$0\"".as_ref(),
+                named.as_os_str()
+            ]
+        ),
+        "another user puts a file of its own at the name"
+    );
+    drop(said);
+    assert!(
+        !gone_or_kept(&named).await,
+        "the other user's file is never removed"
+    );
+    let kept = std::fs::symlink_metadata(&named).expect("still there");
+    assert_eq!((kept.uid(), kept.gid()), OTHER);
+    assert_eq!(std::fs::read(&named).expect("readable"), b"theirs\n");
+
+    let own = tmp.path().join("ssh-let-go");
+    let said = InitClient::new(channel.clone())
+        .listen(listen_for(&own.join("agent.sock"), name))
+        .await
+        .expect("the agent's listen works");
+    assert!(
+        as_user(
+            (uid, gid),
+            "mv",
+            &[own.as_os_str(), tmp.path().join("ssh-away").as_os_str()]
+        ),
+        "the session's user renames its own directory away"
+    );
+    assert!(
+        as_user(OTHER, "mkdir", &[own.as_os_str()]),
+        "another user makes one of its own there"
+    );
+    drop(said);
+    assert!(
+        !gone_or_kept(&own).await,
+        "the other user's directory is never removed"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&own).expect("still there").uid(),
+        OTHER.0
+    );
+    drop(running);
+}
