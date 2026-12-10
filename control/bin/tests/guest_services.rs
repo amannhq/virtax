@@ -6,7 +6,7 @@ use tonic::Code;
 use virtax_control_api::inside::inside_client::InsideClient;
 use virtax_control_api::machine::machine_client::MachineClient;
 use virtax_control_api::{PORT, inside, machine};
-use virtax_machine::proto::{FromOci, Inside, Start, UsesService, start};
+use virtax_machine::proto::{FromOci, Inside, Size, Start, UsesService, start};
 use virtax_program::testing::{Running, loopback, tcp};
 
 #[tokio::test]
@@ -67,11 +67,15 @@ async fn a_machine_is_given_only_the_guest_services_the_configuration_has() {
             start: Some(Start {
                 from: Some(start::From::Oci(Box::new(FromOci {
                     disk: "dsk_none".to_owned(),
+                    size: Some(Size {
+                        cpus: 1,
+                        memory: 1 << 30,
+                        most: None,
+                    }),
                     inside: Some(Inside {
                         services: vec![uses("nope")],
                         ..Default::default()
                     }),
-                    ..Default::default()
                 }))),
             }),
             on: Some("worker-0".to_owned()),

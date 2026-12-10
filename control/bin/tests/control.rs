@@ -21,9 +21,10 @@ use virtax_control_api::range::range_client::RangeClient;
 use virtax_control_api::secret::secret_client::SecretClient;
 use virtax_control_api::{PORT, cluster, disk, machine, network, range, secret};
 use virtax_machine::proto::{
-    BlockDevice, Described, Device, DiskInUse, Egress, FromOci, FromPoint, Inside, Matching,
-    NetDevice, OverLimit, Phase, PortOrRange, PortRange, Rule, RuleNotRead, Rules, Run, SecretRef,
-    Size, Start, device, egress, over_limit, port_or_range, rule, rule_not_read, start,
+    BlockDevice, Described, Device, DiskInUse, Egress, EnvValue, Environment, FromEfi, FromOci,
+    FromPoint, Inside, Matching, NetDevice, OverLimit, Phase, PortOrRange, PortRange, Rule,
+    RuleNotRead, Rules, Run, SecretFile, SecretRef, Size, Start, device, egress, env_value,
+    over_limit, port_or_range, rule, rule_not_read, start,
 };
 use virtax_program::testing::{Running, loopback, tcp};
 
@@ -1331,9 +1332,9 @@ async fn a_request_that_leaves_out_a_field_its_operation_needs_is_refused_as_not
         };
 
         let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
-        for start in [None, Some(Start { from: None })] {
+        for (field, start) in [("start", None), ("from", Some(Start { from: None }))] {
             not_given(
-                "start",
+                field,
                 machines
                     .create(machine::CreateRequest {
                         start,
@@ -1352,7 +1353,11 @@ async fn a_request_that_leaves_out_a_field_its_operation_needs_is_refused_as_not
                     start: Some(Start {
                         from: Some(start::From::Oci(Box::new(FromOci {
                             disk: "dsk_none".to_owned(),
-                            size: None,
+                            size: Some(Size {
+                                cpus: 1,
+                                memory: 1 << 30,
+                                most: None,
+                            }),
                             inside: None,
                         }))),
                     }),
@@ -1380,6 +1385,101 @@ async fn a_request_that_leaves_out_a_field_its_operation_needs_is_refused_as_not
                 })
                 .await
                 .unwrap_err(),
+        );
+        let oci = |size: Option<Size>, environment: Option<Environment>| {
+            Some(Start {
+                from: Some(start::From::Oci(Box::new(FromOci {
+                    disk: "dsk_none".to_owned(),
+                    size,
+                    inside: Some(Inside {
+                        environment,
+                        ..Default::default()
+                    }),
+                }))),
+            })
+        };
+        let efi = |size: Option<Size>| {
+            Some(Start {
+                from: Some(start::From::Efi(FromEfi {
+                    disk: "dsk_none".to_owned(),
+                    size,
+                })),
+            })
+        };
+        let sized = |cpus: u32, memory: u64| {
+            Some(Size {
+                cpus,
+                memory,
+                most: None,
+            })
+        };
+        let value = |value: Option<env_value::EnvValue>| Environment {
+            env: [("A".to_owned(), EnvValue { env_value: value })].into(),
+            ..Default::default()
+        };
+        let file = |secret: Option<SecretRef>| Environment {
+            files: vec![SecretFile {
+                path: "/run/f".to_owned(),
+                secret,
+                mode: None,
+                user: None,
+            }],
+            ..Default::default()
+        };
+        for (field, start) in [
+            ("size", oci(None, None)),
+            ("size", efi(None)),
+            ("cpus", oci(sized(0, 1 << 30), None)),
+            ("cpus", efi(sized(0, 1 << 30))),
+            ("memory", oci(sized(1, 0), None)),
+            ("memory", efi(sized(1, 0))),
+            ("env", oci(sized(1, 1 << 30), Some(value(None)))),
+            ("secret", oci(sized(1, 1 << 30), Some(file(None)))),
+        ] {
+            not_given(
+                field,
+                machines
+                    .create(machine::CreateRequest {
+                        start,
+                        described: named("m"),
+                        devices: Vec::new(),
+                        on: Some("worker-9".to_owned()),
+                    })
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        let given_whole = machines
+            .create(machine::CreateRequest {
+                start: oci(
+                    sized(1, 1 << 30),
+                    Some(Environment {
+                        env: [(
+                            "A".to_owned(),
+                            EnvValue {
+                                env_value: Some(env_value::EnvValue::Value("1".to_owned())),
+                            },
+                        )]
+                        .into(),
+                        ..file(Some(SecretRef {
+                            store: "sto_none".to_owned(),
+                            name: "F".to_owned(),
+                        }))
+                    }),
+                ),
+                described: named("m"),
+                devices: Vec::new(),
+                on: Some("worker-9".to_owned()),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            virtax_program::failure_detail::<virtax_machine::refused::NotGiven>(
+                &given_whole,
+                "virtax.NotGiven"
+            )
+            .is_none(),
+            "a start given whole is refused for something else: {given_whole:?}"
         );
         not_given(
             "device",
