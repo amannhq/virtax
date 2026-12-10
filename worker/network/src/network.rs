@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::iter;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -111,9 +111,9 @@ pub struct Network {
     device: u32,
     /// The machine each address belonged to at the last apply.
     owners: HashMap<Ipv4Addr, String>,
-    /// The nets that let nothing out because their rules cannot be carried
-    /// out, as the last apply left them: by address and machine.
-    shut: HashSet<(Ipv4Addr, String)>,
+    /// The nets here that let nothing out because their rules cannot be
+    /// carried out, as the last apply left them.
+    pub(crate) shut: crate::shut::Shut,
     /// Each tap set up here since this network was opened, and what for: the
     /// device it was set up on and the address its net carries. A tap asked
     /// for again as it was set up is left as it is.
@@ -206,7 +206,7 @@ impl Network {
             device,
             settings,
             owners: HashMap::new(),
-            shut: HashSet::new(),
+            shut: crate::shut::Shut::default(),
             tapped: HashMap::new(),
             dropped: Vec::new(),
         };
@@ -459,35 +459,7 @@ impl Network {
             located_nets.push(net);
         }
         let (egresses, closed) = entries::egresses(located_nets);
-        let newly = entries::newly_shut(&self.shut, &closed);
-        self.shut = closed
-            .iter()
-            .map(|closed| (closed.net.address, closed.net.owner.clone()))
-            .collect();
-        for (entries::Closed { net, why }, newly) in closed.iter().zip(newly) {
-            match net.place {
-                Place::Here { .. } if newly => warn!(
-                    machine = %net.owner,
-                    net = %net.name,
-                    address = %net.address,
-                    network = %net.network,
-                    "{why}: the net lets nothing out until its rules can be carried out; every other net is routed"
-                ),
-                Place::Here { .. } => debug!(
-                    machine = %net.owner,
-                    net = %net.name,
-                    address = %net.address,
-                    "{why}: the net still lets nothing out"
-                ),
-                Place::On { worker } => debug!(
-                    machine = %net.owner,
-                    net = %net.name,
-                    address = %net.address,
-                    %worker,
-                    "{why}: the net of a machine on another worker lets nothing out here"
-                ),
-            }
-        }
+        self.shut.say(&closed);
         let this = maps::Host {
             underlay: self.settings.underlay.octets(),
             kind: maps::host::THIS,

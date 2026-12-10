@@ -4,6 +4,11 @@ pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/virtax.machine.rs"));
 }
 
+/// What every operation of the API refuses alike.
+pub mod refused {
+    include!(concat!(env!("OUT_DIR"), "/virtax.rs"));
+}
+
 /// The most rules a net may have, counted as [`rules_counted`] counts them.
 pub const MOST_RULES: usize = 32;
 

@@ -450,3 +450,22 @@ async fn getting_or_listing_machines_is_one_call() {
     assert_eq!(client.machines().list().await.unwrap().len(), 2);
     assert_eq!(fake.methods(), ["Machine.Get", "Machine.List"]);
 }
+
+#[tokio::test]
+async fn a_net_whose_kept_egress_says_nothing_is_shown_as_letting_nothing_out() {
+    let (fake, client) = Fake::start().await;
+    let mut kept = placed("mch_1", model::Phase::Running);
+    for device in kept
+        .shape
+        .iter_mut()
+        .flat_map(|shape| shape.devices.iter_mut())
+    {
+        if let Some(model::device::Kind::Net(net)) = device.kind.as_mut() {
+            net.egress = Some(model::Egress { egress: None });
+        }
+    }
+    fake.state.put(kept);
+    let machine = client.machines().get("mch_1").await.unwrap();
+    let egress: Vec<&Egress> = machine.shape.nets().map(|net| &net.egress).collect();
+    assert_eq!(egress, [&Egress::Nothing]);
+}

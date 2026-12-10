@@ -129,11 +129,14 @@ export const byReason: Record<string, string> = {
   "the machine's worker, or init in the machine, does not answer": "unreachable",
   "what the machine was handed to start from does not match the way it boots": "wrong-fittings",
   "the machine cannot do this in the phase it is in": "wrong-phase",
+  "a part of a rule cannot be read": "rule-not-read",
   "hosts or certificates still use names in the zone": "zone-in-use",
   "another zone already covers this name, or a name under it": "zone-taken",
 };
 
 const known = new Set([
+  "rule-not-read",
+  "not-given",
   "api-unreachable",
   "connection-lost",
   "certificate-refused",

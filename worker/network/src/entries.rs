@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -97,21 +97,11 @@ pub(crate) fn egresses<'a>(
     (entries, closed)
 }
 
-/// For each closed net, whether it was not shut at the last apply: whether
-/// its verdict changes now, so that it is said loudly once and not again on
-/// every apply that leaves it shut.
-pub(crate) fn newly_shut(before: &HashSet<(Ipv4Addr, String)>, closed: &[Closed<'_>]) -> Vec<bool> {
-    closed
-        .iter()
-        .map(|closed| !before.contains(&(closed.net.address, closed.net.owner.clone())))
-        .collect()
-}
-
 /// How many entries a net's rules make: what [`MOST_RULES`] bounds.
 pub fn egress_entries(egress: &Egress) -> usize {
     match egress {
         Egress::Rules(rules) => rules.iter().map(|rule| flatten(rule).len()).sum(),
-        Egress::Everything | Egress::Nothing | Egress::Unread { .. } => 0,
+        Egress::Everything | Egress::Nothing | Egress::Unread { .. } | Egress::Unsaid => 0,
     }
 }
 
@@ -120,6 +110,7 @@ pub(crate) fn egress(address: Ipv4Addr, egress: &Egress) -> Result<maps::Egress,
     match egress {
         Egress::Everything => {}
         Egress::Nothing => entry.verdict = maps::verdict::NOTHING,
+        Egress::Unsaid => return Err(Error::EgressUnsaid { address }),
         Egress::Unread { rule, why } => {
             return Err(Error::RuleNotRead {
                 address,
@@ -375,11 +366,7 @@ mod tests {
 
     use virtax_network_maps::{self as maps, MOST_RULES};
 
-    use std::collections::HashSet;
-
-    use super::{
-        Changes, Located, always, changes, egress, egresses, net, newly_shut, number, replaces,
-    };
+    use super::{Changes, Located, always, changes, egress, egresses, net, number, replaces};
     use crate::{
         Action, Block, Egress, Error, NetRoute, NetworkId, Place, Ports, Position, Protocol, Rule,
     };
@@ -633,48 +620,23 @@ mod tests {
     }
 
     #[test]
-    fn a_shut_net_is_said_loudly_when_it_shuts_and_not_on_every_apply_after() {
-        let unread = || Egress::Unread {
-            rule: 0,
-            why: "70000 is not a port".to_owned(),
-        };
-        let mut shut: HashSet<(Ipv4Addr, String)> = HashSet::new();
-        let mut apply = |nets: &[NetRoute]| {
-            let (_, closed) = egresses(nets);
-            let newly = newly_shut(&shut, &closed);
-            shut = closed
-                .iter()
-                .map(|closed| (closed.net.address, closed.net.owner.clone()))
-                .collect();
-            closed
-                .iter()
-                .zip(newly)
-                .map(|(closed, newly)| (closed.net.address.octets()[3], newly))
-                .collect::<Vec<_>>()
-        };
-        let mut nets = vec![route(2, Egress::Everything), route(3, unread())];
-        assert_eq!(apply(&nets), [(3, true)], "loud when it shuts");
-        assert_eq!(apply(&nets), [(3, false)], "quiet while it stays shut");
-        nets.push(route(4, unread()));
+    fn a_net_whose_egress_says_nothing_lets_nothing_out_and_is_among_the_closed() {
+        let nets = vec![route(2, Egress::Everything), route(3, Egress::Unsaid)];
+        let (entries, closed) = egresses(&nets);
         assert_eq!(
-            apply(&nets),
-            [(3, false), (4, true)],
-            "another net that shuts is loud"
+            verdicts(&entries),
+            [
+                (2, maps::verdict::EVERYTHING, 0),
+                (3, maps::verdict::NOTHING, 0)
+            ]
         );
-        nets[1].egress = Egress::Nothing;
-        assert_eq!(apply(&nets), [(4, false)], "the corrected net is open");
-        nets[1].egress = unread();
-        assert_eq!(
-            apply(&nets),
-            [(3, true), (4, false)],
-            "loud when it shuts again"
-        );
-        nets[1].owner = "mch_other".to_owned();
-        assert_eq!(
-            apply(&nets),
-            [(3, true), (4, false)],
-            "loud for another machine that takes the address"
-        );
+        assert!(matches!(
+            closed.as_slice(),
+            [super::Closed {
+                why: Error::EgressUnsaid { .. },
+                ..
+            }]
+        ));
     }
 
     #[test]

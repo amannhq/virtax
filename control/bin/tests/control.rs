@@ -1213,6 +1213,94 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
             rules_counting(32),
             "no refused list is kept, not even in part"
         );
+
+        let not_given = |refused: tonic::Status| {
+            assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+            assert_eq!(refused.message(), "the request leaves out egress");
+            let detail: virtax_machine::refused::NotGiven =
+                virtax_program::failure_detail(&refused, "virtax.NotGiven")
+                    .expect("the refusal names the field");
+            assert_eq!(detail.field, "egress");
+        };
+        let says_nothing = Some(Egress { egress: None });
+        for (machine, egress) in [
+            (placed.id.clone(), None),
+            (placed.id.clone(), says_nothing.clone()),
+            ("mch_none".to_owned(), None),
+        ] {
+            not_given(
+                machines
+                    .egress(machine::EgressRequest {
+                        machine,
+                        net: "eth0".to_owned(),
+                        egress,
+                    })
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        let silent = Device {
+            kind: Some(device::Kind::Net(NetDevice {
+                name: "eth3".to_owned(),
+                network: network.id.clone(),
+                address: None,
+                egress: says_nothing,
+                names: Vec::new(),
+            })),
+        };
+        not_given(
+            machines
+                .create(machine::CreateRequest {
+                    devices: [oci(32).devices, vec![silent.clone()]].concat(),
+                    ..oci(32)
+                })
+                .await
+                .unwrap_err(),
+        );
+        not_given(
+            machines
+                .plug(machine::PlugRequest {
+                    machine: placed.id.clone(),
+                    device: Some(silent),
+                })
+                .await
+                .unwrap_err(),
+        );
+        let kept = machines
+            .get(machine::GetRequest {
+                machine: placed.id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            egress_of(&kept, "eth0"),
+            rules_counting(32),
+            "a request that leaves out egress changes nothing"
+        );
+        let open = machines
+            .plug(machine::PlugRequest {
+                machine: placed.id.clone(),
+                device: Some(Device {
+                    kind: Some(device::Kind::Net(NetDevice {
+                        name: "eth4".to_owned(),
+                        network: network.id.clone(),
+                        address: None,
+                        egress: None,
+                        names: Vec::new(),
+                    })),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            egress_of(&open, "eth4"),
+            Some(Egress {
+                egress: Some(egress::Egress::Everything(true)),
+            }),
+            "a net plugged without its optional egress lets everything out"
+        );
     })
     .await
     .expect("the test ends in time");

@@ -11,6 +11,11 @@ use crate::names::NodeName;
 
 pub const MTU: u16 = virtax_network::MTU;
 
+const _: () = assert!(
+    virtax_machine::MOST_RULES == virtax_network::MOST_RULES,
+    "the API lets in no more rules than a worker carries out"
+);
+
 pub fn gateway(addresses: Block) -> Ipv4Addr {
     Ipv4Addr::from_bits(
         (addresses.address() & addresses.mask())
@@ -90,10 +95,15 @@ fn ipv6_block(text: &str) -> bool {
         && prefix.is_none_or(|prefix| prefix.parse::<u8>().is_ok_and(|length| length <= 128))
 }
 
+/// What a net may send out, as the state says it. A net whose egress says
+/// nothing lets nothing out, and the worker says so: an older build stored
+/// one when an Egress call gave none or an empty one, or a create or a plug
+/// gave an empty one (a net made without one gets everything).
 fn egress(egress: Option<&model::Egress>) -> Egress {
     match egress.and_then(|egress| egress.egress.as_ref()) {
-        None | Some(model::egress::Egress::Everything(true)) => Egress::Everything,
+        Some(model::egress::Egress::Everything(true)) => Egress::Everything,
         Some(model::egress::Egress::Everything(false)) => Egress::Nothing,
+        None => Egress::Unsaid,
         Some(model::egress::Egress::Rules(rules)) => {
             let mut read = Vec::with_capacity(rules.rules.len());
             for (at, written) in rules.rules.iter().enumerate() {
@@ -440,6 +450,40 @@ mod tests {
                 "{rules:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_net_whose_egress_says_nothing_is_read_as_said_nothing() {
+        let with = |egress: Option<model::Egress>| {
+            let mut placed = machine("mch_a", "worker-0", "10.64.0.2");
+            if let Some(model::device::Kind::Net(net)) = placed
+                .shape
+                .as_mut()
+                .and_then(|shape| shape.devices.first_mut())
+                .and_then(|device| device.kind.as_mut())
+            {
+                net.egress = egress;
+            }
+            let state = cluster::State {
+                members: vec![worker("worker-0", "10.1.0.1")],
+                machines: vec![placed],
+                ..Default::default()
+            };
+            routes(&state, 7, &"worker-0".into(), &|machine, net| {
+                format!("t-{machine}-{net}")
+            })
+            .nets[0]
+                .egress
+                .clone()
+        };
+        assert_eq!(with(Some(model::Egress { egress: None })), Egress::Unsaid);
+        assert_eq!(with(None), Egress::Unsaid);
+        assert_eq!(
+            with(Some(model::Egress {
+                egress: Some(model::egress::Egress::Everything(true)),
+            })),
+            Egress::Everything
+        );
     }
 
     #[test]

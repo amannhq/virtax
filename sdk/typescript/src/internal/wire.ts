@@ -100,10 +100,13 @@ function resolve(target: string): string {
 
 function protoFiles(): string[] {
   const control = resolve(join("virtax", "control"));
-  return readdirSync(control)
-    .filter((file) => file.endsWith(".proto"))
-    .sort()
-    .map((file) => `virtax/control/${file}`);
+  return [
+    ...readdirSync(control)
+      .filter((file) => file.endsWith(".proto"))
+      .sort()
+      .map((file) => `virtax/control/${file}`),
+    "virtax/not_given.proto",
+  ];
 }
 
 export const conversion = { longs: Number, enums: String, defaults: true, oneofs: true } as const;

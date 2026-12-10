@@ -35,7 +35,7 @@ pub use disk::{
     ListDisks, Password, ReadyDisk, UpdateDisk,
 };
 pub use error::{
-    Class, Conflict, Error, Exhausted, Forbidden, Invalid, Limited, Missing, Transport,
+    Class, Conflict, Error, Exhausted, Forbidden, Invalid, Limited, Missing, RulePart, Transport,
     Unavailable, Unready,
 };
 pub use hosts::{

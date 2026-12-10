@@ -6,6 +6,7 @@ mod netlink;
 mod network;
 mod outside;
 mod programs;
+mod shut;
 mod system;
 #[cfg(test)]
 mod tests;
