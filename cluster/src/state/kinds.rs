@@ -4,6 +4,7 @@
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
+use super::derived::Derived;
 use super::table::{Kind, NoIndexes, Table, Untaken};
 use super::touched::{Rows, Touched};
 use crate::proto;
@@ -20,6 +21,14 @@ pub trait Held: Kind {
     fn table_mut(tables: &mut Tables) -> &mut Table<Self>;
     fn touched(touched: &Touched) -> &Option<Rows<Self>>;
     fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>>;
+
+    /// Feeds what is derived from several kinds with one write of a row:
+    /// its row before and after (`None` where there was none). Called by
+    /// every put and delete, and with every row when a state is taken in.
+    /// A kind that refers to nothing derived feeds nothing.
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        let _ = (derived, before, after);
+    }
 }
 
 /// The ACME accounts, one per issuer: the one write puts an issuer's
@@ -52,6 +61,14 @@ impl Held for Accounts {
 
     fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
         touched.accounts_mut()
+    }
+
+    #[cfg(test)]
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        derived.directories.moved(
+            before.map(|row| row.directory.clone()),
+            after.map(|row| row.directory.clone()),
+        );
     }
 }
 
@@ -126,6 +143,16 @@ impl Tables {
         Ok(Self {
             accounts: Table::of(read::<Accounts>(whole)?)?,
         })
+    }
+
+    /// What every kind's rows feed, worked out from all of them: a walk of
+    /// every table, made whenever a state is taken in.
+    pub(super) fn derived(&self) -> Derived {
+        let mut derived = Derived::default();
+        for row in self.accounts.ordered_rows() {
+            Accounts::feed(&mut derived, None, Some(row));
+        }
+        derived
     }
 
     /// Every kind taken in whole with none of its rows: the tables of an

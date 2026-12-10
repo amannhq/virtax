@@ -84,10 +84,12 @@ use std::ops::{Deref, DerefMut};
 use crate::proto;
 
 pub mod declare;
+pub mod derived;
 pub mod kinds;
 pub mod table;
 pub mod touched;
 
+pub use derived::{Counted, Derived, LayerRef};
 pub use kinds::{Accounts, Held, Tables, Unreadable};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
@@ -110,6 +112,8 @@ pub struct State {
     /// The agreed state without the kinds held as tables.
     agreed: proto::State,
     tables: Tables,
+    /// Worked out from the tables, and kept with them.
+    derived: Derived,
     touched: Touched,
 }
 
@@ -120,6 +124,7 @@ impl Clone for State {
         Self {
             agreed: self.agreed.clone(),
             tables: self.tables.clone(),
+            derived: self.derived.clone(),
             touched: Touched::default(),
         }
     }
@@ -136,6 +141,7 @@ impl State {
         let tables = Tables::read(whole, &mut touched)?;
         Ok(Self {
             agreed,
+            derived: tables.derived(),
             tables,
             touched,
         })
@@ -237,12 +243,18 @@ impl State {
         K::table(&self.tables)
     }
 
+    /// What is worked out from the rows of several kinds.
+    pub fn derived(&self) -> &Derived {
+        &self.derived
+    }
+
     /// Puts `row` under its key, as [`Table`] says, and notes it touched.
     /// A kind with a unique index can be refused, and its change's code then
     /// refuses the change in its own words; a kind without one cannot.
     pub fn put<K: Held>(&mut self, row: K::Row) -> Result<Option<K::Row>, ClashOf<K>> {
         let key = K::key(&row);
         let (at, before) = K::table_mut(&mut self.tables).put(row.clone())?;
+        K::feed(&mut self.derived, before.as_ref(), Some(&row));
         self.touched.wrote::<K>(
             key,
             before.clone().map(|row| Placed { at, row }),
@@ -254,6 +266,7 @@ impl State {
     /// Takes the row of `key` out, as [`Table`] says, and notes it touched.
     pub fn delete<K: Held>(&mut self, key: &K::Key) -> Option<K::Row> {
         let (at, before) = K::table_mut(&mut self.tables).delete(key)?;
+        K::feed(&mut self.derived, Some(&before), None);
         self.touched.wrote::<K>(
             key.clone(),
             Some(Placed {
@@ -303,6 +316,7 @@ impl From<proto::State> for State {
         let tables = Tables::none(&mut touched);
         Self {
             agreed,
+            derived: tables.derived(),
             tables,
             touched,
         }
