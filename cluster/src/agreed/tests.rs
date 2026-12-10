@@ -321,3 +321,31 @@ async fn one_change_wakes_a_waiting_follower_with_nothing_told_after_it() {
         drop(told);
     }
 }
+
+/// A follower that finds nothing for it and then sees the node gone must not
+/// have missed a change told in between: `Closed` comes only once every
+/// change told is heard. Many short rounds, the sender on a thread of its own
+/// telling a few changes and going at once, the follower polling.
+#[test]
+fn closed_is_never_said_while_a_change_told_before_it_is_unheard() {
+    for round in 0..20_000u64 {
+        let told = Sender::new();
+        let mut follower = told.subscribe();
+        let telling = std::thread::spawn(move || {
+            for index in 1..=3 {
+                told.send(change(index, 64));
+            }
+        });
+        let mut heard = 0;
+        loop {
+            match follower.try_recv() {
+                Ok(_) => heard += 1,
+                Err(TryRecvError::Empty) => std::hint::spin_loop(),
+                Err(TryRecvError::Closed) => break,
+                Err(TryRecvError::Lagged(missed)) => panic!("round {round}: lagged {missed}"),
+            }
+        }
+        telling.join().expect("the sender ends well");
+        assert_eq!(heard, 3, "round {round}: closed after {heard} of 3 changes");
+    }
+}
