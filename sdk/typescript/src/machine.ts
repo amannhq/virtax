@@ -239,8 +239,8 @@ export interface Machines {
    * Removes the machine, then its boot disk alone (`"boot"`) or every disk it leaves (`"all"`), one `disk.remove`
    * after another, and answers the disks removed and those still left. The first disk that cannot be removed ends it
    * with that disk's failure; the machine and the disks before that one are removed by then. An answer that names no
-   * disk at all, as a control node of a build before it named them gives, ends it with `disks-not-said`: no disk is
-   * removed, and the machine is.
+   * disk at all, as a control node of a build before it named them gives, or one that could not tell which disks the
+   * machine had at that change, ends it with `disks-not-said`: no disk is removed, and the machine is.
    */
   remove(machine: Ref<Machine>, options: { disks: "boot" | "all" }): Promise<{ removed: MachineId; disks: DiskId[]; left: DiskId[] }>;
 

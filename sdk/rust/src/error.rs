@@ -1102,8 +1102,9 @@ pub enum Unavailable {
         /// The worker it moved to.
         on: NodeName,
     },
-    /// A machine was removed with its disks, and the control node did not say which disks it had, as a control node
-    /// of a build before it named them answers: none of them was removed. The machine is removed.
+    /// A machine was removed with its disks, and the control node did not say which disks it had: one of a build
+    /// before it named them, or one that could not tell which disks the machine had at the change that removed it.
+    /// None of them was removed; the machine is, and its disks are still there to be removed one by one.
     DisksNotSaid {
         /// The machine.
         machine: MachineId,

@@ -155,9 +155,13 @@ impl Watching {
         };
         let mut between = Vec::new();
         loop {
-            let next = tokio::time::timeout(SEEN_WITHIN, changes.recv())
-                .await
-                .map_err(|_| "the removal was not seen among this node's changes in time")?;
+            let Ok(next) = tokio::time::timeout(SEEN_WITHIN, changes.recv()).await else {
+                return Err(if repository.snapshots_installed() == self.installed {
+                    "the removal was not seen among this node's changes in time"
+                } else {
+                    "a snapshot replaced this node's state meanwhile"
+                });
+            };
             let agreed = match next {
                 Ok(agreed) => agreed,
                 Err(RecvError::Lagged(_)) => return Err("this node fell behind its changes"),
