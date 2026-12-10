@@ -3,7 +3,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use prost::Message as _;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use virtax_cluster::proto::{Change, CreateNetwork, change};

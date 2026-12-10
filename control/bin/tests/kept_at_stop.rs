@@ -1,7 +1,6 @@
 use std::net::SocketAddr;
 use std::process::Command;
 
-use prost::Message;
 use virtax_control_api::PORT;
 use virtax_program::testing::{Running, loopback, tcp};
 
@@ -53,7 +52,7 @@ async fn a_control_node_that_stops_keeps_every_change_it_applied() {
         let state: Vec<u8> = kept
             .query_row("SELECT state FROM kept", [], |row| row.get(0))
             .unwrap();
-        let state = virtax_cluster::proto::State::decode(state.as_slice()).unwrap();
+        let state = virtax_cluster::state::State::decode(&state).unwrap();
         let held: Vec<String> = state
             .keys
             .iter()

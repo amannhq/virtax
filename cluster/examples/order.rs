@@ -76,7 +76,6 @@ lists!(
     stores,
     keys,
     challenges,
-    accounts,
     volumes,
     segments,
     layers,

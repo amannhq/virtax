@@ -10,7 +10,6 @@
     reason = "a tool that compares two agreed states read from files, field by field"
 )]
 
-use prost::Message;
 use virtax_cluster::apply::{Outcome, apply};
 use virtax_cluster::proto::{Change, RaiseRules, State, change};
 
@@ -32,7 +31,9 @@ fn main() -> std::io::Result<()> {
     let bytes: Vec<u8> = connection
         .query_row("SELECT state FROM kept", [], |row| row.get(0))
         .map_err(std::io::Error::other)?;
-    let before = State::decode(bytes.as_slice()).map_err(std::io::Error::other)?;
+    let before: State = virtax_cluster::state::State::decode(&bytes)
+        .map_err(std::io::Error::other)?
+        .into_rest();
     let mut after = before.clone();
     let outcome = apply(
         &mut after,
@@ -69,7 +70,6 @@ fn main() -> std::io::Result<()> {
         stores,
         keys,
         challenges,
-        accounts,
         volumes,
         segments,
         layers,

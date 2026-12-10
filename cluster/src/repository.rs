@@ -24,21 +24,42 @@ pub struct Repository {
     overrides: Mutex<Overrides>,
     merged: Mutex<Option<Merged>>,
     light: Mutex<Option<Merged>>,
+    /// How many of this node's own changes making its views has looked at.
+    #[cfg(test)]
+    looked: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
 struct Overrides {
     changes: Vec<Change>,
-    generation: u64,
-    /// Moves only with a change that is not of the pool: see
-    /// [`Repository::merged_light`].
-    light_generation: u64,
+    /// The changes that are not of the pool, in their order: the light
+    /// view's, kept as they come and go so that reading it never goes
+    /// through the pool's.
+    light: Vec<Change>,
+    /// Moves with every change forgotten: a view made before is then made
+    /// again, where an appended change is only applied to it.
+    forgotten: u64,
+    /// Moves with every change forgotten that is not of the pool.
+    light_forgotten: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SORTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many changes this thread has sorted into the pool's and the rest.
+#[cfg(test)]
+pub(crate) fn sorted() -> u64 {
+    SORTED.get()
 }
 
 /// Whether `change` is one of the pool's: a place granted or given back.
 /// Those come by the thousand under load, and nothing that reads the light
 /// view needs this node's own that are not agreed yet.
 fn of_the_pool(change: &Change) -> bool {
+    #[cfg(test)]
+    SORTED.set(SORTED.get() + 1);
     matches!(
         &change.change,
         Some(crate::proto::change::Change::Reported(
@@ -57,8 +78,62 @@ fn of_the_pool(change: &Change) -> bool {
 /// what it was made from.
 struct Merged {
     agreed: Arc<State>,
-    generation: u64,
+    /// How many changes had been forgotten when it was made.
+    forgotten: u64,
+    /// How many of this node's own changes, in their order, it holds.
+    applied: usize,
     state: Arc<State>,
+}
+
+/// How a view is made from the one made before, read under the changes'
+/// lock: what it is made from, and the changes it applies.
+enum Making {
+    /// The view made before holds every change: it is the view.
+    Made(Arc<State>),
+    /// The changes appended since: applied to the view made before.
+    Appended(Arc<State>, Vec<Change>),
+    /// Every change, applied to the agreed state: the version moved, or a
+    /// change was forgotten.
+    Anew(Vec<Change>),
+}
+
+/// The view of `agreed` with this node's `changes` on top, from the one made
+/// before (`made`): see [`Repository::merged`].
+/// It looks at no change when the view made before holds them all, at the
+/// appended ones alone when some were appended, and at every one only when
+/// the version moved or a change was forgotten.
+fn making(
+    made: &Option<Merged>,
+    agreed: &Arc<State>,
+    forgotten: u64,
+    changes: &[Change],
+) -> Making {
+    match made {
+        Some(made)
+            if Arc::ptr_eq(&made.agreed, agreed)
+                && made.forgotten == forgotten
+                && made.applied <= changes.len() =>
+        {
+            match made.applied == changes.len() {
+                true => Making::Made(Arc::clone(&made.state)),
+                false => {
+                    Making::Appended(Arc::clone(&made.state), changes[made.applied..].to_vec())
+                }
+            }
+        }
+        _ => Making::Anew(changes.to_vec()),
+    }
+}
+
+/// Applies `changes` to `from`, as this node's own.
+fn applied(from: &State, changes: Vec<Change>, node: &str) -> State {
+    let mut state = State::clone(from);
+    tracing::dispatcher::with_default(&crate::quiet::QUIET, || {
+        for change in changes {
+            let _ = apply::apply_own(&mut state, change, node);
+        }
+    });
+    state
 }
 
 impl Repository {
@@ -69,16 +144,17 @@ impl Repository {
             overrides: Mutex::new(Overrides::default()),
             merged: Mutex::new(None),
             light: Mutex::new(None),
+            #[cfg(test)]
+            looked: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     pub fn register(&self, change: Change) {
         if let Ok(mut overrides) = self.overrides.lock() {
             if !of_the_pool(&change) {
-                overrides.light_generation += 1;
+                overrides.light.push(change.clone());
             }
             overrides.changes.push(change);
-            overrides.generation += 1;
         }
     }
 
@@ -90,9 +166,16 @@ impl Repository {
                 .position(|registered| registered == change)
         {
             overrides.changes.remove(at);
-            overrides.generation += 1;
+            overrides.forgotten += 1;
             if !of_the_pool(change) {
-                overrides.light_generation += 1;
+                if let Some(at) = overrides
+                    .light
+                    .iter()
+                    .position(|registered| registered == change)
+                {
+                    overrides.light.remove(at);
+                }
+                overrides.light_forgotten += 1;
             }
         }
     }
@@ -144,39 +227,62 @@ impl Repository {
     /// The agreed state with this node's own changes on top; see
     /// [`Repository::merged`].
     pub fn state(&self) -> crate::proto::State {
-        self.merged().agreed().clone()
+        self.merged().rest()
     }
 
-    /// The agreed state with this node's own changes on top, made once for
-    /// each agreed state and each change of this node's own and shared by every
-    /// caller until either moves on. The changes and the agreed state are read
+    /// The agreed state with this node's own changes on top: what this node
+    /// would see if its changes still on their way were applied, in their
+    /// order, to the version it has. It is not a prediction of what they come
+    /// to once agreed: one refused here may be applied at the leader, and the
+    /// other way round. Made once for each agreed state and each change of
+    /// this node's own and shared by every caller until either moves on: a
+    /// change appended is applied to the view made before, so a burst of them
+    /// costs by what each touches; a version that moves, or a change
+    /// forgotten, makes it anew. The changes and the agreed state are read
     /// together under the changes' lock, changes first.
     pub fn merged(&self) -> Arc<State> {
         let mut merged = self
             .merged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (generation, changes, agreed) = {
+        let (forgotten, count, making, agreed) = {
             let overrides = self
                 .overrides
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (_, agreed) = self.agreed();
-            if let Some(made) = merged.as_ref()
-                && Arc::ptr_eq(&made.agreed, &agreed)
-                && made.generation == overrides.generation
-            {
-                return Arc::clone(&made.state);
-            }
-            (overrides.generation, overrides.changes.clone(), agreed)
+            let making = making(&merged, &agreed, overrides.forgotten, &overrides.changes);
+            (overrides.forgotten, overrides.changes.len(), making, agreed)
         };
-        let state = match changes.is_empty() {
-            true => Arc::clone(&agreed),
-            false => Arc::new(merge(|| changes, || Arc::clone(&agreed), &self.node)),
+        self.made(&mut merged, agreed, forgotten, count, making)
+    }
+
+    fn made(
+        &self,
+        merged: &mut Option<Merged>,
+        agreed: Arc<State>,
+        forgotten: u64,
+        applied: usize,
+        making: Making,
+    ) -> Arc<State> {
+        #[cfg(test)]
+        self.looked.fetch_add(
+            match &making {
+                Making::Made(_) => 0,
+                Making::Appended(_, changes) | Making::Anew(changes) => changes.len() as u64,
+            },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let state = match making {
+            Making::Made(state) => state,
+            Making::Appended(from, changes) => Arc::new(self::applied(&from, changes, &self.node)),
+            Making::Anew(changes) if changes.is_empty() => Arc::clone(&agreed),
+            Making::Anew(changes) => Arc::new(self::applied(&agreed, changes, &self.node)),
         };
         *merged = Some(Merged {
             agreed,
-            generation,
+            forgotten,
+            applied,
             state: Arc::clone(&state),
         });
         state
@@ -197,45 +303,26 @@ impl Repository {
     }
 
     /// The agreed state with this node's own changes on top, except the
-    /// pool's that are not agreed yet: made once for each agreed state and
-    /// each change of this node's own that is not of the pool, so the places
-    /// it grants and gives back, however many, neither make it again nor are
-    /// replayed into it. What reads it sees those only once they are agreed.
+    /// pool's that are not agreed yet, made as [`Repository::merged`] is from
+    /// the changes that are not of the pool: the places it grants and gives
+    /// back, however many, neither make it again nor are replayed into it.
+    /// What reads it sees those only once they are agreed.
     pub fn merged_light(&self) -> Arc<State> {
         let mut light = self
             .light
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (generation, changes, agreed) = {
+        let (forgotten, count, making, agreed) = {
             let overrides = self
                 .overrides
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (_, agreed) = self.agreed();
-            if let Some(made) = light.as_ref()
-                && Arc::ptr_eq(&made.agreed, &agreed)
-                && made.generation == overrides.light_generation
-            {
-                return Arc::clone(&made.state);
-            }
-            let changes: Vec<Change> = overrides
-                .changes
-                .iter()
-                .filter(|change| !of_the_pool(change))
-                .cloned()
-                .collect();
-            (overrides.light_generation, changes, agreed)
+            let count = overrides.light.len();
+            let making = making(&light, &agreed, overrides.light_forgotten, &overrides.light);
+            (overrides.light_forgotten, count, making, agreed)
         };
-        let state = match changes.is_empty() {
-            true => Arc::clone(&agreed),
-            false => Arc::new(merge(|| changes, || Arc::clone(&agreed), &self.node)),
-        };
-        *light = Some(Merged {
-            agreed,
-            generation,
-            state: Arc::clone(&state),
-        });
-        state
+        self.made(&mut light, agreed, forgotten, count, making)
     }
 
     /// Waits until this node's copy of the state holds the change at `at`;
@@ -367,6 +454,7 @@ mod until_tests;
 /// Nothing is logged as they are applied: a view is made again and again
 /// while a change is on its way, and what applying it says belongs to the
 /// agreed change, which every node applies once.
+#[cfg(test)]
 fn merge(
     overrides: impl FnOnce() -> Vec<Change>,
     agreed: impl FnOnce() -> Arc<State>,
@@ -623,3 +711,9 @@ mod light_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod view_tests;
+
+#[cfg(test)]
+mod forget_tests;

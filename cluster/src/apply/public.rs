@@ -1640,16 +1640,17 @@ pub fn proof_name(hostname: &str) -> String {
     )
 }
 
-pub(super) fn acme_account(state: &mut proto::State, account: proto::AcmeAccount) -> Applied {
+pub(super) fn acme_account(
+    state: &mut crate::state::State,
+    account: proto::AcmeAccount,
+) -> Applied {
     given(&account.issuer, "the issuer the account is made with")?;
     given(&account.directory, "the directory the account is made with")?;
     if account.credentials.is_empty() {
         return Err(malformed("the account's sealed credentials"));
     }
-    state
-        .accounts
-        .retain(|known| known.issuer != account.issuer);
-    state.accounts.push(account);
+    state.delete::<crate::state::Accounts>(&account.issuer);
+    let Ok(_) = state.put::<crate::state::Accounts>(account);
     Ok(Answer::of(&proto::Noted {}))
 }
 
@@ -1752,6 +1753,15 @@ mod tests {
 
     fn run(state: &mut proto::State, change: Change) -> Outcome {
         apply(
+            state,
+            proto::Change {
+                change: Some(change),
+            },
+        )
+    }
+
+    fn run_held(state: &mut crate::state::State, change: Change) -> Outcome {
+        super::super::apply_to(
             state,
             proto::Change {
                 change: Some(change),
@@ -2348,24 +2358,70 @@ mod tests {
         ));
         assert!(state.zones[0].records.is_empty());
         assert!(state.challenges.is_empty());
-        done::<proto::Noted>(run(
-            &mut state,
+        let mut held = crate::state::State::from(state.clone());
+        done::<proto::Noted>(run_held(
+            &mut held,
             Change::AcmeAccount(proto::AcmeAccount {
                 issuer: String::from("le"),
                 directory: String::from("https://acme.example/dir"),
                 credentials: vec![1, 2, 3],
             }),
         ));
-        done::<proto::Noted>(run(
-            &mut state,
+        done::<proto::Noted>(run_held(
+            &mut held,
             Change::AcmeAccount(proto::AcmeAccount {
                 issuer: String::from("le"),
                 directory: String::from("https://other.example/dir"),
                 credentials: vec![4],
             }),
         ));
-        assert_eq!(state.accounts.len(), 1);
-        assert_eq!(state.accounts[0].credentials, [4]);
+        let accounts = held.table::<crate::state::Accounts>();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(
+            accounts
+                .get(&String::from("le"))
+                .map(|account| account.credentials.clone()),
+            Some(vec![4])
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the change writes a table")]
+    fn an_account_is_never_applied_to_the_rest_of_a_state_alone() {
+        let mut rest = proto::State::default();
+        let _ = run(
+            &mut rest,
+            Change::AcmeAccount(proto::AcmeAccount {
+                issuer: String::from("le"),
+                directory: String::from("https://x.example/dir"),
+                credentials: vec![1],
+            }),
+        );
+    }
+
+    #[test]
+    fn an_account_made_again_for_its_issuer_goes_last() {
+        let mut held = crate::state::State::default();
+        for (issuer, credential) in [("a", 1u8), ("b", 2), ("a", 3)] {
+            done::<proto::Noted>(run_held(
+                &mut held,
+                Change::AcmeAccount(proto::AcmeAccount {
+                    issuer: String::from(issuer),
+                    directory: String::from("https://x.example/dir"),
+                    credentials: vec![credential],
+                }),
+            ));
+        }
+        let order: Vec<(String, Vec<u8>)> = held
+            .table::<crate::state::Accounts>()
+            .in_order()
+            .map(|account| (account.issuer.clone(), account.credentials.clone()))
+            .collect();
+        assert_eq!(
+            order,
+            [(String::from("b"), vec![2]), (String::from("a"), vec![3])],
+            "the account made again replaces the old one and goes last"
+        );
     }
 
     fn own(

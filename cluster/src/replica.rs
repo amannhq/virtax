@@ -1,7 +1,6 @@
 use openraft::async_runtime::watch::WatchReceiver;
 use openraft::raft::{AppendEntriesRequest, VoteRequest};
 use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
-use prost::Message;
 use serde::Serialize;
 use tonic::{Request, Response, Status};
 
@@ -81,7 +80,7 @@ impl replica_server::Replica for Replica {
         let at = request.at;
         let snapshot = SnapshotOf::<Types, Vec<u8>> {
             meta,
-            snapshot: request.state.unwrap_or_default().encode_to_vec(),
+            snapshot: request.state,
         };
         let result = raft.install_full_snapshot(vote, snapshot).await;
         Ok(Response::new(RestoreAnswer {
@@ -104,3 +103,6 @@ impl replica_server::Replica for Replica {
         }))
     }
 }
+
+#[cfg(test)]
+mod wire_tests;

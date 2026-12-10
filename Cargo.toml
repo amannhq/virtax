@@ -105,6 +105,8 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "for
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+rpds = "1"
+smallvec = "1"
 ssh-key = { version = "0.6", features = ["ed25519", "getrandom", "std"] }
 signal-hook = "0.3"
 tar = "0.4"
@@ -140,6 +142,7 @@ zerocopy = "0.8"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+deprecated = "deny"
 
 [workspace.lints.cargo]
 unused_dependencies = "warn"

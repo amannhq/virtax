@@ -128,7 +128,7 @@ pub async fn start(
 /// state it starts from (purged past it), and a copy this build is held up on.
 /// Never point it at a keep a node uses: it writes the base over the kept
 /// state.
-pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::proto::State)> {
+pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::state::State)> {
     use openraft::storage::RaftLogStorage;
     let index_of = |applied: String| {
         serde_json::from_str::<Option<openraft::type_config::alias::LogIdOf<Types>>>(&applied)
@@ -204,7 +204,11 @@ pub async fn replay(keep: &Path) -> std::io::Result<(Option<u64>, u64, crate::pr
         return Err(std::io::Error::other(format!("held up: {why}")));
     }
     let current = machine.shared().current();
-    Ok((kept, current.at.0, current.state.agreed().clone()))
+    Ok((
+        kept,
+        current.at.0,
+        crate::state::State::clone(&current.state),
+    ))
 }
 
 /// `start`, for a build that applies `applies`.
