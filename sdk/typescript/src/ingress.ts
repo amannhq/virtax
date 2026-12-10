@@ -59,7 +59,8 @@ export interface Host extends Described {
   readonly id: HostId;
   readonly hostname: string;
   readonly mode: HostMode;
-  readonly to: { readonly machine: MachineId; readonly port: number };
+  /** Where the host sends its connections: not there when it was made or pointed so, and once the machine it pointed at has been removed, until it is pointed at a machine. */
+  readonly to?: { readonly machine: MachineId; readonly port: number };
   readonly certificate?: CertificateId;
   readonly from?: readonly string[];
   readonly proxyProtocol?: boolean;

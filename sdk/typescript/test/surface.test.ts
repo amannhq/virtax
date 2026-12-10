@@ -255,3 +255,18 @@ test("the fake refuses to remove a network a machine still has a net on, names a
   const ran = await client.machine.exec(machine, ["uname", "-a"]);
   expect([ran.code, new TextDecoder().decode(ran.output)]).toEqual([0, "Linux fake 6.18.0 x86_64 GNU/Linux\n"]);
 });
+
+test("a host made or pointed nowhere has no target, and loses it with the machine it pointed at", async () => {
+  const machine = await aMachine();
+  const nowhere = await client.host.create({ hostname: "nowhere.example.com" });
+  expect(nowhere.to).toBeUndefined();
+  const there = await client.host.create({ hostname: "there.example.com", to: { machine, port: 80 } });
+  expect(there.to).toEqual({ machine: machine.id, port: 80 });
+  expect((await client.host.list({ machine })).map((host) => host.id)).toEqual([there.id]);
+  expect((await client.host.list()).map((host) => host.to)).toEqual([undefined, { machine: machine.id, port: 80 }]);
+  expect((await client.host.point(there, undefined)).to).toBeUndefined();
+  await client.host.point(there, { machine, port: 8080 });
+  await client.machine.stop(machine);
+  await client.machine.remove(machine);
+  expect((await client.host.get(there)).to).toBeUndefined();
+});

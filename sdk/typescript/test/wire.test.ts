@@ -289,3 +289,19 @@ test("a machine to bring back says which worker it moved to and whether that wor
     expect((error as VirtaxError).failure as unknown).toEqual(expected);
   }
 });
+
+test("a host that points nowhere reads with no target, as the control API answers it", async () => {
+  const nowhere = { id: "hst_h1", hostname: "a.example.com", mode: "MODE_HTTP", to: null, from: [], wakes: false, dns: "owner", owner: { addresses: [] }, ready: true, labels: {}, tags: [], made: { seconds: 1, nanos: 0 } };
+  const somewhere = { ...nowhere, id: "hst_h2", hostname: "b.example.com", to: { machine: "mch_m1", port: 80 } };
+  const { to: _, ...absent } = { ...nowhere, id: "hst_h3", hostname: "c.example.com" };
+  await serve({
+    "Host.List": () => ({ hosts: [nowhere, somewhere, absent] }),
+    "Host.Get": () => nowhere,
+    "Host.Point": () => nowhere,
+  });
+  const c = await client();
+  const hosts = await c.host.list();
+  expect(hosts.map((host) => host.to)).toEqual([undefined, { machine: "mch_m1", port: 80 }, undefined]);
+  expect((await c.host.get("hst_h1")).to).toBeUndefined();
+  expect((await c.host.point("hst_h1", undefined)).to).toBeUndefined();
+});
