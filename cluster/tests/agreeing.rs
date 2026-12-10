@@ -346,7 +346,7 @@ fn account(issuer: &str, credential: u8) -> Change {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_account_it_holds() {
+async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
         let keep = tempfile::tempdir().expect("a directory");
         let all = addresses(17);
@@ -376,6 +376,27 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_account_it
         reached(&again.cluster, last).await;
         let (_, leader) = control.cluster.repository().agreed();
         let (_, learned) = again.cluster.repository().agreed();
+        let written = leader.encode();
+        for held in virtax_cluster::proto::HELD_FIELDS {
+            let number = virtax_cluster::proto::STATE_FIELDS
+                .iter()
+                .find(|(name, _)| name == held)
+                .map(|(_, number)| *number)
+                .expect("a field of the state");
+            let mut left = written.as_slice();
+            let mut rows = 0;
+            while !left.is_empty() {
+                let (field, wire) =
+                    prost::encoding::decode_key(&mut left).expect("the state's bytes");
+                rows += usize::from(field == number);
+                prost::encoding::skip_field(wire, field, &mut left, Default::default())
+                    .expect("the state's bytes");
+            }
+            assert!(
+                rows > 0,
+                "every kind held as a table has rows in the leader's state, {held} too: make one above"
+            );
+        }
         let issuers = |state: &virtax_cluster::state::State| -> Vec<String> {
             state
                 .table::<virtax_cluster::state::Accounts>()

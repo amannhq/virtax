@@ -127,12 +127,18 @@ fn a_put_that_would_break_a_unique_index_is_refused_and_changes_nothing() {
     table
         .put(account("a", "x", 2))
         .expect("a row keeps its own value");
+    let entries = table.entries::<UniqueDirectory>();
     let refused = table
         .put(account("b", "x", 3))
         .expect_err("b would hold x as well");
     assert_eq!(refused.index, "UniqueDirectory");
-    assert_eq!(refused.holder, "\"a\"");
+    assert_eq!(refused.holder, "a");
     assert_eq!(issuers(&table), ["a"], "nothing changed");
+    assert_eq!(
+        table.entries::<UniqueDirectory>(),
+        entries,
+        "the index's entries neither"
+    );
     assert_eq!(table.clone().into_rows()[0].credentials, [2]);
     table.put(account("b", "y", 3)).expect("another value");
     let same = Table::<UniqueKind>::of(vec![account("a", "x", 1), account("b", "x", 2)]);
@@ -470,9 +476,9 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
     }
 }
 
-/// The fields of the agreed state held as tables: each kind's pull request
-/// adds its own.
-const HELD: &[&str] = &[Accounts::FIELD];
+/// The fields of the agreed state held as tables, as the protocol's build
+/// takes them out of the generated state.
+const HELD: &[&str] = proto::HELD_FIELDS;
 
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
@@ -979,4 +985,5 @@ mod allocations {
 }
 
 mod bytes;
+mod indexes;
 mod writes;

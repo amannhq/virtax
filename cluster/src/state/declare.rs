@@ -62,7 +62,7 @@ macro_rules! indexes {
         $crate::indexes!(@made $(#[$meta])* $vis $name, $kind, [$($index),+], [], ::core::convert::Infallible);
     };
     ($(#[$meta:meta])* $vis:vis $name:ident for $kind:ty { $($index:ident),* ; unique $($unique:ident),+ $(,)? }) => {
-        $crate::indexes!(@made $(#[$meta])* $vis $name, $kind, [$($index),*], [$($unique),+], $crate::state::Clash);
+        $crate::indexes!(@made $(#[$meta])* $vis $name, $kind, [$($index),*], [$($unique),+], $crate::state::Clash<<$kind as $crate::state::Kind>::Key>);
     };
     (@made $(#[$meta:meta])* $vis:vis $name:ident, $kind:ty, [$($index:ident),*], [$($unique:ident),*], $clash:ty) => {
         $(#[$meta])*

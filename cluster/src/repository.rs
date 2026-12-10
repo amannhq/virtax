@@ -43,10 +43,23 @@ struct Overrides {
     light_forgotten: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    static SORTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many changes this thread has sorted into the pool's and the rest.
+#[cfg(test)]
+pub(crate) fn sorted() -> u64 {
+    SORTED.get()
+}
+
 /// Whether `change` is one of the pool's: a place granted or given back.
 /// Those come by the thousand under load, and nothing that reads the light
 /// view needs this node's own that are not agreed yet.
 fn of_the_pool(change: &Change) -> bool {
+    #[cfg(test)]
+    SORTED.set(SORTED.get() + 1);
     matches!(
         &change.change,
         Some(crate::proto::change::Change::Reported(

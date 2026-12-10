@@ -49,3 +49,11 @@ counted = []
 
 [lints]
 workspace = true
+
+[[example]]
+name = "same"
+test = true
+
+[[example]]
+name = "apply_log"
+test = true

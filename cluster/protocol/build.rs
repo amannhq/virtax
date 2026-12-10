@@ -24,6 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     methods(&files)?;
     no_state_field(&files)?;
     state_fields(&files)?;
+    held(&files)?;
     held_out(&mut files);
     tonic_prost_build::configure()
         .field_attribute(
@@ -42,6 +43,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// the agreed state has no field for them, so nothing outside the tables can
 /// read or write them in any build. A kind's pull request adds its field.
 const HELD: &[&str] = &["accounts"];
+
+/// Writes `HELD` out for the crate to name, after checking each is a field
+/// of the agreed state.
+fn held(files: &protox::prost_reflect::prost_types::FileDescriptorSet) -> std::io::Result<()> {
+    let state = files
+        .file
+        .iter()
+        .filter(|file| file.package() == "virtax.cluster")
+        .flat_map(|file| file.message_type.iter())
+        .find(|message| message.name() == "State")
+        .ok_or_else(|| std::io::Error::other("no virtax.cluster.State"))?;
+    if let Some(missing) = HELD
+        .iter()
+        .find(|held| !state.field.iter().any(|field| field.name() == **held))
+    {
+        return Err(std::io::Error::other(format!(
+            "{missing} is held as a table but is no field of virtax.cluster.State"
+        )));
+    }
+    let list: String = HELD.iter().map(|held| format!("{held:?}, ")).collect();
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    std::fs::write(out.join("held.rs"), format!("&[{list}]"))
+}
 
 fn held_out(files: &mut protox::prost_reflect::prost_types::FileDescriptorSet) {
     for file in files

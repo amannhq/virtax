@@ -249,3 +249,26 @@ fn a_write_whose_declaration_panics_changes_nothing() {
         "the indexes agree with the rows"
     );
 }
+
+#[test]
+fn comparing_writing_or_showing_a_table_costs_a_walk_of_it() {
+    let state = read(vec![account("a", "x", 1), account("b", "x", 2)]);
+    let copy = state.clone();
+    for (what, cost) in [
+        ("a compare", cost_of(|| assert!(state == copy))),
+        (
+            "an encode",
+            cost_of(|| {
+                let _ = state.encode();
+            }),
+        ),
+        (
+            "a Debug",
+            cost_of(|| {
+                let _ = format!("{:?}", state.table::<Accounts>());
+            }),
+        ),
+    ] {
+        assert!(!cost.fits(100, 0), "{what} walks the kind: {cost:?}");
+    }
+}

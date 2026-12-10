@@ -58,7 +58,7 @@ pub trait Indexes<K: Kind>: Default + Clone + PartialEq + Debug + Send + Sync {
     /// is refused with: `Infallible` for a kind without one, so that its
     /// puts cannot fail, and something the change's code has to answer for
     /// a kind with one.
-    type Clash: Debug + Into<Clash>;
+    type Clash: Debug + Into<Clash<K::Key>>;
 
     /// Refuses `row` under `key` if another row holds one of its values
     /// under a unique index.
@@ -93,13 +93,13 @@ pub type Values<V> = smallvec::SmallVec<[V; 1]>;
 
 /// A row that would hold a value of a unique index another row holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Clash {
+pub struct Clash<Key> {
     pub index: &'static str,
     /// The key of the row that holds it.
-    pub holder: String,
+    pub holder: Key,
 }
 
-impl From<std::convert::Infallible> for Clash {
+impl<Key> From<std::convert::Infallible> for Clash<Key> {
     fn from(never: std::convert::Infallible) -> Self {
         match never {}
     }
@@ -166,14 +166,14 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
     }
 
     /// For a unique index: the clash `row` under `key` would make.
-    pub fn clash(&self, key: &K::Key, row: &K::Row) -> Result<(), Clash> {
+    pub fn clash(&self, key: &K::Key, row: &K::Row) -> Result<(), Clash<K::Key>> {
         if !I::UNIQUE {
             return Ok(());
         }
         match self.holder(key, row) {
             Some(holder) => Err(Clash {
                 index: I::NAME,
-                holder: format!("{holder:?}"),
+                holder: holder.clone(),
             }),
             None => Ok(()),
         }
@@ -186,20 +186,23 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
 
     /// Every value and key in value-then-key order, from the start or after
     /// `cursor`.
-    fn after<'a>(
-        &'a self,
-        cursor: Option<&'a Cursor<K, I>>,
-    ) -> impl Iterator<Item = (&'a I::Value, &'a K::Key)> + 'a {
+    fn after(
+        &self,
+        cursor: Option<Cursor<K, I>>,
+    ) -> impl Iterator<Item = (&I::Value, &K::Key)> + '_ {
         use std::ops::Bound::{Excluded, Included, Unbounded};
-        let start = cursor.map_or(Unbounded, |cursor| Included(cursor.value.clone()));
+        let start = cursor
+            .as_ref()
+            .map_or(Unbounded, |cursor| Included(cursor.value.clone()));
         self.by
             .range((start, Unbounded))
             .flat_map(move |(held, keys)| {
-                let from = match cursor {
-                    Some(cursor) if *held == cursor.value => Excluded(&cursor.key),
+                let from = match &cursor {
+                    Some(cursor) if *held == cursor.value => Excluded(cursor.key.clone()),
                     _ => Unbounded,
                 };
-                keys.range((from, Unbounded)).map(move |key| (held, key))
+                keys.range::<K::Key, _>((from, Unbounded))
+                    .map(move |key| (held, key))
             })
     }
 
@@ -363,12 +366,15 @@ impl<K: Kind> Clone for Table<K> {
 /// order, whatever numbers they gave them.
 impl<K: Kind> PartialEq for Table<K> {
     fn eq(&self, other: &Self) -> bool {
+        self.tallied(0, 0, 1);
+        other.tallied(0, 0, 1);
         self.rows.size() == other.rows.size() && self.ordered().eq(other.ordered())
     }
 }
 
 impl<K: Kind> Debug for Table<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.tallied(0, 0, 1);
         f.debug_list().entries(self.ordered()).finish()
     }
 }
@@ -413,7 +419,7 @@ impl<K: Kind> Table<K> {
                     field: K::FIELD,
                     key: format!("{key:?}"),
                     index,
-                    holder,
+                    holder: format!("{holder:?}"),
                 });
             }
         }
@@ -426,8 +432,9 @@ impl<K: Kind> Table<K> {
         self.ordered().cloned().collect()
     }
 
-    /// The rows in blob order, for the encoder: not a read of the state.
+    /// The rows in blob order, for the encoder: a walk of the whole kind.
     pub(super) fn ordered_rows(&self) -> impl Iterator<Item = &K::Row> {
+        self.tallied(0, 0, 1);
         self.ordered()
     }
 
@@ -565,16 +572,16 @@ impl<K: Kind> Table<K> {
     /// given where it now stands, which can be before the cursor (then not
     /// again) or after it (then again). A row under several values comes
     /// once for each.
-    pub fn page<'a, I: Index<K>>(
-        &'a self,
-        cursor: Option<&'a Cursor<K, I>>,
-    ) -> impl Iterator<Item = Paged<'a, K, I>> + 'a
+    pub fn page<I: Index<K>>(
+        &self,
+        cursor: Option<&Cursor<K, I>>,
+    ) -> impl Iterator<Item = Paged<'_, K, I>> + '_
     where
         K::Indexes: Has<K, I>,
     {
         self.indexes
             .entries()
-            .after(cursor)
+            .after(cursor.cloned())
             .filter_map(|(value, key)| self.get(key).map(|row| Paged { value, key, row }))
     }
 

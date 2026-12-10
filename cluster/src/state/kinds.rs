@@ -90,11 +90,13 @@ pub enum Unreadable {
     Bytes(#[from] prost::DecodeError),
     #[error("the state lists rows no table holds: {0}")]
     Rows(#[from] Untaken),
+    #[error("the state cannot be read: its field {field} is written as {wire:?}, not as records")]
+    Wire { field: &'static str, wire: WireType },
 }
 
 /// The rows of `K` in a whole agreed state written out, in the order it
 /// lists them: each a record of the kind's field number.
-fn read<K: Kind>(whole: &[u8]) -> Result<Vec<K::Row>, prost::DecodeError> {
+fn read<K: Kind>(whole: &[u8]) -> Result<Vec<K::Row>, Unreadable> {
     let number = number(K::FIELD);
     let mut rows = Vec::new();
     let mut left = whole;
@@ -104,7 +106,13 @@ fn read<K: Kind>(whole: &[u8]) -> Result<Vec<K::Row>, prost::DecodeError> {
             (true, WireType::LengthDelimited) => {
                 rows.push(K::Row::decode_length_delimited(&mut left)?);
             }
-            _ => skip(field, wire, &mut left)?,
+            (true, wire) => {
+                return Err(Unreadable::Wire {
+                    field: K::FIELD,
+                    wire,
+                });
+            }
+            (false, _) => skip(field, wire, &mut left)?,
         }
     }
     Ok(rows)

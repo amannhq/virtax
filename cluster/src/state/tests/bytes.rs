@@ -184,3 +184,20 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         "prost's own type reads the rest and skips the accounts"
     );
 }
+
+#[test]
+fn a_held_field_written_as_a_number_is_refused_not_read_as_no_rows() {
+    let mut whole = State::from(around()).encode();
+    prost::encoding::encode_key(24, prost::encoding::WireType::Varint, &mut whole);
+    prost::encoding::encode_varint(7, &mut whole);
+    assert!(
+        matches!(
+            State::decode(&whole),
+            Err(crate::state::Unreadable::Wire {
+                field: "accounts",
+                ..
+            })
+        ),
+        "field 24 as a varint"
+    );
+}

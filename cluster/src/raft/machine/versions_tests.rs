@@ -1,5 +1,10 @@
 //! Readers holding versions of the state against the one writer, compared
-//! with the same changes applied on one thread.
+//! with the same changes applied on one thread. The writer here hands each
+//! version over with the test's own `Shared::hand`, the same replace of the
+//! shared version that the machine's `publish` and `hand_over` make; what is
+//! the machine's alone (the position it names, its spares and the batches a
+//! spare lacks) is held by `copies_tests`, `agreed_tests` and
+//! `answered_tests`.
 
 use std::sync::Arc;
 

@@ -215,7 +215,9 @@ impl State {
         *self = match Self::decode(whole) {
             Ok(state) => state,
             Err(Unreadable::Bytes(error)) => return Err(error),
-            Err(Unreadable::Rows(untaken)) => panic!("a merged state lists {untaken}"),
+            Err(unread @ (Unreadable::Rows(_) | Unreadable::Wire { .. })) => {
+                panic!("a merged state is not taken in: {unread}")
+            }
         };
         Ok(())
     }

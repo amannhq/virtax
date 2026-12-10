@@ -8,6 +8,10 @@ pub const METHODS: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/meth
 /// number.
 pub const STATE_FIELDS: &[(&str, u32)] = include!(concat!(env!("OUT_DIR"), "/state_fields.rs"));
 
+/// The agreed state's fields held as tables by the state layer: they have no
+/// field in the generated [`State`], which is only the rest.
+pub const HELD_FIELDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/held.rs"));
+
 /// Shadows prost's ways of reading a whole state into the rest, so that
 /// calling one by this type's name fails a build that denies warnings.
 impl State {
