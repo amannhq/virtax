@@ -56,6 +56,13 @@ const settle_ms = 500;
 const Evicted = enum { one, none, later, full, no_room };
 
 const most_sharing = 256;
+/// The regions that share the layer being put away, and the pages of the run
+/// being put away: evictOne's, and only ever used under the module's lock,
+/// which every caller of evictOne holds (makeRoom, virtax_away_work). They
+/// are not on the stack, since a fault may reach them deep in a system
+/// call's own stack.
+var shared_by: [most_sharing]*Region = undefined;
+var run: [run_pages]*kernel.Page = undefined;
 const bound = 2048;
 const batch = bound / 2;
 
@@ -224,7 +231,9 @@ fn launch() void {
     ranges = 0;
     if (count == 0) return;
     const launched = sorted[0..count];
-    std.mem.sort(u64, launched, {}, lessSlot);
+    // A heap sort, in place: it holds no cache on the stack, and the slots
+    // are plain numbers, so whether equal ones keep their order is no matter.
+    std.sort.heap(u64, launched, {}, lessSlot);
     var first = launched[0];
     var last = first;
     for (launched[1..]) |slot| {
@@ -633,7 +642,9 @@ fn sharing(layer: *Layer, into: *[most_sharing]*Region) u32 {
             break;
         }
     }
-    std.mem.sort(*Region, into[0..@min(count, most_sharing)], {}, struct {
+    // A heap sort, in place: it holds no cache on the stack, and a region is
+    // listed once, so no two are equal.
+    std.sort.heap(*Region, into[0..@min(count, most_sharing)], {}, struct {
         fn less(_: void, a: *Region, b: *Region) bool {
             return @intFromPtr(a) < @intFromPtr(b);
         }
@@ -642,9 +653,8 @@ fn sharing(layer: *Layer, into: *[most_sharing]*Region) u32 {
 }
 
 fn unmap(layer: *Layer, index: u64, pages: u64) void {
-    var regions: [most_sharing]*Region = undefined;
-    const count = @min(sharing(layer, &regions), most_sharing);
-    for (regions[0..count]) |region| region.zap(index, pages);
+    const count = @min(sharing(layer, &shared_by), most_sharing);
+    for (shared_by[0..count]) |region| region.zap(index, pages);
 }
 
 fn takeRun(most: u64, got: *u64) ?u64 {
@@ -658,13 +668,13 @@ fn takeRun(most: u64, got: *u64) ?u64 {
 }
 
 fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
-    var regions: [most_sharing]*Region = undefined;
-    const count = sharing(layer, &regions);
+    const regions = &shared_by;
+    const count = sharing(layer, regions);
     if (count > most_sharing) return 0;
     const bucket = Region.bucketOf(index);
     for (regions[0..count]) |region| kernel.lock.holdBucket(region.table, bucket);
     defer for (regions[0..count]) |region| kernel.lock.releaseBucket(region.table, bucket);
-    var pages: [run_pages]*kernel.Page = undefined;
+    const pages = &run;
     var found: u64 = 0;
     while (found < most) : (found += 1) {
         const at = index + found;
@@ -691,7 +701,7 @@ fn evict(layer: *Layer, index: u64, most: u64) error{Unwritten}!u64 {
         pending_len += 1;
     }
     for (regions[0..count]) |region| region.zap(index, taken);
-    if (kernel.file.writeRun(target, first, &pages, @intCast(taken)) != 0) {
+    if (kernel.file.writeRun(target, first, pages, @intCast(taken)) != 0) {
         for (0..taken) |offset| _ = change(first + offset, .unflushed, .abandoned);
         return error.Unwritten;
     }
@@ -737,7 +747,7 @@ pub fn order(argument: *abi.PutAway) c_int {
             reader = kernel.file.openDirect(@ptrCast(&argument.into));
             states = map;
             slots = count;
-            path = argument.into;
+            @memcpy(&path, &argument.into);
         } else {
             close();
         }
@@ -800,5 +810,5 @@ pub fn close() void {
     slots = 0;
     @atomicStore(u64, &used, 0, .release);
     @atomicStore(u64, &flushing, 0, .release);
-    path = std.mem.zeroes(abi.Path);
+    @memset(&path, 0);
 }

@@ -3,6 +3,7 @@
 #include <linux/bvec.h>
 #include <linux/highmem.h>
 #include <linux/pagemap.h>
+#include <linux/slab.h>
 #include <linux/uio.h>
 
 #include "virtax.h"
@@ -98,42 +99,68 @@ int virtax_file_read_at(struct file *file, u64 index, struct page *page)
 	return error;
 }
 
-int virtax_file_write_run(struct file *file, u64 first, struct page **pages, u32 count)
+/*
+ * A run's vectors take 16 bytes a page, 1 KiB for a run of 64: too much for
+ * a stack a fault may reach deep in a system call's own. They are allocated
+ * for each run, and the run goes to or from the file in one call, as one
+ * I/O; only when that allocation fails do they go on the stack, this many
+ * pages a call, one call after the other.
+ */
+#define VIRTAX_RUN_VECTORS 32
+
+static int virtax_file_run_part(struct file *file, loff_t *position, struct bio_vec *vectors,
+				struct page **pages, u32 count, bool write)
 {
-	struct bio_vec vectors[VIRTAX_RUN_PAGES];
+	size_t bytes = (size_t)count << PAGE_SHIFT;
 	struct iov_iter iterator;
-	loff_t position = (loff_t)first << PAGE_SHIFT;
 	ssize_t done;
 	u32 at;
 
-	if (count == 0 || count > VIRTAX_RUN_PAGES)
-		return -EINVAL;
 	for (at = 0; at < count; at++)
 		bvec_set_page(&vectors[at], pages[at], PAGE_SIZE, 0);
-	iov_iter_bvec(&iterator, ITER_SOURCE, vectors, count, (size_t)count << PAGE_SHIFT);
-	done = vfs_iter_write(file, &iterator, &position, 0);
+	iov_iter_bvec(&iterator, write ? ITER_SOURCE : ITER_DEST, vectors, count, bytes);
+	if (write)
+		done = vfs_iter_write(file, &iterator, position, 0);
+	else
+		done = vfs_iter_read(file, &iterator, position, 0);
 	if (done < 0)
 		return done;
-	return done == (ssize_t)count << PAGE_SHIFT ? 0 : -EIO;
+	return done == (ssize_t)bytes ? 0 : -EIO;
+}
+
+static int virtax_file_run_io(struct file *file, u64 first, struct page **pages, u32 count, bool write)
+{
+	struct bio_vec few[VIRTAX_RUN_VECTORS];
+	struct bio_vec *vectors;
+	loff_t position = (loff_t)first << PAGE_SHIFT;
+	u32 moved;
+	int error;
+
+	if (count == 0 || count > VIRTAX_RUN_PAGES)
+		return -EINVAL;
+	vectors = kmalloc_array(count, sizeof(*vectors), GFP_KERNEL | __GFP_NOWARN);
+	if (vectors) {
+		error = virtax_file_run_part(file, &position, vectors, pages, count, write);
+		kfree(vectors);
+		return error;
+	}
+	for (moved = 0; moved < count; moved += VIRTAX_RUN_VECTORS) {
+		error = virtax_file_run_part(file, &position, few, pages + moved,
+					     min_t(u32, count - moved, VIRTAX_RUN_VECTORS), write);
+		if (error)
+			return error;
+	}
+	return 0;
+}
+
+int virtax_file_write_run(struct file *file, u64 first, struct page **pages, u32 count)
+{
+	return virtax_file_run_io(file, first, pages, count, true);
 }
 
 int virtax_file_read_run(struct file *file, u64 first, struct page **pages, u32 count)
 {
-	struct bio_vec vectors[VIRTAX_RUN_PAGES];
-	struct iov_iter iterator;
-	loff_t position = (loff_t)first << PAGE_SHIFT;
-	ssize_t done;
-	u32 at;
-
-	if (count == 0 || count > VIRTAX_RUN_PAGES)
-		return -EINVAL;
-	for (at = 0; at < count; at++)
-		bvec_set_page(&vectors[at], pages[at], PAGE_SIZE, 0);
-	iov_iter_bvec(&iterator, ITER_DEST, vectors, count, (size_t)count << PAGE_SHIFT);
-	done = vfs_iter_read(file, &iterator, &position, 0);
-	if (done < 0)
-		return done;
-	return done == (ssize_t)count << PAGE_SHIFT ? 0 : -EIO;
+	return virtax_file_run_io(file, first, pages, count, false);
 }
 
 int virtax_file_start(struct file *file, u64 first, u64 last)

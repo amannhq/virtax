@@ -99,7 +99,7 @@ pub fn firstPage(region: *const Region) u64 {
 
 pub fn describe(region: *const Region, into: *abi.Region) void {
     const chain = region.chain;
-    into.* = std.mem.zeroes(abi.Region);
+    @memset(std.mem.asBytes(into), 0);
     into.name = region.name;
     into.size = region.pages * kernel.page_size;
     into.depth = chain.depth;

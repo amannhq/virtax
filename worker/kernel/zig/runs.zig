@@ -72,11 +72,15 @@ pub const Writer = struct {
 };
 
 /// The runs of pages `layer` holds; with no lock held and the layer held.
+/// The writer is on the heap, as written's runs are: what it gathers would
+/// take 2 KiB of a stack frame.
 pub fn ofLayer(layer: *Layer, to: u64, capacity: u64, count: *u64) c_int {
-    var writer = Writer{ .to = to, .capacity = capacity };
+    const writer = kernel.heap.make(Writer) orelse return -E.NOMEM;
+    defer kernel.heap.free(writer);
+    writer.* = .{ .to = to, .capacity = capacity };
     var failed = switch (layer.origin) {
-        .file => inFile(&writer, layer),
-        .received, .kept => inStore(&writer, layer),
+        .file => inFile(writer, layer),
+        .received, .kept => inStore(writer, layer),
     };
     if (failed == 0) failed = writer.finish();
     count.* = writer.count;

@@ -167,7 +167,7 @@ fn listRegions(argument: *abi.Regions) c_int {
         if (total < argument.from or count >= most) continue;
         const entry = &listed.?[count];
         const own = region.chain.top();
-        entry.* = std.mem.zeroes(abi.Listed);
+        @memset(std.mem.asBytes(entry), 0);
         entry.region = region.name;
         entry.own = own.name;
         entry.size = region.pages * kernel.page_size;

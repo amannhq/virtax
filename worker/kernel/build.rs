@@ -8,6 +8,12 @@ const HEADERS: &str = "VIRTAX_KERNEL_HEADERS";
 /// parameters its tests drive (`fail_writebacks`, `hold_writebacks`). Unset,
 /// it has neither; a release never sets it.
 const TEST_HOOKS: &str = "VIRTAX_MODULE_TEST_HOOKS";
+/// The largest stack frame any function of the module may have, in bytes:
+/// the kernels' own CONFIG_FRAME_WARN. A fault may run the module deep in a
+/// system call's own stack, and its Zig part is compiled where no
+/// -Wframe-larger-than reaches, so every build reads the frames from the
+/// module it made and fails on a larger one.
+const MOST_FRAME: u64 = 1024;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-env-changed={HEADERS}");
@@ -93,7 +99,94 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !module.exists() {
         return Err(format!("{} was not built", module.display()).into());
     }
+    let larger = larger_frames(&module, clang.major)?;
+    if !larger.is_empty() {
+        return Err(format!(
+            "{} has functions whose stack frame is larger than {MOST_FRAME} bytes: {}",
+            module.display(),
+            larger
+                .iter()
+                .map(|(name, bytes)| format!("{name} {bytes}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .into());
+    }
     Ok(())
+}
+
+/// Each function of `module` whose frame, the stack its prologue takes with
+/// `sub $N,%rsp` before any call, jump or return, is larger than
+/// [`MOST_FRAME`], with its size.
+fn larger_frames(
+    module: &Path,
+    llvm: u32,
+) -> Result<Vec<(String, u64)>, Box<dyn std::error::Error>> {
+    let disassembled = [
+        format!("llvm-objdump-{llvm}"),
+        "llvm-objdump".to_owned(),
+        "objdump".to_owned(),
+    ]
+    .iter()
+    .find_map(|tool| {
+        Command::new(tool)
+            .args(["-d", "--no-show-raw-insn"])
+            .arg(module)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+    })
+    .ok_or("no objdump here reads the module's frames (llvm-objdump or objdump)")?;
+    let text = String::from_utf8(disassembled.stdout)?;
+    let mut larger = Vec::new();
+    let mut read = 0;
+    let mut function: Option<&str> = None;
+    for line in text.lines() {
+        if let Some(name) = line
+            .strip_suffix(">:")
+            .and_then(|head| head.split_once(" <"))
+            .map(|(_, name)| name)
+        {
+            function = Some(name);
+            continue;
+        }
+        let Some(name) = function else { continue };
+        // objdump says `sub $0x20,%rsp`, llvm-objdump `subq $0x20, %rsp`.
+        let instruction: String = line
+            .split_once(':')
+            .map_or("", |(_, rest)| rest)
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        if let Some(bytes) = instruction
+            .strip_prefix("subq")
+            .or_else(|| instruction.strip_prefix("sub"))
+            .and_then(|rest| rest.strip_prefix("$0x"))
+            .and_then(|rest| rest.strip_suffix(",%rsp"))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        {
+            read += 1;
+            if bytes > MOST_FRAME {
+                larger.push((name.to_owned(), bytes));
+            }
+            function = None;
+        } else if ["call", "jmp", "ret", "j"]
+            .iter()
+            .any(|ends| instruction.starts_with(ends))
+        {
+            function = None;
+        }
+    }
+    if read == 0 {
+        return Err(format!(
+            "no stack frame was read from {}: the disassembly is not in a form this build knows",
+            module.display()
+        )
+        .into());
+    }
+    Ok(larger)
 }
 
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
