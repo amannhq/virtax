@@ -11,6 +11,7 @@ mod system;
 mod tests;
 
 pub use edge::edge_programs;
+pub use entries::egress_entries;
 pub use error::Error;
 pub use model::{
     Action, Block, CardName, Connections, Edge, Egress, Flow, HostKind, HostRoute, NetRoute,
@@ -19,4 +20,4 @@ pub use model::{
 };
 pub use network::{Carried, Counted, DEVICE, Network, TUNNEL};
 pub use programs::programs;
-pub use virtax_network_maps::{MTU, PIN_DIRECTORY};
+pub use virtax_network_maps::{MOST_RULES, MTU, PIN_DIRECTORY};

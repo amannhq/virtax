@@ -22,8 +22,8 @@ use virtax_control_api::secret::secret_client::SecretClient;
 use virtax_control_api::{PORT, cluster, disk, machine, network, range, secret};
 use virtax_machine::proto::{
     BlockDevice, Described, Device, DiskInUse, Egress, FromOci, FromPoint, Inside, Matching,
-    NetDevice, OverLimit, Phase, PortOrRange, PortRange, Rule, Rules, Run, SecretRef, Size, Start,
-    device, egress, over_limit, port_or_range, start,
+    NetDevice, OverLimit, Phase, PortOrRange, PortRange, Rule, RuleNotRead, Rules, Run, SecretRef,
+    Size, Start, device, egress, over_limit, port_or_range, rule, rule_not_read, start,
 };
 use virtax_program::testing::{Running, loopback, tcp};
 
@@ -999,6 +999,15 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
         let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
 
         over_the_rules(&machines.create(oci(33)).await.unwrap_err());
+        over_the_rules(
+            &machines
+                .create(machine::CreateRequest {
+                    devices: vec![net("eth0", 32), net("eth1", 33)],
+                    ..oci(32)
+                })
+                .await
+                .unwrap_err(),
+        );
         let from_point = machine::CreateRequest {
             start: Some(Start {
                 from: Some(start::From::Point(FromPoint {
@@ -1050,6 +1059,160 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
             .into_inner();
         assert_eq!(egress_of(&kept, "eth0"), rules_counting(32));
         assert_eq!(egress_of(&kept, "eth1"), rules_counting(32));
+
+        use port_or_range::PortOrRange::{Port, Ports};
+        let span = |from, to| Ports(PortRange { from, to });
+        let tcp = rule::Protocol::Tcp as i32;
+        let unread: Vec<(
+            i32,
+            &str,
+            i32,
+            Vec<port_or_range::PortOrRange>,
+            rule_not_read::What,
+        )> = vec![
+            (
+                7,
+                "10.9.0.0/16",
+                tcp,
+                Vec::new(),
+                rule_not_read::What::Action,
+            ),
+            (
+                0,
+                "10.9.0.0/16",
+                9,
+                Vec::new(),
+                rule_not_read::What::Protocol,
+            ),
+            (0, "", tcp, Vec::new(), rule_not_read::What::To),
+            (0, "10.0.0.0/33", tcp, Vec::new(), rule_not_read::What::To),
+            (0, "10.0.0/8", tcp, Vec::new(), rule_not_read::What::To),
+            (0, "example.com", tcp, Vec::new(), rule_not_read::What::To),
+            (
+                0,
+                "10.9.0.0/16",
+                tcp,
+                vec![Port(0)],
+                rule_not_read::What::Ports,
+            ),
+            (
+                0,
+                "10.9.0.0/16",
+                tcp,
+                vec![Port(70000)],
+                rule_not_read::What::Ports,
+            ),
+            (
+                0,
+                "10.9.0.0/16",
+                tcp,
+                vec![span(0, 80)],
+                rule_not_read::What::Ports,
+            ),
+            (
+                0,
+                "10.9.0.0/16",
+                tcp,
+                vec![span(80, 65536)],
+                rule_not_read::What::Ports,
+            ),
+            (
+                0,
+                "10.9.0.0/16",
+                tcp,
+                vec![span(90, 80)],
+                rule_not_read::What::Ports,
+            ),
+        ];
+        for (action, to, protocol, ports, what) in unread {
+            let written = Some(Egress {
+                egress: Some(egress::Egress::Rules(Rules {
+                    rules: vec![
+                        Rule {
+                            to: "10.8.0.0/16".to_owned(),
+                            ..Default::default()
+                        },
+                        Rule {
+                            action,
+                            to: to.to_owned(),
+                            protocol: Some(protocol),
+                            ports: ports
+                                .into_iter()
+                                .map(|ports| PortOrRange {
+                                    port_or_range: Some(ports),
+                                })
+                                .collect(),
+                        },
+                    ],
+                })),
+            });
+            let net = Device {
+                kind: Some(device::Kind::Net(NetDevice {
+                    name: "eth2".to_owned(),
+                    network: network.id.clone(),
+                    address: None,
+                    egress: written.clone(),
+                    names: Vec::new(),
+                })),
+            };
+            let not_read = |refused: tonic::Status| {
+                assert_eq!(refused.code(), Code::InvalidArgument, "{to} {refused:?}");
+                let detail: RuleNotRead =
+                    virtax_program::failure_detail(&refused, "virtax.machine.RuleNotRead")
+                        .expect("the refusal says which rule");
+                assert_eq!((detail.rule, detail.what()), (1, what), "{to}");
+            };
+            not_read(
+                machines
+                    .create(machine::CreateRequest {
+                        devices: [oci(32).devices, vec![net.clone()]].concat(),
+                        ..oci(32)
+                    })
+                    .await
+                    .unwrap_err(),
+            );
+            not_read(
+                machines
+                    .plug(machine::PlugRequest {
+                        machine: placed.id.clone(),
+                        device: Some(net),
+                    })
+                    .await
+                    .unwrap_err(),
+            );
+            not_read(
+                machines
+                    .egress(machine::EgressRequest {
+                        machine: "mch_none".to_owned(),
+                        net: "eth0".to_owned(),
+                        egress: written.clone(),
+                    })
+                    .await
+                    .unwrap_err(),
+            );
+            not_read(
+                machines
+                    .egress(machine::EgressRequest {
+                        machine: placed.id.clone(),
+                        net: "eth0".to_owned(),
+                        egress: written,
+                    })
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        let kept = machines
+            .get(machine::GetRequest {
+                machine: placed.id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            egress_of(&kept, "eth0"),
+            rules_counting(32),
+            "no refused list is kept, not even in part"
+        );
     })
     .await
     .expect("the test ends in time");

@@ -22,9 +22,11 @@ impl Leaving {
     }
 }
 
+/// A net without its verdict yet lets nothing out: it is never let out
+/// before its rules are there.
 pub fn allows(egress: Option<&Egress>, leaving: &Leaving) -> bool {
     let Some(egress) = egress else {
-        return true;
+        return false;
     };
     match egress.verdict {
         verdict::EVERYTHING => true,
