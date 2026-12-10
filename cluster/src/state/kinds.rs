@@ -4,8 +4,8 @@
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
-use super::table::{Kind, NoIndexes, SameKey, Table};
-use super::touched::Touched;
+use super::table::{Kind, NoIndexes, Table, Untaken};
+use super::touched::{Rows, Touched};
 use crate::proto;
 
 /// Every kind held as a table.
@@ -18,6 +18,8 @@ pub struct Tables {
 pub trait Held: Kind {
     fn table(tables: &Tables) -> &Table<Self>;
     fn table_mut(tables: &mut Tables) -> &mut Table<Self>;
+    fn touched(touched: &Touched) -> &Option<Rows<Self>>;
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>>;
 }
 
 /// The ACME accounts, one per issuer: the one write puts an issuer's
@@ -42,6 +44,14 @@ impl Held for Accounts {
 
     fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
         &mut tables.accounts
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.accounts()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.accounts_mut()
     }
 }
 
@@ -78,8 +88,8 @@ fn length<K: Kind>(table: &Table<K>) -> usize {
 pub enum Unreadable {
     #[error("the state cannot be read: {0}")]
     Bytes(#[from] prost::DecodeError),
-    #[error("the state lists {0}")]
-    SameKey(#[from] SameKey),
+    #[error("the state lists rows no table holds: {0}")]
+    Rows(#[from] Untaken),
 }
 
 /// The rows of `K` in a whole agreed state written out, in the order it

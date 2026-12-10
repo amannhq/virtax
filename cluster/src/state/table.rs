@@ -58,7 +58,7 @@ pub trait Indexes<K: Kind>: Default + Clone + PartialEq + Debug + Send + Sync {
     /// is refused with: `Infallible` for a kind without one, so that its
     /// puts cannot fail, and something the change's code has to answer for
     /// a kind with one.
-    type Clash: Debug;
+    type Clash: Debug + Into<Clash>;
 
     /// Refuses `row` under `key` if another row holds one of its values
     /// under a unique index.
@@ -97,6 +97,12 @@ pub struct Clash {
     pub index: &'static str,
     /// The key of the row that holds it.
     pub holder: String,
+}
+
+impl From<std::convert::Infallible> for Clash {
+    fn from(never: std::convert::Infallible) -> Self {
+        match never {}
+    }
 }
 
 /// The rows of a kind by one index's values.
@@ -152,15 +158,19 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
             .collect()
     }
 
+    /// The key of a row other than `key`'s that holds a value `row` has.
+    pub fn holder(&self, key: &K::Key, row: &K::Row) -> Option<&K::Key> {
+        I::values(row)
+            .into_iter()
+            .find_map(|value| self.holding(&value).find(|held| *held != key))
+    }
+
     /// For a unique index: the clash `row` under `key` would make.
     pub fn clash(&self, key: &K::Key, row: &K::Row) -> Result<(), Clash> {
         if !I::UNIQUE {
             return Ok(());
         }
-        match I::values(row)
-            .into_iter()
-            .find_map(|value| self.holding(&value).find(|held| *held != key).cloned())
-        {
+        match self.holder(key, row) {
             Some(holder) => Err(Clash {
                 index: I::NAME,
                 holder: format!("{holder:?}"),
@@ -174,21 +184,22 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
         self.by.get(value).map_or(0, |keys| keys.size() as u64)
     }
 
-    /// The keys after `cursor` (a value and a key) in value-then-key order.
+    /// Every value and key in value-then-key order, from the start or after
+    /// `cursor`.
     fn after<'a>(
         &'a self,
-        value: &'a I::Value,
-        key: &'a K::Key,
-    ) -> impl Iterator<Item = &'a K::Key> + 'a {
+        cursor: Option<&'a Cursor<K, I>>,
+    ) -> impl Iterator<Item = (&'a I::Value, &'a K::Key)> + 'a {
         use std::ops::Bound::{Excluded, Included, Unbounded};
+        let start = cursor.map_or(Unbounded, |cursor| Included(cursor.value.clone()));
         self.by
-            .range((Included(value.clone()), Unbounded))
+            .range((start, Unbounded))
             .flat_map(move |(held, keys)| {
-                let from = match held == value {
-                    true => Excluded(key),
-                    false => Unbounded,
+                let from = match cursor {
+                    Some(cursor) if *held == cursor.value => Excluded(&cursor.key),
+                    _ => Unbounded,
                 };
-                keys.range((from, Unbounded))
+                keys.range((from, Unbounded)).map(move |key| (held, key))
             })
     }
 
@@ -223,6 +234,54 @@ impl<K: Kind, I: Index<K>> PartialEq for Entries<K, I> {
 impl<K: Kind, I: Index<K>> Debug for Entries<K, I> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map().entries(self.by.iter()).finish()
+    }
+}
+
+/// A place in index `I`'s order of a kind's rows: the value and key of the
+/// last row a page gave, where the next page starts.
+pub struct Cursor<K: Kind, I: Index<K>> {
+    pub value: I::Value,
+    pub key: K::Key,
+}
+
+impl<K: Kind, I: Index<K>> Clone for Cursor<K, I> {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+            key: self.key.clone(),
+        }
+    }
+}
+
+impl<K: Kind, I: Index<K>> PartialEq for Cursor<K, I> {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value && self.key == other.key
+    }
+}
+
+impl<K: Kind, I: Index<K>> Debug for Cursor<K, I> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Cursor")
+            .field(&self.value)
+            .field(&self.key)
+            .finish()
+    }
+}
+
+/// A row a page gave, with the value it stands under in the page's index.
+pub struct Paged<'a, K: Kind, I: Index<K>> {
+    pub value: &'a I::Value,
+    pub key: &'a K::Key,
+    pub row: &'a K::Row,
+}
+
+impl<K: Kind, I: Index<K>> Paged<'_, K, I> {
+    /// Where the page after this row starts.
+    pub fn cursor(&self) -> Cursor<K, I> {
+        Cursor {
+            value: self.value.clone(),
+            key: self.key.clone(),
+        }
     }
 }
 
@@ -314,39 +373,47 @@ impl<K: Kind> Debug for Table<K> {
     }
 }
 
-/// Two rows of one key in a list taken in whole: the kind's key is not what
-/// tells its things apart.
+/// Why a kind's rows listed in a whole agreed state cannot be held as its
+/// table.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{field}: two rows of key {key}")]
-pub struct SameKey {
-    pub field: &'static str,
-    pub key: String,
+pub enum Untaken {
+    #[error("{field}: a row without a key")]
+    NoKey { field: &'static str },
+    #[error("{field}: two rows of key {key}: the kind's key is not what tells its things apart")]
+    SameKey { field: &'static str, key: String },
+    #[error(
+        "{field}: the row of key {key} holds a value of the unique index {index} that the row of key {holder} holds"
+    )]
+    Clash {
+        field: &'static str,
+        key: String,
+        index: &'static str,
+        holder: String,
+    },
 }
 
 impl<K: Kind> Table<K> {
     /// The table of `rows`, in their order.
-    pub(crate) fn of(rows: Vec<K::Row>) -> Result<Self, SameKey> {
+    pub(crate) fn of(rows: Vec<K::Row>) -> Result<Self, Untaken> {
         let mut table = Self::default();
         for row in rows {
             if !K::keyed(&row) {
-                return Err(SameKey {
-                    field: K::FIELD,
-                    key: String::from("none: a row without a key"),
-                });
+                return Err(Untaken::NoKey { field: K::FIELD });
             }
             let key = K::key(&row);
             if table.rows.contains_key(&key) {
-                return Err(SameKey {
+                return Err(Untaken::SameKey {
                     field: K::FIELD,
                     key: format!("{key:?}"),
                 });
             }
             if let Err(clash) = table.put(row) {
-                return Err(SameKey {
+                let Clash { index, holder } = clash.into();
+                return Err(Untaken::Clash {
                     field: K::FIELD,
-                    key: format!(
-                        "{key:?}, whose value of its unique index {clash:?} another row holds"
-                    ),
+                    key: format!("{key:?}"),
+                    index,
+                    holder,
                 });
             }
         }
@@ -489,24 +556,26 @@ impl<K: Kind> Table<K> {
             .filter_map(|key| self.get(key))
     }
 
-    /// A page of index `I`: up to `count` rows after `cursor`, the value and
-    /// key of the last row of the page before, in value-then-key order. The
-    /// cursor is a place in that order, not a row: if its row changed value
-    /// or went away since, the page still starts right after where it stood,
-    /// so a row that did not change since the page before is neither skipped
-    /// nor given again; one that changed is given where it now stands, which
-    /// can be before the cursor (then not again) or after it (then again).
-    pub fn after<I: Index<K>>(&self, cursor: (&I::Value, &K::Key), count: usize) -> Vec<&K::Row>
+    /// Index `I`'s rows in value-then-key order, from the first or after
+    /// `cursor` (the [`Paged::cursor`] of the last row of the page before):
+    /// take a page's worth. The cursor is a place in that order, not a row:
+    /// if its row changed value or went away since, the page still starts
+    /// right after where it stood, so a row that did not change since the
+    /// page before is neither skipped nor given again; one that changed is
+    /// given where it now stands, which can be before the cursor (then not
+    /// again) or after it (then again). A row under several values comes
+    /// once for each.
+    pub fn page<'a, I: Index<K>>(
+        &'a self,
+        cursor: Option<&'a Cursor<K, I>>,
+    ) -> impl Iterator<Item = Paged<'a, K, I>> + 'a
     where
         K::Indexes: Has<K, I>,
     {
-        let (value, key) = cursor;
         self.indexes
             .entries()
-            .after(value, key)
-            .filter_map(|key| self.get(key))
-            .take(count)
-            .collect()
+            .after(cursor)
+            .filter_map(|(value, key)| self.get(key).map(|row| Paged { value, key, row }))
     }
 
     /// The row other than `key`'s that already holds a value `row` would
@@ -515,16 +584,8 @@ impl<K: Kind> Table<K> {
     where
         K::Indexes: Has<K, I>,
     {
-        I::values(row)
-            .into_iter()
-            .find_map(|value| {
-                self.indexes
-                    .entries()
-                    .holding(&value)
-                    .find(|held| *held != key)
-                    .cloned()
-            })
-            .and_then(|held| self.get(&held))
+        let holder = self.indexes.entries().holder(key, row)?;
+        self.get(holder)
     }
 
     /// Every row in blob order: a walk of the whole kind, which a change is

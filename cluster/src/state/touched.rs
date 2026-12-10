@@ -2,9 +2,9 @@
 //! by kind: what a store that keeps each row at its place has to write to
 //! follow a change, and nothing more.
 
-use std::any::Any;
 use std::collections::BTreeMap;
 
+use super::kinds::{Accounts, Held};
 use super::table::Kind;
 
 /// A row with the number of its place in blob order. Rows are written in
@@ -74,43 +74,39 @@ impl<K: Kind> std::fmt::Debug for Rows<K> {
 /// were is dropped.
 #[derive(Default)]
 pub struct Touched {
-    kinds: BTreeMap<&'static str, Box<dyn Any + Send + Sync>>,
+    accounts: Option<Rows<Accounts>>,
 }
 
 impl Touched {
     /// What `K`'s rows came to; `None` when none was touched.
-    pub fn of<K: Kind>(&self) -> Option<&Rows<K>> {
-        self.kinds
-            .get(K::FIELD)
-            .and_then(|rows| rows.downcast_ref::<Rows<K>>())
+    pub fn of<K: Held>(&self) -> Option<&Rows<K>> {
+        K::touched(self).as_ref()
     }
 
     /// The kinds touched, by field, in order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.kinds.keys().copied()
+        [self.accounts.is_some().then_some(Accounts::FIELD)]
+            .into_iter()
+            .flatten()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.kinds.is_empty()
+        self.kinds().next().is_none()
     }
 
-    pub(super) fn whole<K: Kind>(&mut self) {
-        self.kinds.insert(K::FIELD, Box::new(Rows::<K>::Whole));
+    pub(super) fn whole<K: Held>(&mut self) {
+        *K::touched_mut(self) = Some(Rows::Whole);
     }
 
-    pub(super) fn wrote<K: Kind>(
+    pub(super) fn wrote<K: Held>(
         &mut self,
         key: K::Key,
         before: Option<Placed<K::Row>>,
         after: Option<Placed<K::Row>>,
     ) {
-        let rows = self
-            .kinds
-            .entry(K::FIELD)
-            .or_insert_with(|| Box::new(Rows::<K>::Changed(BTreeMap::new())))
-            .downcast_mut::<Rows<K>>()
-            .expect("a kind's field names that kind alone");
-        let Rows::Changed(changed) = rows else {
+        let rows = K::touched_mut(self);
+        let Rows::Changed(changed) = rows.get_or_insert_with(|| Rows::Changed(BTreeMap::new()))
+        else {
             return;
         };
         let wrote = changed
@@ -121,13 +117,21 @@ impl Touched {
             changed.remove(&key);
         }
         if changed.is_empty() {
-            self.kinds.remove(K::FIELD);
+            *rows = None;
         }
+    }
+
+    pub(super) fn accounts(&self) -> &Option<Rows<Accounts>> {
+        &self.accounts
+    }
+
+    pub(super) fn accounts_mut(&mut self) -> &mut Option<Rows<Accounts>> {
+        &mut self.accounts
     }
 }
 
 impl std::fmt::Debug for Touched {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_list().entries(self.kinds.keys()).finish()
+        f.debug_list().entries(self.kinds()).finish()
     }
 }

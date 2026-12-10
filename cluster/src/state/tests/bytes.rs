@@ -179,7 +179,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         "every field of the state is there: {numbers:?}"
     );
     assert_eq!(
-        proto::State::decode(bytes.as_slice()).expect("prost reads it"),
+        <proto::State as Message>::decode(bytes.as_slice()).expect("prost reads it"),
         rest,
         "prost's own type reads the rest and skips the accounts"
     );

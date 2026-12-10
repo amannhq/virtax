@@ -399,15 +399,12 @@ fn the_log_is_the_one_generated() {
 #[test]
 fn under_the_third_rules_the_log_ends_where_the_build_before_the_fourth_ended() {
     let (state, outcomes) = applied(3, &generated());
-    let before = proto::State::decode(
-        std::fs::read(fixture("third"))
-            .expect("its state")
-            .as_slice(),
-    )
-    .expect("a state");
+    let before =
+        virtax_cluster::state::State::decode(&std::fs::read(fixture("third")).expect("its state"))
+            .expect("a state");
     let said = std::fs::read_to_string(fixture("third.outcomes")).expect("its outcomes");
     assert_eq!(outcomes, said.lines().collect::<Vec<_>>());
-    assert!(state == before, "the same state as the build before");
+    assert!(before == state, "the same state as the build before");
 }
 
 /// What each change of `changes` came to at `rules`, with whether it was a

@@ -15,8 +15,6 @@
 
 use std::time::{Duration, Instant};
 
-use prost::Message;
-
 use super::*;
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
@@ -342,7 +340,7 @@ fn measure_apply_against_the_state_s_size() {
             String::from("decode of the state (open, install)"),
             median(budget, || {
                 drop(std::hint::black_box(
-                    proto::State::decode(encoded.as_slice()).expect("the state decodes"),
+                    crate::state::State::decode(&encoded).expect("the state decodes"),
                 ))
             }),
         ));

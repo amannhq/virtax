@@ -18,7 +18,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use prost::Message;
 use rusqlite::{Connection, OpenFlags};
 use virtax_cluster::proto::{State, segment::Use};
 
@@ -40,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("places STATE.sqlite: the keep's state.sqlite, or a copy of it")?;
     let keep = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let bytes: Vec<u8> = keep.query_row("SELECT state FROM kept", [], |row| row.get(0))?;
-    let state = State::decode(bytes.as_slice())?;
+    let state: State = virtax_cluster::state::State::decode(&bytes)?.into_rest();
     let sizes: BTreeMap<&str, u64> = state
         .pools
         .iter()

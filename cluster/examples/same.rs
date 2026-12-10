@@ -9,11 +9,10 @@
     reason = "a tool that compares two agreed states read from files, field by field"
 )]
 
-use prost::Message;
-use virtax_cluster::proto::State;
+use virtax_cluster::state::{Accounts, State};
 
 fn read(path: &str) -> std::io::Result<State> {
-    State::decode(std::fs::read(path)?.as_slice()).map_err(std::io::Error::other)
+    State::decode(&std::fs::read(path)?).map_err(std::io::Error::other)
 }
 
 fn main() -> std::io::Result<()> {
@@ -70,6 +69,9 @@ fn main() -> std::io::Result<()> {
         called_off,
         asked_on
     );
+    if a.table::<Accounts>() != b.table::<Accounts>() {
+        differ.push("accounts");
+    }
     println!("different: {}", differ.join(", "));
     std::process::exit(1);
 }

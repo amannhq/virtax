@@ -22,6 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         roots,
     )?;
     methods(&files)?;
+    no_state_field(&files)?;
     state_fields(&files)?;
     held_out(&mut files);
     tonic_prost_build::configure()
@@ -111,4 +112,40 @@ fn methods(files: &protox::prost_reflect::prost_types::FileDescriptorSet) -> std
     table.push(']');
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     std::fs::write(out.join("methods.rs"), table)
+}
+
+/// Refuses a field of type virtax.cluster.State in any message: the
+/// generated type of the agreed state lacks the kinds held as tables, so the
+/// whole state travels and is kept only as the bytes
+/// `virtax_cluster::state::State` writes and reads (a `bytes` field).
+fn no_state_field(
+    files: &protox::prost_reflect::prost_types::FileDescriptorSet,
+) -> std::io::Result<()> {
+    fn refused(
+        within: &str,
+        message: &protox::prost_reflect::prost_types::DescriptorProto,
+    ) -> Option<String> {
+        let name = format!("{within}.{}", message.name());
+        message
+            .field
+            .iter()
+            .find(|field| field.type_name() == ".virtax.cluster.State")
+            .map(|field| format!("{name}.{}", field.name()))
+            .or_else(|| {
+                message
+                    .nested_type
+                    .iter()
+                    .find_map(|nested| refused(&name, nested))
+            })
+    }
+    match files.file.iter().find_map(|file| {
+        file.message_type
+            .iter()
+            .find_map(|message| refused(file.package(), message))
+    }) {
+        Some(field) => Err(std::io::Error::other(format!(
+            "{field} is of type virtax.cluster.State: the agreed state travels and is kept only as the bytes virtax_cluster::state::State writes, in a bytes field"
+        ))),
+        None => Ok(()),
+    }
 }

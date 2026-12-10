@@ -1,18 +1,39 @@
-//! The cluster's state as a node holds it: the agreed state itself, which is
-//! what is encoded, kept and handed to another node, and, beside it, what is
-//! worked out from it so that applying a change costs by what the change
-//! touches. What is beside it is never encoded and never compared: two
-//! states are the same when their agreed parts are.
+//! The cluster's state as a node holds it: the agreed state, its kinds held
+//! as tables apart from the rest, and the indexes worked out from those
+//! tables, so that applying a change costs by what the change touches. Two
+//! states are the same when their rests are and their tables hold the same
+//! rows in the same order; the indexes are never encoded nor compared.
 //!
 //! The pool's places (the state's segments) are read and written only
 //! through [`State::segments`] and the calls of `apply::pool`, so that what
 //! keeps them can change without the code that applies changes.
 //!
-//! A kind held as a table ([`kinds`]) is out of the agreed state's own lists
-//! while the state is held: it is read with [`State::table`] and written with
-//! [`State::put`] and [`State::delete`], and given back at its place in the
-//! agreed state whenever the state is given out whole ([`State::whole`],
-//! [`State::encode`], [`State::into_proto`]).
+//! A kind held as a table ([`kinds`]) has no field in the generated agreed
+//! state (`proto::State`, which is only the rest): it is read with
+//! [`State::table`] and written with [`State::put`] and [`State::delete`],
+//! and written at its place in the agreed state's bytes by
+//! [`State::encode`]. A whole state is read only by [`State::decode`]; no
+//! message of the protocol holds a `State` field, so the whole state travels
+//! as bytes.
+//!
+//! # How to convert a kind
+//!
+//! A pull request moves one kind, or a few that are written together:
+//!
+//! 1. its field's name goes into `HELD` in `cluster/protocol/build.rs`: the
+//!    field leaves the generated state, and every use of it stops compiling;
+//! 2. in [`kinds`]: the [`Kind`] (field, key, row, indexes, and `keyed` when
+//!    a row can lack its key), its field in `Tables` and `Touched`, its
+//!    [`Held`] impl, and its line in `Tables::read`, `Tables::none`,
+//!    `Tables::fields` and `Tables::encoded_len`;
+//! 3. every reader and writer goes through [`State::table`], [`State::put`]
+//!    and [`State::delete`]. Where today's code walks the list and its order
+//!    reaches an outcome, the agreed bytes or an answer (the kind's identity
+//!    sheet says where), it walks [`Table::in_order`] or
+//!    [`Table::by_in_order`]; elsewhere a key or an index;
+//! 4. its proofs: same_state on every seed and rules against fixtures the
+//!    base wrote, an index against a scan after every write, and its seeded
+//!    faults in `cluster/tests/same-state/faults.d/<kind>.list`, each caught.
 //!
 //! # How to add an index
 //!
@@ -45,7 +66,9 @@
 //! indexes!(HostIndexes for Hosts { ByZone; unique ByHostname });
 //!
 //! let on_w1 = state.table::<Machines>().on::<ByWorker>(&"w1".into());
-//! let page = state.table::<Disks>().after::<ByMade>((&last_made, &last_id), 50);
+//! let first: Vec<_> = state.table::<Disks>().page::<ByMade>(None).take(50).collect();
+//! let next = first.last().map(|last| last.cursor());
+//! let then = state.table::<Disks>().page::<ByMade>(next.as_ref()).take(50);
 //! let free = state.table::<Places>().count::<FreeByVolume>(&"storage-1".into());
 //! ```
 //!
@@ -69,7 +92,8 @@ pub use kinds::{Accounts, Held, Tables, Unreadable};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
-    Clash, ClashOf, Cost, Entries, Has, Index, Indexes, Kind, NoIndexes, SameKey, Table, Values,
+    Clash, ClashOf, Cost, Cursor, Entries, Has, Index, Indexes, Kind, NoIndexes, Paged, Table,
+    Untaken, Values,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
 
@@ -77,9 +101,10 @@ pub use touched::{Placed, Rows, Touched, Written, Wrote};
 ///
 /// It reads as the agreed state it holds, but for the kinds held as tables.
 /// Every whole agreed state a node takes in (opened from its keep, installed
-/// from a snapshot, copied, or handed to a test) is made into one by
-/// [`State::from`], and a node gives one out whole by [`State::into_proto`],
-/// [`State::whole`] or [`State::encode`].
+/// from a snapshot, sent by another node) is read by [`State::decode`], and
+/// a node gives one out whole as [`State::encode`]'s bytes. [`State::rest`]
+/// and [`State::into_rest`] give the rest alone, typed as the generated
+/// state.
 #[derive(Debug, Default)]
 pub struct State {
     /// The agreed state without the kinds held as tables.
@@ -190,7 +215,7 @@ impl State {
         *self = match Self::decode(whole) {
             Ok(state) => state,
             Err(Unreadable::Bytes(error)) => return Err(error),
-            Err(Unreadable::SameKey(same)) => panic!("a merged state lists {same}"),
+            Err(Unreadable::Rows(untaken)) => panic!("a merged state lists {untaken}"),
         };
         Ok(())
     }

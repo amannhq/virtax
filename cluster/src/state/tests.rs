@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use prost::Message;
 
 use super::table::{Index, Kind, Table};
-use super::{Accounts, Placed, Rows, State, Wrote, cost_of};
+use super::{Accounts, Placed, Rows, State, Untaken, Wrote, cost_of};
 use crate::proto;
 
 fn account(issuer: &str, directory: &str, credential: u8) -> proto::AcmeAccount {
@@ -92,6 +92,10 @@ impl Kind for ByDirectoryKind {
     fn key(row: &proto::AcmeAccount) -> String {
         row.issuer.clone()
     }
+
+    fn keyed(row: &proto::AcmeAccount) -> bool {
+        !row.issuer.is_empty()
+    }
 }
 
 crate::index!(ByDirectory on ByDirectoryKind: String = |row| {
@@ -169,10 +173,34 @@ fn a_put_keeps_a_row_s_place_a_delete_takes_it_out_and_a_new_row_goes_last() {
 }
 
 #[test]
+fn a_list_with_a_row_without_its_key_or_two_rows_of_one_unique_value_is_refused_whole() {
+    assert_eq!(
+        Table::<ByDirectoryKind>::of(vec![account("a", "x", 1), account("", "y", 2)])
+            .expect_err("refused"),
+        Untaken::NoKey { field: "accounts" }
+    );
+    assert_eq!(
+        Table::<UniqueKind>::of(vec![account("a", "x", 1), account("b", "x", 2)])
+            .expect_err("refused"),
+        Untaken::Clash {
+            field: "accounts",
+            key: String::from("\"b\""),
+            index: "UniqueDirectory",
+            holder: String::from("\"a\""),
+        }
+    );
+}
+
+#[test]
 fn a_list_with_two_rows_of_one_key_is_refused_whole() {
     let refused = Table::<Accounts>::of(vec![account("a", "x", 1), account("a", "y", 2)]);
-    let same = refused.expect_err("refused");
-    assert_eq!(same.field, "accounts");
+    assert_eq!(
+        refused.expect_err("refused"),
+        Untaken::SameKey {
+            field: "accounts",
+            key: String::from("\"a\"")
+        }
+    );
     assert!(
         State::decode(&listed(
             proto::State::default(),
@@ -455,6 +483,7 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     sources(workspace, &mut files);
     let allowed = [
         "cluster/src/state/kinds.rs",
+        "cluster/src/state/touched.rs",
         "cluster/src/state/tests.rs",
         "cluster/protocol/build.rs",
     ];
@@ -482,6 +511,75 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     assert!(
         named.is_empty(),
         "read outside its kind, where it is empty: {named:#?}"
+    );
+}
+
+/// Every prost decode in the workspace names the type it reads, and only the
+/// state layer names the generated agreed state, which lacks the kinds held
+/// as tables: a decode into it loses them (a snapshot sent to another node
+/// once did). With no message holding a field of that type (the protocol's
+/// build refuses one) and its own decode and merge deprecated, this leaves
+/// no way to read a whole state but `State::decode`.
+#[test]
+fn only_the_state_layer_reads_bytes_into_the_generated_agreed_state() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    let mut files = Vec::new();
+    sources(workspace, &mut files);
+    let layer = |relative: &Path| {
+        relative.starts_with("cluster/src/state")
+            || relative == Path::new("cluster/src/state.rs")
+            || relative == Path::new("cluster/protocol/src/lib.rs")
+    };
+    let for_older_builds = Path::new("worker/try/rollout-replay/same.rs");
+    let unnamed = [
+        "decode(",
+        "decode_length_delimited(",
+        "merge(",
+        "merge_length_delimited(",
+    ]
+    .map(|call| format!("{}::{call}", "Message"));
+    let bare = ["proto::State", "cluster::State", "cluster_proto::State"];
+    let reads = [
+        "::decode(",
+        "::decode_length_delimited(",
+        "::merge(",
+        "::merge_length_delimited(",
+        " as prost::Message>",
+        " as Message>",
+    ];
+    let mut found = Vec::new();
+    for file in files {
+        let relative = file.strip_prefix(workspace).expect("under it");
+        if relative == for_older_builds {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).expect("read");
+        for (at, line) in text.lines().enumerate() {
+            let generic = unnamed.iter().any(|call| {
+                line.match_indices(call.as_str())
+                    .any(|(start, _)| !line[..start].ends_with("Dynamic"))
+            });
+            let names_the_bare_state = !layer(relative)
+                && bare.iter().any(|state| {
+                    reads
+                        .iter()
+                        .any(|read| line.contains(&format!("{state}{read}")))
+                });
+            if generic || names_the_bare_state {
+                found.push(format!(
+                    "{}:{}: {}",
+                    relative.display(),
+                    at + 1,
+                    line.trim()
+                ));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "a decode that names no type, or names the generated agreed state outside the layer: {found:#?}"
     );
 }
 
@@ -597,6 +695,21 @@ fn on_and_from_give_a_value_s_rows_and_a_range_from_a_value_on() {
     assert_eq!(table.count::<ByDirectory>(&"x".into()), 2);
 }
 
+fn paged<'a>(
+    table: &'a Table<ByDirectoryKind>,
+    cursor: Option<&'a super::Cursor<ByDirectoryKind, ByDirectory>>,
+    count: usize,
+) -> (
+    Vec<String>,
+    Option<super::Cursor<ByDirectoryKind, ByDirectory>>,
+) {
+    let page: Vec<_> = table.page::<ByDirectory>(cursor).take(count).collect();
+    (
+        page.iter().map(|paged| paged.row.issuer.clone()).collect(),
+        page.last().map(|last| last.cursor()),
+    )
+}
+
 #[test]
 fn a_page_after_a_cursor_skips_and_repeats_nothing_that_did_not_change() {
     let mut table = Table::<ByDirectoryKind>::default();
@@ -605,9 +718,9 @@ fn a_page_after_a_cursor_skips_and_repeats_nothing_that_did_not_change() {
             .put(account(&format!("i{n}"), &format!("d{}", n % 3), n))
             .expect("put");
     }
-    let first = issuers_of(table.after::<ByDirectory>((&String::new(), &String::new()), 4));
+    let (first, cursor) = paged(&table, None, 4);
     assert_eq!(first, ["i0", "i3", "i6", "i9"], "d0's rows, in key order");
-    let cursor = (String::from("d0"), String::from("i9"));
+    let cursor = cursor.expect("a page");
     table.delete(&"i9".into());
     table
         .put(account("i3", "d2", 3))
@@ -615,14 +728,13 @@ fn a_page_after_a_cursor_skips_and_repeats_nothing_that_did_not_change() {
     table
         .put(account("i4", "d0", 4))
         .expect("moved back, before the cursor");
-    let second = issuers_of(table.after::<ByDirectory>((&cursor.0, &cursor.1), 4));
+    let (second, _) = paged(&table, Some(&cursor), 4);
     assert_eq!(
         second,
         ["i1", "i7", "i2", "i3"],
         "the cursor's row gone: the page starts where it stood; i3 moved after it and is given again; i4 moved before it and is not"
     );
-    let all_after: Vec<String> =
-        issuers_of(table.after::<ByDirectory>((&cursor.0, &cursor.1), 100));
+    let (all_after, _) = paged(&table, Some(&cursor), 100);
     for unchanged in ["i1", "i7", "i2", "i5", "i8"] {
         assert_eq!(
             all_after
@@ -631,6 +743,107 @@ fn a_page_after_a_cursor_skips_and_repeats_nothing_that_did_not_change() {
                 .count(),
             1,
             "{unchanged}, which did not change, is given once"
+        );
+    }
+}
+
+fn hundred() -> Table<ByDirectoryKind> {
+    let mut table = Table::<ByDirectoryKind>::default();
+    for n in 0..100u8 {
+        table
+            .put(account(&format!("i{n:03}"), &format!("d{}", n % 7), n))
+            .expect("put");
+    }
+    table
+}
+
+#[test]
+fn pages_of_ten_give_a_hundred_rows_each_once_in_the_index_s_order() {
+    let table = hundred();
+    let mut given = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    for _ in 0..20 {
+        let (page, next) = paged(&table, cursor.as_ref(), 10);
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 10);
+        given.extend(page);
+        cursor = next;
+        pages += 1;
+    }
+    let expected: Vec<String> = table
+        .by::<ByDirectory>(..)
+        .map(|row| row.issuer.clone())
+        .collect();
+    assert_eq!(pages, 10);
+    assert_eq!(given, expected, "every row once, in value-then-key order");
+}
+
+#[test]
+fn pages_with_rows_put_and_taken_out_between_them_give_every_unchanged_row_once() {
+    let mut table = hundred();
+    let mut given: Vec<String> = Vec::new();
+    let mut cursor: Option<super::Cursor<ByDirectoryKind, ByDirectory>> = None;
+    let mut taken_out = Vec::new();
+    let mut put_after = Vec::new();
+    let mut put_before = Vec::new();
+    let mut ended = false;
+    for page in 0u8..40 {
+        let (rows, next) = paged(&table, cursor.as_ref(), 10);
+        if rows.is_empty() {
+            ended = true;
+            break;
+        }
+        given.extend(rows);
+        cursor = next;
+        if page >= 8 {
+            continue;
+        }
+        let at = cursor.clone().expect("a page");
+        let ahead = table
+            .page::<ByDirectory>(Some(&at))
+            .filter(|paged| paged.row.issuer.starts_with('i'))
+            .last()
+            .map(|last| last.row.issuer.clone());
+        if let Some(ahead) = ahead {
+            table.delete(&ahead);
+            taken_out.push(ahead);
+        }
+        let after = format!("n{page:03}");
+        table.put(account(&after, "d9", page)).expect("put");
+        put_after.push(after);
+        let before = format!("b{page:03}");
+        table.put(account(&before, "d0", page)).expect("put");
+        put_before.push(before);
+    }
+    assert!(ended, "the pages come to an end");
+    for issuer in &given {
+        assert_eq!(
+            given.iter().filter(|other| *other == issuer).count(),
+            1,
+            "{issuer} given once"
+        );
+    }
+    for unchanged in (0..100u8).map(|n| format!("i{n:03}")) {
+        let gone = taken_out.contains(&unchanged);
+        assert_eq!(
+            given.contains(&unchanged),
+            !gone,
+            "{unchanged}: given once unless taken out before it was reached"
+        );
+    }
+    for after in &put_after {
+        assert!(
+            given.contains(after),
+            "{after}, put after the cursor, is given"
+        );
+    }
+    for before in put_before.iter().skip(1) {
+        assert!(
+            !given.contains(before),
+            "{before}, put before the cursor, is not given"
         );
     }
 }
