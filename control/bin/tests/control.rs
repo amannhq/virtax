@@ -1346,11 +1346,57 @@ async fn a_request_that_leaves_out_a_field_its_operation_needs_is_refused_as_not
             );
         }
         not_given(
+            "kind",
+            machines
+                .create(machine::CreateRequest {
+                    start: Some(Start {
+                        from: Some(start::From::Oci(Box::new(FromOci {
+                            disk: "dsk_none".to_owned(),
+                            size: None,
+                            inside: None,
+                        }))),
+                    }),
+                    described: named("m"),
+                    devices: vec![
+                        Device {
+                            kind: Some(device::Kind::Block(BlockDevice {
+                                name: "data".to_owned(),
+                                disk: "dsk_none".to_owned(),
+                                mount_at: None,
+                            })),
+                        },
+                        Device {
+                            kind: Some(device::Kind::Net(NetDevice {
+                                name: "eth0".to_owned(),
+                                network: "net_none".to_owned(),
+                                address: None,
+                                egress: Some(Egress { egress: None }),
+                                names: Vec::new(),
+                            })),
+                        },
+                        Device { kind: None },
+                    ],
+                    on: Some("worker-9".to_owned()),
+                })
+                .await
+                .unwrap_err(),
+        );
+        not_given(
             "device",
             machines
                 .plug(machine::PlugRequest {
                     machine: "mch_none".to_owned(),
                     device: None,
+                })
+                .await
+                .unwrap_err(),
+        );
+        not_given(
+            "kind",
+            machines
+                .plug(machine::PlugRequest {
+                    machine: "mch_none".to_owned(),
+                    device: Some(Device { kind: None }),
                 })
                 .await
                 .unwrap_err(),

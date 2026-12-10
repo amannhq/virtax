@@ -78,7 +78,7 @@ impl Api {
                         pick_from: block.clone(),
                         kept: kept.clone(),
                     }),
-                    None => return Err(Status::invalid_argument("a device is a block or a net")),
+                    None => return Err(crate::failure::not_given("kind")),
                 };
                 Ok(NewDevice { kind: Some(kind) })
             })
@@ -346,6 +346,9 @@ impl Service for Api {
         let request = request.into_inner();
         let start = crate::failure::given(request.start.as_ref(), "start")?;
         crate::failure::given(start.from.as_ref(), "start")?;
+        for device in &request.devices {
+            crate::failure::given(device.kind.as_ref(), "kind")?;
+        }
         let state = self.state();
         crate::limits::devices(&request.devices)?;
         if let Some(start::From::Oci(oci)) =
@@ -568,7 +571,8 @@ impl Service for Api {
 
     async fn plug(&self, request: Request<PlugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
-        crate::failure::given(request.device.as_ref(), "device")?;
+        let device = crate::failure::given(request.device.as_ref(), "device")?;
+        crate::failure::given(device.kind.as_ref(), "kind")?;
         crate::limits::devices(&request.device)?;
         let state = self.state();
         let device = self
