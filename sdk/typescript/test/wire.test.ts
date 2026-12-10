@@ -275,6 +275,7 @@ test("a machine to bring back says which worker it moved to and whether that wor
     ["conflict", "not-heard", "the worker the machine moved to has not said whether it runs the machine", { machine: "mch_m1", on: "worker-1" }, "virtax.control.machine.NotHeard"],
     ["unavailable", "not-settled", "the worker the machine moved to answers and cannot say yet whether it runs the machine", { machine: "mch_m1", on: "worker-1" }, "virtax.control.machine.NotSettled"],
     ["conflict", "not-arriving", "the machine is not between two workers", { machine: "mch_m1" }, "virtax.cluster.NotArriving"],
+    ["conflict", "not-arriving", "the machine is not between two workers", { machine: "mch_m1" }, "virtax.control.machine.NotArriving"],
   ];
   for (const [cls, code, message, fields, name] of sent) {
     await serve({

@@ -304,6 +304,31 @@ pub(crate) async fn captured(
     }
 }
 
+/// The detail name of a machine that is not between two workers, as the
+/// machine service's back answers it.
+const NOT_ARRIVING: &str = "virtax.control.machine.NotArriving";
+
+fn not_arriving(machine: String) -> Status {
+    failure::failure(
+        Code::FailedPrecondition,
+        "the machine is not between two workers",
+        NOT_ARRIVING,
+        &NotArriving { machine },
+    )
+}
+
+/// A refusal of bringing a machine back as back answers it: applying the
+/// change names a machine not between two workers in the cluster's words, and
+/// back has one name for it, whichever found it.
+fn as_back_answers(refused: Status) -> Status {
+    if failure::detail_name(&refused).as_deref()
+        == Some(<virtax_cluster::proto::NotArriving as virtax_cluster::apply::Named>::NAME)
+    {
+        return failure::renamed(&refused, NOT_ARRIVING);
+    }
+    refused
+}
+
 type Typed = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 
 #[tonic::async_trait]
@@ -460,14 +485,7 @@ impl Service for Api {
             return Err(self.rules_not_agreed(&state, 2));
         }
         let (Some(_), Some(on)) = (machine.arriving.as_ref(), machine.on.clone()) else {
-            return Err(failure::failure(
-                Code::FailedPrecondition,
-                "the machine is not between two workers",
-                "virtax.control.machine.NotArriving",
-                &NotArriving {
-                    machine: request.machine,
-                },
-            ));
+            return Err(not_arriving(request.machine));
         };
         let silent = request.silent.unwrap_or(false);
         let (at, _) = self.cluster.repository().agreed();
@@ -522,6 +540,7 @@ impl Service for Api {
             machine: request.machine,
         }))
         .await
+        .map_err(as_back_answers)
         .map(Response::new)
     }
 
@@ -670,6 +689,8 @@ pub(crate) fn judged(heard: crate::reach::Heard, silent: bool) -> Back {
 
 #[cfg(test)]
 mod back_tests;
+#[cfg(test)]
+mod not_arriving_tests;
 
 #[cfg(test)]
 mod left_tests;
