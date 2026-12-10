@@ -270,7 +270,11 @@ fn each_thing_a_making_leaves_is_removed_when_it_is_there_alone() {
 fn anything_beyond_what_a_making_leaves_is_refused_and_kept_byte_for_byte() {
     let mut written = vec![0u8; 4096];
     written[100] = 7;
-    let beyond: [(&str, Vec<u8>); 5] = [
+    let beyond: [(&str, Vec<u8>); 6] = [
+        (
+            ".tmpAbC123",
+            b"a temporary file where lsm-tree writes none".to_vec(),
+        ),
         ("keyspaces/1/tables/0", b"a table".to_vec()),
         ("keyspaces/1/v1", b"a later version of a keyspace".to_vec()),
         ("1.jnl", vec![0u8; 4096]),
@@ -396,8 +400,41 @@ fn a_log_fjall_has_just_made_has_its_version() {
     let directory = tempfile::tempdir().expect("a directory");
     let at = directory.path().join("log");
     drop(Log::open(&at).expect("made"));
-    assert!(
-        at.join("version").is_file(),
-        "fjall still writes the file the log's making is judged by"
+    assert_eq!(
+        fs::read(at.join("version")).expect("the version"),
+        b"FJL\x03",
+        "fjall still writes the version the log's making is judged by"
     );
+}
+
+#[tokio::test]
+async fn files_a_stop_leaves_half_written_are_taken_for_a_stopped_making() {
+    let directory = tempfile::tempdir().expect("a directory");
+
+    let temporary = directory.path().join("temporary");
+    unfinished_log(&temporary);
+    fs::remove_file(temporary.join("keyspaces/1/current")).expect("removed");
+    fs::write(
+        temporary.join("keyspaces/1/.tmpAbC123"),
+        b"current, not yet renamed",
+    )
+    .expect("written");
+    assert!(
+        Log::open(&temporary).is_ok(),
+        "v0 and lsm-tree's temporary current, without current: removed and made"
+    );
+    written(&temporary).await;
+    holds_what_was_written(&temporary, "after a temporary current").await;
+
+    let short = directory.path().join("short");
+    unfinished_log(&short);
+    fs::write(short.join("version"), b"FJ").expect("a short version");
+    fs::write(short.join("keyspaces/1/v0"), b"").expect("an empty v0");
+    fs::write(short.join("0.jnl"), b"").expect("an empty journal");
+    assert!(
+        Log::open(&short).is_ok(),
+        "a short version at the place is not a finished making: removed and made"
+    );
+    written(&short).await;
+    holds_what_was_written(&short, "after a short version").await;
 }

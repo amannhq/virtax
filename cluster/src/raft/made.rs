@@ -7,14 +7,17 @@
 //! `keyspaces/`, the first journal `0.jnl` (its length set, nothing written
 //! in it) and `version`, which it syncs, and then its own list of keyspaces,
 //! `keyspaces/0`; the keyspaces the store asks for follow, each a
-//! `keyspaces/N` holding `current`, `v0` and an empty `tables/`. Nothing is
+//! `keyspaces/N` holding `v0` and an empty `tables/`, then `current`, which
+//! lsm-tree writes as a temporary `.tmp…` file beside it and renames. Files
+//! written and then synced (`version`, `v0`) can be left empty or short, and
+//! `0.jnl` empty or blank. Nothing is
 //! written into the database before all of that is done and the open has
 //! returned. So a directory holding only those, whatever subset of them, never
 //! acknowledged a write and is removed and made again; a directory holding
 //! anything else is never removed, and the node does not start until a person
-//! has looked. A directory with `version` is taken as made: one an older build
-//! made in place and was stopped in after `version` fails at its open and
-//! holds the node the same way.
+//! has looked. A directory whose `version` holds all fjall writes there is
+//! taken as made: one an older build made in place and was stopped in after
+//! that fails at its open and holds the node the same way.
 
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read};
@@ -22,8 +25,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// The file fjall 3 writes and syncs while it makes a database, before its
-/// open returns: at the place, it says the making there was finished.
+/// open returns: at the place, holding [`MADE_AS`], it says the making there
+/// was finished.
 const MADE: &str = "version";
+
+/// What fjall 3 writes into [`MADE`]: a stop before its sync can leave the
+/// file empty or short, which is not a finished making.
+const MADE_AS: &[u8] = b"FJL\x03";
 
 /// What a directory without fjall's version holds.
 #[derive(Debug, PartialEq, Eq)]
@@ -52,7 +60,7 @@ enum Place {
 /// removed. A whole database at `at` opens as it is, also behind a symbolic
 /// link or on a mount point.
 pub(crate) fn whole(at: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
-    if at.join(MADE).try_exists()? {
+    if finished(at)? {
         return Ok(());
     }
     let (parent, making, lock) = beside(at)?;
@@ -70,7 +78,7 @@ pub(crate) fn whole(at: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io
         )),
         TryLockError::Error(error) => error,
     })?;
-    if at.join(MADE).try_exists()? {
+    if finished(at)? {
         return Ok(());
     }
     let judged = [
@@ -91,6 +99,23 @@ pub(crate) fn whole(at: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io
     synced(&making)?;
     fs::rename(&making, at)?;
     File::open(&parent)?.sync_all()
+}
+
+/// Whether fjall finished making the database at `at`: its version holds
+/// all that fjall writes there.
+fn finished(at: &Path) -> io::Result<bool> {
+    match fs::read(at.join(MADE)) {
+        Ok(held) => Ok(held == MADE_AS),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn judged(dir: &Path, parent: &Path) -> io::Result<Place> {
@@ -228,6 +253,7 @@ fn keyspaces(dir: &Path) -> io::Result<Found> {
             let file = inner.file_name().to_string_lossy().into_owned();
             let fits = match (file.as_str(), inner.file_type()?.is_dir()) {
                 ("current" | "v0", false) => true,
+                (temporary, false) if temporary.starts_with(".tmp") => true,
                 ("tables", true) => fs::read_dir(inner.path())?.next().is_none(),
                 _ => false,
             };
