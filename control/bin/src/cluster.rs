@@ -13,7 +13,7 @@ use virtax_cluster::proto::{
 use virtax_cluster::{Ingress, NodeAddress, NodeName, Worker};
 use virtax_control_api::cluster::cluster_server::Cluster as Service;
 use virtax_control_api::cluster::{
-    CannotFollow, DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
+    DrainRequest, Event, EventsRequest, ExcludeRequest, IncludeRequest, JoinRequest,
     LeadershipAnswer, LeadershipRequest, LeaveAnswer, LeaveRequest, NoSuchNode, NodeAnswer,
     NodeRequest, NodesAnswer, NodesRequest, PoolAnswer, PoolRequest, Raise, RaiseWaitsFor, Totals,
     TotalsRequest, UndrainRequest, VersionAnswer, VersionRequest, changed, event, node_answer,
@@ -142,15 +142,7 @@ impl Service for Api {
             .unwrap_or(virtax_cluster::proto::Applies { from: 1, to: 1 });
         let agreed = virtax_cluster::rules_of(&self.state());
         if !(applies.from <= agreed && agreed <= applies.to) {
-            return Err(failure::failure(
-                Code::FailedPrecondition,
-                "the node's build cannot apply the rules the cluster has agreed to",
-                "virtax.control.cluster.CannotFollow",
-                &CannotFollow {
-                    applies: Some(applies),
-                    agreed,
-                },
-            ));
+            return Err(cannot_follow(applies, agreed));
         }
         let node = request.node.and_then(|node| node.kind).ok_or_else(|| {
             Status::invalid_argument("a node that joins is an ingress node or a worker")
@@ -498,6 +490,20 @@ fn changes<T: PartialEq>(
     }
 }
 
+/// The refusal of a node that asks to join with a build that cannot apply
+/// the agreed rules, exactly as applying its join refuses it.
+fn cannot_follow(applies: virtax_cluster::proto::Applies, agreed: u32) -> Status {
+    failure::of_refusal(
+        virtax_cluster::proto::CannotFollow {
+            applies: Some(applies),
+            agreed,
+        }
+        .into(),
+    )
+}
+
+#[cfg(test)]
+mod cannot_follow_tests;
 #[cfg(test)]
 mod differences_tests;
 #[cfg(test)]
