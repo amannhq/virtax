@@ -75,7 +75,6 @@ fn main() -> std::io::Result<()> {
         layers,
         taken,
         regions,
-        pairings,
         making,
         images,
         image_names,

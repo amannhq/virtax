@@ -1,5 +1,5 @@
 use super::{Answer, Applied, given, malformed, proto, start_session};
-use crate::state::{Attempts, State};
+use crate::state::{Attempts, PairingByCode, Pairings, State};
 
 fn later(until: Option<&prost_types::Timestamp>, made: Option<&prost_types::Timestamp>) -> bool {
     let at = |time: Option<&prost_types::Timestamp>| time.map(|time| (time.seconds, time.nanos));
@@ -20,9 +20,19 @@ fn prune(state: &mut State, made: Option<&prost_types::Timestamp>) {
     for id in &gone {
         state.delete::<Attempts>(id);
     }
-    state
-        .pairings
-        .retain(|pairing| later(pairing.until.as_ref(), made));
+    let gone: Vec<String> = state
+        .table::<Pairings>()
+        .in_order()
+        .filter(|pairing| !later(pairing.until.as_ref(), made))
+        .map(|pairing| pairing.id.clone())
+        .collect();
+    for id in &gone {
+        state.delete::<Pairings>(id);
+    }
+}
+
+fn taken_pairing() -> super::Refusal {
+    malformed("a pairing id and code that no waiting pairing has")
 }
 
 fn not_waiting() -> Applied {
@@ -60,25 +70,25 @@ pub fn pair(state: &mut State, change: proto::Pair) -> Applied {
     if pairing.until.is_none() || pairing.approved.is_some() {
         return Err(malformed("a pairing that waits, and when it is forgotten"));
     }
-    if state
-        .pairings
-        .iter()
-        .any(|known| known.id == pairing.id || known.code == pairing.code)
+    let pairings = state.table::<Pairings>();
+    if pairings.get(&pairing.id).is_some()
+        || pairings.on::<PairingByCode>(&pairing.code).next().is_some()
     {
-        return Err(malformed(
-            "a pairing id and code that no waiting pairing has",
-        ));
+        return Err(taken_pairing());
     }
-    state.pairings.push(pairing.clone());
+    state
+        .put::<Pairings>(pairing.clone())
+        .map_err(|_| taken_pairing())?;
     Ok(Answer::of(&pairing))
 }
 
 pub fn approve_pairing(state: &mut State, change: proto::ApprovePairing) -> Applied {
     prune(state, change.made.as_ref());
-    let Some(at) = state
-        .pairings
-        .iter()
-        .position(|pairing| pairing.code == change.code && pairing.approved.is_none())
+    let Some(mut pairing) = state
+        .table::<Pairings>()
+        .on::<PairingByCode>(&change.code)
+        .find(|pairing| pairing.approved.is_none())
+        .cloned()
     else {
         return not_waiting();
     };
@@ -90,24 +100,29 @@ pub fn approve_pairing(state: &mut State, change: proto::ApprovePairing) -> Appl
         .ok_or_else(|| malformed("the session the program gets"))?;
     let (person, until) = (session.person.clone(), session.until);
     let answer = start_session(state, session)?;
-    state.pairings[at].approved = Some(proto::ApprovedPairing {
+    pairing.approved = Some(proto::ApprovedPairing {
         person,
         until,
         token: change.token,
     });
+    state
+        .put::<Pairings>(pairing)
+        .map_err(|_| taken_pairing())?;
     Ok(answer)
 }
 
 pub fn take_pairing(state: &mut State, change: proto::TakePairing) -> Applied {
     prune(state, change.made.as_ref());
-    let Some(at) = state
-        .pairings
-        .iter()
-        .position(|pairing| pairing.id == change.pairing && pairing.approved.is_some())
-    else {
+    if !state
+        .table::<Pairings>()
+        .get(&change.pairing)
+        .is_some_and(|pairing| pairing.approved.is_some())
+    {
+        return not_waiting();
+    }
+    let Some(pairing) = state.delete::<Pairings>(&change.pairing) else {
         return not_waiting();
     };
-    let pairing = state.pairings.remove(at);
     Ok(Answer::of(&pairing))
 }
 
@@ -235,6 +250,6 @@ mod tests {
             refused_with(run(&mut state, take)),
             "virtax.cluster.NotWaiting"
         );
-        assert!(state.pairings.is_empty());
+        assert!(state.table::<Pairings>().is_empty());
     }
 }

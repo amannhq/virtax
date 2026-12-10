@@ -294,3 +294,178 @@ fn sign_ins_begun_taken_and_pruned_are_the_list_they_were_row_for_row() {
         );
     }
 }
+
+/// The refusal an outcome carries: its reason and detail, or `None` when
+/// the change was done.
+fn refusal(outcome: &Outcome) -> Option<(String, String, Vec<u8>)> {
+    match outcome {
+        Outcome::Done(_) => None,
+        Outcome::Refused(refused) => Some((
+            refused.reason.clone(),
+            refused.detail_type.clone(),
+            refused.detail.clone(),
+        )),
+    }
+}
+
+#[test]
+fn pairings_made_approved_taken_and_pruned_are_the_list_they_were_row_for_row() {
+    use crate::state::{PairingByCode, Pairings};
+    let mut state = State::default();
+    let mut list: Vec<proto::WaitingPairing> = Vec::new();
+    let mut dice = 13u64;
+    let mut clock = 1_000i64;
+    let (mut refused, mut approved, mut taken) = (0, 0, 0);
+    for step in 0..5_000u64 {
+        let roll = xorshift(&mut dice);
+        clock += (roll % 5) as i64;
+        let made = at(clock);
+        let id = format!("p{}", roll % 11);
+        let code = format!("C{}", roll / 11 % 11);
+        let change = match roll / 121 % 4 {
+            0 | 1 => Change::Pair(proto::Pair {
+                pairing: Some(proto::WaitingPairing {
+                    id: id.clone(),
+                    code: code.clone(),
+                    what: Some(format!("w{step}")),
+                    since: made,
+                    until: at(clock + (roll % 50) as i64),
+                    approved: None,
+                }),
+                made,
+            }),
+            2 => Change::ApprovePairing(proto::ApprovePairing {
+                code: code.clone(),
+                session: Some(proto::StartSession {
+                    person: Some(person("ada")),
+                    hash: vec![(roll % 200) as u8],
+                    until: at(clock + 500),
+                }),
+                token: vec![step as u8],
+                made,
+            }),
+            _ => Change::TakePairing(proto::TakePairing {
+                pairing: id.clone(),
+                made,
+            }),
+        };
+        list.retain(|pairing| lasts(pairing.until.as_ref(), made.as_ref()));
+        let outcome = applied(&mut state, change.clone(), |before, after, touched| {
+            agrees::<Pairings, PairingByCode>(after.table::<Pairings>(), "pairings");
+            follows::<Pairings>(before, after, touched, "pairings");
+            follows::<Sessions>(before, after, touched, "sessions");
+        });
+        match change {
+            Change::Pair(pair) => {
+                let pairing = pair.pairing.expect("a pairing");
+                if list
+                    .iter()
+                    .any(|known| known.id == pairing.id || known.code == pairing.code)
+                {
+                    refused += 1;
+                    assert_eq!(
+                        refusal(&outcome),
+                        refusal(&Outcome::Refused(crate::apply::malformed_for_tests(
+                            "a pairing id and code that no waiting pairing has"
+                        ))),
+                        "the refusal, word for word"
+                    );
+                } else {
+                    assert_eq!(refusal(&outcome), None);
+                    list.push(pairing);
+                }
+            }
+            Change::ApprovePairing(approve) => {
+                match list
+                    .iter()
+                    .position(|known| known.code == approve.code && known.approved.is_none())
+                {
+                    Some(found) => {
+                        approved += 1;
+                        assert_eq!(refusal(&outcome), None);
+                        let session = approve.session.expect("a session");
+                        list[found].approved = Some(proto::ApprovedPairing {
+                            person: session.person,
+                            until: session.until,
+                            token: approve.token,
+                        });
+                    }
+                    None => assert!(refusal(&outcome).is_some()),
+                }
+            }
+            Change::TakePairing(take) => match list
+                .iter()
+                .position(|known| known.id == take.pairing && known.approved.is_some())
+            {
+                Some(found) => {
+                    taken += 1;
+                    let gone = list.remove(found);
+                    let Outcome::Done(answer) = outcome else {
+                        panic!("refused a pairing that was approved");
+                    };
+                    assert_eq!(answer.decode::<proto::WaitingPairing>().ok(), Some(gone));
+                }
+                None => assert!(refusal(&outcome).is_some()),
+            },
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            state
+                .table::<Pairings>()
+                .in_order()
+                .cloned()
+                .collect::<Vec<_>>(),
+            list,
+            "the pairings, in the list's order"
+        );
+    }
+    assert!(
+        refused > 50 && approved > 50 && taken > 20,
+        "every path is taken: {refused} refused, {approved} approved, {taken} taken"
+    );
+}
+
+#[test]
+fn a_pairing_whose_code_another_has_is_refused_whatever_its_id() {
+    let mut state = State::default();
+    let pair = |id: &str, code: &str| {
+        Change::Pair(proto::Pair {
+            pairing: Some(proto::WaitingPairing {
+                id: id.into(),
+                code: code.into(),
+                what: None,
+                since: at(1),
+                until: at(100),
+                approved: None,
+            }),
+            made: at(1),
+        })
+    };
+    let words = refusal(&Outcome::Refused(crate::apply::malformed_for_tests(
+        "a pairing id and code that no waiting pairing has",
+    )));
+    assert_eq!(
+        refusal(&applied(&mut state, pair("p1", "AB"), |_, _, _| {})),
+        None
+    );
+    assert_eq!(
+        refusal(&applied(&mut state, pair("p2", "AB"), |_, _, _| {})),
+        words
+    );
+    assert_eq!(
+        refusal(&applied(&mut state, pair("p1", "CD"), |_, _, _| {})),
+        words
+    );
+    assert_eq!(
+        refusal(&applied(&mut state, pair("p2", "CD"), |_, _, _| {})),
+        None
+    );
+    assert_eq!(
+        state
+            .table::<crate::state::Pairings>()
+            .on::<crate::state::PairingByCode>(&"AB".into())
+            .map(|pairing| pairing.id.clone())
+            .collect::<Vec<_>>(),
+        ["p1"]
+    );
+}

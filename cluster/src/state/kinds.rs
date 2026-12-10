@@ -14,6 +14,7 @@ pub struct Tables {
     accounts: Table<Accounts>,
     sessions: Table<Sessions>,
     attempts: Table<Attempts>,
+    pairings: Table<Pairings>,
 }
 
 /// A kind held in [`Tables`].
@@ -145,6 +146,49 @@ impl Held for Attempts {
     }
 }
 
+/// The pairings of a program with a person, by id, each with a code no other
+/// pairing has: a pair puts its pairing last, an approval writes it in
+/// place, and each waiting change first takes out those whose time is up
+/// (`apply::waiting`).
+pub struct Pairings;
+
+crate::index!(
+    /// A pairing by its code, which no two pairings share.
+    pub unique PairingByCode on Pairings: String = |pairing: &proto::WaitingPairing| Some(
+        pairing.code.clone()
+    )
+);
+crate::indexes!(pub PairingIndexes for Pairings { ; unique PairingByCode });
+
+impl Kind for Pairings {
+    const FIELD: &'static str = "pairings";
+    type Key = String;
+    type Row = proto::WaitingPairing;
+    type Indexes = PairingIndexes;
+
+    fn key(row: &proto::WaitingPairing) -> String {
+        row.id.clone()
+    }
+}
+
+impl Held for Pairings {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.pairings
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.pairings
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.pairings()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.pairings_mut()
+    }
+}
+
 /// The field number of `field` in the agreed state, as its descriptor
 /// declares it.
 fn number(field: &str) -> u32 {
@@ -215,10 +259,12 @@ impl Tables {
         touched.whole::<Accounts>();
         touched.whole::<Sessions>();
         touched.whole::<Attempts>();
+        touched.whole::<Pairings>();
         Ok(Self {
             accounts: Table::of(read::<Accounts>(whole)?)?,
             sessions: Table::of(read::<Sessions>(whole)?)?,
             attempts: Table::of(read::<Attempts>(whole)?)?,
+            pairings: Table::of(read::<Pairings>(whole)?)?,
         })
     }
 
@@ -228,6 +274,7 @@ impl Tables {
         touched.whole::<Accounts>();
         touched.whole::<Sessions>();
         touched.whole::<Attempts>();
+        touched.whole::<Pairings>();
         Self::default()
     }
 
@@ -240,10 +287,13 @@ impl Tables {
         written(&self.sessions, &mut sessions);
         let mut attempts = Vec::new();
         written(&self.attempts, &mut attempts);
+        let mut pairings = Vec::new();
+        written(&self.pairings, &mut pairings);
         let mut fields = vec![
             (number(Accounts::FIELD), accounts),
             (number(Sessions::FIELD), sessions),
             (number(Attempts::FIELD), attempts),
+            (number(Pairings::FIELD), pairings),
         ];
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
@@ -252,7 +302,10 @@ impl Tables {
 
     /// How long the fields held as tables are, written.
     pub(super) fn encoded_len(&self) -> usize {
-        length(&self.accounts) + length(&self.sessions) + length(&self.attempts)
+        length(&self.accounts)
+            + length(&self.sessions)
+            + length(&self.attempts)
+            + length(&self.pairings)
     }
 
     /// The agreed state written whole: `rest` (the agreed state without the

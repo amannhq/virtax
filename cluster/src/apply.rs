@@ -801,6 +801,12 @@ fn applied(state: &mut State, change: Change) -> Applied {
     }
 }
 
+/// [`malformed`], for the tests that hold a refusal to its words.
+#[cfg(test)]
+pub(crate) fn malformed_for_tests(what: &str) -> Refusal {
+    malformed(what)
+}
+
 fn malformed(what: &str) -> Refusal {
     proto::Malformed {
         what: String::from(what),

@@ -116,7 +116,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         layers: one(),
         taken: one(),
         regions: one(),
-        pairings: one(),
         making: one(),
         images: one(),
         image_names: 3,
@@ -159,6 +158,10 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         (
             "attempts",
             vec![proto::SignInAttempt::default().encode_to_vec()],
+        ),
+        (
+            "pairings",
+            vec![proto::WaitingPairing::default().encode_to_vec()],
         ),
     ];
     let reference = prost_whole_with(&rest, &accounts, &others);
