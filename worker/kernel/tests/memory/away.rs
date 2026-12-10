@@ -146,7 +146,8 @@ fn waited(control: &Control, asked: Asked) -> Result<Held, String> {
         Asked::PutAway(bytes) => held.put_away.0 >= bytes,
         Asked::InMemoryAtMost(bytes) => held.in_memory.0 <= bytes,
     };
-    let deadline = Instant::now() + SETTLE_WITHIN;
+    let began = Instant::now();
+    let deadline = began + SETTLE_WITHIN;
     let mut now = held(control);
     while !done(&now) {
         if Instant::now() >= deadline {
@@ -169,6 +170,16 @@ fn waited(control: &Control, asked: Asked) -> Result<Held, String> {
         std::thread::sleep(Duration::from_millis(5));
         now = held(control);
     }
+    // Said on every pass, so that the margin under the bound shows in each
+    // gate's log and a slowdown is seen before it fails a test.
+    println!(
+        "virtax-try: the away thread reached {} in {} ms (bound {SETTLE_WITHIN:?})",
+        match asked {
+            Asked::PutAway(bytes) => format!("{} MiB put away", bytes / MIB),
+            Asked::InMemoryAtMost(bytes) => format!("at most {} MiB in memory", bytes / MIB),
+        },
+        began.elapsed().as_millis()
+    );
     Ok(now)
 }
 
