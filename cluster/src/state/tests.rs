@@ -674,8 +674,9 @@ mod allocations {
 
     struct Counting;
 
-    // SAFETY: every call is passed on to the system allocator unchanged; the
-    // count is a thread-local cell, which allocates nothing.
+    // SAFETY: every call is passed on to the system allocator unchanged, realloc
+    // too (the default would allocate, copy and free); the count is a
+    // thread-local cell, which allocates nothing.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             if COUNTING.with(Cell::get) {
@@ -688,6 +689,14 @@ mod allocations {
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             // SAFETY: as the caller asked of this allocator.
             unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            if COUNTING.with(Cell::get) {
+                COUNTED.with(|counted| counted.set(counted.get() + 1));
+            }
+            // SAFETY: as the caller asked of this allocator.
+            unsafe { System.realloc(ptr, layout, size) }
         }
     }
 
