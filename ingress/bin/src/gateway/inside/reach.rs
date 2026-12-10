@@ -382,26 +382,38 @@ impl Reach {
         Ok(Box::new(theirs))
     }
 
-    pub async fn tunnel(&self, to: Place) -> Result<Connection, TunnelFailed> {
+    pub async fn tunnel(
+        &self,
+        to: Place,
+        user: Option<String>,
+    ) -> Result<Connection, TunnelFailed> {
         let first = wire::TunnelRequest {
             to: Some(place(to)),
             sent: None,
+            r#as: user,
         };
         self.piped(Method::Tunnel, first, |bytes| wire::TunnelRequest {
             to: None,
             sent: Some(wire::Chunk { bytes }),
+            r#as: None,
         })
         .await
-        .map_err(|status| match status.code() {
-            Code::NotFound => TunnelFailed::NothingListens,
+        .map_err(|status| match (status.code(), no_such_user(&status)) {
+            (Code::NotFound, _) => TunnelFailed::NothingListens,
+            (_, Some(user)) => TunnelFailed::NoSuchUser(user),
             _ => TunnelFailed::Unreachable(unreachable(&status)),
         })
     }
 
-    pub async fn listen(&self, at: Place) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
+    pub async fn listen(
+        &self,
+        at: Place,
+        user: Option<String>,
+    ) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
         self.listening(wire::ListenRequest {
             at: Some(place(at)),
             r#for: None,
+            r#as: user,
         })
         .await
     }
@@ -414,6 +426,7 @@ impl Reach {
         self.listening(wire::ListenRequest {
             at: Some(place(Place::Socket(path))),
             r#for: Some(user),
+            r#as: None,
         })
         .await
     }
@@ -424,13 +437,20 @@ impl Reach {
     ) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
         let (send, said) = mpsc::channel(1);
         let _ = send.send(Bytes::from(request.encode_to_vec())).await;
-        let mut answers =
-            self.call(Method::Listen, said)
-                .await
-                .map_err(|status| match status.code() {
-                    Code::FailedPrecondition => ListenFailed::InUse,
-                    _ => ListenFailed::Unreachable(unreachable(&status)),
-                })?;
+        let mut answers = self.call(Method::Listen, said).await.map_err(|status| {
+            match (status.code(), no_such_user(&status)) {
+                (Code::FailedPrecondition, _) => ListenFailed::InUse,
+                (Code::PermissionDenied, _) => ListenFailed::NotAllowed(
+                    virtax_program::failure_detail::<wire::NotAllowed>(
+                        &status,
+                        "virtax.init.NotAllowed",
+                    )
+                    .map_or_else(|| status.message().to_owned(), |not| not.user),
+                ),
+                (_, Some(user)) => ListenFailed::NoSuchUser(user),
+                _ => ListenFailed::Unreachable(unreachable(&status)),
+            }
+        })?;
         let (arrived, out) = mpsc::channel(SAID_WAITING);
         tokio::spawn(async move {
             let _open = send;
@@ -740,6 +760,12 @@ fn file_failure(path: &[u8], user: Option<&str>, status: &Status) -> FileFailed 
         (Code::Unavailable, "the disk under the file system failed") => FileFailed::IoError(path),
         (_, message) => FileFailed::Unreachable(message.to_owned()),
     }
+}
+
+/// The user init says the machine does not have, when that is its answer.
+fn no_such_user(status: &tonic::Status) -> Option<String> {
+    virtax_program::failure_detail::<wire::NoSuchUser>(status, "virtax.init.NoSuchUser")
+        .map(|missing| missing.user)
 }
 
 #[cfg(test)]

@@ -20,7 +20,18 @@ pub struct Connection {
     backend: Backend,
     signed: Option<Signed>,
     forwards: HashMap<(String, u32), CancellationToken>,
+    socket_forwards: HashMap<String, CancellationToken>,
+    /// Whether init in the machine makes forwards as a user, once asked.
+    knows_users: Option<bool>,
     ends: CancellationToken,
+}
+
+/// What a session whose user is not root is told of a socket forward into a
+/// machine whose init would make it as root.
+const STARTED_AGAIN: &str = "the machine has to be started again before a socket can be forwarded for a user other than root";
+
+fn is_root(user: &str) -> bool {
+    matches!(user, "root" | "0")
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +89,8 @@ impl Connection {
             backend,
             signed: None,
             forwards: HashMap::new(),
+            socket_forwards: HashMap::new(),
+            knows_users: None,
             ends: CancellationToken::new(),
         }
     }
@@ -102,6 +115,22 @@ impl Connection {
 
     fn signed(&self) -> Result<&Signed, russh::Error> {
         self.signed.as_ref().ok_or(russh::Error::NotAuthenticated)
+    }
+
+    /// Whether a socket may be forwarded for this session: always for root;
+    /// for another user only when init in the machine makes it as that user,
+    /// which is asked once per connection.
+    async fn socket_forwards_made_as_the_user(&mut self) -> Result<bool, russh::Error> {
+        let signed = self.signed()?;
+        if is_root(&signed.user) {
+            return Ok(true);
+        }
+        if let Some(knows) = self.knows_users {
+            return Ok(knows);
+        }
+        let knows = signed.init.knows_users().await;
+        self.knows_users = Some(knows);
+        Ok(knows)
     }
 }
 
@@ -312,12 +341,13 @@ impl russh::server::Handler for Connection {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let init = self.signed()?.init.clone();
+        let signed = self.signed()?;
+        let (init, user) = (signed.init.clone(), signed.user.clone());
         let Some(to) = place(host_to_connect, port_to_connect) else {
             reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         };
-        tokio::spawn(forward::tunnel(init, to, channel, reply));
+        tokio::spawn(forward::tunnel(init, to, user, channel, reply));
         Ok(())
     }
 
@@ -328,10 +358,18 @@ impl russh::server::Handler for Connection {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let init = self.signed()?.init.clone();
+        if !self.socket_forwards_made_as_the_user().await? {
+            tracing::info!(gateway = %self.gateway, socket_path, "cannot forward: {STARTED_AGAIN}");
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        let signed = self.signed()?;
         tokio::spawn(forward::tunnel(
-            init,
+            signed.init.clone(),
             Place::Socket(socket_path.to_owned()),
+            signed.user.clone(),
             channel,
             reply,
         ));
@@ -405,11 +443,12 @@ impl russh::server::Handler for Connection {
         port: &mut u32,
         session: &mut Session,
     ) -> Result<bool, Self::Error> {
-        let init = self.signed()?.init.clone();
+        let signed = self.signed()?;
+        let (init, user) = (signed.init.clone(), signed.user.clone());
         let Some(at) = place(address, *port).filter(|_| *port != 0) else {
             return Ok(false);
         };
-        let arrivals = match init.listen(at).await {
+        let arrivals = match init.listen(at, Some(user)).await {
             Ok(arrivals) => arrivals,
             Err(error) => {
                 tracing::info!(gateway = %self.gateway, address, port, %error, "cannot forward");
@@ -420,8 +459,10 @@ impl russh::server::Handler for Connection {
         tokio::spawn(forward::back(
             init,
             arrivals,
-            address.to_owned(),
-            *port,
+            forward::Back::Port {
+                address: address.to_owned(),
+                port: *port,
+            },
             session.handle(),
             forwarding.clone(),
         ));
@@ -432,6 +473,58 @@ impl russh::server::Handler for Connection {
             before.cancel();
         }
         Ok(true)
+    }
+
+    async fn streamlocal_forward(
+        &mut self,
+        socket_path: &str,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        if !self.socket_forwards_made_as_the_user().await? {
+            tracing::info!(gateway = %self.gateway, socket_path, "cannot forward: {STARTED_AGAIN}");
+            return Ok(false);
+        }
+        let signed = self.signed()?;
+        let (init, user) = (signed.init.clone(), signed.user.clone());
+        let arrivals = match init
+            .listen(Place::Socket(socket_path.to_owned()), Some(user))
+            .await
+        {
+            Ok(arrivals) => arrivals,
+            Err(error) => {
+                tracing::info!(gateway = %self.gateway, socket_path, %error, "cannot forward");
+                return Ok(false);
+            }
+        };
+        let forwarding = self.ends.child_token();
+        tokio::spawn(forward::back(
+            init,
+            arrivals,
+            forward::Back::Socket(socket_path.to_owned()),
+            session.handle(),
+            forwarding.clone(),
+        ));
+        if let Some(before) = self
+            .socket_forwards
+            .insert(socket_path.to_owned(), forwarding)
+        {
+            before.cancel();
+        }
+        Ok(true)
+    }
+
+    async fn cancel_streamlocal_forward(
+        &mut self,
+        socket_path: &str,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        Ok(match self.socket_forwards.remove(socket_path) {
+            Some(forwarding) => {
+                forwarding.cancel();
+                true
+            }
+            None => false,
+        })
     }
 
     async fn cancel_tcpip_forward(

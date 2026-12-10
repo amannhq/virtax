@@ -299,12 +299,13 @@ impl wire::init_server::Init for FakeInit {
             .ok_or_else(|| Status::invalid_argument("no place"))?;
         let connection = self
             .0
-            .tunnel(place(first.to)?)
+            .tunnel(place(first.to)?, first.r#as)
             .await
             .map_err(|failed| match failed {
                 TunnelFailed::NothingListens => {
                     Status::not_found("nothing listens there inside the machine")
                 }
+                TunnelFailed::NoSuchUser(user) => no_such_user(user),
                 TunnelFailed::Unreachable(reason) => Status::unavailable(reason.to_string()),
             })?;
         Ok(Response::new(pipe(connection, said, |said| {
@@ -323,12 +324,19 @@ impl wire::init_server::Init for FakeInit {
             (Some(_), Place::Port { .. }) => {
                 return Err(Status::invalid_argument("only a socket is for a user"));
             }
-            (None, at) => self.0.listen(at).await,
+            (None, at) => self.0.listen(at, request.r#as).await,
         };
         let arrivals = listening.map_err(|failed| match failed {
             ListenFailed::InUse => {
                 Status::failed_precondition("something inside the machine listens there already")
             }
+            ListenFailed::NotAllowed(user) => virtax_program::failure(
+                tonic::Code::PermissionDenied,
+                "the user may not listen there",
+                "virtax.init.NotAllowed",
+                &wire::NotAllowed { user },
+            ),
+            ListenFailed::NoSuchUser(user) => no_such_user(user),
             ListenFailed::Unreachable(reason) => Status::unavailable(reason.to_string()),
         })?;
         let answers = ReceiverStream::new(arrivals).map(|arrived| {
@@ -549,4 +557,13 @@ impl wire_files::files_server::Files for FakeFiles {
             .map(|path| Response::new(wire_files::RealpathAnswer { path }))
             .map_err(file_status)
     }
+}
+
+fn no_such_user(user: String) -> Status {
+    virtax_program::failure(
+        tonic::Code::InvalidArgument,
+        "the machine has no such user",
+        "virtax.init.NoSuchUser",
+        &wire::NoSuchUser { user },
+    )
 }

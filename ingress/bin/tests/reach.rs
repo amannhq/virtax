@@ -258,6 +258,21 @@ async fn reaches_init_through_the_worker_the_machine_is_on() {
     assert_eq!(output, b"TYPED IN");
     assert_eq!(status, Some(0));
 
+    let socket = directory.path().join("inside.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        let (mut inside, _) = listener.accept().await.unwrap();
+        inside.write_all(b"from inside").await.unwrap();
+    });
+    let channel = handle
+        .channel_open_direct_streamlocal(socket.to_str().unwrap())
+        .await
+        .expect("init through the worker says it makes forwards as the session's user");
+    let mut forwarded = channel.into_stream();
+    let mut heard = [0; 11];
+    forwarded.read_exact(&mut heard).await.unwrap();
+    assert_eq!(&heard, b"from inside");
+
     let channel = handle.channel_open_session().await.unwrap();
     channel.request_subsystem(true, "sftp").await.unwrap();
     let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())

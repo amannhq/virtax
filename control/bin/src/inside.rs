@@ -105,6 +105,7 @@ impl Service for Api {
         let first = init::TunnelRequest {
             to: Some(init::Place { at: Some(at) }),
             sent: None,
+            r#as: None,
         };
         let rest = incoming.filter_map(|piece| match piece {
             Ok(TunnelRequest {
@@ -112,6 +113,7 @@ impl Service for Api {
             }) => Some(Ok(prost::Message::encode_to_vec(&init::TunnelRequest {
                 to: None,
                 sent: Some(init::Chunk { bytes: chunk.bytes }),
+                r#as: None,
             }))),
             Ok(_) => None,
             Err(status) => Some(Err(status)),

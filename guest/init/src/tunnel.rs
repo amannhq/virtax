@@ -20,8 +20,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::BoxStream;
 use tonic::{Code, Status, Streaming};
 use virtax_init_proto::init::{
-    AcceptRequest, Chunk, InUse, ListenAnswer, ListenRequest, NoSuchConnection, NothingListens,
-    Place, Port, TunnelRequest, place,
+    AcceptRequest, Chunk, InUse, ListenAnswer, ListenRequest, NoSuchConnection, NotAllowed,
+    NothingListens, Place, Port, TunnelRequest, place,
 };
 
 use crate::machine::Machine;
@@ -31,6 +31,9 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const MOST_SOCKET_NAME: usize = 107;
 const WAIT: Duration = Duration::from_secs(30);
 const SOCKET_MODE: u32 = 0o600;
+/// The lowest port a user other than root listens on, whatever the machine's
+/// kernel allows, as OpenSSH's server holds it.
+const LOWEST_PORT_OF_ANY_USER: u16 = 1024;
 
 pub enum Spot {
     Port(SocketAddr),
@@ -146,9 +149,11 @@ impl Socket {
     }
 }
 
-/// Gives what is at `name` to `uid` and `gid` when it is a socket, through a
-/// descriptor opened without following a link: a link put in its place is
-/// neither followed nor given away, and neither is anything but a socket.
+/// Gives what is at `name` to `uid` and `gid` when it is the socket this
+/// program just bound there, through a descriptor opened without following a
+/// link: a socket of this program's own with no other name. A link put in its
+/// place is neither followed nor given away, and neither is anything else, a
+/// hard link to another socket among them.
 fn given_to(name: &Path, (uid, gid): (u32, u32)) -> io::Result<()> {
     let socket = nix::fcntl::open(
         name,
@@ -156,7 +161,10 @@ fn given_to(name: &Path, (uid, gid): (u32, u32)) -> io::Result<()> {
         Mode::empty(),
     )?;
     let seen = nix::sys::stat::fstat(&socket)?;
-    if seen.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+    let just_bound = seen.st_mode & libc::S_IFMT == libc::S_IFSOCK
+        && seen.st_uid == nix::unistd::geteuid().as_raw()
+        && seen.st_nlink == 1;
+    if !just_bound {
         return Err(io::Error::from_raw_os_error(libc::EEXIST));
     }
     // SAFETY: the descriptor is this function's own and the name is an empty C
@@ -176,16 +184,24 @@ fn given_to(name: &Path, (uid, gid): (u32, u32)) -> io::Result<()> {
     Ok(())
 }
 
-pub fn locate(world: Option<i32>, path: &[u8]) -> io::Result<Option<Socket>> {
+/// The machine's root as init sees it: a user cannot open another process's
+/// root, so init opens it before any work done as a user.
+fn world_root(world: Option<i32>) -> io::Result<OwnedFd> {
     let root = world.map_or_else(
         || PathBuf::from("/"),
         |pid| PathBuf::from(format!("/proc/{pid}/root")),
     );
-    let root = nix::fcntl::open(
+    nix::fcntl::open(
         Path::new(&root),
         OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
         Mode::empty(),
-    )?;
+    )
+    .map_err(io::Error::from)
+}
+
+/// The directory a socket at `path` is in, as a path from the root, and the
+/// socket's own name; none for a path with no name.
+fn split(path: &[u8]) -> io::Result<Option<(CString, Vec<u8>)>> {
     let parts: Vec<&[u8]> = path
         .split(|byte| *byte == b'/')
         .filter(|part| !part.is_empty())
@@ -199,12 +215,220 @@ pub fn locate(world: Option<i32>, path: &[u8]) -> io::Result<Option<Socket>> {
         parent.push(b'/');
     }
     let parent = CString::new(parent).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    Ok(Some((parent, name.to_vec())))
+}
+
+pub fn locate(world: Option<i32>, path: &[u8]) -> io::Result<Option<Socket>> {
+    let root = world_root(world)?;
+    let Some((parent, name)) = split(path)? else {
+        return Ok(None);
+    };
     let directory =
         crate::files::in_root(&root, parent.as_c_str(), OFlag::O_PATH | OFlag::O_DIRECTORY)?;
-    Ok(Some(Socket {
-        directory,
-        name: name.to_vec(),
-    }))
+    Ok(Some(Socket { directory, name }))
+}
+
+/// Does `work` in a thread of its own that has taken on `user`'s groups, gid
+/// and uid, with a working directory and umask of its own: what `work`
+/// reaches, makes or connects to, it does with that user's rights, and the
+/// kernel names that user as the peer of what it connects to. The thread ends
+/// with the work, so nothing else of init ever runs as the user.
+fn as_user<T: Send>(
+    user: &crate::spawn::Identity,
+    work: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                // SAFETY: unshare takes a flag; afterwards this thread's working directory and
+                // umask are its own.
+                if unsafe { libc::unshare(libc::CLONE_FS) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                taken_on(user)?;
+                work()
+            })
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the user's thread failed")))
+    })
+}
+
+/// Takes `user` on for this thread alone.
+fn taken_on(user: &crate::spawn::Identity) -> io::Result<()> {
+    // SAFETY: raw system calls with plain numbers, and a pointer and length that describe
+    // `groups`, which outlives the call; unlike glibc's wrappers they change this thread's
+    // credentials only. A program that is not root keeps its own groups, as spawn does.
+    unsafe {
+        if libc::syscall(libc::SYS_setgroups, user.groups.len(), user.groups.as_ptr()) != 0
+            && libc::getuid() == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::syscall(libc::SYS_setresgid, user.gid, user.gid, user.gid) != 0
+            || libc::syscall(libc::SYS_setresuid, user.uid, user.uid, user.uid) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Enters, as the user this thread has taken on, the directory a socket at
+/// `path` is in, from `root`: every directory on the way is passed with that
+/// user's rights. The socket's own name.
+fn entered(root: &OwnedFd, path: &[u8]) -> io::Result<Vec<u8>> {
+    let (parent, name) = split(path)?.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+    if name.len() > MOST_SOCKET_NAME {
+        return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+    }
+    let directory =
+        crate::files::in_root(root, parent.as_c_str(), OFlag::O_PATH | OFlag::O_DIRECTORY)?;
+    nix::unistd::fchdir(&directory)?;
+    Ok(name)
+}
+
+fn refused_to_the_user(error: &io::Error) -> bool {
+    matches!(
+        Errno::from_raw(error.raw_os_error().unwrap_or(0)),
+        Errno::EACCES | Errno::EPERM
+    )
+}
+
+/// A connection made as `user`: a socket the user may not reach answers as if
+/// nothing listened there.
+async fn connect_as(
+    world: Option<i32>,
+    user: crate::spawn::Identity,
+    spot: Spot,
+) -> Result<Connection, Status> {
+    enum Made {
+        Tcp(std::net::TcpStream),
+        Unix(std::os::unix::net::UnixStream),
+    }
+    let root = match &spot {
+        Spot::Socket(_) => Some(world_root(world).map_err(|error| unreachable(&error))?),
+        Spot::Port(_) => None,
+    };
+    let made = tokio::task::spawn_blocking(move || {
+        as_user(&user, || match (spot, root) {
+            (Spot::Port(address), _) => {
+                std::net::TcpStream::connect_timeout(&address, PATIENCE).map(Made::Tcp)
+            }
+            (Spot::Socket(path), Some(root)) => {
+                let name = entered(&root, &path)?;
+                std::os::unix::net::UnixStream::connect(Path::new(OsStr::from_bytes(&name)))
+                    .map(Made::Unix)
+            }
+            (Spot::Socket(_), None) => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+        })
+    })
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?;
+    let made = match made {
+        Ok(made) => made,
+        Err(error) if refused_to_the_user(&error) => return Err(nothing_listens()),
+        Err(error) => return Err(unreachable(&error)),
+    };
+    let connection = match made {
+        Made::Tcp(stream) => stream
+            .set_nonblocking(true)
+            .and_then(|()| TcpStream::from_std(stream))
+            .map(Connection::Tcp),
+        Made::Unix(stream) => stream
+            .set_nonblocking(true)
+            .and_then(|()| UnixStream::from_std(stream))
+            .map(Connection::Unix),
+    };
+    connection.map_err(|error| unreachable(&error))
+}
+
+fn not_allowed(user: String) -> Status {
+    virtax_guest_program::failure(
+        Code::PermissionDenied,
+        "the user may not listen there",
+        "virtax.init.NotAllowed",
+        &NotAllowed { user },
+    )
+}
+
+/// A listener made as `user`, only where that user may: a socket is made with
+/// the user's own rights at its path and is the user's (0600), and a port or
+/// a path the user may not take is refused.
+async fn bind_as(
+    world: Option<i32>,
+    user: crate::spawn::Identity,
+    named: String,
+    spot: Spot,
+) -> Result<Listener, Status> {
+    enum Bound {
+        Tcp(std::net::TcpListener),
+        Unix(std::os::unix::net::UnixListener, Vec<u8>),
+    }
+    if let Spot::Port(address) = &spot
+        && address.port() < LOWEST_PORT_OF_ANY_USER
+        && user.uid != 0
+    {
+        return Err(not_allowed(named));
+    }
+    let root = match &spot {
+        Spot::Socket(_) => Some(world_root(world).map_err(|error| unbindable(&error))?),
+        Spot::Port(_) => None,
+    };
+    let (bound, directory) = tokio::task::spawn_blocking(move || {
+        let directory = match (&spot, &root) {
+            (Spot::Socket(path), Some(root)) => split(path)?
+                .map(|(parent, _)| {
+                    crate::files::in_root(
+                        root,
+                        parent.as_c_str(),
+                        OFlag::O_PATH | OFlag::O_DIRECTORY,
+                    )
+                    .map_err(io::Error::from)
+                })
+                .transpose()?,
+            _ => None,
+        };
+        let bound = as_user(&user, || match (spot, root) {
+            (Spot::Port(address), _) => std::net::TcpListener::bind(address).map(Bound::Tcp),
+            (Spot::Socket(path), Some(root)) => {
+                let name = entered(&root, &path)?;
+                nix::sys::stat::umask(Mode::from_bits_truncate(0o777 & !SOCKET_MODE));
+                std::os::unix::net::UnixListener::bind(Path::new(OsStr::from_bytes(&name)))
+                    .map(|listener| Bound::Unix(listener, name))
+            }
+            (Spot::Socket(_), None) => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+        });
+        Ok::<_, io::Error>((bound, directory))
+    })
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?
+    .map_err(|error| unbindable(&error))?;
+    let bound = match bound {
+        Ok(bound) => bound,
+        Err(error) if refused_to_the_user(&error) => return Err(not_allowed(named)),
+        Err(error) => return Err(unbindable(&error)),
+    };
+    match bound {
+        Bound::Tcp(listener) => listener
+            .set_nonblocking(true)
+            .and_then(|()| TcpListener::from_std(listener))
+            .map(Listener::Tcp)
+            .map_err(|error| unbindable(&error)),
+        Bound::Unix(listener, name) => {
+            let directory =
+                directory.ok_or_else(|| Status::internal("the socket's directory is gone"))?;
+            let socket = Socket { directory, name };
+            listener
+                .set_nonblocking(true)
+                .and_then(|()| UnixListener::from_std(listener))
+                .map(|listener| Listener::Unix {
+                    listener,
+                    socket,
+                    made: None,
+                })
+                .map_err(|error| unbindable(&error))
+        }
+    }
 }
 
 pub async fn connect(world: Option<i32>, spot: Spot) -> Result<Connection, Status> {
@@ -327,7 +551,14 @@ pub async fn tunnel(
         .await?
         .ok_or_else(|| Status::invalid_argument("a tunnel needs its request"))?;
     let spot = Spot::parse(first.to)?;
-    let connection = connect(machine.pid(), spot).await?;
+    let connection = match first.r#as {
+        None => connect(machine.pid(), spot).await?,
+        Some(user) => {
+            let user = crate::users::find(Path::new("/"), Some(&user))
+                .map_err(crate::exec::no_such_user)?;
+            connect_as(machine.pid(), user.identity, spot).await?
+        }
+    };
     Ok(carry(connection, first.sent, requests, |request| {
         request.sent
     }))
@@ -566,14 +797,24 @@ pub async fn listen(
     request: ListenRequest,
 ) -> Result<BoxStream<ListenAnswer>, Status> {
     let spot = Spot::parse(request.at)?;
-    let listener = match (request.r#for, spot) {
-        (None, spot) => bind(machine.pid(), machine.owner(), spot).await?,
-        (Some(user), Spot::Socket(path)) => {
+    let listener = match (request.r#for, request.r#as, spot) {
+        (Some(_), Some(_), _) => {
+            return Err(Status::invalid_argument(
+                "a socket is either for a user or made as one",
+            ));
+        }
+        (None, Some(named), spot) => {
+            let user = crate::users::find(Path::new("/"), Some(&named))
+                .map_err(crate::exec::no_such_user)?;
+            bind_as(machine.pid(), user.identity, named, spot).await?
+        }
+        (None, None, spot) => bind(machine.pid(), machine.owner(), spot).await?,
+        (Some(user), None, Spot::Socket(path)) => {
             let user = crate::users::find(Path::new("/"), Some(&user))
                 .map_err(crate::exec::no_such_user)?;
             bind_alone(machine.pid(), (user.identity.uid, user.identity.gid), path).await?
         }
-        (Some(_), Spot::Port(_)) => {
+        (Some(_), None, Spot::Port(_)) => {
             return Err(Status::invalid_argument("only a socket is for a user"));
         }
     };
@@ -625,4 +866,27 @@ pub async fn accept(
     Ok(carry(connection, first.sent, requests, |request| {
         request.sent
     }))
+}
+
+#[cfg(test)]
+mod given {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::given_to;
+
+    #[test]
+    fn only_the_socket_just_bound_under_its_one_name_is_given_away() {
+        let tmp = tempfile::tempdir().expect("a directory");
+        let me = std::fs::metadata("/proc/self").expect("this process");
+        let owner = (me.uid(), me.gid());
+        let bound = tmp.path().join("bound.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&bound).expect("a socket");
+        given_to(&bound, owner).expect("the socket just bound is given");
+        let linked = tmp.path().join("linked.sock");
+        std::fs::hard_link(&bound, &linked).expect("a second name for the same socket");
+        given_to(&linked, owner).expect_err("a socket with another name is someone else's");
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"").expect("a file");
+        given_to(&file, owner).expect_err("only a socket is given");
+    }
 }

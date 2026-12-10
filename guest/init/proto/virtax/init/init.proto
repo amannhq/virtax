@@ -166,6 +166,9 @@ message Place {
 message TunnelRequest {
   Place to = 1;
   Chunk sent = 2;
+  // The user inside the machine the connection is made as, by name or
+  // number: a socket that user may not reach answers as if nothing listened.
+  optional string as = 3;
 }
 
 message ListenRequest {
@@ -173,6 +176,9 @@ message ListenRequest {
   // The user inside the machine a socket is for, by name or number: its
   // directory is made anew for the call and both are that user's alone.
   optional string for = 2;
+  // The user inside the machine it listens as, by name or number: only where
+  // that user may, and a socket made so is that user's.
+  optional string as = 3;
 }
 
 message ListenAnswer {
@@ -238,6 +244,10 @@ message NoSuchUser {
 }
 
 message InUse {}
+
+message NotAllowed {
+  string user = 1;
+}
 
 message NoSuchConnection {
   string connection = 1;

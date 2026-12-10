@@ -28,6 +28,10 @@ use crate::state::Learned;
 /// The most a kept command's output held for its next join comes to.
 const KEPT: usize = 1024 * 1024;
 
+/// A file in the fake's root that makes it an init from before forwards were
+/// made as a user.
+pub const BEFORE_USERS: &str = ".before-users";
+
 const NEW_FILE_MODE: u32 = 0o644;
 const NEW_DIRECTORY_MODE: u32 = 0o755;
 const PERMISSION_BITS: u32 = 0o7777;
@@ -322,7 +326,31 @@ impl Fake {
         Ok(out)
     }
 
-    pub async fn tunnel(&self, to: Place) -> Result<Connection, TunnelFailed> {
+    /// Whether this fake stands for an init from before forwards were made
+    /// as a user: one that ignores the user. Its root says so with a file.
+    fn before_users(&self) -> bool {
+        self.root.join(BEFORE_USERS).exists()
+    }
+
+    /// The fake cannot be another user: a user it is asked to be is taken at
+    /// its word unless no machine could have it (a name with a control
+    /// character), and what it does it does as itself.
+    fn known(&self, user: Option<&str>) -> Result<(), String> {
+        match user {
+            Some(user) if !self.before_users() && user.chars().any(char::is_control) => {
+                Err(user.to_owned())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub async fn tunnel(
+        &self,
+        to: Place,
+        user: Option<String>,
+    ) -> Result<Connection, TunnelFailed> {
+        self.known(user.as_deref())
+            .map_err(TunnelFailed::NoSuchUser)?;
         let made: std::io::Result<Connection> = match to {
             Place::Port { port, address } => {
                 let host = address.unwrap_or_else(|| "127.0.0.1".to_owned());
@@ -343,7 +371,10 @@ impl Fake {
     pub async fn listen(
         self: &std::sync::Arc<Self>,
         at: Place,
+        user: Option<String>,
     ) -> Result<mpsc::Receiver<Arrived>, ListenFailed> {
+        self.known(user.as_deref())
+            .map_err(ListenFailed::NoSuchUser)?;
         let in_use = |error: std::io::Error| match error.kind() {
             ErrorKind::AddrInUse => ListenFailed::InUse,
             _ => ListenFailed::Unreachable(Unreachable(error.to_string())),
