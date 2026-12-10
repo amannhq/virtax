@@ -4,7 +4,10 @@
 # asked, a fake node directory and a fake staged build, so that nothing here reaches a host or a module: a
 # module that holds nothing is unloaded; one that holds pages put away, regions or layers is refused, says
 # what it holds, and its old programs are put back and started; with no virtax-module-look it is refused;
-# a put-back says what is held and goes on; an unchanged module is not touched.
+# a put-back says what is held and goes on; an unchanged module is not touched. A failing rmmod, a failing
+# insmod of the new module, a module loaded that is not the one installed, or one with the test hooks puts the
+# module before and the old programs back and says which; a put-back that fails too says the worker may be
+# down (exit 3); worker_now says from the host whether the old programs, the new ones, or neither run.
 #
 # usage: rollout-module-test [ROLLOUT]     prints one line per case, then PASS or FAIL
 #
@@ -14,14 +17,49 @@ tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
 here=$(mktemp -d)
 stubs=$here/stubs
 mkdir -p "$stubs"
-for cmd in rmmod insmod modinfo; do
-    printf '#!/bin/bash\necho "%s $*" >> "$CALLS"\n' "$cmd" > "$stubs/$cmd"
-done
+# The stand-in module commands keep a fake /sys/module/virtax_host and /proc/modules: insmod loads the file's
+# content as its srcversion (sv-CONTENT) and gives it the parameters a module of that content has (a module
+# whose content starts with "hooked" has fail_writebacks, for tests, and one starting with "extra" has
+# hold_writebacks, which its modinfo does not describe); INSMOD_FAILS names a content whose insmod fails,
+# RMMOD_FAILS=1 makes rmmod fail, MODINFO_FAILS=1 makes modinfo fail, LOADS_AS makes insmod load another
+# srcversion.
+cat > "$stubs/rmmod" <<'STUB'
+#!/bin/bash
+echo "rmmod $*" >> "$CALLS"
+[ "${RMMOD_FAILS:-}" != 1 ] || { echo "rmmod: ERROR: Module virtax_host is in use" >&2; exit 1; }
+rm -rf "$VIRTAX_MODULE_SYS"; : > "$VIRTAX_PROC_MODULES"
+STUB
+cat > "$stubs/insmod" <<'STUB'
+#!/bin/bash
+echo "insmod $*" >> "$CALLS"
+content=$(cat "$1")
+[ "$content" != "${INSMOD_FAILS:-}" ] || { echo "insmod: ERROR: could not insert module $1: Invalid module format" >&2; exit 1; }
+mkdir -p "$VIRTAX_MODULE_SYS/parameters"
+echo "${LOADS_AS:-sv-$content}" > "$VIRTAX_MODULE_SYS/srcversion"
+for parameter in abi copies_outside_locks; do : > "$VIRTAX_MODULE_SYS/parameters/$parameter"; done
+case "$content" in hooked*) : > "$VIRTAX_MODULE_SYS/parameters/fail_writebacks" ;; esac
+case "$content" in extra*) : > "$VIRTAX_MODULE_SYS/parameters/hold_writebacks" ;; esac
+echo "virtax_host 253952 0 - Live 0x0 (OE)" > "$VIRTAX_PROC_MODULES"
+STUB
+cat > "$stubs/modinfo" <<'STUB'
+#!/bin/bash
+echo "modinfo $*" >> "$CALLS"
+[ "${MODINFO_FAILS:-}" != 1 ] || { echo "modinfo: ERROR: could not get modinfo" >&2; exit 1; }
+file=${*: -1}
+case "$*" in
+*"-F srcversion"*) echo "sv-$(cat "$file")" ;;
+*"-F parm"*)
+    echo "abi:the number of the ABI the module speaks (read only) (uint)"
+    echo "copies_outside_locks:copies to and from callers only with no lock held (read only) (bool)"
+    case "$(cat "$file")" in hooked*) echo "fail_writebacks:for tests: the next so many batches' write-backs fail (uint)" ;; esac
+    ;;
+esac
+STUB
 printf '#!/bin/bash\nargs=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac; done\n/usr/bin/install "${args[@]}"\n' > "$stubs/install"
 chmod +x "$stubs"/*
 export PATH=$stubs:$PATH
-eval "$(sed -n '/^module_holds() {/,/^}/p;/^worker_preflight() {/,/^}/p;/^worker_swap() {/,/^}/p;/^worker_restore() {/,/^}/p' "$tool")"
-worker_up() { echo "worker_up $*" >> "$CALLS"; }
+eval "$(sed -n '/^module_holds() {/,/^}/p;/^worker_preflight() {/,/^}/p;/^worker_swap() {/,/^}/p;/^worker_restore() {/,/^}/p;/^worker_now() {/,/^}/p' "$tool")"
+worker_up() { echo "worker_up $*" >> "$CALLS"; [ "${UP_FAILS:-}" != "$4" ]; }
 # systemctl only logs, and shows a worker's command line as a host has it.
 systemctl() {
     echo "systemctl $*" >> "$CALLS"
@@ -43,6 +81,11 @@ setup() {
     (cd "$new" && sha256sum virtax-worker virtax-vmm guest-bzImage firmware.fd virtax_host.ko > SHA256SUMS)
     echo "[own]" > "$node/run/worker-9/worker/node.toml"
     export CALLS=$root/calls && : > "$CALLS"
+    # The module before is loaded.
+    export VIRTAX_MODULE_SYS=$root/sys VIRTAX_PROC_MODULES=$root/modules
+    mkdir -p "$VIRTAX_MODULE_SYS/parameters" && echo sv-old-module > "$VIRTAX_MODULE_SYS/srcversion"
+    echo "virtax_host 253952 0 - Live 0x0 (OE)" > "$VIRTAX_PROC_MODULES"
+    unset RMMOD_FAILS INSMOD_FAILS LOADS_AS UP_FAILS MODINFO_FAILS
 }
 look() { printf '#!/bin/bash\necho %q\n' "$1" > "$2/virtax-module-look"; chmod +x "$2/virtax-module-look"; }
 result() { local name=$1 want=$2; if eval "$want"; then echo "PASS $name"; else echo "FAIL $name"; echo "  calls: $(tr '\n' ';' < "$CALLS")"; failed=1; fi; }
@@ -98,6 +141,71 @@ result "a put-back a person orders still ends the vmms left" 'grep -q "^kill -TE
 setup unchanged; look '{"abi":2,"in_memory":0,"put_away":4096,"room":1,"layers":1,"regions":1}' "$new"; cp "$new/virtax_host.ko" "$node/bin/virtax_host.ko"
 ( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1
 result "the same module is not touched, held or not" '! grep -q "^rmmod" "$CALLS"'
+
+nothing='{"abi":2,"in_memory":0,"put_away":0,"room":0,"layers":0,"regions":0}'
+
+setup swapped; look "$nothing" "$new"
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a swap that works ends 0 with the new module loaded and its parameters said" '[ $status = 0 ] && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-new-module ] && grep -q "parameters on worker-9: abi copies_outside_locks" "$root/out" && grep -q "is now" "$root/out"'
+
+setup rmmodfails; look "$nothing" "$new"; export RMMOD_FAILS=1
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a failing rmmod puts the old programs back, keeps the module before, and says so: exit 1" '[ $status = 1 ] && grep -q "SWAP FAILED on worker-9: rmmod virtax_host failed" "$root/out" && ! grep -q "^insmod" "$CALLS" && grep -q "^worker_up worker-9 .* before" "$CALLS" && [ "$(cat "$node/bin/virtax-worker")" = old ] && [ "$(cat "$node/bin/virtax_host.ko")" = old-module ] && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-old-module ]'
+
+setup insmodfails; look "$nothing" "$new"; export INSMOD_FAILS=new-module
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a failing insmod of the new module loads the module before again and puts the old programs back: exit 1" '[ $status = 1 ] && grep -q "SWAP FAILED on worker-9: insmod of .* failed" "$root/out" && [ "$(cat "$node/bin/virtax_host.ko")" = old-module ] && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-old-module ] && grep -q "^worker_up worker-9 .* before" "$CALLS" && [ "$(cat "$node/bin/virtax-worker")" = old ]'
+result "a put-back after a failed insmod does not rmmod a module that is not loaded" '[ "$(grep -c "^rmmod" "$CALLS")" = 1 ]'
+
+# Neither module loads: an insmod of its own fails every time.
+setup bothfail; look "$nothing" "$new"
+printf '#!/bin/bash\necho "insmod $*" >> "$CALLS"\necho "insmod: ERROR: could not insert module" >&2\nexit 1\n' > "$root/insmod"; chmod +x "$root/insmod"
+( PATH=$root:$PATH; worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "when the module before does not load either, it says the worker may be down: exit 3, no worker started" '[ $status = 3 ] && grep -q "PUTTING BACK FAILED on worker-9" "$root/out" && grep -q "rollout step $sha worker-9" "$root/out" && ! grep -q "^worker_up" "$CALLS"'
+
+setup otherloaded; look "$nothing" "$new"; export LOADS_AS=sv-something-else
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a module loaded that is not the one installed is put back: exit 1" '[ $status = 1 ] && grep -q "is not the one installed" "$root/out" && [ "$(cat "$node/bin/virtax_host.ko")" = old-module ] && grep -q "^worker_up worker-9 .* before" "$CALLS"'
+
+setup hooked; look "$nothing" "$new"; echo hooked-module > "$new/virtax_host.ko"
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a module with the test hooks is refused once loaded, and the module before is loaded again: exit 1" '[ $status = 1 ] && grep -q "REFUSED on worker-9: the module loaded has the module.s test hooks: fail_writebacks" "$root/out" && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-old-module ] && grep -q "^worker_up worker-9 .* before" "$CALLS"'
+
+setup extra; look "$nothing" "$new"; echo extra-module > "$new/virtax_host.ko"
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a loaded parameter the installed module does not describe is refused, and the module before is loaded again: exit 1" '[ $status = 1 ] && grep -q "parameters the module installed does not describe: hold_writebacks" "$root/out" && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-old-module ]'
+
+setup nomodinfo; look "$nothing" "$new"; export MODINFO_FAILS=1
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a modinfo that does not read the installed module is said as that, and put back: exit 1" '[ $status = 1 ] && grep -q "modinfo does not read the module installed" "$root/out" && ! grep -q "is not the one installed" "$root/out" && grep -q "^worker_up worker-9 .* before" "$CALLS"'
+
+# The node.toml kept from before cannot be copied back: worker_restore is given a place under a file.
+setup tomlfails; look "$nothing" "$new"; export RMMOD_FAILS=1
+( eval "$(declare -f worker_restore | sed 's#"$node_dir/run/$host/worker/node.toml"#"$node_dir/run/$host/worker/node.toml/nope"#')"; worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a node.toml that cannot be put back fails the put-back: exit 3" '[ $status = 3 ] && grep -q "node.toml from before cannot be put back" "$root/out" && ! grep -q "^worker_up" "$CALLS"'
+
+setup upfails; look "$nothing" "$new"; export RMMOD_FAILS=1 UP_FAILS=before
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "when the old programs do not come up again, it says the worker may be down: exit 3" '[ $status = 3 ] && grep -q "PUTTING BACK FAILED on worker-9" "$root/out"'
+
+setup leftover; look '{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers":2,"regions":0}' "$node/bin"
+( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "layers held with no region are refused, and it says how to name them" '[ $status = 1 ] && grep -q "worker/try/leftover-layers" "$root/out" && grep -q "virtax-module-look forget" "$root/out"'
+result "a region held gives no such words" 'setup leftover2; look "{\"abi\":2,\"in_memory\":1,\"put_away\":0,\"room\":0,\"layers\":2,\"regions\":1}" "$node/bin"; ( worker_preflight worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; ! grep -q "leftover-layers" "$root/out"'
+
+# worker_now: a fake /proc with each unit's program, and systemctl answering a pid per unit.
+now_case() {
+    local storage=$1 worker=$2
+    export VIRTAX_PROC=$root/proc
+    mkdir -p "$VIRTAX_PROC/101" "$VIRTAX_PROC/102" "$node/bin/before-$sha-1"
+    echo old > "$node/bin/before-$sha-1/virtax-worker"
+    echo "$storage" > "$VIRTAX_PROC/101/exe"; echo "$worker" > "$VIRTAX_PROC/102/exe"
+    ( systemctl() { case "$*" in *storage*) echo 101 ;; *worker*) echo 102 ;; esac; }; worker_now worker-9 "$node" "$sha" )
+}
+setup nowbefore; result "worker_now says before when both units run the programs kept from before" 'now_case old old | tail -n 1 | grep -qx "now: before"'
+setup nownew; result "worker_now says new when both run the new build" 'now_case new new | tail -n 1 | grep -qx "now: new"'
+setup nowdown; result "worker_now says down when a unit runs neither" 'now_case old other | tail -n 1 | grep -qx "now: down"'
+unset VIRTAX_PROC
 
 rm -rf /var/tmp/virtax-test-$$-*
 rm -rf "$here"
