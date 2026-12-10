@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use tonic::{Code, Request, Response, Status};
@@ -48,6 +49,81 @@ fn no_such_pairing() -> Status {
         "virtax.control.access.NoSuchPairing",
         &NoSuchPairing {},
     )
+}
+
+/// How long a pairing this node has not seen is waited for before the
+/// program is told there is none: a follower applies what the leader agreed
+/// well within it. Nothing is proposed for a pairing this node has not seen,
+/// so a caller with no proof cannot write to the agreed changes with made-up
+/// pairings.
+const UNSEEN_PATIENCE: Duration = Duration::from_secs(2);
+
+/// How many waits for a pairing this node has not seen may be in flight at
+/// once. Paired needs no proof, so this is all that bounds what made-up
+/// pairings cost; a follower that is behind needs very few at a time. Beyond
+/// it, a pairing this node has not seen is answered at once, as one the
+/// cluster does not have.
+const UNSEEN_AT_ONCE: usize = 64;
+
+/// The waits for unseen pairings in flight on this node.
+static UNSEEN_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// One wait for an unseen pairing, counted in `waiting` for as long as it is
+/// held: let go however the call ends, a dropped one included.
+struct Unseen<'a>(&'a AtomicUsize);
+
+impl<'a> Unseen<'a> {
+    fn take(waiting: &'a AtomicUsize) -> Option<Self> {
+        waiting
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                (held < UNSEEN_AT_ONCE).then_some(held + 1)
+            })
+            .ok()
+            .map(|_| Self(waiting))
+    }
+}
+
+impl Drop for Unseen<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The pairing, taken once it is approved. `approved` waits until this
+/// node's copy of the state has it approved (true) or does not have it
+/// (false), and is nothing once the pairing has lasted its time. A pairing
+/// this node does not have may be one its copy is behind on: `appears` waits
+/// a short while for it to come, and only then is there none.
+async fn taken_once_approved<Approved, Appears, Taken>(
+    waiting: &AtomicUsize,
+    mut approved: impl FnMut() -> Approved,
+    mut appears: impl FnMut() -> Appears,
+    take: impl FnOnce() -> Taken,
+) -> Result<WaitingPairing, Status>
+where
+    Approved: std::future::Future<Output = Option<bool>>,
+    Appears: std::future::Future<Output = bool>,
+    Taken: std::future::Future<Output = Result<WaitingPairing, Status>>,
+{
+    loop {
+        match approved().await {
+            None => return Err(no_such_pairing()),
+            Some(true) => {
+                return take().await.map_err(|status| match status.code() {
+                    Code::NotFound => no_such_pairing(),
+                    _ => status,
+                });
+            }
+            Some(false) => {
+                let Some(_held) = Unseen::take(waiting) else {
+                    return Err(no_such_pairing());
+                };
+                if !appears().await {
+                    return Err(no_such_pairing());
+                }
+            }
+        }
+    }
 }
 
 fn no_such_key(key: &str) -> Status {
@@ -277,34 +353,55 @@ impl Service for Api {
     async fn paired(&self, request: Request<PairedRequest>) -> Result<Response<Session>, Status> {
         let id = request.into_inner().pairing;
         let repository = Arc::clone(self.cluster.repository());
-        let approved = tokio::time::timeout(PAIRING_LASTS, async {
-            repository
-                .until(
-                    |state| match state.pairings.iter().find(|pairing| pairing.id == id) {
-                        None => Some(false),
-                        Some(pairing) if pairing.approved.is_some() => Some(true),
-                        Some(_) => None,
-                    },
-                )
-                .await
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(false);
-        if !approved {
-            return Err(no_such_pairing());
-        }
-        let taken: WaitingPairing = self
-            .propose(Change::TakePairing(TakePairing {
-                pairing: id,
-                made: Some(now()),
-            }))
-            .await
-            .map_err(|status| match status.code() {
-                Code::NotFound => no_such_pairing(),
-                _ => status,
-            })?;
+        let deadline = tokio::time::Instant::now() + PAIRING_LASTS;
+        let taken = taken_once_approved(
+            &UNSEEN_WAITING,
+            || {
+                let repository = Arc::clone(&repository);
+                let id = id.clone();
+                async move {
+                    tokio::time::timeout_at(
+                        deadline,
+                        repository.until(move |state| {
+                            match state.pairings.iter().find(|pairing| pairing.id == id) {
+                                None => Some(false),
+                                Some(pairing) if pairing.approved.is_some() => Some(true),
+                                Some(_) => None,
+                            }
+                        }),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                }
+            },
+            || {
+                let repository = Arc::clone(&repository);
+                let id = id.clone();
+                async move {
+                    let patience = deadline.min(tokio::time::Instant::now() + UNSEEN_PATIENCE);
+                    tokio::time::timeout_at(
+                        patience,
+                        repository.until(move |state| {
+                            state
+                                .pairings
+                                .iter()
+                                .any(|pairing| pairing.id == id)
+                                .then_some(())
+                        }),
+                    )
+                    .await
+                    .is_ok_and(|seen| seen.is_some())
+                }
+            },
+            || {
+                self.propose(Change::TakePairing(TakePairing {
+                    pairing: id.clone(),
+                    made: Some(now()),
+                }))
+            },
+        )
+        .await?;
         let approved = taken.approved.ok_or_else(no_such_pairing)?;
         let token = String::from_utf8(self.open(&approved.token)?)
             .map_err(|_| Status::internal("the pairing's session cannot be read"))?;
@@ -426,3 +523,6 @@ impl Service for Api {
         }))
     }
 }
+
+#[cfg(test)]
+mod paired_tests;
