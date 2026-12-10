@@ -118,14 +118,58 @@ fn held(control: &Control) -> Held {
     control.held().expect("the test machine can do this")
 }
 
-fn settled(control: &Control, done: impl Fn(&Held) -> bool) -> Held {
-    let deadline = Instant::now() + Duration::from_secs(2);
+/// A state the away thread is asked to reach.
+#[derive(Clone, Copy)]
+enum Asked {
+    /// At least these bytes put away.
+    PutAway(u64),
+    /// At most these bytes left in memory.
+    InMemoryAtMost(u64),
+}
+
+/// How long the away thread has to reach a state a test asks for: about ten
+/// times what it takes on a quiet rig, so that only a thread that stopped
+/// putting pages away misses it, never a slow second.
+const SETTLE_WITHIN: Duration = Duration::from_secs(10);
+
+/// What the module holds once the away thread reached `asked`; a test fails
+/// here, saying how far it got, when it does not within [`SETTLE_WITHIN`].
+fn settled(control: &Control, asked: Asked) -> Held {
+    waited(control, asked).unwrap_or_else(|missed| panic!("{missed}"))
+}
+
+/// What the module holds once the away thread reached `asked`, or, when it
+/// does not within [`SETTLE_WITHIN`], how far it got, in words: for a test
+/// that must stop its own threads before it fails.
+fn waited(control: &Control, asked: Asked) -> Result<Held, String> {
+    let done = |held: &Held| match asked {
+        Asked::PutAway(bytes) => held.put_away.0 >= bytes,
+        Asked::InMemoryAtMost(bytes) => held.in_memory.0 <= bytes,
+    };
+    let deadline = Instant::now() + SETTLE_WITHIN;
     let mut now = held(control);
-    while !done(&now) && Instant::now() < deadline {
+    while !done(&now) {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "{}: {now:?}",
+                match asked {
+                    Asked::PutAway(bytes) => format!(
+                        "the away thread put away {} MiB of the {} MiB asked in {SETTLE_WITHIN:?}",
+                        now.put_away.0 / MIB,
+                        bytes / MIB
+                    ),
+                    Asked::InMemoryAtMost(bytes) => format!(
+                        "the away thread left {} MiB in memory, over the {} MiB asked, after {SETTLE_WITHIN:?}",
+                        now.in_memory.0 / MIB,
+                        bytes / MIB
+                    ),
+                }
+            ));
+        }
         std::thread::sleep(Duration::from_millis(5));
         now = held(control);
     }
-    now
+    Ok(now)
 }
 
 #[test]
@@ -145,7 +189,7 @@ fn regions_beyond_keep_keep_every_byte_while_what_is_held_stays_under_keep() {
             fill(mapping, tag as u64, index);
         }
     }
-    let after_writing = settled(&control, |now| now.in_memory.0 <= keep);
+    let after_writing = settled(&control, Asked::InMemoryAtMost(keep));
     assert!(
         after_writing.in_memory.0 <= keep,
         "what machines hold is under keep once the last batch is written back: {after_writing:?}"
@@ -161,7 +205,7 @@ fn regions_beyond_keep_keep_every_byte_while_what_is_held_stays_under_keep() {
             "every byte comes back as written"
         );
     }
-    let after_reading = settled(&control, |now| now.in_memory.0 <= keep);
+    let after_reading = settled(&control, Asked::InMemoryAtMost(keep));
     assert!(after_reading.in_memory.0 <= keep, "{after_reading:?}");
     println!(
         "virtax-try: {} MiB written with {} MiB kept: {} MiB put away, every page read back whole",
@@ -302,7 +346,7 @@ fn a_layer_saved_while_its_pages_are_put_away_is_whole_and_stays_put_away() {
     }
     let frozen = freeze(&control, &region);
     let shared = frozen_layer(&frozen);
-    let before = settled(&control, |now| now.put_away.0 >= REGION * PAGE - keep);
+    let before = settled(&control, Asked::PutAway(REGION * PAGE - keep));
     assert!(before.put_away.0 >= REGION * PAGE - keep, "{before:?}");
     let saved = read_out(&storage, &shared);
     assert_eq!(
@@ -983,7 +1027,7 @@ fn runs_laid_as_zeros_are_never_put_away_and_the_zero_page_stays_zeros() {
         };
         assert_eq!(answer, Ok(Bytes(PAGE)), "page {index} is laid");
     }
-    let now = settled(&control, |held| held.in_memory.0 <= 8 * MIB);
+    let now = settled(&control, Asked::InMemoryAtMost(8 * MIB));
     assert!(
         now.put_away.0 >= 8 * MIB,
         "pages laid beyond keep are put away: {now:?}"
@@ -1070,7 +1114,7 @@ fn a_neighbour_mapped_with_a_page_brought_back_is_told_written_once_written_and_
         "nothing is written since it was told and frozen"
     );
     let away = put_away(&control, &file, 2 * MIB);
-    let now = settled(&control, |held| held.put_away.0 >= 12 * MIB);
+    let now = settled(&control, Asked::PutAway(12 * MIB));
     assert!(
         now.put_away.0 >= 12 * MIB,
         "the frozen layer's pages are put away: {now:?}"
@@ -1384,7 +1428,7 @@ fn written_tells_what_was_written_and_nothing_put_away_or_read_back_in() {
         fill(&mapping, 21, index);
     }
     let away = put_away(&control, &file, 2 * MIB);
-    let now = settled(&control, |held| held.put_away.0 >= 12 * MIB);
+    let now = settled(&control, Asked::PutAway(12 * MIB));
     assert!(
         now.put_away.0 >= 12 * MIB,
         "the region's pages are put away: {now:?}"
@@ -1432,7 +1476,7 @@ fn written_tells_what_was_written_and_nothing_put_away_or_read_back_in() {
         vec![],
         "reading pages back in through a mapping tells nothing written"
     );
-    let now = settled(&control, |held| held.put_away.0 >= 12 * MIB);
+    let now = settled(&control, Asked::PutAway(12 * MIB));
     assert_eq!(
         told(),
         vec![],
@@ -1486,7 +1530,7 @@ fn the_module_lists_its_regions_with_their_pages_in_memory_and_put_away() {
     for index in 0..REGION {
         fill(&mapping, 30, index);
     }
-    let now = settled(&control, |held| held.put_away.0 >= 8 * MIB);
+    let now = settled(&control, Asked::PutAway(8 * MIB));
     let listed = control
         .regions()
         .unwrap()
@@ -1948,7 +1992,8 @@ fn a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memor
         while writebacks_left_to_fail() != 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        let now = settled(&control, |held| held.put_away.0 >= 16 * MIB);
+        // Waited for without failing here: the reader stops first.
+        let now = waited(&control, Asked::PutAway(16 * MIB));
         stop.store(true, Ordering::Release);
         let wrong = reader.join().unwrap();
         assert_eq!(
@@ -1956,6 +2001,7 @@ fn a_batch_whose_write_back_fails_loses_nothing_and_its_pages_go_back_into_memor
             0,
             "three write-backs were tried and failed"
         );
+        let now = now.unwrap_or_else(|missed| panic!("later batches went out: {missed}"));
         assert!(
             now.put_away.0 >= 16 * MIB,
             "later batches went out: {now:?}"
@@ -2093,7 +2139,7 @@ fn reads_of_pages_put_away_go_at_the_files_rate() {
     let region = freeze(&control, &region);
     let frozen = frozen_layer(&region);
     let away = put_away(&control, &file, 16 * MIB);
-    let now = settled(&control, |held| held.put_away.0 >= 224 * MIB);
+    let now = settled(&control, Asked::PutAway(224 * MIB));
     assert!(
         now.put_away.0 >= 224 * MIB,
         "most pages are put away: {now:?}"
