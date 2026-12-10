@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use tonic::Code;
 use tonic::transport::Channel;
 use virtax_control_api::proof::Proof;
-use virtax_control_api::{PORT, machine};
+use virtax_control_api::{PORT, fs, inside, machine};
 use virtax_machine::proto as model;
 use virtax_program::testing::{Running, loopback, tcp};
 
@@ -514,4 +514,267 @@ async fn machine_requests_name_what_they_leave_out() {
             })
         );
     }
+}
+
+#[tokio::test]
+async fn inside_and_file_requests_name_what_they_leave_out() {
+    use fs::fs_client::FsClient;
+    use inside::inside_client::InsideClient;
+    let bench = bench().await;
+    let mut i = InsideClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut f = FsClient::with_interceptor(bench.api.clone(), bench.proof.clone());
+    let mut console_client = machine::machine_client::MachineClient::with_interceptor(
+        bench.api.clone(),
+        bench.proof.clone(),
+    );
+    let console = |requests: Vec<machine::ConsoleRequest>| tokio_stream::iter(requests);
+    case!(
+        "machine",
+        console_client.console(console(vec![machine::ConsoleRequest {
+            request: Some(machine::console_request::Request::Typed(machine::Chunk {
+                bytes: b"ls".to_vec(),
+            })),
+        }]))
+    );
+    case!(
+        "machine",
+        console_client.console(console(vec![machine::ConsoleRequest {
+            request: Some(machine::console_request::Request::Machine(s(""))),
+        }]))
+    );
+
+    let exec = |start: Option<inside::ExecStart>| {
+        tokio_stream::iter(vec![inside::ExecRequest {
+            request: start.map(inside::exec_request::Request::Start),
+        }])
+    };
+    let command = |command: Vec<String>, user: Option<&str>| inside::Exec {
+        command,
+        user: user.map(s),
+        ..Default::default()
+    };
+    case!("start", i.exec(exec(None)));
+    case!(
+        "start",
+        i.exec(tokio_stream::iter(vec![inside::ExecRequest {
+            request: Some(inside::exec_request::Request::Typed(inside::Typed {
+                typed: Some(inside::typed::Typed::End(true)),
+            })),
+        }]))
+    );
+    case!(
+        "start.machine",
+        i.exec(exec(Some(inside::ExecStart {
+            machine: s(""),
+            exec: Some(command(vec![s("ls")], None)),
+        })))
+    );
+    case!(
+        "start.exec",
+        i.exec(exec(Some(inside::ExecStart {
+            machine: s("mch_x"),
+            exec: None,
+        })))
+    );
+    case!(
+        "start.exec.command",
+        i.exec(exec(Some(inside::ExecStart {
+            machine: s("mch_x"),
+            exec: Some(command(Vec::new(), None)),
+        })))
+    );
+    case!(
+        "start.exec.user",
+        i.exec(exec(Some(inside::ExecStart {
+            machine: s("mch_x"),
+            exec: Some(command(vec![s("ls")], Some(""))),
+        })))
+    );
+
+    let tunnel = |start: Option<inside::TunnelStart>| {
+        tokio_stream::iter(vec![inside::TunnelRequest {
+            request: start.map(inside::tunnel_request::Request::Start),
+        }])
+    };
+    let to_port = |port: u32, address: Option<&str>| {
+        Some(inside::tunnel_start::To::Port(inside::Port {
+            port,
+            address: address.map(s),
+        }))
+    };
+    case!("start", i.tunnel(tunnel(None)));
+    case!(
+        "start.machine",
+        i.tunnel(tunnel(Some(inside::TunnelStart {
+            machine: s(""),
+            to: to_port(80, None),
+        })))
+    );
+    case!(
+        "start.to",
+        i.tunnel(tunnel(Some(inside::TunnelStart {
+            machine: s("mch_x"),
+            to: None,
+        })))
+    );
+    case!(
+        "start.port.port",
+        i.tunnel(tunnel(Some(inside::TunnelStart {
+            machine: s("mch_x"),
+            to: to_port(0, None),
+        })))
+    );
+    case!(
+        "start.port.address",
+        i.tunnel(tunnel(Some(inside::TunnelStart {
+            machine: s("mch_x"),
+            to: to_port(80, Some("")),
+        })))
+    );
+    case!(
+        "start.socket",
+        i.tunnel(tunnel(Some(inside::TunnelStart {
+            machine: s("mch_x"),
+            to: Some(inside::tunnel_start::To::Socket(s(""))),
+        })))
+    );
+
+    let call = |start: Option<inside::CallStart>| {
+        tokio_stream::iter(vec![inside::CallRequest {
+            request: start.map(inside::call_request::Request::Start),
+        }])
+    };
+    let started = |machine: &str, service: &str, method: &str| inside::CallStart {
+        machine: s(machine),
+        service: s(service),
+        method: s(method),
+    };
+    case!("start", i.call(call(None)));
+    case!(
+        "start.machine",
+        i.call(call(Some(started("", "agent", "Ping"))))
+    );
+    case!(
+        "start.service",
+        i.call(call(Some(started("mch_x", "", "Ping"))))
+    );
+    case!(
+        "start.method",
+        i.call(call(Some(started("mch_x", "agent", ""))))
+    );
+
+    case!("machine", i.logs(inside::LogsRequest::default()));
+    case!(
+        "machine",
+        i.environment(inside::EnvironmentRequest::default())
+    );
+    for (field, given) in environment_cases("environment") {
+        case!(
+            &field,
+            i.environment(inside::EnvironmentRequest {
+                machine: s("mch_x"),
+                environment: Some(given),
+            })
+        );
+    }
+    case!("machine", i.services(inside::ServicesRequest::default()));
+    case!(
+        "services[0].service",
+        i.services(inside::ServicesRequest {
+            machine: s("mch_x"),
+            services: vec![model::UsesService {
+                service: s(""),
+                config: None,
+            }],
+        })
+    );
+
+    macro_rules! paths {
+        ($method:ident, $request:ident) => {
+            case!("machine", f.$method(fs::$request::default()));
+            case!(
+                "path",
+                f.$method(fs::$request {
+                    machine: s("mch_x"),
+                    ..Default::default()
+                })
+            );
+            case!(
+                "user",
+                f.$method({
+                    let mut request = fs::$request::default();
+                    request.machine = s("mch_x");
+                    request.path = b"/etc".to_vec();
+                    request.user = Some(s(""));
+                    request
+                })
+            );
+        };
+    }
+    paths!(read, ReadRequest);
+    paths!(stat, StatRequest);
+    paths!(list, ListRequest);
+    paths!(mkdir, MkdirRequest);
+    paths!(remove, RemoveRequest);
+    paths!(realpath, RealpathRequest);
+    case!("machine", f.rename(fs::RenameRequest::default()));
+    case!(
+        "from",
+        f.rename(fs::RenameRequest {
+            machine: s("mch_x"),
+            ..Default::default()
+        })
+    );
+    case!(
+        "to",
+        f.rename(fs::RenameRequest {
+            machine: s("mch_x"),
+            from: b"/a".to_vec(),
+            ..Default::default()
+        })
+    );
+    case!(
+        "user",
+        f.rename(fs::RenameRequest {
+            machine: s("mch_x"),
+            from: b"/a".to_vec(),
+            to: b"/b".to_vec(),
+            user: Some(s("")),
+            ..Default::default()
+        })
+    );
+    let write = |start: Option<fs::WriteStart>| {
+        tokio_stream::iter(vec![fs::WriteRequest {
+            request: start.map(fs::write_request::Request::Start),
+        }])
+    };
+    case!("start", f.write(write(None)));
+    case!(
+        "start",
+        f.write(tokio_stream::iter(vec![fs::WriteRequest {
+            request: Some(fs::write_request::Request::Chunk(fs::Chunk {
+                bytes: b"x".to_vec(),
+            })),
+        }]))
+    );
+    case!(
+        "start.machine",
+        f.write(write(Some(fs::WriteStart::default())))
+    );
+    case!(
+        "start.path",
+        f.write(write(Some(fs::WriteStart {
+            machine: s("mch_x"),
+            ..Default::default()
+        })))
+    );
+    case!(
+        "start.user",
+        f.write(write(Some(fs::WriteStart {
+            machine: s("mch_x"),
+            path: b"/a".to_vec(),
+            user: Some(s("")),
+            ..Default::default()
+        })))
+    );
 }

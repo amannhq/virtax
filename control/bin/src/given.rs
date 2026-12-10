@@ -5,7 +5,7 @@
 
 use tonic::Status;
 
-use virtax_control_api::{certificate, machine};
+use virtax_control_api::{certificate, fs, inside, machine};
 use virtax_machine::proto::{
     Device, Egress, Environment, SecretRef, Size, Start, UsesService, device, env_value, start,
 };
@@ -22,6 +22,13 @@ fn of(name: &str) -> Field {
 }
 
 fn filled(value: &str, field: &Field) -> Result<(), Status> {
+    match value.is_empty() {
+        true => Err(not_given(field)),
+        false => Ok(()),
+    }
+}
+
+fn bytes_filled(value: &[u8], field: &Field) -> Result<(), Status> {
     match value.is_empty() {
         true => Err(not_given(field)),
         false => Ok(()),
@@ -179,6 +186,7 @@ ids! {
     machine::CaptureRequest => machine;
     machine::BackRequest => machine;
     machine::MovingRequest => machine;
+    inside::LogsRequest => machine;
 }
 
 impl Given for machine::CreateRequest {
@@ -243,6 +251,160 @@ impl Given for machine::EgressRequest {
         filled(&self.machine, &of("machine"))?;
         filled(&self.net, &of("net"))?;
         egress(given(self.egress.as_ref(), &of("egress"))?, &of("egress"))
+    }
+}
+
+/// The opening of an exec: refused as not given when the first message is
+/// not one.
+pub fn exec_start(start: Option<&inside::ExecStart>) -> Result<(), Status> {
+    let start = given(start, &of("start"))?;
+    let at = of("start");
+    filled(&start.machine, &at.then("machine"))?;
+    let exec = given(start.exec.as_ref(), &at.then("exec"))?;
+    let at = at.then("exec");
+    if exec.command.is_empty() {
+        return Err(not_given(&at.then("command")));
+    }
+    some_filled(exec.user.as_ref(), &at.then("user"))
+}
+
+/// What is typed into an exec after its opening: a message that says
+/// nothing, or an end that is not one, ends the call.
+pub fn typed(typed: &inside::Typed) -> Result<&inside::typed::Typed, Status> {
+    match given(typed.typed.as_ref(), &of("typed").then("typed"))? {
+        inside::typed::Typed::End(false) => Err(not_given(&of("typed").then("end"))),
+        typed => Ok(typed),
+    }
+}
+
+/// The opening of a tunnel.
+pub fn tunnel_start(start: Option<&inside::TunnelStart>) -> Result<(), Status> {
+    let start = given(start, &of("start"))?;
+    let at = of("start");
+    filled(&start.machine, &at.then("machine"))?;
+    match given(start.to.as_ref(), &at.then("to"))? {
+        inside::tunnel_start::To::Port(port) => {
+            more_than_nothing(port.port.into(), &at.then("port").then("port"))?;
+            some_filled(port.address.as_ref(), &at.then("port").then("address"))
+        }
+        inside::tunnel_start::To::Socket(socket) => filled(socket, &at.then("socket")),
+    }
+}
+
+/// The opening of a call to a guest service.
+pub fn call_start(start: Option<&inside::CallStart>) -> Result<(), Status> {
+    let start = given(start, &of("start"))?;
+    let at = of("start");
+    filled(&start.machine, &at.then("machine"))?;
+    filled(&start.service, &at.then("service"))?;
+    filled(&start.method, &at.then("method"))
+}
+
+/// The opening of a console: the machine it is of.
+pub fn console_start(machine: Option<&String>) -> Result<(), Status> {
+    filled(given(machine, &of("machine"))?, &of("machine"))
+}
+
+/// A message after a stream's opening that says nothing ends the call.
+pub fn more<T>(request: Option<T>) -> Result<T, Status> {
+    given(request, &of("request"))
+}
+
+/// What a stream carries after its opening, each message read by `read` into
+/// what is sent on, or nothing to send: the first message `read` refuses
+/// ends what is sent on, and its refusal comes out of the refusals, which a
+/// call answers with in place of what follows.
+pub fn after_opening<T, F>(
+    incoming: tonic::Streaming<T>,
+    mut read: F,
+) -> (crate::reach::Pieces, Refusals)
+where
+    T: Send + 'static,
+    F: FnMut(T) -> Result<Option<Vec<u8>>, Status> + Send + 'static,
+{
+    use tokio_stream::StreamExt;
+    enum Read {
+        Piece(Option<Result<Vec<u8>, Status>>),
+        Refused,
+    }
+    let (refuse, refusals) = tokio::sync::mpsc::channel(1);
+    let pieces = incoming
+        .map(move |piece| match piece {
+            Ok(message) => match read(message) {
+                Ok(piece) => Read::Piece(piece.map(Ok)),
+                Err(refused) => {
+                    let _ = refuse.try_send(refused);
+                    Read::Refused
+                }
+            },
+            Err(status) => Read::Piece(Some(Err(status))),
+        })
+        .take_while(|read| !matches!(read, Read::Refused))
+        .filter_map(|read| match read {
+            Read::Piece(piece) => piece,
+            Read::Refused => None,
+        });
+    (
+        Box::pin(pieces),
+        tokio_stream::wrappers::ReceiverStream::new(refusals),
+    )
+}
+
+/// The refusal of a message after a stream's opening, if one came.
+pub type Refusals = tokio_stream::wrappers::ReceiverStream<Status>;
+
+/// The opening of a write.
+pub fn write_start(start: Option<&fs::WriteStart>) -> Result<(), Status> {
+    let start = given(start, &of("start"))?;
+    let at = of("start");
+    filled(&start.machine, &at.then("machine"))?;
+    bytes_filled(&start.path, &at.then("path"))?;
+    some_filled(start.user.as_ref(), &at.then("user"))
+}
+
+impl Given for inside::EnvironmentRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.machine, &of("machine"))?;
+        self.environment
+            .as_ref()
+            .map_or(Ok(()), |given| environment(given, &of("environment")))
+    }
+}
+
+impl Given for inside::ServicesRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.machine, &of("machine"))?;
+        services(&self.services, &of("services"))
+    }
+}
+
+macro_rules! fs_paths {
+    ($($request:ty),* $(,)?) => {$(
+        impl Given for $request {
+            fn given(&self) -> Result<(), Status> {
+                filled(&self.machine, &of("machine"))?;
+                bytes_filled(&self.path, &of("path"))?;
+                some_filled(self.user.as_ref(), &of("user"))
+            }
+        }
+    )*};
+}
+
+fs_paths!(
+    fs::ReadRequest,
+    fs::StatRequest,
+    fs::ListRequest,
+    fs::MkdirRequest,
+    fs::RemoveRequest,
+    fs::RealpathRequest,
+);
+
+impl Given for fs::RenameRequest {
+    fn given(&self) -> Result<(), Status> {
+        filled(&self.machine, &of("machine"))?;
+        bytes_filled(&self.from, &of("from"))?;
+        bytes_filled(&self.to, &of("to"))?;
+        some_filled(self.user.as_ref(), &of("user"))
     }
 }
 

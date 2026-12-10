@@ -679,24 +679,26 @@ impl Service for Api {
         request: Request<Streaming<ConsoleRequest>>,
     ) -> Result<Response<Typed>, Status> {
         let mut incoming = request.into_inner();
-        let Some(console_request::Request::Machine(machine)) =
-            incoming.message().await?.and_then(|first| first.request)
-        else {
-            return Err(Status::invalid_argument(
-                "a console starts with the machine it is of",
-            ));
+        let machine = match incoming.message().await?.and_then(|first| first.request) {
+            Some(console_request::Request::Machine(machine)) => Some(machine),
+            Some(console_request::Request::Typed(_)) | None => None,
         };
-        let typed: crate::reach::Pieces = Box::pin(incoming.filter_map(|piece| match piece {
-            Ok(ConsoleRequest {
-                request: Some(console_request::Request::Typed(chunk)),
-            }) => Some(Ok(chunk.bytes)),
-            Ok(_) => None,
-            Err(status) => Some(Err(status)),
-        }));
+        crate::given::console_start(machine.as_ref())?;
+        let machine = machine.unwrap_or_default();
+        let (typed, refusals) = crate::given::after_opening(incoming, |message: ConsoleRequest| {
+            Ok(match crate::given::more(message.request)? {
+                console_request::Request::Typed(chunk) => Some(chunk.bytes),
+                console_request::Request::Machine(_) => None,
+            })
+        });
         let written = self.serial(&machine, typed).await?;
-        Ok(Response::new(Box::pin(self.ending(
-            written.map(|piece| piece.map(|bytes| Chunk { bytes })),
-        ))))
+        Ok(Response::new(Box::pin(
+            self.ending(
+                written
+                    .map(|piece| piece.map(|bytes| Chunk { bytes }))
+                    .merge(refusals.map(Err)),
+            ),
+        )))
     }
 }
 
