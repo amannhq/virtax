@@ -51,6 +51,12 @@ fn placed<K: Held>(state: &State) -> BTreeMap<u64, K::Row> {
 /// A copy of `before`'s rows of `K`, kept by place, with what `touched`
 /// says of `K` applied to it and nothing else, is `after`'s rows.
 pub(super) fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
+    assert_eq!(
+        touched.kinds().any(|kind| kind == K::FIELD),
+        placed::<K>(before) != placed::<K>(after),
+        "{what}: {} is listed as touched exactly when its rows or places changed",
+        K::FIELD
+    );
     let mut kept = placed::<K>(before);
     match touched.of::<K>() {
         None => {}
@@ -672,4 +678,30 @@ fn own_names_set_again_and_again_are_the_change_s_list_and_give_records_in_its_o
         }
     }
     assert!(done > 100, "changes done: {done}");
+}
+
+#[test]
+fn a_state_read_whole_or_given_without_its_tables_touches_every_kind_whole() {
+    use crate::state::{Attempts, Challenges, OwnNames, Pairings};
+    fn whole<K: Held>(touched: &Touched) {
+        assert!(
+            matches!(touched.of::<K>(), Some(Rows::Whole)),
+            "{} is taken in whole",
+            K::FIELD
+        );
+        assert!(
+            touched.kinds().any(|kind| kind == K::FIELD),
+            "{} is listed",
+            K::FIELD
+        );
+    }
+    let mut read = State::decode(&State::default().encode()).expect("read");
+    let mut given = State::from(proto::State::default());
+    for touched in [read.take_touched(), given.take_touched()] {
+        whole::<Sessions>(&touched);
+        whole::<Attempts>(&touched);
+        whole::<Pairings>(&touched);
+        whole::<Challenges>(&touched);
+        whole::<OwnNames>(&touched);
+    }
 }
