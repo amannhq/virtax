@@ -316,8 +316,16 @@ impl wire::init_server::Init for FakeInit {
         &self,
         request: Request<wire::ListenRequest>,
     ) -> Result<Response<Answers<wire::ListenAnswer>>, Status> {
-        let at = place(request.into_inner().at)?;
-        let arrivals = self.0.listen(at).await.map_err(|failed| match failed {
+        let request = request.into_inner();
+        let at = place(request.at)?;
+        let listening = match (request.r#for, at) {
+            (Some(user), Place::Socket(path)) => self.0.listen_for(path, user).await,
+            (Some(_), Place::Port { .. }) => {
+                return Err(Status::invalid_argument("only a socket is for a user"));
+            }
+            (None, at) => self.0.listen(at).await,
+        };
+        let arrivals = listening.map_err(|failed| match failed {
             ListenFailed::InUse => {
                 Status::failed_precondition("something inside the machine listens there already")
             }

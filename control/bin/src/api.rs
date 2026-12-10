@@ -81,6 +81,32 @@ impl Api {
     }
 }
 
+/// What a handler answers from: this node's copy of the cluster's state,
+/// which on a follower may be behind the leader's, and the cluster's
+/// agreement, which decides.
+pub trait Agrees: Sync {
+    fn state(&self) -> Arc<virtax_cluster::state::State>;
+
+    /// Proposes `change`; once answered, [`Agrees::state`] has reached it.
+    fn propose<A: Message + Default + Send>(
+        &self,
+        change: change::Change,
+    ) -> impl Future<Output = Result<A, Status>> + Send;
+}
+
+impl Agrees for Api {
+    fn state(&self) -> Arc<virtax_cluster::state::State> {
+        Api::state(self)
+    }
+
+    fn propose<A: Message + Default + Send>(
+        &self,
+        change: change::Change,
+    ) -> impl Future<Output = Result<A, Status>> + Send {
+        Api::propose(self, change)
+    }
+}
+
 pub fn now() -> prost_types::Timestamp {
     prost_types::Timestamp::from(SystemTime::now())
 }
@@ -130,23 +156,28 @@ impl Kind {
     }
 }
 
-pub fn random_hex(bytes: usize) -> String {
-    let mut random = vec![0u8; bytes];
-    // SAFETY: the buffer is valid for writes of its whole length for the duration of the call.
-    let filled = unsafe { libc::getrandom(random.as_mut_ptr().cast(), random.len(), 0) };
-    if usize::try_from(filled).ok() != Some(random.len()) {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
-        for (at, byte) in random.iter_mut().enumerate() {
-            *byte = nanos.to_le_bytes()[at % 16] ^ u8::try_from(at % 256).unwrap_or(0);
-        }
-    }
-    random.iter().map(|byte| format!("{byte:02x}")).collect()
+/// `bytes` random bytes from the system, written in hex. A node never makes
+/// an id, a token or a secret from anything else: when the system cannot
+/// give them in full, the call that needed them fails.
+pub fn random_hex(bytes: usize) -> Result<String, Status> {
+    random_hex_with(bytes, getrandom::fill)
 }
 
-pub fn new_id(kind: Kind) -> String {
-    format!("{}_{}", kind.starts(), random_hex(10))
+fn random_hex_with(
+    bytes: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<String, Status> {
+    let mut random = vec![0u8; bytes];
+    fill(&mut random).map_err(|error| {
+        Status::unavailable(format!(
+            "this node cannot get random bytes from the system: {error}"
+        ))
+    })?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+pub fn new_id(kind: Kind) -> Result<String, Status> {
+    Ok(format!("{}_{}", kind.starts(), random_hex(10)?))
 }
 
 impl Api {
@@ -167,6 +198,10 @@ impl Api {
 
 #[cfg(test)]
 mod ending_tests;
+#[cfg(test)]
+pub mod lagging;
+#[cfg(test)]
+mod lagging_tests;
 
 /// A stream that ends once its node is told to stop; see [`Api::ending`].
 pub struct Ending<S> {
@@ -214,3 +249,6 @@ impl Api {
         )
     }
 }
+
+#[cfg(test)]
+mod randomness_tests;

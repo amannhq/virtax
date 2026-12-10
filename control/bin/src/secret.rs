@@ -120,7 +120,7 @@ impl Service for Api {
     ) -> Result<Response<SecretStore>, Status> {
         let request = request.into_inner();
         self.propose(Change::CreateStore(CreateStore {
-            id: new_id(Kind::Store),
+            id: new_id(Kind::Store)?,
             made: Some(now()),
             sealed: self.seal_all(request.secrets)?,
             described: request.described,

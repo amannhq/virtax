@@ -17,19 +17,19 @@ use crate::things::matches;
 
 impl Api {
     fn shown(&self, choice: Option<CertificateChoice>) -> Result<HostCertificate, Status> {
-        let issued = |issuer| {
-            Choice::Issued(IssuedFor {
-                id: new_id(Kind::Certificate),
+        let issued = |issuer| -> Result<Choice, Status> {
+            Ok(Choice::Issued(IssuedFor {
+                id: new_id(Kind::Certificate)?,
                 made: Some(now()),
                 issuer: Some(issuer),
-            })
+            }))
         };
         let choice = match choice.and_then(|choice| choice.choice) {
             Some(certificate_choice::Choice::Certificate(certificate)) => {
                 Choice::Certificate(certificate)
             }
-            Some(certificate_choice::Choice::Issuer(issuer)) => issued(self.chosen(&issuer)?),
-            None => issued(self.default_issuer()?),
+            Some(certificate_choice::Choice::Issuer(issuer)) => issued(self.chosen(&issuer)?)?,
+            None => issued(self.default_issuer()?)?,
         };
         Ok(HostCertificate {
             choice: Some(choice),
@@ -70,7 +70,7 @@ impl Service for Api {
             (_, choice) => Some(self.shown(choice)?),
         };
         self.propose(Change::CreateHost(CreateHost {
-            id: new_id(Kind::Host),
+            id: new_id(Kind::Host)?,
             made: Some(now()),
             hostname: request.hostname,
             mode: mode as i32,

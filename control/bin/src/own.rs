@@ -56,7 +56,10 @@ fn wanted(api: &Api) -> Result<Vec<Named>, String> {
         let mut name = OwnName {
             program: 0,
             hostname,
-            certificate: kept.unwrap_or_else(|| new_id(Kind::Certificate)),
+            certificate: match kept {
+                Some(kept) => kept,
+                None => new_id(Kind::Certificate).map_err(|status| status.message().to_owned())?,
+            },
             from: config.from.clone(),
         };
         name.set_program(program);

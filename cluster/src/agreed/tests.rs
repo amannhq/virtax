@@ -252,6 +252,26 @@ async fn follows(
     }
 }
 
+/// Follows from before the first change and reads nothing until every change
+/// is told, so that it MUST fall behind past the bound: it hears `Lagged` of
+/// exactly the changes let go, then every change still held, in order, then
+/// `Closed`.
+async fn asleep_until_all_told(mut asleep: super::Receiver, held: usize) {
+    let missed = STRESSED - held as u64;
+    assert_eq!(
+        asleep.recv().await.map(|agreed| agreed.at.0),
+        Err(RecvError::Lagged(missed)),
+        "a follower that read nothing hears exactly how many were let go"
+    );
+    for index in missed + 1..=STRESSED {
+        assert_eq!(asleep.recv().await.map(|agreed| agreed.at.0), Ok(index));
+    }
+    assert_eq!(
+        asleep.recv().await.map(|agreed| agreed.at.0),
+        Err(RecvError::Closed)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn followers_of_every_kind_hear_every_change_in_order_or_exactly_how_many_they_missed() {
     use std::sync::Arc;
@@ -263,10 +283,12 @@ async fn followers_of_every_kind_hear_every_change_in_order_or_exactly_how_many_
         Reads::Trying,
         Reads::GivingUp,
     ];
-    let mut lags = 0;
+    // Round 0 tells small changes only, so the bound by count lets go; the
+    // others tell some of the largest, so the bound by bytes does.
     for round in 0..3 {
         let told = Arc::new(Sender::new());
         let sent = Arc::new(AtomicU64::new(0));
+        let asleep = told.subscribe();
         let followers: Vec<_> = (0..12u64)
             .map(|follower| {
                 tokio::spawn(follows(
@@ -279,9 +301,10 @@ async fn followers_of_every_kind_hear_every_change_in_order_or_exactly_how_many_
             .collect();
         let mut dice = Dice(round + 99);
         for index in 1..=STRESSED {
-            let bytes = match dice.roll(50) {
-                0 => LARGEST_CHANGE,
-                1..=5 => 256 << 10,
+            let bytes = match (round, dice.roll(50)) {
+                (0, _) => 200,
+                (_, 0) => LARGEST_CHANGE,
+                (_, 1..=5) => 256 << 10,
                 _ => 200,
             };
             told.send(change(index, bytes));
@@ -292,12 +315,22 @@ async fn followers_of_every_kind_hear_every_change_in_order_or_exactly_how_many_
                 tokio::task::yield_now().await;
             }
         }
+        // The follower asleep since the first change holds every change from
+        // its place on, so only the bounds have let any go.
+        let (held, bytes) = told.holding();
+        match round {
+            0 => assert_eq!(held, MOST_CHANGES, "round 0 is held to the bound by count"),
+            _ => assert!(
+                held < MOST_CHANGES && bytes <= MOST_BYTES.max(LARGEST_CHANGE),
+                "round {round} is held to the bound by bytes: {held} changes of {bytes} bytes"
+            ),
+        }
         drop(told);
+        asleep_until_all_told(asleep, held).await;
         for follower in followers {
-            lags += follower.await.expect("a follower ends well");
+            follower.await.expect("a follower ends well");
         }
     }
-    assert!(lags > 0, "no follower fell behind: the lags were not tried");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -319,5 +352,33 @@ async fn one_change_wakes_a_waiting_follower_with_nothing_told_after_it() {
             .expect("the follower ends well");
         assert_eq!(heard, Ok(round + 1));
         drop(told);
+    }
+}
+
+/// A follower that finds nothing for it and then sees the node gone must not
+/// have missed a change told in between: `Closed` comes only once every
+/// change told is heard. Many short rounds, the sender on a thread of its own
+/// telling a few changes and going at once, the follower polling.
+#[test]
+fn closed_is_never_said_while_a_change_told_before_it_is_unheard() {
+    for round in 0..20_000u64 {
+        let told = Sender::new();
+        let mut follower = told.subscribe();
+        let telling = std::thread::spawn(move || {
+            for index in 1..=3 {
+                told.send(change(index, 64));
+            }
+        });
+        let mut heard = 0;
+        loop {
+            match follower.try_recv() {
+                Ok(_) => heard += 1,
+                Err(TryRecvError::Empty) => std::hint::spin_loop(),
+                Err(TryRecvError::Closed) => break,
+                Err(TryRecvError::Lagged(missed)) => panic!("round {round}: lagged {missed}"),
+            }
+        }
+        telling.join().expect("the sender ends well");
+        assert_eq!(heard, 3, "round {round}: closed after {heard} of 3 changes");
     }
 }

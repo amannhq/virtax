@@ -357,7 +357,7 @@ fn signal(pid: i32, signal: Signal) {
     }
 }
 
-fn no_such_user(users::NoSuchUser(user): users::NoSuchUser) -> Status {
+pub(crate) fn no_such_user(users::NoSuchUser(user): users::NoSuchUser) -> Status {
     virtax_guest_program::failure(
         Code::InvalidArgument,
         "the machine has no such user",

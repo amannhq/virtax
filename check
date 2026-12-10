@@ -9,6 +9,8 @@ guest/init/try/source --crates
 cargo fmt --all --check
 zig fmt --check worker/kernel guest/kernel
 test -z "$(gofmt -l worker/images)"
+worker/try/rollout-module-test
+worker/try/leftover-layers-test
 (cd worker/ebpf && cargo fmt --check && cargo clippy --release)
 (cd ingress/ebpf && cargo fmt --check && cargo clippy --release)
 (cd console/spa && bun install --frozen-lockfile && bun run check)
@@ -25,6 +27,12 @@ for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\
 done
 built=$(cargo test --package virtax-worker --bin virtax-worker --no-run --message-format=json)
 for tests in $(printf '%s\n' "$built" | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p'); do
+    sudo -n "$tests" --ignored as_root
+done
+built=$(cargo test --package virtax-init --test tunnel --no-run --message-format=json)
+found=$(printf '%s\n' "$built" | grep '"kind":\["test"\]' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p')
+test -n "$found"
+for tests in $found; do
     sudo -n "$tests" --ignored as_root
 done
 cargo test --release --package virtax-console

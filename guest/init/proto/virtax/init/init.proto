@@ -170,6 +170,9 @@ message TunnelRequest {
 
 message ListenRequest {
   Place at = 1;
+  // The user inside the machine a socket is for, by name or number: its
+  // directory is made anew for the call and both are that user's alone.
+  optional string for = 2;
 }
 
 message ListenAnswer {

@@ -30,7 +30,9 @@ cp "$test" "$initramfs/memory-test"
 echo "${VIRTAX_TRY_FILTER:-}" >"$initramfs/filter"
 echo "${skips[*]}" >"$initramfs/skips"
 echo "${VIRTAX_TRY_ROUNDS:-1}" >"$initramfs/rounds"
-echo "${VIRTAX_TRY_STALL_SECONDS:-600}" >"$initramfs/stall"
+# A whole round takes up to 14 minutes on an 8-processor builder: stacks are
+# dumped only well past that, so that a slow passing round shows none.
+echo "${VIRTAX_TRY_STALL_SECONDS:-1500}" >"$initramfs/stall"
 echo "VIRTAX_TRY_PAGES=${VIRTAX_TRY_PAGES:-} VIRTAX_TRY_THREADS=${VIRTAX_TRY_THREADS:-} VIRTAX_TRY_FREEZE_MIB=${VIRTAX_TRY_FREEZE_MIB:-} VIRTAX_TRY_FREEZE_SECONDS=${VIRTAX_TRY_FREEZE_SECONDS:-}" >"$initramfs/environment"
 for library in $(ldd "$test" | grep -o '/[^ ]*'); do
     mkdir -p "$initramfs$(dirname "$library")"

@@ -18,7 +18,7 @@ impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Zone>, Status> {
         let request = request.into_inner();
         self.propose(Change::CreateZone(CreateZone {
-            id: new_id(Kind::Zone),
+            id: new_id(Kind::Zone)?,
             made: Some(now()),
             domain: request.domain,
             name_servers: Vec::new(),

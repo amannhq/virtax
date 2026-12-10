@@ -75,12 +75,26 @@ impl Service {
     }
 }
 
-pub(crate) fn generate_instance_id() -> String {
+/// This process's service.instance.id, a random UUID: none when the system
+/// gives no random bytes, since an id made from anything else could be
+/// another process's too.
+pub(crate) fn generate_instance_id() -> Option<String> {
+    instance_id_with(getrandom::fill)
+}
+
+const NO_INSTANCE_ID: &str = "telemetry is off: the system gives no random bytes to make this process's service.instance.id from, and an id made from anything else could be another process's";
+
+pub(crate) fn instance_id_with(
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Option<String> {
     let mut bytes = [0u8; 16];
-    let _ = getrandom::fill(&mut bytes);
+    if let Err(error) = fill(&mut bytes) {
+        eprintln!("{NO_INSTANCE_ID} ({error})");
+        return None;
+    }
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
+    Some(format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0],
         bytes[1],
@@ -98,7 +112,7 @@ pub(crate) fn generate_instance_id() -> String {
         bytes[13],
         bytes[14],
         bytes[15],
-    )
+    ))
 }
 
 fn virtax_log() -> String {
@@ -140,14 +154,28 @@ pub fn init_vmm() -> VmmTelemetry {
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::Layer;
 
+    let instance = generate_instance_id();
+    let mut attributes = vec![
+        KeyValue::new("service.name", Service::Vmm.as_str()),
+        KeyValue::new("service.version", crate::BUILD),
+    ];
+    if let Some(instance) = &instance {
+        attributes.push(KeyValue::new("service.instance.id", instance.clone()));
+    }
     let resource = Resource::builder_empty()
-        .with_attributes([
-            KeyValue::new("service.name", Service::Vmm.as_str()),
-            KeyValue::new("service.version", crate::BUILD),
-            KeyValue::new("service.instance.id", generate_instance_id()),
-        ])
+        .with_attributes(attributes)
         .build();
     let (handle, tracer_provider, logger_provider) = VmmTelemetry::build(resource);
+    if instance.is_none() {
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(io::stderr)
+                    .with_filter(virtax_log_filter()),
+            )
+            .init();
+        return handle;
+    }
     let tracer = tracer_provider.tracer(Service::Vmm.as_str());
 
     let fmt_layer = tracing_subscriber::fmt::layer()
@@ -302,7 +330,11 @@ pub fn init(
 ) -> Result<Telemetry, InitError> {
     let resolved = config::resolve(config)?;
 
-    let Resolved::Enabled(settings) = resolved else {
+    let instance = match &resolved {
+        Resolved::Enabled(_) => generate_instance_id(),
+        _ => None,
+    };
+    let (Resolved::Enabled(settings), Some(instance)) = (resolved, instance) else {
         layered(io::stderr, &virtax_log(), service, None, None).init();
         return Ok(Telemetry {
             tracer_provider: None,
@@ -317,7 +349,7 @@ pub fn init(
     let mut attrs = vec![
         KeyValue::new("service.name", service.as_str()),
         KeyValue::new("service.version", crate::BUILD),
-        KeyValue::new("service.instance.id", generate_instance_id()),
+        KeyValue::new("service.instance.id", instance),
     ];
     if let Some(node) = node {
         attrs.push(KeyValue::new("virtax.node.name", node.to_owned()));
@@ -405,6 +437,18 @@ mod tests {
     use super::super::export::{self, VmmForwarder, WarnGate};
     use super::Telemetry;
     use crate::telemetry::{BatchKind, VmmBatch};
+
+    #[test]
+    fn a_process_the_system_gives_no_random_bytes_has_no_instance_id_rather_than_a_shared_one() {
+        assert_eq!(
+            super::instance_id_with(|_| Err(getrandom::Error::UNSUPPORTED)),
+            None
+        );
+        let one = super::instance_id_with(getrandom::fill).expect("an id");
+        let other = super::instance_id_with(getrandom::fill).expect("an id");
+        assert_ne!(one, other);
+        assert_eq!(one.len(), 36);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shutdown_ends_within_its_deadline_when_the_collector_never_answers() {
