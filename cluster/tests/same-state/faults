@@ -32,8 +32,14 @@ for fault in "${faults[@]}"; do
         tests=${name#*@}
         name=${name%%@*}
     fi
-    if [ "$#" -gt 0 ] && ! printf '%s\n' "$@" | grep -qx "$name"; then
-        continue
+    if [ "$#" -gt 0 ]; then
+        asked=
+        for one in "$@"; do
+            if [ "$one" = "$name" ]; then
+                asked=1
+            fi
+        done
+        [ -n "$asked" ] || continue
     fi
     git -C "$tree" checkout --quiet -- .
     if [ "${substitution:0:2}" = "0," ]; then
@@ -51,12 +57,12 @@ for fault in "${faults[@]}"; do
             cargo test --quiet --manifest-path "$tree/Cargo.toml" -p virtax-cluster --lib "$tests" 2>&1); then
             echo "$name: NOT CAUGHT by the tests $tests: $what"
             missed=$((missed + 1))
-        elif printf '%s\n' "$said" | grep -q 'error\[\|error: could not compile'; then
+        elif grep -q 'error\[\|error: could not compile' <<<"$said"; then
             echo "$name: DID NOT BUILD: $what"
             missed=$((missed + 1))
         else
-            failed=$(printf '%s\n' "$said" | grep -o '^test [^ ]* \.\.\. FAILED' | awk '{print $2}' | paste -sd, -)
-            echo "$name: caught by $failed: $what"
+            failed=$( (grep -o '[^ ]* --- FAILED' <<<"$said" || true) | awk '{print $1}' | paste -sd, -)
+            echo "$name: caught by ${failed:-a failing test}: $what"
         fi
         continue
     fi
