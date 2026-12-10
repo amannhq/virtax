@@ -192,8 +192,13 @@ impl Receiver {
 }
 
 impl Drop for Receiver {
+    /// Never panics, as a drop may come while a panic unwinds: with the held
+    /// changes poisoned it lets go of nothing, and every other use of them
+    /// fails on its own.
     fn drop(&mut self) {
-        let mut held = self.held.lock().expect("the held changes are not poisoned");
+        let Ok(mut held) = self.held.lock() else {
+            return;
+        };
         held.unfollow(self.next);
         held.let_go();
     }
