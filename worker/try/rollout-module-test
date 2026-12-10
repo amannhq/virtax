@@ -19,8 +19,10 @@ stubs=$here/stubs
 mkdir -p "$stubs"
 # The stand-in module commands keep a fake /sys/module/virtax_host and /proc/modules: insmod loads the file's
 # content as its srcversion (sv-CONTENT) and gives it the parameters a module of that content has (a module
-# whose content starts with "hooked" has fail_writebacks, for tests); INSMOD_FAILS names a content whose insmod
-# fails, RMMOD_FAILS=1 makes rmmod fail, LOADS_AS makes insmod load another srcversion.
+# whose content starts with "hooked" has fail_writebacks, for tests, and one starting with "extra" has
+# hold_writebacks, which its modinfo does not describe); INSMOD_FAILS names a content whose insmod fails,
+# RMMOD_FAILS=1 makes rmmod fail, MODINFO_FAILS=1 makes modinfo fail, LOADS_AS makes insmod load another
+# srcversion.
 cat > "$stubs/rmmod" <<'STUB'
 #!/bin/bash
 echo "rmmod $*" >> "$CALLS"
@@ -36,11 +38,13 @@ mkdir -p "$VIRTAX_MODULE_SYS/parameters"
 echo "${LOADS_AS:-sv-$content}" > "$VIRTAX_MODULE_SYS/srcversion"
 for parameter in abi copies_outside_locks; do : > "$VIRTAX_MODULE_SYS/parameters/$parameter"; done
 case "$content" in hooked*) : > "$VIRTAX_MODULE_SYS/parameters/fail_writebacks" ;; esac
+case "$content" in extra*) : > "$VIRTAX_MODULE_SYS/parameters/hold_writebacks" ;; esac
 echo "virtax_host 253952 0 - Live 0x0 (OE)" > "$VIRTAX_PROC_MODULES"
 STUB
 cat > "$stubs/modinfo" <<'STUB'
 #!/bin/bash
 echo "modinfo $*" >> "$CALLS"
+[ "${MODINFO_FAILS:-}" != 1 ] || { echo "modinfo: ERROR: could not get modinfo" >&2; exit 1; }
 file=${*: -1}
 case "$*" in
 *"-F srcversion"*) echo "sv-$(cat "$file")" ;;
@@ -81,7 +85,7 @@ setup() {
     export VIRTAX_MODULE_SYS=$root/sys VIRTAX_PROC_MODULES=$root/modules
     mkdir -p "$VIRTAX_MODULE_SYS/parameters" && echo sv-old-module > "$VIRTAX_MODULE_SYS/srcversion"
     echo "virtax_host 253952 0 - Live 0x0 (OE)" > "$VIRTAX_PROC_MODULES"
-    unset RMMOD_FAILS INSMOD_FAILS LOADS_AS UP_FAILS
+    unset RMMOD_FAILS INSMOD_FAILS LOADS_AS UP_FAILS MODINFO_FAILS
 }
 look() { printf '#!/bin/bash\necho %q\n' "$1" > "$2/virtax-module-look"; chmod +x "$2/virtax-module-look"; }
 result() { local name=$1 want=$2; if eval "$want"; then echo "PASS $name"; else echo "FAIL $name"; echo "  calls: $(tr '\n' ';' < "$CALLS")"; failed=1; fi; }
@@ -166,6 +170,19 @@ result "a module loaded that is not the one installed is put back: exit 1" '[ $s
 setup hooked; look "$nothing" "$new"; echo hooked-module > "$new/virtax_host.ko"
 ( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
 result "a module with the test hooks is refused once loaded, and the module before is loaded again: exit 1" '[ $status = 1 ] && grep -q "REFUSED on worker-9: the module loaded has the module.s test hooks: fail_writebacks" "$root/out" && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-old-module ] && grep -q "^worker_up worker-9 .* before" "$CALLS"'
+
+setup extra; look "$nothing" "$new"; echo extra-module > "$new/virtax_host.ko"
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a loaded parameter the installed module does not describe is refused, and the module before is loaded again: exit 1" '[ $status = 1 ] && grep -q "parameters the module installed does not describe: hold_writebacks" "$root/out" && [ "$(cat "$VIRTAX_MODULE_SYS/srcversion")" = sv-old-module ]'
+
+setup nomodinfo; look "$nothing" "$new"; export MODINFO_FAILS=1
+( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a modinfo that does not read the installed module is said as that, and put back: exit 1" '[ $status = 1 ] && grep -q "modinfo does not read the module installed" "$root/out" && ! grep -q "is not the one installed" "$root/out" && grep -q "^worker_up worker-9 .* before" "$CALLS"'
+
+# The node.toml kept from before cannot be copied back: worker_restore is given a place under a file.
+setup tomlfails; look "$nothing" "$new"; export RMMOD_FAILS=1
+( eval "$(declare -f worker_restore | sed 's#"$node_dir/run/$host/worker/node.toml"#"$node_dir/run/$host/worker/node.toml/nope"#')"; worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?
+result "a node.toml that cannot be put back fails the put-back: exit 3" '[ $status = 3 ] && grep -q "node.toml from before cannot be put back" "$root/out" && ! grep -q "^worker_up" "$CALLS"'
 
 setup upfails; look "$nothing" "$new"; export RMMOD_FAILS=1 UP_FAILS=before
 ( worker_swap worker-9 "$node" "$sha" module ) > "$root/out" 2>&1; status=$?

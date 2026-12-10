@@ -77,11 +77,24 @@
 #
 # For a driver, what earlier rolls learnt:
 # - Before a roll with a module change, read what each worker's module holds
-#   (virtax-module-look held on the host). Layers with no region are left
-#   behind by regions that went (nothing uses them) and keep the swap from
-#   happening: name them with worker/try/leftover-layers WORKER, check that
-#   the cluster's state names them nowhere, and forget them on the host with
-#   virtax-module-look forget NAME... (it refuses while a region is held).
+#   (virtax-module-look held on the host). Layers with no region left behind
+#   by regions that went keep the swap from happening, and a roll one by one
+#   refuses in its preflight, with the worker drained. Name them with
+#   worker/try/leftover-layers WORKER and check that the cluster's state
+#   names them nowhere (no point, no machine's region, no layer listed: a
+#   point not yet whole in the pool keeps its layers with no region on
+#   purpose). Forget them only with the worker stopped, which is where the
+#   roll's own steps have it between worker_down and the swap: rollout step
+#   SHA WORKER 'worker_down WORKER NODE_DIR SHA drained', then on the host
+#   virtax-module-look forget NAME... (it refuses while a virtax-worker
+#   process runs or a region is held), then rollout step SHA WORKER
+#   'worker_swap WORKER NODE_DIR SHA module; worker_up WORKER NODE_DIR SHA
+#   new || { worker_restore WORKER NODE_DIR SHA; exit 1; }', then the
+#   undrain and the checks by hand (rollout check SHA WORKER moves|ends).
+# - A failed module change is put back (the module before and the old
+#   programs, started again). A failure BEFORE it, while the programs are
+#   copied in, is not: the roll stops saying "IT DOES NOT RUN AS BEFORE"
+#   with the step that puts the worker back by hand.
 # - Machines labelled virtax.beside=yes are moved by hand before a worker is
 #   rolled, never by a gate. While they run on a worker, the cross-build and
 #   same-build gates skip the kills toward it and end REFUSED (exit 2) with
@@ -1489,7 +1502,7 @@ print(json.dumps({"in_memory": in_memory, "put_away": put_away, "room": room, "l
     fi
     echo "the host module holds: $held"
     if python3 -c 'import json, sys; held = json.loads(sys.argv[1]); sys.exit(0 if held["layers"] and (held["put_away"], held["regions"]) == (0, 0) else 1)' "$held"; then
-        echo "layers with no region are held: none of them is in use, and the module lists no layer names. Name them (read only) from a checkout: worker/try/leftover-layers WORKER, with this worker's name; a layer it shows held that nothing names may be forgotten on this host with: virtax-module-look forget NAME..."
+        echo "layers with no region are held, and the module lists no layer names. Name them (read only) from a checkout: worker/try/leftover-layers WORKER, with this worker's name; a layer it shows held that the cluster names nowhere may be forgotten on this host, with the worker stopped, by: virtax-module-look forget NAME... (see the notes for a driver in rollout's help)"
     fi
     python3 -c 'import json, sys; held = json.loads(sys.argv[1]); sys.exit(0 if (held["put_away"], held["regions"], held["layers"]) == (0, 0, 0) else 1)' "$held"
 }
@@ -1550,16 +1563,26 @@ worker_swap() {
         rmmod virtax_host || put_back "SWAP FAILED on $host: rmmod virtax_host failed (above), so the module before stays loaded"
         install -m 0644 "$new/virtax_host.ko" "$bin/virtax_host.ko" || put_back "SWAP FAILED on $host: ${sha:0:12}'s module could not be installed in bin/ (above), and no host module is loaded"
         insmod "$bin/virtax_host.ko" || put_back "SWAP FAILED on $host: insmod of ${sha:0:12}'s module failed (above), and no host module is loaded"
-        [ "$(cat "$sys/srcversion" 2>/dev/null)" = "$(modinfo -F srcversion "$bin/virtax_host.ko")" ] ||
-            put_back "SWAP FAILED on $host: the module loaded (srcversion $(cat "$sys/srcversion" 2>/dev/null || echo none)) is not the one installed"
-        # A module with the test hooks never serves: every parameter the
-        # loaded module has is looked up in its modinfo.
-        local parameter hooks=""
+        local wanted described
+        wanted=$(modinfo -F srcversion "$bin/virtax_host.ko") && described=$(modinfo -F parm "$bin/virtax_host.ko") ||
+            put_back "SWAP FAILED on $host: modinfo does not read the module installed in bin/ (above)"
+        [ "$(cat "$sys/srcversion" 2>/dev/null)" = "$wanted" ] ||
+            put_back "SWAP FAILED on $host: the module loaded (srcversion $(cat "$sys/srcversion" 2>/dev/null || echo none)) is not the one installed ($wanted)"
+        # A module with the test hooks never serves. srcversion covers only
+        # the C sources, not how they were built, so every parameter the
+        # loaded module has must be one the installed file describes, and
+        # none of them "for tests:".
+        local parameter hooks="" unknown=""
         for parameter in $(ls "$sys/parameters" 2>/dev/null); do
-            ! modinfo -F parm "$bin/virtax_host.ko" | grep -q "^$parameter:for tests:" || hooks="$hooks $parameter"
+            if ! grep -q "^$parameter:" <<<"$described"; then
+                unknown="$unknown $parameter"
+            elif grep -q "^$parameter:for tests:" <<<"$described"; then
+                hooks="$hooks $parameter"
+            fi
         done
         echo "the host module's parameters on $host: $(ls "$sys/parameters" 2>/dev/null | tr '\n' ' ')"
         [ -z "$hooks" ] || put_back "REFUSED on $host: the module loaded has the module's test hooks:$hooks"
+        [ -z "$unknown" ] || put_back "REFUSED on $host: the module loaded has parameters the module installed does not describe:$unknown"
         echo "the host module on $host is now $(sha256sum "$bin/virtax_host.ko" | cut -c1-16) (srcversion $(cat "$sys/srcversion"))"
     fi
     echo "programs on $host replaced; the old ones are kept in $kept"
@@ -1726,7 +1749,9 @@ worker_restore() {
     for name in virtax-worker virtax-vmm guest-bzImage firmware.fd; do
         cp -a "$kept/$name" "$bin/$name.restore" && mv "$bin/$name.restore" "$bin/$name" || return 1
     done
-    [ ! -e "$kept/node.toml" ] || cp -a "$kept/node.toml" "$node_dir/run/$host/worker/node.toml"
+    if [ -e "$kept/node.toml" ]; then
+        cp -a "$kept/node.toml" "$node_dir/run/$host/worker/node.toml" || { echo "$host's node.toml from before cannot be put back" >&2; return 1; }
+    fi
     # The module before is put back when another is installed, or when none
     # is loaded (an insmod that failed): a put-back is never refused, what
     # the module holds is only said. Called after a failed swap, this runs

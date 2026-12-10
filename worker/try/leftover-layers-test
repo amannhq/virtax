@@ -3,7 +3,8 @@
 # that name memory layers, some more than once) and stand-in looks, so that nothing reaches a host or a module:
 # the names the module holds are printed with their runs and bytes and summed, and the forget it would take is
 # said; a module holding a layer the logs never named is said to be not all named; with a region held, no
-# forget is offered; a look that does not know holds is refused.
+# forget is offered; a look that does not know holds is refused; each log's size is said first, and a pass
+# that takes longer than LEFTOVER_SECONDS is cut short and said, and its names counted as not all named.
 #
 # usage: leftover-layers-test [LEFTOVER-LAYERS]     prints one line per case, then PASS or FAIL
 #
@@ -47,6 +48,12 @@ failed=0
 stand_in '{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers":2,"regions":0}' "$a=4370432 $b=4665344"; run
 result "the names held are printed, summed, and the forget offered" '[ $status = 0 ] && grep -q "held: $a, 3 runs, 4370432 bytes" "$here/out" && grep -q "held: $b, 3 runs, 4665344 bytes" "$here/out" && grep -q "2 of 3 names are held: 9035776 bytes in all" "$here/out" && grep -q "virtax-module-look forget $a $b" "$here/out"'
 result "each name is asked once, from both logs" 'grep -q "memory layer names in .*worker.log .*storage.log: 3" "$here/out"'
+result "each log's size is said before its pass" 'grep -q "worker.log: [0-9]" "$here/out" && grep -q "storage.log: [0-9]" "$here/out" && [ "$(grep -v "memory layer names" "$here/out" | grep -n "storage.log: [0-9]" | cut -d: -f1)" -lt "$(grep -n "memory layer names" "$here/out" | cut -d: -f1)" ]'
+
+# A pass that does not end in time: an ionice that hangs, with one second allowed.
+mkdir -p "$here/slow" && printf '#!/bin/bash\nexec sleep 30\n' > "$here/slow/ionice" && chmod +x "$here/slow/ionice"
+PATH=$here/slow:$PATH LEFTOVER_SECONDS=1 run
+result "a pass cut short is said, and the layers it may have named are not all named" 'grep -q "CUT SHORT: the pass over .*worker.log was stopped after 1 s" "$here/out" && grep -q "NOT ALL NAMED: the module holds 2 layers, and the logs name 0 of them (a pass was cut short)" "$here/out"'
 
 stand_in '{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers":3,"regions":0}' "$a=4370432 $b=4665344"; run
 result "a layer the logs never named is said" 'grep -q "NOT ALL NAMED: the module holds 3 layers, and the logs name 2 of them" "$here/out"'

@@ -4,14 +4,18 @@
 # memory layer name in the worker's log and its storage server's log is collected, in one pass over each at idle
 # priority, and asked of the module one by one with `virtax-module-look holds`; the names it holds are printed
 # with their runs and bytes, and their sum beside what the module says it holds in memory. A name the logs never
-# had is not found: then the sum falls short, and it says so. Nothing is changed and nothing is forgotten: a layer
-# shown held is forgotten only by a person, on the worker, with `virtax-module-look forget NAME...`, once the
-# cluster's state names it nowhere (no point, no machine's region, no layer listed there).
+# had is not found: then the sum falls short, and it says so. Each log's size is said first, and each pass is cut
+# short after LEFTOVER_SECONDS (a log can be over 100 GB): a pass cut short is said, and its names may be missing.
+# Nothing is changed and nothing is forgotten: a layer shown held is forgotten only by a person, on the worker
+# with the worker stopped, with `virtax-module-look forget NAME...`, once the cluster's state names it nowhere
+# (no point, no machine's region, no layer listed there); rollout's help says where a roll has the worker
+# stopped.
 #
 # usage: leftover-layers WORKER [NODE]
 #   WORKER: an ssh destination of a worker host; NODE: its node name in the unit names and run/ (WORKER).
 # env: LEFTOVER_NODE_DIR (/mnt/virtax-data/virtax-worker/node), LEFTOVER_LOOK (a virtax-module-look that knows
-#   holds; by default the node's own, else the newest staged one under /var/tmp/virtax-*/ that does).
+#   holds; by default the node's own, else the newest staged one under /var/tmp/virtax-*/ that does),
+#   LEFTOVER_SECONDS (600: how long each log's pass may take).
 set -euo pipefail
 
 [ $# -ge 1 ] || { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
@@ -19,7 +23,7 @@ worker=$1 node=${2:-$1}
 
 # On the worker, as root: the look, the names from both logs, each name asked, and the sums.
 leftovers() {
-    local node=$1 node_dir=$2 look=${3:-}
+    local node=$1 node_dir=$2 seconds=$3 look=${4:-}
     set -uo pipefail
     local knows look_ok=""
     knows() {
@@ -43,15 +47,27 @@ leftovers() {
         [ -f "$log" ] && logs+=("$log")
     done
     [ ${#logs[@]} -gt 0 ] || { echo "no worker or storage server log under $run" >&2; return 1; }
-    local names
-    names=$(for log in "${logs[@]}"; do ionice -c3 nice -n 19 grep -a -o -E 'mch_[0-9a-f]{20}\.[0-9a-f]{16}' "$log" || :; done | sort -u)
+    local names="" found status cut=""
+    for log in "${logs[@]}"; do
+        echo "$log: $(du -h --apparent-size "$log" | cut -f1)"
+    done
+    for log in "${logs[@]}"; do
+        status=0
+        found=$(timeout "$seconds" ionice -c3 nice -n 19 grep -a -o -E 'mch_[0-9a-f]{20}\.[0-9a-f]{16}' "$log") || status=$?
+        if [ "$status" = 124 ]; then
+            echo "CUT SHORT: the pass over $log was stopped after $seconds s (LEFTOVER_SECONDS): names it holds further on are missing"
+            cut=1
+        fi
+        names=$(printf '%s\n%s\n' "$names" "$found" | grep . | sort -u || :)
+    done
     echo "memory layer names in ${logs[*]}: $(grep -c . <<<"$names" || :)"
-    [ -n "$names" ] || return 0
-    local answers
-    answers=$(xargs "$look_ok" holds <<<"$names") || { echo "the module did not answer holds" >&2; return 1; }
+    local answers=""
+    if [ -n "$names" ]; then
+        answers=$(xargs "$look_ok" holds <<<"$names") || { echo "the module did not answer holds" >&2; return 1; }
+    fi
     python3 -c '
 import json, sys
-held, found = json.loads(sys.argv[1]), [json.loads(line) for line in sys.argv[2].splitlines() if line.strip()]
+held, found, cut = json.loads(sys.argv[1]), [json.loads(line) for line in sys.argv[2].splitlines() if line.strip()], sys.argv[3] == "1"
 kept = [layer for layer in found if layer.get("held")]
 total = sum(layer["bytes"] for layer in kept)
 for layer in kept:
@@ -59,14 +75,16 @@ for layer in kept:
 print("%d of %d names are held: %d bytes in all; the module says %d layers, %d bytes in memory, %d regions" % (
     len(kept), len(found), total, held["layers"], held["in_memory"], held["regions"]))
 if len(kept) < held["layers"]:
-    print("NOT ALL NAMED: the module holds %d layers, and the logs name %d of them" % (held["layers"], len(kept)))
+    print("NOT ALL NAMED: the module holds %d layers, and the logs name %d of them%s" % (held["layers"], len(kept), " (a pass was cut short)" if cut else ""))
+elif cut:
+    print("NOT ALL NAMED, perhaps: a pass was cut short, though the names found account for every layer")
 if kept and held["regions"] == 0:
     print("to forget them, once the cluster names them nowhere: virtax-module-look forget %s" % " ".join(layer["layer"] for layer in kept))
-' "$held" "$answers"
+' "$held" "$answers" "$cut"
 }
 
 if [ "${LEFTOVER_HERE:-}" = 1 ]; then
-    leftovers "$node" "${LEFTOVER_NODE_DIR:-/mnt/virtax-data/virtax-worker/node}" "${LEFTOVER_LOOK:-}"
+    leftovers "$node" "${LEFTOVER_NODE_DIR:-/mnt/virtax-data/virtax-worker/node}" "${LEFTOVER_SECONDS:-600}" "${LEFTOVER_LOOK:-}"
     exit
 fi
-ssh "$worker" "sudo bash -s" <<<"$(declare -f leftovers); leftovers $(printf '%q ' "$node" "${LEFTOVER_NODE_DIR:-/mnt/virtax-data/virtax-worker/node}" "${LEFTOVER_LOOK:-}")"
+ssh "$worker" "sudo bash -s" <<<"$(declare -f leftovers); leftovers $(printf '%q ' "$node" "${LEFTOVER_NODE_DIR:-/mnt/virtax-data/virtax-worker/node}" "${LEFTOVER_SECONDS:-600}" "${LEFTOVER_LOOK:-}")"

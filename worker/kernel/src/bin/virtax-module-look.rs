@@ -8,11 +8,17 @@
 //!   the module holds of it, or that it has no such layer; changes nothing.
 //!   The module lists no layer names, so names come from the worker's and the
 //!   storage server's logs (worker/try/leftover-layers).
-//! - `forget LAYER...`: forgets each memory layer named, only while the
-//!   module holds no region; says what it holds before and after.
+//! - `forget LAYER...`: forgets each memory layer named; says what the module
+//!   holds before and after. Only with the worker stopped: it refuses while a
+//!   virtax-worker process runs here (the worker and the storage server both
+//!   run it, and a stopped worker's own records name what it keeps) and while
+//!   the module holds a region. The cluster's state must name the layer
+//!   nowhere first (no point, no machine's region, no layer listed there):
+//!   the look cannot see that, a person checks it.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::Path;
 use std::process::ExitCode;
 
 use virtax_host_module::{
@@ -174,7 +180,38 @@ fn forget_allowed(held: &Held) -> Result<(), String> {
     })
 }
 
+const WORKER: &str = "virtax-worker";
+
+fn workers_running(proc: &Path) -> Result<Vec<u32>, String> {
+    let entries = std::fs::read_dir(proc)
+        .map_err(|error| format!("{} cannot be read: {error}", proc.display()))?;
+    let mut pids: Vec<u32> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let comm = std::fs::read_to_string(entry.path().join("comm")).ok()?;
+            (comm.trim_end() == WORKER).then_some(pid)
+        })
+        .collect();
+    pids.sort_unstable();
+    Ok(pids)
+}
+
+fn forget_while(running: &[u32]) -> Result<(), String> {
+    running.is_empty().then_some(()).ok_or_else(|| {
+        format!(
+            "{WORKER} runs here (pids {}): a layer is forgotten only with the worker and its storage server stopped, and nothing is forgotten",
+            running
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    })
+}
+
 fn forget(control: &Control, layers: &[MemoryLayerName]) -> Result<String, String> {
+    forget_while(&workers_running(Path::new("/proc"))?)?;
     let abi = module_abi().map_err(|error| format!("abi: {error}"))?;
     let before = control.held().map_err(|error| format!("held: {error}"))?;
     println!("{}", held_line(&before, abi));
@@ -317,6 +354,33 @@ mod tests {
     fn a_forget_is_refused_while_the_module_holds_a_region_and_allowed_with_none() {
         assert!(forget_allowed(&held_of(2, 1)).is_err());
         assert_eq!(forget_allowed(&held_of(2, 0)), Ok(()));
+    }
+
+    #[test]
+    fn a_forget_is_refused_while_a_worker_process_runs_and_allowed_with_none() {
+        let proc = std::env::temp_dir().join(format!("virtax-look-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proc);
+        for (pid, comm) in [
+            ("1", "systemd\n"),
+            ("4242", "virtax-worker\n"),
+            ("4243", "virtax-vmm\n"),
+            ("4250", "virtax-worker\n"),
+            ("self", "virtax-worker\n"),
+        ] {
+            std::fs::create_dir_all(proc.join(pid)).expect("a fake process");
+            std::fs::write(proc.join(pid).join("comm"), comm).expect("its comm");
+        }
+        let running = workers_running(&proc).expect("the fake proc reads");
+        assert_eq!(running, vec![4242, 4250]);
+        let refused = forget_while(&running).expect_err("refused while a worker runs");
+        assert!(refused.contains("pids 4242 4250"), "{refused}");
+        std::fs::remove_dir_all(proc.join("4242")).expect("one stops");
+        std::fs::remove_dir_all(proc.join("4250")).expect("the other stops");
+        assert_eq!(
+            forget_while(&workers_running(&proc).expect("reads")),
+            Ok(())
+        );
+        std::fs::remove_dir_all(&proc).expect("cleaned up");
     }
 
     #[test]
