@@ -14,14 +14,24 @@ use super::{Cluster, HeldRegion, Processes, Shared, lock};
 use crate::memory::Outcome;
 use crate::names::{MachineId, MemoryLayerName, RegionName};
 
-/// One region left over, the layer of its own that holds its pages, and the
-/// attempt of the move it was made for: none in a file of a build before.
+/// One region left over, the layer of its own that holds its pages, the
+/// layers it lies on, and the attempt of the move it was made for: none in a
+/// file of a build before, which kept no layers under it either.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeftOver {
     pub region: RegionName,
     pub own: MemoryLayerName,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub under: Vec<MemoryLayerName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<String>,
+}
+
+impl LeftOver {
+    /// Every layer of the region: the ones it lies on and its own.
+    pub fn layers(&self) -> impl Iterator<Item = &MemoryLayerName> {
+        self.under.iter().chain(std::iter::once(&self.own))
+    }
 }
 
 /// Every machine's regions left over here.
@@ -97,6 +107,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         left.entry(id.clone()).or_default().push(LeftOver {
             region: region.name.clone(),
             own: region.own.clone(),
+            under: region.under.clone(),
             attempt,
         });
         self.keep_left_over(&left);
@@ -139,12 +150,16 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 tracing::info!(%id, region = %left.region, own = %left.own, bytes = ?bytes, "a region left over from an earlier attempt's pages is removed");
                 self.give_up_layers_with(
                     &std::iter::once(left.region.clone()).collect(),
-                    &std::iter::once(left.own.clone()).collect(),
+                    &left.layers().cloned().collect(),
                 );
                 Removal::Removed
             }
             Ok(Outcome::Missing) => {
                 tracing::info!(%id, region = %left.region, "a region left over from an earlier attempt's pages is not there any more");
+                self.give_up_layers_with(
+                    &std::iter::once(left.region.clone()).collect(),
+                    &left.layers().cloned().collect(),
+                );
                 Removal::Removed
             }
             Err(error) => {

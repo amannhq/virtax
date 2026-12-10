@@ -3916,6 +3916,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 .values()
                 .flat_map(|expected| expected.layers.iter().cloned()),
         );
+        used.extend(
+            lock(&self.left_over)
+                .values()
+                .flatten()
+                .filter(|left| !regions.contains(&left.region))
+                .flat_map(left_over::LeftOver::layers)
+                .cloned(),
+        );
         let state = self.parts.cluster.state();
         let node = self.node();
         let mut gone = Vec::new();
@@ -4959,7 +4967,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     /// Lets go of what was made here for a coming machine's pages.
-    async fn stop_receiving(&self, id: &MachineId) {
+    async fn stop_receiving(self: &Arc<Self>, id: &MachineId) {
         let machine = self.receive_lock(id);
         let _receiving = machine.lock().await;
         let Some(received) = self.receiving.lock().await.remove(id) else {
@@ -4976,9 +4984,13 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         self.let_go_of(id, &received.regions).await;
     }
 
-    /// Removes regions made here for machine `id`'s pages; one still mapped
-    /// is left over, and removed once nothing maps it.
-    async fn let_go_of(&self, id: &MachineId, regions: &[HeldRegion]) {
+    /// Removes regions made here for machine `id`'s pages, and gives up the
+    /// layers they lay on that nothing else here has (give_up_layers_with);
+    /// one still mapped is left over, and removed once nothing maps it, with
+    /// the layers under it.
+    async fn let_go_of(self: &Arc<Self>, id: &MachineId, regions: &[HeldRegion]) {
+        let mut removed = BTreeSet::new();
+        let mut layers = BTreeSet::new();
         for region in regions {
             let name = region.name.clone();
             match self.with_memory(move |memory| memory.remove(&name)).await {
@@ -4986,11 +4998,24 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                     tracing::warn!(%id, region = %region.name, "a region made for a coming machine's pages is still in use and is left over: it is removed once nothing maps it");
                     self.leave_over(id, region);
                 }
-                Ok(Outcome::Done | Outcome::Missing) => {}
+                Ok(Outcome::Done | Outcome::Missing) => {
+                    removed.insert(region.name.clone());
+                    layers.extend(
+                        region
+                            .under
+                            .iter()
+                            .chain(std::iter::once(&region.own))
+                            .cloned(),
+                    );
+                }
                 Err(error) => {
                     tracing::warn!(%id, region = %region.name, "a region made for a coming machine's pages is not removed: {error:#}");
                 }
             }
+        }
+        if !layers.is_empty() {
+            let shared = Arc::clone(self);
+            blocking(move || shared.give_up_layers_with(&removed, &layers)).await;
         }
     }
 
@@ -5741,7 +5766,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         {
             tracing::warn!(socket = %socket.display(), "the vmm held for a machine that is not coming does not end: {error:#}");
         }
-        self.stop_receiving(id).await;
+        self.shared.stop_receiving(id).await;
         self.forget_attempts();
         let Some(expected) = removed else {
             return;
@@ -5751,6 +5776,15 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             for layer in &expected.layers {
                 bringing.remove(layer);
             }
+        }
+        // The layers brought here for it, which no region may lie on yet:
+        // what nothing else here has is given up, never kept for nothing.
+        let layers: BTreeSet<MemoryLayerName> = expected.layers.iter().cloned().collect();
+        if !layers.is_empty() {
+            self.off_the_runtime(move |shared| {
+                shared.give_up_layers_with(&BTreeSet::new(), &layers)
+            })
+            .await;
         }
         if let (Some(network), Some(carried)) = (&self.parts.network, &expected.carried) {
             let undone = network
@@ -6839,7 +6873,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         let regions: Vec<Region> = match from {
             Some(taken) => self.carry_rounds(id, &taken.memory).await,
             None => {
-                self.stop_receiving(id).await;
+                self.shared.stop_receiving(id).await;
                 vec![Region {
                     at: 0,
                     size: wanted.most().memory,
