@@ -81,7 +81,6 @@ lists!(
     layers,
     taken,
     regions,
-    sessions,
     attempts,
     pairings,
     making,

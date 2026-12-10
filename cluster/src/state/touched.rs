@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::kinds::{Accounts, Held};
+use super::kinds::{Accounts, Held, Sessions};
 use super::table::Kind;
 
 /// A row with the number of its place in blob order. Rows are written in
@@ -75,6 +75,7 @@ impl<K: Kind> std::fmt::Debug for Rows<K> {
 #[derive(Default)]
 pub struct Touched {
     accounts: Option<Rows<Accounts>>,
+    sessions: Option<Rows<Sessions>>,
 }
 
 impl Touched {
@@ -85,9 +86,12 @@ impl Touched {
 
     /// The kinds touched, by field, in order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        [self.accounts.is_some().then_some(Accounts::FIELD)]
-            .into_iter()
-            .flatten()
+        [
+            self.accounts.is_some().then_some(Accounts::FIELD),
+            self.sessions.is_some().then_some(Sessions::FIELD),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -127,6 +131,14 @@ impl Touched {
 
     pub(super) fn accounts_mut(&mut self) -> &mut Option<Rows<Accounts>> {
         &mut self.accounts
+    }
+
+    pub(super) fn sessions(&self) -> &Option<Rows<Sessions>> {
+        &self.sessions
+    }
+
+    pub(super) fn sessions_mut(&mut self) -> &mut Option<Rows<Sessions>> {
+        &mut self.sessions
     }
 }
 

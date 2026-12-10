@@ -1,4 +1,5 @@
 use super::{Answer, Applied, given, malformed, proto, start_session};
+use crate::state::State;
 
 fn later(until: Option<&prost_types::Timestamp>, made: Option<&prost_types::Timestamp>) -> bool {
     let at = |time: Option<&prost_types::Timestamp>| time.map(|time| (time.seconds, time.nanos));
@@ -9,7 +10,7 @@ fn later(until: Option<&prost_types::Timestamp>, made: Option<&prost_types::Time
     }
 }
 
-fn prune(state: &mut proto::State, made: Option<&prost_types::Timestamp>) {
+fn prune(state: &mut State, made: Option<&prost_types::Timestamp>) {
     state
         .attempts
         .retain(|attempt| later(attempt.until.as_ref(), made));
@@ -22,7 +23,7 @@ fn not_waiting() -> Applied {
     Err(proto::NotWaiting {}.into())
 }
 
-pub fn begin_sign_in(state: &mut proto::State, change: proto::BeginSignIn) -> Applied {
+pub fn begin_sign_in(state: &mut State, change: proto::BeginSignIn) -> Applied {
     prune(state, change.made.as_ref());
     let attempt = change
         .attempt
@@ -37,7 +38,7 @@ pub fn begin_sign_in(state: &mut proto::State, change: proto::BeginSignIn) -> Ap
     Ok(Answer::of(&attempt))
 }
 
-pub fn take_sign_in(state: &mut proto::State, change: proto::TakeSignIn) -> Applied {
+pub fn take_sign_in(state: &mut State, change: proto::TakeSignIn) -> Applied {
     prune(state, change.made.as_ref());
     let Some(at) = state
         .attempts
@@ -50,7 +51,7 @@ pub fn take_sign_in(state: &mut proto::State, change: proto::TakeSignIn) -> Appl
     Ok(Answer::of(&attempt))
 }
 
-pub fn pair(state: &mut proto::State, change: proto::Pair) -> Applied {
+pub fn pair(state: &mut State, change: proto::Pair) -> Applied {
     prune(state, change.made.as_ref());
     let pairing = change.pairing.ok_or_else(|| malformed("the pairing"))?;
     given(&pairing.id, "the pairing's id")?;
@@ -71,7 +72,7 @@ pub fn pair(state: &mut proto::State, change: proto::Pair) -> Applied {
     Ok(Answer::of(&pairing))
 }
 
-pub fn approve_pairing(state: &mut proto::State, change: proto::ApprovePairing) -> Applied {
+pub fn approve_pairing(state: &mut State, change: proto::ApprovePairing) -> Applied {
     prune(state, change.made.as_ref());
     let Some(at) = state
         .pairings
@@ -96,7 +97,7 @@ pub fn approve_pairing(state: &mut proto::State, change: proto::ApprovePairing) 
     Ok(answer)
 }
 
-pub fn take_pairing(state: &mut proto::State, change: proto::TakePairing) -> Applied {
+pub fn take_pairing(state: &mut State, change: proto::TakePairing) -> Applied {
     prune(state, change.made.as_ref());
     let Some(at) = state
         .pairings
@@ -111,7 +112,7 @@ pub fn take_pairing(state: &mut proto::State, change: proto::TakePairing) -> App
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Outcome, apply};
+    use super::super::{Outcome, apply_to};
     use super::*;
     use proto::change::Change;
 
@@ -119,8 +120,8 @@ mod tests {
         Some(prost_types::Timestamp { seconds, nanos: 0 })
     }
 
-    fn run(state: &mut proto::State, change: Change) -> Outcome {
-        apply(
+    fn run(state: &mut State, change: Change) -> Outcome {
+        apply_to(
             state,
             proto::Change {
                 change: Some(change),
@@ -144,7 +145,7 @@ mod tests {
 
     #[test]
     fn a_sign_in_is_taken_once_and_forgotten_when_its_time_is_up() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let begin = |id: &str, until| {
             Change::BeginSignIn(proto::BeginSignIn {
                 attempt: Some(proto::SignInAttempt {
@@ -178,7 +179,7 @@ mod tests {
 
     #[test]
     fn a_pairing_is_approved_with_a_session_and_taken_once() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         done::<proto::WaitingPairing>(run(
             &mut state,
             Change::Pair(proto::Pair {
@@ -222,7 +223,7 @@ mod tests {
         );
         let started: proto::Started = done(run(&mut state, approve("AB12CD34")));
         assert_eq!(started.person.unwrap().id, "ada");
-        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(state.table::<crate::state::Sessions>().len(), 1);
         assert_eq!(
             refused_with(run(&mut state, approve("AB12CD34"))),
             "virtax.cluster.NotWaiting"

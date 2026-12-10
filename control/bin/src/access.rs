@@ -17,6 +17,8 @@ use virtax_control_api::access::{
     RevokeKeyRequest, Session, SignOutAnswer, SignOutRequest, UpdateKeyRequest, me_answer,
 };
 
+use virtax_cluster::state::Sessions;
+
 use crate::api::{Api, Kind, new_id, now, random_hex};
 use crate::failure;
 use crate::gate::{self, Caller, With};
@@ -150,12 +152,9 @@ fn person_caller(caller: &Caller) -> Result<&str, Status> {
 
 fn person_of(api: &Api, id: &str) -> Person {
     api.state()
-        .sessions
-        .iter()
-        .rev()
-        .filter_map(|session| session.person.as_ref())
-        .find(|person| person.id == id)
-        .cloned()
+        .table::<Sessions>()
+        .newest_of(id)
+        .and_then(|session| session.person.clone())
         .unwrap_or_else(|| Person {
             id: id.to_owned(),
             email: String::new(),

@@ -38,6 +38,16 @@ fn listed(rest: proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
 /// has no field for the accounts any more): written through the protocol's
 /// own descriptors, field by field.
 fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
+    prost_whole_with(rest, accounts, &[])
+}
+
+/// [`prost_whole`] with the rows of other kinds held as tables, each field
+/// by name with its rows written out.
+fn prost_whole_with(
+    rest: &proto::State,
+    accounts: &[proto::AcmeAccount],
+    others: &[(&str, Vec<Vec<u8>>)],
+) -> Vec<u8> {
     use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value};
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let files = protox::compile(
@@ -71,6 +81,26 @@ fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> 
                 .collect(),
         ),
     );
+    for (name, rows) in others {
+        let field = state.get_field_by_name(name).expect("a field of the state");
+        let row = field
+            .kind()
+            .as_message()
+            .expect("a field of records")
+            .clone();
+        whole.set_field(
+            &field,
+            Value::List(
+                rows.iter()
+                    .map(|bytes| {
+                        Value::Message(
+                            DynamicMessage::decode(row.clone(), bytes.as_slice()).expect("read"),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+    }
     let _ = whole.descriptor();
     whole.encode_to_vec()
 }
@@ -480,6 +510,16 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// takes them out of the generated state.
 const HELD: &[&str] = proto::HELD_FIELDS;
 
+/// Files where a field named as a kind held as a table is another thing,
+/// which no state ever held: each file with that field.
+const OTHER_THINGS: &[(&str, &str)] = &[
+    // the pool volume's count of the sessions it opened
+    ("worker/storage/pool/src/volume.rs", "sessions"),
+    // the console's own sign-in sessions
+    ("console/bin/src/questions.rs", "sessions"),
+    ("console/bin/src/lib.rs", "sessions"),
+];
+
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -502,6 +542,12 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         let text = std::fs::read_to_string(&file).expect("read");
         for (at, line) in text.lines().enumerate() {
             for field in HELD {
+                if OTHER_THINGS
+                    .iter()
+                    .any(|(other, named)| relative == Path::new(other) && named == field)
+                {
+                    continue;
+                }
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {
@@ -1150,4 +1196,5 @@ pub(crate) mod allocations {
 
 mod bytes;
 mod indexes;
+mod kinds;
 mod writes;

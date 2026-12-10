@@ -12,6 +12,7 @@ use crate::proto;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tables {
     accounts: Table<Accounts>,
+    sessions: Table<Sessions>,
 }
 
 /// A kind held in [`Tables`].
@@ -52,6 +53,60 @@ impl Held for Accounts {
 
     fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
         touched.accounts_mut()
+    }
+}
+
+/// The sessions people signed in with, by the hash of their token: a start
+/// puts its session last, taking out any of its hash, so the newest session
+/// of a person is the last of theirs (`apply::start_session`).
+pub struct Sessions;
+
+crate::index!(
+    /// A session by the id of its person: the last of a person's sessions in
+    /// blob order ([`Table::by_in_order`]) is the newest one started.
+    pub SessionByPerson on Sessions: String = |session: &proto::KeptSession| session
+        .person
+        .as_ref()
+        .map(|person| person.id.clone())
+);
+crate::indexes!(pub SessionIndexes for Sessions { SessionByPerson });
+
+impl Kind for Sessions {
+    const FIELD: &'static str = "sessions";
+    type Key = Vec<u8>;
+    type Row = proto::KeptSession;
+    type Indexes = SessionIndexes;
+
+    fn key(row: &proto::KeptSession) -> Vec<u8> {
+        row.hash.clone()
+    }
+}
+
+impl Table<Sessions> {
+    /// The newest session of `person`: the last of theirs in blob order, as
+    /// a start puts its session last. Reads that person's sessions alone.
+    pub fn newest_of(&self, person: &str) -> Option<&proto::KeptSession> {
+        let person = person.to_owned();
+        self.by_in_order::<SessionByPerson>(person.clone()..=person)
+            .last()
+    }
+}
+
+impl Held for Sessions {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.sessions
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.sessions
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.sessions()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.sessions_mut()
     }
 }
 
@@ -123,8 +178,10 @@ impl Tables {
     /// out, in the order it lists them.
     pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
         touched.whole::<Accounts>();
+        touched.whole::<Sessions>();
         Ok(Self {
             accounts: Table::of(read::<Accounts>(whole)?)?,
+            sessions: Table::of(read::<Sessions>(whole)?)?,
         })
     }
 
@@ -132,6 +189,7 @@ impl Tables {
     /// agreed state given without them.
     pub(super) fn none(touched: &mut Touched) -> Self {
         touched.whole::<Accounts>();
+        touched.whole::<Sessions>();
         Self::default()
     }
 
@@ -140,7 +198,12 @@ impl Tables {
     fn fields(&self) -> Vec<(u32, Vec<u8>)> {
         let mut accounts = Vec::new();
         written(&self.accounts, &mut accounts);
-        let mut fields = vec![(number(Accounts::FIELD), accounts)];
+        let mut sessions = Vec::new();
+        written(&self.sessions, &mut sessions);
+        let mut fields = vec![
+            (number(Accounts::FIELD), accounts),
+            (number(Sessions::FIELD), sessions),
+        ];
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
         fields
@@ -148,7 +211,7 @@ impl Tables {
 
     /// How long the fields held as tables are, written.
     pub(super) fn encoded_len(&self) -> usize {
-        length(&self.accounts)
+        length(&self.accounts) + length(&self.sessions)
     }
 
     /// The agreed state written whole: `rest` (the agreed state without the
