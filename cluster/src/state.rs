@@ -7,31 +7,120 @@
 //! The pool's places (the state's segments) are read and written only
 //! through [`State::segments`] and the calls of `apply::pool`, so that what
 //! keeps them can change without the code that applies changes.
+//!
+//! A kind held as a table ([`kinds`]) is out of the agreed state's own lists
+//! while the state is held: it is read with [`State::table`] and written with
+//! [`State::put`] and [`State::delete`], and given back at its place in the
+//! agreed state whenever the state is given out whole ([`State::whole`],
+//! [`State::encode`], [`State::into_proto`]).
 
 use std::ops::{Deref, DerefMut};
 
 use crate::proto;
 
+pub mod kinds;
+pub mod table;
+pub mod touched;
+
+pub use kinds::{Accounts, Held, Tables};
+pub use table::{Cost, Counted, Entries, Has, Index, Indexes, Kind, NoIndexes, SameKey, Table};
+pub use touched::{Rows, Touched};
+
 /// The agreed state with what is worked out from it beside it.
 ///
-/// It reads as the agreed state it holds. Every whole agreed state a node
-/// takes in (opened from its keep, installed from a snapshot, copied, or
-/// handed to a test) is made into one by [`State::from`], and a node gives
-/// one out whole by [`State::into_proto`].
-#[derive(Debug, Clone, Default)]
+/// It reads as the agreed state it holds, but for the kinds held as tables.
+/// Every whole agreed state a node takes in (opened from its keep, installed
+/// from a snapshot, copied, or handed to a test) is made into one by
+/// [`State::from`], and a node gives one out whole by [`State::into_proto`],
+/// [`State::whole`] or [`State::encode`].
+#[derive(Debug, Default)]
 pub struct State {
+    /// The agreed state without the kinds held as tables.
     agreed: proto::State,
+    tables: Tables,
+    touched: Touched,
+}
+
+/// A copy shares every part of the tables it did not change, and carries
+/// nothing of what the writes to the original touched.
+impl Clone for State {
+    fn clone(&self) -> Self {
+        Self {
+            agreed: self.agreed.clone(),
+            tables: self.tables.clone(),
+            touched: Touched::default(),
+        }
+    }
 }
 
 impl State {
-    /// The agreed state alone.
-    pub fn agreed(&self) -> &proto::State {
-        &self.agreed
+    /// The agreed state taken in whole; refused when a kind held as a table
+    /// lists two rows of one key.
+    pub fn taken(mut agreed: proto::State) -> Result<Self, SameKey> {
+        let mut touched = Touched::default();
+        let tables = Tables::taken(&mut agreed, &mut touched)?;
+        Ok(Self {
+            agreed,
+            tables,
+            touched,
+        })
     }
 
     /// The agreed state, given out whole.
     pub fn into_proto(self) -> proto::State {
-        self.agreed
+        let mut agreed = self.agreed;
+        self.tables.given(&mut agreed);
+        agreed
+    }
+
+    /// The agreed state, copied out whole.
+    pub fn whole(&self) -> proto::State {
+        self.clone().into_proto()
+    }
+
+    /// The agreed state written whole, byte for byte as prost writes the
+    /// state [`State::whole`] gives.
+    pub fn encode(&self) -> Vec<u8> {
+        self.tables.encoded(&self.agreed)
+    }
+
+    /// [`State::encode`], under prost's name, so that a call that would
+    /// otherwise reach the bare agreed state through `Deref` writes it whole.
+    pub fn encode_to_vec(&self) -> Vec<u8> {
+        self.encode()
+    }
+
+    /// How long [`State::encode`] is, without writing it.
+    pub fn encoded_len(&self) -> usize {
+        prost::Message::encoded_len(&self.agreed) + self.tables.encoded_len()
+    }
+
+    /// A kind held as a table.
+    pub fn table<K: Held>(&self) -> &Table<K> {
+        K::table(&self.tables)
+    }
+
+    /// Puts `row` under its key, as [`Table`] says, and notes it touched.
+    pub fn put<K: Held>(&mut self, row: K::Row) -> Option<K::Row> {
+        let key = K::key(&row);
+        let before = K::table_mut(&mut self.tables).put(row.clone());
+        self.touched.wrote::<K>(key, before.clone(), Some(row));
+        before
+    }
+
+    /// Takes the row of `key` out, as [`Table`] says, and notes it touched.
+    pub fn delete<K: Held>(&mut self, key: &K::Key) -> Option<K::Row> {
+        let before = K::table_mut(&mut self.tables).delete(key);
+        if before.is_some() {
+            self.touched.wrote::<K>(key.clone(), before.clone(), None);
+        }
+        before
+    }
+
+    /// What the writes touched since the last take, or since the state was
+    /// taken in whole.
+    pub fn take_touched(&mut self) -> Touched {
+        std::mem::take(&mut self.touched)
     }
 
     /// The pool's places as the state lists them, in the state's order.
@@ -54,25 +143,26 @@ impl State {
     ) -> Self {
         let mut agreed = rest;
         crate::apply::replace_all(&mut agreed, segments);
-        Self { agreed }
+        Self::from(agreed)
     }
 }
 
 impl From<proto::State> for State {
     fn from(agreed: proto::State) -> Self {
-        Self { agreed }
+        Self::taken(agreed)
+            .unwrap_or_else(|same| panic!("an agreed state a node holds lists {same}"))
     }
 }
 
 impl PartialEq for State {
     fn eq(&self, other: &Self) -> bool {
-        self.agreed == other.agreed
+        self.agreed == other.agreed && self.tables == other.tables
     }
 }
 
 impl PartialEq<proto::State> for State {
     fn eq(&self, other: &proto::State) -> bool {
-        self.agreed == *other
+        self.whole() == *other
     }
 }
 
@@ -85,8 +175,9 @@ impl Deref for State {
 }
 
 /// Writes every part of the agreed state but its segments, which are
-/// written only by the pool's calls (`apply::pool`): a test of the sources
-/// keeps any other code from naming them.
+/// written only by the pool's calls (`apply::pool`), and the kinds held as
+/// tables, which are written with [`State::put`] and [`State::delete`]: their
+/// fields are deprecated, so naming them anywhere else does not build.
 impl DerefMut for State {
     fn deref_mut(&mut self) -> &mut proto::State {
         &mut self.agreed

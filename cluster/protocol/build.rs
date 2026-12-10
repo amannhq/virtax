@@ -22,15 +22,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         roots,
     )?;
     methods(&files)?;
+    state_fields(&files)?;
     tonic_prost_build::configure()
         .field_attribute(
             "virtax.cluster.State.segments",
             "#[deprecated(note = \"the pool's places are read through virtax_cluster::state::State::segments and written only by apply::pool\")]",
         )
+        .field_attribute(
+            "virtax.cluster.State.accounts",
+            "#[deprecated(note = \"a kind held as a table: read and written through virtax_cluster::state::State's table, put and delete\")]",
+        )
         .generate_default_stubs(true)
         .extern_path(".virtax.machine", "::virtax_machine::proto")
         .compile_fds(files)?;
     Ok(())
+}
+
+/// The agreed state's fields as the descriptor declares them: name and field
+/// number, for the one encoder that writes a kind held as a table at its place.
+fn state_fields(
+    files: &protox::prost_reflect::prost_types::FileDescriptorSet,
+) -> std::io::Result<()> {
+    let mut table = String::from("&[\n");
+    for file in files
+        .file
+        .iter()
+        .filter(|file| file.package() == "virtax.cluster")
+    {
+        for message in file
+            .message_type
+            .iter()
+            .filter(|message| message.name() == "State")
+        {
+            for field in &message.field {
+                table.push_str(&format!(
+                    "    (\"{}\", {}),\n",
+                    field.name(),
+                    field.number()
+                ));
+            }
+        }
+    }
+    table.push(']');
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    std::fs::write(out.join("state_fields.rs"), table)
 }
 
 fn methods(files: &protox::prost_reflect::prost_types::FileDescriptorSet) -> std::io::Result<()> {

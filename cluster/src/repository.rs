@@ -144,7 +144,7 @@ impl Repository {
     /// The agreed state with this node's own changes on top; see
     /// [`Repository::merged`].
     pub fn state(&self) -> crate::proto::State {
-        self.merged().agreed().clone()
+        self.merged().whole()
     }
 
     /// The agreed state with this node's own changes on top, made once for
