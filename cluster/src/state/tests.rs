@@ -529,18 +529,29 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
 fn bare_state_reads(text: &str, in_the_cluster_crate: bool) -> Vec<String> {
     let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut protocol = vec!["virtax_cluster::proto", "virtax_cluster_proto"];
+    let mut protocol: Vec<String> = vec![
+        "virtax_cluster::proto".into(),
+        "virtax_cluster_proto".into(),
+    ];
     if in_the_cluster_crate {
-        protocol.push("crate::proto");
+        protocol.push("crate::proto".into());
     }
     if in_the_cluster_crate
         || squeezed.contains("virtax_cluster::proto;")
         || squeezed.contains("virtax_cluster::proto::{self")
     {
-        protocol.push("proto");
+        protocol.push("proto".into());
     }
-    if squeezed.contains("virtax_cluster::protoascluster") {
-        protocol.push("cluster");
+    for base in protocol.clone() {
+        for (at, _) in squeezed.match_indices(&format!("{base}as")) {
+            let alias: String = squeezed[at + base.len() + 2..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !alias.is_empty() && alias != "_" {
+                protocol.push(alias);
+            }
+        }
     }
     let names_the_protocol = |path: &str| {
         protocol.iter().any(|prefix| {
@@ -580,6 +591,9 @@ fn bare_state_reads(text: &str, in_the_cluster_crate: bool) -> Vec<String> {
             for (at, _) in squeezed.match_indices(&qualified) {
                 let opened = squeezed[..at].rfind('<').map_or(0, |lt| lt + 1);
                 let named = &squeezed[opened..at];
+                if named.starts_with("_as") {
+                    found.push(format!("<{named}{qualified}: a type left to inference"));
+                }
                 if let Some(state) = named.find("Stateas") {
                     let path = named[..state].trim_end_matches("::");
                     if path.is_empty() || names_the_protocol(path) {
@@ -708,6 +722,9 @@ fn every_spelling_of_a_read_into_the_generated_state_is_found() {
         "use virtax_cluster::proto::{self, State as Rest};\nlet state = Rest::decode(bytes)?;",
         "use crate::proto::State;\nlet state = State::decode(bytes)?;",
         "use prost::Message as Wire;\nlet state: proto::State = Wire::decode(bytes)?;",
+        "use virtax_cluster_proto as cluster;\nlet state = <cluster::State as prost::Message>::decode(bytes)?;",
+        "use virtax_cluster::proto as p;\nlet state = p::State::decode(bytes)?;",
+        "let state: proto::State = <_ as prost::Message>::decode(bytes)?;",
         "use prost::{Message as Wire, bytes::Buf};\nlet state = <proto::State as Wire>::decode(bytes)?;",
         "use virtax_cluster::proto as cluster;\nlet state = cluster::State::decode_length_delimited(bytes)?;",
     ];
