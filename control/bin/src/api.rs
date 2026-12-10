@@ -81,6 +81,32 @@ impl Api {
     }
 }
 
+/// What a handler answers from: this node's copy of the cluster's state,
+/// which on a follower may be behind the leader's, and the cluster's
+/// agreement, which decides.
+pub trait Agrees: Sync {
+    fn state(&self) -> Arc<virtax_cluster::state::State>;
+
+    /// Proposes `change`; once answered, [`Agrees::state`] has reached it.
+    fn propose<A: Message + Default + Send>(
+        &self,
+        change: change::Change,
+    ) -> impl Future<Output = Result<A, Status>> + Send;
+}
+
+impl Agrees for Api {
+    fn state(&self) -> Arc<virtax_cluster::state::State> {
+        Api::state(self)
+    }
+
+    fn propose<A: Message + Default + Send>(
+        &self,
+        change: change::Change,
+    ) -> impl Future<Output = Result<A, Status>> + Send {
+        Api::propose(self, change)
+    }
+}
+
 pub fn now() -> prost_types::Timestamp {
     prost_types::Timestamp::from(SystemTime::now())
 }
@@ -172,6 +198,10 @@ impl Api {
 
 #[cfg(test)]
 mod ending_tests;
+#[cfg(test)]
+pub mod lagging;
+#[cfg(test)]
+mod lagging_tests;
 
 /// A stream that ends once its node is told to stop; see [`Api::ending`].
 pub struct Ending<S> {

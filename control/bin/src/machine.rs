@@ -19,7 +19,7 @@ use virtax_control_api::machine::{
 };
 use virtax_machine::proto::{Device, NoSuchMachine, Point, device, start};
 
-use crate::api::{Api, Kind, new_id, now};
+use crate::api::{Agrees, Api, Kind, new_id, now};
 use crate::failure;
 use crate::things::matches;
 
@@ -222,6 +222,19 @@ fn disks_of(state: &virtax_cluster::state::State, machine: &str) -> Vec<String> 
     blocks.into_iter().map(|(_, disk)| disk).collect()
 }
 
+/// A move as the cluster decides it: whether the machine is there is
+/// applying the move's to say, not this node's copy of the state.
+pub(crate) async fn moved(agrees: &impl Agrees, request: MoveRequest) -> Result<Placed, Status> {
+    let held_still_at_most = held_still(request.held_still_at_most)?;
+    agrees
+        .propose(Change::MoveMachine(MoveMachine {
+            machine: request.machine,
+            to: request.to.unwrap_or_default(),
+            held_still_at_most,
+        }))
+        .await
+}
+
 type Typed = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 
 #[tonic::async_trait]
@@ -396,16 +409,7 @@ impl Service for Api {
     }
 
     async fn r#move(&self, request: Request<MoveRequest>) -> Result<Response<Placed>, Status> {
-        let request = request.into_inner();
-        self.machine(&request.machine)?;
-        let held_still_at_most = held_still(request.held_still_at_most)?;
-        self.propose(Change::MoveMachine(MoveMachine {
-            machine: request.machine,
-            to: request.to.unwrap_or_default(),
-            held_still_at_most,
-        }))
-        .await
-        .map(Response::new)
+        moved(self, request.into_inner()).await.map(Response::new)
     }
 
     async fn back(&self, request: Request<BackRequest>) -> Result<Response<Placed>, Status> {
