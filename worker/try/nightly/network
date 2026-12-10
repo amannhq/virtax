@@ -352,8 +352,8 @@ def judge(stage, state):
             stage.check(f"path {path}", verdict == "PASS", line[-900:] if verdict != "PASS" else line[:300])
         elif line.startswith("FLOOR ") and line.endswith("FAIL"):
             stage.check("bulk over the floor of its class", False, line)
-    if not results:
-        stage.check("net-paths judged the paths", False, "no results: see net-paths.log")
+    if not any(" | " in line for line in results):
+        stage.check("net-paths judged the paths", False, "no results: no path was judged; see net-paths.log")
     for bulk in state.glob("*.notes.bulk"):
         words = bulk.read_text().split()
         if len(words) == 5 and words[1] in FIGURES:
