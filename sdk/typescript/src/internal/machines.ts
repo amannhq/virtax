@@ -408,8 +408,19 @@ export class Machines$ implements Machines {
     return found as BlockState;
   }
 
-  async remove(machine: Ref<Machine>): Promise<void> {
-    await this.wire.unary("Machine", "Remove", { machine: inward("machine", ref(machine)) });
+  remove(machine: Ref<Machine>, options?: { disks: "boot" | "all" }): Promise<any>;
+  async remove(machine: Ref<Machine>, options?: { disks: "boot" | "all" }): Promise<{ removed: MachineId; disks?: DiskId[]; left: DiskId[] }> {
+    const answer = await this.wire.unary("Machine", "Remove", { machine: inward("machine", ref(machine)) });
+    const removed = outward("machine", answer["removed"]);
+    const left: DiskId[] = (answer["left"] ?? []).map((disk: string) => outward("disk", disk));
+    if (options === undefined) return { removed, left };
+    const going = options.disks === "all" ? left : left.slice(0, 1);
+    const disks: DiskId[] = [];
+    for (const disk of going) {
+      await this.wire.unary("Disk", "Remove", { disk: inward("disk", disk) });
+      disks.push(disk);
+    }
+    return { removed, disks, left: left.filter((disk) => !disks.includes(disk)) };
   }
 
   async #wanted(operation: string, machine: Ref<Machine>, extra: W = {}): Promise<Wanted> {

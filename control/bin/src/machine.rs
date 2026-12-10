@@ -93,6 +93,27 @@ impl Api {
             .cloned()
             .ok_or_else(|| no_such_machine(id))
     }
+
+    /// The disks a machine has as blocks, its boot disk first, as this node's
+    /// state has them: what a removal of it leaves.
+    fn disks_of(&self, id: &str) -> Vec<String> {
+        let mut blocks: Vec<(bool, String)> = self
+            .state()
+            .machines
+            .iter()
+            .find(|machine| machine.id == id)
+            .into_iter()
+            .flat_map(|machine| machine.shape.iter().flat_map(|shape| &shape.devices))
+            .filter_map(|device| match &device.kind {
+                Some(device::Kind::Block(block)) => {
+                    Some((block.name != "boot", block.disk.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        blocks.sort_by_key(|(after_boot, _)| *after_boot);
+        blocks.into_iter().map(|(_, disk)| disk).collect()
+    }
 }
 
 type Typed = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
@@ -164,6 +185,7 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
+        let left = self.disks_of(&request.machine);
         self.propose::<Removed>(Change::RemoveMachine(RemoveMachine {
             machine: request.machine,
         }))
@@ -171,6 +193,7 @@ impl Service for Api {
         .map(|removed| {
             Response::new(RemoveAnswer {
                 removed: removed.removed,
+                left,
             })
         })
     }
