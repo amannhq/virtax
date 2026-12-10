@@ -1236,6 +1236,15 @@ fn the_module_reader_and_a_merge_read_pages_put_away_whatever_state_their_batch_
 /// time) while threads write and pages are put away all along, eviction
 /// zapping them: each frozen layer reads out the same before and after the
 /// writes go on, and every page written is told written.
+/// Sets its flag when dropped, as a scope's closure ends or unwinds.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 #[test]
 #[ignore = "needs root and the host module loaded"]
 fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_written() {
@@ -1258,6 +1267,12 @@ fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_writ
     let mut frozen = Vec::new();
     let mut reported = std::collections::BTreeSet::new();
     std::thread::scope(|scope| {
+        // The writers stop however this ends: a failed check below unwinds
+        // through this guard before the scope waits for them, so the test
+        // fails instead of waiting for writers that never stop. A writer stuck
+        // inside a fault the module never answers cannot be stopped from
+        // here, and the test then waits for it.
+        let _stopping = StopOnDrop(&stop);
         for thread in 0..THREADS {
             let (address, stop) = (mapping.address(), &stop);
             scope.spawn(move || {
@@ -1288,7 +1303,7 @@ fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_writ
             while own_holds(&region) == 0 {
                 assert!(
                     Instant::now() < deadline,
-                    "the writers wrote nothing in {WRITTEN_WITHIN:?} before freeze {freezing}"
+                    "the writers wrote nothing in {WRITTEN_WITHIN:?} before freeze {freezing} (a writer stuck inside a fault would keep this test from ending)"
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1304,7 +1319,6 @@ fn freezes_beside_eviction_keep_frozen_layers_unchanged_and_tell_every_page_writ
             let first = read_out(&storage, &shared);
             frozen.push((shared, first, held));
         }
-        stop.store(true, Ordering::Relaxed);
     });
     // A freeze keeps what was written since the last one: every layer held
     // pages right before its freeze, and reads out at least those.
