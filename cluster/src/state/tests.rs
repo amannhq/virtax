@@ -280,14 +280,19 @@ fn the_cost_counts_reads_writes_and_walks() {
     assert_eq!(table.cost().read, 1, "a page of a scan reads what it gives");
 }
 
-/// An agreed state with something in every field prost writes around the
-/// accounts, before and after them.
+/// An agreed state with something in the fields prost writes around the
+/// accounts (it writes fields by number, not as the descriptor lists them:
+/// own_names, 25, is declared before stores, 12).
 fn agreed_with(accounts: Vec<proto::AcmeAccount>) -> proto::State {
     let mut agreed = proto::State {
         rules: 4,
         ..Default::default()
     };
     agreed.members.push(proto::Member::default());
+    agreed.challenges.push(proto::Http01::default());
+    agreed.volumes.push(proto::Volume::default());
+    agreed.own_names.push(proto::OwnName::default());
+    agreed.stores.push(proto::KeptStore::default());
     agreed.control_builds.insert("ctl-0".into(), "b".into());
     agreed.control_builds.insert("ctl-1".into(), "c".into());
     *Accounts::list(&mut agreed) = accounts;
