@@ -1,6 +1,7 @@
 pub(crate) mod entry;
 mod log;
 mod machine;
+mod made;
 #[cfg(feature = "telemetry")]
 pub mod metrics;
 #[cfg(not(feature = "telemetry"))]
