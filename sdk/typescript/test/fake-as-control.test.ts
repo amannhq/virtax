@@ -168,7 +168,7 @@ const requests: Record<string, { impl: string } | { fields: string[] }> = Object
 
 /** What the fake serves and does not yet check field by field as control does: each is named here, so that a request given.rs starts to check is never left unseen. */
 const notModelled = new Set([
-  "Machine.Create", "Machine.List", "Machine.Move", "Machine.Resize", "Machine.Plug", "Machine.Unplug", "Machine.Names", "Machine.Egress",
+  "Machine.Create", "Machine.List", "Machine.Move", "Machine.Resize", "Machine.Plug", "Machine.Unplug", "Machine.Egress",
   "Inside.Environment", "Inside.Services", "Fs.Rename", "Host.List", "Host.Certify", "Port.List", "Zone.Unset",
   "Certificate.Given", "Certificate.Issue", "Certificate.List", "Network.Create", "Point.List", "Disk.Create", "Disk.FromImage", "Disk.Grow",
   "Secret.CreateStore", "Secret.Set", "Secret.SetAll", "Secret.Remove", "Secret.Get", "Cluster.Join", "Cluster.Events",
