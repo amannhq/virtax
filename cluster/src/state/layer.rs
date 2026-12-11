@@ -281,7 +281,8 @@ impl State {
     /// stands in its copy, or where the row taken out stood
     /// ([`Holding::place`]). A release build lets through a write that also
     /// changes another key's row, or answers another place, and notes it
-    /// under `key` alone.
+    /// under `key` alone, and what is derived is then out of step with the
+    /// rows (it was fed by `key`'s row alone).
     pub(crate) fn write<K: Registered>(
         &mut self,
         key: K::Key,
@@ -291,6 +292,7 @@ impl State {
         let held = K::holding(&self.tables);
         let derived = self.fed::<K>(held.held(&key), row.as_ref());
         let mut holding = held.clone();
+        holding.mark_for_a_write();
         let (at, before) = write(&mut holding, row.clone())?;
         assert!(
             before.as_ref() == held.held(&key) && holding.held(&key) == row.as_ref(),
