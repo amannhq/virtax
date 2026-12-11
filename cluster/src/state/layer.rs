@@ -316,6 +316,11 @@ impl State {
         before
     }
 
+    /// What the writes touched since the last take, left in place.
+    pub fn touched(&self) -> &Touched {
+        &self.touched
+    }
+
     /// What the writes touched since the last take, or since the state was
     /// taken in whole.
     pub fn take_touched(&mut self) -> Touched {
