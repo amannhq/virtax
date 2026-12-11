@@ -542,3 +542,31 @@ fn settling_after_a_change_reads_the_images_it_touched_alone_however_many_there_
     );
     assert!(few.fits(8, 0), "{few:?}: no walk of the images");
 }
+
+#[test]
+fn from_the_fifth_rules_settling_mints_names_in_the_order_of_the_digests() {
+    let mut state = State::default();
+    for (of, layer) in [(2, "old-b"), (1, "old-a")] {
+        let Ok(_) = state.put::<Images>(proto::ImageLayer {
+            made: true,
+            ..image(&digest(of), layer)
+        });
+        waits_for(&mut state, layer, &digest(of));
+    }
+    crate::rules::fifth::raised(&mut state);
+    applied(
+        &mut state,
+        Change::LeaderElected(proto::LeaderElected {
+            node: String::from("ctl-0"),
+        }),
+        "settled at the fifth rules",
+    );
+    let layer = |of: u64| {
+        state
+            .table::<Images>()
+            .get(&digest(of))
+            .map(|image| image.layer.clone())
+    };
+    assert_eq!(layer(1), Some(format!("image-{}-n1", "1".repeat(24))));
+    assert_eq!(layer(2), Some(format!("image-{}-n2", "2".repeat(24))));
+}
