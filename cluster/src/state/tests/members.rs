@@ -14,7 +14,10 @@ use crate::proto;
 use crate::proto::change::Change;
 use crate::state::kinds::Unreadable;
 use crate::state::table::{Field, Index, Kind, Table};
-use crate::state::{MemberByMembership, Members, Rows, Touched, member_name};
+use crate::state::{
+    MemberByMembership, MemberTakingMachines, Members, Rows, Touched, is_worker, member_name,
+    takes_machines,
+};
 
 pub(super) fn worker(name: &str) -> proto::Member {
     proto::Member {
@@ -478,5 +481,71 @@ fn a_member_written_in_place_is_answered_as_the_write_left_it() {
         state.table::<Members>().get(&node("w1")),
         Some(&serving),
         "the answer is the row the state holds"
+    );
+}
+
+/// The workers that take machines as a walk of every member in blob order
+/// finds them, against the index placement reads.
+fn taking_by_walk(state: &State) -> Vec<String> {
+    state
+        .table::<Members>()
+        .in_order()
+        .filter(|member| is_worker(member) && takes_machines(member))
+        .filter_map(|member| member_name(member).map(String::from))
+        .collect()
+}
+
+fn taking_by_index(state: &State) -> Vec<String> {
+    state
+        .table::<Members>()
+        .by_in_order::<MemberTakingMachines>(true..=true)
+        .filter_map(|member| member_name(member).map(String::from))
+        .collect()
+}
+
+#[test]
+fn the_workers_that_take_machines_are_found_by_their_index_as_a_walk_of_every_member_found_them() {
+    let mut state = State::default();
+    for name in ["w3", "w1", "w2"] {
+        done(&applied(&mut state, join(name, proto::NodeKind::Worker)));
+    }
+    done(&applied(&mut state, join("i1", proto::NodeKind::Ingress)));
+    let agree = |state: &State, what: &str| {
+        assert_eq!(taking_by_index(state), taking_by_walk(state), "{what}");
+    };
+    agree(&state, "joined");
+    let _ = applied(
+        &mut state,
+        Change::Exclude(proto::ExcludeNode { node: node("w1") }),
+    );
+    agree(&state, "one excluded");
+    let _ = applied(
+        &mut state,
+        Change::Health(proto::FoundHealth {
+            node: node("w2"),
+            found: proto::Found::Dead as i32,
+        }),
+    );
+    agree(&state, "one found dead");
+    let _ = applied(
+        &mut state,
+        Change::Include(proto::IncludeNode { node: node("w1") }),
+    );
+    agree(&state, "included again");
+    let _ = applied(
+        &mut state,
+        Change::Drain(proto::DrainNode { node: node("w3") }),
+    );
+    agree(&state, "one drained");
+    let _ = applied(
+        &mut state,
+        Change::Leave(proto::LeaveNode { node: node("w2") }),
+    );
+    agree(&state, "one left");
+    done(&applied(&mut state, join("w2", proto::NodeKind::Worker)));
+    agree(&state, "rejoined, last");
+    assert!(
+        !taking_by_index(&state).contains(&String::from("i1")),
+        "an ingress node takes no machine"
     );
 }

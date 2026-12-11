@@ -4299,7 +4299,9 @@ fn settle_points(state: &mut State) {
         .map(|disk| disk.id.clone())
         .collect();
     for id in ready_disks {
-        update_disk(state, &id, |disk| disk.ready = true);
+        if disk_at(state, &id).is_ok_and(|disk| !disk.ready) {
+            update_disk(state, &id, |disk| disk.ready = true);
+        }
     }
 }
 
