@@ -227,6 +227,7 @@ fn ask(state: &mut State, op: Op) -> Outcome {
             machine,
             to: String::new(),
             held_still_at_most: None,
+            draining: String::new(),
         }),
         Op::Resize => Change::ResizeMachine(proto::ResizeMachine {
             machine,

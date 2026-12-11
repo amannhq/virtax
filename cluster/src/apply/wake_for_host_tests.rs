@@ -242,6 +242,7 @@ fn a_move_carries_the_longest_it_may_hold_the_machine_still() {
             machine: String::from("m1"),
             to: String::from("w2"),
             held_still_at_most: Some(250),
+            draining: String::new(),
         })),
     ))
     .decode()
