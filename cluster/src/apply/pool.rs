@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::proto;
+use crate::state::places::LayerKey as PlaceKey;
 use crate::state::{
     ByHidden, Carried, Images, LayerKey, Layers, Machines, Points, PointsOn, State, Table, Taken,
     Volumes,
@@ -179,6 +180,16 @@ impl<'a> Referenced<'a> {
         }
     }
 
+    /// [`Referenced::holds`] for a layer as the places' index names it.
+    fn holds_key(&self, layer: &PlaceKey) -> bool {
+        match layer {
+            PlaceKey::Disk(name) => self.disks.contains(name.as_str()) || self.images.names(name),
+            PlaceKey::Memory(name) => self.memory.contains(name.as_str()),
+            PlaceKey::State(point) => self.states.contains(point.as_str()),
+            PlaceKey::Unnamed => true,
+        }
+    }
+
     fn holds(&self, layer: &proto::StoredLayerName) -> bool {
         match layer.name.as_ref() {
             Some(Name::Disk(name)) => self.disks.contains(name.as_str()) || self.images.names(name),
@@ -205,7 +216,11 @@ mod collect_oracle_tests;
 #[cfg(test)]
 mod given_back_tests;
 #[cfg(test)]
+mod indexed_tests;
+#[cfg(test)]
 mod local_tests;
+#[cfg(test)]
+mod rules_tests;
 mod segments;
 
 pub use segments::{Counts, Segments};
@@ -228,7 +243,7 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
         let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
         state
             .segments()
-            .positioned()
+            .held_by_holder(by)
             .filter(|(_, segment)| {
                 if let Some(Use::Held(held)) = &segment.r#use
                     && held.by == by
@@ -298,25 +313,17 @@ fn collect_agreed(
     let (freed, held) = {
         let referenced = Referenced::of(Referrers::of(state, carried));
         let members = state.table::<crate::state::Members>();
-        let mut last: Option<(proto::StoredLayerName, bool)> = None;
-        let mut holds = |layer: &proto::StoredLayerName| match &last {
-            Some((seen, held)) if seen == layer => *held,
-            _ => {
-                let held = referenced.holds(layer);
-                last = Some((layer.clone(), held));
-                held
-            }
-        };
-        let freed: Vec<u64> = state
-            .segments()
-            .positioned()
+        let places = state.segments();
+        let freed: Vec<u64> = places
+            .layers()
+            .filter(|layer| !referenced.holds_key(layer))
+            .flat_map(|layer| places.on_key(layer))
             .filter(|(_, segment)| match &segment.r#use {
-                Some(Use::Sealed(sealed)) => {
-                    sealed.layer.as_ref().is_some_and(|layer| !holds(layer))
-                }
-                Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
-                    !holds(layer) && (members.get(&held.by).is_none() || named_first(layer))
-                }),
+                Some(Use::Sealed(_)) => true,
+                Some(Use::Held(held)) => held
+                    .layer
+                    .as_ref()
+                    .is_some_and(|layer| members.get(&held.by).is_none() || named_first(layer)),
                 Some(Use::Free(_)) | None => false,
             })
             .map(|(position, _)| position)
@@ -444,10 +451,9 @@ fn used(state: &State, held: &[bool]) -> Vec<bool> {
     if asked.is_empty() {
         return vec![false; layers.len()];
     }
-    for layer in state.segments().iter().filter_map(layer_of) {
-        if let Some(found) = asked.get_mut(layer) {
-            *found = true;
-        }
+    let places = state.segments();
+    for (layer, found) in &mut asked {
+        *found = places.has_layer(layer);
     }
     layers
         .in_order()

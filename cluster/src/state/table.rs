@@ -61,7 +61,7 @@ pub trait Kind: Field {
 /// One index a kind declares: the values a row is found under. Derived and
 /// never kept: see "How to add an index" in [`crate::state`], and declare one
 /// with [`index!`](crate::index).
-pub trait Index<K: Kind>: 'static {
+pub trait Index<K: Field>: 'static {
     const NAME: &'static str;
     /// Whether at most one row may hold a value; a clash is found with
     /// [`Table::clashes`] at the change that would make it.
@@ -77,7 +77,7 @@ pub trait Index<K: Kind>: 'static {
 
 /// The indexes a kind declares, kept with its rows in the same put and
 /// delete.
-pub trait Indexes<K: Kind>: Default + Clone + PartialEq + Debug + Send + Sync {
+pub trait Indexes<K: Field>: Default + Clone + PartialEq + Debug + Send + Sync {
     /// What a put that would make two rows hold one value of a unique index
     /// is refused with: `Infallible` for a kind without one, so that its
     /// puts cannot fail, and something the change's code has to answer for
@@ -128,7 +128,7 @@ pub type ClashOf<K> = <<K as Kind>::Indexes as Indexes<K>>::Clash;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NoIndexes;
 
-impl<K: Kind> Indexes<K> for NoIndexes {
+impl<K: Field> Indexes<K> for NoIndexes {
     type Clash = std::convert::Infallible;
 
     fn clash(&self, _: &K::Key, _: &K::Row) -> Result<(), Self::Clash> {
@@ -152,6 +152,8 @@ impl<K: Kind> Indexes<K> for NoIndexes {
 /// place for one value, as most rows have one or none.
 pub type Values<V> = smallvec::SmallVec<[V; 1]>;
 
+/// The earliest two rows that hold a value, each with its place in blob
+/// order and its key.
 type Earliest<'r, Q, R> = [Option<(u64, Q, &'r R)>; 2];
 
 /// A row that would hold a value of a unique index another row holds.
@@ -169,11 +171,11 @@ impl<Key> From<std::convert::Infallible> for Clash<Key> {
 }
 
 /// The rows of a kind by one index's values.
-pub struct Entries<K: Kind, I: Index<K>> {
+pub struct Entries<K: Field, I: Index<K>> {
     by: RedBlackTreeMapSync<I::Value, RedBlackTreeSetSync<K::Key>>,
 }
 
-impl<K: Kind, I: Index<K>> Entries<K, I> {
+impl<K: Field, I: Index<K>> Entries<K, I> {
     /// The values `row` is found under, worked out whole.
     pub fn values(row: Option<&K::Row>) -> Values<I::Value> {
         row.map(|row| I::values(row).into_iter().collect())
@@ -209,8 +211,14 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
         }
     }
 
-    fn keys(&self, values: impl RangeBounds<I::Value>) -> impl Iterator<Item = &K::Key> {
+    /// The keys holding the values in `values`, in value-then-key order.
+    pub(crate) fn keys(&self, values: impl RangeBounds<I::Value>) -> impl Iterator<Item = &K::Key> {
         self.by.range(values).flat_map(|(_, keys)| keys.iter())
+    }
+
+    /// Every value some row holds, in value order: a walk of the index.
+    pub(crate) fn held_values(&self) -> impl Iterator<Item = &I::Value> {
+        self.by.keys()
     }
 
     /// Every value and the keys under it, for the tests that hold the index
@@ -358,12 +366,15 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
     }
 
     /// The keys holding `value`.
-    pub fn holding(&self, value: &I::Value) -> impl Iterator<Item = &K::Key> {
+    pub fn holding<'a>(
+        &'a self,
+        value: &I::Value,
+    ) -> impl Iterator<Item = &'a K::Key> + use<'a, K, I> {
         self.by.get(value).into_iter().flat_map(|keys| keys.iter())
     }
 }
 
-impl<K: Kind, I: Index<K>> Default for Entries<K, I> {
+impl<K: Field, I: Index<K>> Default for Entries<K, I> {
     fn default() -> Self {
         Self {
             by: RedBlackTreeMapSync::new_sync(),
@@ -371,7 +382,7 @@ impl<K: Kind, I: Index<K>> Default for Entries<K, I> {
     }
 }
 
-impl<K: Kind, I: Index<K>> Clone for Entries<K, I> {
+impl<K: Field, I: Index<K>> Clone for Entries<K, I> {
     fn clone(&self) -> Self {
         Self {
             by: self.by.clone(),
@@ -379,13 +390,13 @@ impl<K: Kind, I: Index<K>> Clone for Entries<K, I> {
     }
 }
 
-impl<K: Kind, I: Index<K>> PartialEq for Entries<K, I> {
+impl<K: Field, I: Index<K>> PartialEq for Entries<K, I> {
     fn eq(&self, other: &Self) -> bool {
         self.by == other.by
     }
 }
 
-impl<K: Kind, I: Index<K>> Debug for Entries<K, I> {
+impl<K: Field, I: Index<K>> Debug for Entries<K, I> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map().entries(self.by.iter()).finish()
     }
@@ -393,12 +404,12 @@ impl<K: Kind, I: Index<K>> Debug for Entries<K, I> {
 
 /// A place in index `I`'s order of a kind's rows: the value and key of the
 /// last row a page gave, where the next page starts.
-pub struct Cursor<K: Kind, I: Index<K>> {
+pub struct Cursor<K: Field, I: Index<K>> {
     pub value: I::Value,
     pub key: K::Key,
 }
 
-impl<K: Kind, I: Index<K>> Clone for Cursor<K, I> {
+impl<K: Field, I: Index<K>> Clone for Cursor<K, I> {
     fn clone(&self) -> Self {
         Self {
             value: self.value.clone(),
@@ -407,13 +418,13 @@ impl<K: Kind, I: Index<K>> Clone for Cursor<K, I> {
     }
 }
 
-impl<K: Kind, I: Index<K>> PartialEq for Cursor<K, I> {
+impl<K: Field, I: Index<K>> PartialEq for Cursor<K, I> {
     fn eq(&self, other: &Self) -> bool {
         self.value == other.value && self.key == other.key
     }
 }
 
-impl<K: Kind, I: Index<K>> Debug for Cursor<K, I> {
+impl<K: Field, I: Index<K>> Debug for Cursor<K, I> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Cursor")
             .field(&self.value)
@@ -423,13 +434,13 @@ impl<K: Kind, I: Index<K>> Debug for Cursor<K, I> {
 }
 
 /// A row a page gave, with the value it stands under in the page's index.
-pub struct Paged<'a, K: Kind, I: Index<K>> {
+pub struct Paged<'a, K: Field, I: Index<K>> {
     pub value: &'a I::Value,
     pub key: &'a K::Key,
     pub row: &'a K::Row,
 }
 
-impl<K: Kind, I: Index<K>> Paged<'_, K, I> {
+impl<K: Field, I: Index<K>> Paged<'_, K, I> {
     /// Where the page after this row starts.
     pub fn cursor(&self) -> Cursor<K, I> {
         Cursor {
@@ -440,7 +451,7 @@ impl<K: Kind, I: Index<K>> Paged<'_, K, I> {
 }
 
 /// The indexes of a kind that hold the entries of index `I`.
-pub trait Has<K: Kind, I: Index<K>> {
+pub trait Has<K: Field, I: Index<K>> {
     fn entries(&self) -> &Entries<K, I>;
 }
 

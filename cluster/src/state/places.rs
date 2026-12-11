@@ -14,6 +14,7 @@ use super::kinds::Feeds;
 use super::listed::{Beside, Listed, Listing};
 use super::table::{Field, untallied};
 use crate::proto;
+use crate::proto::segment::Use;
 
 /// The pool's places, as the agreed state lists them, each known by its
 /// position.
@@ -29,7 +30,58 @@ impl Feeds for PoolPlaces {}
 
 impl Listing for PoolPlaces {
     type Beside = Firsts;
+    type Indexes = PlaceIndexes;
 }
+
+/// A layer a place is held or sealed for, ordered so that an index can find
+/// its places: the name of a disk, memory or state layer, or a layer named
+/// without a name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LayerKey {
+    Unnamed,
+    Disk(String),
+    Memory(String),
+    State(String),
+}
+
+impl LayerKey {
+    pub fn of(layer: &proto::StoredLayerName) -> Self {
+        use proto::stored_layer_name::Name;
+        match &layer.name {
+            None => Self::Unnamed,
+            Some(Name::Disk(name)) => Self::Disk(name.clone()),
+            Some(Name::Memory(name)) => Self::Memory(name.clone()),
+            Some(Name::State(point)) => Self::State(point.clone()),
+        }
+    }
+}
+
+/// The layer a place is held or sealed for; none for a free place, or one
+/// held or sealed for no layer.
+fn layer_of(place: &proto::Segment) -> Option<&proto::StoredLayerName> {
+    match place.r#use.as_ref()? {
+        Use::Held(held) => held.layer.as_ref(),
+        Use::Sealed(sealed) => sealed.layer.as_ref(),
+        Use::Free(_) => None,
+    }
+}
+
+crate::index!(
+    /// The places held or sealed for each layer.
+    pub ByLayer on PoolPlaces: LayerKey = |place| layer_of(place).map(LayerKey::of)
+);
+crate::index!(
+    /// The places each worker holds, by worker and the layer it holds them
+    /// for, if it names one.
+    pub ByHolder on PoolPlaces: (String, Option<LayerKey>) = |place| match &place.r#use {
+        Some(Use::Held(held)) => Some((held.by.clone(), held.layer.as_ref().map(LayerKey::of))),
+        _ => None,
+    }
+);
+crate::indexes!(
+    /// The pool's places' indexes: only places held or sealed are in them.
+    pub PlaceIndexes for PoolPlaces { ByLayer, ByHolder }
+);
 
 /// The pool's places as a node holds them.
 pub type Places = Listed<PoolPlaces>;
@@ -438,6 +490,7 @@ fn on_purpose() -> bool {
 /// failure where debug assertions are on.
 fn missed(on: &str, at: u64, position: u64, named: Option<&proto::Segment>) {
     MISSED.fetch_add(1, Ordering::Relaxed);
+    crate::raft::metrics::places_first_missed();
     #[cfg(test)]
     MISSED_HERE.set(MISSED_HERE.get() + 1);
     tracing::error!(

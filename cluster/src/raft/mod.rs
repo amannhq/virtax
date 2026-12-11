@@ -20,6 +20,8 @@ pub mod metrics {
 
     pub fn copy_differed() {}
 
+    pub fn places_first_missed() {}
+
     pub fn copy_brought_up() {}
 
     pub fn copy_copied() {}
