@@ -5839,7 +5839,7 @@ mod tests {
         ))
     }
 
-    fn disk<'a>(state: &'a proto::State, id: &str) -> &'a model::Disk {
+    fn disk<'a>(state: &'a State, id: &str) -> &'a model::Disk {
         &state.disks[disk_at(state, id).unwrap()]
     }
 

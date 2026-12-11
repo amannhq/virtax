@@ -1,10 +1,10 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+use prost::Message;
 
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
 }
-use prost::Message;
 
 fn change(change: Change) -> proto::Change {
     proto::Change {
@@ -174,7 +174,7 @@ fn stop(state: &mut State, machine: &str) {
     transition(state, machine, Phase::Stopped);
 }
 
-fn point<'a>(state: &'a proto::State, id: &str) -> &'a model::Point {
+fn point<'a>(state: &'a State, id: &str) -> &'a model::Point {
     state.points.iter().find(|point| point.id == id).unwrap()
 }
 

@@ -870,7 +870,7 @@ fn plug_d2() -> proto::Change {
     }))
 }
 
-fn volume_of<'a>(state: &'a proto::State, name: &str) -> &'a proto::Volume {
+fn volume_of<'a>(state: &'a State, name: &str) -> &'a proto::Volume {
     state
         .volumes
         .iter()

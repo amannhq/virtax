@@ -504,7 +504,7 @@ fn running() -> State {
     state
 }
 
-fn point<'a>(state: &'a proto::State, id: &str) -> &'a model::Point {
+fn point<'a>(state: &'a State, id: &str) -> &'a model::Point {
     state
         .points
         .iter()

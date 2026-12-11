@@ -26,7 +26,7 @@
 
 use prost::Message;
 use sha2::{Digest, Sha256};
-use virtax_cluster::apply::{Outcome, apply_to};
+use virtax_cluster::apply::{Outcome, apply_to as apply};
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
 use virtax_machine::proto as model;
 
@@ -687,7 +687,7 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
     let mut done = 0;
     let mut places: Vec<(String, u64)> = Vec::new();
     for change in changes {
-        let line = match apply_to(&mut state, change.clone()) {
+        let line = match apply(&mut state, change.clone()) {
             Outcome::Done(_) => {
                 done += 1;
                 String::from("done")
@@ -817,7 +817,7 @@ fn left(rules: u32, changes: &[Change]) -> virtax_cluster::state::State {
         ..Default::default()
     });
     for change in changes {
-        apply_to(&mut state, change.clone());
+        apply(&mut state, change.clone());
     }
     state
 }

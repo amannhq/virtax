@@ -1,6 +1,10 @@
 use super::*;
 use crate::state::members::edit_member;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn raise(to: u32) -> proto::Change {
     proto::Change {
         change: Some(Change::RaiseRules(proto::RaiseRules { to })),
@@ -17,7 +21,7 @@ fn the_rules_are_raised_from_the_change_on_and_never_lowered_or_raised_to_what_i
         .control_applies
         .insert(String::from("ctl-0"), proto::Applies { from: 1, to: 9 });
     assert_eq!(crate::rules_of(&state), 1);
-    let refused = |state: &mut proto::State, to: u32| {
+    let refused = |state: &mut State, to: u32| {
         let before = state.clone();
         let outcome = apply(state, raise(to));
         assert!(

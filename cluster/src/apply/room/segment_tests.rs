@@ -1,5 +1,6 @@
-use super::super::{Outcome, State, apply_to};
+use super::super::{Outcome, apply_to};
 use super::proto;
+use crate::state::State;
 use proto::change::Change;
 use proto::reported::Reported;
 

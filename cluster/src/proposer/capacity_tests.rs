@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::State;
 
 const GIB: u64 = 1 << 30;
 
@@ -246,7 +247,7 @@ fn a_worker_s_own_disk_is_recorded_when_first_said_and_when_it_moves_by_more_tha
             Some(25 * GIB)
         )
     );
-    let mut state = crate::state::State::default();
+    let mut state = State::default();
     let joined = crate::apply::apply_to(
         &mut state,
         crate::proto::Change {
@@ -280,8 +281,8 @@ fn a_worker_s_own_disk_is_recorded_when_first_said_and_when_it_moves_by_more_tha
     );
 }
 
-fn joined_worker() -> crate::state::State {
-    let mut state = crate::state::State::default();
+fn joined_worker() -> State {
+    let mut state = State::default();
     let joined = crate::apply::apply_to(
         &mut state,
         crate::proto::Change {
@@ -297,8 +298,8 @@ fn joined_worker() -> crate::state::State {
     state
 }
 
-fn record(state: &mut crate::state::State, usage: &crate::proto::Usage) -> bool {
-    let member = crate::state::members::member_at(state, 0).clone();
+fn record(state: &mut State, usage: &crate::proto::Usage) -> bool {
+    let member = crate::state::members::member_at(&state, 0).clone();
     let Some(capacity) = capacity_told(&member, None, &Default::default(), "w", usage) else {
         return false;
     };

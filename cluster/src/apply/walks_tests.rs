@@ -4,6 +4,10 @@
 
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 /// Settles drains as the build before did.
 fn settle_drains_before(state: &mut State) {
     let busy: HashSet<String> = state
@@ -24,7 +28,7 @@ fn settle_drains_before(state: &mut State) {
 
 /// Picks a free address of a network's range as the build before did.
 fn free_in_range_before(
-    state: &proto::State,
+    state: &State,
     range: &str,
     claimed: &HashSet<String>,
     kept: &[String],
@@ -54,7 +58,7 @@ fn free_in_range_before(
 
 /// Picks a free address of a block as the build before did.
 fn free_address_before(
-    state: &proto::State,
+    state: &State,
     block: &str,
     claimed: &HashSet<String>,
     kept: &[String],
@@ -150,7 +154,7 @@ fn member(name: &str, membership: proto::Membership) -> proto::Member {
 /// A random state: networks with ranges or none, machines on workers or none
 /// with nets in and out of those blocks, members serving, draining or drained.
 fn state(dice: &mut Dice) -> State {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     let mut members = Vec::new();
     for (n, range) in ["10.0.1.0/28", "10.0.2.0/29", "10.0.3.0/30"]
         .iter()
@@ -183,7 +187,7 @@ fn state(dice: &mut Dice) -> State {
         };
         members.push(member(&format!("w{n}"), membership));
     }
-    crate::state::members::with_members(state, members)
+    crate::state::members::with_members(state.into_rest(), members)
 }
 
 #[test]
@@ -259,7 +263,7 @@ fn a_free_address_is_the_one_picked_before_over_random_states() {
 }
 
 fn applied(state: &mut State, change: Change) -> Outcome {
-    apply_to(
+    apply(
         state,
         proto::Change {
             change: Some(change),

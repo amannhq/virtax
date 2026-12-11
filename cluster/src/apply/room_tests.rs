@@ -1,10 +1,10 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+use prost::Message;
 
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
 }
-use prost::Message;
 
 const GIB: u64 = 1 << 30;
 

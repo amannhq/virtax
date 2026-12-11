@@ -5,6 +5,10 @@
 use super::*;
 use crate::state::members::member_at;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn reported(reported: Reported) -> proto::Change {
     proto::Change {
         change: Some(Change::Reported(proto::Reported {
@@ -14,8 +18,8 @@ fn reported(reported: Reported) -> proto::Change {
     }
 }
 
-fn held_volume(rules: u32) -> proto::State {
-    proto::State {
+fn held_volume(rules: u32) -> State {
+    State::from(proto::State {
         rules,
         volumes: vec![proto::Volume {
             name: String::from("d1"),
@@ -28,7 +32,7 @@ fn held_volume(rules: u32) -> proto::State {
             ..Default::default()
         }],
         ..Default::default()
-    }
+    })
 }
 
 #[test]
@@ -52,8 +56,8 @@ fn a_layer_of_a_volume_a_worker_still_holds_is_recorded_empty_under_the_first_ru
     assert!(second == before, "a refused empty changes nothing");
 }
 
-fn host_pointing(rules: u32) -> proto::State {
-    proto::State {
+fn host_pointing(rules: u32) -> State {
+    State::from(proto::State {
         rules,
         hosts: vec![proto::Host {
             id: String::from("hst_1"),
@@ -65,7 +69,7 @@ fn host_pointing(rules: u32) -> proto::State {
             ..Default::default()
         }],
         ..Default::default()
-    }
+    })
 }
 
 #[test]
