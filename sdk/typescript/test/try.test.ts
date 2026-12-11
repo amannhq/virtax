@@ -83,6 +83,8 @@ test("try/examples runs every example, says how each ended, names what it makes 
   }
 }, 300_000);
 
+const cleaningUp = ["Machine.Stop", "Machine.Get", "Machine.Remove", "Point.Remove", "Disk.Remove", "Network.Remove", "Port.Release", "Gateway.Remove", "Host.Remove", "Zone.Remove", "Certificate.Remove", "Secret.RemoveStore", "Access.RevokeKey", "Cluster.Undrain"];
+
 test("an interrupted try/examples removes what it made before it ends", async () => {
   const own = await control({ dial: false });
   try {
@@ -95,6 +97,7 @@ test("an interrupted try/examples removes what it made before it ends", async ()
     const decoder = new TextDecoder();
     const reader = child.stdout.getReader();
     let interrupted = false;
+    let mark: number | undefined;
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -103,12 +106,81 @@ test("an interrupted try/examples removes what it made before it ends", async ()
         interrupted = true;
         child.kill("SIGINT");
       }
+      if (mark === undefined && output.includes("SIGINT: removing what was made")) mark = own.server.calls.length;
     }
     expect(await child.exited).toBe(130);
     expect(output).toContain("SIGINT: removing what was made");
     expect(output).not.toContain("left behind");
     expect(leftovers(own)).toEqual([]);
+    expect(own.server.calls.slice(mark).map((call) => call.method).filter((method) => !cleaningUp.includes(method))).toEqual([]);
   } finally {
     await own.close();
   }
 }, 300_000);
+
+async function interrupting(own: Control, env: Record<string, string>, when: (output: string) => boolean, again?: (output: string) => boolean): Promise<{ code: number; output: string }> {
+  const child = Bun.spawn(["bun", "try/examples"], {
+    cwd: `${import.meta.dir}/..`,
+    env: { ...process.env, VIRTAX_API: `127.0.0.1:${own.server.port}`, VIRTAX_API_KEY: "anything", VIRTAX_TRY_TIMEOUT: "60", ...env },
+    stdout: "pipe",
+  });
+  let output = "";
+  let signals = 0;
+  const watching = setInterval(() => {
+    if (signals === 0 && when(output)) {
+      signals = 1;
+      child.kill("SIGINT");
+    } else if (signals === 1 && again?.(output)) {
+      signals = 2;
+      child.kill("SIGINT");
+    }
+  }, 20);
+  const decoder = new TextDecoder();
+  for await (const chunk of child.stdout) output += decoder.decode(chunk);
+  const code = await child.exited;
+  clearInterval(watching);
+  return { code, output };
+}
+
+test("an interrupted try/examples undoes a drain it began, while the drain still waits", async () => {
+  let own: Control | undefined;
+  own = await control({
+    dial: false,
+    handlers: {
+      "Cluster.Drain": ({ request }: { request: { node: string } }) => {
+        const member = (own!.state["members"] as { node: { worker?: { name: string } }; membership: string }[]).find((one) => one.node.worker?.name === request.node)!;
+        member.membership = "MEMBERSHIP_DRAINING";
+        return member;
+      },
+    },
+  });
+  try {
+    const { code, output } = await interrupting(own, { VIRTAX_TRY_OPERATE: "worker-1" }, () => own!.server.calls.some((call) => call.method === "Cluster.Drain"));
+    expect(code).toBe(130);
+    expect(output).toContain("SIGINT: removing what was made");
+    expect(output).not.toContain("left behind");
+    expect((own.state["members"] as { node: { worker?: { name: string } }; membership: string }[]).find((one) => one.node.worker?.name === "worker-1")!.membership).toBe("MEMBERSHIP_SERVING");
+    expect(leftovers(own)).toEqual([]);
+  } finally {
+    await own.close();
+  }
+}, 300_000);
+
+test("a second interrupt ends try/examples at once and names a make still unanswered", async () => {
+  const own = await control({ dial: false, handlers: { "Network.Create": () => new Promise(() => {}) } });
+  try {
+    const started = Date.now();
+    const { code, output } = await interrupting(
+      own,
+      {},
+      () => own.server.calls.some((call) => call.method === "Network.Create"),
+      (output) => output.includes("SIGINT: removing what was made"),
+    );
+    expect(code).toBe(130);
+    expect(output).toContain("SIGINT again: ending now");
+    expect(output).toContain("left behind: Network.Create still unanswered");
+    expect(Date.now() - started).toBeLessThan(8_000);
+  } finally {
+    await own.close();
+  }
+}, 60_000);

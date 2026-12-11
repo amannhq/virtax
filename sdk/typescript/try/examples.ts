@@ -29,6 +29,11 @@ function watched<T extends object>(thing: T, path: string): T {
       const name = `${path}.${String(property)}`;
       if (typeof value === "function") {
         return (...args: unknown[]) => {
+          if (made.interrupted) {
+            const refused = made.refusal();
+            noted(refused, name);
+            throw refused;
+          }
           let result: unknown;
           try {
             result = value.apply(object, args);
@@ -116,7 +121,7 @@ const client = await reach(target).catch((error: unknown) => {
 });
 const sdk = watched(client, "client");
 const cleanUp = () => (keep ? Promise.resolve(say("keep  what the examples made (VIRTAX_TRY_KEEP=1)")) : made.cleanUp(client, say));
-onInterrupt(cleanUp, say);
+onInterrupt(cleanUp, made, say);
 process.on("unhandledRejection", (error) => {
   say(`error ${describeFailure(error)}: removing what was made`);
   void cleanUp().finally(() => process.exit(1));
@@ -187,7 +192,7 @@ const ranges = await attempt("ingress.ranges", () => ingress.ranges(sdk));
 let port: PublicPort | undefined;
 if (needs("ingress.ports", source, ranges)) {
   await attempt("ingress.ports", () => ingress.ports(sdk, source!, (ranges as { ports: PublicRange }).ports));
-  [port] = (await sdk.port.list({ machine: source!.id }).catch(() => [])) as PublicPort[];
+  [port] = (await (async () => sdk.port.list({ machine: source!.id }))().catch(() => [])) as PublicPort[];
 }
 if (needs("ingress.cutOver", port, forked)) await attempt("ingress.cutOver", () => ingress.cutOver(sdk, port!, forked!));
 if (needs("ingress.onlyTheOffice", port)) await attempt("ingress.onlyTheOffice", () => ingress.onlyTheOffice(sdk, port!));
