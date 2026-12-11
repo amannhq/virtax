@@ -172,7 +172,8 @@ export interface Process extends Duplex {
   readonly errors: AsyncIterable<Uint8Array>;
   resize(size: { columns: number; rows: number }): Promise<void>;
   signal(signal: "INT" | "TERM" | "KILL" | "HUP"): Promise<void>;
-  readonly exit: Promise<{ code: number } | { signal: string }>;
+  /** How the command ended, or `{ taken: true }` when another caller joined it (`join`): it runs on, for them. */
+  readonly exit: Promise<{ code: number } | { signal: string } | { taken: true }>;
 }
 
 export interface ExecOptions extends Cancel {
@@ -183,6 +184,10 @@ export interface ExecOptions extends Cancel {
   user?: string;
   terminal?: { columns: number; rows: number };
   timeout?: Seconds;
+  /** A name the command is joined again by (`join`) once the call that started it has broken; it means something only with `keep`. */
+  as?: string;
+  /** Leave the command running when whoever asked for it goes away. Unless said, a command whose caller is gone is asked to end, and ended three seconds later if it still runs. */
+  keep?: boolean;
 }
 
 /**
@@ -202,11 +207,20 @@ export type Arrival =
  */
 export type Waiting = { wait: true } & Cancel;
 
+/** How a move is going, as the worker the machine is leaving tells it. */
 export interface MoveProgress {
   readonly machine: MachineId;
   readonly from: NodeName;
   readonly to: NodeName;
-  readonly step: "preparing" | "done" | "failed";
+  readonly step: "preparing" | "copying-memory" | "switching-over" | "done" | "failed";
+  /** Which round of its memory has just been sent, from 0. */
+  readonly round?: number;
+  /** The memory still to send. It falls as rounds go by, and rises when the machine writes faster than it is copied. */
+  readonly remaining?: Bytes;
+  /** Milliseconds: how long the machine was held still for the switch, once that has happened. */
+  readonly heldStill?: number;
+  /** In plain words, why it failed: the same words the cluster's events give for a move that is called off. */
+  readonly why?: string;
 }
 
 type Inside = OciMachine | MachineId;
@@ -277,6 +291,7 @@ export interface Machines {
   move(machine: Ref<Machine>, options: { to?: NodeName; heldStillAtMost?: number } & Waiting): Promise<Arrival>;
   /** Brings back a machine the cluster moved to a worker which has not run it: it is on the worker it came from again, which lets it run on. The worker it moved to is asked first whether it runs it; when that worker is silent, only `silent` (the caller has made sure it does not run the machine) brings it back. Under the cluster's second rules. */
   back(machine: Ref<Machine>, options?: { silent?: boolean } & Cancel): Promise<Machine>;
+  /** How the move of a machine goes, as the worker it is leaving tells it: where it stands now, then again at each step and after each round of its memory, and at the end whether it is done or failed, after which nothing more comes. A machine that is not moving fails as `not-moving`. */
   moving(machine: Ref<Machine>, options?: Cancel): AsyncIterable<MoveProgress>;
 
   /**
@@ -326,6 +341,8 @@ export interface Machines {
     options?: ExecOptions & { input?: Uint8Array | string },
   ): Promise<{ code: number; output: Uint8Array; errors: Uint8Array }>;
   spawn(machine: Inside, command: readonly string[], options?: ExecOptions): Promise<Process>;
+  /** Joins again a kept command by the name it was given (`as`): what is written to it from now on is its input, and what it writes comes here. The caller that had it is told `{ taken: true }`. */
+  join(machine: Inside, as: string, options?: Cancel): Promise<Process>;
   connect(machine: Inside, options?: { shell?: string; user?: string; terminal?: { columns: number; rows: number } } & Cancel): Promise<Process>;
   tunnel(machine: Inside, port: number, options?: Cancel): Promise<Duplex>;
 

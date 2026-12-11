@@ -408,6 +408,7 @@ async fn at_a_start_what_was_kept_or_left_over_for_machines_gone_is_given_up() {
             under: made.under,
             own: made.own,
         },
+        durable::Keeping::Synced,
     );
     alone.forget_machine(&kept_for);
     let alone = alone.started_again();
@@ -624,7 +625,10 @@ async fn a_left_over_region_found_gone_gives_up_what_it_lay_on() {
     let id = MachineId::from("mch_p");
     let under = alone.brought("mch_p.18ed0001");
     let region = alone.made_over(&under, "mch_p.18ed0002");
-    alone.worker.shared.leave_over(&id, &region);
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
     alone.memory.remove(&region.name).unwrap();
     alone.worker.shared.sweep_left_over();
     assert_eq!(alone.left_in_module(), (0, BTreeSet::new()));
@@ -639,16 +643,24 @@ async fn regions_being_removed_stay_in_the_file_meanwhile() {
     let (id, other) = (MachineId::from("mch_q"), MachineId::from("mch_r"));
     let under = alone.brought("mch_q.18ed0001");
     let region = alone.made_over(&under, "mch_q.18ed0002");
-    alone.worker.shared.leave_over(&id, &region);
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
     alone.memory.0.lock().unwrap().gives_up_takes = Some(Duration::from_millis(400));
     let shared = Arc::clone(&alone.worker.shared);
     let (removing, machine) = (
-        std::thread::spawn(move || shared.remove_left_over(&MachineId::from("mch_q"))),
+        std::thread::spawn(move || {
+            shared.remove_left_over(&MachineId::from("mch_q"), durable::Keeping::Synced)
+        }),
         id.clone(),
     );
     std::thread::sleep(Duration::from_millis(100));
     let other_region = alone.made_over(&under, "mch_r.18ed0001");
-    alone.worker.shared.leave_over(&other, &other_region);
+    alone
+        .worker
+        .shared
+        .leave_over(&other, &other_region, durable::Keeping::Synced);
     let file = crate::work::left_over::load(&crate::work::left_over::path(
         &alone.directory.path().join("held.json"),
     ));
@@ -765,7 +777,10 @@ async fn a_left_over_region_s_entry_holds_its_layers_until_it_is_swept() {
     let id = MachineId::from("mch_v");
     let under = alone.brought("mch_v.18ed0001");
     let region = alone.made_over(&under, "mch_v.18ed0002");
-    alone.worker.shared.leave_over(&id, &region);
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
     alone.memory.remove(&region.name).unwrap();
     assert!(matches!(
         alone
@@ -786,7 +801,10 @@ async fn refused_forgets_after_a_removal_or_of_brought_layers_stay_named() {
     let id = MachineId::from("mch_w");
     let under = alone.brought("mch_w.18ed0001");
     let region = alone.made_over(&under, "mch_w.18ed0002");
-    alone.worker.shared.leave_over(&id, &region);
+    alone
+        .worker
+        .shared
+        .leave_over(&id, &region, durable::Keeping::Synced);
     alone
         .memory
         .0
@@ -836,8 +854,15 @@ async fn nothing_waits_for_a_slow_forget() {
         timer.elapsed()
     });
     let began = Instant::now();
-    alone.worker.shared.remove_left_over(&other).unwrap();
-    alone.worker.shared.leave_over(&other, &region);
+    alone
+        .worker
+        .shared
+        .remove_left_over(&other, durable::Keeping::Synced)
+        .unwrap();
+    alone
+        .worker
+        .shared
+        .leave_over(&other, &region, durable::Keeping::Synced);
     alone
         .worker
         .shared

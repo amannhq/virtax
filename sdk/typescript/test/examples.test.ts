@@ -17,6 +17,7 @@ import { bake, fromTemplate, makeTemplate } from "../examples/template.js";
 let cluster: Control;
 let client: Client;
 let network: Network;
+const fixtures = `${import.meta.dir}/../../../control/bin/tests/fixtures`;
 
 beforeEach(async () => {
   cluster = await control();
@@ -148,7 +149,7 @@ test("ingress: ranges, the four ways to a public port, cutting over, a custom do
   await quietly(() => customDomain(client, machine));
   expect(await client.host.list({ machine: machine.id })).toHaveLength(2);
   await quietly(() => website(client, machine, "www.example.org", { issuer: "letsencrypt-http" }));
-  const made = await quietly(() => certificates(client));
+  const made = await quietly(() => certificates(client, { certificate: `${fixtures}/certificate.pem`, key: `${fixtures}/key.pem` }));
   expect(made.map((certificate) => certificate.state)).toEqual(["issued", "issued", "issued"]);
 });
 

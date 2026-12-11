@@ -1,4 +1,4 @@
-import { GiB, type Client, type Machine, type Network, type NodeName, type Ref } from "@virtax/sdk";
+import { GiB, VirtaxError, type Client, type Machine, type Network, type NodeName, type Ref } from "@virtax/sdk";
 
 export async function operate(
   client: Client,
@@ -27,7 +27,12 @@ export async function operate(
   await client.disk.remove(scratch);
 
   await client.machine.move(machine);
-  for await (const progress of client.machine.moving(machine)) console.log(progress.step, progress.from, "to", progress.to);
+  try {
+    for await (const progress of client.machine.moving(machine)) console.log(progress.step, progress.from, "to", progress.to, progress.remaining ?? "");
+  } catch (error) {
+    if (!(error instanceof VirtaxError && error.failure.code === "not-moving")) throw error;
+    console.log("already arrived: the move ended before it could be followed");
+  }
   console.log("now on", (await client.machine.get(machine.id)).on);
 
   await client.node.drain(worker, { wait: true });

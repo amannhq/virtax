@@ -403,6 +403,11 @@ struct Module {
     /// takes, as freeing a large layer's pages does; slept outside the
     /// module's own lock.
     gives_up_takes: Option<Duration>,
+    /// Removing a region, forgetting a layer or merging layers waits, at
+    /// most ten seconds, for this gate to open, and says whether it found it
+    /// open.
+    gives_up_gated: Option<Gate>,
+    gives_up_found_open: Option<bool>,
     /// How long `held` takes after it has read its answer, as listing a big
     /// layer's runs does.
     held_takes: Option<Duration>,
@@ -473,7 +478,18 @@ impl crate::memory::PagesOut for WritesWhileRead {
 impl FakeMemory {
     /// Takes as long as giving up is set to take, with no lock held.
     fn giving_up(&self) {
-        let takes = self.0.lock().unwrap().gives_up_takes;
+        let (takes, gate) = {
+            let module = self.0.lock().unwrap();
+            (module.gives_up_takes, module.gives_up_gated.clone())
+        };
+        if let Some(gate) = gate {
+            let (open, opened) = &*gate;
+            let found_open = *opened
+                .wait_timeout_while(open.lock().unwrap(), Duration::from_secs(10), |open| !*open)
+                .unwrap()
+                .0;
+            self.0.lock().unwrap().gives_up_found_open = Some(found_open);
+        }
         if let Some(takes) = takes {
             std::thread::sleep(takes);
         }
@@ -2828,6 +2844,64 @@ fn maker_worker(
         nets: nets(),
     })
     .unwrap()
+}
+
+#[tokio::test]
+async fn a_worker_does_not_start_on_an_empty_held_json_and_says_which_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let held = directory.path().join("held.json");
+    std::fs::write(&held, b"").unwrap();
+    let cluster = recorded(directory.path());
+    let refused = Worker::new(Parts {
+        cluster: cluster.clone(),
+        link: Link::open(directory.path().join("nobody.sock"), cluster),
+        memory: Arc::new(FakeMemory::default()),
+        processes: Arc::new(FakeProcesses::default()),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: held.clone(),
+            taps: "vx".into(),
+        },
+        spare: 0,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .err()
+    .expect("a worker started on an empty held.json");
+    assert!(
+        format!("{refused:#}").contains(&format!(
+            "{} does not read as what this worker holds",
+            held.display()
+        )),
+        "{refused:#}"
+    );
+}
+
+/// What may be written in a held-still window besides held.json and the
+/// record of the regions left over, unsynced: arriving.json, synced there by
+/// ruling, and the stand-in cluster's record, which the switch's agreement
+/// writes.
+pub(super) fn allowed_in_a_window(held: &std::path::Path) -> Vec<std::path::PathBuf> {
+    vec![
+        super::arriving_path(held),
+        held.with_file_name("record.json"),
+    ]
+}
+
+/// Whether `file` was put in place, or removed, in one of `windows`.
+pub(super) fn wrote_in_a_window(
+    windows: &[Vec<durable::recording::Step>],
+    file: &std::path::Path,
+) -> bool {
+    windows.iter().flatten().any(|step| match step {
+        durable::recording::Step::Rename(_, to) => to == file,
+        durable::recording::Step::Remove(path) => path == file,
+        _ => false,
+    })
 }
 
 async fn until_state(cluster: &Recorded, done: impl Fn(&State) -> bool) {
@@ -5245,6 +5319,128 @@ async fn a_machine_wanted_paused_is_started_paused_and_never_runs() {
     let _ = serving.await;
 }
 
+/// A machine started here, not moving here, is held still by nothing:
+/// no window opens for it, and nothing is synced as a window ends.
+#[tokio::test]
+async fn a_plain_start_opens_no_held_still_window_and_syncs_nothing_as_one_ends() {
+    let directory = tempfile::tempdir().unwrap();
+    let local = Arc::new(
+        Local::open(
+            "worker-0".into(),
+            directory.path().join("record.json"),
+            || State::new(64 * MIB, Vec::new()),
+        )
+        .unwrap(),
+    );
+    let stop = CancellationToken::new();
+    let link_at = directory.path().join("link.sock");
+    let serving = {
+        let (at, stop, storage) = (
+            link_at.clone(),
+            stop.clone(),
+            FakeStorage {
+                cluster: local.clone(),
+                kept: Arc::default(),
+                here: Arc::default(),
+                lives: Arc::default(),
+            },
+        );
+        tokio::spawn(async move {
+            virtax_program::serve_unix(
+                tonic::transport::Server::builder().add_service(StorageLinkServer::new(storage)),
+                &at,
+                stop,
+            )
+            .await
+        })
+    };
+    let processes = Arc::new(FakeProcesses::default());
+    want(
+        &local,
+        Want::Volume {
+            volume: "m.root".into(),
+            size: 64 * MIB,
+            over: Vec::new(),
+        },
+    )
+    .await;
+    want(
+        &local,
+        Want::Create {
+            machine: "m".into(),
+            shape: Shape {
+                cpus: 1,
+                memory: 64 * MIB,
+                boot: "root".into(),
+                nets: eth0("10.64.0.3"),
+            },
+            boot: Boot::Kernel {
+                kernel: "/kernel".into(),
+                command_line: String::new(),
+                assets: None,
+            },
+            disks: vec![Disk {
+                name: "root".into(),
+                volume: "m.root".into(),
+            }],
+        },
+    )
+    .await;
+    local
+        .change(|state| {
+            if let Some(m) = state.machines.get_mut(&MachineId::from("m")) {
+                m.begin = Some(begin_of("m", &[]));
+                m.wanted = Phase::Running;
+            }
+        })
+        .unwrap();
+    let worker = Worker::new(Parts {
+        cluster: local.clone(),
+        link: Link::open(link_at, local.clone()),
+        memory: Arc::new(FakeMemory::default()),
+        processes: processes.clone(),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: directory.path().join("held.json"),
+            taps: "vx".into(),
+        },
+        spare: 1,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .unwrap();
+    let steps = Arc::new(durable::recording::Recording::default());
+    let worker = worker.with_steps(steps.clone());
+    let working = tokio::spawn(worker.work(stop.clone()));
+
+    want(&local, phase_of("m", Phase::Running)).await;
+    let held = directory.path().join("held.json");
+    let left = super::left_over::path(&held);
+    let steps = steps.steps();
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step, durable::recording::Step::Rename(_, to) if *to == held)),
+        "held.json is written: {steps:?}"
+    );
+    assert!(
+        !steps.iter().any(
+            |step| matches!(step, durable::recording::Step::HeldStill(_))
+                || *step == durable::recording::Step::Sync(held.clone())
+                || *step == durable::recording::Step::Sync(left.clone())
+        ),
+        "no window opens, and nothing is synced as one would end: {steps:?}"
+    );
+
+    stop.cancel();
+    working.await.unwrap().unwrap();
+    let _ = serving.await;
+}
+
 #[tokio::test]
 async fn a_machine_that_writes_much_is_moved_in_rounds_until_one_leaves_little() {
     let directory = tempfile::tempdir().unwrap();
@@ -5819,11 +6015,16 @@ async fn a_start_waiting_for_its_disk_holds_up_no_other_machine_and_what_is_want
     })
     .await
     .expect("m's start is left as soon as it is wanted stopped, and its disk is let go");
-    assert_eq!(
-        bench.local.state().machines[&MachineId::from("m")].on,
-        None,
-        "m is on no worker"
-    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.local.state().machines[&MachineId::from("m")]
+            .on
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("m is on no worker once its storage server says its disk is let go");
     bench.here.lock().unwrap().warming_slowly.clear();
     assert_eq!(bench.phase("n"), Phase::Running);
     bench.end().await;

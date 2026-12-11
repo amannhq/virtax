@@ -14,7 +14,7 @@ use crate::proto::reported::Reported;
 use crate::state::table::{Has, Index};
 use crate::state::{
     Derived, Held, ImageByLayer, Images, Kind, LayerRef, MakingByDigest, Makings, ReportedUpTo,
-    Rows, State, Table, Touched,
+    Rows, State, Table, Touched, UnmadeImage,
 };
 
 fn scanned<K: Kind, I: Index<K>>(table: &Table<K>) -> Vec<(I::Value, Vec<K::Key>)> {
@@ -31,7 +31,7 @@ fn scanned<K: Kind, I: Index<K>>(table: &Table<K>) -> Vec<(I::Value, Vec<K::Key>
     by.into_iter().collect()
 }
 
-fn agrees<K: Kind, I: Index<K>>(table: &Table<K>, what: &str)
+pub(super) fn agrees<K: Kind, I: Index<K>>(table: &Table<K>, what: &str)
 where
     K::Indexes: Has<K, I>,
 {
@@ -51,7 +51,7 @@ fn placed<K: Held>(state: &State) -> BTreeMap<u64, K::Row> {
         .collect()
 }
 
-fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
+pub(super) fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
     assert_eq!(
         touched.kinds().any(|kind| kind == K::FIELD),
         placed::<K>(before) != placed::<K>(after),
@@ -92,6 +92,7 @@ fn applied(state: &mut State, change: Change, what: &str) -> Outcome {
         },
     );
     agrees::<Images, ImageByLayer>(state.table::<Images>(), what);
+    agrees::<Images, UnmadeImage>(state.table::<Images>(), what);
     agrees::<Makings, MakingByDigest>(state.table::<Makings>(), what);
     follows::<Images>(&before, state, &noted.touched, what);
     follows::<Makings>(&before, state, &noted.touched, what);
@@ -259,14 +260,12 @@ fn the_next_maker_is_the_first_making_of_the_digest_in_blob_order_not_in_key_ord
 
 #[test]
 fn the_image_of_a_layer_two_images_share_is_the_first_listed_not_the_lowest_digest() {
-    let mut state = State::from(proto::State {
-        volumes: vec![proto::Volume {
-            name: String::from("d1"),
-            chain: vec![proto::ChainLayer {
-                layer: String::from("shared"),
-                is: proto::chain_layer::Is::Frozen as i32,
-            }],
-            ..Default::default()
+    let mut state = State::default();
+    let Ok(_) = state.put::<crate::state::Volumes>(proto::Volume {
+        name: String::from("d1"),
+        chain: vec![proto::ChainLayer {
+            layer: String::from("shared"),
+            is: proto::chain_layer::Is::Frozen as i32,
         }],
         ..Default::default()
     });
@@ -341,12 +340,10 @@ fn settling_mints_names_in_blob_order_not_in_key_order() {
 
 #[test]
 fn a_refused_report_still_advances_its_worker_s_stamp() {
-    let mut state = State::from(proto::State {
-        machines: vec![proto::Placed {
-            id: String::from("m1"),
-            on: Some(String::from("w1")),
-            ..Default::default()
-        }],
+    let mut state = State::default();
+    let Ok(_) = state.put::<crate::state::Machines>(proto::Placed {
+        id: String::from("m1"),
+        on: Some(String::from("w1")),
         ..Default::default()
     });
     let outcome = applied(
@@ -468,4 +465,26 @@ fn a_new_making_or_image_goes_last_and_every_later_write_leaves_it_where_it_stan
         [(String::from("dz"), digest(1))],
         "da and the disk waiting on its image are made"
     );
+}
+
+#[test]
+fn looking_for_images_nothing_makes_reads_the_images_not_made_alone_however_many_are_made() {
+    let cost = |made: u64| {
+        let mut state = State::default();
+        for at in 0..made {
+            let Ok(_) = state.put::<Images>(proto::ImageLayer {
+                made: true,
+                ..image(&format!("sha256:{at:064x}"), &format!("l{at}"))
+            });
+        }
+        let Ok(_) = state.put::<Images>(image(&digest(15), "unmade"));
+        waits_for(&mut state, "d1", &digest(15));
+        crate::state::cost_of(|| crate::apply::images::forget_unmade(&mut state))
+    };
+    let (few, many) = (cost(1_000), cost(100_000));
+    assert_eq!(
+        few, many,
+        "the same reads with a hundred times the images made"
+    );
+    assert!(few.fits(4, 0), "{few:?}: no walk of the images");
 }

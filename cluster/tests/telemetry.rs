@@ -129,6 +129,21 @@ fn network(id: &str) -> Change {
     }
 }
 
+fn disk(id: &str) -> Change {
+    Change {
+        change: Some(change::Change::CreateDisk(
+            virtax_cluster::proto::CreateDisk {
+                id: id.to_owned(),
+                made: None,
+                size: 1 << 30,
+                described: None,
+                live: format!("{id}-live"),
+                base: format!("{id}-base"),
+            },
+        )),
+    }
+}
+
 async fn propose(
     cluster: &Cluster,
     change: Change,
@@ -250,7 +265,31 @@ async fn raft_metrics_follow_the_log_and_only_the_leader_says_how_far_behind_oth
         "the leader says how far behind its learner is, and nobody else says anything"
     );
 
+    for id in ["dsk_b", "dsk_a"] {
+        propose(&leader.cluster, disk(id), None).await;
+    }
     let points = collect();
+    let mut disks: Vec<(String, u64)> = points
+        .iter()
+        .filter(|(name, _, _)| name == "virtax.cluster.disks")
+        .flat_map(|(_, attrs, value)| {
+            attrs
+                .iter()
+                .filter(|(key, _)| key == "virtax.disk.state")
+                .map(move |(_, state)| (state.clone(), *value))
+        })
+        .collect();
+    disks.sort();
+    assert_eq!(
+        disks,
+        [
+            ("failed".to_owned(), 0),
+            ("frozen".to_owned(), 0),
+            ("making".to_owned(), 2),
+            ("ready".to_owned(), 0),
+        ],
+        "the leader counts the disks the cluster holds, by state"
+    );
     assert!(
         points.iter().any(|(name, attrs, value)| {
             name == "virtax.cluster.member.status"

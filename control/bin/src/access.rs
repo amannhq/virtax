@@ -17,6 +17,8 @@ use virtax_control_api::access::{
     RevokeKeyRequest, Session, SignOutAnswer, SignOutRequest, UpdateKeyRequest, me_answer,
 };
 
+use virtax_cluster::state::{PairingByCode, Pairings, Sessions};
+
 use crate::api::{Api, Kind, new_id, now, random_hex};
 use crate::failure;
 use crate::gate::{self, Caller, With};
@@ -150,12 +152,9 @@ fn person_caller(caller: &Caller) -> Result<&str, Status> {
 
 fn person_of(api: &Api, id: &str) -> Person {
     api.state()
-        .sessions
-        .iter()
-        .rev()
-        .filter_map(|session| session.person.as_ref())
-        .find(|person| person.id == id)
-        .cloned()
+        .table::<Sessions>()
+        .newest_of(id)
+        .and_then(|session| session.person.clone())
         .unwrap_or_else(|| Person {
             id: id.to_owned(),
             email: String::new(),
@@ -184,11 +183,10 @@ impl Api {
 
     fn key(&self, person: &str, id: &str) -> Result<ApiKey, Status> {
         self.state()
-            .keys
-            .iter()
-            .cloned()
-            .filter_map(|kept| kept.key)
-            .find(|key| key.id == id && key.of == person)
+            .table::<virtax_cluster::state::Keys>()
+            .get(&id.to_owned())
+            .and_then(|kept| kept.key.clone())
+            .filter(|key| key.of == person)
             .ok_or_else(|| no_such_key(id))
     }
 }
@@ -307,8 +305,8 @@ impl Service for Api {
         let now = prost_types::Timestamp::from(SystemTime::now());
         let pairing = self
             .state()
-            .pairings
-            .iter()
+            .table::<Pairings>()
+            .on::<PairingByCode>(&code)
             .find(|pairing| {
                 pairing.code == code
                     && pairing.approved.is_none()
@@ -366,12 +364,10 @@ impl Service for Api {
                 async move {
                     tokio::time::timeout_at(
                         deadline,
-                        repository.until(move |state| {
-                            match state.pairings.iter().find(|pairing| pairing.id == id) {
-                                None => Some(false),
-                                Some(pairing) if pairing.approved.is_some() => Some(true),
-                                Some(_) => None,
-                            }
+                        repository.until(move |state| match state.table::<Pairings>().get(&id) {
+                            None => Some(false),
+                            Some(pairing) if pairing.approved.is_some() => Some(true),
+                            Some(_) => None,
                         }),
                     )
                     .await
@@ -387,11 +383,7 @@ impl Service for Api {
                     tokio::time::timeout_at(
                         patience,
                         repository.until(move |state| {
-                            state
-                                .pairings
-                                .iter()
-                                .any(|pairing| pairing.id == id)
-                                .then_some(())
+                            state.table::<Pairings>().get(&id).is_some().then_some(())
                         }),
                     )
                     .await
@@ -485,11 +477,9 @@ impl Service for Api {
         let matching = request.into_inner().matching;
         let keys = self
             .state()
-            .keys
-            .iter()
-            .cloned()
-            .filter_map(|kept| kept.key)
-            .filter(|key| key.of == caller.person)
+            .table::<virtax_cluster::state::Keys>()
+            .of_person(&caller.person)
+            .filter_map(|kept| kept.key.clone())
             .filter(|key| matches(key, matching.as_ref()))
             .collect();
         Ok(Response::new(ListKeysAnswer { keys }))
