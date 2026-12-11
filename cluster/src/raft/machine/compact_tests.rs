@@ -61,6 +61,7 @@ fn reference(entries: &[EntryOf<Types>]) -> State {
         applied: None,
         membership: StoredMembershipOf::<Types>::default(),
         state: State::default(),
+        touched: Default::default(),
     };
     for one in entries {
         applied_one(&mut kept, &crate::told::Told::default(), one.clone()).expect("applied");

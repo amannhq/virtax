@@ -9,7 +9,8 @@ use prost::Message;
 use tokio_stream::StreamExt;
 use tonic::Code;
 use virtax::{
-    Ended, Error, Exec, Invalid, LineStream, Missing, Signal, Terminal, TunnelTo, Typed, Written,
+    Conflict, Ended, Error, Exec, Invalid, LineStream, Missing, Signal, Terminal, TunnelTo, Typed,
+    Written,
 };
 use virtax_client::api::inside as api;
 
@@ -347,6 +348,112 @@ async fn the_machines_own_refusals_come_typed() {
         .unwrap();
     assert!(
         matches!(&error, Error::Invalid(Invalid::NoSuchUser { user }) if user == "bob"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_kept_command_is_joined_by_its_name_and_the_caller_that_had_it_is_told_it_was_taken() {
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    fake.stream(
+        "Inside.Exec",
+        &[api::Written {
+            written: Some(api::written::Written::Taken(api::Taken {})),
+        }],
+    );
+    let had: Vec<Written> = machine
+        .exec(
+            Exec::new(["sh"]).name("shell").keep(),
+            tokio_stream::empty(),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(had, [Written::Taken]);
+
+    fake.stream(
+        "Inside.Join",
+        &[api::Written {
+            written: Some(api::written::Written::Output(b"$ ".to_vec())),
+        }],
+    );
+    let joined: Vec<Written> = machine
+        .join(
+            "shell",
+            tokio_stream::iter([Typed::Chunk(b"ls\n".to_vec())]),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(joined, [Written::Output(b"$ ".to_vec())]);
+    use api::join_request::Request;
+    let asked: Vec<Option<Request>> = fake
+        .asked::<api::JoinRequest>("Inside.Join")
+        .into_iter()
+        .map(|message| message.request)
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            Some(Request::Start(api::JoinStart {
+                machine: "mch_1".into(),
+                exec: "shell".into(),
+            })),
+            Some(Request::Typed(api::Typed {
+                typed: Some(api::typed::Typed::Bytes(b"ls\n".to_vec())),
+            })),
+        ]
+    );
+
+    fake.fail(
+        "Inside.Join",
+        failure(
+            Code::NotFound,
+            "no command of that name is kept in the machine",
+            "virtax.init.NoSuchExec",
+            api::NoSuchExec {
+                exec: "gone".into(),
+            }
+            .encode_to_vec(),
+        ),
+    );
+    let error = machine
+        .join("gone", tokio_stream::empty())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, Error::Missing(Missing::NoSuchExec { exec }) if exec == "gone"),
+        "{error:?}"
+    );
+
+    fake.fail(
+        "Inside.Exec",
+        failure(
+            Code::FailedPrecondition,
+            "a command of that name runs in the machine already",
+            "virtax.init.ExecNameTaken",
+            api::ExecNameTaken {
+                exec: "shell".into(),
+            }
+            .encode_to_vec(),
+        ),
+    );
+    let error = machine
+        .exec(
+            Exec::new(["sh"]).name("shell").keep(),
+            tokio_stream::empty(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, Error::Conflict(Conflict::ExecNameTaken { exec }) if exec == "shell"),
         "{error:?}"
     );
 }
