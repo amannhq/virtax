@@ -843,3 +843,64 @@ fn the_prune_by_key_leaves_the_bytes_and_touched_a_prune_in_blob_order_leaves() 
         in_order.kinds().collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn a_pairing_refused_for_its_code_leaves_the_pairings_the_sessions_and_touched_as_they_were() {
+    use crate::state::{PairingByCode, Pairings};
+    let mut state = State::default();
+    let pair = |id: &str, code: &str| {
+        Change::Pair(proto::Pair {
+            pairing: Some(proto::WaitingPairing {
+                id: id.into(),
+                code: code.into(),
+                what: None,
+                since: at(1),
+                until: at(100),
+                approved: None,
+            }),
+            made: at(1),
+        })
+    };
+    for (hash, who) in [(1, "ada"), (2, "bob")] {
+        applied(&mut state, start(hash, who, 100), |_, _, _| {});
+    }
+    for (id, code) in [("p1", "AB"), ("p2", "CD")] {
+        assert_eq!(
+            refusal(&applied(&mut state, pair(id, code), |_, _, _| {})),
+            None
+        );
+    }
+    let _ = state.take_touched();
+    let before = state.clone();
+    let noted = crate::apply::apply_noting(
+        &mut state,
+        proto::Change {
+            change: Some(pair("p3", "CD")),
+        },
+    );
+    assert_eq!(
+        refusal(&noted.outcome),
+        refusal(&Outcome::Refused(crate::apply::malformed_for_tests(
+            "a pairing id and code that no waiting pairing has"
+        ))),
+        "the refusal, word for word"
+    );
+    assert!(
+        noted.touched.is_empty(),
+        "nothing touched: {:?}",
+        noted.touched
+    );
+    assert_eq!(state.table::<Pairings>(), before.table::<Pairings>());
+    assert_eq!(state.table::<Sessions>(), before.table::<Sessions>());
+    agrees::<Pairings, PairingByCode>(state.table::<Pairings>(), "pairings");
+    assert_eq!(
+        state
+            .table::<Pairings>()
+            .on::<PairingByCode>(&"CD".into())
+            .map(|pairing| pairing.id.clone())
+            .collect::<Vec<_>>(),
+        ["p2"],
+        "the code is still the first pairing's"
+    );
+    assert_eq!(state.encode(), before.encode(), "the same bytes");
+}
