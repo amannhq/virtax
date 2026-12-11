@@ -1639,6 +1639,7 @@ mod images;
 mod indexes;
 mod members;
 mod paired;
+mod taken;
 mod walk;
 mod writes;
 
