@@ -528,6 +528,8 @@ fn each_kinds_rows_are_kept_under_its_own_name() {
         [
             META,
             "accounts",
+            "attempts",
+            "challenges",
             "clashing",
             "gateways",
             "images",
@@ -536,9 +538,13 @@ fn each_kinds_rows_are_kept_under_its_own_name() {
             "members",
             "networks",
             "numbered",
+            "own_names",
+            "pairings",
+            "people",
             "ports",
             "ranges",
             "reported",
+            "sessions",
         ]
     );
     drop(keeper);
@@ -602,7 +608,13 @@ fn the_stores_names_and_forms_are_the_format() {
             "ranges",
             "ports",
             "gateways",
+            "own_names",
+            "challenges",
             "accounts",
+            "sessions",
+            "people",
+            "attempts",
+            "pairings",
             "making",
             "images",
             "listeners",
@@ -616,6 +628,8 @@ fn the_stores_names_and_forms_are_the_format() {
         [
             "#meta",
             "accounts",
+            "attempts",
+            "challenges",
             "clashing",
             "gateways",
             "images",
@@ -624,9 +638,13 @@ fn the_stores_names_and_forms_are_the_format() {
             "members",
             "networks",
             "numbered",
+            "own_names",
+            "pairings",
+            "people",
             "ports",
             "ranges",
             "reported",
+            "sessions",
         ]
     );
 }

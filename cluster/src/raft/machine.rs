@@ -20,6 +20,35 @@ use crate::proto::Change;
 use crate::state::{KEY_ORDER, Keeper, KeptAt, State, Touched};
 use crate::{Agreed, Position, apply};
 
+mod keeping;
+
+/// A snapshot of the state, as openraft hands it between the machine and
+/// the network: what a sender sends and a receiver installs.
+#[derive(Debug, Clone)]
+pub enum Snapshot {
+    /// The whole state's bytes: what a node at rules below 5 sends and
+    /// receives, and what a node sets aside.
+    Whole(Vec<u8>),
+    /// A version of the state as applied, which never changes: what a node
+    /// at rules 5 or higher sends row by row.
+    Version(Arc<State>),
+    /// A store written from a state sent row by row, at this path, whole
+    /// and checked: what the receiver installs.
+    Received(PathBuf),
+}
+
+impl From<Vec<u8>> for Snapshot {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Whole(bytes)
+    }
+}
+
+/// Where a node writes a state sent to it row by row, beside the store it
+/// keeps its state in: `keep` is the directory the node keeps in.
+pub(crate) fn receiving_place(keep: &Path) -> PathBuf {
+    store_place(&keep.join("state.sqlite")).with_extension("receiving")
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Current {
     pub at: Position,
@@ -255,6 +284,9 @@ pub struct Machine {
     brought_up: u64,
     /// How many times the state was copied whole.
     copied: u64,
+    /// The keeper of the store, once the store is filled: from then on the
+    /// state is kept there on the keeper's thread, off the apply step.
+    keeping: Option<keeping::Keeping>,
 }
 
 /// A state under this many bytes encoded has every copy brought up to date
@@ -592,7 +624,11 @@ impl Machine {
             bringing_up: true,
             brought_up: 0,
             copied: 0,
+            keeping: None,
         };
+        if machine.store.is_some() && machine.held.is_none() {
+            machine.start_keeping()?;
+        }
         if let Some(why) = &machine.held {
             tracing::error!(at = ?machine.kept.applied, "this node is held up: {why}");
         }
@@ -619,17 +655,18 @@ impl Machine {
                 applied: self.kept.applied,
                 membership: self.kept.membership.clone(),
             };
-            let touched = std::mem::take(&mut self.kept.touched);
-            if let Some(store) = &mut self.store {
-                if let Err(error) = store.keep(&at, &touched, &self.kept.state) {
-                    let mut again = touched;
-                    again.then(std::mem::take(&mut self.kept.touched));
-                    self.kept.touched = again;
-                    return Err(error);
+            if self.keeping.is_none() && self.store.is_some() {
+                self.start_keeping()?;
+            }
+            if self.keeping.is_some() {
+                self.hand();
+                if let Some(keeping) = &mut self.keeping {
+                    keeping.kept(&at)?;
                 }
                 self.kept_on_disk();
                 return Ok(());
             }
+            let touched = std::mem::take(&mut self.kept.touched);
             match Keeper::fill(&self.store_at, &at, &self.kept.state) {
                 Ok(store) => self.store = Some(store),
                 Err(error) => {
@@ -710,7 +747,49 @@ impl Machine {
             self.next = None;
         }
         self.kept_on_disk();
+        if self.store.is_some() && self.held.is_none() {
+            self.start_keeping()?;
+        }
         Ok(())
+    }
+
+    /// Starts keeping the state in its store on the keeper's thread: from
+    /// now on a keep is handed there, and applying never waits for one.
+    fn start_keeping(&mut self) -> io::Result<()> {
+        let Some(store) = self.store.take() else {
+            return Ok(());
+        };
+        let durable = store.position().map_err(io::Error::from)?;
+        self.keeping = Some(keeping::Keeping::start(
+            store,
+            durable,
+            Arc::clone(&self.kept_at),
+        )?);
+        Ok(())
+    }
+
+    /// Hands the keeper what the changes since the last hand touched, with
+    /// the version readers hold when it stands where the state as applied
+    /// does (always, right after a batch is handed over), else a copy of the
+    /// state as applied. Never waits.
+    fn hand(&mut self) {
+        let Some(keeping) = &mut self.keeping else {
+            return;
+        };
+        let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
+        let published = {
+            let current = self.shared.current.borrow();
+            (current.at.0 == at).then(|| Arc::clone(&current.state))
+        };
+        let state = published.unwrap_or_else(|| Arc::new(self.kept.state.clone()));
+        keeping.hand(keeping::Hand {
+            at: KeptAt {
+                applied: self.kept.applied,
+                membership: self.kept.membership.clone(),
+            },
+            touched: std::mem::take(&mut self.kept.touched),
+            state,
+        });
     }
 
     /// Says the state as applied is kept: the log may be purged up to it,
@@ -915,35 +994,93 @@ impl Machine {
         );
     }
 
-    fn snapshot(&self) -> SnapshotOf<Types, Vec<u8>> {
+    /// A snapshot of the state as kept: from rules 5 a version of it, sent
+    /// row by row; below them its bytes. One set aside goes as it came.
+    fn snapshot(&self) -> SnapshotOf<Types, Snapshot> {
         if let Some((meta, snapshot)) = &self.set_aside {
-            return SnapshotOf::<Types, Vec<u8>> {
+            return SnapshotOf::<Types, Snapshot> {
                 meta: meta.clone(),
-                snapshot: snapshot.clone(),
+                snapshot: Snapshot::Whole(snapshot.clone()),
             };
         }
-        SnapshotOf::<Types, Vec<u8>> {
+        let snapshot = match crate::rules_of(&self.kept.state) >= KEY_ORDER {
+            true => Snapshot::Version(Arc::new(self.kept.state.clone())),
+            false => Snapshot::Whole(self.kept.state.encode_to_vec()),
+        };
+        SnapshotOf::<Types, Snapshot> {
             meta: SnapshotMetaOf::<Types> {
                 last_log_id: self.kept.applied,
                 last_membership: self.kept.membership.clone(),
             },
-            snapshot: self.kept.state.encode_to_vec(),
+            snapshot,
         }
+    }
+
+    /// Installs the store a state sent row by row was written into at
+    /// `received`: it takes the place of the store this node keeps its
+    /// state in, which is let go of, and its state becomes the state as
+    /// applied, kept as it is.
+    fn install_received(
+        &mut self,
+        meta: &SnapshotMetaOf<Types>,
+        received: &Path,
+    ) -> io::Result<Option<State>> {
+        let store = Keeper::open(received)?;
+        let Some((at, mut state)) = store.read().map_err(io::Error::from)? else {
+            return Err(io::Error::other(
+                "the store received holds no state: it is not installed",
+            ));
+        };
+        if at.applied != meta.last_log_id {
+            return Err(io::Error::other(format!(
+                "the store received stands at {:?}, and the snapshot says {:?}",
+                at.applied, meta.last_log_id
+            )));
+        }
+        if let Err(why) = can_follow(self.applies, crate::rules_of(&state)) {
+            tracing::error!(at = ?meta.last_log_id, "this node is held up: the snapshot it was sent is set aside for a build that can follow it: {why}");
+            self.set_snapshot_aside(meta, state.encode_to_vec())?;
+            self.shared.held.send_replace(Some(why.clone()));
+            self.held = Some(why);
+            return Ok(None);
+        }
+        drop(store);
+        if let Some(mut keeping) = self.keeping.take() {
+            keeping.stop();
+        }
+        drop(self.store.take());
+        let replaced = self.store_at.with_extension("replaced");
+        if replaced.try_exists()? {
+            std::fs::remove_dir_all(&replaced)?;
+        }
+        if self.store_at.try_exists()? {
+            std::fs::rename(&self.store_at, &replaced)?;
+        }
+        std::fs::rename(received, &self.store_at)?;
+        if let Some(parent) = self.store_at.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        if replaced.try_exists()? {
+            std::fs::remove_dir_all(&replaced)?;
+        }
+        self.store = Some(Keeper::open(&self.store_at)?);
+        state.take_touched();
+        Ok(Some(state))
     }
 }
 
-pub struct Builder(SnapshotOf<Types, Vec<u8>>);
+pub struct Builder(SnapshotOf<Types, Snapshot>);
 
 impl RaftSnapshotBuilder<Types> for Builder {
-    type SnapshotData = Vec<u8>;
+    type SnapshotData = Snapshot;
 
-    async fn build_snapshot(&mut self) -> Result<SnapshotOf<Types, Vec<u8>>, io::Error> {
+    async fn build_snapshot(&mut self) -> Result<SnapshotOf<Types, Snapshot>, io::Error> {
         Ok(self.0.clone())
     }
 }
 
 impl RaftStateMachine<Types> for Machine {
-    type SnapshotData = Vec<u8>;
+    type SnapshotData = Snapshot;
     type SnapshotBuilder = Builder;
 
     async fn applied_state(
@@ -996,6 +1133,10 @@ impl RaftStateMachine<Types> for Machine {
             }
         }
         self.hand_over();
+        if self.keeping.is_none() && self.store.is_some() && self.held.is_none() {
+            self.start_keeping()?;
+        }
+        self.hand();
         for agreed in agreed {
             self.shared.agreed.send(agreed);
         }
@@ -1004,7 +1145,10 @@ impl RaftStateMachine<Types> for Machine {
         }
         tokio::task::yield_now().await;
         self.ready();
-        if self.since_kept >= self.keep_after_entries || self.kept_when.elapsed() >= KEEP_AFTER {
+        if self.keeping.is_none()
+            && (self.since_kept >= self.keep_after_entries
+                || self.kept_when.elapsed() >= KEEP_AFTER)
+        {
             self.keep()?;
         }
         Ok(())
@@ -1023,21 +1167,30 @@ impl RaftStateMachine<Types> for Machine {
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMetaOf<Types>,
-        snapshot: Vec<u8>,
+        snapshot: Snapshot,
     ) -> Result<(), io::Error> {
-        let state = match State::decode(&snapshot) {
-            Err(crate::state::Unreadable::Bytes(error)) => return Err(io(error)),
-            Err(unread) => Err(format!("the snapshot: {unread}")),
-            Ok(state) => can_follow(self.applies, crate::rules_of(&state)).map(|()| state),
-        };
-        let state = match state {
-            Ok(state) => state,
-            Err(why) => {
-                tracing::error!(at = ?meta.last_log_id, "this node is held up: the snapshot it was sent is set aside for a build that can follow it: {why}");
-                self.set_snapshot_aside(meta, snapshot)?;
-                self.shared.held.send_replace(Some(why.clone()));
-                self.held = Some(why);
-                return Ok(());
+        let (state, received) = match snapshot {
+            Snapshot::Received(at) => match self.install_received(meta, &at)? {
+                Some(state) => (state, true),
+                None => return Ok(()),
+            },
+            Snapshot::Version(state) => (Arc::unwrap_or_clone(state), false),
+            Snapshot::Whole(snapshot) => {
+                let state = match State::decode(&snapshot) {
+                    Err(crate::state::Unreadable::Bytes(error)) => return Err(io(error)),
+                    Err(unread) => Err(format!("the snapshot: {unread}")),
+                    Ok(state) => can_follow(self.applies, crate::rules_of(&state)).map(|()| state),
+                };
+                match state {
+                    Ok(state) => (state, false),
+                    Err(why) => {
+                        tracing::error!(at = ?meta.last_log_id, "this node is held up: the snapshot it was sent is set aside for a build that can follow it: {why}");
+                        self.set_snapshot_aside(meta, snapshot)?;
+                        self.shared.held.send_replace(Some(why.clone()));
+                        self.held = Some(why);
+                        return Ok(());
+                    }
+                }
             }
         };
         if self.set_aside.is_some() {
@@ -1047,7 +1200,16 @@ impl RaftStateMachine<Types> for Machine {
         self.base = None;
         self.next = None;
         self.behind = false;
-        self.keep()?;
+        match received {
+            true => {
+                self.kept.touched = Touched::default();
+                self.kept_on_disk();
+                if self.store.is_some() && self.held.is_none() {
+                    self.start_keeping()?;
+                }
+            }
+            false => self.keep()?,
+        }
         self.shared.installed.fetch_add(1, Ordering::AcqRel);
         self.publish();
         Ok(())
@@ -1055,7 +1217,7 @@ impl RaftStateMachine<Types> for Machine {
 
     async fn get_current_snapshot(
         &mut self,
-    ) -> Result<Option<SnapshotOf<Types, Vec<u8>>>, io::Error> {
+    ) -> Result<Option<SnapshotOf<Types, Snapshot>>, io::Error> {
         self.ready();
         if self.unkept() {
             self.keep()?;
@@ -1077,6 +1239,9 @@ impl Drop for Machine {
 
 #[cfg(test)]
 mod agreed_tests;
+
+#[cfg(test)]
+mod keeping_tests;
 
 #[cfg(test)]
 mod versions_tests;
