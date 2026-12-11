@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use virtax_cluster::proto::{
     Control, DrainNode, ExcludeNode, IncludeNode, JoinNode, LeaveNode, Left, Member, NodeKind,
     UndrainNode, change::Change, learner,
 };
+use virtax_cluster::state::{CallsOff, ControlApplies, ControlBuilds};
 use virtax_cluster::{Ingress, NodeAddress, NodeName, Worker};
 use virtax_control_api::cluster::cluster_server::Cluster as Service;
 use virtax_control_api::cluster::{
@@ -70,9 +72,15 @@ fn controls(api: &Api) -> Vec<Control> {
         .map(|control| Control {
             name: control.name.to_string(),
             at: control.at.to_string(),
-            build: state.control_builds.get(control.name.as_str()).cloned(),
+            build: state
+                .table::<ControlBuilds>()
+                .get(&control.name.to_string())
+                .map(|row| row.build.clone()),
             held: None,
-            applies: state.control_applies.get(control.name.as_str()).copied(),
+            applies: state
+                .table::<ControlApplies>()
+                .get(&control.name.to_string())
+                .map(|row| *row.applies()),
         })
         .collect()
 }
@@ -209,7 +217,7 @@ impl Service for Api {
     }
 
     async fn pool(&self, _request: Request<PoolRequest>) -> Result<Response<PoolAnswer>, Status> {
-        Ok(Response::new(pool::seen(&self.state())))
+        Ok(Response::new(pool::answer(self)))
     }
 
     async fn totals(&self, _request: Request<TotalsRequest>) -> Result<Response<Totals>, Status> {
@@ -223,10 +231,10 @@ impl Service for Api {
         let state = self.state();
         let build = virtax_cluster::BUILD;
         let controls = state
-            .control_builds
-            .iter()
-            .filter(|(_, theirs)| theirs.as_str() != build)
-            .map(|(name, _)| name.clone());
+            .table::<ControlBuilds>()
+            .in_order()
+            .filter(|row| row.build.as_str() != build)
+            .map(|row| row.node.clone());
         let members = state
             .taken_order::<virtax_cluster::state::Members>()
             .filter(|member| {
@@ -419,6 +427,9 @@ fn about(event: &Event, machine: Option<&str>, node: Option<&str>) -> bool {
 
 /// What changed between two lists of things that each have an id no other
 /// thing of its list has, as the state's lists do.
+/// Kept for the tests alone: their oracle of what control told before the
+/// kinds were held as tables.
+#[cfg(test)]
 struct Paired<'a, T> {
     /// What is new or no longer the same, with what it was if it was there,
     /// in the order of its id.
@@ -430,6 +441,7 @@ struct Paired<'a, T> {
 /// Pairs `before` and `after`. Lists keep their order as changes are
 /// applied, so they are walked side by side while their ids match, and only
 /// what follows the first place they differ is matched by id.
+#[cfg(test)]
 fn paired<'a, T: PartialEq>(
     before: &'a [T],
     after: &'a [T],
@@ -468,29 +480,51 @@ fn paired<'a, T: PartialEq>(
     Paired { changed, gone }
 }
 
-fn changes<T: PartialEq>(
+/// What `changes` tells of a kind held as a table, keyed by the thing's id:
+/// each row new or not the same, then each row gone, in key order.
+fn kind_changes<K: virtax_cluster::state::Held<Key = String>>(
     events: &mut Vec<event::What>,
     of: virtax_control_api::cluster::changed::Of,
-    before: &[T],
-    after: &[T],
-    id: impl Fn(&T) -> &str,
+    before: &virtax_cluster::state::State,
+    after: &virtax_cluster::state::State,
 ) {
     use virtax_control_api::cluster::Changed;
-    let paired = paired(before, after, id);
-    for (id, _, _) in paired.changed {
+    let pairs = virtax_cluster::state::Table::paired(before.table::<K>(), after.table::<K>());
+    for (id, _, _) in pairs.changed {
         events.push(event::What::Changed(Changed {
             of: of as i32,
-            id: id.to_string(),
+            id: id.clone(),
             gone: false,
         }));
     }
-    for (id, _) in paired.gone {
+    for (id, _) in pairs.gone {
         events.push(event::What::Changed(Changed {
             of: of as i32,
-            id: id.to_string(),
+            id: id.clone(),
             gone: true,
         }));
     }
+}
+
+/// What changed of a kind held as a table: each row whose key is
+/// new or whose row differs, then each key gone, both in key order.
+fn table_changes<K: virtax_cluster::state::Held<Key = String>>(
+    events: &mut Vec<event::What>,
+    of: virtax_control_api::cluster::changed::Of,
+    before: &virtax_cluster::state::Table<K>,
+    after: &virtax_cluster::state::Table<K>,
+) {
+    use virtax_control_api::cluster::Changed;
+    let pairs = virtax_cluster::state::Table::paired(before, after);
+    let changed = pairs.changed.into_iter().map(|(id, _, _)| (id, false));
+    let gone = pairs.gone.into_iter().map(|(id, _)| (id, true));
+    events.extend(changed.chain(gone).map(|(id, gone)| {
+        event::What::Changed(Changed {
+            of: of as i32,
+            id: id.clone(),
+            gone,
+        })
+    }));
 }
 
 /// The refusal of a node that asks to join with a build that cannot apply
@@ -510,14 +544,14 @@ mod cannot_follow_tests;
 #[cfg(test)]
 mod differences_tests;
 #[cfg(test)]
-mod taken_order_tests;
-#[cfg(test)]
 mod paired_rows_tests;
 #[cfg(test)]
 mod paired_tests;
 mod pool;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(test)]
+mod taken_order_tests;
 
 pub fn differences(
     before: &virtax_cluster::state::State,
@@ -533,7 +567,10 @@ pub fn differences(
     };
     let mut events = Vec::new();
 
-    let machines = paired(&before.machines, &after.machines, |m| &m.id);
+    let machines = virtax_cluster::state::Table::paired(
+        before.table::<virtax_cluster::state::Machines>(),
+        after.table::<virtax_cluster::state::Machines>(),
+    );
     for &(id, was, machine) in &machines.changed {
         match was {
             None => events.push(What::MachineCreated(MachineCreated {
@@ -571,11 +608,12 @@ pub fn differences(
             machine: id.to_string(),
         }));
     }
-    for (machine, off) in &after.called_off {
+    for row in after.table::<CallsOff>().in_order() {
+        let (machine, off) = (&row.machine, row.off());
         let told = before
-            .called_off
+            .table::<CallsOff>()
             .get(machine)
-            .is_some_and(|was| was.times == off.times);
+            .is_some_and(|was| was.off().times == off.times);
         if !told {
             let doing = match off.doing() {
                 virtax_cluster::proto::Doing::Move => machine_called_off::Doing::Move,
@@ -590,7 +628,8 @@ pub fn differences(
         }
     }
 
-    let disks = paired(&before.disks, &after.disks, |d| &d.id);
+    use virtax_cluster::state::{Disks, Table};
+    let disks = Table::paired(before.table::<Disks>(), after.table::<Disks>());
     for &(id, was, disk) in &disks.changed {
         match was {
             None => events.push(What::DiskCreated(DiskCreated {
@@ -613,7 +652,10 @@ pub fn differences(
         }));
     }
 
-    let points = paired(&before.points, &after.points, |p| &p.id);
+    let points = virtax_cluster::state::Table::paired(
+        before.table::<virtax_cluster::state::Points>(),
+        after.table::<virtax_cluster::state::Points>(),
+    );
     for &(id, was, point) in &points.changed {
         match was {
             None => events.push(What::PointCaptured(PointCaptured {
@@ -646,7 +688,10 @@ pub fn differences(
         }));
     }
 
-    let networks = paired(&before.networks, &after.networks, |n| &n.id);
+    let networks = virtax_cluster::state::Table::paired(
+        before.table::<virtax_cluster::state::Networks>(),
+        after.table::<virtax_cluster::state::Networks>(),
+    );
     for &(id, was, network) in &networks.changed {
         match was {
             None => events.push(What::NetworkCreated(NetworkCreated {
@@ -733,8 +778,14 @@ pub fn differences(
         }));
     }
 
-    for (name, build) in &after.control_builds {
-        if before.control_builds.get(name) != Some(build) {
+    for row in after.table::<ControlBuilds>().in_order() {
+        let name = &row.node;
+        if before
+            .table::<ControlBuilds>()
+            .get(name)
+            .map(|was| &was.build)
+            != Some(&row.build)
+        {
             events.push(What::Changed(Changed {
                 of: changed::Of::Node as i32,
                 id: name.clone(),
@@ -742,66 +793,42 @@ pub fn differences(
             }));
         }
     }
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Store,
-        &before.stores,
-        &after.stores,
-        |kept| kept.store.as_ref().map_or("", |store| store.id.as_str()),
+        before.table::<virtax_cluster::state::Stores>(),
+        after.table::<virtax_cluster::state::Stores>(),
     );
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Credential,
-        &before.credentials,
-        &after.credentials,
-        |kept| {
-            kept.credential
-                .as_ref()
-                .map_or("", |credential| credential.id.as_str())
-        },
+        before.table::<virtax_cluster::state::Credentials>(),
+        after.table::<virtax_cluster::state::Credentials>(),
     );
-    changes(
-        &mut events,
-        changed::Of::Port,
-        &before.ports,
-        &after.ports,
-        |port| &port.id,
-    );
-    changes(
+    kind_changes::<virtax_cluster::state::Ports>(&mut events, changed::Of::Port, before, after);
+    kind_changes::<virtax_cluster::state::Gateways>(
         &mut events,
         changed::Of::Gateway,
-        &before.gateways,
-        &after.gateways,
-        |kept| {
-            kept.gateway
-                .as_ref()
-                .map_or("", |gateway| gateway.id.as_str())
-        },
+        before,
+        after,
     );
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Host,
-        &before.hosts,
-        &after.hosts,
-        |host| &host.id,
+        before.table::<virtax_cluster::state::Hosts>(),
+        after.table::<virtax_cluster::state::Hosts>(),
     );
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Zone,
-        &before.zones,
-        &after.zones,
-        |zone| &zone.id,
+        before.table::<virtax_cluster::state::Zones>(),
+        after.table::<virtax_cluster::state::Zones>(),
     );
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Certificate,
-        &before.certificates,
-        &after.certificates,
-        |kept| {
-            kept.certificate
-                .as_ref()
-                .map_or("", |certificate| certificate.id.as_str())
-        },
+        before.table::<virtax_cluster::state::Certificates>(),
+        after.table::<virtax_cluster::state::Certificates>(),
     );
     events
 }
@@ -822,7 +849,8 @@ pub fn totals(state: &virtax_cluster::state::State) -> Totals {
     let pool = pool::seen(state);
     Totals {
         workers: u32::try_from(workers.len()).unwrap_or(u32::MAX),
-        machines: u32::try_from(state.machines.len()).unwrap_or(u32::MAX),
+        machines: u32::try_from(state.table::<virtax_cluster::state::Machines>().len())
+            .unwrap_or(u32::MAX),
         cpus: workers
             .iter()
             .filter_map(|member| member.cpus)

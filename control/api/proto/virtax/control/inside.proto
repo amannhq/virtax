@@ -8,6 +8,7 @@ import "virtax/cluster/cluster.proto";
 
 service Inside {
   rpc Exec(stream ExecRequest) returns (stream Written);
+  rpc Join(stream JoinRequest) returns (stream Written);
   rpc Tunnel(stream TunnelRequest) returns (stream Chunk);
   rpc Logs(LogsRequest) returns (stream Line);
   rpc Call(stream CallRequest) returns (stream Chunk);
@@ -31,6 +32,10 @@ message Exec {
   optional string user = 4;
   Terminal terminal = 5;
   optional uint64 timeout = 6;
+  // A name the caller gives a kept command, by which it is joined again.
+  optional string as = 7;
+  // Leave the command running when whoever asked for it goes away.
+  optional bool keep = 8;
 }
 
 message Resize {
@@ -66,8 +71,13 @@ message Written {
     bytes output = 1;
     bytes errors = 2;
     Exited exited = 3;
+    Taken taken = 4;
   }
 }
+
+// The last thing said to the caller that had a kept command, when another
+// caller joins it: the command runs on.
+message Taken {}
 
 message Line {
   enum Stream {
@@ -89,6 +99,27 @@ message ExecRequest {
     ExecStart start = 1;
     Typed typed = 2;
   }
+}
+
+message JoinStart {
+  string machine = 1;
+  // The name the kept command was given with as.
+  string exec = 2;
+}
+
+message JoinRequest {
+  oneof request {
+    JoinStart start = 1;
+    Typed typed = 2;
+  }
+}
+
+message ExecNameTaken {
+  string exec = 1;
+}
+
+message NoSuchExec {
+  string exec = 1;
 }
 
 message Port {

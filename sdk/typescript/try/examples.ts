@@ -116,14 +116,14 @@ const client = await reach(target).catch((error: unknown) => {
 });
 const sdk = watched(client, "client");
 const cleanUp = () => (keep ? Promise.resolve(say("keep  what the examples made (VIRTAX_TRY_KEEP=1)")) : made.cleanUp(client, say));
-onInterrupt(cleanUp, say);
+onInterrupt(cleanUp, made, say);
 process.on("unhandledRejection", (error) => {
   say(`error ${describeFailure(error)}: removing what was made`);
-  void cleanUp().finally(() => process.exit(1));
+  void cleanUp().finally(() => process.exit(made.exitCode() || 70));
 });
 process.on("uncaughtException", (error) => {
   say(`error ${describeFailure(error)}: removing what was made`);
-  void cleanUp().finally(() => process.exit(1));
+  void cleanUp().finally(() => process.exit(made.exitCode() || 70));
 });
 
 const network = await attempt("setup: a network", () => sdk.network.create({ name: "network", labels: { try: "examples" } }));
@@ -187,7 +187,7 @@ const ranges = await attempt("ingress.ranges", () => ingress.ranges(sdk));
 let port: PublicPort | undefined;
 if (needs("ingress.ports", source, ranges)) {
   await attempt("ingress.ports", () => ingress.ports(sdk, source!, (ranges as { ports: PublicRange }).ports));
-  [port] = (await sdk.port.list({ machine: source!.id }).catch(() => [])) as PublicPort[];
+  [port] = (await (async () => sdk.port.list({ machine: source!.id }))().catch(() => [])) as PublicPort[];
 }
 if (needs("ingress.cutOver", port, forked)) await attempt("ingress.cutOver", () => ingress.cutOver(sdk, port!, forked!));
 if (needs("ingress.onlyTheOffice", port)) await attempt("ingress.onlyTheOffice", () => ingress.onlyTheOffice(sdk, port!));
@@ -196,7 +196,10 @@ if (needs("ingress.website", source)) {
   const hostname = process.env["VIRTAX_TRY_HOSTNAME"] ?? "www.try.virtax.example";
   await attempt("ingress.website", () => ingress.website(sdk, source!, hostname, { issuer: process.env["VIRTAX_TRY_ISSUER"] ?? "letsencrypt-http" }));
 }
-await attempt("ingress.certificates", () => ingress.certificates(sdk));
+const fixtures = `${import.meta.dir}/../../../control/bin/tests/fixtures`;
+await attempt("ingress.certificates", () =>
+  ingress.certificates(sdk, { certificate: process.env["VIRTAX_TRY_CERTIFICATE"] ?? `${fixtures}/certificate.pem`, key: process.env["VIRTAX_TRY_KEY"] ?? `${fixtures}/key.pem` }),
+);
 
 const { lookInside } = await import("../examples/inside.js");
 if (needs("inside.lookInside", source)) await attempt("inside.lookInside", () => lookInside(sdk, source!));
@@ -222,4 +225,4 @@ await cleanUp();
 const ran = results.filter((result) => result.ok).length;
 say(`\n${ran} of ${results.length} ran to the end`);
 await client.close();
-process.exit(0);
+process.exit(made.exitCode());

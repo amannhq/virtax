@@ -106,8 +106,8 @@ fn allocate(
 #[test]
 fn an_address_in_a_hosts_range_and_a_ports_range_is_held_in_both_with_the_spans_given() {
     let state = shared(false);
-    let names: Vec<(&str, &str)> = state
-        .ranges
+    let ranges: Vec<&proto::Range> = state.table::<Ranges>().in_order().collect();
+    let names: Vec<(&str, &str)> = ranges
         .iter()
         .flat_map(|range| {
             range
@@ -117,8 +117,8 @@ fn an_address_in_a_hosts_range_and_a_ports_range_is_held_in_both_with_the_spans_
         })
         .collect();
     assert_eq!(names, vec![("public", SHARED), ("web", SHARED)]);
-    assert_eq!(state.ranges[0].only, staging());
-    assert!(state.ranges[1].only.is_empty());
+    assert_eq!(ranges[0].only, staging());
+    assert!(ranges[1].only.is_empty());
 }
 
 #[test]
@@ -278,7 +278,7 @@ fn an_address_with_hosts_and_a_dns_listener_never_gives_out_80_443_or_53() {
 #[test]
 fn a_port_a_gateway_has_on_a_shared_address_is_not_given() {
     let mut state = shared(false);
-    state.gateways.push(proto::KeptGateway {
+    let Ok(_) = state.put::<crate::state::Gateways>(proto::KeptGateway {
         gateway: Some(proto::Gateway {
             id: String::from("g-1"),
             address: String::from(SHARED),

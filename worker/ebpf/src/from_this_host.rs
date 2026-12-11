@@ -1,9 +1,9 @@
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Config, wrapped};
+use virtax_network_maps::{Config, protocol, wrapped};
 
 use crate::decision::{Decision, Reason};
-use crate::packet::{Frame, IPV4, same};
-use crate::{deliver, maps};
+use crate::packet::{End, Frame, IPV4, same};
+use crate::{deliver, maps, nodes};
 
 pub fn from_this_host(ctx: &TcContext, config: &Config) -> i32 {
     decide(ctx, config).conclude(ctx, config)
@@ -23,8 +23,17 @@ fn decide(ctx: &TcContext, config: &Config) -> Decision {
         return Decision::Drop(Reason::Short);
     };
     let destination = packet.ip.destination;
-    match maps::net(destination) {
-        Some(net) => deliver::to_net(frame, config, &net, destination, wrapped::NORMAL),
-        None => Decision::Drop(Reason::NoRoute),
+    let Some(net) = maps::net(destination) else {
+        return Decision::Drop(Reason::NoRoute);
+    };
+    if nodes::answered_only_by_a_record(&packet, config)
+        && let Some(flow) = packet.flow(End::Destination)
+    {
+        match packet.ip.protocol {
+            protocol::TCP => maps::node_sent(&flow, packet.tcp_flags()),
+            protocol::UDP => maps::node_opened(&flow, 0),
+            _ => {}
+        }
     }
+    deliver::to_net(frame, config, &net, destination, wrapped::NORMAL)
 }

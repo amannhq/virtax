@@ -704,6 +704,11 @@ message GivenCertificate {
   repeated string hostnames = 5;
   google.protobuf.Timestamp expires = 6;
   virtax.machine.Described described = 7;
+  // The sealed values the certificate and its key were read from: from
+  // rules 5 the change is refused when either secret holds another value at
+  // the change. Left out, nothing is judged, as before.
+  bytes certificate_read = 8;
+  bytes key_read = 9;
 }
 
 message IssueCertificate {

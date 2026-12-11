@@ -120,7 +120,7 @@ fn shaped_from(most: model::MostGiven) -> Option<model::Most> {
         );
         assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     }
-    state.machines[0]
+    held::machine(&state, 0)
         .shape
         .as_ref()
         .and_then(|shape| shape.most)
