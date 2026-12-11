@@ -864,3 +864,94 @@ fn the_canonical_form_tells_apart_two_answers_inside_a_reported_many() {
     );
 }
 
+/// A whole agreed state that lists two ACME accounts of one issuer: the one
+/// state that a build before any kind was held as a table takes in and a
+/// build with tables refuses (cluster/tests/same-state/expected-differences).
+fn two_accounts_of_one_issuer() -> Vec<u8> {
+    let mut whole = prost::Message::encode_to_vec(&proto::State {
+        rules: 4,
+        ..Default::default()
+    });
+    let accounts_field = canonical::descriptors()
+        .get_message_by_name("virtax.cluster.State")
+        .and_then(|state| state.get_field_by_name("accounts"))
+        .expect("the state lists accounts")
+        .number();
+    for credential in [1u8, 2] {
+        prost::encoding::message::encode(
+            accounts_field,
+            &proto::AcmeAccount {
+                issuer: String::from("le"),
+                directory: String::from("https://acme.example/directory"),
+                credentials: vec![credential],
+            },
+            &mut whole,
+        );
+    }
+    whole
+}
+
+/// How many records of `field` a state written whole lists.
+fn records(whole: &[u8], field: &str) -> usize {
+    use prost_reflect::{DynamicMessage, Value};
+    let state = canonical::descriptors()
+        .get_message_by_name("virtax.cluster.State")
+        .expect("the state");
+    let read = DynamicMessage::decode(state.clone(), whole).expect("the state reads");
+    match read.get_field_by_name(field).as_deref() {
+        Some(Value::List(rows)) => rows.len(),
+        _ => 0,
+    }
+}
+
+/// The one named difference at load between a build before any kind was
+/// held as a table and a build with tables: a state listing two rows of one
+/// key in a table kind. A build with tables refuses it, in these words; a
+/// build before takes both rows in, and the next account set for that
+/// issuer leaves one. Run at both builds (cluster/tests/same-state/fit).
+#[test]
+fn two_rows_of_one_key_are_refused_at_load_where_a_build_before_tables_took_them_in() {
+    let whole = two_accounts_of_one_issuer();
+    let taken = std::panic::catch_unwind(|| adapter::hold_whole(&whole));
+    match taken {
+        Err(refused) => {
+            let said = refused
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                said.contains("SameKey { field: \"accounts\", key: \"\\\"le\\\"\" }"),
+                "a build with tables refuses it in its words: {said}"
+            );
+            println!("virtax-try: refused at load: {said}");
+        }
+        Ok(mut held) => {
+            let kept = prost::Message::encode_to_vec(&adapter::whole(&held));
+            assert_eq!(
+                records(&kept, "accounts"),
+                2,
+                "a build before tables keeps both rows"
+            );
+            let outcome = adapter::apply(
+                &mut held,
+                proto::Change {
+                    change: Some(proto::change::Change::AcmeAccount(proto::AcmeAccount {
+                        issuer: String::from("le"),
+                        directory: String::from("https://acme.example/directory"),
+                        credentials: vec![3],
+                    })),
+                },
+            );
+            assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+            let after = prost::Message::encode_to_vec(&adapter::whole(&held));
+            assert_eq!(
+                records(&after, "accounts"),
+                1,
+                "the next account of that issuer takes out both and is put alone"
+            );
+            println!(
+                "virtax-try: taken in with both rows; the next account of the issuer leaves one"
+            );
+        }
+    }
+}
