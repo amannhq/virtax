@@ -20,7 +20,7 @@ use super::kinds::{Feeds, Holding, Registered};
 use super::table::{Field, Kind, Table};
 
 /// A key that is written as bytes which sort as the key does.
-pub trait KeyBytes: Ord + Sized {
+pub(crate) trait KeyBytes: Ord + Sized {
     /// Appends this key's bytes to `into`.
     fn write_key(&self, into: &mut Vec<u8>);
 
@@ -30,7 +30,7 @@ pub trait KeyBytes: Ord + Sized {
 
 /// Why bytes are not a key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum KeyUnread {
+pub(crate) enum KeyUnread {
     #[error("a key's number needs 8 bytes and {left} are left")]
     Short { left: usize },
     #[error("a key's string or bytes are not ended by 0x00 0x00")]
@@ -46,14 +46,14 @@ pub enum KeyUnread {
 }
 
 /// The bytes `key` is kept under.
-pub fn key_bytes<K: KeyBytes>(key: &K) -> Vec<u8> {
+pub(crate) fn key_bytes<K: KeyBytes>(key: &K) -> Vec<u8> {
     let mut bytes = Vec::new();
     key.write_key(&mut bytes);
     bytes
 }
 
 /// The key kept under `bytes`, which must hold that key and nothing else.
-pub fn from_key_bytes<K: KeyBytes>(bytes: &[u8]) -> Result<K, KeyUnread> {
+pub(crate) fn from_key_bytes<K: KeyBytes>(bytes: &[u8]) -> Result<K, KeyUnread> {
     let mut left = bytes;
     let key = K::read_key(&mut left)?;
     match left.len() {
@@ -152,13 +152,17 @@ impl<A: KeyBytes, B: KeyBytes, C: KeyBytes> KeyBytes for (A, B, C) {
     }
 }
 
-/// The record `row` is kept as.
-pub fn record<R: Message>(row: &R) -> Vec<u8> {
+/// The record `row` is kept as. A row with a protobuf map in it, at any
+/// depth (a machine's labels, a store's sealed secrets), is written with the
+/// map's entries in the order of a hash map, which is not the same on every
+/// node nor at every write: two records of one row can differ as bytes, so
+/// records are compared as the rows they decode to, never as bytes.
+pub(crate) fn record<R: Message>(row: &R) -> Vec<u8> {
     row.encode_to_vec()
 }
 
 /// The row kept as `record`.
-pub fn from_record<R: Message + Default>(record: &[u8]) -> Result<R, prost::DecodeError> {
+pub(crate) fn from_record<R: Message + Default>(record: &[u8]) -> Result<R, prost::DecodeError> {
     R::decode(record)
 }
 
@@ -167,26 +171,25 @@ pub fn from_record<R: Message + Default>(record: &[u8]) -> Result<R, prost::Deco
 /// and is made again from rows read in key order. Only [`kept!`]'s list
 /// implements it; a kind held and not listed there is kept whole with the
 /// rest.
-pub trait Kept: Registered<Holding: KeptRows> + Field<Key: KeyBytes> {}
+pub(crate) trait Kept: Registered<Holding: KeptRows> + Field<Key: KeyBytes> {}
+
+type KeyOf<H> = <<H as Holding>::Kind as Field>::Key;
+type RowOf<H> = <<H as Holding>::Kind as Field>::Row;
 
 /// A holding whose rows a store keeps under their keys.
-pub trait KeptRows: Holding {
+pub(crate) trait KeptRows: Holding {
     /// Every row with its key: a walk of the whole kind.
-    fn keyed(
-        &self,
-    ) -> impl Iterator<Item = (<Self::Kind as Field>::Key, &<Self::Kind as Field>::Row)>;
+    fn keyed(&self) -> impl Iterator<Item = (KeyOf<Self>, &RowOf<Self>)>;
 
     /// The holding of `rows`, each under the key a store kept it under, in
     /// key order; refused when a row is not one the holding can have under
     /// its key.
-    fn from_keyed(
-        rows: Vec<(<Self::Kind as Field>::Key, <Self::Kind as Field>::Row)>,
-    ) -> Result<Self, NotHeld>;
+    fn from_keyed(rows: Vec<(KeyOf<Self>, RowOf<Self>)>) -> Result<Self, NotHeld>;
 }
 
 /// Why rows a store kept under their keys are not a holding.
 #[derive(Debug, thiserror::Error)]
-pub enum NotHeld {
+pub(crate) enum NotHeld {
     #[error("the row kept under key {key} has key {own}")]
     OtherKey { key: String, own: String },
     #[error("the row kept under key {key} has no key")]
@@ -224,7 +227,7 @@ impl<K: Kind + Feeds> KeptRows for Table<K> {
 }
 
 /// Each kind of [`kept!`]'s list in turn, given to `kind`.
-pub trait EachKept {
+pub(crate) trait EachKept {
     type Error;
 
     fn kind<K: Kept>(&mut self) -> Result<(), Self::Error>;
@@ -244,14 +247,14 @@ macro_rules! kept {
 
         /// Gives `visit` each kind kept row by row, in the order of the
         /// list, test kinds last.
-        pub fn each_kept<V: EachKept>(visit: &mut V) -> Result<(), V::Error> {
+        pub(crate) fn each_kept<V: EachKept>(visit: &mut V) -> Result<(), V::Error> {
             $(visit.kind::<$kind>()?;)+
             $($(#[cfg(test)] visit.kind::<$test>()?;)+)?
             Ok(())
         }
 
         /// The fields of the kinds kept row by row, in the order of the list.
-        pub const KEPT: &[&str] = &[$(<$kind as Field>::FIELD,)+];
+        pub(crate) const KEPT: &[&str] = &[$(<$kind as Field>::FIELD,)+];
 
         /// Each kind kept row by row, test kinds too: its field, the type of
         /// its key and that type's name, for the tests that hold every kind's

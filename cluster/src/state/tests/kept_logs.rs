@@ -6,26 +6,64 @@
 //! opened again; and a keep writes exactly the rows the changes since the
 //! last keep touched, beside the rest written whole.
 
-#![allow(deprecated, reason = "tests build and read agreed states whole")]
-
-#[path = "same_state/adapter.rs"]
-#[allow(dead_code, reason = "the keeper's test uses a part of it")]
-mod adapter;
-#[path = "same_state/canonical.rs"]
+#[path = "../../../tests/same_state/canonical.rs"]
+#[allow(
+    clippy::duplicate_mod,
+    reason = "the node's own run of the logs (raft::machine) loads it too, where this module cannot reach"
+)]
 mod canonical;
-#[path = "same_state/generator.rs"]
-#[allow(dead_code, reason = "the keeper's test uses a part of it")]
+#[path = "../../../tests/same_state/generator.rs"]
+#[allow(
+    dead_code,
+    clippy::duplicate_mod,
+    reason = "the keeper's test uses a part of it; the node's own run of the logs loads it too"
+)]
 mod generator;
 
 use openraft::type_config::alias::{CommittedLeaderIdOf, LogIdOf};
 use openraft::vote::RaftLeaderId;
-use virtax_cluster::apply::apply_noting;
-use virtax_cluster::proto;
-use virtax_cluster::raft::Types;
-use virtax_cluster::state::keeper::{Keeper, KeptAt};
-use virtax_cluster::state::keys::{EachKept, each_kept};
-use virtax_cluster::state::{Kept, Rows, State, Tables, Touched};
 use virtax_machine::proto as model;
+
+use super::super::keeper::{Keeper, KeptAt};
+use super::super::keys::Kept;
+use super::super::keys::{EachKept, each_kept};
+use super::super::{Rows, State, Tables, Touched};
+use crate::apply::apply_noting;
+use crate::proto;
+use crate::raft::Types;
+
+/// A whole agreed state written out, given to the canonical form as a
+/// message.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Whole(Vec<u8>);
+
+impl prost::Message for Whole {
+    fn encode_raw(&self, into: &mut impl prost::bytes::BufMut) {
+        into.put_slice(&self.0);
+    }
+
+    fn merge_field(
+        &mut self,
+        number: u32,
+        wire: prost::encoding::WireType,
+        from: &mut impl prost::bytes::Buf,
+        context: prost::encoding::DecodeContext,
+    ) -> Result<(), prost::DecodeError> {
+        prost::encoding::skip_field(wire, number, from, context)
+    }
+
+    fn encoded_len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+fn whole(state: &State) -> Whole {
+    Whole(state.encode())
+}
 
 const STEPS: usize = 1_500;
 const SEEDS: [u64; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -104,7 +142,8 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
     let dir = tempfile::tempdir().expect("a directory");
     let place = dir.path().join("state");
     let mut keeper = Keeper::open(&place).expect("a store");
-    let mut state = adapter::hold_whole(&generator::start(rules, seed));
+    let mut state =
+        State::decode(&generator::start(rules, seed)).expect("a start the harness wrote reads");
     let mut pending = state.take_touched();
     let mut every = Every(seed * 31 + u64::from(rules));
     let mut until = 0;
@@ -147,8 +186,8 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
         };
         assert_eq!(kept_at, at(index as u64));
         assert_eq!(
-            canonical::canonical_unordered(unordered, &adapter::whole(&kept)),
-            canonical::canonical_unordered(unordered, &adapter::whole(&state)),
+            canonical::canonical_unordered(unordered, &whole(&kept)),
+            canonical::canonical_unordered(unordered, &whole(&state)),
             "seed {seed}, rules {rules}, change {index}: the store read back is the state"
         );
     }
@@ -158,8 +197,8 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
         panic!("seed {seed}, rules {rules}: the store holds nothing");
     };
     assert_eq!(
-        canonical::canonical_unordered(unordered, &adapter::whole(&kept)),
-        canonical::canonical_unordered(unordered, &adapter::whole(&state)),
+        canonical::canonical_unordered(unordered, &whole(&kept)),
+        canonical::canonical_unordered(unordered, &whole(&state)),
         "seed {seed}, rules {rules}: the store opened again is the last state"
     );
     ran

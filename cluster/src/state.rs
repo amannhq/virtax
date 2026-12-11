@@ -46,7 +46,13 @@
 //!    `cluster/examples/order.rs`, and the parts listed in
 //!    `cluster/examples/same.rs` and `cluster/examples/raise_copy.rs`), and
 //!    the snapshot test in `cluster/tests/agreeing.rs` makes a row of the
-//!    kind (it fails until one is made);
+//!    kind (it fails until one is made). The state's own tests name every
+//!    field of the rest: the literal of
+//!    `bytes::with_every_field_filled_each_is_written_once_in_number_order`
+//!    leaves the field and its rows are given with the tables'; and the
+//!    order run's test (`cluster/examples/order.rs`) takes a seed and a
+//!    length that hold two rows of the kind, or says the kind was never
+//!    reordered;
 //! 2. declare it, in a module of the group's own (its rows, its [`Kind`]:
 //!    field, key, row, indexes, `keyed` when a row can lack its key,
 //!    `taken_in` when its rows are worked out from the list, and its
@@ -109,15 +115,22 @@
 
 pub mod declare;
 pub mod derived;
-pub mod keeper;
-pub mod keys;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no node keeps its state here until rules 5")
+)]
+mod keeper;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the keeper, beside it, is its first user")
+)]
+mod keys;
 pub mod kinds;
 mod layer;
 pub mod table;
 pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef};
-pub use keys::{KEPT, Kept, KeyBytes, KeyUnread, from_key_bytes, from_record, key_bytes, record};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
 #[cfg(any(test, feature = "counted"))]

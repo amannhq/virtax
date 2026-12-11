@@ -6,8 +6,9 @@ use openraft::type_config::alias::{CommittedLeaderIdOf, LogIdOf};
 use openraft::vote::RaftLeaderId;
 
 use super::super::keeper::{Keeper, KeptAt, META, POSITION_FORM, REST_FORM, StoreUnreadable};
+use super::super::keys::Kept;
 use super::super::keys::{EachKept, KEPT, KeptRows, NotHeld, each_kept, key_bytes, record};
-use super::super::{Accounts, Kept, Placed, Rows, State, Touched, Wrote as Noted};
+use super::super::{Accounts, Placed, Rows, State, Touched, Wrote as Noted};
 use super::account;
 use super::holdings::{Clashing, Numbered, append, set};
 use super::keys::Seeded;
@@ -425,7 +426,7 @@ fn every_keep_reads_back_as_the_state_and_writes_what_was_touched() {
                 "seed {seed}, keep {index}: {:?}",
                 differing(&kept, &state)
             );
-            assert_eq!(*kept.derived(), state.test_tables().derived());
+            assert_eq!(*kept.derived(), state.test_tables(&super::ONLY).derived());
             if index % 20 == 0 {
                 drop(keeper);
                 keeper = Keeper::open(&place).expect("opens again");

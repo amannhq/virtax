@@ -23,23 +23,24 @@ use std::path::Path;
 use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable};
 use openraft::type_config::alias::{LogIdOf, StoredMembershipOf};
 
+use super::keys::Kept;
 use super::keys::{
     EachKept, KEPT, KeptRows, KeyUnread, NotHeld, each_kept, from_key_bytes, from_record,
     key_bytes, record,
 };
-use super::{Kept, Registered, Rows, State, Touched, Unreadable};
+use super::{Registered, Rows, State, Touched, Unreadable};
 use crate::raft::Types;
 
 /// The keyspace of what is not a kind's row.
-pub const META: &str = "#meta";
+pub(crate) const META: &str = "#meta";
 /// The key in [`META`] of the position the store stands for.
 const POSITION: &[u8] = b"position";
 /// The key in [`META`] of the rest, written whole.
 const REST: &[u8] = b"rest";
 /// The first byte of the position's value: its form.
-pub const POSITION_FORM: u8 = 1;
+pub(crate) const POSITION_FORM: u8 = 1;
 /// The first byte of the rest's value: its form.
-pub const REST_FORM: u8 = 1;
+pub(crate) const REST_FORM: u8 = 1;
 
 /// How much journal the store keeps before fjall flushes what holds the
 /// oldest journal file, as the log does.
@@ -48,26 +49,26 @@ const JOURNAL: u64 = 64 << 20;
 /// The position a keep stands for: the last entry applied, and the
 /// membership as of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct KeptAt {
-    pub applied: Option<LogIdOf<Types>>,
-    pub membership: StoredMembershipOf<Types>,
+pub(crate) struct KeptAt {
+    pub(crate) applied: Option<LogIdOf<Types>>,
+    pub(crate) membership: StoredMembershipOf<Types>,
 }
 
 /// What a keep wrote.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Wrote {
+pub(crate) struct Wrote {
     /// Rows put, new or replacing the row kept under their key.
-    pub put: u64,
+    pub(crate) put: u64,
     /// Rows taken out.
-    pub removed: u64,
+    pub(crate) removed: u64,
     /// The bytes of the rest, written whole.
-    pub rest: u64,
+    pub(crate) rest: u64,
 }
 
 /// Why a store is not read: it is not opened, and nothing is made anew over
 /// it.
 #[derive(Debug, thiserror::Error)]
-pub enum StoreUnreadable {
+pub(crate) enum StoreUnreadable {
     #[error("the store cannot be read: {0}")]
     Store(#[from] fjall::Error),
     #[error("the store holds {what} but no position")]
@@ -113,7 +114,7 @@ impl From<StoreUnreadable> for io::Error {
 }
 
 /// The state's store, kept row by row.
-pub struct Keeper {
+pub(crate) struct Keeper {
     database: Database,
     meta: Keyspace,
     kinds: BTreeMap<&'static str, Keyspace>,
@@ -146,7 +147,7 @@ impl Keeper {
     /// Opens the store at `at`, made whole beside its place first when there
     /// is none. A store that keeps rows of a kind this build does not keep
     /// row by row is refused.
-    pub fn open(at: &Path) -> io::Result<Self> {
+    pub(crate) fn open(at: &Path) -> io::Result<Self> {
         crate::raft::made::whole(at, |making| Self::found(making).map(drop))?;
         let keeper = Self::found(at)?;
         keeper.unknown()?;
@@ -198,7 +199,7 @@ impl Keeper {
     }
 
     /// The names of the keyspaces this build writes.
-    pub fn names(&self) -> Vec<&str> {
+    pub(crate) fn names(&self) -> Vec<&str> {
         std::iter::once(META)
             .chain(self.kinds.keys().copied())
             .collect()
@@ -211,7 +212,12 @@ impl Keeper {
     /// position. `touched` is what the changes since the last keep touched,
     /// laid over one another ([`Touched::then`]); `state` is the state after
     /// the last of them.
-    pub fn keep(&mut self, at: &KeptAt, touched: &Touched, state: &State) -> io::Result<Wrote> {
+    pub(crate) fn keep(
+        &mut self,
+        at: &KeptAt,
+        touched: &Touched,
+        state: &State,
+    ) -> io::Result<Wrote> {
         let mut batch = self.database.batch().durability(Some(PersistMode::SyncAll));
         let mut writing = Writing {
             kinds: &self.kinds,
@@ -245,7 +251,7 @@ impl Keeper {
     }
 
     /// The position the store stands for, `None` when it holds nothing yet.
-    pub fn position(&self) -> Result<Option<KeptAt>, StoreUnreadable> {
+    pub(crate) fn position(&self) -> Result<Option<KeptAt>, StoreUnreadable> {
         let snapshot = self.database.snapshot();
         Self::position_in(&snapshot, &self.meta)
     }
@@ -264,7 +270,7 @@ impl Keeper {
     /// The state the store holds and the position it stands for, read from
     /// one snapshot of the store; `None` when it holds nothing yet. Refused
     /// in words when anything in it is not what a keep writes.
-    pub fn read(&self) -> Result<Option<(KeptAt, State)>, StoreUnreadable> {
+    pub(crate) fn read(&self) -> Result<Option<(KeptAt, State)>, StoreUnreadable> {
         let snapshot = self.database.snapshot();
         let Some(at) = Self::position_in(&snapshot, &self.meta)? else {
             return match self.holding_anything(&snapshot)? {
