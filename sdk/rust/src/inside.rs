@@ -276,6 +276,35 @@ impl Client {
         )))
     }
 
+    pub(crate) async fn join_exec(
+        &self,
+        machine: MachineId,
+        name: String,
+        typed: impl Stream<Item = Typed> + Send + 'static,
+    ) -> Result<Answers<Written>, Error> {
+        let start = api::JoinRequest {
+            request: Some(api::join_request::Request::Start(api::JoinStart {
+                machine: machine.into(),
+                exec: name,
+            })),
+        };
+        let typed = typed.map(|typed| api::JoinRequest {
+            request: Some(api::join_request::Request::Typed(typed.wire())),
+        });
+        let written = self
+            .services
+            .inside
+            .clone()
+            .join(tokio_stream::once(start).chain(typed))
+            .await?;
+        Ok(Box::pin(written.into_inner().filter_map(
+            |written| match written {
+                Ok(written) => Written::from_wire(written).map(Ok),
+                Err(status) => Some(Err(Error::from(status))),
+            },
+        )))
+    }
+
     pub(crate) async fn tunnel(
         &self,
         machine: MachineId,

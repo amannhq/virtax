@@ -200,6 +200,30 @@ impl MachineHandle {
         self.client.exec(self.id.clone(), exec, typed).await
     }
 
+    /// Joins again a kept command by the name it was given ([`Exec::name`](crate::Exec::name)): what `typed` gives is
+    /// its input from now on, and the answer is what it writes from now on. The caller that had it is told
+    /// [`Written::Taken`](crate::Written::Taken).
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchExec`](crate::Missing::NoSuchExec) when no command of that name is kept, and the machine's
+    /// own refusals as [`MachineHandle::exec`] has them.
+    pub async fn join<S>(
+        &self,
+        name: impl Into<String>,
+        typed: S,
+    ) -> Result<
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<crate::Written, Error>> + Send>>,
+        Error,
+    >
+    where
+        S: tokio_stream::Stream<Item = crate::Typed> + Send + 'static,
+    {
+        self.client
+            .join_exec(self.id.clone(), name.into(), typed)
+            .await
+    }
+
     /// A connection to a port or a socket inside the machine that travels over the machine's own channel: it works
     /// for a machine with no net at all. What `sent` gives arrives there; the answer is what comes back.
     ///
