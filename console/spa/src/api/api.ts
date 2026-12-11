@@ -25,6 +25,7 @@ import type {
   NoFreePort,
   NoSuchPort,
   NoSuchRange,
+  NotAPort,
   NotForPorts,
   PortNotGiven,
   NotInRange,
@@ -222,11 +223,11 @@ export type Api = {
   port: {
     allocate(
       request: { range: RangeName; protocol: Protocol; address?: OutsideAddress; port?: PortNumber | Ports; to?: Target; from?: AddressBlock[] } & Described,
-    ): Answer<PublicPort | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoSuchDevice | NoLeader>;
+    ): Answer<PublicPort | NotAPort | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoSuchDevice | NoLeader>;
     get(request: { port: PortId }): Answer<PublicPort | NoSuchPort>;
     list(request: { range?: RangeName; machine?: MachineId } & Matching): Answer<{ ports: PublicPort[] }>;
     update(request: { port: PortId } & Described): Answer<PublicPort | NoSuchPort | NoLeader>;
-    point(request: { port: PortId; to?: Target }): Answer<PublicPort | NoSuchPort | NoSuchMachine | NoSuchDevice | NoLeader>;
+    point(request: { port: PortId; to?: Target }): Answer<PublicPort | NotAPort | NoSuchPort | NoSuchMachine | NoSuchDevice | NoLeader>;
     allow(request: { port: PortId; from?: AddressBlock[] }): Answer<PublicPort | NoSuchPort | NoLeader>;
     release(request: { port: PortId }): Answer<{ released: PortId } | NoSuchPort | NoLeader>;
   };
@@ -241,7 +242,7 @@ export type Api = {
         from?: AddressBlock[];
         keys?: { key: PublicKey; users?: string[]; name?: string }[];
       } & Described,
-    ): Answer<Gateway | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoInit | NotAKey | NoLeader>;
+    ): Answer<Gateway | NotAPort | NoSuchRange | NotInRange | NotForPorts | PortNotGiven | PortTaken | NoFreePort | NoSuchMachine | NoInit | NotAKey | NoLeader>;
     get(request: { gateway: GatewayId }): Answer<Gateway | NoSuchGateway>;
     list(request: { range?: RangeName; machine?: MachineId } & Matching): Answer<{ gateways: Gateway[] }>;
     update(request: { gateway: GatewayId } & Described): Answer<Gateway | NoSuchGateway | NoLeader>;
@@ -262,11 +263,11 @@ export type Api = {
         from?: AddressBlock[];
         proxyProtocol?: boolean;
       } & Described,
-    ): Answer<Host | HostNameTaken | NoSuchMachine | NoSuchCertificate | NoSuchIssuer | NotCovered | CannotProveWildcard | OutsideZones | NoIssuer | Unneeded | NoLeader>;
+    ): Answer<Host | NotAPort | HostNameTaken | NoSuchMachine | NoSuchCertificate | NoSuchIssuer | NotCovered | CannotProveWildcard | OutsideZones | NoIssuer | Unneeded | NoLeader>;
     get(request: { host: HostId }): Answer<Host | NoSuchHost>;
     list(request: { machine?: MachineId; certificate?: CertificateId } & Matching): Answer<{ hosts: Host[] }>;
     update(request: { host: HostId } & Described): Answer<Host | NoSuchHost | NoLeader>;
-    point(request: { host: HostId; to: HostTarget }): Answer<Host | NoSuchHost | NoSuchMachine | NoLeader>;
+    point(request: { host: HostId; to: HostTarget }): Answer<Host | NotAPort | NoSuchHost | NoSuchMachine | NoLeader>;
     certify(
       request: { host: HostId; certificate: CertificateId | { issuer: IssuerName } },
     ): Answer<Host | NoSuchHost | NoSuchCertificate | NoSuchIssuer | NotCovered | CannotProveWildcard | OutsideZones | Unneeded | NoLeader>;

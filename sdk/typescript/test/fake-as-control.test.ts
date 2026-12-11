@@ -340,7 +340,7 @@ test("a from that is no address block is refused where control's apply judges it
 });
 
 test("a key that is no key is refused after the range and before the machine is looked up", async () => {
-  expect(await failure(client.gateway.create({ range: "public", to: "mch_none", keys: [{ key: "not a key" }] }))).toMatchObject({ class: "invalid", code: "not-a-key", message: "this is not a public key in OpenSSH's form" });
+  expect(await failure(client.gateway.create({ range: "public", to: "mch_none", keys: [{ key: "not a key" }] }))).toEqual({ class: "invalid", code: "not-a-key", message: "this is not a public key in OpenSSH's form" });
   expect(await failure(client.gateway.create({ range: "public", to: "mch_none", keys: [{ key: "ssh-ed25519 AAAA" }] }))).toMatchObject({ code: "not-a-key" });
   expect(await failure(client.gateway.create({ range: "nowhere", keys: [{ key: "not a key" }] }))).toMatchObject({ code: "no-such-range" });
   expect(await failure(client.gateway.create({ range: "public", to: "mch_none", keys: [{ key: KEY }] }))).toMatchObject({ code: "no-such-machine" });
@@ -359,19 +359,20 @@ test("pairs of refusals answer the check control makes first", async () => {
   await client.host.create({ hostname: "taken.example.com", to: { machine, port: 80 } });
   const other = await client.certificate.issue({ hostnames: ["other.example.com"], issuer: "internal" });
   await client.port.allocate({ range: "public", protocol: "tcp", address: "198.51.100.1", port: 2222 });
-  const outOfRange = { code: "malformed", what: "a port from 1 to 65535" };
+  const notAPort = (fields: Record<string, unknown>) => ({ code: "not-a-port", ...fields });
+  const outOfRange = notAPort({ port: 70000 });
   const pairs: [string, () => Promise<unknown>, Record<string, unknown>][] = [
     ["name taken × missing machine", () => client.host.create({ hostname: "taken.example.com", to: { machine: "mch_none", port: 80 } }), { code: "host-name-taken" }],
-    ["name taken × port 70000", () => client.host.create({ hostname: "taken.example.com", to: { machine, port: 70000 } }), { code: "host-name-taken" }],
+    ["name taken × port 70000", () => client.host.create({ hostname: "taken.example.com", to: { machine, port: 70000 } }), outOfRange],
     ["name taken × missing certificate", () => client.host.create({ hostname: "taken.example.com", to: { machine, port: 80 }, certificate: "crt_none" }), { code: "host-name-taken" }],
     ["name taken × certificate not covering", () => client.host.create({ hostname: "taken.example.com", to: { machine, port: 80 }, certificate: other }), { code: "host-name-taken" }],
-    ["missing machine × port 70000", () => client.host.create({ hostname: "a.example.com", to: { machine: "mch_none", port: 70000 } }), { code: "no-such-machine" }],
+    ["missing machine × port 70000", () => client.host.create({ hostname: "a.example.com", to: { machine: "mch_none", port: 70000 } }), outOfRange],
     ["missing machine × missing certificate", () => client.host.create({ hostname: "a.example.com", to: { machine: "mch_none", port: 80 }, certificate: "crt_none" }), { code: "no-such-machine" }],
     ["host port 70000 × missing certificate", () => client.host.create({ hostname: "a.example.com", to: { machine, port: 70000 }, certificate: "crt_none" }), outOfRange],
     ["port 70000 × bad address", () => client.port.allocate({ range: "public", protocol: "tcp", port: 70000, address: "192.0.2.1" }), outOfRange],
-    ["port 70000 × web range", () => client.port.allocate({ range: "web", protocol: "tcp", port: 70000 }), { code: "not-for-ports" }],
-    ["span ending before it begins", () => client.port.allocate({ range: "public", protocol: "tcp", port: { from: 3000, to: 2000 } }), { code: "malformed", what: "a span of ports whose first is not after its last" }],
-    ["span ending above 65535", () => client.port.allocate({ range: "public", protocol: "tcp", port: { from: 65000, to: 65536 } }), outOfRange],
+    ["port 70000 × web range", () => client.port.allocate({ range: "web", protocol: "tcp", port: 70000 }), outOfRange],
+    ["span ending before it begins", () => client.port.allocate({ range: "public", protocol: "tcp", port: { from: 3000, to: 2000 } }), notAPort({ ports: { from: 3000, to: 2000 } })],
+    ["span ending above 65535", () => client.port.allocate({ range: "public", protocol: "tcp", port: { from: 65000, to: 65536 } }), notAPort({ ports: { from: 65000, to: 65536 } })],
     ["to.port 70000 × not-for-ports", () => client.port.allocate({ range: "web", protocol: "tcp", to: { machine, net, port: 70000 } }), outOfRange],
     ["to.port 70000 × port-not-given", () => client.port.allocate({ range: "public", protocol: "tcp", port: 50000, to: { machine, net, port: 70000 } }), outOfRange],
     ["one port taken", () => client.port.allocate({ range: "public", protocol: "tcp", address: "198.51.100.1", port: 2222 }), { class: "conflict", code: "port-taken", port: 2222, address: "198.51.100.1" }],

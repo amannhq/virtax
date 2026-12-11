@@ -1,5 +1,4 @@
-import { afterAll, beforeAll, expect, mock, test } from "bun:test";
-import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { beforeAll, expect, test } from "bun:test";
 import type { SecretStore } from "../src/api/types/model";
 
 type Kit = {
@@ -13,17 +12,10 @@ type Kit = {
 let kit: Kit;
 
 beforeAll(async () => {
-  GlobalRegistrator.register({ width: 1440, height: 900 });
-  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   const React = await import("react");
-  mock.module("../src/ui/sheet", () => ({ Sheet: ({ children }: { children: React.ReactNode }) => React.createElement("div", null, children) }));
   const { createRoot } = await import("react-dom/client");
   const { ReplaceAll, replaceReady } = await import("../src/console/secrets/replace-all");
   kit = { React, act: React.act, createRoot, ReplaceAll, replaceReady };
-});
-
-afterAll(async () => {
-  await GlobalRegistrator.unregister();
 });
 
 const store = { id: "sto_1", name: "app", secrets: ["token"], labels: {}, tags: [] } as unknown as SecretStore;
@@ -50,6 +42,11 @@ test("removing the last pair of the form leaves Replace all secrets off", async 
   expect(buttons("Remove")).toEqual([]);
   const [submit] = buttons("Replace all secrets");
   expect(submit?.disabled).toBe(true);
+  const wrapper = submit!.parentElement!;
+  await act(async () => wrapper.dispatchEvent(new FocusEvent("focusin", { bubbles: true })));
+  await act(async () => wrapper.focus());
+  await act(async () => new Promise((later) => setTimeout(later, 50)));
+  expect(document.querySelector("[role=tooltip]")?.textContent).toBe("Add at least one secret");
   await act(async () => shown.unmount());
   root.remove();
 });

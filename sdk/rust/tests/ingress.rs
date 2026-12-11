@@ -10,7 +10,7 @@ use tonic::Code;
 use virtax::{
     AskedPort, CertificateChoice, CertificateId, Class, Conflict, Error, Exhausted, HostMode,
     HostTarget, Invalid, IssuerName, Missing, Password, PortProtocol, Ports, RecordKind, SecretRef,
-    Target,
+    Target, Unavailable,
 };
 use virtax_client::api;
 use virtax_cluster_proto as c;
@@ -383,6 +383,35 @@ fn table() -> Vec<Sent> {
             shown: &["range public", "port 22"],
             class: Class::Invalid,
             is: |e| matches!(e, Error::Invalid(Invalid::PortNotGiven { port: 22, .. })),
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "this is not a public key in OpenSSH's form",
+            name: "virtax.cluster.NotAKey",
+            detail: c::NotAKey {}.encode_to_vec(),
+            shown: &[],
+            class: Class::Invalid,
+            is: |e| matches!(e, Error::Invalid(Invalid::NotAKey)),
+        },
+        Sent {
+            code: Code::Unavailable,
+            sentence: "the cluster's nodes do not all run a build that can do this yet",
+            name: "virtax.control.machine.RulesNotAgreed",
+            detail: api::machine::RulesNotAgreed {
+                needs: 2,
+                agreed: 1,
+                waits_for: vec!["worker-1".into()],
+            }
+            .encode_to_vec(),
+            shown: &["needs 2", "agreed 1", "waits for worker-1"],
+            class: Class::Unavailable,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Unavailable(Unavailable::RulesNotAgreed { needs: 2, agreed: 1, waits_for })
+                        if waits_for.len() == 1
+                )
+            },
         },
         Sent {
             code: Code::InvalidArgument,

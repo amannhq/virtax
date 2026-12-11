@@ -405,6 +405,15 @@ impl Serialize for Error {
                 out.field("machine", machine)?;
                 out.field("on", on)?
             }
+            Self::Unavailable(Unavailable::RulesNotAgreed {
+                needs,
+                agreed,
+                waits_for,
+            }) => {
+                out.field("needs", needs)?;
+                out.field("agreed", agreed)?;
+                out.field("waitsFor", waits_for)?
+            }
         }
         out.end()
     }
@@ -454,7 +463,7 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
             out.field("name", name)?;
             out.field("zone", zone)
         }
-        Invalid::NoIssuer => Ok(()),
+        Invalid::NoIssuer | Invalid::NotAKey => Ok(()),
         Invalid::OutsideZones { hostname } | Invalid::CannotProveWildcard { hostname } => {
             out.field("hostname", hostname)
         }

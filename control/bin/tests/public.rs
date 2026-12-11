@@ -625,7 +625,7 @@ async fn a_number_that_is_not_a_port_is_refused_where_it_arrives_and_nothing_is_
         ];
         for (port, refused) in asked {
             assert_eq!(
-                not_a_port(ports.allocate(allocating(port.clone(), target(80))).await),
+                not_a_port(ports.allocate(allocating(port, target(80))).await),
                 refused
             );
             assert_eq!(not_a_port(gateways.create(creating(port)).await), refused);

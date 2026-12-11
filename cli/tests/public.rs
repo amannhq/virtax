@@ -975,6 +975,36 @@ async fn a_set_all_with_no_secret_is_refused_before_anything_is_called() {
 }
 
 #[tokio::test]
+async fn a_secret_whose_value_is_empty_is_sent_as_a_secret() {
+    let api = serve().await;
+    let env = api.home.join("empty.env");
+    std::fs::write(&env, "TOKEN=\n").expect("an env file");
+    let empty = api.home.join("empty");
+    std::fs::write(&empty, "").expect("an empty file");
+    let env = env.to_string_lossy().into_owned();
+    let empty = format!("EMPTY={}", empty.to_string_lossy());
+    let out = vx(
+        &api,
+        &[
+            "secret",
+            "set-all",
+            "s-1",
+            "--env-file",
+            &env,
+            "--secret",
+            &empty,
+        ],
+    )
+    .await;
+    assert_eq!(text(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        api.heard(),
+        vec!["secret.set_all [(\"EMPTY\", \"\"), (\"TOKEN\", \"\")]".to_owned()]
+    );
+}
+
+#[tokio::test]
 async fn a_number_that_is_not_a_port_is_an_invalid_failure_with_what_was_asked() {
     let api = serve().await;
     let out = vx(&api, &["port", "allocate", "edge", "tcp", "--port", "8080"]).await;

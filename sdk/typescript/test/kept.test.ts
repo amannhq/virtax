@@ -38,3 +38,13 @@ test("a time to live of 0 given is still refused by control with its words", asy
   expect((refused as VirtaxError).failure).toMatchObject({ class: "invalid", code: "not-given", field: "ttl", message: "the request leaves out ttl" });
   expect((await client.zone.get(zone)).records).toEqual([]);
 });
+
+test("what Zone.Set leaves out is named in control's order: zone, name, values, then ttl", async () => {
+  const named = async (record: Parameters<Client["zone"]["set"]>[1]) =>
+    ((await client.zone.set(zone, record).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    )) as VirtaxError).failure;
+  expect(await named({ name: "www.apps.example.com", kind: "a", values: [], ttl: 0 })).toMatchObject({ code: "not-given", field: "values", message: "the request leaves out values" });
+  expect(await named({ name: "", kind: "a", values: [], ttl: 0 })).toMatchObject({ code: "not-given", field: "name" });
+});
