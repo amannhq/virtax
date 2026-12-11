@@ -3,6 +3,7 @@
 
 use virtax_machine::proto as model;
 
+use super::derived::{Derived, LayerRef};
 use super::kinds::Feeds;
 use super::table::Kind;
 use crate::proto;
@@ -31,7 +32,13 @@ index!(
 
 indexes!(pub PointIndexes for Points { ByDisk });
 
-impl Feeds for Points {}
+/// A point refers to the state layer its state is kept in, named by it.
+impl Feeds for Points {
+    fn feed(derived: &mut Derived, before: Option<&model::Point>, after: Option<&model::Point>) {
+        let state = |point: &model::Point| LayerRef::State(point.id.clone());
+        derived.layers.moved(before.map(state), after.map(state));
+    }
+}
 
 /// What was taken of each point, by the point (a hidden one too): a report
 /// that a point was taken puts it in place or last, and it is otherwise
@@ -57,7 +64,31 @@ index!(
 
 indexes!(pub TakenIndexes for Taken { ByMachine });
 
-impl Feeds for Taken {}
+/// What was taken of a point refers to the point's state layer and to every
+/// memory layer of its regions, each as often as it names it.
+impl Feeds for Taken {
+    fn feed(
+        derived: &mut Derived,
+        before: Option<&proto::PointTaken>,
+        after: Option<&proto::PointTaken>,
+    ) {
+        derived.layers.moved(
+            before.into_iter().flat_map(referred),
+            after.into_iter().flat_map(referred),
+        );
+    }
+}
+
+/// The layers `taken` refers to.
+fn referred(taken: &proto::PointTaken) -> impl Iterator<Item = LayerRef> + '_ {
+    let memory = taken
+        .taken
+        .iter()
+        .flat_map(|made| made.memory.iter())
+        .flat_map(|region| region.layers.iter())
+        .map(|layer| LayerRef::Memory(layer.clone()));
+    std::iter::once(LayerRef::State(taken.point.clone())).chain(memory)
+}
 
 /// `rest` with `points` and `taken` put in their order, for the tests that
 /// build a state by hand.

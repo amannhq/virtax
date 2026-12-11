@@ -1324,4 +1324,5 @@ pub(crate) mod allocations {
 mod bytes;
 mod derived;
 mod indexes;
+mod points;
 mod writes;
