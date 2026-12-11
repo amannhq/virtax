@@ -135,7 +135,22 @@ crate::index!(
         .alone
         .clone()
 );
-crate::indexes!(pub CertificateIndexes for Certificates { CertificateByAlone });
+crate::index!(
+    /// A certificate kept in secrets by each secret it is kept in, as
+    /// (store, name).
+    pub CertificateBySecret on Certificates: (String, String) = |kept: &proto::KeptCertificate| kept
+        .certificate
+        .as_ref()
+        .and_then(|certificate| match &certificate.source {
+            Some(proto::certificate::Source::Secrets(from)) => Some(from),
+            _ => None,
+        })
+        .into_iter()
+        .flat_map(|from| from.certificate.iter().chain(from.key.iter()))
+        .map(|secret| (secret.store.clone(), secret.name.clone()))
+        .collect::<std::collections::BTreeSet<_>>()
+);
+crate::indexes!(pub CertificateIndexes for Certificates { CertificateByAlone, CertificateBySecret });
 
 impl Field for Certificates {
     const FIELD: &'static str = "certificates";
@@ -253,8 +268,19 @@ impl Field for Credentials {
     type Row = proto::KeptCredential;
 }
 
+crate::index!(
+    /// A credential whose password is a secret by that secret, as (store,
+    /// name).
+    pub CredentialBySecret on Credentials: (String, String) = |kept: &proto::KeptCredential| kept
+        .credential
+        .as_ref()
+        .and_then(|credential| credential.secret.as_ref())
+        .map(|secret| (secret.store.clone(), secret.name.clone()))
+);
+crate::indexes!(pub CredentialIndexes for Credentials { CredentialBySecret });
+
 impl Kind for Credentials {
-    type Indexes = NoIndexes;
+    type Indexes = CredentialIndexes;
 
     fn key(row: &proto::KeptCredential) -> String {
         row.credential

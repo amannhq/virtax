@@ -3388,12 +3388,8 @@ fn refers_to_secret(state: &State, secret: &model::SecretRef) -> bool {
     }) || registries::refers_to(state, secret)
         || state
             .table::<Certificates>()
-            .in_order()
-            .filter_map(|kept| kept.certificate.as_ref())
-            .any(|certificate| {
-                matches!(&certificate.source, Some(proto::certificate::Source::Secrets(from))
-                    if from.certificate.as_ref() == Some(secret) || from.key.as_ref() == Some(secret))
-            })
+            .count::<crate::state::CertificateBySecret>(&(secret.store.clone(), secret.name.clone()))
+            > 0
 }
 
 fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {
