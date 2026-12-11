@@ -1,6 +1,10 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -36,8 +40,8 @@ const LIVE: &str = "d1-live";
 
 /// A machine running on w1 with its disk d1, two places granted to the
 /// disk's live layer by w1 (its reports 1 and 2), moving to w2.
-fn moving() -> proto::State {
-    let mut state = proto::State::default();
+fn moving() -> State {
+    let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
         done(apply(
             &mut state,
@@ -168,7 +172,7 @@ fn switch(held: &[u64]) -> proto::Switch {
     }
 }
 
-fn holders(state: &proto::State) -> Vec<(u64, String)> {
+fn holders(state: &State) -> Vec<(u64, String)> {
     state
         .segments
         .iter()
@@ -220,7 +224,7 @@ fn a_switch_as_expected_places_the_machine_on_the_worker_it_moves_to_with_its_vo
 #[test]
 fn a_switch_the_state_is_not_as_expected_for_is_refused_and_changes_nothing() {
     let base = moving();
-    let mut cases: Vec<(&str, proto::State, proto::Switch)> = vec![
+    let mut cases: Vec<(&str, State, proto::Switch)> = vec![
         ("a place it does not name", base.clone(), switch(&[7])),
         ("a place not held", base.clone(), switch(&[7, 9, 11])),
         (
@@ -402,7 +406,7 @@ fn back() -> proto::Change {
     }))
 }
 
-fn switched(rules: u32) -> proto::State {
+fn switched(rules: u32) -> State {
     let mut state = moving();
     state.rules = rules;
     done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
@@ -616,7 +620,7 @@ fn a_moving_machine_is_neither_plugged_nor_unplugged_until_its_move_is_over() {
 
 #[test]
 fn a_block_plugged_into_a_running_machine_is_open_on_its_worker_and_moves_with_it() {
-    fn plugged_of(state: &proto::State, name: &str) -> Option<(Option<String>, Option<String>)> {
+    fn plugged_of(state: &State, name: &str) -> Option<(Option<String>, Option<String>)> {
         state
             .volumes
             .iter()
@@ -824,7 +828,7 @@ fn a_block_another_worker_still_has_open_is_not_plugged_until_it_lets_it_go() {
 
 /// The machine m1 running on w1, with the disk d2 plugged into it as block
 /// "extra": open and held on w1, nothing of its live layer in the pool yet.
-fn plugged() -> proto::State {
+fn plugged() -> State {
     let mut state = moving();
     state.machines[0].moving = None;
     done(apply(
@@ -874,7 +878,7 @@ fn volume_of<'a>(state: &'a proto::State, name: &str) -> &'a proto::Volume {
         .expect("the volume")
 }
 
-fn dropped(state: &mut proto::State, by: &str, sequence: u64, volume: &str) {
+fn dropped(state: &mut State, by: &str, sequence: u64, volume: &str) {
     done(apply(
         state,
         report(
@@ -931,7 +935,7 @@ fn an_unplugged_disk_stays_held_by_its_worker_until_it_lets_it_go_and_no_other_w
     );
 }
 
-fn transition(state: &mut proto::State, sequence: u64, to: Phase) {
+fn transition(state: &mut State, sequence: u64, to: Phase) {
     done(apply(
         state,
         report(
@@ -957,7 +961,7 @@ fn copy_of(id: &str, disk: &str) -> proto::Change {
     }))
 }
 
-fn chain_of(state: &proto::State, volume: &str) -> Vec<(String, Is)> {
+fn chain_of(state: &State, volume: &str) -> Vec<(String, Is)> {
     volume_of(state, volume)
         .chain
         .iter()
@@ -1180,7 +1184,7 @@ fn told_phase(sequence: u64, to: Phase) -> proto::Change {
 
 /// A machine switched to w2 in `phase`, as the second or third rules have
 /// it: still arriving from w1, though w2 runs it, or holds it paused.
-fn switched_in(rules: u32, phase: Phase) -> proto::State {
+fn switched_in(rules: u32, phase: Phase) -> State {
     let mut state = moving();
     state.rules = rules;
     state.machines[0].set_phase(phase);
