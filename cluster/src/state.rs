@@ -18,31 +18,38 @@
 //!
 //! # How to convert a kind
 //!
-//! A pull request moves one kind, or a few that are written together:
+//! A pull request moves one kind, or a few that are written together, in
+//! three steps:
 //!
-//! 1. its field's name goes into `HELD` in `cluster/protocol/build.rs`: the
-//!    field leaves the generated state, and every use of it stops compiling;
-//! 2. in [`kinds`]: the [`Kind`] (field, key, row, indexes, and `keyed` when
-//!    a row can lack its key), its field in `Touched`, its [`Held`] and
-//!    [`Feeds`] impls, and its line in the `held!` list, the one list of held
-//!    kinds that `Tables` and its reading, writing, measuring and
-//!    `Tables::derived` are made from, so a kind held is never left out of
-//!    one of them. A holding that is not a [`Table`] joins the same list
-//!    through [`Holding`];
-//! 3. what it feeds: a kind whose rows refer to something worked out from
-//!    several kinds ([`Derived`]) feeds it in [`Feeds::feed`], from the row
-//!    before and after each write, and its test runs
-//!    `tests::derived::fed_is_built_again` for it, so that after every write
-//!    of a random run what the writes fed is what the state's bytes build
-//!    again;
-//! 4. every reader and writer goes through [`State::table`], [`State::put`]
+//! 1. register it, one line in each of two lists: its field in `HELD` in
+//!    `cluster/protocol/build.rs` (the field leaves the generated state, and
+//!    every use of it stops compiling), and `field: Table<Kind>` in the
+//!    `held!` list in [`kinds`]. That list makes everything else a kind
+//!    needs: its place in [`Tables`] and in [`Touched`], its [`Held`] and
+//!    [`Registered`] impls, its reading, writing, measuring and
+//!    [`Derived`] feeding, and the field-named calls tools use
+//!    ([`State::differing_tables`], [`State::rows_of`],
+//!    [`State::put_again`]). A test holds the two lists to the same fields.
+//!    In both, and in every other list, each item stands on its own line in
+//!    the order the agreed state declares its fields, never appended at the
+//!    end, so that groups registering at once merge without a conflict. A
+//!    holding that is not a [`Table`] joins the same list through
+//!    [`Holding`];
+//! 2. declare it, in a module of the group's own (its rows, its [`Kind`]:
+//!    field, key, row, indexes, `keyed` when a row can lack its key,
+//!    `taken_in` when its rows are worked out from the list, and its
+//!    [`Feeds`] impl, which feeds nothing unless its rows refer to something
+//!    derived from several kinds, [`Derived`]); one `pub mod` and one `pub
+//!    use` line in this file. A kind that feeds runs
+//!    `tests::derived::fed_is_built_again` for itself;
+//! 3. move every reader and writer onto [`State::table`], [`State::put`]
 //!    and [`State::delete`]. Where today's code walks the list and its order
 //!    reaches an outcome, the agreed bytes or an answer (the kind's identity
-//!    sheet says where), it walks [`Table::in_order`] or
-//!    [`Table::by_in_order`]; elsewhere a key or an index;
-//! 5. its proofs: same_state on every seed and rules against fixtures the
-//!    base wrote, an index against a scan after every write, and its seeded
-//!    faults in `cluster/tests/same-state/faults.d/<kind>.list`, each caught.
+//!    sheet says where), it walks [`Table::in_order`] (from either end) or
+//!    [`Table::by_in_order`]; elsewhere a key or an index. Then its proofs:
+//!    same_state on every seed and rules against fixtures the base wrote, an
+//!    index against a scan after every write, and its seeded faults in
+//!    `cluster/tests/same-state/faults.d/<group>.list`, each caught.
 //!
 //! # How to add an index
 //!
@@ -99,7 +106,7 @@ pub mod table;
 pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef};
-pub use kinds::{Accounts, Feeds, Held, Holding, Tables, Unreadable};
+pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
@@ -257,12 +264,32 @@ impl State {
         &self.derived
     }
 
+    /// The fields of the kinds held as tables whose rows, or their order,
+    /// differ from `other`'s: for tools that say where two states part.
+    pub fn differing_tables(&self, other: &Self) -> Vec<&'static str> {
+        self.tables.differing(&other.tables)
+    }
+
+    /// How many rows the kind held under `field` has; `None` when the field
+    /// is not held as a table.
+    pub fn rows_of(&self, field: &str) -> Option<usize> {
+        self.tables.rows_of(field)
+    }
+
+    /// Puts the rows of the kind held under `field` again by its own writes,
+    /// taking them in the order `order` gives by their places in the blob (a
+    /// permutation of `0..rows`), for the tools that show an order decides
+    /// nothing; `false` when the field is not held as a table.
+    pub fn put_again(&mut self, field: &str, order: &[usize]) -> bool {
+        kinds::put_again(self, field, order)
+    }
+
     /// What is derived once a write of `K` replaces `before` with `after`,
     /// worked out on a copy before the write is made, as a table works out a
     /// put before it changes anything: should feeding fail (a count taken
     /// from a value no row stood for panics), the rows, what is derived and
     /// what is touched are all left as they were.
-    fn fed<K: Held>(&self, before: Option<&K::Row>, after: Option<&K::Row>) -> Derived {
+    fn fed<K: Feeds>(&self, before: Option<&K::Row>, after: Option<&K::Row>) -> Derived {
         let mut derived = self.derived.clone();
         K::feed(&mut derived, before, after);
         derived

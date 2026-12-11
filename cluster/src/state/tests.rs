@@ -1221,3 +1221,48 @@ mod bytes;
 mod derived;
 mod indexes;
 mod writes;
+
+#[test]
+fn the_kinds_held_are_the_fields_the_protocol_leaves_out_of_the_rest() {
+    let mut held = super::Tables::FIELDS.to_vec();
+    let mut left_out = proto::HELD_FIELDS.to_vec();
+    held.sort_unstable();
+    left_out.sort_unstable();
+    assert_eq!(
+        held, left_out,
+        "a field in HELD (build.rs) is in the held! list, and the other way round"
+    );
+}
+
+#[test]
+fn a_kind_is_reached_by_its_field_for_its_length_its_order_and_how_two_states_differ() {
+    let mut state = State::from(proto::State::default());
+    for issuer in ["a", "b", "c"] {
+        let Ok(_) = state.put::<Accounts>(account(issuer, "x", 1));
+    }
+    assert_eq!(state.rows_of("accounts"), Some(3));
+    assert_eq!(state.rows_of("machines"), None, "a field of the rest");
+    let before = state.clone();
+    let _ = state.take_touched();
+    assert!(state.put_again("accounts", &[2, 0, 1]));
+    assert!(!state.put_again("machines", &[0]));
+    assert_eq!(
+        issuers(state.table::<Accounts>()),
+        ["c", "a", "b"],
+        "in the order given, by blob place"
+    );
+    assert_eq!(state.differing_tables(&before), ["accounts"]);
+    assert_eq!(state.differing_tables(&state.clone()), Vec::<&str>::new());
+    assert_eq!(
+        state.take_touched().kinds().collect::<Vec<_>>(),
+        ["accounts"],
+        "put again by its own writes, which are noted"
+    );
+    let backwards: Vec<String> = state
+        .table::<Accounts>()
+        .in_order()
+        .rev()
+        .map(|row| row.issuer.clone())
+        .collect();
+    assert_eq!(backwards, ["b", "a", "c"], "in_order walks from either end");
+}

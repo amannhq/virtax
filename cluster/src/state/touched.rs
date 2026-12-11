@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::kinds::{Accounts, Held};
+use super::kinds::{Registered, Slots};
 use super::table::Kind;
 
 /// A row with the number of its place in blob order. Rows are written in
@@ -74,31 +74,29 @@ impl<K: Kind> std::fmt::Debug for Rows<K> {
 /// were is dropped.
 #[derive(Default)]
 pub struct Touched {
-    accounts: Option<Rows<Accounts>>,
+    pub(super) slots: Slots,
 }
 
 impl Touched {
     /// What `K`'s rows came to; `None` when none was touched.
-    pub fn of<K: Held>(&self) -> Option<&Rows<K>> {
+    pub fn of<K: Registered>(&self) -> Option<&Rows<K>> {
         K::touched(self).as_ref()
     }
 
     /// The kinds touched, by field, in order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        [self.accounts.is_some().then_some(Accounts::FIELD)]
-            .into_iter()
-            .flatten()
+        self.slots.kinds()
     }
 
     pub fn is_empty(&self) -> bool {
         self.kinds().next().is_none()
     }
 
-    pub(super) fn whole<K: Held>(&mut self) {
+    pub(super) fn whole<K: Registered>(&mut self) {
         *K::touched_mut(self) = Some(Rows::Whole);
     }
 
-    pub(super) fn wrote<K: Held>(
+    pub(super) fn wrote<K: Registered>(
         &mut self,
         key: K::Key,
         before: Option<Placed<K::Row>>,
@@ -119,14 +117,6 @@ impl Touched {
         if changed.is_empty() {
             *rows = None;
         }
-    }
-
-    pub(super) fn accounts(&self) -> &Option<Rows<Accounts>> {
-        &self.accounts
-    }
-
-    pub(super) fn accounts_mut(&mut self) -> &mut Option<Rows<Accounts>> {
-        &mut self.accounts
     }
 }
 

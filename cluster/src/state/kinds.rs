@@ -4,31 +4,73 @@
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
+use super::State;
 use super::derived::Derived;
 use super::table::{Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
 use crate::proto;
 
-/// The one list of the kinds held in [`Tables`], each by its field and its
-/// holding. Taking a state in, writing it out, measuring it and working out
-/// what is derived from its rows all go through this list, so a kind listed
-/// is read, written and fed alike, and none can be held and left out of one.
+/// The one list of the kinds held in [`Tables`], one line a kind: its
+/// field, and its holding of its kind (`accounts: Table<Accounts>`). Taking
+/// a state in, writing it out, measuring it, working out what is derived
+/// from its rows, noting what its writes touched and reaching each kind's
+/// holding all go through this list, so a kind listed is read, written, fed
+/// and followed alike, and none can be held and left out of one.
 macro_rules! held {
-    ($($field:ident: $holding:ty),+ $(,)?) => {
+    ($($field:ident: $holding:ident<$kind:ty>),+ $(,)?) => {
         /// Every kind held as a table.
         #[derive(Debug, Clone, Default, PartialEq)]
         pub struct Tables {
-            $($field: $holding,)+
+            $($field: $holding<$kind>,)+
         }
 
+        /// What each kind's rows came to since the last take, by kind.
+        #[derive(Default)]
+        pub(super) struct Slots {
+            $($field: Option<Rows<$kind>>,)+
+        }
+
+        impl Slots {
+            /// The kinds touched, by field, in the order of the list.
+            pub(super) fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
+                [$(self.$field.is_some().then_some(<$kind as Kind>::FIELD),)+]
+                    .into_iter()
+                    .flatten()
+            }
+        }
+
+        $(impl Registered for $kind {
+            type Holding = $holding<$kind>;
+
+            fn holding(tables: &Tables) -> &Self::Holding {
+                &tables.$field
+            }
+
+            fn holding_mut(tables: &mut Tables) -> &mut Self::Holding {
+                &mut tables.$field
+            }
+
+            fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+                &touched.slots.$field
+            }
+
+            fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+                &mut touched.slots.$field
+            }
+        })+
+
         impl Tables {
+            /// The fields of the kinds held, in the order of the list: the
+            /// protocol's `HELD_FIELDS`, which a test holds it to.
+            pub const FIELDS: &'static [&'static str] = &[$(<$kind as Kind>::FIELD,)+];
+
             /// Every kind held as a table, read from a whole agreed state
             /// written out, in the order it lists them.
             pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
-                $(<$holding as Holding>::whole(touched);)+
+                $(touched.whole::<$kind>();)+
                 untallied(|| -> Result<Self, Unreadable> {
                     Ok(Self {
-                        $($field: <$holding as Holding>::of(read::<<$holding as Holding>::Kind>(whole)?)?,)+
+                        $($field: <$holding<$kind> as Holding>::of(read::<$kind>(whole)?)?,)+
                     })
                 })
             }
@@ -36,7 +78,7 @@ macro_rules! held {
             /// Every kind taken in whole with none of its rows: the tables
             /// of an agreed state given without them.
             pub(super) fn none(touched: &mut Touched) -> Self {
-                $(<$holding as Holding>::whole(touched);)+
+                $(touched.whole::<$kind>();)+
                 Self::default()
             }
 
@@ -65,6 +107,36 @@ macro_rules! held {
                     derived
                 })
             }
+
+            /// The fields of the kinds whose rows, or their order, differ
+            /// from `other`'s, in the order of the list.
+            pub(super) fn differing(&self, other: &Self) -> Vec<&'static str> {
+                let mut differing = Vec::new();
+                $(if self.$field != other.$field {
+                    differing.push(<$kind as Kind>::FIELD);
+                })+
+                differing
+            }
+
+            /// How many rows the kind held under `field` has; `None` when no
+            /// kind is held under it.
+            pub(super) fn rows_of(&self, field: &str) -> Option<usize> {
+                $(if field == <$kind as Kind>::FIELD {
+                    return Some(self.$field.len());
+                })+
+                None
+            }
+        }
+
+        /// The rows of the kind held under `field` put again by its own
+        /// writes, taken in the order `order` gives by their places in the
+        /// blob; `false` when no kind is held under it.
+        pub(super) fn put_again(state: &mut State, field: &str, order: &[usize]) -> bool {
+            $(if field == <$kind as Kind>::FIELD {
+                <$holding<$kind> as Holding>::put_again(state, order);
+                return true;
+            })+
+            false
         }
     };
 }
@@ -82,11 +154,22 @@ pub trait Feeds: Kind {
     }
 }
 
+/// A kind in [`held!`]'s list: where its holding is in [`Tables`] and where
+/// what its writes touched is in [`Touched`]. The list implements it, and
+/// nothing else does.
+pub trait Registered: Feeds {
+    type Holding: Holding<Kind = Self>;
+    fn holding(tables: &Tables) -> &Self::Holding;
+    fn holding_mut(tables: &mut Tables) -> &mut Self::Holding;
+    fn touched(touched: &Touched) -> &Option<Rows<Self>>;
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>>;
+}
+
 /// What holds a kind's rows in [`Tables`]. A [`Table`] is one; any other
 /// holding that is made from the rows a whole agreed state lists and gives
 /// them back in the order they are written joins [`held!`]'s list the same
 /// way, and is read, written and fed with every other.
-pub trait Holding: Default {
+pub trait Holding: Default + PartialEq {
     type Kind: Feeds;
 
     /// The holding of `rows`, as a whole agreed state lists them.
@@ -95,33 +178,68 @@ pub trait Holding: Default {
     /// Every row, in the order the agreed state writes them.
     fn rows(&self) -> impl Iterator<Item = &<Self::Kind as Kind>::Row>;
 
-    /// Notes the kind taken in whole.
-    fn whole(touched: &mut Touched);
+    /// How many rows it holds.
+    fn len(&self) -> usize;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Its rows put again by their own writes, in the order `order` gives by
+    /// their places in the blob, for the tools that show an order decides
+    /// nothing. A holding whose writes do not decide its order leaves it.
+    fn put_again(state: &mut State, order: &[usize])
+    where
+        Self::Kind: Registered<Holding = Self>,
+    {
+        let _ = (state, order);
+    }
 }
 
-impl<K: Held> Holding for Table<K> {
+impl<K: Feeds> Holding for Table<K> {
     type Kind = K;
 
     fn of(rows: Vec<K::Row>) -> Result<Self, Untaken> {
-        Table::of(rows)
+        Table::of(K::taken_in(rows))
     }
 
     fn rows(&self) -> impl Iterator<Item = &K::Row> {
         self.ordered_rows()
     }
 
-    fn whole(touched: &mut Touched) {
-        touched.whole::<K>();
+    fn len(&self) -> usize {
+        Table::len(self)
+    }
+
+    fn put_again(state: &mut State, order: &[usize])
+    where
+        K: Registered<Holding = Self>,
+    {
+        let rows: Vec<K::Row> = state.table::<K>().in_order().cloned().collect();
+        for row in &rows {
+            state.delete::<K>(&K::key(row));
+        }
+        for at in order {
+            if state.put::<K>(rows[*at].clone()).is_err() {
+                panic!("a row taken out is put back without a clash");
+            }
+        }
     }
 }
 
-/// A kind held in a [`Table`] in [`Tables`].
-pub trait Held: Feeds {
-    fn table(tables: &Tables) -> &Table<Self>;
-    fn table_mut(tables: &mut Tables) -> &mut Table<Self>;
-    fn touched(touched: &Touched) -> &Option<Rows<Self>>;
-    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>>;
+/// A kind held in a [`Table`] in [`Tables`]: every kind of the list whose
+/// holding is a table.
+pub trait Held: Registered<Holding = Table<Self>> {
+    fn table(tables: &Tables) -> &Table<Self> {
+        Self::holding(tables)
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        Self::holding_mut(tables)
+    }
 }
+
+impl<K: Registered<Holding = Table<K>>> Held for K {}
 
 /// The ACME accounts, one per issuer: the one write puts an issuer's
 /// account last, taking out any it had (`apply::public::acme_account`).
@@ -135,24 +253,6 @@ impl Kind for Accounts {
 
     fn key(row: &proto::AcmeAccount) -> String {
         row.issuer.clone()
-    }
-}
-
-impl Held for Accounts {
-    fn table(tables: &Tables) -> &Table<Self> {
-        &tables.accounts
-    }
-
-    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
-        &mut tables.accounts
-    }
-
-    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
-        touched.accounts()
-    }
-
-    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
-        touched.accounts_mut()
     }
 }
 

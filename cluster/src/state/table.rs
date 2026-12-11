@@ -32,6 +32,14 @@ pub trait Kind: Sized + 'static {
         let _ = row;
         true
     }
+
+    /// The rows a whole agreed state lists, as the kind takes them in when
+    /// a state is loaded or installed: as they are, unless the kind's rows
+    /// are worked out from the list (a protobuf map's entries, the last of a
+    /// key kept; rows numbered by their place in a group).
+    fn taken_in(rows: Vec<Self::Row>) -> Vec<Self::Row> {
+        rows
+    }
 }
 
 /// One index a kind declares: the values a row is found under. Derived and
@@ -468,12 +476,12 @@ impl<K: Kind> Table<K> {
     }
 
     /// The rows in blob order, for the encoder: a walk of the whole kind.
-    pub(super) fn ordered_rows(&self) -> impl Iterator<Item = &K::Row> {
+    pub(super) fn ordered_rows(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
         self.tallied(0, 0, 1);
         self.ordered()
     }
 
-    fn ordered(&self) -> impl Iterator<Item = &K::Row> {
+    fn ordered(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
         self.order
             .iter()
             .filter_map(|(_, key)| self.rows.get(key).map(|(_, row)| row))
@@ -620,7 +628,7 @@ impl<K: Kind> Table<K> {
 
     /// Every row in blob order: a walk of the whole kind, which a change is
     /// never to need once its reads go through keys and indexes.
-    pub fn in_order(&self) -> impl Iterator<Item = &K::Row> {
+    pub fn in_order(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
         self.tallied(0, 0, 1);
         self.ordered()
     }
