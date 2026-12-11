@@ -102,6 +102,10 @@ ids! {
     IssuerName;
     /// A certificate's id.
     CertificateId;
+    /// An SSH gateway's id.
+    GatewayId;
+    /// The id of a key that may sign in at an SSH gateway.
+    SshKeyId;
 }
 
 macro_rules! of_things {
@@ -125,4 +129,6 @@ of_things! {
     crate::Host => HostId;
     crate::Zone => ZoneId;
     crate::Certificate => CertificateId;
+    crate::Gateway => GatewayId;
+    crate::SshKey => SshKeyId;
 }

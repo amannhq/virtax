@@ -134,6 +134,9 @@ impl Fake {
                 .add_service(api::range::range_server::RangeServer::new(fake.clone()))
                 .add_service(api::port::port_server::PortServer::new(fake.clone()))
                 .add_service(api::host::host_server::HostServer::new(fake.clone()))
+                .add_service(api::gateway::gateway_server::GatewayServer::new(
+                    fake.clone(),
+                ))
                 .add_service(api::zone::zone_server::ZoneServer::new(fake.clone()))
                 .add_service(api::issuer::issuer_server::IssuerServer::new(fake.clone()))
                 .add_service(
@@ -983,6 +986,18 @@ canned!(api::port::port_server::Port, "Port" => {
     point(api::port::PointRequest) -> cluster::PublicPort, "Point";
     allow(api::port::AllowRequest) -> cluster::PublicPort, "Allow";
     release(api::port::ReleaseRequest) -> api::port::ReleaseAnswer, "Release";
+});
+
+canned!(api::gateway::gateway_server::Gateway, "Gateway" => {
+    create(api::gateway::CreateRequest) -> cluster::Gateway, "Create";
+    get(api::gateway::GetRequest) -> cluster::Gateway, "Get";
+    list(api::gateway::ListRequest) -> api::gateway::ListAnswer, "List";
+    update(api::gateway::UpdateRequest) -> cluster::Gateway, "Update";
+    point(api::gateway::PointRequest) -> cluster::Gateway, "Point";
+    allow(api::gateway::AllowRequest) -> cluster::Gateway, "Allow";
+    authorize(api::gateway::AuthorizeRequest) -> cluster::SshKey, "Authorize";
+    revoke(api::gateway::RevokeRequest) -> api::gateway::RevokeAnswer, "Revoke";
+    remove(api::gateway::RemoveRequest) -> api::gateway::RemoveAnswer, "Remove";
 });
 
 canned!(api::host::host_server::Host, "Host" => {

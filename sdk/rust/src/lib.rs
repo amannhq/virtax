@@ -6,6 +6,7 @@ mod client;
 mod cluster;
 mod disk;
 pub mod error;
+mod gateways;
 mod hosts;
 mod ids;
 #[cfg(feature = "serde")]
@@ -38,13 +39,17 @@ pub use error::{
     AskedPort, Class, Conflict, Error, Exhausted, Forbidden, Given, Invalid, Limited, Missing,
     RulePart, Transport, Unavailable, Unready,
 };
+pub use gateways::{
+    Authorize, CreateGateway, Gateway, GatewayHandle, Gateways, HostKey, ListGateways, SshKey,
+    UpdateGateway,
+};
 pub use hosts::{
     CertificateChoice, CreateHost, Host, HostDns, HostHandle, HostMode, HostTarget, Hosts,
     ListHosts, UpdateHost,
 };
 pub use ids::{
-    CertificateId, CredentialId, DiskId, HostId, IssuerName, MachineId, NetworkId, NodeName,
-    PointId, PortId, RangeName, StoreId, ZoneId,
+    CertificateId, CredentialId, DiskId, GatewayId, HostId, IssuerName, MachineId, NetworkId,
+    NodeName, PointId, PortId, RangeName, SshKeyId, StoreId, ZoneId,
 };
 pub use machine::{
     Action, Block, CalledOff, Device, Doing, Egress, Ended, EnvValue, Environment, Inside, Kind,

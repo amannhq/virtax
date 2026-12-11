@@ -9,6 +9,7 @@ use crate::disk::{Disk, DiskState, ImageSays};
 use crate::error::{
     AskedPort, Conflict, Error, Exhausted, Forbidden, Given, Invalid, Missing, Unavailable, Unready,
 };
+use crate::gateways::{Gateway, HostKey, SshKey};
 use crate::hosts::{Host, HostDns, HostTarget};
 use crate::machine::{
     Block, CalledOff, Device, Egress, Ended, EnvValue, Inside, Machine, Most, Net, Ports, Rule,
@@ -655,6 +656,44 @@ impl Serialize for PublicPort {
         out.field("protocol", &self.protocol)?;
         out.maybe("to", self.to.as_ref())?;
         out.field("from", &self.from)?;
+        described_fields!(out, self);
+        out.end()
+    }
+}
+
+impl Serialize for HostKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("key", &self.key)?;
+        out.field("fingerprint", &self.fingerprint)?;
+        out.end()
+    }
+}
+
+impl Serialize for SshKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("id", &self.id)?;
+        out.field("key", &self.key)?;
+        out.field("fingerprint", &self.fingerprint)?;
+        out.field("users", &self.users)?;
+        described_fields!(out, self);
+        out.end()
+    }
+}
+
+impl Serialize for Gateway {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("id", &self.id)?;
+        out.field("range", &self.range)?;
+        out.field("address", &self.address)?;
+        out.field("port", &self.port)?;
+        out.field("held", &self.held)?;
+        out.maybe("to", self.to.as_ref())?;
+        out.field("from", &self.from)?;
+        out.field("hostKey", &self.host_key)?;
+        out.field("keys", &self.keys)?;
         described_fields!(out, self);
         out.end()
     }

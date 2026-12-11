@@ -71,11 +71,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   API as the outside reaches it on port 443, or a name in DNS or a control node's IP address, the cluster's own API on
   port 7400.
 - One accessor per service, in the plural, makes and finds things: [`Client::machines`], [`Client::disks`],
-  [`Client::networks`], [`Client::points`], [`Client::ranges`], [`Client::ports`], [`Client::hosts`],
-  [`Client::zones`], [`Client::issuers`], [`Client::certificates`], [`Client::secrets`] and
+  [`Client::networks`], [`Client::points`], [`Client::ranges`], [`Client::ports`], [`Client::gateways`],
+  [`Client::hosts`], [`Client::zones`], [`Client::issuers`], [`Client::certificates`], [`Client::secrets`] and
   [`Client::registry_credentials`]. One thing is a handle, in the singular, with a method for each operation on it:
-  [`Client::machine`], [`Client::disk`], [`Client::network`], [`Client::point`], [`Client::port`], [`Client::host`],
-  [`Client::zone`], [`Client::certificate`], [`Client::store`] and [`Client::registry_credential`].
+  [`Client::machine`], [`Client::disk`], [`Client::network`], [`Client::point`], [`Client::port`],
+  [`Client::gateway`], [`Client::host`], [`Client::zone`], [`Client::certificate`], [`Client::store`] and
+  [`Client::registry_credential`].
   [`Client::version`] says which build the cluster runs and which rules it applies changes by.
 - Ids are their own types ([`MachineId`], [`DiskId`], …) that parse from and print as the cluster's own ids. Every
   choice of the API is an enum ([`Phase`], [`Kind`], [`WhenItEnds`], …), written in kebab-case by `Display` and
