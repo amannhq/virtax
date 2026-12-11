@@ -1203,13 +1203,14 @@ impl State {
             | Change::Whole {
                 layer: AnyLayer::State(point),
                 ..
-            } => {
-                self.points
-                    .get_mut(point)
-                    .ok_or_else(|| Refused::NoSuchPoint(point.clone()))?
-                    .kept_in_pool = true;
-                Ok(())
-            }
+            } => match self.points.get_mut(point) {
+                Some(known) => {
+                    known.kept_in_pool = true;
+                    Ok(())
+                }
+                None if self.stated.remove(point) => Ok(()),
+                None => Err(Refused::NoSuchPoint(point.clone())),
+            },
             Change::Regions { machine, regions } => {
                 self.machines
                     .get_mut(machine)
@@ -1321,8 +1322,13 @@ impl State {
             }
             Change::Here { layer, on } => {
                 self.memory
-                    .get_mut(layer)
-                    .ok_or_else(|| Refused::NoSuchMemoryLayer(layer.clone()))?
+                    .entry(layer.clone())
+                    .or_insert_with(|| MemoryLayer {
+                        size: 0,
+                        segments: Vec::new(),
+                        whole: false,
+                        here: BTreeSet::new(),
+                    })
                     .here
                     .insert(on.clone());
                 Ok(())
@@ -2193,6 +2199,53 @@ mod tests {
         let text = serde_json::to_string(&taken).unwrap();
         assert!(text.contains("\"0102ff\""));
         assert_eq!(serde_json::from_str::<Taken>(&text).unwrap(), taken);
+    }
+
+    #[test]
+    fn a_module_holding_a_layer_of_memory_the_state_does_not_have_makes_its_entry() {
+        let mut state = state();
+        let layer = MemoryLayerName::from("m.unknown");
+        state
+            .apply(&Change::Here {
+                layer: layer.clone(),
+                on: node(),
+            })
+            .unwrap();
+        assert!(state.memory[&layer].here.contains(&node()));
+        state
+            .apply(&Change::Here {
+                layer: layer.clone(),
+                on: node(),
+            })
+            .unwrap();
+        assert_eq!(state.memory[&layer].here.len(), 1, "said twice, held once");
+    }
+
+    #[test]
+    fn a_late_keep_of_a_point_gone_is_taken_while_a_place_is_held_for_it_and_refused_after() {
+        let mut state = state();
+        let point = PointId::from("p.gone");
+        state.stated.insert(point.clone());
+        let kept = Change::Kept {
+            point: point.clone(),
+            of: None,
+        };
+        state.apply(&kept).unwrap();
+        assert!(
+            !state.stated.contains(&point),
+            "its places are let go with the report"
+        );
+        assert!(
+            matches!(state.apply(&kept), Err(Refused::NoSuchPoint(_))),
+            "a point with neither a record nor a place is refused, as the cluster refuses it"
+        );
+        let whole = Change::Whole {
+            layer: AnyLayer::State(point.clone()),
+            of: None,
+        };
+        state.stated.insert(point.clone());
+        state.apply(&whole).unwrap();
+        assert!(!state.stated.contains(&point));
     }
 
     #[test]

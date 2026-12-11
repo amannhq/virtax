@@ -1,5 +1,5 @@
 use super::{Answer, Applied, Refusal, given, member_name, model, proto, worker_at};
-use crate::state::{Members, Pool, Pools, State};
+use crate::state::{MemberTakingMachines, Members, Pool, Pools, State};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {
@@ -16,14 +16,7 @@ impl Need {
     }
 }
 
-pub fn takes_machines(member: &proto::Member) -> bool {
-    member.membership() == proto::Membership::Serving
-        && member.health() == proto::Health::Alive
-        && member.held.is_none()
-        && member
-            .placement
-            .is_none_or(|placement| placement == proto::Placement::Included as i32)
-}
+pub use crate::state::takes_machines;
 
 pub fn given_to(state: &State, worker: &str) -> u64 {
     state.derived().given(worker)
@@ -122,10 +115,14 @@ pub fn grows(state: &State, worker: &str, cpus: u32, more: u64) -> Result<(), Re
 }
 
 pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refusal> {
+    let taking = state
+        .table::<Members>()
+        .by_in_order::<MemberTakingMachines>(true..=true);
     state
-        .taken_order::<Members>()
+        .in_taken_order::<Members>(taking)
+        .into_iter()
         .enumerate()
-        .filter(|(_, member)| super::is_worker(member) && member_name(member) != not)
+        .filter(|(_, member)| member_name(member) != not)
         .filter_map(|(at, member)| Some((at, member, room(state, member, need)?)))
         .min_by(|(a, _, one), (b, _, other)| before(*one, *other).then(a.cmp(b)))
         .and_then(|(_, member, _)| member_name(member).map(String::from))

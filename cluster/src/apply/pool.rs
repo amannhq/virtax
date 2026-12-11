@@ -310,22 +310,15 @@ pub enum Collected {
 
 /// Forgets which worker holds a point once the point is ready or gone.
 pub(super) fn forget_point_on(state: &mut State) {
-    if !state.table::<PointsOn>().is_empty() {
-        let unready: HashSet<&str, Quickly> = state
-            .table::<Points>()
-            .in_order()
-            .filter(|point| !point.ready)
-            .map(|point| point.id.as_str())
-            .collect();
-        let gone: Vec<String> = state
-            .table::<PointsOn>()
-            .in_order()
-            .filter(|on| !unready.contains(on.point.as_str()))
-            .map(|on| on.point.clone())
-            .collect();
-        for point in gone {
-            state.delete::<PointsOn>(&point);
-        }
+    let points = state.table::<Points>();
+    let gone: Vec<String> = state
+        .table::<PointsOn>()
+        .in_order()
+        .filter(|on| points.get(&on.point).is_none_or(|point| point.ready))
+        .map(|on| on.point.clone())
+        .collect();
+    for point in gone {
+        state.delete::<PointsOn>(&point);
     }
 }
 

@@ -207,3 +207,29 @@ test("a duplex whose answers were read before its first message is refused is ca
     wire.close();
   }
 });
+
+test("a client that is closed ends the streams it still has open: a command left running is cancelled at the fake", async () => {
+  await client.close();
+  await cluster.close();
+  let cancelled = () => {};
+  const ended = new Promise<"cancelled">((resolve) => {
+    cancelled = () => resolve("cancelled");
+  });
+  cluster = await control({
+    handlers: {
+      "Inside.Exec": (call: { on(event: string, listener: () => void): void; sendMetadata(metadata: unknown): void }) =>
+        new Promise<void>((resolve) => {
+          call.on("cancelled", () => {
+            cancelled();
+            resolve();
+          });
+        }),
+    },
+  });
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  void client.machine.spawn("mch_x" as never, ["sleep", "60"]).catch(() => undefined);
+  for (let tries = 0; tries < 200 && !cluster.server.calls.some((one) => one.method === "Inside.Exec"); tries += 1) await new Promise((later) => setTimeout(later, 10));
+  expect(cluster.server.calls.some((one) => one.method === "Inside.Exec")).toBe(true);
+  await client.close();
+  expect(await Promise.race([ended, new Promise((later) => setTimeout(() => later("still open"), 2_000))])).toBe("cancelled");
+});

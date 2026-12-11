@@ -121,9 +121,14 @@ impl Service for Api {
 
 /// The ports a list answers, in the order they were allocated.
 fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<PublicPort> {
-    state
-        .table::<virtax_cluster::state::Ports>()
-        .in_order()
+    use virtax_cluster::state::{PortByMachine, PortByRange, Ports};
+    let ports = state.table::<Ports>();
+    let found: Box<dyn Iterator<Item = &PublicPort>> = match (&request.machine, &request.range) {
+        (Some(machine), _) => Box::new(ports.by_in_order::<PortByMachine>(machine..=machine)),
+        (None, Some(range)) => Box::new(ports.by_in_order::<PortByRange>(range..=range)),
+        (None, None) => Box::new(ports.in_order()),
+    };
+    found
         .filter(|&port| {
             request
                 .range
