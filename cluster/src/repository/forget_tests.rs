@@ -108,15 +108,11 @@ fn hold(repository: &Repository, shared: &Shared, pending: &[Change], what: &str
 /// Says how a view differs from what it must be, and fails if it does.
 #[allow(deprecated)]
 fn differs(view: &State, want: &State, what: &str) {
-    let (have, must) = (view.rest(), want.rest());
     if *view == *want {
         if view.encode() != want.encode() {
             println!("rv: {what}: the same state, written with its maps in another order");
         }
         return;
-    }
-    macro_rules! part {
-        ($($name:ident),*) => { $( if have.$name != must.$name { println!("rv: {what}: differs in {}: view has {}, must have {}", stringify!($name), have.$name.len(), must.$name.len()); } )* };
     }
     if view.table::<Accounts>() != want.table::<Accounts>() {
         println!("rv: {what}: differs in accounts");
@@ -145,7 +141,9 @@ fn differs(view: &State, want: &State, what: &str) {
     if view.table::<Machines>() != want.table::<Machines>() {
         println!("rv: {what}: differs in machines");
     }
-    part!(regions);
+    if view.table::<crate::state::Regions>() != want.table::<crate::state::Regions>() {
+        println!("rv: {what}: differs in regions");
+    }
     macro_rules! table {
         ($($kind:ident),*) => { $( if view.table::<$kind>() != want.table::<$kind>() { println!("rv: {what}: differs in {}", stringify!($kind)); } )* };
     }

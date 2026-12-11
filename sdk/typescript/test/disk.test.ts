@@ -51,16 +51,8 @@ test("a restart and a move are followed as they happen, and leave no stream open
   cluster.state.machines.get(machine.id)["moving"] = "worker-2";
   at = Date.now();
   const steps: string[] = [];
-  const moved = (async () => {
-    for await (const progress of client.machine.moving(machine)) steps.push(progress.step);
-  })();
-  while (cluster.state.listeners.size === 0) await new Promise((resolve) => setTimeout(resolve, 1));
-  const placed = cluster.state.machines.get(machine.id);
-  placed["moving"] = null;
-  placed["on"] = "worker-2";
-  for (const listener of cluster.state.listeners) listener({ at: 99, machine_moved: { machine: machine.id, from: "worker-1", to: "worker-2" } });
-  await moved;
-  expect(steps).toEqual(["preparing", "done"]);
+  for await (const progress of client.machine.moving(machine)) steps.push(progress.step);
+  expect(steps).toEqual(["preparing", "copying-memory", "copying-memory", "switching-over", "done"]);
   expect(Date.now() - at).toBeLessThan(200);
   expect(await noStreamLeft()).toBe(0);
 });

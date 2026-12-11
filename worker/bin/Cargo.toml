@@ -45,6 +45,7 @@ virtax-cluster = { workspace = true, features = ["counted", "from-rest", "teleme
 prost-types.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 virtax-program = { workspace = true, features = ["testing"] }
 
 [lints]

@@ -36,7 +36,7 @@ fn a_count_taken_from_a_value_no_row_stood_for_is_a_fault() {
 }
 
 /// Rolls the dice of a random run.
-pub(crate) struct Dice(u64);
+pub(crate) struct Dice(pub(super) u64);
 
 impl Dice {
     pub(crate) fn roll(&mut self, sides: u64) -> u64 {

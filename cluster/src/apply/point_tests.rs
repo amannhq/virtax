@@ -305,3 +305,30 @@ fn a_point_of_a_hibernated_machine_has_its_own_id_carries_what_the_hibernation_k
             .any(|taken| taken.point == "m1.hibernate.1")
     );
 }
+
+#[test]
+fn a_point_s_disk_is_ready_once_its_frozen_layer_is_whole_while_the_point_still_waits() {
+    let mut state = cluster();
+    disk(&mut state, "d1");
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    transition(&mut state, "m1", Phase::Running);
+    grant(&mut state, 9, Name::Disk(String::from("d1-base")));
+    whole(&mut state, Name::Disk(String::from("d1-base")));
+    grant(&mut state, 0, Name::Disk(String::from("d1-live")));
+    capture(&mut state, "p1");
+    assert!(!disk_of(&state, "p1-disk").ready);
+    whole(&mut state, Name::Disk(String::from("d1-live")));
+    assert!(
+        !state
+            .table::<crate::state::Points>()
+            .in_order()
+            .next()
+            .expect("the point")
+            .ready,
+        "the point's memory is not taken"
+    );
+    assert!(
+        disk_of(&state, "p1-disk").ready,
+        "the settle of copies makes a frozen disk ready by its layers alone"
+    );
+}

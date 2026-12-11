@@ -1,8 +1,8 @@
 use super::{
-    Answer, Applied, Refusal, chain_layer, changed_disk, disk_at, disk_layer, malformed, model,
-    noted, proto, stored, update_disk, volume, volumes_with,
+    Answer, Applied, Refusal, chain_layer, changed_disk, disk_at, disk_layer, known_layer,
+    malformed, model, noted, proto, update_disk, volume, volumes_with,
 };
-use crate::state::{Images, Makings, State, Volumes};
+use crate::state::{Images, Makings, State, UnmadeImage, Volumes};
 use proto::chain_layer::Is;
 use std::collections::HashSet;
 
@@ -112,22 +112,26 @@ pub fn settle(state: &mut State) {
                 }
             });
         }
-        super::stored(state, super::disk_layer(&fresh), |_| {});
+        super::known_layer(state, super::disk_layer(&fresh));
     }
 }
 
 pub fn forget_unmade(state: &mut State) {
     let making = state.table::<Makings>();
-    let unsure = |image: &proto::ImageLayer| !image.made && !making.resolves(&image.digest);
-    if !state.table::<Images>().in_order().any(unsure) {
+    let unsure: Vec<(String, String)> = state
+        .table::<Images>()
+        .by::<UnmadeImage>(..)
+        .filter(|image| !making.resolves(&image.digest))
+        .map(|image| (image.digest.clone(), image.layer.clone()))
+        .collect();
+    if unsure.is_empty() {
         return;
     }
     let named = named_images(state);
-    let gone: Vec<String> = state
-        .table::<Images>()
-        .in_order()
-        .filter(|image| unsure(image) && !named.contains(image.layer.as_str()))
-        .map(|image| image.digest.clone())
+    let gone: Vec<String> = unsure
+        .into_iter()
+        .filter(|(_, layer)| !named.contains(layer.as_str()))
+        .map(|(digest, _)| digest)
         .collect();
     for digest in gone {
         state.delete::<Images>(&digest);
@@ -185,7 +189,7 @@ pub fn resolved(state: &mut State, resolved: proto::reported::Resolved) -> Appli
     state.update::<Volumes, _>(&String::from(&resolved.disk), |volume| {
         volume.chain.insert(0, chain_layer(&layer, Is::Frozen));
     });
-    stored(state, disk_layer(&layer), |_| {});
+    known_layer(state, disk_layer(&layer));
     if image.made {
         let (size, says) = (image.size, image.says.clone());
         return ready(state, &resolved.disk, size, says);

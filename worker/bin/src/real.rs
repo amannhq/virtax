@@ -129,6 +129,8 @@ pub struct Real {
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
     flag_ignored: std::sync::atomic::AtomicBool,
     triggers: Option<crate::triggers::Triggers>,
+    /// The addresses of the nodes whose address is a host name.
+    resolved: Arc<crate::resolved::Resolved>,
     sizes: Mutex<BTreeMap<String, u64>>,
     views: Views,
     agreed_views: Views,
@@ -493,7 +495,17 @@ impl Real {
             unsure_once: std::sync::atomic::AtomicBool::new(false),
             proof: proof.clone(),
             triggers,
+            resolved: Arc::default(),
         });
+        {
+            let changed = real.changed.clone();
+            tokio::spawn(Arc::clone(&real.resolved).keep(
+                crate::resolved::resolve,
+                crate::resolved::EVERY,
+                crate::resolved::AT_MOST,
+                move || changed.send_modify(|generation| *generation += 1),
+            ));
+        }
         if let Some(mut moves) = real.cluster.repository().moves() {
             let changed = real.changed.clone();
             tokio::spawn(async move {
@@ -2367,13 +2379,17 @@ impl Cluster for Real {
         let _ = agreed;
         let state = self.cluster.repository().merged();
         let mut routes = crate::net::routes(&state, at.0, &self.node, tap);
-        routes.services = self
-            .cluster
-            .common()
+        let common = self.cluster.common();
+        routes.services = common
             .host_services
             .iter()
             .filter_map(|service| service.at.as_str().parse().ok())
             .collect();
+        routes.nodes.extend(crate::net::other_nodes(
+            &state,
+            common.controls.iter().map(|control| control.at.as_str()),
+            &self.resolved,
+        ));
         Some(routes)
     }
 
@@ -2774,17 +2790,21 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         .in_order()
         .filter_map(|taken| taken.taken.as_ref())
         .flat_map(|taken| taken.memory.iter().map(region))
-        .chain(agreed.regions.iter().map(|found| {
-            Region {
-                at: found.at,
-                size: found.size,
-                layers: found
-                    .layers
-                    .iter()
-                    .map(|layer| layer.as_str().into())
-                    .collect(),
-            }
-        }))
+        .chain(
+            agreed
+                .table::<virtax_cluster::state::Regions>()
+                .in_order()
+                .map(|row| &row.region)
+                .map(|found| Region {
+                    at: found.at,
+                    size: found.size,
+                    layers: found
+                        .layers
+                        .iter()
+                        .map(|layer| layer.as_str().into())
+                        .collect(),
+                }),
+        )
         .flat_map(|region| {
             let size = region.size;
             region.layers.into_iter().map(move |layer| (layer, size))
@@ -2888,9 +2908,8 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
                     .map(|arriving| NodeName::from(arriving.from.as_str())),
                 begin: begin(placed, &secrets),
                 regions: agreed
-                    .regions
-                    .iter()
-                    .filter(|region| region.machine == placed.id)
+                    .table::<virtax_cluster::state::Regions>()
+                    .of_machine(&placed.id)
                     .map(|found| Region {
                         at: found.at,
                         size: found.size,
@@ -3336,7 +3355,7 @@ mod tests {
         for change in 0..CHANGES {
             let mut places: Vec<cluster::Segment> = agreed.segments().iter().cloned().collect();
             places[change].at += 1 << 40;
-            agreed = Agreed::from_ordered(agreed.rest(), places);
+            agreed.list_places_anew(places);
             let state = Arc::new(agreed.clone());
             for _ in 0..MACHINES {
                 let view = shared_view(&made, Arc::clone(&state), |state| {
@@ -3900,6 +3919,40 @@ mod tests {
             .unwrap();
         assert_ne!(placed.at, 0);
         assert_eq!(state.state_segments(&point).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_memory_layer_a_machine_s_region_names_has_the_region_s_size() {
+        let mut agreed = agreed_of(
+            crate::machines_held::with(
+                cluster::State {
+                    ..Default::default()
+                },
+                vec![cluster::Placed {
+                    id: "mch_a".into(),
+                    ..Default::default()
+                }],
+            ),
+            Vec::new(),
+            vec![cluster::StoredLayer {
+                layer: Some(cluster::StoredLayerName {
+                    name: Some(stored_layer_name::Name::Memory("mem_a".into())),
+                }),
+                whole: true,
+                here: Vec::new(),
+            }],
+        );
+        let Ok(_) = agreed.put::<virtax_cluster::state::Regions>(virtax_cluster::state::Region {
+            ordinal: 0,
+            region: cluster::MachineRegion {
+                machine: "mch_a".into(),
+                at: 0,
+                size: 1 << 30,
+                layers: vec!["mem_a".into()],
+            },
+        });
+        let state = from_cluster(&agreed, &fitted());
+        assert_eq!(state.memory[&MemoryLayerName::from("mem_a")].size, 1 << 30);
     }
 
     #[test]

@@ -84,12 +84,14 @@ fn a_grant_of_a_listed_place_writes_it_where_it_stands_and_lists_nothing_again()
         }),
         ..Default::default()
     };
-    let rest = proto::State::default();
+    let rest = proto::State {
+        ..Default::default()
+    };
     let mut state = crate::state::members::with_members(rest, [granter]).with_places([
         place("storage-1", 0, free()),
         place("storage-1", 64 << 20, free()),
     ]);
-    let Ok(_) = state.put::<crate::state::Volumes>(proto::Volume {
+    let _ = state.put::<crate::state::Volumes>(proto::Volume {
         name: String::from("v9"),
         chain: vec![proto::ChainLayer {
             layer: String::from("d9"),

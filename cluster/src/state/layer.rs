@@ -367,7 +367,8 @@ impl State {
     /// stands in its copy, or where the row taken out stood
     /// ([`Holding::place`]). A release build lets through a write that also
     /// changes another key's row, or answers another place, and notes it
-    /// under `key` alone.
+    /// under `key` alone, and what is derived is then out of step with the
+    /// rows (it was fed by `key`'s row alone).
     pub(crate) fn write<K: Registered>(
         &mut self,
         key: K::Key,
@@ -377,6 +378,7 @@ impl State {
         let held = K::holding(&self.tables);
         let derived = self.fed::<K>(held.held(&key), row.as_ref());
         let mut holding = held.clone();
+        holding.mark_for_a_write();
         let (at, before) = write(&mut holding, row.clone())?;
         assert!(
             before.as_ref() == held.held(&key) && holding.held(&key) == row.as_ref(),
@@ -454,9 +456,11 @@ impl State {
     /// derived fed once; a use given at a position no place is listed at
     /// changes nothing.
     pub(crate) fn write_places(&mut self, writes: impl IntoIterator<Item = PlaceWrite>) {
-        let mut places = PoolPlaces::holding(&self.tables).clone();
+        let held = PoolPlaces::holding(&self.tables);
+        let mut places = held.clone();
         let mut derived = self.derived.clone().gather();
         let mut wrote = Vec::new();
+        let mut listed = false;
         for write in writes {
             match write {
                 PlaceWrite::Use(position, r#use) => {
@@ -479,11 +483,20 @@ impl State {
                     ));
                 }
                 PlaceWrite::List(row) => {
+                    listed = true;
                     PoolPlaces::feed(&mut derived, None, Some(&row));
                     let position = places.push(row.clone());
                     wrote.push((position, None, Some(Placed { at: position, row })));
                 }
             }
+        }
+        if cfg!(debug_assertions) && !listed {
+            let written: std::collections::BTreeSet<u64> =
+                wrote.iter().map(|(position, ..)| *position).collect();
+            assert!(
+                places.alike_but_at_each(held, &written),
+                "a write changes its holding at its keys alone"
+            );
         }
         *PoolPlaces::holding_mut(&mut self.tables) = places;
         self.derived = derived.gathered();

@@ -10,7 +10,9 @@ use super::State;
 use super::access::{Attempts, Challenges, OwnNames, Pairings, Sessions};
 use super::derived::{Derived, LayerRef};
 use super::disks::Disks;
-use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
+use super::hosts_secrets_regions::{
+    Certificates, Credentials, Hosts, Keys, Regions, Stores, Zones,
+};
 use super::images::{Images, Makings, ReportedUpTo};
 use super::listed::Listed;
 use super::maps::{
@@ -221,6 +223,7 @@ held!(
     segments: Listed<PoolPlaces>,
     layers: Table<Layers>,
     taken: Table<Taken>,
+    regions: Table<Regions>,
     sessions: Table<Sessions>,
     attempts: Table<Attempts>,
     pairings: Table<Pairings>,
@@ -314,6 +317,10 @@ pub trait Holding: Default + PartialEq + Clone {
     /// write changed its holding at its key alone.
     fn alike_but_at(&self, other: &Self, key: &<Self::Kind as Field>::Key) -> bool;
 
+    /// Marks `self` as the copy [`State::write`] makes its write on, for
+    /// [`Holding::alike_but_at`] to hold it to what it writes from here.
+    fn mark_for_a_write(&mut self) {}
+
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -354,6 +361,10 @@ impl<K: Kind + Feeds> Holding for Table<K> {
 
     fn alike_but_at(&self, other: &Self, key: &K::Key) -> bool {
         Table::alike_but_at(self, other, key)
+    }
+
+    fn mark_for_a_write(&mut self) {
+        Table::mark_for_a_write(self);
     }
 
     #[cfg(any(test, feature = "from-rest"))]

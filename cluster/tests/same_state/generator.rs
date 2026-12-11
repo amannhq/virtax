@@ -2143,6 +2143,23 @@ const DISKS_FIELD: u32 = 4;
 /// The agreed state's field number of its volumes.
 const VOLUMES_FIELD: u32 = 15;
 
+/// One cpu and 1 GiB that may grow to two cpus and 2 GiB, read from its
+/// bytes: the most a size may grow to is a message whose two halves have
+/// kept their numbers since before they could be left out, so the same
+/// bytes read at every build the harness runs at, whatever its type is
+/// called there.
+fn growable_size() -> model::Size {
+    let mut most = Vec::new();
+    prost::encoding::uint32::encode(1, &2, &mut most);
+    prost::encoding::uint64::encode(2, &(2 << 30), &mut most);
+    let mut size = Vec::new();
+    prost::encoding::uint32::encode(1, &1, &mut size);
+    prost::encoding::uint64::encode(2, &(1 << 30), &mut size);
+    prost::encoding::bytes::encode(3, &most, &mut size);
+    <model::Size as prost::Message>::decode(size.as_slice())
+        .expect("a size reads from its own bytes")
+}
+
 /// The agreed state's field number of its places.
 const PLACES_FIELD: u32 = 16;
 /// The agreed state's field number of the disks being made.
@@ -2379,7 +2396,9 @@ impl Log {
             self.covered_images(round);
             self.covered_stamps(round, &machine, &on);
             if round + 1 == ROUNDS {
+                self.covered_volumes_out_of_key_order();
                 self.covered_waiting_start(&machine, &on);
+                self.covered_failed_disk_under_ready_point();
             }
         }
     }
@@ -2402,6 +2421,242 @@ impl Log {
             machine: String::from(machine),
             on: String::from(other),
         }));
+    }
+
+    /// A point captured with its disk, the disk told failed before the
+    /// point is whole and kept: the point made ready makes its disk ready
+    /// too, failed as it is (apply.rs `settle_points`).
+    fn covered_failed_disk_under_ready_point(&mut self) {
+        let on = WORKERS[0];
+        let disk = format!("d{}", self.disks);
+        let i = self.whole_disk(&disk, on);
+        let machine = self.running_from(&disk, on);
+        let live = disk_layer(&format!("{disk}-live"));
+        let written = self.own_places(i, 9, 1);
+        self.grant_these(live.clone(), on, written.clone());
+        let point = String::from("fpoint");
+        self.push(C::CaptureMachine(proto::CaptureMachine {
+            machine,
+            point: point.clone(),
+            disks: vec![proto::CapturedDisk {
+                name: String::from("boot"),
+                disk: format!("{point}-boot"),
+                live: format!("{point}-live"),
+            }],
+            ..Default::default()
+        }));
+        let memory = format!("{point}-mem");
+        let in_memory = self.own_places(i, 10, 1);
+        self.grant_these(memory_layer(&memory), on, in_memory.clone());
+        self.report(Reported::Taken(proto::TakenHere {
+            point: point.clone(),
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![memory.clone()],
+                }],
+                disks: Vec::new(),
+            }),
+            machine: String::new(),
+        }));
+        self.report(Reported::Failed(proto::reported::Failed {
+            failed: format!("{point}-boot"),
+            why: String::from("could not be made"),
+        }));
+        for (layer, places) in [(memory_layer(&memory), in_memory), (live, written)] {
+            self.stamped(
+                on,
+                Reported::Whole(layer),
+                Some(proto::Places {
+                    places: places.iter().map(Log::at).collect(),
+                }),
+            );
+        }
+        let kept = state_layer(&point);
+        let places = self.own_places(i, 11, 1);
+        self.grant_these(kept, on, places.clone());
+        self.stamped(
+            on,
+            Reported::Kept(point),
+            Some(proto::Places {
+                places: places.iter().map(Log::at).collect(),
+            }),
+        );
+    }
+
+    /// `on` alive, a member that takes machines, with room for any.
+    fn room_on(&mut self, on: &str) {
+        let node = || String::from(on);
+        self.push(C::Health(proto::FoundHealth {
+            node: node(),
+            found: proto::Found::Alive as i32,
+        }));
+        self.push(C::Undrain(proto::UndrainNode { node: node() }));
+        self.push(C::Include(proto::IncludeNode { node: node() }));
+        self.push(C::NodeHeld(proto::NodeHeld {
+            node: node(),
+            held: None,
+        }));
+        self.push(C::Capacity(proto::Capacity {
+            node: node(),
+            cpus: 1_024,
+            memory_total: 1 << 50,
+            memory_in_use: Some(0),
+            ..Default::default()
+        }));
+    }
+
+    /// A disk `disk` made whole on `on` and ready, its base at places of
+    /// its own: the number its places are drawn by.
+    fn whole_disk(&mut self, disk: &str, on: &str) -> u64 {
+        let i = self.disks;
+        self.disks += 1;
+        self.push(C::CreateDisk(proto::CreateDisk {
+            id: String::from(disk),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: format!("{disk}-live"),
+            base: format!("{disk}-base"),
+        }));
+        self.whole_layer(&format!("{disk}-base"), on, self.own_places(i, 8, 1));
+        self.report(Reported::Ready(proto::ReadyDisk {
+            disk: String::from(disk),
+            size: 0,
+            says: None,
+        }));
+        i
+    }
+
+    /// `layer` granted to `on` at `places` and told whole by it.
+    fn whole_layer(&mut self, layer: &str, on: &str, places: Vec<proto::Segment>) {
+        self.grant_these(disk_layer(layer), on, places.clone());
+        self.stamped(
+            on,
+            Reported::Whole(disk_layer(layer)),
+            Some(proto::Places {
+                places: places.iter().map(Log::at).collect(),
+            }),
+        );
+    }
+
+    /// A machine created from `disk` and running on `on`: its name.
+    fn running_from(&mut self, disk: &str, on: &str) -> String {
+        let m = self.machines;
+        self.machines += 1;
+        let machine = format!("m{m}");
+        self.push(C::CreateMachine(proto::CreateMachine {
+            id: machine.clone(),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                    disk: String::from(disk),
+                    size: Some(growable_size()),
+                    inside: Some(model::Inside {
+                        run: Some(model::Run {
+                            command: vec![String::from("/bin/sh")],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                }))),
+            }),
+            described: None,
+            devices: vec![proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                    name: String::from("eth0"),
+                    network: String::from("n1"),
+                    address: format!("10.5.0.{}", 2 + m % 200),
+                    ..Default::default()
+                })),
+            }],
+            on: String::from(on),
+        }));
+        self.transition(&machine, model::Phase::Running, on);
+        machine
+    }
+
+    fn stopped(&mut self, machine: &str, on: &str) {
+        self.push(C::StopMachine(proto::StopMachine {
+            machine: String::from(machine),
+            force: true,
+            grace: 0,
+        }));
+        self.transition(machine, model::Phase::Stopped, on);
+    }
+
+    /// Two states where the first of two volumes in the state's order
+    /// decides, each with the volumes made out of their key order:
+    /// - a stopped machine whose two disks two workers still hold (one let
+    ///   go by the machine it ran on, one unplugged from a machine running
+    ///   elsewhere and plugged into it) is started: the first volume held
+    ///   says where it goes (place.rs `where_held`);
+    /// - a disk running on one worker and its copy, run and stopped on
+    ///   another, stand on one layer, and that layer is told empty: the
+    ///   first volume says which refusal it gets (apply.rs `empty`).
+    fn covered_volumes_out_of_key_order(&mut self) {
+        let (one, other) = (WORKERS[0], WORKERS[1]);
+        self.room_on(one);
+        self.room_on(other);
+        self.whole_disk("vol-z", other);
+        let elsewhere_disk = format!("d{}", self.disks);
+        self.whole_disk(&elsewhere_disk, other);
+        let elsewhere = self.running_from(&elsewhere_disk, other);
+        self.push(C::PlugDevice(proto::PlugDevice {
+            machine: elsewhere.clone(),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("data"),
+                    disk: String::from("vol-z"),
+                    mount_at: None,
+                })),
+            }),
+        }));
+        self.push(C::UnplugDevice(proto::UnplugDevice {
+            machine: elsewhere,
+            name: String::from("data"),
+        }));
+        self.whole_disk("vol-a", one);
+        let machine = self.running_from("vol-a", one);
+        self.stopped(&machine, one);
+        self.push(C::PlugDevice(proto::PlugDevice {
+            machine: machine.clone(),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("data"),
+                    disk: String::from("vol-z"),
+                    mount_at: None,
+                })),
+            }),
+        }));
+        self.push(C::StartMachine(proto::StartMachine {
+            machine,
+            on: String::new(),
+        }));
+
+        let source = self.whole_disk("vol-ez", one);
+        self.running_from("vol-ez", one);
+        let live = self.own_places(source, 9, 1);
+        self.grant_these(disk_layer("vol-ez-live"), one, live.clone());
+        self.push(C::CopyDisk(proto::CopyDisk {
+            id: String::from("vol-ea"),
+            made: None,
+            disk: String::from("vol-ez"),
+            described: None,
+            live: String::from("vol-ea-live"),
+            source_live: String::from("vol-ez-live2"),
+        }));
+        self.stamped(
+            one,
+            Reported::Whole(disk_layer("vol-ez-live")),
+            Some(proto::Places {
+                places: live.iter().map(Log::at).collect(),
+            }),
+        );
+        let copy = self.running_from("vol-ea", other);
+        self.stopped(&copy, other);
+        self.report(Reported::Empty(String::from("vol-ez-live")));
     }
 
     fn covered_nodes(&mut self, round: u64) {
@@ -2702,23 +2957,7 @@ impl Log {
         let disk = format!("d{i}");
         let machine = format!("m{m}");
         let on = String::from(self.worker());
-        self.push(C::Health(proto::FoundHealth {
-            node: on.clone(),
-            found: proto::Found::Alive as i32,
-        }));
-        self.push(C::Undrain(proto::UndrainNode { node: on.clone() }));
-        self.push(C::Include(proto::IncludeNode { node: on.clone() }));
-        self.push(C::NodeHeld(proto::NodeHeld {
-            node: on.clone(),
-            held: None,
-        }));
-        self.push(C::Capacity(proto::Capacity {
-            node: on.clone(),
-            cpus: 1_024,
-            memory_total: 1 << 50,
-            memory_in_use: Some(0),
-            ..Default::default()
-        }));
+        self.room_on(&on);
         self.push(C::CreateDisk(proto::CreateDisk {
             id: disk.clone(),
             made: None,
@@ -2747,14 +2986,7 @@ impl Log {
             start: Some(model::Start {
                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
                     disk: disk.clone(),
-                    size: Some(model::Size {
-                        cpus: 1,
-                        memory: 1 << 30,
-                        most: Some(model::MostGiven {
-                            cpus: Some(2),
-                            memory: Some(2 << 30),
-                        }),
-                    }),
+                    size: Some(growable_size()),
                     inside: Some(model::Inside {
                         run: Some(model::Run {
                             command: vec![String::from("/bin/sh")],

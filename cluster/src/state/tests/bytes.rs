@@ -138,7 +138,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         vec![T::default()]
     }
     let rest = proto::State {
-        regions: one(),
         image_names: 3,
         rules: 4,
     };
@@ -283,6 +282,10 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         (
             "reported",
             vec![proto::ReportsUpTo::default().encode_to_vec()],
+        ),
+        (
+            "regions",
+            vec![proto::MachineRegion::default().encode_to_vec()],
         ),
         (
             "credentials",

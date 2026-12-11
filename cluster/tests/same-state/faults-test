@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# The faults script's own test: a name that is in no list is an error that
+# says the name, and one in the tree's lists is taken; a line asked for as name@filter, as `cut -d'|' -f1` of a
+# list gives it, is run and caught; a line that does not seed is counted as
+# asked and not run, and fails the script. The second builds the cluster's
+# tests once with a fault seeded.
+#
+#   cluster/tests/same-state/faults-test
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+faults="$root/cluster/tests/same-state/faults"
+work=$(mktemp -d)
+trap 'rm -rf "${work:?}"' EXIT
+failed=0
+fail() {
+    echo "FAILED: $*"
+    failed=1
+}
+
+status=0
+said=$("$faults" no-such-fault 2>&1) || status=$?
+if [ "$status" = 2 ] && grep -qF 'no fault is named no-such-fault' <<<"$said"; then
+    echo "ok: an unknown name is an error that names it"
+else
+    fail "an unknown name: exit $status, said: $said"
+fi
+
+status=0
+said=$(FAULT_LIMIT=1 "$faults" map-entry-kept 2>&1) || status=$?
+if [ "$status" = 3 ] && grep -q '^map-entry-kept: HUNG' <<<"$said"; then
+    echo "ok: a name in the tree's lists is taken (run under a limit of 1s, so HUNG)"
+else
+    fail "a name in the tree's lists: exit $status, said: $said"
+fi
+
+grep '^put-moves-last@state::tests|' "$root/cluster/tests/same-state/faults.d/access-layer.list" >"$work/at.list"
+status=0
+said=$(FAULT_LISTS="$work/at.list" "$faults" "$(cut -d'|' -f1 "$work/at.list")" 2>&1) || status=$?
+if [ "$status" = 0 ] && grep -q '^put-moves-last: caught by ' <<<"$said" &&
+    grep -qx '1 lines asked, 1 run, 1 caught' <<<"$said"; then
+    echo "ok: a line asked as name@filter is run and caught"
+else
+    fail "a line asked as name@filter: exit $status, said: $said"
+fi
+
+echo 'never-seeds@state::tests|cluster/src/state/table.rs|a substitution that finds nothing|s/text that is in no file//' >"$work/unseeded.list"
+status=0
+said=$(FAULT_LISTS="$work/unseeded.list" "$faults" never-seeds 2>&1) || status=$?
+if [ "$status" = 1 ] && grep -q '^never-seeds: NOT SEEDED' <<<"$said" &&
+    grep -qx '1 lines asked, 0 run, 0 caught' <<<"$said"; then
+    echo "ok: a line that does not seed is asked, not run, and fails the script"
+else
+    fail "a line that does not seed: exit $status, said: $said"
+fi
+
+exit "$failed"

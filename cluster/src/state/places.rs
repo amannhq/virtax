@@ -372,6 +372,8 @@ impl Volume {
         &mut self.filling.insert(filling).1
     }
 
+    /// Notes `position` for the place at `at` unless it is listed before,
+    /// and as a later listing of it when it is.
     fn note(&mut self, at: u64, position: u64) {
         let stored = position
             .checked_add(1)
@@ -509,7 +511,7 @@ impl Firsts {
 
     /// Makes the place at `at` of `on` look listed nowhere: for the tests
     /// that hold [`Listed::first`] to its check of an empty answer.
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions))]
     pub(crate) fn forget(&mut self, on: &str, at: u64) {
         if let Some((chunk, within)) = slot(at)
             && let Some(slots) = self
@@ -566,13 +568,34 @@ impl Listed<PoolPlaces> {
             return None;
         };
         match self.get(position) {
-            Some(row) if row.on == on && row.at == at => Some((position, row)),
+            Some(row) if row.on == on && row.at == at => match self.listed_before(on, at, position)
+            {
+                Some(earlier) => {
+                    missed(on, at, position, Some(row));
+                    Some(earlier)
+                }
+                None => Some((position, row)),
+            },
             named => {
                 missed(on, at, position, named);
                 self.positioned()
                     .find(|(_, row)| row.on == on && row.at == at)
             }
         }
+    }
+}
+
+impl Listed<PoolPlaces> {
+    /// Where the place at `at` of `on` is listed before `position`, when
+    /// any listing names a place listed before it: never in a state the
+    /// writes made, which list a place once, so read only then.
+    fn listed_before(&self, on: &str, at: u64, position: u64) -> Option<(u64, &proto::Segment)> {
+        if self.beside().again.is_empty() {
+            return None;
+        }
+        self.positioned()
+            .take(usize::try_from(position).unwrap_or(usize::MAX))
+            .find(|(_, row)| row.on == on && row.at == at)
     }
 }
 

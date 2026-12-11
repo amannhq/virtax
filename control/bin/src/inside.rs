@@ -5,8 +5,9 @@ use tonic::{Request, Response, Status, Streaming};
 use virtax_cluster::proto::{Placed, SetEnvironment, SetServices, change::Change};
 use virtax_control_api::inside::inside_server::Inside as Service;
 use virtax_control_api::inside::{
-    CallRequest, Chunk, EnvironmentRequest, ExecRequest, Line, LogsRequest, ServicesRequest,
-    TunnelRequest, Written, call_request, exec_request, tunnel_request, tunnel_start, typed,
+    CallRequest, Chunk, EnvironmentRequest, ExecRequest, JoinRequest, Line, LogsRequest,
+    ServicesRequest, TunnelRequest, Written, call_request, exec_request, join_request,
+    tunnel_request, tunnel_start, typed,
 };
 use virtax_init_proto::init;
 
@@ -40,8 +41,8 @@ impl Service for Api {
             }),
             timeout: exec.timeout.map(|seconds| seconds as f64),
             typed: None,
-            keep: None,
-            name: None,
+            keep: exec.keep,
+            name: exec.r#as,
         };
         let (rest, refusals) = crate::given::after_opening(incoming, |message: ExecRequest| {
             let typed = match crate::given::more(message.request)? {
@@ -68,6 +69,59 @@ impl Service for Api {
             Box::pin(tokio_stream::iter([Ok(prost::Message::encode_to_vec(&first))]).chain(rest));
         let answered = self
             .call(&start.machine, "/virtax.init.Init/Exec", said)
+            .await?;
+        Ok(Response::new(Box::pin(
+            self.ending(
+                answered
+                    .map(|piece| {
+                        <Written as prost::Message>::decode(piece?.as_slice())
+                            .map_err(|error| Status::internal(error.to_string()))
+                    })
+                    .merge(refusals.map(Err)),
+            ),
+        )))
+    }
+
+    async fn join(
+        &self,
+        request: Request<Streaming<JoinRequest>>,
+    ) -> Result<Response<Answers<Written>>, Status> {
+        let mut incoming = request.into_inner();
+        let start = match incoming.message().await?.and_then(|first| first.request) {
+            Some(join_request::Request::Start(start)) => Some(start),
+            Some(join_request::Request::Typed(_)) | None => None,
+        };
+        crate::given::join_start(start.as_ref())?;
+        let start = start.unwrap_or_default();
+        let first = init::JoinRequest {
+            exec: start.exec,
+            typed: None,
+        };
+        let (rest, refusals) = crate::given::after_opening(incoming, |message: JoinRequest| {
+            let typed = match crate::given::more(message.request)? {
+                join_request::Request::Typed(typed) => typed,
+                join_request::Request::Start(_) => return Ok(None),
+            };
+            let typed = match crate::given::typed(&typed)? {
+                typed::Typed::Bytes(bytes) => init::typed::Typed::Chunk(init::Chunk {
+                    bytes: bytes.clone(),
+                }),
+                typed::Typed::Resize(resize) => init::typed::Typed::Resize(init::Resize {
+                    columns: resize.columns,
+                    rows: resize.rows,
+                }),
+                typed::Typed::Signal(signal) => init::typed::Typed::Signal(*signal),
+                typed::Typed::End(end) => init::typed::Typed::End(*end),
+            };
+            Ok(Some(prost::Message::encode_to_vec(&init::JoinRequest {
+                exec: String::new(),
+                typed: Some(init::Typed { typed: Some(typed) }),
+            })))
+        });
+        let said: Pieces =
+            Box::pin(tokio_stream::iter([Ok(prost::Message::encode_to_vec(&first))]).chain(rest));
+        let answered = self
+            .call(&start.machine, "/virtax.init.Init/Join", said)
             .await?;
         Ok(Response::new(Box::pin(
             self.ending(

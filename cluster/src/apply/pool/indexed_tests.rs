@@ -43,17 +43,17 @@ fn many(layers: u64) -> State {
             _ => Use::Free(proto::segment::Free {}),
         }),
     });
-    let mut state = State::from_ordered(
-        proto::State {
-            rules: 4,
-            ..Default::default()
-        },
-        places,
-    );
-    for volume in volumes {
-        let Ok(_) = state.put::<Volumes>(volume);
-    }
-    state
+    crate::apply::state_of(
+        State::from_ordered(
+            proto::State {
+                rules: 4,
+                ..Default::default()
+            },
+            places,
+        ),
+        volumes,
+        Vec::new(),
+    )
 }
 
 /// `state` with `stretches` handed to `node`.
@@ -117,9 +117,8 @@ fn a_grant_and_a_layer_s_reads_cost_by_the_places_they_touch_not_by_the_pool() {
 fn places_collected(state: &mut State) -> crate::state::Cost {
     crate::apply::images::settle(state);
     crate::apply::images::forget_unmade(state);
-    let carried = super::hidden_points(state);
     cost_of(|| {
-        super::collect_agreed(state, (0, 0, 0, 0, 0), &carried);
+        super::collect_agreed(state, (0, 0, 0, 0, 0));
     })
 }
 
