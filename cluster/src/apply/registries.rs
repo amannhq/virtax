@@ -1,8 +1,8 @@
 use super::{
-    Answer, Applied, Refusal, described, fresh_id, given, malformed, model, proto, removed,
+    Answer, Applied, Refusal, State, described, fresh_id, given, malformed, model, proto, removed,
     secret_exists, update, within_limits,
 };
-use crate::state::{Credentials, State};
+use crate::state::Credentials;
 
 const HUB: &str = "docker.io";
 

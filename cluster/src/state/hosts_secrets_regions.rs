@@ -3,7 +3,7 @@
 //! tables.
 
 use super::kinds::Feeds;
-use super::table::{Kind, NoIndexes, Table};
+use super::table::{Field, Kind, NoIndexes, Table};
 use crate::proto;
 
 /// The hosts served under a name, by id: a create puts its host last, a
@@ -26,10 +26,13 @@ crate::index!(
 );
 crate::indexes!(pub HostIndexes for Hosts { HostByMachine; unique HostByHostname });
 
-impl Kind for Hosts {
+impl Field for Hosts {
     const FIELD: &'static str = "hosts";
     type Key = String;
     type Row = proto::Host;
+}
+
+impl Kind for Hosts {
     type Indexes = HostIndexes;
 
     fn key(row: &proto::Host) -> String {
@@ -52,10 +55,13 @@ impl Table<Hosts> {
 /// domain the name is under.
 pub struct Zones;
 
-impl Kind for Zones {
+impl Field for Zones {
     const FIELD: &'static str = "zones";
     type Key = String;
     type Row = proto::Zone;
+}
+
+impl Kind for Zones {
     type Indexes = NoIndexes;
 
     fn key(row: &proto::Zone) -> String {
@@ -77,10 +83,13 @@ crate::index!(
 );
 crate::indexes!(pub CertificateIndexes for Certificates { CertificateByAlone });
 
-impl Kind for Certificates {
+impl Field for Certificates {
     const FIELD: &'static str = "certificates";
     type Key = String;
     type Row = proto::KeptCertificate;
+}
+
+impl Kind for Certificates {
     type Indexes = CertificateIndexes;
 
     fn key(row: &proto::KeptCertificate) -> String {
@@ -101,10 +110,13 @@ impl Feeds for Certificates {}
 /// when made and written in place after.
 pub struct Stores;
 
-impl Kind for Stores {
+impl Field for Stores {
     const FIELD: &'static str = "stores";
     type Key = String;
     type Row = proto::KeptStore;
+}
+
+impl Kind for Stores {
     type Indexes = NoIndexes;
 
     fn key(row: &proto::KeptStore) -> String {
@@ -140,10 +152,13 @@ crate::index!(
 );
 crate::indexes!(pub KeyIndexes for Keys { KeyByHash, KeyByOf });
 
-impl Kind for Keys {
+impl Field for Keys {
     const FIELD: &'static str = "keys";
     type Key = String;
     type Row = proto::KeptKey;
+}
+
+impl Kind for Keys {
     type Indexes = KeyIndexes;
 
     fn key(row: &proto::KeptKey) -> String {
@@ -178,10 +193,13 @@ impl Table<Keys> {
 /// passwords: each is put last when made and written in place after.
 pub struct Credentials;
 
-impl Kind for Credentials {
+impl Field for Credentials {
     const FIELD: &'static str = "credentials";
     type Key = String;
     type Row = proto::KeptCredential;
+}
+
+impl Kind for Credentials {
     type Indexes = NoIndexes;
 
     fn key(row: &proto::KeptCredential) -> String {

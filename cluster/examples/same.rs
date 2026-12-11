@@ -9,9 +9,7 @@
     reason = "a tool that compares two agreed states read from files, field by field"
 )]
 
-use virtax_cluster::state::{
-    Accounts, Certificates, Credentials, Hosts, Keys, State, Stores, Zones,
-};
+use virtax_cluster::state::State;
 
 fn read(path: &str) -> std::io::Result<State> {
     State::decode(&std::fs::read(path)?).map_err(std::io::Error::other)
@@ -131,27 +129,7 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
         called_off,
         asked_on
     );
-    if a.table::<Hosts>() != b.table::<Hosts>() {
-        differ.push("hosts");
-    }
-    if a.table::<Zones>() != b.table::<Zones>() {
-        differ.push("zones");
-    }
-    if a.table::<Certificates>() != b.table::<Certificates>() {
-        differ.push("certificates");
-    }
-    if a.table::<Stores>() != b.table::<Stores>() {
-        differ.push("stores");
-    }
-    if a.table::<Keys>() != b.table::<Keys>() {
-        differ.push("keys");
-    }
-    if a.table::<Accounts>() != b.table::<Accounts>() {
-        differ.push("accounts");
-    }
-    if a.table::<Credentials>() != b.table::<Credentials>() {
-        differ.push("credentials");
-    }
+    differ.extend(a.differing_tables(b));
     differ
 }
 
