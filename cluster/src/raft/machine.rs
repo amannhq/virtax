@@ -20,6 +20,8 @@ use crate::proto::Change;
 use crate::state::{KEY_ORDER, Keeper, KeptAt, State, Touched};
 use crate::{Agreed, Position, apply};
 
+mod keeping;
+
 /// A snapshot of the state, as openraft hands it between the machine and
 /// the network: what a sender sends and a receiver installs.
 #[derive(Debug, Clone)]
@@ -282,6 +284,9 @@ pub struct Machine {
     brought_up: u64,
     /// How many times the state was copied whole.
     copied: u64,
+    /// The keeper of the store, once the store is filled: from then on the
+    /// state is kept there on the keeper's thread, off the apply step.
+    keeping: Option<keeping::Keeping>,
 }
 
 /// A state under this many bytes encoded has every copy brought up to date
@@ -619,7 +624,11 @@ impl Machine {
             bringing_up: true,
             brought_up: 0,
             copied: 0,
+            keeping: None,
         };
+        if machine.store.is_some() && machine.held.is_none() {
+            machine.start_keeping()?;
+        }
         if let Some(why) = &machine.held {
             tracing::error!(at = ?machine.kept.applied, "this node is held up: {why}");
         }
@@ -646,17 +655,18 @@ impl Machine {
                 applied: self.kept.applied,
                 membership: self.kept.membership.clone(),
             };
-            let touched = std::mem::take(&mut self.kept.touched);
-            if let Some(store) = &mut self.store {
-                if let Err(error) = store.keep(&at, &touched, &self.kept.state) {
-                    let mut again = touched;
-                    again.then(std::mem::take(&mut self.kept.touched));
-                    self.kept.touched = again;
-                    return Err(error);
+            if self.keeping.is_none() && self.store.is_some() {
+                self.start_keeping()?;
+            }
+            if self.keeping.is_some() {
+                self.hand();
+                if let Some(keeping) = &mut self.keeping {
+                    keeping.kept(&at)?;
                 }
                 self.kept_on_disk();
                 return Ok(());
             }
+            let touched = std::mem::take(&mut self.kept.touched);
             match Keeper::fill(&self.store_at, &at, &self.kept.state) {
                 Ok(store) => self.store = Some(store),
                 Err(error) => {
@@ -737,7 +747,49 @@ impl Machine {
             self.next = None;
         }
         self.kept_on_disk();
+        if self.store.is_some() && self.held.is_none() {
+            self.start_keeping()?;
+        }
         Ok(())
+    }
+
+    /// Starts keeping the state in its store on the keeper's thread: from
+    /// now on a keep is handed there, and applying never waits for one.
+    fn start_keeping(&mut self) -> io::Result<()> {
+        let Some(store) = self.store.take() else {
+            return Ok(());
+        };
+        let durable = store.position().map_err(io::Error::from)?;
+        self.keeping = Some(keeping::Keeping::start(
+            store,
+            durable,
+            Arc::clone(&self.kept_at),
+        )?);
+        Ok(())
+    }
+
+    /// Hands the keeper what the changes since the last hand touched, with
+    /// the version readers hold when it stands where the state as applied
+    /// does (always, right after a batch is handed over), else a copy of the
+    /// state as applied. Never waits.
+    fn hand(&mut self) {
+        let Some(keeping) = &mut self.keeping else {
+            return;
+        };
+        let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
+        let published = {
+            let current = self.shared.current.borrow();
+            (current.at.0 == at).then(|| Arc::clone(&current.state))
+        };
+        let state = published.unwrap_or_else(|| Arc::new(self.kept.state.clone()));
+        keeping.hand(keeping::Hand {
+            at: KeptAt {
+                applied: self.kept.applied,
+                membership: self.kept.membership.clone(),
+            },
+            touched: std::mem::take(&mut self.kept.touched),
+            state,
+        });
     }
 
     /// Says the state as applied is kept: the log may be purged up to it,
@@ -993,6 +1045,9 @@ impl Machine {
             return Ok(None);
         }
         drop(store);
+        if let Some(mut keeping) = self.keeping.take() {
+            keeping.stop();
+        }
         drop(self.store.take());
         let replaced = self.store_at.with_extension("replaced");
         if replaced.try_exists()? {
@@ -1078,6 +1133,10 @@ impl RaftStateMachine<Types> for Machine {
             }
         }
         self.hand_over();
+        if self.keeping.is_none() && self.store.is_some() && self.held.is_none() {
+            self.start_keeping()?;
+        }
+        self.hand();
         for agreed in agreed {
             self.shared.agreed.send(agreed);
         }
@@ -1086,7 +1145,10 @@ impl RaftStateMachine<Types> for Machine {
         }
         tokio::task::yield_now().await;
         self.ready();
-        if self.since_kept >= self.keep_after_entries || self.kept_when.elapsed() >= KEEP_AFTER {
+        if self.keeping.is_none()
+            && (self.since_kept >= self.keep_after_entries
+                || self.kept_when.elapsed() >= KEEP_AFTER)
+        {
             self.keep()?;
         }
         Ok(())
@@ -1174,6 +1236,9 @@ impl Drop for Machine {
 
 #[cfg(test)]
 mod agreed_tests;
+
+#[cfg(test)]
+mod keeping_tests;
 
 #[cfg(test)]
 mod versions_tests;

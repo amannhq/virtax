@@ -11,8 +11,9 @@
 //! `position`, form 1, then the position as JSON (`applied` and
 //! `membership`, as openraft's serde writes them); `rest`, form 1, then the
 //! rest written as the whole agreed state is ([`State::encode`]) with no
-//! row of a kind kept row by row. A store whose position is not there holds
-//! nothing yet.
+//! row of a kind kept row by row; `check`, where the check of the store a
+//! part at a time goes on ([`check`]). A store whose position is not there
+//! holds nothing yet.
 //!
 //! The store keeps no order but the keys': read back, every kind stands in
 //! the order of its keys, so the store holds the state only from rules 5,
@@ -35,6 +36,8 @@ use super::keys::{
 use super::streamed::Summed;
 use super::{Registered, Rows, State, Touched, Unreadable};
 use crate::raft::Types;
+
+mod check;
 
 /// The keyspace of what is not a kind's row.
 pub(crate) const META: &str = "#meta";
@@ -351,7 +354,6 @@ impl Keeper {
     }
 
     /// The position the store stands for, `None` when it holds nothing yet.
-    #[cfg(test)]
     pub(crate) fn position(&self) -> Result<Option<KeptAt>, StoreUnreadable> {
         let snapshot = self.database.snapshot();
         Self::position_in(&snapshot, &self.meta)
