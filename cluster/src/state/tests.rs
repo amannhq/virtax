@@ -510,6 +510,16 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// takes them out of the generated state.
 const HELD: &[&str] = proto::HELD_FIELDS;
 
+/// Files where a field named as a kind held as a table is another thing,
+/// which no state ever held: each file with that field.
+const OTHER_THINGS: &[(&str, &str)] = &[
+    // the control API's answer of the cluster's nodes
+    ("cli/src/completion.rs", "members"),
+    ("cli/src/cluster.rs", "members"),
+    ("installer/src/up.rs", "members"),
+    ("installer/src/control_api.rs", "members"),
+];
+
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -532,6 +542,12 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         let text = std::fs::read_to_string(&file).expect("read");
         for (at, line) in text.lines().enumerate() {
             for field in HELD {
+                if OTHER_THINGS
+                    .iter()
+                    .any(|(other, named)| relative == Path::new(other) && named == field)
+                {
+                    continue;
+                }
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {
