@@ -788,3 +788,40 @@ fn a_write_in_place_answers_the_row_it_wrote() {
         check(&state, outcome);
     }
 }
+
+/// A write in place of a port or a gateway that is not there is refused as
+/// no such port or no such gateway, naming the id asked for, and writes
+/// nothing.
+#[test]
+fn a_write_in_place_of_a_missing_port_or_gateway_is_refused_as_no_such_one() {
+    let cases = [
+        (
+            Change::UpdatePort(proto::UpdatePort {
+                port: String::from("p-9"),
+                described: named("web"),
+            }),
+            no_such_port("p-9"),
+        ),
+        (
+            Change::UpdateGateway(proto::UpdateGateway {
+                gateway: String::from("g-9"),
+                described: named("shell"),
+            }),
+            no_such_gateway("g-9"),
+        ),
+        (
+            Change::RevokeSshKey(proto::RevokeSshKey {
+                gateway: String::from("g-9"),
+                key: String::from("k-1"),
+            }),
+            no_such_gateway("g-9"),
+        ),
+    ];
+    for (change, refusal) in cases {
+        let mut state = to_change();
+        let kept = state.encode();
+        let said = refused(applied(&mut state, change));
+        assert_eq!(said, refusal);
+        assert_eq!(state.encode(), kept, "nothing is written");
+    }
+}
