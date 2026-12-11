@@ -2437,6 +2437,7 @@ impl Log {
                 self.covered_regions(round);
                 self.covered_captures(round);
                 self.covered_hibernations(round);
+                self.covered_freed_layer(round);
             }
         }
     }
@@ -3932,6 +3933,16 @@ impl Log {
                 ..Default::default()
             }),
         }));
+    }
+
+    /// A disk whose base was told whole, so that its places are sealed,
+    /// removed: freeing its layers frees the sealed places too.
+    fn covered_freed_layer(&mut self, round: u64) {
+        let on = WORKERS[0];
+        self.room_on(on);
+        let disk = format!("freed{round}");
+        self.whole_disk(&disk, on);
+        self.push(C::RemoveDisk(proto::RemoveDisk { disk }));
     }
 
     /// A running machine's memory told in three regions, in an order that
