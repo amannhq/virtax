@@ -100,6 +100,14 @@ impl Directory {
         directory
     }
 
+    /// The addresses `asked` has on the network of `from`, for the tests
+    /// that read a worker's directory whole.
+    #[cfg(test)]
+    pub(crate) fn addresses_of(&self, from: Ipv4Addr, asked: &str) -> Option<Vec<Ipv4Addr>> {
+        let network = self.network(from)?;
+        self.named(network, &name(asked)?).map(<[Ipv4Addr]>::to_vec)
+    }
+
     fn network(&self, from: Ipv4Addr) -> Option<&str> {
         self.networks.get(&from).map(String::as_str)
     }

@@ -586,6 +586,120 @@ mod tests {
         }
     }
 
+    /// Machines a control node agreed with their ids out of the order they
+    /// were made in, read by the ingress's own reading of its repository.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ingress_reads_the_machines_of_its_repository_in_the_order_they_were_made() {
+        use virtax_cluster::proto::{Change, change::Change as C};
+        let keep = tempfile::tempdir().unwrap();
+        let at = virtax_program::testing::loopback();
+        let common: virtax_cluster::Common = toml::from_str(&format!(
+            "controls = [{{ name = \"ctl-0\", at = \"{at}\" }}]\nkek = \"kek\"\nnode_key = \"node key\""
+        ))
+        .unwrap();
+        let cluster = virtax_cluster::Cluster::start(
+            virtax_cluster::Node::Control(common.controls[0].clone()),
+            common.clone(),
+            keep.path(),
+        )
+        .await
+        .unwrap();
+        let serving = CancellationToken::new();
+        for (port, service) in [
+            (virtax_cluster::ports::NODES, true),
+            (virtax_cluster::ports::REPLICA, false),
+        ] {
+            let address = std::net::SocketAddr::new(at.into(), port);
+            let mut builder = tonic::transport::Server::builder();
+            match service {
+                true => tokio::spawn(virtax_program::serve_tcp(
+                    builder.add_service(cluster.nodes()),
+                    address,
+                    serving.clone(),
+                )),
+                false => tokio::spawn(virtax_program::serve_tcp(
+                    builder.add_service(cluster.replica()),
+                    address,
+                    serving.clone(),
+                )),
+            };
+        }
+        let propose = |what: C| {
+            let proposer = std::sync::Arc::clone(cluster.proposer());
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    loop {
+                        if let Ok((_, Some(virtax_cluster::apply::Outcome::Done(_)))) = proposer
+                            .propose(Change {
+                                change: Some(what.clone()),
+                            })
+                            .await
+                        {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("the change is agreed");
+            }
+        };
+        propose(C::Join(proto::JoinNode {
+            name: "worker-0".to_owned(),
+            at: "10.0.0.7".to_owned(),
+            kind: proto::NodeKind::Worker as i32,
+            applies: None,
+        }))
+        .await;
+        for id in ["mch_z", "mch_m", "mch_a"] {
+            let disk = format!("dsk_{id}");
+            propose(C::CreateDisk(proto::CreateDisk {
+                id: disk.clone(),
+                size: 1 << 30,
+                live: format!("{disk}-live"),
+                base: format!("{disk}-base"),
+                ..Default::default()
+            }))
+            .await;
+            propose(C::Reported(proto::Reported {
+                reported: Some(proto::reported::Reported::Ready(proto::ReadyDisk {
+                    disk: disk.clone(),
+                    size: 0,
+                    says: None,
+                })),
+                ..Default::default()
+            }))
+            .await;
+            propose(C::CreateMachine(proto::CreateMachine {
+                id: id.to_owned(),
+                start: Some(virtax_machine::proto::Start {
+                    from: Some(virtax_machine::proto::start::From::Efi(
+                        virtax_machine::proto::FromEfi {
+                            disk,
+                            size: Some(virtax_machine::proto::Size {
+                                cpus: 1,
+                                memory: 1 << 28,
+                                most: None,
+                            }),
+                        },
+                    )),
+                }),
+                on: "worker-0".to_owned(),
+                ..Default::default()
+            }))
+            .await;
+        }
+        let view = current(cluster.repository(), None, &[]);
+        assert_eq!(
+            view.machines
+                .iter()
+                .map(|machine| machine.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mch_z", "mch_m", "mch_a"]
+        );
+        serving.cancel();
+    }
+
     #[test]
     fn the_view_holds_the_machines_in_the_order_they_were_made_not_by_id() {
         let mut state = virtax_cluster::state::State::from(rest());
