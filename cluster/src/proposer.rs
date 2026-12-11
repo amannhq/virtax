@@ -437,12 +437,13 @@ impl Nodes {
     }
 
     fn holds(&self, node: &str) -> Vec<crate::proto::RangeHeld> {
+        let holder = String::from(node);
         let mut held: Vec<crate::proto::RangeHeld> = self
             .repository
             .agreed()
             .1
             .table::<crate::state::Ranges>()
-            .in_order()
+            .by_in_order::<crate::state::RangeByHolder>(&holder..=&holder)
             .flat_map(|range| {
                 range
                     .held

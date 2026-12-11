@@ -9,8 +9,8 @@ use crate::state::{
     AskOn, AskedOn, ByDisk, ByHidden, ByMachine, CallOff, CallsOff, Carried, CarriedPoint,
     Certificates, ControlApplied, ControlApplies, ControlBuild, ControlBuilds, Credentials, Disks,
     Keys, LayerKey, Layers, Listeners, Machines, Members, Networks, PointOn, Points, PointsOn,
-    Pools, Ranges, Region, Regions, State, Stores, Taken, VolumeByHolder, VolumeByLayer, Volumes,
-    is_worker, member_name,
+    Pools, RangeByHolder, Ranges, Region, Regions, State, Stores, Taken, VolumeByHolder,
+    VolumeByLayer, Volumes, is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -1934,8 +1934,7 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
     public::refresh_name_servers(state, &before);
     let mut rows: Vec<proto::Range> = state
         .table::<Ranges>()
-        .in_order()
-        .filter(|range| range.held.iter().any(|held| held.by == hold.node))
+        .by_in_order::<RangeByHolder>(&hold.node..=&hold.node)
         .map(|range| {
             let mut range = range.clone();
             range.held.retain(|held| held.by != hold.node);

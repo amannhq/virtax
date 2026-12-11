@@ -130,8 +130,7 @@ fn provable(state: &State, hostnames: &[String], challenge: configuration::Chall
         configuration::Challenge::Http01 => {
             let held = state
                 .table::<virtax_cluster::state::Ranges>()
-                .in_order()
-                .filter(|range| range.r#use() == RangeUse::Hosts)
+                .on::<virtax_cluster::state::RangeByUse>(&(RangeUse::Hosts as i32))
                 .flat_map(|range| &range.held)
                 .any(|held| alive.contains(held.by.as_str()));
             held && hostnames.iter().all(|name| {
@@ -164,8 +163,7 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
         configuration::Challenge::Http01 => {
             let held = state
                 .table::<virtax_cluster::state::Ranges>()
-                .in_order()
-                .filter(|range| range.r#use() == RangeUse::Hosts)
+                .on::<virtax_cluster::state::RangeByUse>(&(RangeUse::Hosts as i32))
                 .flat_map(|range| &range.held)
                 .any(|held| alive.contains(held.by.as_str()));
             std::iter::once(held)

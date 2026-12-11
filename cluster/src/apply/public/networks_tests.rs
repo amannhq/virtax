@@ -11,7 +11,7 @@ use super::*;
 use crate::state::table::{Field, Has, Index};
 use crate::state::{
     GatewayByKey, GatewayByMachine, Gateways, Held, Kind, Listeners, Networks, PortByMachine,
-    Ports, Ranges, Rows, State, Table, Touched,
+    Ports, RangeByHolder, Ranges, Rows, State, Table, Touched,
 };
 use proto::change::Change;
 
@@ -95,6 +95,11 @@ fn holds(before: &State, after: &State, touched: &Touched, what: &str) {
     agrees::<Ports, PortByMachine>(after.table::<Ports>(), what);
     agrees::<Gateways, GatewayByMachine>(after.table::<Gateways>(), what);
     agrees::<Gateways, GatewayByKey>(after.table::<Gateways>(), what);
+    agrees::<Ports, PortByAddress>(after.table::<Ports>(), what);
+    agrees::<Gateways, GatewayByAddress>(after.table::<Gateways>(), what);
+    agrees::<Ranges, RangeByAddress>(after.table::<Ranges>(), what);
+    agrees::<Ranges, RangeByHolder>(after.table::<Ranges>(), what);
+    agrees::<Ranges, RangeByUse>(after.table::<Ranges>(), what);
     follows::<Networks>(before, after, touched, what);
     follows::<Ranges>(before, after, touched, what);
     follows::<Ports>(before, after, touched, what);
