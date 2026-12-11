@@ -115,11 +115,13 @@ fn a_grant_and_a_layer_s_reads_cost_by_the_places_they_touch_not_by_the_pool() {
 /// the images' own steps read the images and are held to their cost by
 /// their own tests.
 fn places_collected(state: &mut State) -> crate::state::Cost {
-    crate::apply::images::settle(state);
-    crate::apply::images::forget_unmade(state);
-    cost_of(|| {
+    let cost = cost_of(|| {
+        crate::apply::images::settle(state);
+        crate::apply::images::forget_unmade(state);
         super::collect_agreed(state, (0, 0, 0, 0, 0));
-    })
+    });
+    let _ = state.take_touched();
+    cost
 }
 
 #[test]
@@ -129,14 +131,14 @@ fn the_collection_reads_the_places_of_layers_nothing_refers_to_and_walks_only_th
         let mut state = many(layers);
         let quiet = places_collected(&mut state);
         assert!(
-            quiet.fits(0, 1),
-            "{layers} layers, every one referred to: it reads no place and walks only the index of layers: {quiet:?}"
+            quiet.fits(0, 0),
+            "{layers} layers, every one referred to and nothing written: the whole pass reads nothing and walks nothing: {quiet:?}"
         );
         state.delete::<Volumes>(&String::from("v7"));
         let one = places_collected(&mut state);
         assert!(
-            one.fits(4 * 4, 1),
-            "{layers} layers, one nothing refers to: each of its four places read, its holder asked and freed, no other: {one:?}"
+            one.fits(4 * 4 + 8, 0),
+            "{layers} layers, one nothing refers to: the whole pass reads that layer's count, its four places, their holders and its stored layer, and walks nothing: {one:?}"
         );
         assert!(state.segments().on_layer(&disk("d7")).next().is_none());
         costs.push(one);

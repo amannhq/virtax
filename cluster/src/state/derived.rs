@@ -284,6 +284,17 @@ impl LayerRef {
             Name::State(point) => Some(Self::State(point.clone())),
         }
     }
+
+    /// The stored layer's name this stands for.
+    pub fn name(&self) -> proto::StoredLayerName {
+        use proto::stored_layer_name::Name;
+        let name = match self {
+            Self::Disk(name) => Name::Disk(name.clone()),
+            Self::Memory(name) => Name::Memory(name.clone()),
+            Self::State(point) => Name::State(point.clone()),
+        };
+        proto::StoredLayerName { name: Some(name) }
+    }
 }
 
 /// Everything worked out from the rows of several kinds: fed by every held
@@ -394,6 +405,39 @@ impl Derived {
             pool_uses: self.pool_uses.gathered(),
             pool_chunks: self.pool_chunks.gathered(),
         }
+    }
+}
+
+/// Every kind that refers to a disk layer feeds `layers` (volumes' chains
+/// and images), so a disk layer's count is whole and the pool's collection
+/// asks it.
+impl Derived {
+    /// Whether some volume's chain or some image names the disk layer `name`.
+    #[cfg(test)]
+    pub(crate) fn refers_to_disk(&self, name: &str) -> bool {
+        self.refers_to(&LayerRef::Disk(String::from(name)))
+    }
+}
+
+impl super::Touched {
+    /// The stored layers the rows of `K` that were written refer to, before
+    /// or after, each once; `None` when `K` was taken in whole.
+    pub(crate) fn layers_named<K: super::Registered>(
+        &self,
+    ) -> Option<std::collections::BTreeSet<LayerRef>> {
+        let mut named = Derived::default();
+        match self.of::<K>() {
+            None => {}
+            Some(super::Rows::Whole) => return None,
+            Some(super::Rows::Changed(changed)) => {
+                for wrote in changed.values() {
+                    for placed in wrote.before.iter().chain(&wrote.after) {
+                        K::feed(&mut named, None, Some(&placed.row));
+                    }
+                }
+            }
+        }
+        Some(named.layers.counts.keys().cloned().collect())
     }
 }
 
