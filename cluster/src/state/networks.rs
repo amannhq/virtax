@@ -4,6 +4,7 @@
 
 use virtax_machine::proto as model;
 
+use super::kinds::Feeds;
 use super::table::{Kind, NoIndexes};
 use crate::proto;
 
@@ -122,3 +123,13 @@ impl Kind for Listeners {
         row.node.clone()
     }
 }
+
+impl Feeds for Networks {}
+
+impl Feeds for Ranges {}
+
+impl Feeds for Ports {}
+
+impl Feeds for Gateways {}
+
+impl Feeds for Listeners {}
