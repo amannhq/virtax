@@ -120,12 +120,15 @@ fn differs(view: &State, want: &State, what: &str) {
     if view.table::<Accounts>() != want.table::<Accounts>() {
         println!("rv: {what}: differs in accounts");
     }
+    if view.table::<crate::state::Members>() != want.table::<crate::state::Members>() {
+        println!("rv: {what}: differs in members");
+    }
     if view.table::<crate::state::Disks>() != want.table::<crate::state::Disks>() {
         println!("rv: {what}: differs in disks");
     }
     part!(
-        members, machines, networks, points, volumes, segments, layers, taken, regions, reported,
-        carried, point_on, pools, pool_sizes
+        machines, networks, points, volumes, segments, layers, taken, regions, reported, carried,
+        point_on, pools, pool_sizes
     );
     let mut have_sorted = have.segments.clone();
     let mut must_sorted = must.segments.clone();

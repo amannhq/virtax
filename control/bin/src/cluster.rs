@@ -42,9 +42,10 @@ fn member_name(member: &Member) -> &str {
 }
 
 fn given(state: &virtax_cluster::state::State) -> Vec<Member> {
-    let members = state.members.clone();
-    members
-        .into_iter()
+    state
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
+        .cloned()
         .map(|mut member| {
             if matches!(
                 member.node.as_ref().and_then(|node| node.kind.as_ref()),
@@ -228,8 +229,8 @@ impl Service for Api {
             .filter(|(_, theirs)| theirs.as_str() != build)
             .map(|(name, _)| name.clone());
         let members = state
-            .members
-            .iter()
+            .table::<virtax_cluster::state::Members>()
+            .in_order()
             .filter(|member| {
                 member
                     .build
@@ -666,7 +667,10 @@ pub fn differences(
         }));
     }
 
-    let members = paired(&before.members, &after.members, member_name);
+    let members = virtax_cluster::state::Table::paired(
+        before.table::<virtax_cluster::state::Members>(),
+        after.table::<virtax_cluster::state::Members>(),
+    );
     for &(name, was, member) in &members.changed {
         match was {
             None => events.push(What::NodeJoined(NodeJoined {
@@ -807,8 +811,8 @@ pub fn differences(
 /// memory as they told them, and the pool as [`pool::seen`] gives it.
 pub fn totals(state: &virtax_cluster::state::State) -> Totals {
     let workers: Vec<&virtax_cluster::proto::Member> = state
-        .members
-        .iter()
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
         .filter(|member| {
             matches!(
                 member.node.as_ref().and_then(|node| node.kind.as_ref()),

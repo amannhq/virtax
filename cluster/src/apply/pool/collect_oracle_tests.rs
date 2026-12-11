@@ -4,7 +4,9 @@ use super::*;
 /// The collection as it was before it was made cheap, with the images'
 /// functions and the references of 0d586ddf: the oracle every state is
 /// compared against.
-fn before(state: &mut proto::State) {
+fn before(held: &mut State) {
+    let members: HashSet<String> = members(held).into_iter().map(String::from).collect();
+    let state: &mut proto::State = held;
     let points: HashSet<String> = state
         .points
         .iter()
@@ -38,7 +40,7 @@ fn before(state: &mut proto::State) {
     state.point_on.retain(|point, _| unready.contains(point));
     old_images::settle(state);
     old_images::forget_unmade(state);
-    let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
+
     let referenced = OldReferenced::of(state);
     for segment in &mut state.segments {
         let free = match &segment.r#use {
@@ -73,14 +75,11 @@ fn before(state: &mut proto::State) {
     });
 }
 
-fn members(state: &proto::State) -> HashSet<&str> {
+fn members(state: &State) -> HashSet<&str> {
     state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
+        .table::<crate::state::Members>()
+        .in_order()
+        .filter_map(crate::state::member_name)
         .collect()
 }
 
@@ -309,7 +308,7 @@ impl OldReferenced {
 
 /// What followed every applied change at 0d586ddf, pass by pass; the passes
 /// that have not changed since are called as they are.
-fn settled_before(state: &mut crate::state::State) {
+fn settled_before(state: &mut State) {
     crate::apply::public::settle_hosts(state);
     old_copies::settle_copies(state);
     on_state(state, crate::apply::settle_unplaced);
@@ -322,7 +321,7 @@ fn settled_before(state: &mut crate::state::State) {
 }
 
 /// Runs a pass that takes the node's [`State`] on a bare agreed state.
-fn on_state(state: &mut crate::state::State, pass: impl FnOnce(&mut State)) {
+fn on_state(state: &mut State, pass: impl FnOnce(&mut State)) {
     pass(state);
 }
 
@@ -387,11 +386,9 @@ fn worker(name: &str) -> proto::Member {
     }
 }
 
-fn state(dice: &mut Dice) -> crate::state::State {
-    let mut state = crate::state::State::from(proto::State {
-        members: vec![worker("w1"), worker("w2")],
-        ..Default::default()
-    });
+fn state(dice: &mut Dice) -> State {
+    let mut state =
+        crate::state::members::with_members(proto::State::default(), [worker("w1"), worker("w2")]);
     for at in 0..dice.roll(40) {
         let r#use = match dice.roll(4) {
             0 => None,
@@ -557,7 +554,7 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
 
 /// Whether a collection changed the state, as it says, and the state it
 /// was given and left.
-fn said_and_did(start: &crate::state::State) -> (bool, crate::state::State) {
+fn said_and_did(start: &State) -> (bool, State) {
     let mut state = start.clone();
     let said = collect(&mut state);
     let differs = state != *start;
