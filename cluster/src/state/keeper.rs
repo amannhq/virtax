@@ -64,6 +64,9 @@ enum Taking {
     InKeyOrder,
 }
 
+/// How many rows one write of the raise's first fill holds, at most.
+const FILL_ROWS: u64 = 10_000;
+
 /// How much journal the store keeps before fjall flushes what holds the
 /// oldest journal file, as the log does.
 const JOURNAL: u64 = 64 << 20;
@@ -207,6 +210,40 @@ impl Keeper {
         })
     }
 
+    /// The raise's first fill: every row of `state` and its rest, kept at
+    /// `at`, written into a store made beside its place in as many writes as
+    /// it takes, the position in the last, and only then put at its place.
+    /// A fill stopped part way leaves nothing at the place, and what it left
+    /// beside is removed by the next fill: until a store is at its place the
+    /// node keeps its state elsewhere, so nothing in it was ever said kept.
+    pub(crate) fn fill(place: &Path, at: &KeptAt, state: &State) -> io::Result<Self> {
+        let making = crate::raft::made::making(place)?;
+        if !crate::raft::made::finished(place)? && making.try_exists()? {
+            std::fs::remove_dir_all(&making)?;
+        }
+        crate::raft::made::whole(place, |making| {
+            let keeper = Self::found(making)?;
+            let mut filling = Filling {
+                database: &keeper.database,
+                kinds: &keeper.kinds,
+                state,
+                batch: keeper
+                    .database
+                    .batch()
+                    .durability(Some(PersistMode::SyncAll)),
+                rows: 0,
+            };
+            each_kept(&mut filling).map_err(io)?;
+            let mut last = filling.batch;
+            let rest = state.encode_but(KEPT);
+            last.insert(&keeper.meta, REST, formed(REST_FORM, &rest));
+            let position = serde_json::to_vec(at).map_err(io::Error::other)?;
+            last.insert(&keeper.meta, POSITION, formed(POSITION_FORM, &position));
+            last.commit().map_err(io)
+        })?;
+        Self::open(place)
+    }
+
     /// Refuses a store that holds rows in a keyspace this build does not
     /// write: a kind kept row by row by a build after it. An empty one, a
     /// kind that starts empty, is let be.
@@ -229,6 +266,7 @@ impl Keeper {
     }
 
     /// The names of the keyspaces this build writes.
+    #[cfg(test)]
     pub(crate) fn names(&self) -> Vec<&str> {
         std::iter::once(META)
             .chain(self.kinds.keys().copied())
@@ -298,6 +336,7 @@ impl Keeper {
     }
 
     /// The position the store stands for, `None` when it holds nothing yet.
+    #[cfg(test)]
     pub(crate) fn position(&self) -> Result<Option<KeptAt>, StoreUnreadable> {
         let snapshot = self.database.snapshot();
         Self::position_in(&snapshot, &self.meta)
@@ -454,6 +493,35 @@ impl EachKept for Writing<'_> {
                         self.wrote.removed += 1;
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Every row of every kind kept row by row, written [`FILL_ROWS`] at a time.
+struct Filling<'a> {
+    database: &'a Database,
+    kinds: &'a BTreeMap<&'static str, Keyspace>,
+    state: &'a State,
+    batch: fjall::OwnedWriteBatch,
+    rows: u64,
+}
+
+impl EachKept for Filling<'_> {
+    type Error = fjall::Error;
+
+    fn kind<K: Kept>(&mut self) -> Result<(), fjall::Error> {
+        let keyspace = &self.kinds[K::FIELD];
+        for (key, row) in self.state.holding::<K>().keyed() {
+            self.batch.insert(keyspace, key_bytes(&key), record(row));
+            self.rows += 1;
+            if self.rows.is_multiple_of(FILL_ROWS) {
+                let full = std::mem::replace(
+                    &mut self.batch,
+                    self.database.batch().durability(Some(PersistMode::SyncAll)),
+                );
+                full.commit()?;
             }
         }
         Ok(())

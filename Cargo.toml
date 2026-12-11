@@ -154,6 +154,9 @@ unwrap_used = "warn"
 dbg_macro = "warn"
 significant_drop_in_scrutinee = "warn"
 
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

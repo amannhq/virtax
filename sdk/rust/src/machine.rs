@@ -162,11 +162,14 @@ impl Most {
         }
     }
 
-    pub(crate) fn wire(self) -> model::MostGiven {
-        model::MostGiven {
+    pub(crate) fn wire(self, at: &str) -> Result<model::MostGiven, crate::Error> {
+        Ok(model::MostGiven {
             cpus: self.cpus,
-            memory: self.memory.map(Bytes::get),
-        }
+            memory: self
+                .memory
+                .map(|memory| memory.sent(&format!("{at}.memory")))
+                .transpose()?,
+        })
     }
 }
 
@@ -227,12 +230,15 @@ impl Size {
         self
     }
 
-    pub(crate) fn wire(self) -> model::Size {
-        model::Size {
+    pub(crate) fn wire(self, at: &str) -> Result<model::Size, crate::Error> {
+        Ok(model::Size {
             cpus: self.cpus,
-            memory: self.memory.get(),
-            most: self.most.map(Most::wire),
-        }
+            memory: self.memory.sent(&format!("{at}.memory"))?,
+            most: self
+                .most
+                .map(|most| most.wire(&format!("{at}.most")))
+                .transpose()?,
+        })
     }
 }
 
@@ -322,8 +328,8 @@ impl Rule {
         self
     }
 
-    fn from_wire(rule: model::Rule) -> Self {
-        Self {
+    fn from_wire(rule: model::Rule) -> Result<Self, crate::Error> {
+        Ok(Self {
             action: match rule.action() {
                 model::rule::Action::Allow => Action::Allow,
                 model::rule::Action::Deny => Action::Deny,
@@ -337,17 +343,18 @@ impl Rule {
             ports: rule
                 .ports
                 .into_iter()
-                .filter_map(|ports| match ports.port_or_range? {
+                .filter_map(|ports| ports.port_or_range)
+                .map(|ports| match ports {
                     model::port_or_range::PortOrRange::Port(port) => {
-                        Some(Ports::One(u16::try_from(port).ok()?))
+                        Ok(Ports::One(wire::port("rules.ports", port)?))
                     }
-                    model::port_or_range::PortOrRange::Ports(span) => Some(Ports::Span(
-                        u16::try_from(span.from).ok()?,
-                        u16::try_from(span.to).ok()?,
+                    model::port_or_range::PortOrRange::Ports(span) => Ok(Ports::Span(
+                        wire::port("rules.ports.from", span.from)?,
+                        wire::port("rules.ports.to", span.to)?,
                     )),
                 })
-                .collect(),
-        }
+                .collect::<Result<_, crate::Error>>()?,
+        })
     }
 
     fn wire(self) -> model::Rule {
@@ -403,14 +410,18 @@ impl Egress {
     /// A net's egress as the cluster keeps it. One that says nothing, which
     /// an older build could keep, is shown as what a worker does with it:
     /// nothing.
-    fn from_wire(egress: Option<model::Egress>) -> Self {
-        match egress.map(|egress| egress.egress) {
+    fn from_wire(egress: Option<model::Egress>) -> Result<Self, crate::Error> {
+        Ok(match egress.map(|egress| egress.egress) {
             None | Some(Some(model::egress::Egress::Everything(true))) => Self::Everything,
             Some(None | Some(model::egress::Egress::Everything(false))) => Self::Nothing,
-            Some(Some(model::egress::Egress::Rules(rules))) => {
-                Self::Rules(rules.rules.into_iter().map(Rule::from_wire).collect())
-            }
-        }
+            Some(Some(model::egress::Egress::Rules(rules))) => Self::Rules(
+                rules
+                    .rules
+                    .into_iter()
+                    .map(Rule::from_wire)
+                    .collect::<Result<_, _>>()?,
+            ),
+        })
     }
 
     pub(crate) fn wire(self) -> model::Egress {
@@ -533,8 +544,11 @@ impl Device {
         }
     }
 
-    pub(crate) fn from_wire(device: model::Device) -> Option<Self> {
-        Some(match device.kind? {
+    pub(crate) fn from_wire(device: model::Device) -> Result<Option<Self>, crate::Error> {
+        let Some(kind) = device.kind else {
+            return Ok(None);
+        };
+        Ok(Some(match kind {
             model::device::Kind::Block(block) => Self::Block(Block {
                 name: block.name,
                 disk: block.disk.into(),
@@ -544,10 +558,10 @@ impl Device {
                 name: net.name,
                 network: net.network.into(),
                 address: net.address,
-                egress: Egress::from_wire(net.egress),
+                egress: Egress::from_wire(net.egress)?,
                 names: net.names,
             }),
-        })
+        }))
     }
 
     pub(crate) fn wire(self) -> model::Device {
@@ -615,8 +629,8 @@ impl Shape {
         })
     }
 
-    pub(crate) fn from_wire(shape: model::Shape) -> Self {
-        Self {
+    pub(crate) fn from_wire(shape: model::Shape) -> Result<Self, crate::Error> {
+        Ok(Self {
             cpus: shape.cpus,
             memory: Bytes::new(shape.memory),
             kind: Kind::from_wire(shape.kind()),
@@ -624,9 +638,9 @@ impl Shape {
             devices: shape
                 .devices
                 .into_iter()
-                .filter_map(Device::from_wire)
-                .collect(),
-        }
+                .filter_map(|device| Device::from_wire(device).transpose())
+                .collect::<Result<_, _>>()?,
+        })
     }
 }
 
@@ -1026,8 +1040,8 @@ pub struct Machine {
 }
 
 impl Machine {
-    pub(crate) fn from_wire(placed: cluster::Placed) -> Self {
-        Self {
+    pub(crate) fn from_wire(placed: cluster::Placed) -> Result<Self, crate::Error> {
+        Ok(Self {
             phase: Phase::from_wire(placed.phase()),
             wanted: Phase::from_wire(placed.wanted()),
             id: placed.id.into(),
@@ -1035,7 +1049,7 @@ impl Machine {
             labels: wire::labels(placed.labels),
             tags: placed.tags,
             made: wire::time(placed.made.as_ref()),
-            shape: Shape::from_wire(placed.shape.unwrap_or_default()),
+            shape: Shape::from_wire(placed.shape.unwrap_or_default())?,
             inside: placed.inside.map(Inside::from_wire),
             ended: placed.ended.map(|ended| match ended {
                 cluster::placed::Ended::Code(code) => Ended::Code(code),
@@ -1055,7 +1069,7 @@ impl Machine {
                 at: wire::time(off.at.as_ref()),
                 why: off.why,
             }),
-        }
+        })
     }
 }
 

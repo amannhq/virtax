@@ -234,21 +234,36 @@ impl Api {
             .iter()
             .map(|control| control.name.to_string())
             .collect();
-        let waits_for = virtax_cluster::rules::raise(state, &controls)
-            .map(|raise| raise.waits_for.into_iter().map(|one| one.node).collect())
-            .unwrap_or_default();
         crate::failure::failure(
             tonic::Code::Unavailable,
             "the cluster's nodes do not all run a build that can do this yet",
             "virtax.control.machine.RulesNotAgreed",
-            &virtax_control_api::machine::RulesNotAgreed {
-                needs,
-                agreed: virtax_cluster::rules_of(state),
-                waits_for,
-            },
+            &not_agreed(state, &controls, needs),
         )
     }
 }
+
+/// What a refusal for rules not agreed says, `controls` being the control
+/// nodes the configuration names: the nodes that hold the raise back, in
+/// the order [`virtax_cluster::rules::raise`] gives them, whatever order
+/// the state's rows were written in.
+fn not_agreed(
+    state: &virtax_cluster::state::State,
+    controls: &[String],
+    needs: u32,
+) -> virtax_control_api::machine::RulesNotAgreed {
+    let waits_for = virtax_cluster::rules::raise(state, controls)
+        .map(|raise| raise.waits_for.into_iter().map(|one| one.node).collect())
+        .unwrap_or_default();
+    virtax_control_api::machine::RulesNotAgreed {
+        needs,
+        agreed: virtax_cluster::rules_of(state),
+        waits_for,
+    }
+}
+
+#[cfg(test)]
+mod not_agreed_tests;
 
 #[cfg(test)]
 mod randomness_tests;

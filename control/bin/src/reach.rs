@@ -116,8 +116,8 @@ where
     }
 }
 use proto::{
-    CallRequest, CallStart, Chunk, ConsoleRequest, ConsoleStart, NotMoving, ProgressRequest,
-    call_request, console_request,
+    CallRequest, CallStart, Chunk, ConsoleRequest, ConsoleStart, ProgressRequest, call_request,
+    console_request,
 };
 use virtax_control_api::machine::{MoveProgress, move_progress};
 
@@ -143,7 +143,8 @@ fn lost(status: &Status) -> bool {
 }
 
 fn translated(status: Status, machine: &str) -> Status {
-    match failure::detail_name(&status) {
+    match failure::detail_name(&status).as_deref() {
+        Some("virtax.worker.NotMoving") => failure::renamed(&status, "virtax.machine.NotMoving"),
         Some(name) => match name.strip_prefix("virtax.files.") {
             Some(failure) => failure::renamed(&status, &format!("virtax.control.fs.{failure}")),
             None => status,
@@ -163,8 +164,8 @@ pub fn not_moving(machine: &str) -> Status {
     failure::failure(
         Code::FailedPrecondition,
         "the machine is not moving",
-        "virtax.worker.NotMoving",
-        &NotMoving {
+        "virtax.machine.NotMoving",
+        &virtax_machine::proto::NotMoving {
             machine: machine.to_owned(),
         },
     )
@@ -248,9 +249,8 @@ impl Api {
     pub async fn progress(&self, machine: &str) -> Result<Progress, Status> {
         let state = self.state();
         let placed = state
-            .machines
-            .iter()
-            .find(|placed| placed.id == machine)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&String::from(machine))
             .ok_or_else(|| no_such_machine(machine))?;
         if placed.moving.is_none() {
             return Err(not_moving(machine));
@@ -302,9 +302,8 @@ impl Api {
     ) -> Result<(ReachClient<InterceptedService<Channel, Carry>>, String), Status> {
         let state = self.state();
         let placed = state
-            .machines
-            .iter()
-            .find(|placed| placed.id == machine)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&String::from(machine))
             .ok_or_else(|| no_such_machine(machine))?;
         let kind = placed
             .shape

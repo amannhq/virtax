@@ -7,6 +7,8 @@ mod dns;
 mod ending;
 mod inside;
 mod link;
+#[cfg(test)]
+mod machines_held;
 mod maker;
 mod measure;
 mod memory;
@@ -18,6 +20,7 @@ mod progress;
 mod reach;
 mod real;
 mod reported;
+mod resolved;
 mod room;
 mod services;
 mod state;

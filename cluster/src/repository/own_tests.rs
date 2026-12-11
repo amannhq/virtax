@@ -62,19 +62,21 @@ fn agreed() -> State {
     };
     machine.set_phase(model::Phase::Running);
     machine.set_wanted(model::Phase::Running);
-    let mut state = State::from(proto::State {
-        rules: 4,
-        machines: vec![machine],
-        disks: ["d1", "c1"]
-            .into_iter()
-            .map(|id| model::Disk {
-                id: String::from(id),
-                size: 1 << 30,
-                ready: id == "d1",
+    let mut state = crate::apply::state_of(
+        crate::apply::held::with(
+            proto::State {
+                rules: 4,
                 ..Default::default()
-            })
-            .collect(),
-        volumes: vec![
+            },
+            vec![machine],
+        )
+        .with_places(vec![
+            held(1, disk_layer("l0")),
+            held(2, disk_layer("l0")),
+            held(3, state_of("p1")),
+            held(4, state_of("p1")),
+        ]),
+        vec![
             proto::Volume {
                 name: String::from("d1"),
                 size: 1 << 30,
@@ -92,35 +94,36 @@ fn agreed() -> State {
                 left: None,
             },
         ],
-        layers: vec![proto::StoredLayer {
+        vec![proto::StoredLayer {
             layer: Some(disk_layer("l0")),
             ..Default::default()
         }],
-        points: vec![model::Point {
-            id: String::from("p1"),
-            of: String::from("m1"),
+    );
+    for id in ["d1", "c1"] {
+        let Ok(_) = state.put::<crate::state::Disks>(model::Disk {
+            id: String::from(id),
+            size: 1 << 30,
+            ready: id == "d1",
             ..Default::default()
-        }],
-        taken: vec![proto::PointTaken {
-            point: String::from("p1"),
-            taken: Some(proto::Taken::default()),
-            kept: false,
-            machine: String::from("m1"),
-        }],
-        segments: vec![
-            held(1, disk_layer("l0")),
-            held(2, disk_layer("l0")),
-            held(3, state_of("p1")),
-            held(4, state_of("p1")),
-        ],
-        ..Default::default()
-    });
+        });
+    }
     let Ok(_) = state.put::<crate::state::ReportedUpTo>(proto::ReportsUpTo {
         node: String::from("w1"),
         incarnation: 5,
         sequence: 9,
     });
-    state
+    let point = model::Point {
+        id: String::from("p1"),
+        of: String::from("m1"),
+        ..Default::default()
+    };
+    let taken = proto::PointTaken {
+        point: String::from("p1"),
+        taken: Some(proto::Taken::default()),
+        kept: false,
+        machine: String::from("m1"),
+    };
+    crate::state::points::holding_in(state, [point], [taken])
 }
 
 /// The report naming the written place `at`: as w1 registers it, with no

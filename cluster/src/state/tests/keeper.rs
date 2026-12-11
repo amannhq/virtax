@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fjall::{Database, KeyspaceCreateOptions};
 use openraft::BasicNode;
@@ -1065,6 +1065,30 @@ fn the_kept_bytes_are_pinned() {
     let dir = tempfile::tempdir().expect("a directory");
     let place = dir.path().join("state");
     let mut keeper = Keeper::open(&place).expect("a store");
+    let (position, state, touched) = pinned();
+    keeper.keep(&position, &touched, &state).expect("kept");
+    drop(keeper);
+    let database = Database::builder(&place).open().expect("opens");
+    assert_eq!(kept_rows(&database), GOLDEN);
+    let position = database
+        .keyspace(META, KeyspaceCreateOptions::default)
+        .expect("a keyspace")
+        .get(b"position")
+        .expect("reads")
+        .expect("a position");
+    assert_eq!(
+        std::str::from_utf8(&position[1..]).expect("UTF-8"),
+        concat!(
+            r#"{"applied":{"leader_id":{"term":2,"node_id":5},"index":9},"#,
+            r#""membership":{"log_id":{"leader_id":{"term":2,"node_id":5},"index":3},"#,
+            r#""membership":{"configs":[[5]],"nodes":{"5":{"addr":"n5:7000"}}}}}"#,
+        )
+    );
+}
+
+/// The state [`the_kept_bytes_are_pinned`] keeps, its position, and what a
+/// keep of it writes: every row.
+fn pinned() -> (KeptAt, State, Touched) {
     let mut state = State::from(proto::State {
         rules: 5,
         ..Default::default()
@@ -1083,9 +1107,12 @@ fn the_kept_bytes_are_pinned() {
             .expect("a membership"),
         ),
     };
-    keeper.keep(&position, &touched, &state).expect("kept");
-    drop(keeper);
-    let database = Database::builder(&place).open().expect("opens");
+    (position, state, touched)
+}
+
+/// Every row of every keyspace of `database`, as keyspace, key and value in
+/// hexadecimal, in order.
+fn kept_rows(database: &Database) -> Vec<String> {
     let mut kept = Vec::new();
     for name in database.list_keyspace_names() {
         let keyspace = database
@@ -1097,21 +1124,71 @@ fn the_kept_bytes_are_pinned() {
         }
     }
     kept.sort();
-    assert_eq!(kept, GOLDEN);
-    let position = database
-        .keyspace(META, KeyspaceCreateOptions::default)
-        .expect("a keyspace")
-        .get(b"position")
-        .expect("reads")
-        .expect("a position");
-    assert_eq!(
-        std::str::from_utf8(&position[1..]).expect("UTF-8"),
-        concat!(
-            r#"{"applied":{"leader_id":{"term":2,"node_id":5},"index":9},"#,
-            r#""membership":{"log_id":{"leader_id":{"term":2,"node_id":5},"index":3},"#,
-            r#""membership":{"configs":[[5]],"nodes":{"5":{"addr":"n5:7000"}}}}}"#,
-        )
+    kept
+}
+
+/// The stores checked in under cluster/tests/kept-golden, each named for the
+/// commit whose keeper and fjall wrote it with [`write_a_golden_store`]: its
+/// journal and the tables a flush wrote.
+fn golden_stores() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/kept-golden")
+}
+
+fn copied(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("a directory");
+    for entry in std::fs::read_dir(from).expect("a directory to copy") {
+        let entry = entry.expect("an entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("a type").is_dir() {
+            copied(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copied");
+        }
+    }
+}
+
+#[test]
+#[ignore = "writes a golden store into VIRTAX_GOLDEN_OUT; run it at the commit it is named for"]
+fn write_a_golden_store() {
+    let out = PathBuf::from(
+        std::env::var("VIRTAX_GOLDEN_OUT").expect("VIRTAX_GOLDEN_OUT names a directory"),
     );
+    let mut keeper = Keeper::open(&out).expect("a store");
+    let (position, state, touched) = pinned();
+    keeper.keep(&position, &touched, &state).expect("kept");
+    keeper.flush().expect("its tables written");
+}
+
+/// A store an earlier keeper and fjall wrote opens with this build, reads
+/// back as the state it kept, position included, and holds the same bytes:
+/// a fjall that can no longer read its files, or reads them otherwise,
+/// fails here before a node meets such a store.
+#[test]
+fn every_golden_store_reads_back_as_it_was_kept() {
+    let mut stores: Vec<PathBuf> = std::fs::read_dir(golden_stores())
+        .expect("tests/kept-golden is there")
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| path.is_dir())
+        .collect();
+    stores.sort();
+    assert!(!stores.is_empty(), "at least one golden store");
+    let (position, state, _) = pinned();
+    for golden in stores {
+        let dir = tempfile::tempdir().expect("a directory");
+        let place = dir.path().join("state");
+        copied(&golden, &place);
+        let keeper = Keeper::open(&place)
+            .unwrap_or_else(|error| panic!("{}: opens: {error}", golden.display()));
+        let (kept_at, kept) = keeper
+            .read()
+            .unwrap_or_else(|error| panic!("{}: reads: {error}", golden.display()))
+            .unwrap_or_else(|| panic!("{}: holds a state", golden.display()));
+        assert_eq!(kept_at, position, "{}", golden.display());
+        assert!(kept == state, "{}: the state kept", golden.display());
+        drop(keeper);
+        let database = Database::builder(&place).open().expect("opens");
+        assert_eq!(kept_rows(&database), GOLDEN, "{}", golden.display());
+    }
 }
 
 /// The store [`the_kept_bytes_are_pinned`] writes, one line a row:

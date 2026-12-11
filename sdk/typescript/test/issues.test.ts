@@ -1,5 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { connect, type Client, type Disk } from "@virtax/sdk";
+import * as grpc from "@grpc/grpc-js";
+import { join } from "node:path";
+import protobuf from "protobufjs";
+import { connect, VirtaxError, type Client, type Disk } from "@virtax/sdk";
 import { fake, type Fake } from "../src/testing/fake.js";
 
 const open: Fake[] = [];
@@ -19,27 +22,6 @@ async function serve(handlers: Parameters<typeof fake>[0]): Promise<[Client, Fak
 }
 
 const never = () => new Promise(() => {});
-
-function placed(fields: Record<string, unknown> = {}) {
-  return {
-    id: "mch_m1",
-    name: "web",
-    shape: {
-      cpus: 1,
-      memory: 1 << 30,
-      kind: "KIND_OCI",
-      devices: [
-        { block: { name: "boot", disk: "dsk_boot" } },
-        { block: { name: "data", disk: "dsk_data" } },
-        { net: { name: "eth0", network: "net_n1", address: "10.0.0.2", egress: { everything: true } } },
-      ],
-    },
-    phase: "PHASE_RUNNING",
-    wanted: "PHASE_RUNNING",
-    on: "worker-1",
-    ...fields,
-  };
-}
 
 test("waitForReady, image.oci and host.ready give up when their signal is aborted", async () => {
   const [client] = await serve({ "Disk.Ready": never, "Disk.FromImage": () => ({ id: "dsk_i1" }), "Host.Ready": never });
@@ -78,25 +60,64 @@ test("file operations carry the user they are done as", async () => {
   expect(server.calls.filter((call) => call.method.startsWith("Fs.")).map((call) => (call.request as { user?: string }).user || undefined)).toEqual(["postgres", "root", "root", undefined]);
 });
 
-test("moving says a move is being made and then where it ended", async () => {
-  let gets = 0;
-  const [client] = await serve({
-    "Machine.Get": () => {
-      gets += 1;
-      return gets === 1 ? placed({ moving: "worker-2" }) : gets === 2 ? placed({ moving: "worker-2" }) : placed({ on: "worker-2" });
+test("moving relays Machine.Moving as the worker tells it, every step and field, and asks nothing else", async () => {
+  const going = { machine: "mch_m1", from: "worker-1", to: "worker-2" };
+  const [client, server] = await serve({
+    "Machine.Moving": (call: { write(message: object): void }) => {
+      call.write({ ...going, step: "STEP_PREPARING" });
+      call.write({ ...going, step: "STEP_COPYING_MEMORY", round: 0, remaining: 2 ** 33 });
+      call.write({ ...going, step: "STEP_SWITCHING_OVER", round: 1, remaining: 0 });
+      call.write({ ...going, step: "STEP_DONE", held_still: 41 });
     },
   });
-  const seen = [];
+  const before = server.calls.length;
+  const seen: unknown[] = [];
   for await (const progress of client.machine.moving("mch_m1")) seen.push(progress);
   expect(seen).toEqual([
-    { machine: "mch_m1", from: "worker-1", to: "worker-2", step: "preparing" },
-    { machine: "mch_m1", from: "worker-1", to: "worker-2", step: "done" },
+    { ...going, step: "preparing" },
+    { ...going, step: "copying-memory", round: 0, remaining: 2 ** 33 },
+    { ...going, step: "switching-over", round: 1, remaining: 0 },
+    { ...going, step: "done", heldStill: 41 },
   ]);
-  gets = 0;
-  const [other] = await serve({ "Machine.Get": () => (++gets === 1 ? placed({ moving: "worker-2" }) : placed()) });
-  const called = [];
-  for await (const progress of other.machine.moving("mch_m1")) called.push(progress.step);
-  expect(called).toEqual(["preparing", "failed"]);
-  const [still] = await serve({ "Machine.Get": () => placed() });
-  for await (const progress of still.machine.moving("mch_m1")) throw new Error(`nothing moves, yet ${progress.step}`);
+  expect(server.calls.slice(before).map((call) => call.method)).toEqual(["Machine.Moving"]);
+  const [failing] = await serve({
+    "Machine.Moving": (call: { write(message: object): void }) => {
+      call.write({ ...going, step: "STEP_PREPARING" });
+      call.write({ ...going, step: "STEP_FAILED", why: "the worker it was going to left" });
+    },
+  });
+  const failed: unknown[] = [];
+  for await (const progress of failing.machine.moving("mch_m1")) failed.push(progress);
+  expect(failed.at(-1)).toEqual({ ...going, step: "failed", why: "the worker it was going to left" });
+});
+
+test("while an older control node still sends the worker's NotMoving, a caller gets the failure untyped, with control's sentence", async () => {
+  const reach = new protobuf.Root();
+  reach.loadSync(join(import.meta.dir, "../../../worker/bin/proto/virtax/worker/reach.proto"), { keepCase: true });
+  const told = reach.lookupType("virtax.worker.NotMoving");
+  const status = new protobuf.Root().add(
+    new protobuf.Type("Status")
+      .add(new protobuf.Field("code", 1, "int32"))
+      .add(new protobuf.Field("message", 2, "string"))
+      .add(new protobuf.Field("details", 3, "Any", "repeated"))
+      .add(new protobuf.Type("Any").add(new protobuf.Field("type_url", 1, "string")).add(new protobuf.Field("value", 2, "bytes"))),
+  ).lookupType("Status");
+  const bytes = status
+    .encode(status.fromObject({ code: grpc.status.FAILED_PRECONDITION, message: "the machine is not moving", details: [{ type_url: "type.googleapis.com/virtax.worker.NotMoving", value: told.encode(told.fromObject({ machine: "mch_m1" })).finish() }] }))
+    .finish();
+  const [client] = await serve({
+    "Machine.Moving": () => {
+      const metadata = new grpc.Metadata();
+      metadata.set("grpc-status-details-bin", Buffer.from(bytes));
+      throw Object.assign(new Error("the machine is not moving"), { code: grpc.status.FAILED_PRECONDITION, details: "the machine is not moving", metadata });
+    },
+  });
+  const caught = await (async () => {
+    for await (const _ of client.machine.moving("mch_m1"));
+  })().then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  expect(caught).toBeInstanceOf(VirtaxError);
+  expect((caught as VirtaxError).failure).toEqual({ class: "conflict", code: "the-machine-is-not-moving", proposed: true, message: "the machine is not moving" } as never);
 });

@@ -175,7 +175,7 @@ macro_rules! ordered {
             const TAKEN: &'static str = $field;
         }
 
-        impl $crate::state::Beside<$kind> for $crate::state::Taken<$kind> {}
+        impl $crate::state::KeptBeside<$kind> for $crate::state::TakenOf<$kind> {}
 
         impl $crate::state::Feeds for $kind {
             fn taken(

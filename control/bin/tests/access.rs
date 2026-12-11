@@ -28,6 +28,7 @@ struct Provider {
     issuer: String,
     nonces: Arc<Mutex<HashMap<String, String>>>,
     people: Arc<Mutex<HashMap<String, (String, serde_json::Value)>>>,
+    subjects: Arc<Mutex<HashMap<String, String>>>,
 }
 
 async fn discovery(State(provider): State<Provider>) -> Json<serde_json::Value> {
@@ -57,6 +58,13 @@ async fn token(
         .get(&code)
         .cloned()
         .unwrap_or_else(|| (String::from("ada@virtax.test"), serde_json::Value::Null));
+    let subject = provider
+        .subjects
+        .lock()
+        .expect("the provider's subjects are not poisoned")
+        .get(&code)
+        .cloned()
+        .unwrap_or_else(|| String::from("person-1"));
     let exp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time runs forward")
@@ -64,7 +72,7 @@ async fn token(
         + 300;
     let claims = serde_json::json!({
         "iss": provider.issuer,
-        "sub": "person-1",
+        "sub": subject,
         "aud": CLIENT,
         "exp": exp,
         "nonce": nonce,
@@ -101,6 +109,7 @@ async fn a_person_signs_in_makes_a_key_pairs_a_program_and_nothing_is_open_witho
             issuer: format!("http://{}", listener.local_addr().unwrap()),
             nonces: Arc::default(),
             people: Arc::default(),
+            subjects: Arc::default(),
         };
         let routes = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -271,6 +280,34 @@ async fn a_person_signs_in_makes_a_key_pairs_a_program_and_nothing_is_open_witho
             .unwrap()
             .into_inner();
         let key = made.key.unwrap();
+        let long = || {
+            Some(virtax_machine::proto::Described {
+                name: Some("n".repeat(129)),
+                labels: None,
+                tags: None,
+            })
+        };
+        for refused in [
+            signed_in
+                .create_key(access::CreateKeyRequest {
+                    expires: None,
+                    described: long(),
+                })
+                .await
+                .unwrap_err(),
+            signed_in
+                .update_key(access::UpdateKeyRequest {
+                    key: key.id.clone(),
+                    described: long(),
+                })
+                .await
+                .unwrap_err(),
+        ] {
+            let over: virtax_machine::proto::OverLimit =
+                virtax_program::failure_detail(&refused, "virtax.machine.OverLimit")
+                    .expect("a name over the limit is OverLimit");
+            assert_eq!(over.what(), virtax_machine::proto::over_limit::What::Name);
+        }
         let mut with_key = access(&api, &made.secret);
         let me = with_key
             .me(access::MeRequest {})
@@ -359,6 +396,7 @@ async fn only_the_people_the_configuration_admits_are_let_in() {
         issuer: format!("http://{}", listener.local_addr().unwrap()),
         nonces: Arc::default(),
         people: Arc::default(),
+        subjects: Arc::default(),
     };
     let routes = Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
@@ -469,6 +507,7 @@ async fn a_sign_in_and_a_pairing_outlast_a_restart_of_the_control_node() {
             issuer: format!("http://{}", listener.local_addr().unwrap()),
             nonces: Arc::default(),
             people: Arc::default(),
+            subjects: Arc::default(),
         };
         let routes = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -615,6 +654,7 @@ async fn a_person_is_who_their_newest_session_says_whatever_the_hashes() {
         issuer: format!("http://{}", listener.local_addr().unwrap()),
         nonces: Arc::default(),
         people: Arc::default(),
+        subjects: Arc::default(),
     };
     let routes = Router::new()
         .route("/.well-known/openid-configuration", get(discovery))
@@ -721,4 +761,126 @@ async fn a_person_is_who_their_newest_session_says_whatever_the_hashes() {
         sessions.len()
     );
     running.stop().await;
+}
+
+#[tokio::test]
+async fn each_person_lists_only_its_own_keys_in_the_order_made() {
+    let directory = tempfile::tempdir().unwrap();
+    let address = loopback();
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
+        .await
+        .unwrap();
+    let provider = Provider {
+        issuer: format!("http://{}", listener.local_addr().unwrap()),
+        ..Provider::default()
+    };
+    let routes = Router::new()
+        .route("/.well-known/openid-configuration", get(discovery))
+        .route("/token", post(token))
+        .with_state(provider.clone());
+    tokio::spawn(async move { axum::serve(listener, routes).await });
+    let config = directory.path().join("control.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "{address}" }}]
+            kek = "kek"
+            node_key = "node-key"
+
+            [common.sign_in]
+            issuer = "{issuer}"
+            client = "{CLIENT}"
+            console = "{CONSOLE}"
+
+            [own]
+            name = "ctl-0"
+            at = "{address}"
+            listen = "{address}"
+            keep = "{keep}"
+            "#,
+            issuer = provider.issuer,
+            keep = directory.path().join("keep").display()
+        ),
+    )
+    .unwrap();
+    let mut running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-control"),
+        &["--config", config.to_str().unwrap()],
+    );
+    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+    let mut open = AccessClient::new(api.clone());
+    let mut people = Vec::new();
+    for (code, email, subject) in [
+        ("code-ada", "ada@virtax.test", "person-ada"),
+        ("code-grace", "grace@virtax.test", "person-grace"),
+    ] {
+        let begun = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                match open.begin(access::BeginRequest {}).await {
+                    Ok(begun) => return begun.into_inner(),
+                    Err(status) if status.code() == Code::Unavailable => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Err(status) => panic!("begin failed: {status}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let at = url::Url::parse(&begun.at).unwrap();
+        let asked: HashMap<String, String> = at.query_pairs().into_owned().collect();
+        provider
+            .nonces
+            .lock()
+            .unwrap()
+            .insert(code.to_owned(), asked["nonce"].clone());
+        provider
+            .people
+            .lock()
+            .unwrap()
+            .insert(code.to_owned(), (email.to_owned(), serde_json::json!(true)));
+        provider
+            .subjects
+            .lock()
+            .unwrap()
+            .insert(code.to_owned(), subject.to_owned());
+        let session = open
+            .finish(access::FinishRequest {
+                attempt: begun.attempt.clone(),
+                answer: format!("{CONSOLE}/?code={code}&state={}", begun.attempt),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(session.person.unwrap().id, subject);
+        people.push((access(&api, &session.token), Vec::new()));
+    }
+    for _ in 0..3 {
+        for (signed_in, made) in &mut people {
+            let key = signed_in
+                .create_key(access::CreateKeyRequest::default())
+                .await
+                .unwrap()
+                .into_inner()
+                .key
+                .unwrap();
+            made.push(key.id);
+        }
+    }
+    for (signed_in, made) in &mut people {
+        let listed: Vec<String> = signed_in
+            .list_keys(access::ListKeysRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .keys
+            .into_iter()
+            .map(|key| key.id)
+            .collect();
+        assert_eq!(listed, *made);
+    }
+    drop((open, people, api));
+    assert!(running.stop().await.success());
 }

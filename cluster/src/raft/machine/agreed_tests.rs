@@ -88,9 +88,9 @@ async fn a_follower_too_slow_for_large_changes_is_told_it_is_behind_and_reads_th
     assert_eq!(at, Position(COUNT), "the state read again is the newest");
     assert!(
         state
-            .networks
-            .iter()
-            .any(|network| network.id == format!("n{COUNT}")),
+            .table::<crate::state::Networks>()
+            .get(&format!("n{COUNT}"))
+            .is_some(),
         "the state read again holds the newest change"
     );
     let mut heard = Vec::new();

@@ -48,7 +48,10 @@ fn store(state: &mut State, names: &[&str], made: i64) {
 }
 
 fn set_times(state: &State) -> Vec<(String, i64)> {
-    let mut times: Vec<(String, i64)> = state.stores[0]
+    let mut times: Vec<(String, i64)> = state
+        .table::<Stores>()
+        .get(&String::from("sto_1"))
+        .expect("the store")
         .set
         .iter()
         .map(|(name, when)| (name.clone(), when.seconds))
