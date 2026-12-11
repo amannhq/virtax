@@ -269,3 +269,41 @@ fn an_empty_layer_is_refused_for_the_first_of_its_volumes_as_the_state_lists_the
         "d-a, open, is listed first"
     );
 }
+
+#[test]
+fn a_grown_disk_s_volume_takes_the_new_size_where_it_stands() {
+    let mut state = State::default();
+    for (id, base) in [("d-b", "b-base"), ("d-a", "a-base")] {
+        let outcome = apply_to(
+            &mut state,
+            proto::Change {
+                change: Some(Change::CreateDisk(proto::CreateDisk {
+                    id: String::from(id),
+                    made: None,
+                    size: 1 << 30,
+                    described: None,
+                    base: String::from(base),
+                    live: format!("{id}-live"),
+                })),
+            },
+        );
+        assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    }
+    let outcome = apply_to(
+        &mut state,
+        proto::Change {
+            change: Some(Change::GrowDisk(proto::GrowDisk {
+                disk: String::from("d-b"),
+                size: 2 << 30,
+            })),
+        },
+    );
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert_eq!(
+        listed_volumes(&state)
+            .into_iter()
+            .map(|volume| (volume.name.as_str(), volume.size))
+            .collect::<Vec<_>>(),
+        [("d-b", 2 << 30), ("d-a", 1 << 30)]
+    );
+}
