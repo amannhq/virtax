@@ -207,23 +207,7 @@ pub fn collect(state: &mut State) -> Collected {
     );
     let carried = hidden_points(state);
     forget_taken(state, &carried);
-    if !state.table::<PointsOn>().is_empty() {
-        let unready: HashSet<&str, Quickly> = state
-            .table::<Points>()
-            .in_order()
-            .filter(|point| !point.ready)
-            .map(|point| point.id.as_str())
-            .collect();
-        let gone: Vec<String> = state
-            .table::<PointsOn>()
-            .in_order()
-            .filter(|on| !unready.contains(on.point.as_str()))
-            .map(|on| on.point.clone())
-            .collect();
-        for point in gone {
-            state.delete::<PointsOn>(&point);
-        }
-    }
+    forget_point_on(state);
     super::images::settle(state);
     super::images::forget_unmade(state);
     collect_agreed(state, sizes)
@@ -324,19 +308,37 @@ pub enum Collected {
     Something,
 }
 
-/// Forgets the points taken that no point, machine or carry keeps:
-/// `carried` is every hidden point something carries.
-fn forget_taken(state: &mut State, carried: &[String]) {
-    if state.table::<Taken>().is_empty() {
+/// Forgets which worker holds a point once the point is ready or gone.
+pub(super) fn forget_point_on(state: &mut State) {
+    if !state.table::<PointsOn>().is_empty() {
+        let unready: HashSet<&str, Quickly> = state
+            .table::<Points>()
+            .in_order()
+            .filter(|point| !point.ready)
+            .map(|point| point.id.as_str())
+            .collect();
+        let gone: Vec<String> = state
+            .table::<PointsOn>()
+            .in_order()
+            .filter(|on| !unready.contains(on.point.as_str()))
+            .map(|on| on.point.clone())
+            .collect();
+        for point in gone {
+            state.delete::<PointsOn>(&point);
+        }
+    }
+}
+
+/// Forgets the points taken that no point, machine or carry keeps: only
+/// what was taken of a point with no row of its own can be. `carried` is
+/// every hidden point something carries.
+pub(super) fn forget_taken(state: &mut State, carried: &[String]) {
+    let alone: Vec<String> = state.derived().unpointed().alone().cloned().collect();
+    if alone.is_empty() {
         return;
     }
+    let carried: HashSet<&str, Quickly> = carried.iter().map(String::as_str).collect();
     let made = state.table::<Machines>().clone();
-    let points: HashSet<&str, Quickly> = state
-        .table::<Points>()
-        .in_order()
-        .map(|point| point.id.as_str())
-        .chain(carried.iter().map(String::as_str))
-        .collect();
     let machines: HashSet<&str, Quickly> =
         made.in_order().map(|machine| machine.id.as_str()).collect();
     let carried_on: HashSet<&str, Quickly> = made
@@ -346,9 +348,9 @@ fn forget_taken(state: &mut State, carried: &[String]) {
     let moving = made.in_order().any(|machine| machine.moving.is_some());
     let gone: Vec<String> = state
         .table::<Taken>()
-        .in_order()
+        .in_order_of(&alone)
         .filter(|taken| {
-            !(points.contains(taken.point.as_str())
+            !(carried.contains(taken.point.as_str())
                 || (moving && taken.machine.is_empty())
                 || (!taken.machine.is_empty() && machines.contains(taken.machine.as_str()))
                 || carried_on.contains(taken.point.as_str()))

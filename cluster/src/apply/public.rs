@@ -1806,8 +1806,8 @@ pub(super) fn remove_certificate(state: &mut State, change: proto::RemoveCertifi
         .any(|host| host.certificate.as_deref() == Some(change.certificate.as_str()))
         || state
             .table::<crate::state::OwnNames>()
-            .in_order()
-            .any(|own| own.certificate == change.certificate)
+            .count::<crate::state::OwnNameByCertificate>(&change.certificate)
+            > 0
     {
         return Err(proto::CertificateInUse {
             certificate: change.certificate,
