@@ -399,3 +399,50 @@ fn a_member_that_is_dead_drains_as_one_that_is_alive() {
         "a dead worker with nothing on it drains at once"
     );
 }
+
+/// The member a change answers with, as written by it.
+fn answered(outcome: Outcome) -> proto::Member {
+    match outcome {
+        Outcome::Done(answer) => answer.decode().expect("a member"),
+        Outcome::Refused(refusal) => panic!("refused: {refusal:?}"),
+    }
+}
+
+#[test]
+fn a_member_written_in_place_is_answered_as_the_write_left_it() {
+    let mut state = State::default();
+    done(&applied(&mut state, join("w1", proto::NodeKind::Worker)));
+    let dead = answered(applied(
+        &mut state,
+        Change::Health(proto::FoundHealth {
+            node: node("w1"),
+            found: proto::Found::Dead as i32,
+        }),
+    ));
+    assert_eq!(dead.health(), proto::Health::Dead);
+    let excluded = answered(applied(
+        &mut state,
+        Change::Exclude(proto::ExcludeNode { node: node("w1") }),
+    ));
+    assert_eq!(excluded.placement(), proto::Placement::Excluded);
+    let sized = answered(applied(
+        &mut state,
+        Change::Capacity(proto::Capacity {
+            node: node("w1"),
+            cpus: 12,
+            memory_total: 1 << 34,
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(sized.cpus, Some(12));
+    let drained = answered(applied(
+        &mut state,
+        Change::Drain(proto::DrainNode { node: node("w1") }),
+    ));
+    assert_eq!(drained.membership(), proto::Membership::Drained);
+    assert_eq!(
+        state.table::<Members>().get(&node("w1")),
+        Some(&drained),
+        "the answer is the row the state holds"
+    );
+}
