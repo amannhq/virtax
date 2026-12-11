@@ -166,6 +166,7 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
             machine: String::from("m1"),
             to: String::from("w2"),
             held_still_at_most: None,
+            draining: String::new(),
         })),
     ));
     done::<proto::Noted>(report(

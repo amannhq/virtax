@@ -232,6 +232,7 @@ impl Log {
             machine: format!("m{i}"),
             to: String::from("w2"),
             held_still_at_most: None,
+            draining: String::new(),
         }));
         self.push(C::Switch(proto::Switch {
             machine: format!("m{i}"),
