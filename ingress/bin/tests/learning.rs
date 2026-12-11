@@ -164,11 +164,6 @@ async fn an_ingress_node_serves_the_ranges_ports_and_gateways_of_the_state_it_ho
         let keep = tempfile::tempdir().expect("a directory");
         let control = control(&common, keep.path()).await;
         let ingress = ingress(&common, ingress_at, keep.path()).await;
-        control
-            .cluster
-            .learns(&ingress_node(ingress_at))
-            .await
-            .expect("the leader takes the ingress node");
         let kek: virtax_cluster::configuration::SecretKey =
             toml::Value::String("kek".to_owned()).try_into().expect("a key");
         let range = RangeConfig {
@@ -217,6 +212,11 @@ async fn an_ingress_node_serves_the_ranges_ports_and_gateways_of_the_state_it_ho
             dns: None,
         }))
         .await;
+        control
+            .cluster
+            .learns(&ingress_node(ingress_at))
+            .await
+            .expect("the leader takes the ingress node");
         let mut allocated = Vec::new();
         for (id, seed) in [("prt_b", 1), ("prt_a", 2)] {
             let (_, answer) = agree(change::Change::AllocatePort(AllocatePort {
