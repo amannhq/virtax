@@ -89,3 +89,31 @@ fn an_empty_layer_is_refused_for_the_first_of_its_disks_by_key_from_the_fifth_ru
         "a layer that no open volume has"
     );
 }
+
+/// A range that overlaps two networks' ranges, the networks made net_z
+/// then net_a: below the fifth rules the refusal names the one made first,
+/// from them the first by key.
+#[test]
+fn a_range_taken_by_several_networks_names_the_first_by_key_from_the_fifth_rules() {
+    let network = |id: &str, range: &str| model::Network {
+        id: String::from(id),
+        range: Some(String::from(range)),
+        ..Default::default()
+    };
+    let named = |rules: u32| -> Option<String> {
+        let state = State::from(proto::State {
+            rules,
+            networks: vec![
+                network("net_z", "10.0.0.0/16"),
+                network("net_a", "10.0.0.0/24"),
+            ],
+            ..Default::default()
+        });
+        range_free(&state, "10.0.0.0/20")
+            .err()
+            .and_then(|refusal| refusal.decode::<model::RangeTaken>().ok())
+            .and_then(|taken| taken.network)
+    };
+    assert_eq!(named(4).as_deref(), Some("net_z"));
+    assert_eq!(named(5).as_deref(), Some("net_a"));
+}

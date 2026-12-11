@@ -116,6 +116,14 @@ const DIFFERING: &[Differing] = &[
         ),
     },
     Differing {
+        change: "CreateNetwork",
+        what: "which network a refusal names when a range overlaps several: the first of them by key",
+        by: "raise-frame-delta",
+        shown_by: Some(
+            "apply::fifth_tests::a_range_taken_by_several_networks_names_the_first_by_key_from_the_fifth_rules",
+        ),
+    },
+    Differing {
         change: "Reported::Empty",
         what: "which refusal a report that a layer is empty gets, where several disks stand on it: the first of them by key",
         by: "raise-key-order",

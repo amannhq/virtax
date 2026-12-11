@@ -123,6 +123,7 @@ pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> Vi
             .collect(),
         own_names: state.own_names.iter().filter_map(own_name).collect(),
         at: 0,
+        keyed: virtax_cluster::rules::fifth(state),
     }
 }
 
