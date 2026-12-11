@@ -1949,8 +1949,24 @@ impl Log {
 /// state as builds before the cluster held each place once may have left:
 /// places listed twice (some with the same holder and use, some free),
 /// places held by a worker that is no member, and for seeds 7 and 8 a place
-/// off the grid of every worker's segments and one beyond a pebibyte.
-pub fn start(rules: u32, seed: u64) -> proto::State {
+/// off the grid of every worker's segments and one beyond a pebibyte. The
+/// state is given whole, as its bytes, for the kinds a node holds as tables.
+pub fn start(rules: u32, seed: u64) -> Vec<u8> {
+    let mut zones = Vec::new();
+    let rest = started(rules, seed, &mut zones);
+    let mut whole = prost::Message::encode_to_vec(&rest);
+    let number = proto::STATE_FIELDS
+        .iter()
+        .find(|(name, _)| *name == "zones")
+        .map(|(_, number)| *number)
+        .expect("the agreed state has its zones");
+    for zone in &zones {
+        prost::encoding::message::encode(number, zone, &mut whole);
+    }
+    whole
+}
+
+fn started(rules: u32, seed: u64, zones: &mut Vec<proto::Zone>) -> proto::State {
     if !(5..=8).contains(&seed) && seed < 10 {
         return proto::State {
             rules,
@@ -1998,7 +2014,7 @@ pub fn start(rules: u32, seed: u64) -> proto::State {
         ..Default::default()
     };
     if matches!(seed, 6..=8) || seed >= 10 {
-        seeded_beside(&mut state);
+        seeded_beside(&mut state, zones);
     }
     state
 }
@@ -2007,7 +2023,7 @@ pub fn start(rules: u32, seed: u64) -> proto::State {
 /// hold beside its places: two images made and named by no volume, so that
 /// both get a fresh name in one pass; two zones, one inside the other; and
 /// every address of a range for ports held by two nodes.
-fn seeded_beside(state: &mut proto::State) {
+fn seeded_beside(state: &mut proto::State, zones: &mut Vec<proto::Zone>) {
     for name in ["a", "b", "c"] {
         let digest = format!("sha256:{}", name.repeat(64));
         let layer = format!("image{name}-1");
@@ -2055,7 +2071,7 @@ fn seeded_beside(state: &mut proto::State) {
         ("zone-outer", "zone2.example"),
         ("zone-inner", "h3.zone2.example"),
     ] {
-        state.zones.push(proto::Zone {
+        zones.push(proto::Zone {
             id: String::from(id),
             domain: String::from(domain),
             ..Default::default()
