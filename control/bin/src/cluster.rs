@@ -519,16 +519,6 @@ mod pool;
 #[cfg(test)]
 mod pool_tests;
 
-/// The members of `state` in blob order: what `paired` walks until
-/// `Table::paired` is in.
-fn in_order_members(state: &virtax_cluster::state::State) -> Vec<Member> {
-    state
-        .table::<virtax_cluster::state::Members>()
-        .in_order()
-        .cloned()
-        .collect()
-}
-
 pub fn differences(
     before: &virtax_cluster::state::State,
     after: &virtax_cluster::state::State,
@@ -676,8 +666,10 @@ pub fn differences(
         }));
     }
 
-    let (before_members, after_members) = (in_order_members(before), in_order_members(after));
-    let members = paired(&before_members, &after_members, member_name);
+    let members = virtax_cluster::state::Table::paired(
+        before.table::<virtax_cluster::state::Members>(),
+        after.table::<virtax_cluster::state::Members>(),
+    );
     for &(name, was, member) in &members.changed {
         match was {
             None => events.push(What::NodeJoined(NodeJoined {
