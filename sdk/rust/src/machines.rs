@@ -135,6 +135,46 @@ impl MachineHandle {
         &self.id
     }
 
+    /// The serial port of a running machine: what arrives from `typed` is typed into it, and the answer is what it
+    /// writes, as it writes it. It works whatever runs inside, and for an efi machine it is the only way in beside
+    /// its nets.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchMachine`](crate::Missing::NoSuchMachine), [`Conflict::WrongPhase`](crate::Conflict::WrongPhase)
+    /// when it does not run, and [`Unavailable::Unreachable`](crate::Unavailable::Unreachable) when its worker does
+    /// not answer, at once or in the stream.
+    pub async fn console<S>(
+        &self,
+        typed: S,
+    ) -> Result<
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Vec<u8>, Error>> + Send>>,
+        Error,
+    >
+    where
+        S: tokio_stream::Stream<Item = Vec<u8>> + Send + 'static,
+    {
+        use tokio_stream::StreamExt;
+        let start = api::ConsoleRequest {
+            request: Some(api::console_request::Request::Machine(
+                self.id.clone().into(),
+            )),
+        };
+        let typed = typed.map(|bytes| api::ConsoleRequest {
+            request: Some(api::console_request::Request::Typed(api::Chunk { bytes })),
+        });
+        let written = self
+            .client
+            .services
+            .machine
+            .clone()
+            .console(tokio_stream::once(start).chain(typed))
+            .await?;
+        Ok(Box::pin(written.into_inner().map(|chunk| {
+            chunk.map(|chunk| chunk.bytes).map_err(Error::from)
+        })))
+    }
+
     /// The files inside the machine, an oci machine, as its user sees them.
     #[must_use]
     pub fn fs(&self) -> crate::Fs {

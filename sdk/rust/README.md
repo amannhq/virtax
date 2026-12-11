@@ -80,6 +80,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - The files inside an oci machine are [`MachineHandle::fs`]: read, write, stat, list, mkdir, remove, rename and
   realpath, as the machine's user or as [`Fs::user`] names one. Paths are bytes, so any name works. A read and a list
   are streams, and a write takes one.
+- [`MachineHandle::console`] is a running machine's serial port: it takes a stream of what is typed and answers a
+  stream of what the machine writes.
   [`Client::version`] says which build the cluster runs and which rules it applies changes by.
 - Ids are their own types ([`MachineId`], [`DiskId`], …) that parse from and print as the cluster's own ids. Every
   choice of the API is an enum ([`Phase`], [`Kind`], [`WhenItEnds`], …), written in kebab-case by `Display` and

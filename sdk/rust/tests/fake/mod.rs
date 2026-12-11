@@ -434,6 +434,17 @@ impl c::cluster_server::Cluster for Fake {
 
 #[async_trait]
 impl m::machine_server::Machine for Fake {
+    async fn console(
+        &self,
+        request: Request<tonic::Streaming<m::ConsoleRequest>>,
+    ) -> Result<Response<BoxStream<m::Chunk>>, Status> {
+        let mut incoming = request.into_inner();
+        while let Some(message) = incoming.message().await? {
+            self.state.asked("Machine.Console", &message)?;
+        }
+        Ok(Response::new(self.streamed("Machine.Console")))
+    }
+
     async fn create(
         &self,
         request: Request<m::CreateRequest>,
