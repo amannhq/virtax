@@ -17,6 +17,7 @@ fixtures=(
     "keep 1 4 1200 plain"
     "keep-wide 8 4 3150 plain"
     "keep-aside 1 4 1200 aside"
+    "keep-worker 8 4 3150 worker"
 )
 work=$(mktemp -d)
 tree="$work/tree"

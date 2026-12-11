@@ -24,7 +24,7 @@ mod takes_in;
 
 use std::path::{Path, PathBuf};
 
-use takes_in::{FromBase, Which};
+use takes_in::{FromBase, Starts, Which};
 use virtax_cluster::proto;
 use virtax_machine::proto as model;
 
@@ -187,6 +187,72 @@ async fn a_snapshot_set_aside_holds_the_start_up_in_the_nodes_words() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn on_a_held_keep_a_control_node_does_not_start_and_a_worker_starts_held_up() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let keep = unpacked("keep-aside", directory.path());
+    let report = taken(&keep, &directory.path().join("scratch"), false).await;
+    assert_eq!(report.control, Starts::Refuses, "{:#?}", report.lines);
+    assert_eq!(report.learner, Starts::OpensHeld, "{:#?}", report.lines);
+    assert!(
+        report.lines.contains(&String::from(
+            "by node kind: a control node does not start; a worker or an ingress node starts held up, and applies no change until a build that can follow it runs"
+        )),
+        "{:#?}",
+        report.lines
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn on_a_kept_state_that_does_not_read_no_kind_of_node_starts() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let keep = unpacked("keep", directory.path());
+    planted(&keep, "kept", "state");
+    let report = taken(&keep, &directory.path().join("scratch"), false).await;
+    assert_eq!(
+        (report.control, report.learner),
+        (Starts::Refuses, Starts::Refuses)
+    );
+    assert!(
+        report.lines.contains(&String::from(
+            "by node kind: a control node does not start; a worker or an ingress node does not start"
+        )),
+        "{:#?}",
+        report.lines
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_keep_of_a_worker_of_the_released_build_is_taken_in_and_every_kind_of_node_starts() {
+    let (seed, rules, applied) = written("keep-worker");
+    let directory = tempfile::tempdir().expect("a directory");
+    let keep = unpacked("keep-worker", directory.path());
+    let report = taken(&keep, &directory.path().join("scratch"), false).await;
+    println!("{}", report.lines.join("\n"));
+    assert!(!report.failed, "{:#?}", report.lines);
+    assert_eq!(report.from_base, FromBase::Same, "{:#?}", report.lines);
+    assert_eq!(
+        report.started,
+        Some(last_rows(seed, rules)),
+        "{:#?}",
+        report.lines
+    );
+    let changes = generator::generated(seed, 1_500).len();
+    assert_eq!(report.replayed as usize, changes - applied);
+    assert_eq!(
+        (report.control, report.learner),
+        (Starts::Opens, Starts::Opens)
+    );
+    assert!(
+        report.lines.contains(&String::from(
+            "by node kind: a control node starts; a worker or an ingress node starts"
+        )),
+        "{:#?}",
+        report.lines
+    );
+    assert!(report.unchanged);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_snapshot_set_aside_with_two_rows_of_one_key_is_said_with_the_keys_length() {
     let directory = tempfile::tempdir().expect("a directory");
     let keep = unpacked("keep-aside", directory.path());
@@ -306,6 +372,7 @@ fn writer(
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "eight minutes: the end gate runs it with --include-ignored"]
 async fn a_copy_taken_while_a_node_writes_and_keeps_is_taken_in_twenty_times() {
     let directory = tempfile::tempdir().expect("a directory");
     let live = directory.path().join("live");

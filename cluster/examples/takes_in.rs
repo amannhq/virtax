@@ -13,7 +13,9 @@
 //! the rows taken in of each kind, or the refusal in the node's words with
 //! every key replaced by its length; whether this build, replaying the log
 //! from the replay base, comes to the state the node kept; how many entries
-//! the start replayed; and last, the kinds of the state no state it read has
+//! the start replayed; what a control node and what a worker or an ingress
+//! node does at start (a control node refuses a held state, the others start
+//! held up); and last, the kinds of the state no state it read has
 //! a row of, which the run did not exercise. It never prints a row, a key, a
 //! name, a secret or a certificate: counts, lengths, indexes and the names
 //! of fields only. The node's own words are printed as they are only where
@@ -235,6 +237,31 @@ pub enum FromBase {
     NotDone,
 }
 
+/// What a node of a kind does at start with the keep, by this build's code:
+/// `Cluster::start` refuses a held state on a control node only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Starts {
+    Opens,
+    OpensHeld,
+    Refuses,
+}
+
+/// The line that says what each kind of node does at start.
+fn by_kind(control: Starts, learner: Starts) -> String {
+    let said = |starts: Starts| match starts {
+        Starts::Opens => "starts",
+        Starts::OpensHeld => {
+            "starts held up, and applies no change until a build that can follow it runs"
+        }
+        Starts::Refuses => "does not start",
+    };
+    format!(
+        "by node kind: a control node {}; a worker or an ingress node {}",
+        said(control),
+        said(learner)
+    )
+}
+
 /// What the start of this build made of a keep.
 #[derive(Debug)]
 pub struct Report {
@@ -249,6 +276,9 @@ pub struct Report {
     pub held_up: Option<String>,
     pub from_base: FromBase,
     pub replayed: u64,
+    /// What a control node, and a worker or an ingress node, does at start.
+    pub control: Starts,
+    pub learner: Starts,
     /// The kinds no state read has a row of.
     pub never: Vec<&'static str>,
     /// Whether every file of the copy has the hash it had before.
@@ -283,6 +313,8 @@ pub async fn take_in(copy: &Path, scratch: &Path, strict: bool) -> io::Result<Re
         held_up: None,
         from_base: FromBase::NotDone,
         replayed: 0,
+        control: Starts::Refuses,
+        learner: Starts::Refuses,
         never: Vec::new(),
         unchanged: false,
         failed: false,
@@ -447,6 +479,10 @@ pub async fn take_in(copy: &Path, scratch: &Path, strict: bool) -> io::Result<Re
                     report.say(format!("the start: HELD UP: {said}"));
                     report.held_up = Some(said);
                     report.failed = true;
+                    report.learner = Starts::OpensHeld;
+                } else {
+                    report.control = Starts::Opens;
+                    report.learner = Starts::Opens;
                 }
                 let started = rows(&current.state.encode());
                 seen.extend(started.iter().filter(|(_, n)| **n > 0).map(|(k, _)| *k));
@@ -459,6 +495,8 @@ pub async fn take_in(copy: &Path, scratch: &Path, strict: bool) -> io::Result<Re
             }
         }
     }
+    let line = by_kind(report.control, report.learner);
+    report.say(line);
     drop(log);
     std::fs::remove_dir_all(&own)?;
     let after = hashes(copy)?;
