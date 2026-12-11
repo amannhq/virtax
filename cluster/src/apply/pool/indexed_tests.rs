@@ -1,80 +1,8 @@
-//! The places' indexes against a scan after every change of the same_state
-//! test's generated logs, and what the pool's reads and writes cost.
+//! What the pool's reads and writes cost, counted.
 
-use std::collections::BTreeMap;
-
-use super::super::apply_to;
 use crate::proto;
 use crate::proto::segment::Use;
-use crate::state::places::{ByHolder, ByLayer, LayerKey};
 use crate::state::{State, cost_of};
-use virtax_machine::proto as model;
-
-#[path = "../../../tests/same_state/generator.rs"]
-mod generator;
-
-type Scanned = (
-    Vec<(LayerKey, Vec<u64>)>,
-    Vec<((String, Option<LayerKey>), Vec<u64>)>,
-);
-
-fn scanned(state: &State) -> Scanned {
-    let mut by_layer = BTreeMap::<LayerKey, Vec<u64>>::new();
-    let mut by_holder = BTreeMap::<(String, Option<LayerKey>), Vec<u64>>::new();
-    for (position, place) in state.segments().positioned() {
-        match &place.r#use {
-            Some(Use::Held(held)) => {
-                let layer = held.layer.as_ref().map(LayerKey::of);
-                if let Some(layer) = layer.clone() {
-                    by_layer.entry(layer).or_default().push(position);
-                }
-                by_holder
-                    .entry((held.by.clone(), layer))
-                    .or_default()
-                    .push(position);
-            }
-            Some(Use::Sealed(sealed)) => {
-                if let Some(layer) = sealed.layer.as_ref() {
-                    by_layer
-                        .entry(LayerKey::of(layer))
-                        .or_default()
-                        .push(position);
-                }
-            }
-            Some(Use::Free(_)) | None => {}
-        }
-    }
-    (
-        by_layer.into_iter().collect(),
-        by_holder.into_iter().collect(),
-    )
-}
-
-#[test]
-fn the_places_indexes_agree_with_a_scan_after_every_change_of_generated_logs() {
-    let _ = model::Phase::Running;
-    for seed in 1..=8 {
-        for rules in 1..=4 {
-            let mut state =
-                State::decode(&generator::start(rules, seed)).expect("a start the harness wrote");
-            for (at, change) in generator::generated(seed, 600).into_iter().enumerate() {
-                let _ = apply_to(&mut state, change);
-                let (by_layer, by_holder) = scanned(&state);
-                let held = state.segments().held();
-                assert_eq!(
-                    held.entries::<ByLayer>(),
-                    by_layer,
-                    "seed {seed}, rules {rules}, change {at}"
-                );
-                assert_eq!(
-                    held.entries::<ByHolder>(),
-                    by_holder,
-                    "seed {seed}, rules {rules}, change {at}"
-                );
-            }
-        }
-    }
-}
 
 fn disk(name: &str) -> proto::StoredLayerName {
     proto::StoredLayerName {

@@ -321,13 +321,13 @@ fn a_copy_of_the_state_shares_its_places_until_one_writes() {
     );
 }
 
-/// The places' indexes as a scan of every place works them out.
-fn scanned(
-    places: &Places,
-) -> (
+type Scanned = (
     Vec<(super::LayerKey, Vec<u64>)>,
     Vec<((String, Option<super::LayerKey>), Vec<u64>)>,
-) {
+);
+
+/// The places' indexes as a scan of every place works them out.
+fn scanned(places: &Places) -> Scanned {
     let mut by_layer = std::collections::BTreeMap::<super::LayerKey, Vec<u64>>::new();
     let mut by_holder =
         std::collections::BTreeMap::<(String, Option<super::LayerKey>), Vec<u64>>::new();
