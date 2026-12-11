@@ -27,7 +27,16 @@ impl<V: Ord + Clone> Counted<V> {
     /// # Panics
     ///
     /// When no row stood for `value`: what feeds the count fed it a row it
-    /// never added, so the count is out of step with the rows.
+    /// never added, so the count is out of step with the rows. The panic
+    /// ends the task applying the change, and the node's raft stops as on any
+    /// fault of its state machine: it applies, votes and answers no more, and
+    /// its state stays as it stood, the change perhaps half applied (the
+    /// write that fed the count is not made: a state works out what a write
+    /// feeds on a copy before it writes). Started
+    /// again, the node applies that change again and panics again; every node
+    /// of one build does the same at the same change, since the rows are the
+    /// same on all of them. The count's own tests and every feeder's are what
+    /// keep it from happening.
     pub fn take(&mut self, value: &V) {
         match self.counts.get(value).copied() {
             Some(1) => {
@@ -126,8 +135,8 @@ impl LayerRef {
 }
 
 /// Everything worked out from the rows of several kinds: fed by every held
-/// kind's writes ([`Held::feed`](super::Held::feed)) and by every row when a
-/// state is taken in.
+/// kind's writes ([`Feeds::feed`](super::Feeds::feed)) and by every row when
+/// a state is taken in.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Derived {
     /// The stored layers some row refers to, with how many rows do: what
@@ -142,14 +151,21 @@ pub struct Derived {
     pub(super) directories: Counted<String>,
 }
 
+/// Asked only by the state's own tests until every kind that refers to a
+/// stored layer feeds `layers`: before that a layer counted as referred to
+/// by no row may still be referred to by a kind not yet a table. The pull
+/// request of P8 that converts the last such kind opens both to the crate,
+/// for the pool's collection.
 impl Derived {
     /// Whether some row of a converted kind refers to `layer`.
-    pub fn referenced(&self, layer: &proto::StoredLayerName) -> bool {
+    #[cfg(test)]
+    pub(super) fn referenced(&self, layer: &proto::StoredLayerName) -> bool {
         LayerRef::of(layer).is_some_and(|layer| self.layers.holds(&layer))
     }
 
     /// The stored layers rows refer to, counted.
-    pub fn layers(&self) -> &Counted<LayerRef> {
+    #[cfg(test)]
+    pub(super) fn layers(&self) -> &Counted<LayerRef> {
         &self.layers
     }
 }

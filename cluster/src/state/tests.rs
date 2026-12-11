@@ -542,16 +542,51 @@ fn bare_state_reads(text: &str, in_the_cluster_crate: bool) -> Vec<String> {
     {
         protocol.push("proto".into());
     }
-    for base in protocol.clone() {
-        for (at, _) in squeezed.match_indices(&format!("{base}as")) {
-            let alias: String = squeezed[at + base.len() + 2..]
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if !alias.is_empty() && alias != "_" {
-                protocol.push(alias);
+    let identifier = |text: &str| -> String {
+        text.chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect()
+    };
+    let starts_a_path = |at: usize| {
+        !collapsed[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    };
+    let mut asked = protocol.clone();
+    let mut first = true;
+    while !asked.is_empty() {
+        let mut aliases = Vec::new();
+        for base in &asked {
+            if first {
+                for (at, _) in squeezed.match_indices(&format!("{base}as")) {
+                    aliases.push(identifier(&squeezed[at + base.len() + 2..]));
+                }
+            }
+            for (at, _) in collapsed.match_indices(&format!("{base} as ")) {
+                if starts_a_path(at) {
+                    aliases.push(identifier(&collapsed[at + base.len() + 4..]));
+                }
+            }
+            for (at, _) in collapsed.match_indices(&format!("{base}::{{")) {
+                if starts_a_path(at) {
+                    let inside = &collapsed[at + base.len() + 3..];
+                    let inside = &inside[..inside.find('}').unwrap_or(inside.len())];
+                    for part in inside.split(',') {
+                        if let Some(alias) = part.trim().strip_prefix("self as ") {
+                            aliases.push(identifier(alias));
+                        }
+                    }
+                }
             }
         }
+        aliases.retain(|alias| !alias.is_empty() && alias != "_");
+        aliases.sort();
+        aliases.dedup();
+        aliases.retain(|alias| !protocol.contains(alias));
+        protocol.extend(aliases.iter().cloned());
+        asked = aliases;
+        first = false;
     }
     let names_the_protocol = |path: &str| {
         protocol.iter().any(|prefix| {
@@ -603,6 +638,10 @@ fn bare_state_reads(text: &str, in_the_cluster_crate: bool) -> Vec<String> {
                     }
                 }
             }
+        }
+        let inferred = format!("<_>::{read}");
+        for _ in squeezed.match_indices(&inferred) {
+            found.push(format!("{inferred}: a type left to inference"));
         }
         let call = format!("::State::{read}");
         for (at, _) in squeezed.match_indices(&call) {
@@ -727,6 +766,11 @@ fn every_spelling_of_a_read_into_the_generated_state_is_found() {
         "let state: proto::State = <_ as prost::Message>::decode(bytes)?;",
         "use prost::{Message as Wire, bytes::Buf};\nlet state = <proto::State as Wire>::decode(bytes)?;",
         "use virtax_cluster::proto as cluster;\nlet state = cluster::State::decode_length_delimited(bytes)?;",
+        "use virtax_cluster_proto::{self as zz};\nlet state = <zz::State as prost::Message>::decode(bytes)?;",
+        "use virtax_cluster_proto::{Change, self as zz};\nlet state = zz::State::decode(bytes)?;",
+        "use virtax_cluster_proto as cluster;\nuse cluster as zz;\nlet state = <zz::State as prost::Message>::decode(bytes)?;",
+        "use virtax_cluster::proto as a;\nuse a as b;\nuse b as c;\nlet state = c::State::decode(bytes)?;",
+        "let state: Result<proto::State, _> = <_>::decode(bytes);",
     ];
     for spelling in spellings {
         assert!(
@@ -758,6 +802,14 @@ fn every_spelling_of_a_read_into_the_generated_state_is_found() {
         ),
         (
             "use crate::proto::State;\nlet saved = State::decode(bytes)?;",
+            false,
+        ),
+        (
+            "use virtax_cluster as cluster;\nuse cluster as zz;\nlet state = zz::state::State::decode(&bytes)?;",
+            false,
+        ),
+        (
+            "let compass = 1;\nuse virtax_cluster::proto as p;\nlet answer = <Answer as prost::Message>::decode(bytes)?;",
             false,
         ),
     ] {
