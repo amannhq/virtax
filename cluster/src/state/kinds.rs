@@ -276,7 +276,8 @@ held!(
     certificates_taken: Table<TakenOf<Certificates>>,
     stores_taken: Table<TakenOf<Stores>>,
     keys_taken: Table<TakenOf<Keys>>,
-    credentials_taken: Table<TakenOf<Credentials>>;
+    credentials_taken: Table<TakenOf<Credentials>>,
+    disks_taken: Table<TakenOf<Disks>>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,
