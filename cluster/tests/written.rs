@@ -27,6 +27,7 @@ const FIRST_OF_EACH_KIND: usize = 1;
 const EVERY: usize = 60;
 const REWRITTEN_SLACK: u64 = 1_024;
 const HANDED_SLACK: u64 = 2;
+const SCALE: u64 = 6;
 
 fn padded(value: &mut Value, mark: &str) {
     match value {
@@ -199,18 +200,34 @@ fn no_change_writes_a_row_again_or_is_handed_more_rows_as_the_state_grows() {
     for seed in SEEDS {
         let steps = if seed == 9 { 0 } else { STEPS };
         let mut state = State::decode(&generator::start(RULES, seed)).expect("the start reads");
+        let mut grown = state.clone();
+        let mut partners = generator::generated_scaled(seed, steps, RULES, SCALE).into_iter();
         let mut of_kind: BTreeMap<String, usize> = BTreeMap::new();
         for (at, change) in generator::generated(seed, steps, RULES)
             .into_iter()
             .enumerate()
         {
+            let partner = loop {
+                match partners.next() {
+                    Some((extra, true)) => {
+                        let _ = apply_to(&mut grown, extra);
+                    }
+                    Some((partner, false)) => break partner,
+                    None => panic!("the scaled log of seed {seed} ends before change {at}"),
+                }
+            };
             let kind = kind_of(&change_described, &change);
+            assert_eq!(
+                kind_of(&change_described, &partner),
+                kind,
+                "seed {seed}, change {at}: the scaled log makes the same kinds of change"
+            );
             let count = of_kind.entry(kind.clone()).or_default();
             *count += 1;
             if *count <= FIRST_OF_EACH_KIND || at % EVERY == 0 {
-                let large = scaled(&state_described, &state);
+                let large = scaled(&state_described, &grown);
                 let (small_done, small) = applied(&state, &change);
-                let (large_done, larger) = applied(&large, &change);
+                let (large_done, larger) = applied(&large, &partner);
                 let entry = seen.entry(kind.clone()).or_default();
                 if small_done != large_done {
                     entry.differed += 1;
@@ -228,6 +245,7 @@ fn no_change_writes_a_row_again_or_is_handed_more_rows_as_the_state_grows() {
                 }
             }
             let _ = apply_to(&mut state, change);
+            let _ = apply_to(&mut grown, partner);
         }
     }
     eprintln!(
