@@ -10,6 +10,12 @@ fn length(stretch: &PoolStretch) -> u64 {
     stretch.to.saturating_sub(stretch.from)
 }
 
+/// The pool as the state the handler answers from has it: [`seen`] of
+/// [`Agrees::state`](crate::api::Agrees::state).
+pub fn answer(agrees: &impl crate::api::Agrees) -> PoolAnswer {
+    seen(&agrees.state())
+}
+
 /// Every volume of the pool as the state has it: its size as the workers
 /// see it, what layers hold in it, what is handed to workers, and both for
 /// each worker; with what is kept for what is new.

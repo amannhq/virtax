@@ -216,7 +216,7 @@ impl Service for Api {
     }
 
     async fn pool(&self, _request: Request<PoolRequest>) -> Result<Response<PoolAnswer>, Status> {
-        Ok(Response::new(pool::seen(&self.state())))
+        Ok(Response::new(pool::answer(self)))
     }
 
     async fn totals(&self, _request: Request<TotalsRequest>) -> Result<Response<Totals>, Status> {

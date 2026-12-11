@@ -145,3 +145,24 @@ fn a_worker_whose_record_does_not_say_its_segment_size_is_counted_in_the_engine_
         "the node's pool free counts the same"
     );
 }
+
+#[test]
+fn the_pool_is_answered_from_the_tables_of_the_state_the_handler_is_given() {
+    let mut state = State::default();
+    let _ = state.put::<PoolSizes>(PoolSize::new(String::from("storage-1"), 1024 * GIB));
+    let _ = state.put::<Pools>(Pool::new(
+        String::from("worker-0"),
+        WorkerPool {
+            stretches: vec![stretch("storage-1", 0, 64 * GIB)],
+            segment: SEGMENT,
+        },
+    ));
+    let answer = super::pool::answer(&crate::api::lagging::Lagging::level(state));
+    let volume = &answer.volumes[0];
+    assert_eq!(
+        (volume.volume.as_str(), volume.size, volume.handed),
+        ("storage-1", 1024 * GIB, 64 * GIB),
+        "the size and what is handed come from the pool's tables"
+    );
+    assert_eq!(volume.by[0].node, "worker-0");
+}
