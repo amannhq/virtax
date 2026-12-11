@@ -377,71 +377,8 @@ fn inherited(
 
 type Applied = Result<Answer, Refusal>;
 
-/// What [`apply`] takes: the generated agreed state alone, the rest of a
-/// state. Only that type is one. A [`State`] is not, though it reaches the
-/// rest through `Deref`: handed to `apply` it would be applied to as its
-/// rest with empty tables, every table read as empty.
-pub trait Rest: rest::Sealed {
-    fn rest(&mut self) -> &mut proto::State;
-}
-
-mod rest {
-    pub trait Sealed {}
-
-    impl Sealed for crate::proto::State {}
-}
-
-impl Rest for proto::State {
-    fn rest(&mut self) -> &mut proto::State {
-        self
-    }
-}
-
-/// Applies `change` to the rest of a state, the part outside every table,
-/// for tests and tools that hold only that. A node applies to the [`State`]
-/// it keeps, with [`apply_to`].
-///
-/// ```
-/// use virtax_cluster::{apply::apply, proto};
-/// let mut rest = proto::State::default();
-/// apply(&mut rest, proto::Change::default());
-/// ```
-///
-/// A [`State`] handed as `&mut state` is refused where it is written, not
-/// applied to with its tables read as empty. Other spellings still reach
-/// the rest of a [`State`]: an explicit dereference (`&mut *state`,
-/// `state.deref_mut()`), a turbofish (`apply::<proto::State>(&mut state,
-/// ..)`, which brings the coercion back with nothing written), a helper
-/// that takes the generated state and is handed a [`State`], and any of
-/// these through a renamed import of this module or of this function. So
-/// the files
-/// that call this are listed (the state's test
-/// `the_rest_only_apply_is_called_only_where_it_was`) until the rest is no
-/// longer reached through a [`State`]:
-///
-/// ```compile_fail
-/// use virtax_cluster::{apply::apply, proto, state::State};
-/// let mut state = State::from(proto::State::default());
-/// apply(&mut state, proto::Change::default());
-/// ```
-///
-/// # Panics
-///
-/// When the change writes a table: the rest has nowhere to keep it, so the
-/// caller has to hold a [`State`].
-pub fn apply<R: Rest>(state: &mut R, change: proto::Change) -> Outcome {
-    let state = state.rest();
-    let mut held = State::from(std::mem::take(state));
-    let _ = held.take_touched();
-    let noted = apply_noting(&mut held, change);
-    assert!(
-        noted.touched.is_empty(),
-        "the change writes a table, which the rest of a state cannot keep: hold a State and apply with apply_to"
-    );
-    *state = held.into_rest();
-    noted.outcome
-}
-
+/// Applies `change` to the node's [`State`], its tables with it: with
+/// [`apply_noting`] and [`apply_again`], the only way a change is applied.
 pub fn apply_to(state: &mut State, change: proto::Change) -> Outcome {
     apply_noting(state, change).outcome
 }
@@ -457,7 +394,7 @@ pub struct Noted {
     pub touched: crate::state::Touched,
 }
 
-/// Applies `change` as [`apply`] does, and says what it came to: see [`Noted`].
+/// Applies `change` as [`apply_to`] does, and says what it came to: see [`Noted`].
 pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
     let applied = match change.change {
         Some(change) => applied(state, change),

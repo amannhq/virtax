@@ -482,33 +482,20 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
     }
 }
 
-/// The generated agreed state has no field for a kind held as a table, so
-/// any read of one through it does not compile, whatever the field's name
-/// and wherever the read is: the compiler is the check, and no search of
-/// the sources by a field's name is (those names are common words, fields
-/// of other messages and of the nodes' own types). That holds while it is
-/// the only type generated for the agreed state: every configuration in a
-/// build script (`build.rs`, or the file a `Cargo.toml` names) that
-/// compiles the protocol's files to Rust names the protocol crate's types
-/// for its package (`extern_path(".virtax.cluster", "::virtax_cluster_proto")`),
-/// so no type of the package is generated twice; and no source includes
-/// code generated for the package, by `include_proto!`, by its file's name,
-/// or by naming the package to a macro.
-///
-/// Neither the compiler nor this test refuses: reading a state's bytes by a
-/// field's name through reflection (`prost_reflect`, as the same_state
-/// harness's canonical form and this module's `prost_whole` do on
-/// purpose); code generated for the package and kept in the sources
-/// without naming it; a build script whose roots do not spell
-/// `cluster/proto` (built with `Path::join`, or a vendored copy of the
-/// protocol's files); and code behind a `cfg` or a feature that `./check`
-/// never builds. A State made anew from another's rest is held apart by
-/// [`a_state_is_made_anew_from_another_s_rest_only_where_it_is_meant_to_be`].
 /// Why `text` would generate the protocol's package again, if it would:
 /// `build_script` when it is a crate's build script (`build.rs`, or the
-/// file its `Cargo.toml` names as `build`).
+/// file its `Cargo.toml` names as `build`). Comment lines are not read. A
+/// build script that configures prost or tonic names the protocol crate's
+/// types for the package (`extern_path(".virtax.cluster",
+/// "::virtax_cluster_proto")`) at least once a configuration and once a
+/// compile, whatever its roots.
 fn generates_the_package(text: &str, build_script: bool) -> Vec<&'static str> {
-    let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let code: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let squeezed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let mut why = Vec::new();
     if squeezed.contains("include_proto!(\"virtax.cluster\")")
         || squeezed.contains("/virtax.cluster.rs")
@@ -517,18 +504,21 @@ fn generates_the_package(text: &str, build_script: bool) -> Vec<&'static str> {
     } else if squeezed.contains("\"virtax.cluster\"") {
         why.push("names the package where generated code is included");
     }
-    if build_script
-        && (squeezed.contains("prost_build") || squeezed.contains("tonic_prost_build"))
-        && text.contains("cluster/proto")
-    {
+    let configures = ["prost_build", "tonic_build", "tonic_prost_build"]
+        .iter()
+        .any(|name| squeezed.contains(name));
+    if build_script && configures {
         let configs =
             squeezed.matches("configure()").count() + squeezed.matches("Config::new()").count();
+        let compiles = squeezed.matches(".compile_protos(").count()
+            + squeezed.matches(".compile_fds(").count()
+            + squeezed.matches(".compile(").count();
         let named = squeezed
             .matches("extern_path(\".virtax.cluster\",\"::virtax_cluster_proto\")")
             .count();
-        if named < configs.max(1) {
+        if named < configs.max(compiles).max(1) {
             why.push(
-                "compiles the cluster's protocol with a configuration that does not name the protocol crate's types",
+                "configures prost or tonic without naming the protocol crate's types in every configuration and compile",
             );
         }
     }
@@ -556,6 +546,18 @@ fn the_package_s_generation_is_found_however_it_is_spelled() {
             "let mut config = prost_build::Config::new();\nconfig.compile_protos(&[\"a.proto\"], &[\"../../cluster/proto\"])?;",
             true,
         ),
+        (
+            "tonic_prost_build::configure()\n    // .extern_path(\".virtax.cluster\", \"::virtax_cluster_proto\")\n    .compile_fds(files)?;",
+            true,
+        ),
+        (
+            "let base = tonic_prost_build::configure();\nbase.clone().extern_path(\".virtax.cluster\", \"::virtax_cluster_proto\").compile_fds(one)?;\nbase.include_file(\"all.rs\").compile_fds(again)?;",
+            true,
+        ),
+        (
+            "let root = Path::new(\"..\").join(\"cluster\").join(\"proto\");\ntonic_build::configure().compile_protos(&[\"a.proto\"], &[root])?;",
+            true,
+        ),
     ];
     for (spelling, build_script) in found {
         assert!(
@@ -574,6 +576,7 @@ fn the_package_s_generation_is_found_however_it_is_spelled() {
         ),
         ("tonic::include_proto!(\"virtax.control\");", false),
         ("pub use virtax_cluster_proto as cluster;", false),
+        ("// tonic::include_proto!(\"virtax.cluster\");", false),
     ];
     for (spelling, build_script) in fine {
         assert_eq!(
@@ -584,6 +587,48 @@ fn the_package_s_generation_is_found_however_it_is_spelled() {
     }
 }
 
+/// The build scripts that configure prost or tonic for protocols of their
+/// own, none of which reaches the cluster's package, each with what it
+/// compiles; a script that comes to compile the cluster's files leaves the
+/// list and names the protocol crate's types. The protocol crate, the one
+/// generation of the package, is not scanned.
+const COMPILING_NO_CLUSTER_PROTOS: &[(&str, &str)] = &[
+    ("control/bin/build.rs", "the workers' reach protocol"),
+    (
+        "guest/init/proto/build.rs",
+        "init's and the guest's protocols",
+    ),
+    ("ingress/bin/build.rs", "the workers' reach protocol"),
+    ("machine/build.rs", "the machine's protocol"),
+    ("plugins/try/build.rs", "the echo and guest protocols"),
+    (
+        "worker/bin/build.rs",
+        "the worker's, init's and the vmm's protocols",
+    ),
+    ("worker/storage/build.rs", "the storage protocol"),
+    ("worker/vmm/build.rs", "the vmm's protocol"),
+];
+
+/// The generated agreed state has no field for a kind held as a table, so
+/// any read of one through it does not compile, whatever the field's name
+/// and wherever the read is: the compiler is the check, and no search of
+/// the sources by a field's name is (those names are common words, fields
+/// of other messages and of the nodes' own types). That holds while it is
+/// the only type generated for the agreed state: every build script that
+/// configures prost or tonic names the protocol crate's types for the
+/// package in every configuration and compile, whatever its roots, but
+/// those listed as compiling none of the cluster's files; and no source
+/// includes code generated for the package, by `include_proto!`, by its
+/// file's name, or by naming the package to a macro.
+///
+/// Neither the compiler nor this test refuses: reading a state's bytes by a
+/// field's name through reflection (`prost_reflect`, as the same_state
+/// harness's canonical form and this module's `prost_whole` do on
+/// purpose); code generated for the package and kept in the sources
+/// without naming it; a listed build script that comes to compile the
+/// cluster's files; and code behind a `cfg` or a feature that `./check`
+/// never builds. A State made from another's rest is held apart by
+/// [`a_state_is_made_only_from_a_literal_but_where_listed`].
 #[test]
 fn only_the_protocol_crate_generates_the_agreed_state() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -597,7 +642,7 @@ fn only_the_protocol_crate_generates_the_agreed_state() {
         let dir = manifest.parent().expect("a crate's directory");
         let named = text.lines().find_map(|line| {
             let (key, value) = line.split_once('=')?;
-            (key.trim() == "build").then(|| value.trim().trim_matches('"').to_owned())
+            (key.trim() == "build").then(|| value.trim().trim_matches(['"', '\'']).to_owned())
         });
         match named {
             Some(script) if script != "false" => scripts.push(dir.join(script)),
@@ -613,15 +658,19 @@ fn only_the_protocol_crate_generates_the_agreed_state() {
         {
             continue;
         }
+        let listed = COMPILING_NO_CLUSTER_PROTOS
+            .iter()
+            .any(|(script, _)| relative == Path::new(script));
         let text = std::fs::read_to_string(&file).expect("read");
-        let build_script = scripts.contains(&file);
-        scanned += usize::from(build_script);
+        let build_script = scripts.contains(&file) && !listed;
+        scanned += usize::from(scripts.contains(&file));
         for why in generates_the_package(&text, build_script) {
             generating.push(format!("{}: {why}", relative.display()));
         }
     }
     assert!(
-        scanned >= 3 && scripts.contains(&workspace.join("control/api/build.rs")),
+        scanned >= COMPILING_NO_CLUSTER_PROTOS.len()
+            && scripts.contains(&workspace.join("control/api/build.rs")),
         "the build scripts were scanned: {scanned}"
     );
     assert!(
@@ -652,255 +701,6 @@ fn walked(dir: &Path, name: &str) -> Vec<PathBuf> {
         }
     }
     found
-}
-
-/// Whether `text`, the source at `relative`, reaches the rest-only
-/// [`crate::apply::apply`]: by its path, an import of it, or a call of it
-/// in the apply module's own tree, which has it in scope.
-fn reaches_the_rest_only_apply(relative: &Path, text: &str) -> bool {
-    let code: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect();
-    let text = code.join("\n");
-    let text = text.as_str();
-    let bare_calls = |text: &str| {
-        text.match_indices("apply(").any(|(at, _)| {
-            let before = text[..at].chars().next_back();
-            !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
-                && !text[..at].ends_with("fn ")
-        })
-    };
-    let by_path = text.match_indices("apply::apply").any(|(at, found)| {
-        !text[at + found.len()..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_')
-    });
-    if by_path {
-        return true;
-    }
-    let imported = text.match_indices("apply::{").any(|(at, _)| {
-        let group = &text[at + "apply::{".len()..];
-        let group = &group[..group.find('}').unwrap_or(group.len())];
-        group
-            .split(',')
-            .any(|name| name.trim() == "apply" || name.trim().starts_with("apply as "))
-    });
-    if imported || (text.contains("apply::*") && bare_calls(text)) {
-        return true;
-    }
-    let renamed = text
-        .match_indices("::apply as ")
-        .filter(|(at, _)| !text[..*at].ends_with("::apply"))
-        .chain(text.match_indices("apply::{self as "))
-        .map(|(at, found)| {
-            text[at + found.len()..]
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect::<String>()
-        })
-        .filter(|module| !module.is_empty())
-        .any(|module| {
-            let call = format!("{module}::apply");
-            text.match_indices(&call).any(|(at, found)| {
-                let before = text[..at].chars().next_back();
-                !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
-                    && !text[at + found.len()..]
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_alphanumeric() || c == '_')
-            })
-        });
-    if renamed {
-        return true;
-    }
-    if relative == Path::new("cluster/src/apply.rs") {
-        return false;
-    }
-    let in_the_tree = relative.starts_with("cluster/src/apply");
-    let from_above = ["super::apply(", "super::super::apply("]
-        .iter()
-        .any(|path| text.contains(path));
-    let its_own = text.contains("fn apply(") || text.contains("let apply =");
-    in_the_tree && (from_above || (!its_own && bare_calls(text)))
-}
-
-#[test]
-fn a_reach_of_the_rest_only_apply_is_found_however_it_is_spelled() {
-    let elsewhere = Path::new("control/bin/src/elsewhere.rs");
-    let reaching = [
-        "let _ = virtax_cluster::apply::apply(&mut *state, change);",
-        "use virtax_cluster::apply::{Outcome, apply};\nfn run(s: &mut proto::State) { apply(s, c); }",
-        "virtax_cluster::apply::apply::<proto::State>(&mut state, change);",
-        "use virtax_cluster::apply::apply as rest;\nrest(&mut state, c);",
-        "use virtax_cluster::apply::{apply as rest, Outcome};",
-        "use virtax_cluster::apply;\napply::apply(state.deref_mut(), c);",
-        "use virtax_cluster::apply::*;\napply(DerefMut::deref_mut(&mut state), c);",
-        "use virtax_cluster::apply as ap;\nap::apply(&mut **state, c);",
-        "use virtax_cluster::apply::{self as ap, Outcome};\nap::apply::<proto::State>(&mut state, c);",
-        "use virtax_cluster::apply::apply as run;\nrun(&mut *state, c);",
-    ];
-    for spelling in reaching {
-        assert!(
-            reaches_the_rest_only_apply(elsewhere, spelling),
-            "not found: {spelling}"
-        );
-    }
-    let in_the_apply_tree = Path::new("cluster/src/apply/some_tests.rs");
-    assert!(reaches_the_rest_only_apply(
-        in_the_apply_tree,
-        "use super::*;\napply(&mut state, change);"
-    ));
-    assert!(!reaches_the_rest_only_apply(
-        in_the_apply_tree,
-        "use super::*;\nfn apply(state: &mut State, c: proto::Change) -> Outcome {\n    apply_to(state, c)\n}\napply(&mut state, change);"
-    ));
-    assert!(reaches_the_rest_only_apply(
-        in_the_apply_tree,
-        "fn apply(x: u8) {}\nlet _ = super::super::apply(&mut rest, change);"
-    ));
-    let fine = [
-        "use virtax_cluster::apply as ap;\nap::apply_to(&mut state, c);",
-        "/// Applies `change` as [`crate::apply::apply`] does.",
-        "let _ = virtax_cluster::apply::apply_to(&mut state, change);",
-        "use virtax_cluster::apply::{Outcome, apply_to};",
-        "fn apply(x: u8) {}\nlet y = apply(1);",
-        "changes.apply(&mut state);",
-    ];
-    for spelling in fine {
-        assert!(
-            !reaches_the_rest_only_apply(elsewhere, spelling),
-            "{spelling}"
-        );
-    }
-}
-
-/// Whether `text` makes a [`State`] anew from the rest of another, which
-/// leaves the new one's tables empty whatever the other held: from its
-/// `rest()` or `into_rest()`, a copy of what it dereferences to
-/// (`(*state).clone()`), or what is taken out from behind it
-/// (`mem::take(&mut *state)`).
-fn rebuilds_a_state_from_its_rest(text: &str) -> bool {
-    let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    squeezed.match_indices("State::from(").any(|(at, found)| {
-        let given = &squeezed[at + found.len()..];
-        let mut depth = 1usize;
-        let end = given
-            .char_indices()
-            .find(|(_, c)| {
-                match c {
-                    '(' => depth += 1,
-                    ')' => depth -= 1,
-                    _ => {}
-                }
-                depth == 0
-            })
-            .map_or(given.len(), |(end, _)| end);
-        let given = &given[..end];
-        given.contains(".rest()")
-            || given.contains(".into_rest()")
-            || given.starts_with("(*")
-            || given.contains("mem::take(&mut*")
-    })
-}
-
-#[test]
-fn a_state_made_anew_from_another_s_rest_is_found_however_it_is_spelled() {
-    for spelling in [
-        "let next = State::from(current.state.rest());",
-        "let next = State::from(\n    shared.current().state.into_rest(),\n);",
-        "let copy = State::from((*state).clone());",
-        "let taken = State::from(std::mem::take(&mut *state));",
-    ] {
-        assert!(
-            rebuilds_a_state_from_its_rest(spelling),
-            "not found: {spelling}"
-        );
-    }
-    for fine in [
-        "let state = State::from(proto::State::default());",
-        "let state = State::from(proto::State { rules: 4, ..Default::default() });",
-        "let next = State::clone(&shared.current().state);",
-        "let held = State::from(std::mem::take(rest));",
-    ] {
-        assert!(!rebuilds_a_state_from_its_rest(fine), "{fine}");
-    }
-}
-
-/// A [`State`] made anew from another's rest holds none of the other's
-/// rows, so outside the state layer it is made only where it is meant to
-/// be, listed here on purpose (none today), and a state is copied whole
-/// (`State::clone`) instead.
-#[test]
-fn a_state_is_made_anew_from_another_s_rest_only_where_it_is_meant_to_be() {
-    let meant: &[&str] = &[];
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("the workspace");
-    let mut files = Vec::new();
-    sources(workspace, &mut files);
-    let rebuilding: Vec<String> = files
-        .iter()
-        .filter_map(|file| {
-            let relative = file.strip_prefix(workspace).expect("under it");
-            let layer = relative.starts_with("cluster/src/state")
-                || relative == Path::new("cluster/src/state.rs");
-            let text = std::fs::read_to_string(file).expect("read");
-            (!layer && rebuilds_a_state_from_its_rest(&text))
-                .then(|| relative.display().to_string())
-        })
-        .filter(|file| !meant.contains(&file.as_str()))
-        .collect();
-    assert!(
-        rebuilding.is_empty(),
-        "these make a State anew from another's rest, its tables left empty: copy the State whole, or list them on purpose: {rebuilding:#?}"
-    );
-}
-
-/// The rest-only apply takes the generated agreed state alone, but a
-/// [`State`] reaches it through an explicit dereference (`&mut *state`),
-/// which no bound can tell apart. So it is called only from the files that
-/// call it today, tests and tools that hold a real rest, and a new caller
-/// is an exception made on purpose, whatever its spelling: it is added
-/// here. A file that no longer calls it leaves the list.
-#[test]
-fn the_rest_only_apply_is_called_only_where_it_was() {
-    let callers: &[&str] = &["cluster/src/apply/public.rs"];
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("the workspace");
-    let mut files = Vec::new();
-    sources(workspace, &mut files);
-    let mut reaching: Vec<String> = files
-        .iter()
-        .filter_map(|file| {
-            let relative = file.strip_prefix(workspace).expect("under it");
-            let text = std::fs::read_to_string(file).expect("read");
-            (relative != Path::new("cluster/src/state/tests.rs")
-                && reaches_the_rest_only_apply(relative, &text))
-            .then(|| relative.display().to_string())
-        })
-        .collect();
-    reaching.sort();
-    let mut listed: Vec<String> = callers.iter().map(|caller| String::from(*caller)).collect();
-    listed.sort();
-    let new: Vec<&String> = reaching
-        .iter()
-        .filter(|file| !listed.contains(file))
-        .collect();
-    let gone: Vec<&String> = listed
-        .iter()
-        .filter(|file| !reaching.contains(file))
-        .collect();
-    assert!(
-        new.is_empty(),
-        "these reach the rest-only apply and are not listed: hold a State and apply with apply_to, or list them on purpose: {new:#?}"
-    );
-    assert!(
-        gone.is_empty(),
-        "these no longer reach it: take them out of the list: {gone:#?}"
-    );
 }
 
 /// Where `text` (a source file) reads bytes into the generated agreed
@@ -1741,5 +1541,151 @@ fn a_row_that_cannot_be_read_among_others_refuses_the_whole_state() {
     assert!(
         matches!(State::decode(&whole), Err(super::Unreadable::Bytes(_))),
         "a row that cannot be read is not the end of the rows"
+    );
+}
+
+/// What `text` makes a [`State`] from (`State::from(..)`), squeezed of
+/// whitespace, that is not a literal or a default of a state written out
+/// where it is made: a variable, another state's rest or copy, a decode's
+/// result. A State made from another's rest holds none of the other's
+/// rows, its tables left empty and every change applied to it reading
+/// them so.
+fn made_from_something_else(text: &str) -> Vec<String> {
+    let code: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let squeezed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    squeezed
+        .match_indices("State::from(")
+        .filter_map(|(at, found)| {
+            let given = &squeezed[at + found.len()..];
+            let mut depth = 1usize;
+            let end = given
+                .char_indices()
+                .find(|(_, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })
+                .map_or(given.len(), |(end, _)| end);
+            let given = &given[..end];
+            let path_end = given
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                .unwrap_or(given.len());
+            let (path, rest) = given.split_at(path_end);
+            let literal = (path == "State" || path.ends_with("::State")) && rest.starts_with('{')
+                || (path == "State::default" || path.ends_with("::State::default")) && rest == "()";
+            (!literal).then(|| given.to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
+    for spelling in [
+        "let next = State::from(current.state.rest());",
+        "let next = State::from(\n    shared.current().state.into_rest(),\n);",
+        "let copy = State::from((*state).clone());",
+        "let taken = State::from(std::mem::take(&mut *state));",
+        "get(&State::from(self.state().rest()), request)",
+        "view(&State::from(repository.state()))",
+        "let held = State::from(rest);",
+        "let held = virtax_cluster::state::State::from(State::decode(&bytes)?.into_rest());",
+    ] {
+        assert!(
+            !made_from_something_else(spelling).is_empty(),
+            "not found: {spelling}"
+        );
+    }
+    for fine in [
+        "let state = State::from(proto::State::default());",
+        "let state = State::from(proto::State { rules: 4, ..Default::default() });",
+        "let state = virtax_cluster::state::State::from(State {\n    rules: 4,\n    ..Default::default()\n});",
+        "let state = State::from(virtax_cluster::proto::State::default());",
+        "// let held = State::from(rest);",
+        "let next = State::clone(&shared.current().state);",
+    ] {
+        assert_eq!(
+            made_from_something_else(fine),
+            Vec::<String>::new(),
+            "{fine}"
+        );
+    }
+}
+
+/// Outside the state layer a [`State`] is made only from a literal or a
+/// default of a state written out where it is made, but in the files listed
+/// here, each for its reason; a state is otherwise copied whole
+/// (`State::clone`), so that no State is made from another's rest, its
+/// tables left empty.
+#[test]
+fn a_state_is_made_only_from_a_literal_but_where_listed() {
+    let listed: &[(&str, &str)] = &[
+        (
+            "cluster/src/apply/measure_tests.rs",
+            "a measurement's generated rest of a size",
+        ),
+        (
+            "cluster/src/apply/pool/collect_once_tests.rs",
+            "a pass of f18a98c6 that took the rest alone",
+        ),
+        (
+            "cluster/src/apply/pool/collect_oracle_tests.rs",
+            "generated rests and the passes of 0d586ddf that took the rest alone",
+        ),
+        (
+            "cluster/src/apply/pool_tests.rs",
+            "a rest built a field at a time",
+        ),
+        (
+            "cluster/src/raft/machine/versions_tests.rs",
+            "a start rest, applied to two ways",
+        ),
+        (
+            "worker/bin/src/link/gone_tests.rs",
+            "a rest built a field at a time",
+        ),
+        (
+            "worker/bin/src/real_judged_tests.rs",
+            "rests built by helpers",
+        ),
+        (
+            "worker/bin/src/real_unnamed_tests.rs",
+            "a measurement's staged rest",
+        ),
+    ];
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    let mut files = Vec::new();
+    sources(workspace, &mut files);
+    let mut making: Vec<String> = files
+        .iter()
+        .filter_map(|file| {
+            let relative = file.strip_prefix(workspace).expect("under it");
+            let layer = relative.starts_with("cluster/src/state")
+                || relative == Path::new("cluster/src/state.rs");
+            let text = std::fs::read_to_string(file).expect("read");
+            (!layer && !made_from_something_else(&text).is_empty())
+                .then(|| relative.display().to_string())
+        })
+        .collect();
+    making.sort();
+    let mut names: Vec<String> = listed.iter().map(|(file, _)| String::from(*file)).collect();
+    names.sort();
+    let new: Vec<&String> = making.iter().filter(|file| !names.contains(file)).collect();
+    let gone: Vec<&String> = names.iter().filter(|file| !making.contains(file)).collect();
+    assert!(
+        new.is_empty(),
+        "these make a State from something but a literal (another's rest leaves its tables empty): copy the State whole, or list them with a reason: {new:#?}"
+    );
+    assert!(
+        gone.is_empty(),
+        "these no longer do: take them out of the list: {gone:#?}"
     );
 }
