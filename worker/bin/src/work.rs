@@ -824,6 +824,9 @@ struct Shared<C, P> {
     /// another machine's.
     receives: Mutex<BTreeMap<MachineId, Arc<tokio::sync::Mutex<()>>>>,
     silences: Silences,
+    /// The longest a coming machine's assets may take to come from the worker
+    /// it moves from: [`FETCHING_ASSETS`] unless a test gives another.
+    fetching_assets: Duration,
     /// How long a machine's task lingers after it woke the work, in a test
     /// that makes that moment long on purpose.
     #[cfg(test)]
@@ -1799,6 +1802,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 refused_tried: Mutex::new(BTreeMap::new()),
                 receives: Mutex::new(BTreeMap::new()),
                 silences: Silences::default(),
+                fetching_assets: FETCHING_ASSETS,
                 #[cfg(test)]
                 after_waking: Duration::ZERO,
                 sent: Mutex::default(),
@@ -1935,6 +1939,15 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     #[must_use]
     pub fn with_silences(mut self, silences: Silences) -> Self {
         self.shared_mut().silences = silences;
+        self
+    }
+
+    /// The longest a coming machine's assets may take to come;
+    /// [`FETCHING_ASSETS`] unless given.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_fetching_assets(mut self, within: Duration) -> Self {
+        self.shared_mut().fetching_assets = within;
         self
     }
 
@@ -4372,14 +4385,14 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             FETCHED.fetch_add(1, Ordering::Relaxed)
         ));
         let fetched = tokio::time::timeout(
-            FETCHING_ASSETS,
+            self.fetching_assets,
             fetched_into(&mut peer, seen, &making, &name),
         )
         .await
         .unwrap_or_else(|_| {
             Err(anyhow!(
                 "they did not come within {} s",
-                FETCHING_ASSETS.as_secs()
+                self.fetching_assets.as_secs()
             ))
         });
         let kept = virtax_vmm::assets::seen::kept(&cache, &name);
