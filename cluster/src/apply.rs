@@ -404,6 +404,8 @@ pub struct Noted {
 pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
     #[cfg(debug_assertions)]
     images::SETTLED_BEFORE.set(images::settled(state));
+    #[cfg(debug_assertions)]
+    pool::COLLECTED_BEFORE.set(images::settled(state) && pool::collected(state));
     let applied = match change.change {
         Some(change) => applied(state, change),
         None => Err(malformed("the change is empty")),
@@ -414,6 +416,8 @@ pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
     };
     #[cfg(debug_assertions)]
     images::SETTLED_BEFORE.set(false);
+    #[cfg(debug_assertions)]
+    pool::COLLECTED_BEFORE.set(false);
     Noted {
         outcome,
         collected,
