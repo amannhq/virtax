@@ -1803,18 +1803,6 @@ fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
 fn a_state_is_made_only_from_a_literal_but_where_listed() {
     let listed: &[(&str, &str)] = &[
         (
-            "cluster/src/apply/measure_tests.rs",
-            "a measurement's generated rest of a size",
-        ),
-        (
-            "cluster/src/apply/pool/collect_once_tests.rs",
-            "a pass of f18a98c6 that took the rest alone",
-        ),
-        (
-            "cluster/src/apply/pool/collect_oracle_tests.rs",
-            "generated rests and the passes of 0d586ddf that took the rest alone",
-        ),
-        (
             "cluster/src/apply/pool_tests.rs",
             "a rest built a field at a time",
         ),
