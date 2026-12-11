@@ -124,7 +124,7 @@ pub mod table;
 pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef};
-pub use disks::{DiskSettling, DiskWaiting, Disks};
+pub use disks::{DiskByState, DiskSettling, DiskState, DiskWaiting, Disks};
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
 };

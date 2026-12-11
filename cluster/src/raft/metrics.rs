@@ -86,24 +86,15 @@ pub struct MetricsGuard {
 /// How many disks `state` holds in each state the disks gauge says: being
 /// made, ready, failed and frozen.
 fn disks_by_state(state: &crate::state::State) -> [(&'static str, u64); 4] {
-    let (mut making, mut ready, mut failed, mut frozen) = (0u64, 0u64, 0u64, 0u64);
-    for disk in state.table::<crate::state::Disks>().in_order() {
-        if disk.failed.is_some() {
-            failed += 1;
-        } else if disk.frozen {
-            frozen += 1;
-        } else if disk.ready {
-            ready += 1;
-        } else {
-            making += 1;
-        }
-    }
+    use crate::state::{DiskByState, DiskState, Disks};
+    let disks = state.table::<Disks>();
     [
-        ("making", making),
-        ("ready", ready),
-        ("failed", failed),
-        ("frozen", frozen),
+        ("making", DiskState::Making),
+        ("ready", DiskState::Ready),
+        ("failed", DiskState::Failed),
+        ("frozen", DiskState::Frozen),
     ]
+    .map(|(label, at)| (label, disks.count::<DiskByState>(&at)))
 }
 
 #[cfg(test)]
