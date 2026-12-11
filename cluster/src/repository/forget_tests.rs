@@ -124,9 +124,12 @@ fn differs(view: &State, want: &State, what: &str) {
         println!("rv: {what}: differs in members");
     }
     part!(
-        machines, networks, disks, points, volumes, layers, taken, regions, reported, carried,
-        point_on, pools, pool_sizes
+        machines, networks, disks, points, volumes, layers, taken, regions, carried, point_on,
+        pools, pool_sizes
     );
+    if view.table::<crate::state::ReportedUpTo>() != want.table::<crate::state::ReportedUpTo>() {
+        println!("rv: {what}: differs in reported");
+    }
     let (have, must): (Vec<proto::Segment>, Vec<proto::Segment>) = (
         view.segments().iter().cloned().collect(),
         want.segments().iter().cloned().collect(),

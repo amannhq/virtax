@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::proto;
-use crate::state::State;
+use crate::state::{Images, State, Table};
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
 
@@ -31,7 +31,7 @@ fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
                 .volumes
                 .iter()
                 .any(|volume| volume.chain.iter().any(|known| known.layer == *name))
-                || state.images.iter().any(|image| image.layer == *name)
+                || state.table::<Images>().names(name)
         }
         Some(Name::Memory(name)) => {
             state.taken.iter().any(|taken| {
@@ -104,6 +104,7 @@ pub(super) type Quickly = BuildHasherDefault<Quick>;
 
 struct Referenced<'a> {
     disks: HashSet<&'a str, Quickly>,
+    images: &'a Table<Images>,
     memory: HashSet<&'a str, Quickly>,
     states: HashSet<&'a str, Quickly>,
 }
@@ -111,7 +112,7 @@ struct Referenced<'a> {
 /// The parts of the state that say which layers are referenced.
 struct Referrers<'a> {
     volumes: &'a [proto::Volume],
-    images: &'a [proto::ImageLayer],
+    images: &'a Table<Images>,
     taken: &'a [proto::PointTaken],
     regions: &'a [proto::MachineRegion],
     points: &'a [super::model::Point],
@@ -119,10 +120,10 @@ struct Referrers<'a> {
 }
 
 impl<'a> Referrers<'a> {
-    fn of(state: &'a proto::State) -> Self {
+    fn of(state: &'a State) -> Self {
         Self {
             volumes: &state.volumes,
-            images: &state.images,
+            images: state.table::<Images>(),
             taken: &state.taken,
             regions: &state.regions,
             points: &state.points,
@@ -137,7 +138,6 @@ impl<'a> Referenced<'a> {
             .volumes
             .iter()
             .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
-            .chain(by.images.iter().map(|image| image.layer.as_str()))
             .collect();
         let memory = by
             .taken
@@ -160,6 +160,7 @@ impl<'a> Referenced<'a> {
             .collect();
         Self {
             disks,
+            images: by.images,
             memory,
             states,
         }
@@ -167,7 +168,7 @@ impl<'a> Referenced<'a> {
 
     fn holds(&self, layer: &proto::StoredLayerName) -> bool {
         match layer.name.as_ref() {
-            Some(Name::Disk(name)) => self.disks.contains(name.as_str()),
+            Some(Name::Disk(name)) => self.disks.contains(name.as_str()) || self.images.names(name),
             Some(Name::Memory(name)) => self.memory.contains(name.as_str()),
             Some(Name::State(point)) => self.states.contains(point.as_str()),
             None => true,
@@ -244,7 +245,7 @@ pub fn collect(state: &mut State) -> Collected {
         state.taken.len(),
         state.point_on.len(),
         state.image_names,
-        state.images.len(),
+        state.table::<Images>().len(),
         state.layers.len(),
     );
     {
@@ -331,7 +332,7 @@ fn collect_agreed(state: &mut State, sizes: (usize, usize, u64, usize, usize)) -
         state.taken.len(),
         state.point_on.len(),
         state.image_names,
-        state.images.len(),
+        state.table::<Images>().len(),
         state.layers.len(),
     );
     match changed || now != sizes {
