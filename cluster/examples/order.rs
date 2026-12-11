@@ -366,7 +366,7 @@ mod tests {
 
     #[test]
     fn the_order_run_runs_and_reorders_every_held_kind() {
-        let all = super::tallied(&[7], &[4], 120);
+        let all = super::tallied(&[5, 7], &[4], 140);
         let tried: usize = all.values().map(|(tried, ..)| tried).sum();
         assert!(tried > 1_000, "the order run tried {tried} reorders");
         for held in proto::HELD_FIELDS.iter().chain(super::HELD.iter()) {
