@@ -5,7 +5,7 @@ use prost::Message;
 use super::State;
 use super::derived::{Dice, fed_is_built_again};
 use crate::proto;
-use crate::state::{LayerKey, LayerRef, Layers, VolumeByHolder, VolumeByLayer, Volumes};
+use crate::state::{Derived, LayerKey, LayerRef, Layers, VolumeByHolder, VolumeByLayer, Volumes};
 
 const NAMES: [&str; 6] = ["d-f", "d-a", "d-e", "d-b", "d-d", "d-c"];
 const LAYERS: [&str; 5] = ["l-4", "l-0", "l-3", "l-1", "l-2"];
@@ -52,7 +52,7 @@ fn scanned(
 
 #[test]
 fn the_volumes_indexes_and_what_they_feed_are_what_their_rows_make_after_every_write() {
-    fed_is_built_again::<Volumes>(3_000, volume, |state, step| {
+    fed_is_built_again::<Volumes>(3_000, volume, |state| {
         let table = state.table::<Volumes>();
         assert_eq!(
             table.entries::<VolumeByLayer>(),
@@ -61,31 +61,20 @@ fn the_volumes_indexes_and_what_they_feed_are_what_their_rows_make_after_every_w
                 .iter()
                 .map(|layer| layer.layer.clone())
                 .collect()),
-            "step {step}: the volumes by layer"
+            "the volumes by layer"
         );
         assert_eq!(
             table.entries::<VolumeByHolder>(),
             scanned(state, |row| row.held.iter().cloned().collect()),
-            "step {step}: the volumes by holder"
+            "the volumes by holder"
         );
-        let mut counted: BTreeMap<LayerRef, u64> = BTreeMap::new();
+        let mut wanted = Derived::default();
         for row in table.in_order() {
             for layer in &row.chain {
-                *counted
-                    .entry(LayerRef::Disk(layer.layer.clone()))
-                    .or_default() += 1;
+                wanted.layers.add(LayerRef::Disk(layer.layer.clone()));
             }
         }
-        assert_eq!(
-            state
-                .derived()
-                .layers()
-                .values()
-                .map(|(layer, count)| (layer.clone(), count))
-                .collect::<BTreeMap<_, _>>(),
-            counted,
-            "step {step}: each chain's layers counted once for each time it names them"
-        );
+        wanted
     });
 }
 
@@ -127,32 +116,47 @@ fn a_chain_that_names_a_layer_twice_counts_it_twice_and_is_found_once_under_it()
     );
 }
 
-fn layer(dice: &mut Dice) -> proto::StoredLayer {
+fn layer(roll: &mut impl FnMut(u64) -> u64) -> proto::StoredLayer {
     use proto::stored_layer_name::Name;
     let named = |name: Name| Some(proto::StoredLayerName { name: Some(name) });
-    let picked = String::from(LAYERS[dice.roll(5) as usize]);
+    let picked = String::from(LAYERS[roll(5) as usize]);
     proto::StoredLayer {
-        layer: match dice.roll(5) {
+        layer: match roll(5) {
             0 => None,
             1 => Some(proto::StoredLayerName { name: None }),
             2 => named(Name::Disk(picked)),
             3 => named(Name::Memory(picked)),
             _ => named(Name::State(picked)),
         },
-        whole: dice.roll(2) == 0,
-        here: (0..dice.roll(3))
-            .map(|_| String::from(WORKERS[dice.roll(3) as usize]))
+        whole: roll(2) == 0,
+        here: (0..roll(3))
+            .map(|_| String::from(WORKERS[roll(3) as usize]))
             .collect(),
     }
 }
 
 #[test]
 fn the_stored_layers_feed_nothing_and_are_read_back_as_written_after_every_write() {
-    fed_is_built_again::<Layers>(3_000, layer, |state, step| {
-        assert!(state.derived().layers().is_empty(), "step {step}");
+    let mut state = State::default();
+    let mut dice: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut roll = |sides: u64| {
+        dice ^= dice << 13;
+        dice ^= dice >> 7;
+        dice ^= dice << 17;
+        dice % sides
+    };
+    for step in 0..3_000 {
+        let made = layer(&mut roll);
+        if roll(4) == 0 {
+            state.delete::<Layers>(&LayerKey::of(made.layer.as_ref()));
+        } else {
+            let Ok(_) = state.put::<Layers>(made);
+        }
+        assert_eq!(*state.derived(), Derived::default(), "step {step}");
         let taken_in = State::decode(&state.encode()).expect("read");
-        assert!(taken_in == *state, "step {step}: read back as written");
-    });
+        assert!(taken_in == state, "step {step}: read back as written");
+    }
+    assert!(!state.table::<Layers>().is_empty());
 }
 
 #[test]

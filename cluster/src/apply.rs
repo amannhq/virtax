@@ -1065,7 +1065,7 @@ fn settle_drains(state: &mut proto::State) {
     }
 }
 
-fn fresh_id(state: &proto::State, id: &str) -> Result<(), Refusal> {
+fn fresh_id(state: &State, id: &str) -> Result<(), Refusal> {
     given(id, "a new id")?;
     let taken = state.networks.iter().any(|thing| thing.id == id)
         || state
@@ -1089,7 +1089,7 @@ fn fresh_id(state: &proto::State, id: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn create_network(state: &mut proto::State, change: proto::CreateNetwork) -> Applied {
+fn create_network(state: &mut State, change: proto::CreateNetwork) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -3497,7 +3497,7 @@ fn names(sealed: &HashMap<String, Vec<u8>>) -> Vec<String> {
     names
 }
 
-fn create_store(state: &mut proto::State, change: proto::CreateStore) -> Applied {
+fn create_store(state: &mut State, change: proto::CreateStore) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -3622,7 +3622,7 @@ fn remove_store(state: &mut proto::State, change: proto::RemoveStore) -> Applied
     Ok(removed(change.store))
 }
 
-fn create_key(state: &mut proto::State, change: proto::CreateKey) -> Applied {
+fn create_key(state: &mut State, change: proto::CreateKey) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;

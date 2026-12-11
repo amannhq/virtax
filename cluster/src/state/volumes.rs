@@ -3,7 +3,7 @@
 
 use super::derived::{Derived, LayerRef};
 use super::kinds::Feeds;
-use super::table::{Kind, NoIndexes};
+use super::table::{Field, Kind, NoIndexes};
 use crate::proto;
 use proto::stored_layer_name::Name;
 
@@ -22,10 +22,13 @@ crate::index!(
 );
 crate::indexes!(pub VolumeIndexes for Volumes { VolumeByLayer, VolumeByHolder });
 
-impl Kind for Volumes {
+impl Field for Volumes {
     const FIELD: &'static str = "volumes";
     type Key = String;
     type Row = proto::Volume;
+}
+
+impl Kind for Volumes {
     type Indexes = VolumeIndexes;
 
     fn key(row: &proto::Volume) -> String {
@@ -83,10 +86,13 @@ impl LayerKey {
 /// (`apply::stored`), and taken out by the pool's collection.
 pub struct Layers;
 
-impl Kind for Layers {
+impl Field for Layers {
     const FIELD: &'static str = "layers";
     type Key = LayerKey;
     type Row = proto::StoredLayer;
+}
+
+impl Kind for Layers {
     type Indexes = NoIndexes;
 
     fn key(row: &proto::StoredLayer) -> LayerKey {
