@@ -237,6 +237,73 @@ async fn a_learner_whose_copy_was_lost_learns_everything_again() {
     .expect("the test finishes within two minutes");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "the build applies rules 1 to 4 until the frame of rules 5 raises APPLIES"]
+async fn from_rules_five_a_learner_is_sent_the_state_row_by_row_into_a_store_of_its_own() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let keep = tempfile::tempdir().expect("a directory");
+        let all = addresses(21);
+        let common = common(&all[18..19]);
+        let control = up(&common, 0, keep.path()).await;
+        let at = all[20];
+        let worker = learner(&common, at, keep.path()).await;
+        for change in a_row_of_each_kind() {
+            propose(&control.cluster, change).await;
+        }
+        propose(&control.cluster, account("le", 1)).await;
+        propose(
+            &control.cluster,
+            Change {
+                change: Some(change::Change::RaiseRules(
+                    virtax_cluster::proto::RaiseRules { to: 5 },
+                )),
+            },
+        )
+        .await;
+        control
+            .cluster
+            .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
+                name: virtax_cluster::NodeName::from("worker-0".to_owned()),
+                at: virtax_cluster::NodeAddress::from(at.to_string()),
+            }))
+            .await
+            .expect("the leader takes the learner");
+        let last = propose(&control.cluster, network("net-0")).await;
+        reached(&worker.cluster, last).await;
+        worker.stop.cancel();
+        drop(worker);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::remove_dir_all(keep.path().join("worker-0")).expect("the copy is wiped");
+        compact(&common, all[18]).await;
+
+        let again = learner(&common, at, keep.path()).await;
+        reached(&again.cluster, last).await;
+        let (_, leader) = control.cluster.repository().agreed();
+        let (_, learned) = again.cluster.repository().agreed();
+        assert_eq!(virtax_cluster::rules_of(&learned), 5);
+        assert!(
+            *learned == *leader,
+            "the learner holds the leader's state whole"
+        );
+        assert!(
+            keep.path().join("worker-0").join("state.rows").is_dir(),
+            "the rows received are the learner's store"
+        );
+        assert!(
+            !keep
+                .path()
+                .join("worker-0")
+                .join("state.receiving")
+                .exists(),
+            "nothing is left where they were received"
+        );
+        again.stop.cancel();
+        control.stop.cancel();
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}
+
 async fn compact(common: &Common, address: Ipv4Addr) {
     let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
     let channel = virtax_program::tcp_channel(&address.to_string(), ports::NODES)
