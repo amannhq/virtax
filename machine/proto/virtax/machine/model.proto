@@ -355,6 +355,10 @@ message NeverReady {
   string why = 2;
 }
 
+message NotMoving {
+  string machine = 1;
+}
+
 message NotReady {
   oneof what {
     string disk = 1;

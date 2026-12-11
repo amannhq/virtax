@@ -68,7 +68,7 @@ fn unpacked(name: &str, into: &Path) -> (PathBuf, Option<PathBuf>) {
 /// The rows of every kind the run of `seed` at `rules` leaves at this build.
 fn last_rows(seed: u64, rules: u32) -> std::collections::BTreeMap<&'static str, usize> {
     let mut state = adapter::hold_whole(&generator::start(rules, seed));
-    for change in generator::generated(seed, 1_500) {
+    for change in generator::generated(seed, 1_500, rules) {
         adapter::apply(&mut state, change);
     }
     takes_in::rows(&prost::Message::encode_to_vec(&adapter::whole(&state)))
@@ -221,7 +221,7 @@ async fn the_keeps_of_the_released_build_are_taken_in_over_every_entry_of_their_
             "{name}: {:#?}",
             report.lines
         );
-        let changes = generator::generated(seed, 1_500).len();
+        let changes = generator::generated(seed, 1_500, rules).len();
         assert_eq!(report.replayed as usize, changes - applied, "{name}");
         assert_eq!(
             (report.control, report.learner),
@@ -629,7 +629,7 @@ fn writer(
                     .expect("installed");
                 log.purge(id(1)).await.expect("purged");
                 let mut index = 1;
-                for batch in generator::generated(7, 1_500).chunks(20).cycle() {
+                for batch in generator::generated(7, 1_500, 4).chunks(20).cycle() {
                     if stop.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }

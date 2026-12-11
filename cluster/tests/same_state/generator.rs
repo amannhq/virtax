@@ -72,6 +72,12 @@ struct Log {
     made: [u64; 10],
     /// The time the next change is made at, in seconds.
     now: i64,
+    /// The rules the log is made for: what a build that applies them says
+    /// it applies.
+    rules: u32,
+    /// Whether a machine hibernated is now and then kept and captured as
+    /// well ([`generated_holding_every_kind`]).
+    every_kind: bool,
     /// Every disk asked to be made from an image, with the image.
     from_image: Vec<(String, u64)>,
     /// Every point a capture was asked for, with the worker it was taken on.
@@ -79,6 +85,12 @@ struct Log {
 }
 
 impl Log {
+    /// The newest rules a node of this log's build applies: the fourth, or
+    /// the rules the log is made for when they are newer.
+    fn newest(&self) -> u32 {
+        self.rules.max(4)
+    }
+
     fn push(&mut self, change: C) {
         self.changes.push(Change {
             change: Some(change),
@@ -616,6 +628,9 @@ impl Log {
                             machine: machine.clone(),
                         }));
                         self.transition(&machine, model::Phase::Hibernated, on);
+                        if self.every_kind && self.dice.roll(3) == 0 {
+                            self.kept_then_captured();
+                        }
                     }
                     _ => {
                         self.push(C::StopMachine(proto::StopMachine {
@@ -732,7 +747,10 @@ impl Log {
             name: String::from(name),
             at: format!("10.0.0.{}", 1 + at),
             kind: proto::NodeKind::Worker as i32,
-            applies: Some(proto::Applies { from: 1, to: 4 }),
+            applies: Some(proto::Applies {
+                from: 1,
+                to: self.newest(),
+            }),
         }));
         self.push(C::Health(proto::FoundHealth {
             node: String::from(name),
@@ -742,8 +760,24 @@ impl Log {
 }
 
 /// The log of `seed`: workers joined, a network, then `steps` things done.
-pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
+pub fn generated(seed: u64, steps: usize, rules: u32) -> Vec<Change> {
+    logged(seed, steps, rules, false)
+}
+
+/// [`generated`] with, before its coverage at the end, a control node's
+/// build with what it applies and a machine hibernated, its hibernation kept
+/// and the machine captured: a log whose last state also holds rows that the
+/// coverage takes out again where it writes them itself (what is carried, a
+/// control node's applies), for a test that needs rows of every kind in one
+/// state. The same_state logs never use it.
+#[allow(dead_code, reason = "only the snapshot test in agreeing.rs uses it")]
+pub fn generated_holding_every_kind(seed: u64, steps: usize) -> Vec<Change> {
+    logged(seed, steps, 4, true)
+}
+
+fn logged(seed: u64, steps: usize, rules: u32, every_kind: bool) -> Vec<Change> {
     let mut log = Log {
+        rules,
         changes: Vec::new(),
         sequence: 0,
         disks: 0,
@@ -755,13 +789,18 @@ pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
         now: 1_765_000_000,
         from_image: Vec::new(),
         captured: Vec::new(),
+        every_kind,
     };
     for (at, worker) in WORKERS.iter().enumerate() {
         log.join(worker);
+        let newest = log.newest();
         log.push(C::Built(proto::Built {
             node: String::from(*worker),
             build: String::from("build0"),
-            applies: Some(proto::Applies { from: 1, to: 4 }),
+            applies: Some(proto::Applies {
+                from: 1,
+                to: newest,
+            }),
         }));
         log.push(C::Capacity(proto::Capacity {
             node: String::from(*worker),
@@ -932,7 +971,7 @@ impl Log {
                     from: 1,
                     to: match self.dice.roll(4) {
                         0 => 3,
-                        _ => 4,
+                        _ => self.newest(),
                     },
                 }),
             })),
@@ -1155,6 +1194,60 @@ impl Log {
             }
             _ => self.running(),
         }
+    }
+
+    /// A new machine hibernated where it runs, its hibernation taken and
+    /// kept in the pool under its hidden point, then the machine captured
+    /// while hibernated: the point captured carries the hidden one.
+    fn kept_then_captured(&mut self) {
+        self.running();
+        let (machine, disk, on) = self.running.last().cloned().expect("the machine just made");
+        let (machine, on) = (machine.as_str(), on.as_str());
+        self.push(C::HibernateMachine(proto::HibernateMachine {
+            machine: String::from(machine),
+        }));
+        self.transition(machine, model::Phase::Hibernated, on);
+        let live = disk_layer(&format!("{disk}-live"));
+        let written: Vec<proto::Segment> = self
+            .granted
+            .iter()
+            .filter(|(by, layer, _)| by == on && *layer == live)
+            .flat_map(|(_, _, places)| places.iter().cloned())
+            .collect();
+        let named = proto::Places {
+            places: written.iter().map(Log::at).collect(),
+        };
+        self.stamped(on, Reported::Whole(live), Some(named));
+        let hidden = format!("{machine}.hibernate.{}", self.dice.roll(3));
+        let memory = format!("{machine}-mem{}", self.dice.roll(3));
+        self.report(Reported::Taken(proto::TakenHere {
+            point: hidden.clone(),
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![memory],
+                }],
+                disks: Vec::new(),
+            }),
+            machine: String::new(),
+        }));
+        let written = self.grant(state_layer(&hidden), on);
+        let named = proto::Places {
+            places: written.iter().map(Log::at).collect(),
+        };
+        self.stamped(on, Reported::Kept(hidden), Some(named));
+        let point = format!("{}-{}", machine.replacen('m', "p", 1), self.dice.roll(3));
+        self.push(C::CaptureMachine(proto::CaptureMachine {
+            machine: String::from(machine),
+            point: point.clone(),
+            disks: vec![proto::CapturedDisk {
+                name: String::from("boot"),
+                disk: format!("{point}-boot"),
+                live: format!("{point}-live"),
+            }],
+            ..Default::default()
+        }));
     }
 
     /// A point a capture was asked for, now and then one never asked for.
@@ -1730,7 +1823,10 @@ impl Log {
             name: String::from(node),
             at: String::from("10.0.0.6"),
             kind: proto::NodeKind::Worker as i32,
-            applies: Some(proto::Applies { from: 1, to: 4 }),
+            applies: Some(proto::Applies {
+                from: 1,
+                to: self.newest(),
+            }),
         }));
         self.push(C::Health(proto::FoundHealth {
             node: String::from(node),
@@ -1859,6 +1955,19 @@ impl Log {
         }
     }
 
+    /// An allocation of a port from a range of them.
+    fn ranged_allocation(&self) -> proto::Allocation {
+        proto::Allocation {
+            port: Some(model::PortOrRange {
+                port_or_range: Some(model::port_or_range::PortOrRange::Ports(model::PortRange {
+                    from: 3000,
+                    to: 3015,
+                })),
+            }),
+            ..self.allocation()
+        }
+    }
+
     fn issuer(&self) -> proto::IssuerChosen {
         proto::IssuerChosen {
             name: String::from("issuer"),
@@ -1881,7 +1990,10 @@ impl Log {
                     name: node.clone(),
                     at: format!("10.0.1.{}", 1 + self.dice.roll(9)),
                     kind: kind as i32,
-                    applies: Some(proto::Applies { from: 1, to: 4 }),
+                    applies: Some(proto::Applies {
+                        from: 1,
+                        to: self.newest(),
+                    }),
                 }));
                 self.push(C::Health(proto::FoundHealth {
                     node,
@@ -1946,7 +2058,7 @@ impl Log {
 }
 
 /// The state a run of `seed` begins from, at `rules`, whole as a keep
-/// writes it (the places beside the rest, at their field's number, since
+/// writes it (the places and ranges beside the rest, at their fields' numbers, since
 /// the agreed state's Rust type may have no field for them): an empty one for
 /// seeds 1 to 4 (and every seed below 10 but those), and for seeds 5 to 8 a
 /// state as builds before the cluster held each place once may have left:
@@ -1954,6 +2066,16 @@ impl Log {
 /// places held by a worker that is no member, and for seeds 7 and 8 a place
 /// off the grid of every worker's segments and one beyond a pebibyte.
 pub fn start(rules: u32, seed: u64) -> Vec<u8> {
+    if seed == 9 {
+        let state = proto::State {
+            rules,
+            image_names: 3,
+            ..Default::default()
+        };
+        let mut beside = Beside::default();
+        stuck_images(&mut beside, &["b", "a", "c"]);
+        return beside.written_after(prost::Message::encode_to_vec(&state));
+    }
     if !(5..=8).contains(&seed) && seed < 10 {
         return prost::Message::encode_to_vec(&proto::State {
             rules,
@@ -2007,13 +2129,30 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
     for segment in &segments {
         prost::encoding::message::encode(PLACES_FIELD, segment, &mut whole);
     }
-    for making in &beside.making {
-        prost::encoding::message::encode(MAKING_FIELD, making, &mut whole);
-    }
-    for image in &beside.images {
-        prost::encoding::message::encode(IMAGES_FIELD, image, &mut whole);
-    }
-    whole
+    beside.written_after(whole)
+}
+
+/// The agreed state's field number of its disks.
+const DISKS_FIELD: u32 = 4;
+
+/// The agreed state's field number of its volumes.
+const VOLUMES_FIELD: u32 = 15;
+
+/// One cpu and 1 GiB that may grow to two cpus and 2 GiB, read from its
+/// bytes: the most a size may grow to is a message whose two halves have
+/// kept their numbers since before they could be left out, so the same
+/// bytes read at every build the harness runs at, whatever its type is
+/// called there.
+fn growable_size() -> model::Size {
+    let mut most = Vec::new();
+    prost::encoding::uint32::encode(1, &2, &mut most);
+    prost::encoding::uint64::encode(2, &(2 << 30), &mut most);
+    let mut size = Vec::new();
+    prost::encoding::uint32::encode(1, &1, &mut size);
+    prost::encoding::uint64::encode(2, &(1 << 30), &mut size);
+    prost::encoding::bytes::encode(3, &most, &mut size);
+    <model::Size as prost::Message>::decode(size.as_slice())
+        .expect("a size reads from its own bytes")
 }
 
 /// The agreed state's field number of its places.
@@ -2027,17 +2166,51 @@ const IMAGES_FIELD: u32 = 22;
 /// type may have no field for.
 #[derive(Default)]
 struct Beside {
+    disks: Vec<model::Disk>,
+    volumes: Vec<proto::Volume>,
+    ranges: Vec<proto::Range>,
     making: Vec<proto::Making>,
     images: Vec<proto::ImageLayer>,
+    zones: Vec<proto::Zone>,
 }
 
-/// What a state kept by builds before the refusals that keep them out may
-/// hold beside its places: two images made and named by no volume, so that
-/// both get a fresh name in one pass; two zones, one inside the other; and
-/// every address of a range for ports held by two nodes.
-fn seeded_beside(state: &mut proto::State) -> Beside {
-    let mut beside = Beside::default();
-    for name in ["a", "b", "c"] {
+/// The agreed state's field number of its ranges.
+const RANGES_FIELD: u32 = 6;
+
+/// The agreed state's field number of its zones.
+const ZONES_FIELD: u32 = 10;
+
+impl Beside {
+    /// `whole` with these listed after it, at their fields' numbers.
+    fn written_after(&self, mut whole: Vec<u8>) -> Vec<u8> {
+        for disk in &self.disks {
+            prost::encoding::message::encode(DISKS_FIELD, disk, &mut whole);
+        }
+        for volume in &self.volumes {
+            prost::encoding::message::encode(VOLUMES_FIELD, volume, &mut whole);
+        }
+        for range in &self.ranges {
+            prost::encoding::message::encode(RANGES_FIELD, range, &mut whole);
+        }
+        for zone in &self.zones {
+            prost::encoding::message::encode(ZONES_FIELD, zone, &mut whole);
+        }
+        for making in &self.making {
+            prost::encoding::message::encode(MAKING_FIELD, making, &mut whole);
+        }
+        for image in &self.images {
+            prost::encoding::message::encode(IMAGES_FIELD, image, &mut whole);
+        }
+        whole
+    }
+}
+
+/// Images made by no disk yet, each named by the frozen layer of a disk
+/// still being made from it, under the names builds before gave them: the
+/// first settle gives each a fresh name in one pass, in the order listed,
+/// and moves their volumes to it.
+fn stuck_images(beside: &mut Beside, names: &[&str]) {
+    for name in names {
         let digest = format!("sha256:{}", name.repeat(64));
         let layer = format!("image{name}-1");
         let disk = format!("dimage-{name}");
@@ -2050,12 +2223,12 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
             says: None,
             maker: disk.clone(),
         });
-        state.disks.push(model::Disk {
+        beside.disks.push(model::Disk {
             id: disk.clone(),
             size: 1 << 30,
             ..Default::default()
         });
-        state.volumes.push(proto::Volume {
+        beside.volumes.push(proto::Volume {
             name: disk.clone(),
             size: 1 << 30,
             chain: vec![
@@ -2079,19 +2252,30 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
             digest,
         });
     }
+}
+
+/// What a state kept by builds before the refusals that keep them out may
+/// hold beside its places: two images made and named by no volume, so that
+/// both get a fresh name in one pass; two zones, one inside the other; and
+/// every address of a range for ports held by two nodes. The images'
+/// volumes, makings and layers are given back, to be written at their
+/// fields.
+fn seeded_beside(state: &mut proto::State) -> Beside {
+    let mut beside = Beside::default();
+    stuck_images(&mut beside, &["a", "b", "c"]);
     state.image_names = 3;
     for (id, domain) in [
         ("zone-outer", "zone2.example"),
         ("zone-inner", "h3.zone2.example"),
     ] {
-        state.zones.push(proto::Zone {
+        beside.zones.push(proto::Zone {
             id: String::from(id),
             domain: String::from(domain),
             ..Default::default()
         });
     }
     for (name, by) in [("ports", "i1"), ("ports-b", "w1")] {
-        state.ranges.push(proto::Range {
+        beside.ranges.push(proto::Range {
             name: String::from(name),
             r#use: proto::RangeUse::Ports as i32,
             blocks: vec![String::from("203.0.113.0/28")],
@@ -2128,20 +2312,8 @@ pub const NEVER_REFUSED: &[(&str, &str)] = &[
         "a leader's election is noted whatever the state",
     ),
     (
-        "Reported::RoomWanted",
-        "a worker asking for room is answered from the free places, or with none",
-    ),
-    (
-        "Reported::Local",
-        "a worker's own list of what it keeps is taken as it is",
-    ),
-    (
         "Reported::GivenBack",
         "places given back that are not the worker's are passed over",
-    ),
-    (
-        "Reported::Dropped",
-        "volumes a worker let go that it never had are passed over",
     ),
     (
         "SignOut",
@@ -2162,6 +2334,27 @@ pub const NEVER_REFUSED: &[(&str, &str)] = &[
     (
         "Reported::Unreadable",
         "a layer that is no image's is passed over, and an image's is made anew",
+    ),
+];
+
+/// The choices inside a change that no change the generator makes takes in
+/// one that goes through, each as `message.oneof=field`, with why.
+#[allow(
+    dead_code,
+    reason = "read by same_state alone of the generator's users"
+)]
+pub const NESTED_NOT_MADE: &[(&str, &str)] = &[
+    (
+        "virtax.cluster.Segment.use=free",
+        "a change names a place by its pool and offset; what the place is used for is the state's, and no change's is read",
+    ),
+    (
+        "virtax.cluster.Segment.use=held",
+        "a change names a place by its pool and offset; what the place is used for is the state's, and no change's is read",
+    ),
+    (
+        "virtax.cluster.Segment.use=sealed",
+        "a change names a place by its pool and offset; what the place is used for is the state's, and no change's is read",
     ),
 ];
 
@@ -2187,7 +2380,7 @@ impl Log {
             self.covered_disks(round);
             let (machine, on) = self.covered_machine(round);
             self.covered_machine_changes(round, &machine, &on);
-            self.covered_secrets(round);
+            self.covered_secrets(round, &machine);
             self.covered_ports(round, &machine);
             self.covered_gateways(round, &machine);
             self.covered_zones_and_hosts(round, &machine, &on);
@@ -2195,7 +2388,270 @@ impl Log {
             self.covered_certificates(round);
             self.covered_pairing(round);
             self.covered_many(round);
+            self.covered_images(round);
+            self.covered_stamps(round, &machine, &on);
+            if round + 1 == ROUNDS {
+                self.covered_volumes_out_of_key_order();
+                self.covered_waiting_start(&machine, &on);
+                self.covered_failed_disk_under_ready_point();
+            }
         }
+    }
+
+    /// A start that waits for its disk, which the worker the machine ran on
+    /// still holds, naming another worker: the log ends with it asked on.
+    fn covered_waiting_start(&mut self, machine: &str, on: &str) {
+        let other = WORKERS
+            .iter()
+            .find(|worker| **worker != on)
+            .copied()
+            .unwrap_or(WORKERS[0]);
+        self.push(C::StopMachine(proto::StopMachine {
+            machine: String::from(machine),
+            force: true,
+            grace: 0,
+        }));
+        self.transition(machine, model::Phase::Stopped, on);
+        self.push(C::StartMachine(proto::StartMachine {
+            machine: String::from(machine),
+            on: String::from(other),
+        }));
+    }
+
+    /// A point captured with its disk, the disk told failed before the
+    /// point is whole and kept: the point made ready makes its disk ready
+    /// too, failed as it is (apply.rs `settle_points`).
+    fn covered_failed_disk_under_ready_point(&mut self) {
+        let on = WORKERS[0];
+        let disk = format!("d{}", self.disks);
+        let i = self.whole_disk(&disk, on);
+        let machine = self.running_from(&disk, on);
+        let live = disk_layer(&format!("{disk}-live"));
+        let written = self.own_places(i, 9, 1);
+        self.grant_these(live.clone(), on, written.clone());
+        let point = String::from("fpoint");
+        self.push(C::CaptureMachine(proto::CaptureMachine {
+            machine,
+            point: point.clone(),
+            disks: vec![proto::CapturedDisk {
+                name: String::from("boot"),
+                disk: format!("{point}-boot"),
+                live: format!("{point}-live"),
+            }],
+            ..Default::default()
+        }));
+        let memory = format!("{point}-mem");
+        let in_memory = self.own_places(i, 10, 1);
+        self.grant_these(memory_layer(&memory), on, in_memory.clone());
+        self.report(Reported::Taken(proto::TakenHere {
+            point: point.clone(),
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![memory.clone()],
+                }],
+                disks: Vec::new(),
+            }),
+            machine: String::new(),
+        }));
+        self.report(Reported::Failed(proto::reported::Failed {
+            failed: format!("{point}-boot"),
+            why: String::from("could not be made"),
+        }));
+        for (layer, places) in [(memory_layer(&memory), in_memory), (live, written)] {
+            self.stamped(
+                on,
+                Reported::Whole(layer),
+                Some(proto::Places {
+                    places: places.iter().map(Log::at).collect(),
+                }),
+            );
+        }
+        let kept = state_layer(&point);
+        let places = self.own_places(i, 11, 1);
+        self.grant_these(kept, on, places.clone());
+        self.stamped(
+            on,
+            Reported::Kept(point),
+            Some(proto::Places {
+                places: places.iter().map(Log::at).collect(),
+            }),
+        );
+    }
+
+    /// `on` alive, a member that takes machines, with room for any.
+    fn room_on(&mut self, on: &str) {
+        let node = || String::from(on);
+        self.push(C::Health(proto::FoundHealth {
+            node: node(),
+            found: proto::Found::Alive as i32,
+        }));
+        self.push(C::Undrain(proto::UndrainNode { node: node() }));
+        self.push(C::Include(proto::IncludeNode { node: node() }));
+        self.push(C::NodeHeld(proto::NodeHeld {
+            node: node(),
+            held: None,
+        }));
+        self.push(C::Capacity(proto::Capacity {
+            node: node(),
+            cpus: 1_024,
+            memory_total: 1 << 50,
+            memory_in_use: Some(0),
+            ..Default::default()
+        }));
+    }
+
+    /// A disk `disk` made whole on `on` and ready, its base at places of
+    /// its own: the number its places are drawn by.
+    fn whole_disk(&mut self, disk: &str, on: &str) -> u64 {
+        let i = self.disks;
+        self.disks += 1;
+        self.push(C::CreateDisk(proto::CreateDisk {
+            id: String::from(disk),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: format!("{disk}-live"),
+            base: format!("{disk}-base"),
+        }));
+        self.whole_layer(&format!("{disk}-base"), on, self.own_places(i, 8, 1));
+        self.report(Reported::Ready(proto::ReadyDisk {
+            disk: String::from(disk),
+            size: 0,
+            says: None,
+        }));
+        i
+    }
+
+    /// `layer` granted to `on` at `places` and told whole by it.
+    fn whole_layer(&mut self, layer: &str, on: &str, places: Vec<proto::Segment>) {
+        self.grant_these(disk_layer(layer), on, places.clone());
+        self.stamped(
+            on,
+            Reported::Whole(disk_layer(layer)),
+            Some(proto::Places {
+                places: places.iter().map(Log::at).collect(),
+            }),
+        );
+    }
+
+    /// A machine created from `disk` and running on `on`: its name.
+    fn running_from(&mut self, disk: &str, on: &str) -> String {
+        let m = self.machines;
+        self.machines += 1;
+        let machine = format!("m{m}");
+        self.push(C::CreateMachine(proto::CreateMachine {
+            id: machine.clone(),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                    disk: String::from(disk),
+                    size: Some(growable_size()),
+                    inside: Some(model::Inside {
+                        run: Some(model::Run {
+                            command: vec![String::from("/bin/sh")],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                }))),
+            }),
+            described: None,
+            devices: vec![proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                    name: String::from("eth0"),
+                    network: String::from("n1"),
+                    address: format!("10.5.0.{}", 2 + m % 200),
+                    ..Default::default()
+                })),
+            }],
+            on: String::from(on),
+        }));
+        self.transition(&machine, model::Phase::Running, on);
+        machine
+    }
+
+    fn stopped(&mut self, machine: &str, on: &str) {
+        self.push(C::StopMachine(proto::StopMachine {
+            machine: String::from(machine),
+            force: true,
+            grace: 0,
+        }));
+        self.transition(machine, model::Phase::Stopped, on);
+    }
+
+    /// Two states where the first of two volumes in the state's order
+    /// decides, each with the volumes made out of their key order:
+    /// - a stopped machine whose two disks two workers still hold (one let
+    ///   go by the machine it ran on, one unplugged from a machine running
+    ///   elsewhere and plugged into it) is started: the first volume held
+    ///   says where it goes (place.rs `where_held`);
+    /// - a disk running on one worker and its copy, run and stopped on
+    ///   another, stand on one layer, and that layer is told empty: the
+    ///   first volume says which refusal it gets (apply.rs `empty`).
+    fn covered_volumes_out_of_key_order(&mut self) {
+        let (one, other) = (WORKERS[0], WORKERS[1]);
+        self.room_on(one);
+        self.room_on(other);
+        self.whole_disk("vol-z", other);
+        let elsewhere_disk = format!("d{}", self.disks);
+        self.whole_disk(&elsewhere_disk, other);
+        let elsewhere = self.running_from(&elsewhere_disk, other);
+        self.push(C::PlugDevice(proto::PlugDevice {
+            machine: elsewhere.clone(),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("data"),
+                    disk: String::from("vol-z"),
+                    mount_at: None,
+                })),
+            }),
+        }));
+        self.push(C::UnplugDevice(proto::UnplugDevice {
+            machine: elsewhere,
+            name: String::from("data"),
+        }));
+        self.whole_disk("vol-a", one);
+        let machine = self.running_from("vol-a", one);
+        self.stopped(&machine, one);
+        self.push(C::PlugDevice(proto::PlugDevice {
+            machine: machine.clone(),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("data"),
+                    disk: String::from("vol-z"),
+                    mount_at: None,
+                })),
+            }),
+        }));
+        self.push(C::StartMachine(proto::StartMachine {
+            machine,
+            on: String::new(),
+        }));
+
+        let source = self.whole_disk("vol-ez", one);
+        self.running_from("vol-ez", one);
+        let live = self.own_places(source, 9, 1);
+        self.grant_these(disk_layer("vol-ez-live"), one, live.clone());
+        self.push(C::CopyDisk(proto::CopyDisk {
+            id: String::from("vol-ea"),
+            made: None,
+            disk: String::from("vol-ez"),
+            described: None,
+            live: String::from("vol-ea-live"),
+            source_live: String::from("vol-ez-live2"),
+        }));
+        self.stamped(
+            one,
+            Reported::Whole(disk_layer("vol-ez-live")),
+            Some(proto::Places {
+                places: live.iter().map(Log::at).collect(),
+            }),
+        );
+        let copy = self.running_from("vol-ea", other);
+        self.stopped(&copy, other);
+        self.report(Reported::Empty(String::from("vol-ez-live")));
     }
 
     fn covered_nodes(&mut self, round: u64) {
@@ -2219,8 +2675,19 @@ impl Log {
             name: node("i9"),
             at: String::from("10.0.9.19"),
             kind: proto::NodeKind::Ingress as i32,
-            applies: Some(proto::Applies { from: 1, to: 4 }),
+            applies: Some(proto::Applies {
+                from: 1,
+                to: self.newest(),
+            }),
         }));
+        if self.rules > 4 {
+            self.push(C::Join(proto::JoinNode {
+                name: node("w7"),
+                at: String::from("10.0.9.7"),
+                kind: proto::NodeKind::Worker as i32,
+                applies: Some(proto::Applies { from: 1, to: 4 }),
+            }));
+        }
         for name in ["nobody", "i9"] {
             self.push(C::Exclude(proto::ExcludeNode { node: node(name) }));
             self.push(C::Include(proto::IncludeNode { node: node(name) }));
@@ -2275,30 +2742,64 @@ impl Log {
             name: node("w8"),
             at: String::from("10.0.9.8"),
             kind: proto::NodeKind::Worker as i32,
-            applies: Some(proto::Applies { from: 1, to: 4 }),
+            applies: Some(proto::Applies {
+                from: 1,
+                to: self.newest(),
+            }),
         }));
         self.push(C::Capacity(proto::Capacity {
             node: node("w8"),
             cpus: 4,
             memory_total: 8 << 30,
+            overcommit: Some(proto::Overcommit {
+                most: Some(match round % 2 {
+                    0 => proto::overcommit::Most::Disabled(true),
+                    _ => proto::overcommit::Most::Times(1.5),
+                }),
+            }),
             segment: 64 << 20,
-            pool: vec![proto::PoolStretch {
-                pool: String::from(POOLS[0]),
-                from: 7 << 40,
-                to: (7 << 40) + (1 << 30),
-            }],
+            pool: POOLS
+                .iter()
+                .map(|pool| proto::PoolStretch {
+                    pool: String::from(*pool),
+                    from: 0,
+                    to: 1 << 44,
+                })
+                .collect(),
             volumes: vec![proto::PoolSeen {
                 pool: String::from(POOLS[0]),
                 size: (4 << 40) + ((1 + round) << 30),
             }],
             ..Default::default()
         }));
+        let wanting = String::from(self.worker());
+        for wants in [wanting.clone(), String::new(), node("nobody"), node("i9")] {
+            self.report(Reported::RoomWanted(proto::reported::RoomWanted {
+                node: wants,
+            }));
+        }
+        self.report(Reported::Dropped(proto::reported::Dropped {
+            node: String::new(),
+            volumes: vec![format!("cdisk{round}")],
+        }));
+        self.report(Reported::Local(proto::reported::Local {
+            layers: Vec::new(),
+            incarnation: 1,
+            sequence: self.sequence,
+        }));
+        self.push(C::Health(proto::FoundHealth {
+            node: node("w8"),
+            found: proto::Found::Dead as i32,
+        }));
         self.push(C::Drain(proto::DrainNode { node: node("w8") }));
         self.push(C::Leave(proto::LeaveNode { node: node("w8") }));
         for (build, applies) in [
             (
                 format!("ctl-build{round}"),
-                Some(proto::Applies { from: 1, to: 4 }),
+                Some(proto::Applies {
+                    from: 1,
+                    to: self.newest(),
+                }),
             ),
             (
                 format!("ctl-build{round}"),
@@ -2310,6 +2811,16 @@ impl Log {
                 node: format!("ctl-{}", round % 2),
                 build,
                 applies,
+            }));
+        }
+        if round + 1 == ROUNDS {
+            self.push(C::Built(proto::Built {
+                node: String::from("ctl-0"),
+                build: String::from("ctl-last"),
+                applies: Some(proto::Applies {
+                    from: 1,
+                    to: self.newest(),
+                }),
             }));
         }
         self.push(C::Leave(proto::LeaveNode { node: node("i9") }));
@@ -2441,23 +2952,7 @@ impl Log {
         let disk = format!("d{i}");
         let machine = format!("m{m}");
         let on = String::from(self.worker());
-        self.push(C::Health(proto::FoundHealth {
-            node: on.clone(),
-            found: proto::Found::Alive as i32,
-        }));
-        self.push(C::Undrain(proto::UndrainNode { node: on.clone() }));
-        self.push(C::Include(proto::IncludeNode { node: on.clone() }));
-        self.push(C::NodeHeld(proto::NodeHeld {
-            node: on.clone(),
-            held: None,
-        }));
-        self.push(C::Capacity(proto::Capacity {
-            node: on.clone(),
-            cpus: 1_024,
-            memory_total: 1 << 50,
-            memory_in_use: Some(0),
-            ..Default::default()
-        }));
+        self.room_on(&on);
         self.push(C::CreateDisk(proto::CreateDisk {
             id: disk.clone(),
             made: None,
@@ -2486,14 +2981,7 @@ impl Log {
             start: Some(model::Start {
                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
                     disk: disk.clone(),
-                    size: Some(model::Size {
-                        cpus: 1,
-                        memory: 1 << 30,
-                        most: Some(model::MostGiven {
-                            cpus: Some(2),
-                            memory: Some(2 << 30),
-                        }),
-                    }),
+                    size: Some(growable_size()),
                     inside: Some(model::Inside {
                         run: Some(model::Run {
                             command: vec![String::from("/bin/sh")],
@@ -2642,7 +3130,39 @@ impl Log {
             ..Default::default()
         }));
         self.captured.push((point.clone(), String::from(on)));
-        self.push(C::RemovePoint(proto::RemovePoint { point }));
+        let from_point = self.machines;
+        self.machines += 1;
+        self.push(C::CopyDisk(proto::CopyDisk {
+            id: format!("{point}-copy"),
+            made: None,
+            disk: format!("{point}-boot"),
+            described: None,
+            live: format!("{point}-copylive"),
+            source_live: format!("{point}-live"),
+        }));
+        self.push(C::CreateMachine(proto::CreateMachine {
+            id: format!("m{from_point}"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Point(model::FromPoint {
+                    point: point.clone(),
+                    disk: format!("{point}-copy"),
+                })),
+            }),
+            described: None,
+            devices: vec![proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                    name: String::from("eth0"),
+                    network: String::from("n1"),
+                    address: format!("10.4.{round}.{}", 2 + from_point % 200),
+                    ..Default::default()
+                })),
+            }],
+            on: String::from(on),
+        }));
+        if round + 1 < ROUNDS {
+            self.push(C::RemovePoint(proto::RemovePoint { point }));
+        }
         self.push(C::WakeMachine(proto::WakeMachine {
             machine: m(),
             on: String::new(),
@@ -2673,27 +3193,83 @@ impl Log {
         }
     }
 
-    fn covered_secrets(&mut self, round: u64) {
+    fn covered_secrets(&mut self, round: u64, machine: &str) {
         let id = self.another(STORES);
         let store = format!("s{id}");
+        let sealed = |names: &[&str], value: u8| -> std::collections::HashMap<String, Vec<u8>> {
+            names
+                .iter()
+                .map(|name| (String::from(*name), vec![value; 12]))
+                .collect()
+        };
         self.push(C::CreateStore(proto::CreateStore {
             id: store.clone(),
             made: self.time(),
-            sealed: [(String::from("CERT"), vec![1; 12])].into_iter().collect(),
+            sealed: sealed(&["CERT", "OLD"], 1),
             described: None,
         }));
         for target in [store.clone(), String::from("nostore")] {
             self.push(C::SetAllSecrets(proto::SetAllSecrets {
                 store: target,
-                sealed: [
-                    (String::from("CERT"), vec![2 + round as u8; 12]),
-                    (String::from("KEY"), vec![3; 12]),
-                ]
-                .into_iter()
-                .collect(),
+                sealed: sealed(&["CERT", "KEY"], 2 + round as u8),
                 made: self.time(),
             }));
         }
+        let secret = |name: &str| model::SecretRef {
+            store: store.clone(),
+            name: String::from(name),
+        };
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            String::from("TOKEN"),
+            model::EnvValue {
+                env_value: Some(model::env_value::EnvValue::Secret(secret("KEY"))),
+            },
+        );
+        self.push(C::SetEnvironment(proto::SetEnvironment {
+            machine: String::from(machine),
+            environment: Some(model::Environment {
+                env,
+                ..Default::default()
+            }),
+        }));
+        self.push(C::SetAllSecrets(proto::SetAllSecrets {
+            store: store.clone(),
+            sealed: sealed(&["CERT"], 9),
+            made: self.time(),
+        }));
+        self.push(C::RemoveSecret(proto::RemoveSecret {
+            secret: Some(secret("KEY")),
+        }));
+        self.push(C::RemoveStore(proto::RemoveStore {
+            store: store.clone(),
+        }));
+        self.push(C::SetEgress(proto::SetEgress {
+            machine: String::from(machine),
+            net: String::from("eth0"),
+            egress: Some(model::Egress {
+                egress: Some(model::egress::Egress::Rules(model::Rules {
+                    rules: vec![model::Rule {
+                        action: model::rule::Action::Allow as i32,
+                        to: format!("10.{}.0.0/16", 9 + round),
+                        protocol: Some(model::rule::Protocol::Tcp as i32),
+                        ports: vec![
+                            model::PortOrRange {
+                                port_or_range: Some(model::port_or_range::PortOrRange::Port(443)),
+                            },
+                            model::PortOrRange {
+                                port_or_range: Some(model::port_or_range::PortOrRange::Ports(
+                                    model::PortRange {
+                                        from: 8000,
+                                        to: 8099,
+                                    },
+                                )),
+                            },
+                        ],
+                    }],
+                })),
+            }),
+        }));
     }
 
     fn covered_ports(&mut self, round: u64, machine: &str) {
@@ -2703,13 +3279,17 @@ impl Log {
             port: 8080 + round as u32,
         };
         let mut ports = Vec::new();
-        for _ in 0..2 {
+        for ranged in [false, true] {
             let id = self.another(PORTS);
             let port = format!("port{id}");
+            let ask = match ranged {
+                true => self.ranged_allocation(),
+                false => self.allocation(),
+            };
             self.push(C::AllocatePort(proto::AllocatePort {
                 id: port.clone(),
                 made: self.time(),
-                ask: Some(self.allocation()),
+                ask: Some(ask),
                 to: Some(target("eth0")),
                 from: None,
                 described: None,
@@ -2725,7 +3305,10 @@ impl Log {
             }));
             self.push(C::PointPort(proto::PointPort {
                 port: which.clone(),
-                to: Some(target("eth0")),
+                to: Some(proto::Target {
+                    port: 9000 + round as u32,
+                    ..target("eth0")
+                }),
             }));
             self.push(C::AllowPort(proto::AllowPort {
                 port: which,
@@ -2767,7 +3350,7 @@ impl Log {
         self.push(C::CreateGateway(proto::CreateGateway {
             id: format!("gw{second}"),
             made: self.time(),
-            ask: Some(self.allocation()),
+            ask: Some(self.ranged_allocation()),
             to: Some(String::from(machine)),
             from: None,
             keys: Vec::new(),
@@ -2796,10 +3379,12 @@ impl Log {
                 gateway: which.clone(),
                 described,
             }));
-            self.push(C::PointGateway(proto::PointGateway {
-                gateway: which.clone(),
-                to: Some(String::from(machine)),
-            }));
+            for to in [None, Some(String::from(machine))] {
+                self.push(C::PointGateway(proto::PointGateway {
+                    gateway: which.clone(),
+                    to,
+                }));
+            }
             self.push(C::AllowGateway(proto::AllowGateway {
                 gateway: which.clone(),
                 from: Some(model::AddressBlocks {
@@ -3001,6 +3586,54 @@ impl Log {
                 described,
             }));
         }
+        let store = format!("s{}", self.made[STORES].saturating_sub(1));
+        let secret = || model::SecretRef {
+            store: store.clone(),
+            name: String::from("CERT"),
+        };
+        self.push(C::UpdateCredential(proto::UpdateCredential {
+            credential: credential.clone(),
+            username: None,
+            password: Some(proto::update_credential::Password::Secret(secret())),
+            described: None,
+        }));
+        let passwords = [
+            proto::image_credentials::Password::Sealed(vec![4; 12]),
+            proto::image_credentials::Password::Secret(secret()),
+        ];
+        for password in passwords {
+            let at = self.disks;
+            self.disks += 1;
+            self.push(C::DiskFromImage(proto::DiskFromImage {
+                id: format!("d{at}"),
+                made: self.time(),
+                image: format!("registry0.example/private{round}:1"),
+                credentials: Some(proto::ImageCredentials {
+                    username: format!("user{id}"),
+                    password: Some(password),
+                }),
+                described: None,
+                live: format!("d{at}-live"),
+                credential: String::new(),
+            }));
+        }
+        let at = self.disks;
+        self.disks += 1;
+        self.push(C::DiskFromImage(proto::DiskFromImage {
+            id: format!("d{at}"),
+            made: self.time(),
+            image: format!("registry0.example/private{round}:1"),
+            credentials: None,
+            described: None,
+            live: format!("d{at}-live"),
+            credential: credential.clone(),
+        }));
+        self.push(C::RemoveCredential(proto::RemoveCredential {
+            credential: credential.clone(),
+        }));
+        self.push(C::RemoveDisk(proto::RemoveDisk {
+            disk: format!("d{at}"),
+        }));
         self.push(C::RemoveCredential(proto::RemoveCredential { credential }));
     }
 
@@ -3037,8 +3670,15 @@ impl Log {
             issuer: Some(self.issuer()),
             described: None,
         }));
+        let host = self.made[HOSTS].saturating_sub(2);
         for (key, hostnames) in [
-            ("KEY", vec![format!("given{round}.zone{zone}.example")]),
+            (
+                "KEY",
+                vec![
+                    format!("given{round}.zone{zone}.example"),
+                    format!("h{host}.zone{zone}.example"),
+                ],
+            ),
             ("NOKEY", vec![format!("given{round}.zone{zone}.example")]),
             ("KEY", Vec::new()),
         ] {
@@ -3050,8 +3690,16 @@ impl Log {
                 hostnames,
                 expires: self.later(90 * 86_400),
                 described: None,
+                certificate_read: Vec::new(),
+                key_read: Vec::new(),
             }));
         }
+        self.push(C::CertifyHost(proto::CertifyHost {
+            host: format!("host{host}"),
+            certificate: Some(proto::HostCertificate {
+                choice: Some(proto::host_certificate::Choice::Certificate(given.clone())),
+            }),
+        }));
         for which in [issued.clone(), given.clone(), String::from("nocert")] {
             let described = self.described();
             self.push(C::UpdateCertificate(proto::UpdateCertificate {
@@ -3166,6 +3814,131 @@ impl Log {
             }],
             made: self.time(),
         }));
+    }
+
+    /// Disks of images whose order reaches what is agreed: two images made,
+    /// the first one's disk removed while the second's stays, so that the
+    /// first settles before one that does not; and three disks of one image
+    /// whose ids are not in the order they were made, the maker removed while
+    /// it makes, so that the next maker is the first made of the others.
+    fn covered_images(&mut self, round: u64) {
+        let made_from = |log: &mut Log, disk: &str, image: &str| {
+            log.push(C::DiskFromImage(proto::DiskFromImage {
+                id: String::from(disk),
+                made: log.time(),
+                image: String::from(image),
+                credentials: None,
+                described: None,
+                live: format!("{disk}-live"),
+                credential: String::new(),
+            }));
+        };
+        let digest = |hex: &str| format!("sha256:{}", hex.repeat(64 / hex.len()));
+        let pair = [
+            (
+                format!("dimg{round}a"),
+                format!("registry.example/settles{round}:1"),
+                digest(&format!("e{round}")),
+            ),
+            (
+                format!("dimg{round}b"),
+                format!("registry.example/stays{round}:1"),
+                digest(&format!("f{round}")),
+            ),
+        ];
+        for (disk, image, digest) in &pair {
+            made_from(self, disk, image);
+            self.report(Reported::Resolved(proto::reported::Resolved {
+                disk: disk.clone(),
+                digest: digest.clone(),
+            }));
+            self.report(Reported::Ready(proto::ReadyDisk {
+                disk: disk.clone(),
+                size: 1 << 30,
+                says: Some(model::ImageSays {
+                    image: image.clone(),
+                    command: vec![String::from("/bin/sh")],
+                    ..Default::default()
+                }),
+            }));
+        }
+        self.push(C::RemoveDisk(proto::RemoveDisk {
+            disk: pair[0].0.clone(),
+        }));
+        let image = format!("registry.example/makers{round}:1");
+        let shared = digest(&format!("{:x}", 7 + round));
+        let makers = [
+            format!("dmk{round}x5"),
+            format!("dmk{round}x9"),
+            format!("dmk{round}x10"),
+        ];
+        for disk in &makers {
+            made_from(self, disk, &image);
+            self.report(Reported::Resolved(proto::reported::Resolved {
+                disk: disk.clone(),
+                digest: shared.clone(),
+            }));
+        }
+        self.push(C::RemoveDisk(proto::RemoveDisk {
+            disk: makers[0].clone(),
+        }));
+        self.report(Reported::Ready(proto::ReadyDisk {
+            disk: makers[1].clone(),
+            size: 1 << 30,
+            says: Some(model::ImageSays {
+                image,
+                command: vec![String::from("/bin/sh")],
+                ..Default::default()
+            }),
+        }));
+    }
+
+    /// Stamped reports a worker sends that are refused for not being its
+    /// own: a machine's that is neither on it nor moving to it, and a freeze
+    /// of a volume it neither holds nor opens; each followed by a report of
+    /// the same worker at the sequence refused, which the stamp the refusal
+    /// still advanced makes a repeat.
+    fn covered_stamps(&mut self, round: u64, machine: &str, on: &str) {
+        let other = WORKERS
+            .iter()
+            .find(|worker| **worker != on)
+            .copied()
+            .unwrap_or(WORKERS[0]);
+        let refused = [
+            Reported::Transition(proto::Transition {
+                machine: String::from(machine),
+                to: model::Phase::Running as i32,
+                on: String::from(other),
+            }),
+            Reported::Waiting(proto::reported::Waiting {
+                machine: String::from(machine),
+                why: Some(format!("not its own, {round}")),
+            }),
+            Reported::Frozen(proto::reported::Frozen {
+                frozen: self
+                    .running
+                    .iter()
+                    .rev()
+                    .find(|(name, _, _)| name == machine)
+                    .map(|(_, disk, _)| disk.clone())
+                    .unwrap_or_default(),
+                live: format!("stamped{round}-live"),
+            }),
+        ];
+        for report in refused {
+            self.stamped(other, report, None);
+            let sequence = self.sequence;
+            self.push(C::Reported(proto::Reported {
+                reported: Some(Reported::Here(proto::reported::Here {
+                    here: format!("{machine}-stamp{round}"),
+                    on: String::from(other),
+                })),
+                by: String::from(other),
+                incarnation: 1,
+                sequence,
+                made_of: None,
+            }));
+        }
     }
 
     fn covered_many(&mut self, round: u64) {

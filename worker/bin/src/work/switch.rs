@@ -12,7 +12,7 @@ use virtax_vmm as vmm;
 
 use super::{
     Cluster, EXPECTING, Hand, Leaving, MOVING_ON, Phase, Processes, SENT_AGAIN_AT_MOST,
-    TELLING_RUN, disks, fresh, lock, memory_name, redirect, refused, straight,
+    TELLING_RUN, disks, durable, fresh, lock, memory_name, redirect, refused, straight,
 };
 use crate::cluster::Placement;
 use crate::link::Order;
@@ -164,10 +164,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         };
         let still = Instant::now();
+        let mut window = Some(self.window_opens());
         self.progress(id, to, crate::progress::Step::SwitchingOver);
         tracing::info!(%id, %to, "moving the machine: it is held still for the switch, with no point");
         match self
-            .switch_over(id, wanted, to, still, left, built, disks, carrying)
+            .switch_over(
+                id,
+                wanted,
+                to,
+                still,
+                left,
+                built,
+                disks,
+                carrying,
+                &mut window,
+            )
             .await
         {
             Switched::Agreed(took) => {
@@ -224,6 +235,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         built: Option<vmm::AsBuilt>,
         disks: Option<disks::DisksTold>,
         carrying: redirect::Carrying,
+        window: &mut Option<durable::Window>,
     ) -> Switched {
         let at_most = wanted.held_still_at_most.unwrap_or(self.still_at_most);
         let ready = match self
@@ -287,11 +299,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Some(entry) = lock(&self.held).0.get_mut(id) {
             entry.left = left;
         }
-        self.keep_held();
+        self.keep_held(durable::Keeping::InHeldStill);
         let ran = self.tell_run(id, to, at).await;
         let held = still.elapsed();
         if ran.is_some() && carrying == redirect::Carrying::Ahead {
             self.shared.catch_up(id, wanted, to).await;
+        }
+        if let Some(window) = window.take() {
+            window.end();
         }
         let still_us = ran
             .and_then(|ran| ran.ran_ago_us)
@@ -327,7 +342,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 entry.volumes.clear();
                 entry.left.clear();
             }
-            self.keep_held();
+            self.keep_held(durable::Keeping::Synced);
             if let Err(error) = self.give_up_disks(&volumes).await {
                 tracing::warn!(%id, %to, "the disks the machine took with it are not given up here yet: {error:#}");
             }

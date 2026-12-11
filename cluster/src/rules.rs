@@ -2,7 +2,7 @@
 //! raised: the spec's upgrade.
 
 use crate::proto::{self, Applies};
-use crate::state::{Members, State, member_name};
+use crate::state::{ControlApplies, ControlBuilds, Members, State, member_name};
 
 /// A node that holds a raise back, with what its build applies when it has
 /// said; one that is down has not.
@@ -35,6 +35,12 @@ pub fn fourth(state: &proto::State) -> bool {
     crate::rules_of(state) >= 4
 }
 
+/// Whether `state` applies changes by the fifth rules or newer: the one
+/// question every part of the fifth rules asks ([`fifth`]).
+pub fn fifth(state: &proto::State) -> bool {
+    crate::rules_of(state) >= fifth::RULES
+}
+
 fn can(applies: Option<Applies>, rules: u32) -> bool {
     applies.is_some_and(|applies| applies.from <= rules && rules <= applies.to)
 }
@@ -50,10 +56,16 @@ fn said(state: &State) -> Vec<(String, Option<Applies>)> {
         let alive = member.health() == proto::Health::Alive;
         Some((name, member.applies.filter(|_| alive)))
     });
+    let applies = state.table::<ControlApplies>();
     state
-        .control_builds
-        .keys()
-        .map(|name| (name.clone(), state.control_applies.get(name).copied()))
+        .table::<ControlBuilds>()
+        .in_order()
+        .map(|known| {
+            (
+                known.node.clone(),
+                applies.get(&known.node).map(|said| *said.applies()),
+            )
+        })
         .chain(members)
         .collect()
 }
@@ -120,7 +132,10 @@ pub fn all_run(state: &State, build: &str) -> bool {
         .in_order()
         .filter(|member| member.health() == proto::Health::Alive)
         .all(|member| member.build.as_deref() == Some(build))
-        && state.control_builds.values().all(|theirs| theirs == build)
+        && state
+            .table::<ControlBuilds>()
+            .in_order()
+            .all(|theirs| theirs.build == build)
 }
 
 /// Whether every node the state knows can apply `rules`, judged from the
@@ -129,6 +144,8 @@ pub fn all_run(state: &State, build: &str) -> bool {
 pub fn all_can(state: &State, rules: u32) -> bool {
     said(state).iter().all(|(_, applies)| can(*applies, rules))
 }
+
+pub mod fifth;
 
 #[cfg(test)]
 mod tests;

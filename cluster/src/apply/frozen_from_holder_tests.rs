@@ -28,7 +28,8 @@ fn frozen(by: &str, incarnation: u64, sequence: u64, volume: &str, live: &str) -
 }
 
 fn chain(state: &State, volume: &str) -> Vec<(String, bool)> {
-    state.volumes[volume_at(state, volume).unwrap()]
+    crate::apply::volume(state, volume)
+        .unwrap()
         .chain
         .iter()
         .map(|layer| (layer.layer.clone(), layer.is() == Is::Live))
@@ -109,8 +110,10 @@ fn cluster() -> State {
             ..Default::default()
         })),
     ));
-    let at = volume_at(&state, "d1").unwrap();
-    assert_eq!(state.volumes[at].open.as_deref(), Some("w0"));
+    assert_eq!(
+        crate::apply::volume(&state, "d1").and_then(|volume| volume.open.as_deref()),
+        Some("w0")
+    );
     state
 }
 
@@ -128,7 +131,7 @@ fn a_freeze_told_again_by_the_other_worker_after_a_capture_changes_nothing() {
     );
     assert_eq!(chain(&state, "d1"), captured, "the record does not change");
     assert!(
-        state.volumes == before.volumes,
+        state.table::<crate::state::Volumes>() == before.table::<crate::state::Volumes>(),
         "no volume's record changes"
     );
 }

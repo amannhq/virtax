@@ -9,8 +9,10 @@ use virtax_cluster_proto as cluster;
 use crate::Error;
 use crate::client::Client;
 use crate::ids::ZoneId;
-use crate::wire::{self, Describing, Matching, describing, matching, sends};
+use crate::wire::{self, Carried, Describing, Matching, describing, matching, sends};
 use crate::words::words;
+
+const KEPT: Duration = Duration::from_secs(5 * 60);
 
 words! {
     /// The kind of a record in DNS.
@@ -222,7 +224,8 @@ impl ZoneHandle {
         }
     }
 
-    /// Sets the record of this name and kind to these values, making it or replacing it.
+    /// Sets the record of this name and kind to these values, making it or replacing it; resolvers
+    /// may keep it for 5 minutes unless [`SetRecord::ttl`] says otherwise.
     pub fn set<V: Into<String>>(
         &self,
         name: impl Into<String>,
@@ -238,6 +241,7 @@ impl ZoneHandle {
                 values: values.into_iter().map(Into::into).collect(),
                 ttl: 0,
             },
+            ttl: KEPT,
         }
     }
 
@@ -321,18 +325,24 @@ sends!(UpdateZone => Zone, |this| {
 pub struct SetRecord {
     client: Client,
     request: api::SetRequest,
+    ttl: Duration,
 }
 
 impl SetRecord {
-    /// How long resolvers may keep it; the cluster's own choice unless given. Whole seconds count.
+    /// How long resolvers may keep it; 5 minutes unless given. In whole seconds: a span with a part of a second is
+    /// refused, [`Invalid::NotAsGiven`](crate::Invalid::NotAsGiven), before anything is sent.
     pub fn ttl(mut self, ttl: Duration) -> Self {
-        self.request.ttl = ttl.as_secs();
+        self.ttl = ttl;
         self
     }
 }
 
 sends!(SetRecord => Zone, |this| {
-    let zone = this.client.services.zone.clone().set(this.request).await?;
+    let request = api::SetRequest {
+        ttl: wire::as_given("ttl", Carried::Seconds(this.ttl))?,
+        ..this.request
+    };
+    let zone = this.client.services.zone.clone().set(request).await?;
     Ok(Zone::from_wire(zone.into_inner()))
 });
 

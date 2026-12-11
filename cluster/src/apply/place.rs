@@ -1,5 +1,7 @@
-use super::{Answer, Applied, Phase, Refusal, State, given, member_name, model, proto, worker_at};
-use crate::state::Members;
+use super::{
+    Answer, Applied, Phase, Refusal, given, machines, member_name, model, proto, worker_at,
+};
+use crate::state::{Members, Pool, Pools, State};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {
@@ -25,10 +27,8 @@ pub fn takes_machines(member: &proto::Member) -> bool {
             .is_none_or(|placement| placement == proto::Placement::Included as i32)
 }
 
-pub fn given_to(state: &proto::State, worker: &str) -> u64 {
-    state
-        .machines
-        .iter()
+pub fn given_to(state: &State, worker: &str) -> u64 {
+    machines(state)
         .filter(|machine| {
             let here = machine.on.as_deref() == Some(worker)
                 && matches!(machine.wanted(), Phase::Running | Phase::Paused);
@@ -58,7 +58,7 @@ enum Room {
     Given { given: u64, total: u64 },
 }
 
-fn takes(state: &proto::State, worker: &str, member: &proto::Member, cpus: u32, more: u64) -> bool {
+fn takes(state: &State, worker: &str, member: &proto::Member, cpus: u32, more: u64) -> bool {
     if member.cpus.is_some_and(|most| cpus > most) {
         return false;
     }
@@ -76,7 +76,7 @@ fn takes(state: &proto::State, worker: &str, member: &proto::Member, cpus: u32, 
     free && under
 }
 
-fn room(state: &proto::State, member: &proto::Member, need: Need) -> Option<Room> {
+fn room(state: &State, member: &proto::Member, need: Need) -> Option<Room> {
     let name = member_name(member)?;
     if !takes_machines(member) || !takes(state, name, member, need.cpus, need.memory) {
         return None;
@@ -112,8 +112,7 @@ pub fn grows(state: &State, worker: &str, cpus: u32, more: u64) -> Result<(), Re
 
 pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refusal> {
     state
-        .table::<Members>()
-        .in_order()
+        .taken_order::<Members>()
         .enumerate()
         .filter(|(_, member)| super::is_worker(member) && member_name(member) != not)
         .filter_map(|(at, member)| Some((at, member, room(state, member, need)?)))
@@ -130,27 +129,37 @@ pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
     }
 }
 
-pub fn where_open<'a>(
-    state: &proto::State,
-    disks: impl IntoIterator<Item = &'a str>,
-) -> Option<String> {
+/// The volumes of `disks`, a machine's disks in the order it has its
+/// blocks, its boot disk first: from the fifth rules in that order, each
+/// found by its disk; below them in the order the state lists the volumes.
+fn volumes_of<'s>(state: &'s State, disks: &[&str]) -> Vec<&'s proto::Volume> {
+    match crate::rules::fifth(state) {
+        true => disks
+            .iter()
+            .filter_map(|disk| {
+                state
+                    .table::<crate::state::Volumes>()
+                    .get(&String::from(*disk))
+            })
+            .collect(),
+        false => super::volumes_of(state, disks.iter().copied()),
+    }
+}
+
+pub fn where_open<'a>(state: &State, disks: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let disks: Vec<&str> = disks.into_iter().collect();
-    state
-        .volumes
-        .iter()
-        .filter(|volume| disks.contains(&volume.name.as_str()))
+    volumes_of(state, &disks)
+        .into_iter()
         .find_map(|volume| volume.open.clone())
 }
 
 pub fn where_held<'a>(
-    state: &proto::State,
+    state: &State,
     disks: impl IntoIterator<Item = &'a str>,
 ) -> Option<(String, String)> {
     let disks: Vec<&str> = disks.into_iter().collect();
-    state
-        .volumes
-        .iter()
-        .filter(|volume| disks.contains(&volume.name.as_str()))
+    volumes_of(state, &disks)
+        .into_iter()
         .find_map(|volume| Some((volume.name.clone(), volume.held.clone()?)))
 }
 
@@ -233,20 +242,24 @@ pub fn capacity(state: &mut State, change: proto::Capacity) -> Applied {
     let answer = Answer::of(worker_at(state, &change.node)?);
     super::room::seen(state, &change.volumes);
     if change.segment != 0
-        && let Some(pool) = state.pools.get_mut(&change.node)
+        && let Some(mut pool) = state
+            .table::<Pools>()
+            .get(&change.node)
+            .map(|pool| pool.pool().clone())
         && pool.segment == 0
     {
         pool.segment = change.segment;
+        let Ok(_) = state.put::<Pools>(Pool::new(change.node.clone(), pool));
     }
-    if !change.pool.is_empty() && !state.pools.contains_key(&change.node) {
+    if !change.pool.is_empty() && state.table::<Pools>().get(&change.node).is_none() {
         let stretches = super::room::unheld(state, &change.node, change.pool);
-        state.pools.insert(
+        let Ok(_) = state.put::<Pools>(Pool::new(
             change.node,
             proto::WorkerPool {
                 stretches,
                 segment: change.segment,
             },
-        );
+        ));
     }
     Ok(answer)
 }
