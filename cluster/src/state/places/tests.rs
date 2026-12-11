@@ -756,9 +756,15 @@ fn a_layer_s_places_written_in_one_change_copy_each_chunk_of_them_once() {
     let handed: std::collections::HashSet<proto::StoredLayerName> =
         [layer.clone()].into_iter().collect();
     let writes: [(&str, Box<dyn Fn(&mut State)>); 3] = [
-        ("hand_over", Box::new(|state| state.hand_over("w1", "w2", &handed))),
+        (
+            "hand_over",
+            Box::new(|state| state.hand_over("w1", "w2", &handed)),
+        ),
         ("seal_layer", Box::new(|state| state.seal_layer(&layer))),
-        ("free_layer", Box::new(|state| state.free_layer(&layer, true))),
+        (
+            "free_layer",
+            Box::new(|state| state.free_layer(&layer, true)),
+        ),
     ];
     for (name, write) in writes {
         let mut written = state.clone();
