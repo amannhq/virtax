@@ -1,8 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use fjall::{Database, KeyspaceCreateOptions};
-use openraft::type_config::alias::{CommittedLeaderIdOf, LogIdOf};
+use openraft::BasicNode;
+use openraft::type_config::alias::{
+    CommittedLeaderIdOf, LogIdOf, MembershipOf, StoredMembershipOf,
+};
 use openraft::vote::RaftLeaderId;
 
 use super::super::keeper::{Keeper, KeptAt, META, POSITION_FORM, REST_FORM, StoreUnreadable};
@@ -1012,4 +1015,76 @@ fn a_kept_value_cut_at_a_fields_edge_is_never_read_as_a_row() {
     file.set_len(edge as u64).expect("cut");
     drop(file);
     never_wrong(&place, &at(2), &state, Some((&at(1), &before)));
+}
+
+/// What a keep writes is the store's format, kept for good: each keyspace's
+/// keys and values as bytes, a key with a 0x00 in its string and a number
+/// key among them, each row's record, the position as its JSON and the
+/// rest, each value of `#meta` led by its form. A build of serde, prost,
+/// openraft or this crate that changes one byte a store holds fails here.
+#[test]
+fn the_kept_bytes_are_pinned() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let mut keeper = Keeper::open(&place).expect("a store");
+    let mut state = State::from(proto::State {
+        rules: 5,
+        ..Default::default()
+    });
+    let Ok(_) = state.put::<Accounts>(account("a\0b", "d", 7));
+    append(&mut state, "x");
+    let touched = state.take_touched();
+    let position = KeptAt {
+        applied: at(9).applied,
+        membership: StoredMembershipOf::<Types>::new(
+            at(3).applied,
+            MembershipOf::<Types>::new(
+                vec![BTreeSet::from([5])],
+                BTreeMap::from([(5, BasicNode::new("n5:7000"))]),
+            )
+            .expect("a membership"),
+        ),
+    };
+    keeper.keep(&position, &touched, &state).expect("kept");
+    drop(keeper);
+    let database = Database::builder(&place).open().expect("opens");
+    let mut kept = Vec::new();
+    for name in database.list_keyspace_names() {
+        let keyspace = database
+            .keyspace(&name, KeyspaceCreateOptions::default)
+            .expect("a keyspace");
+        for row in keyspace.iter() {
+            let (key, value) = row.into_inner().expect("reads");
+            kept.push(format!("{} {} {}", &*name, hex(&key), hex(&value)));
+        }
+    }
+    kept.sort();
+    assert_eq!(kept, GOLDEN);
+    let position = database
+        .keyspace(META, KeyspaceCreateOptions::default)
+        .expect("a keyspace")
+        .get(b"position")
+        .expect("reads")
+        .expect("a position");
+    assert_eq!(
+        std::str::from_utf8(&position[1..]).expect("UTF-8"),
+        concat!(
+            r#"{"applied":{"leader_id":{"term":2,"node_id":5},"index":9},"#,
+            r#""membership":{"log_id":{"leader_id":{"term":2,"node_id":5},"index":3},"#,
+            r#""membership":{"configs":[[5]],"nodes":{"5":{"addr":"n5:7000"}}}}}"#,
+        )
+    );
+}
+
+/// The store [`the_kept_bytes_are_pinned`] writes, one line a row:
+/// keyspace, key and value, the bytes in hexadecimal.
+const GOLDEN: &[&str] = &[
+    "#meta 706f736974696f6e 017b226170706c696564223a7b226c65616465725f6964223a7b227465726d223a322c226e6f64655f6964223a357d2c22696e646578223a397d2c226d656d62657273686970223a7b226c6f675f6964223a7b226c65616465725f6964223a7b227465726d223a322c226e6f64655f6964223a357d2c22696e646578223a337d2c226d656d62657273686970223a7b22636f6e66696773223a5b5b355d5d2c226e6f646573223a7b2235223a7b2261646472223a226e353a37303030227d7d7d7d7d",
+    "#meta 72657374 01b80205",
+    "accounts 6100ff620000 0a036100621201641a0107",
+    "numbered 0000000000000000 0a0178",
+];
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

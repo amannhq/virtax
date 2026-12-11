@@ -270,6 +270,14 @@ fn the_keys_bytes_are_the_format() {
         key_bytes(&(3u64, String::new(), String::from("z"))),
         [0, 0, 0, 0, 0, 0, 0, 3, 0x00, 0x00, 0x7A, 0x00, 0x00]
     );
+    assert_eq!(
+        key_bytes(&Shaped::First(String::from("a"))),
+        [0x00, 0x61, 0x00, 0x00]
+    );
+    assert_eq!(
+        key_bytes(&Shaped::Second(String::from("\0"))),
+        [0x01, 0x00, 0xFF, 0x00, 0x00]
+    );
 }
 
 #[test]
