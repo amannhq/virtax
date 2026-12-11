@@ -616,6 +616,9 @@ impl Log {
                             machine: machine.clone(),
                         }));
                         self.transition(&machine, model::Phase::Hibernated, on);
+                        if self.dice.roll(3) == 0 {
+                            self.kept_then_captured();
+                        }
                     }
                     _ => {
                         self.push(C::StopMachine(proto::StopMachine {
@@ -756,6 +759,11 @@ pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
         from_image: Vec::new(),
         captured: Vec::new(),
     };
+    log.push(C::Built(proto::Built {
+        node: String::from("ctl-0"),
+        build: String::from("build0"),
+        applies: Some(proto::Applies { from: 1, to: 4 }),
+    }));
     for (at, worker) in WORKERS.iter().enumerate() {
         log.join(worker);
         log.push(C::Built(proto::Built {
@@ -924,17 +932,26 @@ impl Log {
                     _ => proto::Found::Alive,
                 } as i32,
             })),
-            5 => self.push(C::Built(proto::Built {
-                node,
-                build: format!("build{}", self.dice.roll(3)),
-                applies: Some(proto::Applies {
+            5 => {
+                let control = self.dice.roll(3) == 0;
+                let node = match control {
+                    true => format!("ctl-{}", self.dice.roll(2)),
+                    false => node,
+                };
+                let build = format!("build{}", self.dice.roll(3));
+                let applies = (!control || self.dice.roll(4) != 0).then(|| proto::Applies {
                     from: 1,
                     to: match self.dice.roll(4) {
                         0 => 3,
                         _ => 4,
                     },
-                }),
-            })),
+                });
+                self.push(C::Built(proto::Built {
+                    node,
+                    build,
+                    applies,
+                }));
+            }
             8 => self.report(Reported::RoomWanted(proto::reported::RoomWanted { node })),
             9 => {
                 let pool = String::from(self.dice.pick(&POOLS));
@@ -1157,6 +1174,60 @@ impl Log {
     }
 
     /// A point a capture was asked for, now and then one never asked for.
+    /// A new machine hibernated where it runs, its hibernation taken and
+    /// kept in the pool under its hidden point, then the machine captured
+    /// while hibernated: the point captured carries the hidden one.
+    fn kept_then_captured(&mut self) {
+        self.running();
+        let (machine, disk, on) = self.running.last().cloned().expect("the machine just made");
+        let (machine, on) = (machine.as_str(), on.as_str());
+        self.push(C::HibernateMachine(proto::HibernateMachine {
+            machine: String::from(machine),
+        }));
+        self.transition(machine, model::Phase::Hibernated, on);
+        let live = disk_layer(&format!("{disk}-live"));
+        let written: Vec<proto::Segment> = self
+            .granted
+            .iter()
+            .filter(|(by, layer, _)| by == on && *layer == live)
+            .flat_map(|(_, _, places)| places.iter().cloned())
+            .collect();
+        let named = proto::Places {
+            places: written.iter().map(Log::at).collect(),
+        };
+        self.stamped(on, Reported::Whole(live), Some(named));
+        let hidden = format!("{machine}.hibernate.{}", self.dice.roll(3));
+        let memory = format!("{machine}-mem{}", self.dice.roll(3));
+        self.report(Reported::Taken(proto::TakenHere {
+            point: hidden.clone(),
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![memory],
+                }],
+                disks: Vec::new(),
+            }),
+            machine: String::new(),
+        }));
+        let written = self.grant(state_layer(&hidden), on);
+        let named = proto::Places {
+            places: written.iter().map(Log::at).collect(),
+        };
+        self.stamped(on, Reported::Kept(hidden), Some(named));
+        let point = format!("{}-{}", machine.replacen('m', "p", 1), self.dice.roll(3));
+        self.push(C::CaptureMachine(proto::CaptureMachine {
+            machine: String::from(machine),
+            point: point.clone(),
+            disks: vec![proto::CapturedDisk {
+                name: String::from("boot"),
+                disk: format!("{point}-boot"),
+                live: format!("{point}-live"),
+            }],
+            ..Default::default()
+        }));
+    }
+
     fn captured_point(&mut self) -> String {
         match (self.captured.is_empty(), self.dice.roll(4)) {
             (false, 0..=2) => {
