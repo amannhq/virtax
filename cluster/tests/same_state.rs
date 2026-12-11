@@ -916,7 +916,7 @@ fn two_rows_of_one_key_are_refused_at_load_where_a_build_before_tables_took_them
         Err(said) => {
             assert_eq!(
                 said,
-                "the state lists rows that cannot be held: accounts: two rows of key \"le\", where a key names one row",
+                "the state lists rows no table holds: accounts: two rows of key \"le\": the kind's key is not what tells its things apart",
                 "a build with tables refuses it in its words"
             );
             println!("virtax-try: refused at load: {said}");
