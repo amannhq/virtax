@@ -330,7 +330,9 @@ fn a_write_of_the_places_that_answers_it_wrote_nothing_changes_nothing() {
     let answer =
         state.write::<PoolPlaces>(3, Some(place("storage-9", 0, free())), |places, row| {
             places.push(row?);
-            places.set(3, place("storage-9", 1, free()));
+            let mut written = places.get(3).cloned()?;
+            written.r#use = held("w9", "d9");
+            places.set(3, written);
             None
         });
     assert_eq!(answer, None);
@@ -429,5 +431,162 @@ fn the_places_are_put_in_another_order_only_by_a_permutation_of_them() {
             refused.is_err(),
             "{order:?} is not a permutation of the five places"
         );
+    }
+}
+
+/// The state with places on two volumes, the map of first places made to
+/// name, for `storage-1` at `at`, the row at `position`.
+fn misled(at: u64, position: u64) -> State {
+    let mut state = State::from_ordered(
+        around(),
+        [
+            place("storage-2", 0, free()),
+            place("storage-2", GRID, free()),
+            place("storage-1", 2 * GRID, held("w1", "d1")),
+            place("storage-1", 3 * GRID + 4096, free()),
+        ],
+    );
+    let mut places = state.holding::<PoolPlaces>().clone();
+    places.beside_mut().mislead("storage-1", at, position);
+    state.hold_anew::<PoolPlaces>(places);
+    state
+}
+
+#[test]
+fn a_map_of_first_places_that_names_another_row_never_gives_that_row() {
+    for (at, position) in [(2 * GRID, 0), (3 * GRID + 4096, 1)] {
+        let state = misled(at, position);
+        let found = state
+            .segments()
+            .at("storage-1", at)
+            .map(|(position, _)| position);
+        assert_eq!(
+            found,
+            Some(if at == 2 * GRID { 2 } else { 3 }),
+            "{at}: the row is found by reading every row"
+        );
+    }
+    let mut held_again = misled(3 * GRID + 4096, 0);
+    held_again.hold(
+        "storage-1",
+        3 * GRID + 4096,
+        &held("w2", "d2").expect("held"),
+    );
+    assert_eq!(
+        held_again
+            .segments()
+            .get(0)
+            .and_then(|row| row.r#use.clone()),
+        free(),
+        "hold leaves the row the map named"
+    );
+    assert_eq!(
+        held_again
+            .segments()
+            .get(3)
+            .and_then(|row| row.r#use.clone()),
+        held("w2", "d2")
+    );
+    let mut sealed = misled(3 * GRID + 4096, 1);
+    let layer = proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::Disk(String::from("d3"))),
+    };
+    sealed.seal_at("storage-1", 3 * GRID + 4096, &layer);
+    assert_eq!(
+        sealed.segments().get(1).and_then(|row| row.r#use.clone()),
+        free(),
+        "seal_at leaves the row the map named"
+    );
+    assert!(matches!(
+        sealed.segments().get(3).and_then(|row| row.r#use.clone()),
+        Some(Use::Sealed(_))
+    ));
+    assert_eq!(sealed.segments().len(), 4, "and lists nothing again");
+}
+
+#[test]
+fn a_grant_of_a_taken_place_is_refused_though_the_map_names_a_free_row() {
+    let mut state = misled(2 * GRID, 0);
+    let granted = crate::apply::apply_to(
+        &mut state,
+        proto::Change {
+            change: Some(proto::change::Change::Reported(proto::Reported {
+                reported: Some(proto::reported::Reported::Granted(
+                    proto::reported::Granted {
+                        granted: Some(place("storage-1", 2 * GRID, None)),
+                        to: Some(proto::StoredLayerName {
+                            name: Some(proto::stored_layer_name::Name::Disk(String::from("d9"))),
+                        }),
+                        by: String::from("w2"),
+                        also: Vec::new(),
+                    },
+                )),
+                ..Default::default()
+            })),
+        },
+    );
+    assert!(
+        matches!(&granted, crate::apply::Outcome::Refused(refusal) if refusal.detail_type.ends_with("SegmentTaken")),
+        "{granted:?}"
+    );
+    assert_eq!(
+        state.segments().get(2).and_then(|row| row.r#use.clone()),
+        held("w1", "d1")
+    );
+}
+
+#[test]
+fn a_write_of_a_place_that_would_move_it_is_refused() {
+    let mut places: Places = [
+        place("storage-1", 0, free()),
+        place("storage-1", GRID, free()),
+    ]
+    .into_iter()
+    .collect();
+    for moved in [
+        place("storage-1", 5 * GRID, free()),
+        place("storage-2", GRID, free()),
+    ] {
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut copy = places.clone();
+            copy.set(1, moved.clone());
+        }));
+        assert!(refused.is_err(), "{moved:?}");
+    }
+    assert!(
+        places
+            .set(1, place("storage-1", GRID, held("w1", "d1")))
+            .is_some(),
+        "a use written"
+    );
+}
+
+#[test]
+fn a_chunk_filled_past_a_few_places_is_found_as_a_scan_finds_it_in_every_copy() {
+    let mut places = Places::default();
+    let mut copies = Vec::new();
+    for n in 0..300u64 {
+        let at = GRID * ((n * 37) % 1024);
+        places.push(place("storage-1", at, free()));
+        if n % 40 == 0 {
+            copies.push(places.clone());
+        }
+        for asked in 0..=n {
+            let at = GRID * ((asked * 37) % 1024);
+            assert_eq!(
+                places.first("storage-1", at).map(|(position, _)| position),
+                first_by_scan(&places, "storage-1", at),
+                "{n} places listed: the place at {at}"
+            );
+        }
+    }
+    for copy in copies {
+        for at in (0..1024).map(|slot| slot * GRID) {
+            assert_eq!(
+                copy.first("storage-1", at).map(|(position, _)| position),
+                first_by_scan(&copy, "storage-1", at),
+                "a copy taken before the chunk changed form"
+            );
+        }
     }
 }

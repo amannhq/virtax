@@ -4,6 +4,7 @@
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
+#[cfg(any(test, feature = "from-rest"))]
 use super::State;
 use super::derived::Derived;
 use super::listed::Listed;
@@ -152,6 +153,7 @@ macro_rules! held {
             }
         }
 
+        #[cfg(any(test, feature = "from-rest"))]
         /// The rows of the kind held under `field` put again by its own
         /// writes, taken in the order `order` gives by their places in the
         /// blob: whether its holding did, or `None` when no kind is held
@@ -258,6 +260,7 @@ pub trait Holding: Default + PartialEq + Clone {
         self.len() == 0
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     /// Its rows put again by their own writes, in the order `order` gives by
     /// their places in the blob, for the tools that show an order decides
     /// nothing; whether it did, as a holding whose writes do not decide its
@@ -287,6 +290,7 @@ impl<K: Kind + Feeds> Holding for Table<K> {
         Table::held(self, key)
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     fn put_again(state: &mut State, order: &[usize]) -> bool
     where
         K: Registered<Holding = Self>,

@@ -33,6 +33,7 @@ opentelemetry = { workspace = true, optional = true }
 virtax-program = { workspace = true, features = ["config"] }
 
 [dev-dependencies]
+virtax-cluster = { path = ".", features = ["from-rest"] }
 opentelemetry_sdk.workspace = true
 prost-reflect.workspace = true
 protox.workspace = true
@@ -44,6 +45,7 @@ virtax-program = { workspace = true, features = ["testing"] }
 sha2.workspace = true
 
 [features]
+from-rest = []
 telemetry = ["dep:opentelemetry", "virtax-program/otel"]
 counted = []
 

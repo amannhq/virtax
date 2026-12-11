@@ -8,8 +8,11 @@ use std::sync::Arc;
 
 use rpds::VectorSync;
 
+#[cfg(any(test, feature = "from-rest"))]
 use super::State;
-use super::kinds::{Feeds, Holding, Registered, Unreadable};
+#[cfg(any(test, feature = "from-rest"))]
+use super::kinds::Registered;
+use super::kinds::{Feeds, Holding, Unreadable};
 use super::table::{Field, tally};
 
 /// A kind of the agreed state held as a [`Listed`]: keyed by its position,
@@ -32,6 +35,10 @@ pub trait Beside<R>: Default + Clone + Send + Sync + 'static {
 
     /// Notes `row` listed last, at `position`.
     fn listed(&mut self, row: &R, position: u64);
+
+    /// Whether a row written where it stands as `after` leaves all of this
+    /// as `before` left it: a write that does not is refused.
+    fn keeps(before: &R, after: &R) -> bool;
 }
 
 /// Nothing kept beside a list's rows.
@@ -43,6 +50,10 @@ impl<R> Beside<R> for () {
     fn gathered((): ()) -> Self {}
 
     fn listed(&mut self, _: &R, _: u64) {}
+
+    fn keeps(_: &R, _: &R) -> bool {
+        true
+    }
 }
 
 const CHUNK: usize = 64;
@@ -138,6 +149,12 @@ impl<L: Listing> Listed<L> {
         &self.beside
     }
 
+    /// What is kept beside the rows, to make wrong in a test.
+    #[cfg(test)]
+    pub(crate) fn beside_mut(&mut self) -> &mut L::Beside {
+        &mut self.beside
+    }
+
     /// Puts `row` last and answers its position.
     pub(crate) fn push(&mut self, row: L::Row) -> u64 {
         tally(0, 1, 0);
@@ -164,6 +181,11 @@ impl<L: Listing> Listed<L> {
     pub(crate) fn set(&mut self, position: u64, row: L::Row) -> Option<L::Row> {
         tally(0, 1, 0);
         let (chunk, within) = split(position)?;
+        let before = self.chunks.get(chunk)?.get(within)?;
+        assert!(
+            L::Beside::keeps(before, &row),
+            "a row written where it stands keeps what is kept beside the rows"
+        );
         let chunk = self.chunks.get_mut(chunk)?;
         let held = Arc::make_mut(chunk).get_mut(within)?;
         Some(std::mem::replace(held, row))
@@ -233,6 +255,7 @@ impl<L: Listing> Holding for Listed<L> {
         self.row(*key)
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     /// The rows listed anew in the order `order` gives by their positions,
     /// each at its new position: a list's writes never take a row out, so
     /// listing anew is the only other order its rows can stand in.

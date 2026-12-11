@@ -4,9 +4,11 @@
 
 use std::ops::{Deref, DerefMut};
 
+#[cfg(any(test, feature = "from-rest"))]
+use super::kinds;
 use super::{
     ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Touched,
-    Unreadable, kinds,
+    Unreadable,
 };
 use crate::proto;
 
@@ -150,6 +152,7 @@ impl State {
     }
 
     /// The holding of a kind of the list, whatever holds it.
+    #[cfg(any(test, feature = "from-rest"))]
     pub(in crate::state) fn holding<K: Registered>(&self) -> &K::Holding {
         K::holding(&self.tables)
     }
@@ -176,6 +179,7 @@ impl State {
         self.tables.rows_of(field)
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     /// Puts the rows of the kind held under `field` again by its own writes,
     /// taking them in the order `order` gives by their places in the blob (a
     /// permutation of `0..rows`), for the tools that show an order decides
@@ -332,6 +336,7 @@ impl State {
         });
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     /// `holding` in place of `K`'s whole: its rows noted taken in whole and
     /// what they feed worked out again, as for a state taken in. For a tool
     /// or a test that puts a kind's rows in another order, never for
@@ -344,6 +349,7 @@ impl State {
 }
 
 impl State {
+    #[cfg(any(test, feature = "from-rest"))]
     /// The state `rest` with the pool's places `segments`, in their order:
     /// what `rest` lists of them itself is replaced.
     pub fn from_ordered(
@@ -355,6 +361,7 @@ impl State {
         state
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     /// Lists the pool's places anew as `segments`, in their order, each at
     /// its position among them: for a tool or a test that puts the places in
     /// another order, never for applying a change, which only lists a place

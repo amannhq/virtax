@@ -96,6 +96,7 @@ impl Holding for Positions<Numbered> {
         self.rows.get(usize::try_from(*key).ok()?)
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     fn put_again(_: &mut State, _: &[usize]) -> bool {
         false
     }
