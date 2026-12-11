@@ -168,3 +168,51 @@ fn a_stored_layer_written_in_place_keeps_its_place() {
         ]
     );
 }
+
+#[test]
+fn a_disk_made_puts_its_volume_and_its_new_layers_last_whatever_their_names() {
+    let mut state = state_of(
+        proto::State::default(),
+        vec![proto::Volume {
+            name: String::from("d-z"),
+            chain: vec![chain_layer("z-base", Is::Frozen)],
+            ..Default::default()
+        }],
+        vec![proto::StoredLayer {
+            layer: Some(disk_layer("z-base")),
+            ..Default::default()
+        }],
+    );
+    let outcome = apply_to(
+        &mut state,
+        proto::Change {
+            change: Some(Change::CreateDisk(proto::CreateDisk {
+                id: String::from("d-a"),
+                made: None,
+                size: 1 << 30,
+                described: None,
+                base: String::from("a-base"),
+                live: String::from("a-live"),
+            })),
+        },
+    );
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert_eq!(
+        listed_volumes(&state)
+            .into_iter()
+            .map(|volume| volume.name.as_str())
+            .collect::<Vec<_>>(),
+        ["d-z", "d-a"]
+    );
+    assert_eq!(
+        listed_layers(&state)
+            .into_iter()
+            .map(|known| LayerKey::of(known.layer.as_ref()))
+            .collect::<Vec<_>>(),
+        [
+            LayerKey::Disk(String::from("z-base")),
+            LayerKey::Disk(String::from("a-base")),
+            LayerKey::Disk(String::from("a-live")),
+        ]
+    );
+}

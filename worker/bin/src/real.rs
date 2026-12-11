@@ -3496,6 +3496,56 @@ mod tests {
         );
     }
 
+    /// A layer live in one volume's chain and frozen in another's is what
+    /// the volume the cluster lists last says: d-b, listed first, has it
+    /// live; d-a, listed after it though its name comes first, has it
+    /// frozen under a live layer of its own.
+    fn shared_live(first: &str, then: &str) -> Agreed {
+        let link = |layer: &str, is: chain_layer::Is| ChainLayer {
+            layer: layer.into(),
+            is: is.into(),
+        };
+        let volume = |name: &str| cluster::Volume {
+            name: name.into(),
+            size: 64 << 20,
+            chain: match name {
+                "d-b" => vec![link("shared", chain_layer::Is::Live)],
+                _ => vec![
+                    link("shared", chain_layer::Is::Frozen),
+                    link("own", chain_layer::Is::Live),
+                ],
+            },
+            ..Default::default()
+        };
+        agreed_of(
+            cluster::State::default(),
+            vec![volume(first), volume(then)],
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn a_layer_two_volumes_name_is_as_the_volume_listed_last_has_it_not_the_last_by_name() {
+        let fitted = fitted();
+        let state = from_cluster(&shared_live("d-b", "d-a"), &fitted);
+        assert_eq!(
+            state.layers[&LayerName::from("shared")].is,
+            LayerIs::Frozen { whole: false },
+            "d-a is listed last"
+        );
+        assert_eq!(
+            state.volumes.len(),
+            2,
+            "the volumes of the table, not of the rest"
+        );
+        let state = from_cluster(&shared_live("d-a", "d-b"), &fitted);
+        assert_eq!(
+            state.layers[&LayerName::from("shared")].is,
+            LayerIs::Live { pushed: 0 },
+            "d-b is listed last"
+        );
+    }
+
     #[test]
     fn a_pending_whole_or_kept_is_known_by_what_it_reports_and_nothing_else() {
         use cluster::reported::Reported as R;
