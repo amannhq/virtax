@@ -2806,10 +2806,10 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             Some(AnyLayer::State(_)) | None => {}
         }
     }
-    let mut seen = BTreeSet::new();
     let mut states: Vec<(PointId, Placed)> = Vec::new();
-    for segment in agreed.segments().iter() {
-        if !seen.insert((segment.on.as_str(), segment.at)) {
+    let places = agreed.segments();
+    for (position, segment) in places.taken_listings() {
+        if places.at(&segment.on, segment.at).map(|(first, _)| first) != Some(position) {
             continue;
         }
         let (by, layer) = match &segment.r#use {

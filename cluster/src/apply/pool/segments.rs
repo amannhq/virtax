@@ -247,6 +247,39 @@ impl<'a> Segments<'a> {
             .any(|(_, place)| matches!(place.r#use, Some(Use::Held(_) | Use::Sealed(_))))
     }
 
+    /// Every listing that holds or seals its place, with its position, in
+    /// position order: read through the index of layers and the holders'
+    /// places held for no layer, and only when those are every listing the
+    /// counts say is taken (a place sealed for no layer is in no index) by a
+    /// walk of every place instead.
+    pub fn taken_listings(self) -> Vec<(u64, &'a proto::Segment)> {
+        let mut taken: Vec<(u64, &'a proto::Segment)> = self
+            .places
+            .values::<ByLayer>()
+            .flat_map(|layer| self.places.on::<ByLayer>(layer))
+            .chain(
+                self.places
+                    .values::<ByHolder>()
+                    .filter(|(_, layer)| layer.is_none())
+                    .flat_map(|holder| self.places.on::<ByHolder>(holder)),
+            )
+            .collect();
+        let counted = self
+            .counted
+            .pool_volumes()
+            .map(|on| self.counted.pool_taken_on(on))
+            .fold(0, u64::saturating_add);
+        if u64::try_from(taken.len()).ok() != Some(counted) {
+            return self
+                .places
+                .positioned()
+                .filter(|(_, segment)| matches!(segment.r#use, Some(Use::Held(_) | Use::Sealed(_))))
+                .collect();
+        }
+        taken.sort_unstable_by_key(|(position, _)| *position);
+        taken
+    }
+
     /// The pool volumes some place is listed on, by name.
     pub fn volumes(self) -> BTreeSet<&'a str> {
         self.counted.pool_volumes().collect()
