@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::proto;
-use crate::state::State;
+use crate::state::{LayerKey, Layers, State, Table, Volumes};
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
 
@@ -31,10 +31,7 @@ pub fn point_known(state: &proto::State, point: &str) -> bool {
 fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
     match layer.name.as_ref() {
         Some(Name::Disk(name)) => {
-            state
-                .volumes
-                .iter()
-                .any(|volume| volume.chain.iter().any(|known| known.layer == *name))
+            super::volumes_with(state, name).next().is_some()
                 || state.images.iter().any(|image| image.layer == *name)
         }
         Some(Name::Memory(name)) => {
@@ -66,15 +63,15 @@ pub fn release(state: &mut State, layers: &[proto::StoredLayerName], release: Re
             continue;
         }
         free(state, layer, release);
-        let at = state
-            .layers
-            .iter()
-            .position(|known| known.layer.as_ref() == Some(layer));
-        match at {
-            Some(at) if state.layers[at].here.is_empty() => {
-                state.layers.remove(at);
+        let key = LayerKey::named(layer);
+        match state.table::<Layers>().get(&key).cloned() {
+            Some(known) if known.here.is_empty() => {
+                state.delete::<Layers>(&key);
             }
-            Some(at) => state.layers[at].whole = false,
+            Some(mut known) => {
+                known.whole = false;
+                let Ok(_) = state.put::<Layers>(known);
+            }
             None => {}
         }
     }
@@ -114,7 +111,7 @@ struct Referenced<'a> {
 
 /// The parts of the state that say which layers are referenced.
 struct Referrers<'a> {
-    volumes: &'a [proto::Volume],
+    volumes: &'a Table<Volumes>,
     images: &'a [proto::ImageLayer],
     taken: &'a [proto::PointTaken],
     regions: &'a [proto::MachineRegion],
@@ -126,7 +123,7 @@ impl<'a> Referenced<'a> {
     fn of(by: Referrers<'a>) -> Self {
         let disks = by
             .volumes
-            .iter()
+            .in_order()
             .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
             .chain(by.images.iter().map(|image| image.layer.as_str()))
             .collect();
@@ -202,11 +199,13 @@ pub(crate) fn replace_all(
 /// when its storage told it are judged: a later grant may be of a layer the
 /// storage began after it told.
 pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> super::Applied {
-    local_agreed(state.agreed_mut(), by, local)
+    let volumes = state.table::<Volumes>().clone();
+    local_agreed(state.agreed_mut(), &volumes, by, local)
 }
 
 fn local_agreed(
     state: &mut proto::State,
+    volumes: &Table<Volumes>,
     by: &str,
     local: &proto::reported::Local,
 ) -> super::Applied {
@@ -216,7 +215,7 @@ fn local_agreed(
         ));
     }
     let referenced = Referenced::of(Referrers {
-        volumes: &state.volumes,
+        volumes,
         images: &state.images,
         taken: &state.taken,
         regions: &state.regions,
@@ -248,7 +247,7 @@ pub fn collect(state: &mut State) -> Collected {
         state.point_on.len(),
         state.image_names,
         state.images.len(),
-        state.layers.len(),
+        state.table::<Layers>().len(),
     );
     {
         let state = state.agreed_mut();
@@ -267,15 +266,51 @@ pub fn collect(state: &mut State) -> Collected {
     }
     super::images::settle(state);
     super::images::forget_unmade(state);
-    collect_agreed(state.agreed_mut(), sizes)
+    let volumes = state.table::<Volumes>().clone();
+    let layers = state.table::<Layers>().clone();
+    let (changed, written) = collect_agreed(state.agreed_mut(), &volumes, &layers);
+    for write in written {
+        match write {
+            LayerWrite::Delete(key) => {
+                state.delete::<Layers>(&key);
+            }
+            LayerWrite::NotWhole(mut known) => {
+                known.whole = false;
+                let Ok(_) = state.put::<Layers>(known);
+            }
+        }
+    }
+    let now = (
+        state.taken.len(),
+        state.point_on.len(),
+        state.image_names,
+        state.images.len(),
+        state.table::<Layers>().len(),
+    );
+    match changed || now != sizes {
+        true => Collected::Something,
+        false => Collected::Nothing,
+    }
+}
+
+/// What the collection writes to a stored layer nothing keeps.
+enum LayerWrite {
+    Delete(LayerKey),
+    NotWhole(proto::StoredLayer),
 }
 
 /// The collection of what nothing keeps, once the points and images are
-/// settled: `sizes` is what the state's sizes were before.
-fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, usize)) -> Collected {
+/// settled, over a copy of the volumes and the stored layers as they then
+/// are: frees the places, and says whether it freed any and what it writes
+/// to the stored layers, in their order.
+fn collect_agreed(
+    state: &mut proto::State,
+    volumes: &Table<Volumes>,
+    layers: &Table<Layers>,
+) -> (bool, Vec<LayerWrite>) {
     let mut changed = false;
     let referenced = Referenced::of(Referrers {
-        volumes: &state.volumes,
+        volumes,
         images: &state.images,
         taken: &state.taken,
         regions: &state.regions,
@@ -312,9 +347,8 @@ fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, us
             changed = true;
         }
     }
-    let held: Vec<bool> = state
-        .layers
-        .iter()
+    let held: Vec<bool> = layers
+        .in_order()
         .map(|known| {
             known
                 .layer
@@ -322,32 +356,25 @@ fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, us
                 .is_some_and(|layer| referenced.holds(layer))
         })
         .collect();
-    let used = used(state, &held);
-    let mut at = 0;
-    state.layers.retain_mut(|known| {
+    let used = used(state, layers, &held);
+    let mut written = Vec::new();
+    for (at, known) in layers.in_order().enumerate() {
         let kept = held.get(at).copied().unwrap_or(false) || used.get(at).copied().unwrap_or(false);
-        at += 1;
         if known.layer.is_none() {
-            return false;
+            written.push(LayerWrite::Delete(LayerKey::of(None)));
+            continue;
         }
         if kept {
-            return true;
+            continue;
         }
         changed |= known.whole;
-        known.whole = false;
-        !known.here.is_empty()
-    });
-    let now = (
-        state.taken.len(),
-        state.point_on.len(),
-        state.image_names,
-        state.images.len(),
-        state.layers.len(),
-    );
-    match changed || now != sizes {
-        true => Collected::Something,
-        false => Collected::Nothing,
+        match (known.here.is_empty(), known.whole) {
+            (true, _) => written.push(LayerWrite::Delete(LayerKey::of(known.layer.as_ref()))),
+            (false, true) => written.push(LayerWrite::NotWhole(known.clone())),
+            (false, false) => {}
+        }
     }
+    (changed, written)
 }
 
 /// Whether a collection changed the state it was given. Collecting is a
@@ -395,26 +422,24 @@ fn forget_taken(state: &mut proto::State) {
 /// For each of the state's layers, whether it is named, not `held` by a
 /// reference, and still has a segment held or sealed for it; the segments
 /// are looked through only when some named layer is not referenced.
-fn used(state: &proto::State, held: &[bool]) -> Vec<bool> {
-    let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = state
-        .layers
-        .iter()
+fn used(state: &proto::State, layers: &Table<Layers>, held: &[bool]) -> Vec<bool> {
+    let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = layers
+        .in_order()
         .zip(held)
         .filter(|(_, held)| !**held)
         .filter_map(|(known, _)| known.layer.as_ref())
         .map(|layer| (layer, false))
         .collect();
     if asked.is_empty() {
-        return vec![false; state.layers.len()];
+        return vec![false; layers.len()];
     }
     for layer in state.segments.iter().filter_map(layer_of) {
         if let Some(found) = asked.get_mut(layer) {
             *found = true;
         }
     }
-    state
-        .layers
-        .iter()
+    layers
+        .in_order()
         .map(|known| {
             known
                 .layer
