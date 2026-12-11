@@ -173,3 +173,108 @@ fn what_a_worker_reads_of_its_pieces_and_grants_is_what_walking_every_place_find
         assert_eq!(granted.0, walked.0, "seed {seed}: the grants kept");
     }
 }
+
+fn fitted() -> Fitted {
+    Fitted {
+        kernel: "/kernel".into(),
+        command_line: String::new(),
+        firmware: None,
+        inside: None,
+        kek: None,
+    }
+}
+
+fn layered(name: Option<cluster::stored_layer_name::Name>) -> Option<cluster::StoredLayerName> {
+    name.map(|name| cluster::StoredLayerName { name: Some(name) })
+}
+
+/// What the view's walk of every place made of the places: every place first
+/// listed held or sealed, each disk layer's places in the order listed, and
+/// the memory layers some place is held or sealed for.
+type Walked = (
+    BTreeSet<(PoolVolumeName, u64)>,
+    BTreeMap<LayerName, Vec<(PoolVolumeName, u64, NodeName)>>,
+    BTreeSet<MemoryLayerName>,
+);
+
+fn view_by_walk(agreed: &Agreed) -> Walked {
+    let mut seen = BTreeSet::new();
+    let (mut occupied, mut layers, mut memory) = Walked::default();
+    for segment in agreed.segments().iter() {
+        if !seen.insert((segment.on.clone(), segment.at)) {
+            continue;
+        }
+        let (by, layer) = match &segment.r#use {
+            Some(segment::Use::Held(held)) => (held.by.as_str(), held.layer.as_ref()),
+            Some(segment::Use::Sealed(sealed)) => ("", sealed.layer.as_ref()),
+            Some(segment::Use::Free(_)) | None => continue,
+        };
+        let on = PoolVolumeName::from(segment.on.as_str());
+        occupied.insert((on.clone(), segment.at));
+        match layer.and_then(|layer| layer.name.as_ref()) {
+            Some(cluster::stored_layer_name::Name::Disk(name)) => layers
+                .entry(LayerName::from(name.as_str()))
+                .or_insert_with(Vec::new)
+                .push((on, segment.at, NodeName::from(by))),
+            Some(cluster::stored_layer_name::Name::Memory(name)) => {
+                memory.insert(MemoryLayerName::from(name.as_str()));
+            }
+            _ => {}
+        }
+    }
+    (occupied, layers, memory)
+}
+
+#[test]
+fn the_view_built_through_the_indexes_is_what_walking_every_place_made() {
+    use cluster::stored_layer_name::Name;
+    for seed in 1..=32_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
+        let places: Vec<cluster::Segment> = (0..dice.roll(400))
+            .map(|_| {
+                let on = format!("storage-{}", dice.roll(2) + 1);
+                let at = dice.roll(120) * GRID + if dice.roll(10) == 0 { 4096 } else { 0 };
+                let layer = layered(match dice.roll(5) {
+                    0 => None,
+                    1 => Some(Name::Memory(format!("m{}", dice.roll(4)))),
+                    2 => Some(Name::State(format!("p{}", dice.roll(4)))),
+                    _ => Some(Name::Disk(format!("d{}", dice.roll(6)))),
+                });
+                let r#use = match dice.roll(3) {
+                    0 => segment::Use::Held(segment::Held {
+                        by: format!("worker-{}", dice.roll(3)),
+                        layer,
+                        ..Default::default()
+                    }),
+                    1 => segment::Use::Sealed(segment::Sealed { layer }),
+                    _ => free(),
+                };
+                place(&on, at, r#use)
+            })
+            .collect();
+        let agreed = Agreed::from_ordered(cluster::State::default(), places);
+        let view = from_cluster(&agreed, &fitted());
+        let (occupied, layers, memory) = view_by_walk(&agreed);
+        assert_eq!(view.occupied, occupied, "seed {seed}: the places occupied");
+        let viewed: BTreeMap<LayerName, Vec<(PoolVolumeName, u64, NodeName)>> = view
+            .layers
+            .iter()
+            .filter(|(_, layer)| !layer.segments.is_empty())
+            .map(|(name, layer)| {
+                (
+                    name.clone(),
+                    layer
+                        .segments
+                        .iter()
+                        .map(|placed| (placed.on.clone(), placed.at, placed.by.clone()))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(viewed, layers, "seed {seed}: each disk layer's places");
+        assert_eq!(
+            view.memory_placed, memory,
+            "seed {seed}: the memory layers placed"
+        );
+    }
+}
