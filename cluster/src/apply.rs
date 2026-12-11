@@ -931,9 +931,10 @@ fn worker_at<'a>(state: &'a State, node: &str) -> Result<&'a proto::Member, Refu
     Ok(member)
 }
 
-/// Writes `member` back in place: every write but a join and a leave.
-fn rewrite(state: &mut State, member: proto::Member) {
-    let Ok(_) = state.put::<Members>(member);
+/// Changes the member of `node` where it stands: every write but a join
+/// and a leave.
+fn in_place(state: &mut State, node: &str, change: impl FnOnce(&mut proto::Member)) {
+    let _ = state.update::<Members, ()>(&String::from(node), change);
 }
 
 fn join(state: &mut State, change: proto::JoinNode) -> Applied {
@@ -980,18 +981,16 @@ fn join(state: &mut State, change: proto::JoinNode) -> Applied {
 }
 
 fn membership(state: &mut State, node: &str, to: proto::Membership) -> Applied {
-    let mut member = worker_at(state, node)?.clone();
-    member.set_membership(to);
-    rewrite(state, member);
+    worker_at(state, node)?;
+    in_place(state, node, |member| member.set_membership(to));
     settle_drains(state);
     Ok(Answer::of(worker_at(state, node)?))
 }
 
 fn placement(state: &mut State, node: &str, to: proto::Placement) -> Applied {
-    let mut member = worker_at(state, node)?.clone();
-    member.placement = Some(to as i32);
-    rewrite(state, member.clone());
-    Ok(Answer::of(&member))
+    worker_at(state, node)?;
+    in_place(state, node, |member| member.placement = Some(to as i32));
+    Ok(Answer::of(worker_at(state, node)?))
 }
 
 fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
@@ -1022,14 +1021,13 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
 }
 
 fn health(state: &mut State, change: proto::FoundHealth) -> Applied {
-    let mut member = member_at(state, &change.node)?.clone();
+    member_at(state, &change.node)?;
     let health = match change.found() {
         proto::Found::Alive => proto::Health::Alive,
         proto::Found::Dead => proto::Health::Dead,
     };
-    member.set_health(health);
-    rewrite(state, member.clone());
-    Ok(Answer::of(&member))
+    in_place(state, &change.node, |member| member.set_health(health));
+    Ok(Answer::of(member_at(state, &change.node)?))
 }
 
 fn settle_drains(state: &mut State) {
@@ -1046,18 +1044,17 @@ fn settle_drains(state: &mut State) {
         .iter()
         .filter_map(|machine| machine.on.as_deref())
         .collect();
-    let drained: Vec<proto::Member> = state
+    let drained: Vec<String> = state
         .table::<Members>()
         .on::<crate::state::MemberByMembership>(&draining)
-        .filter(|member| member_name(member).is_some_and(|name| !busy.contains(name)))
-        .map(|member| {
-            let mut member = member.clone();
-            member.set_membership(proto::Membership::Drained);
-            member
-        })
+        .filter_map(member_name)
+        .filter(|name| !busy.contains(name))
+        .map(String::from)
         .collect();
-    for member in drained {
-        rewrite(state, member);
+    for node in drained {
+        in_place(state, &node, |member| {
+            member.set_membership(proto::Membership::Drained);
+        });
     }
 }
 
@@ -1637,13 +1634,15 @@ fn empty(state: &mut State, layer: &str) -> Applied {
 
 fn built(state: &mut State, built: proto::Built) -> Applied {
     given(&built.node, "the node whose build is told")?;
-    match member_at(state, &built.node).cloned() {
-        Ok(mut member) => {
-            if member.build.as_deref() != Some(built.build.as_str()) || built.applies.is_some() {
-                member.applies = built.applies;
-            }
-            member.build = Some(built.build);
-            rewrite(state, member);
+    match member_at(state, &built.node) {
+        Ok(_) => {
+            in_place(state, &built.node, |member| {
+                if member.build.as_deref() != Some(built.build.as_str()) || built.applies.is_some()
+                {
+                    member.applies = built.applies;
+                }
+                member.build = Some(built.build);
+            });
         }
         Err(_) => {
             let changed = state.control_builds.get(&built.node) != Some(&built.build);
@@ -1746,10 +1745,10 @@ fn node_held(state: &mut State, change: proto::NodeHeld) -> Applied {
     if !crate::rules::second(state) {
         return Err(malformed("a change this build does not apply yet"));
     }
-    let mut member = member_at(state, &change.node)?.clone();
-    member.held = change.held.filter(|held| !held.is_empty());
-    rewrite(state, member.clone());
-    Ok(Answer::of(&member))
+    member_at(state, &change.node)?;
+    let held = change.held.filter(|held| !held.is_empty());
+    in_place(state, &change.node, |member| member.held = held);
+    Ok(Answer::of(member_at(state, &change.node)?))
 }
 
 #[cfg(test)]

@@ -203,30 +203,34 @@ pub fn on(state: &State, given: &str, need: Need, not: Option<&str>) -> Result<S
 
 pub fn capacity(state: &mut State, change: proto::Capacity) -> Applied {
     given(&change.node, "the worker whose room is told")?;
-    let mut member = worker_at(state, &change.node)?.clone();
-    member.cpus = (change.cpus != 0).then_some(change.cpus);
-    member.memory_total = (change.memory_total != 0).then_some(change.memory_total);
-    if change.memory_in_use.is_some() {
-        member.memory_in_use = change.memory_in_use;
-    }
-    if change.overcommit.is_some() {
-        member.overcommit = change.overcommit;
-    }
-    if change.memory_reclaimable.is_some() {
-        member.memory_reclaimable = change.memory_reclaimable;
-    }
-    if change.put_away_told || change.memory_put_away.is_some() || change.put_away_room.is_some() {
-        member.memory_put_away = change.memory_put_away;
-        member.put_away_room = change.put_away_room;
-    }
-    if change.disk_told || change.disk.is_some() {
-        member.disk = change.disk;
-        member.disk_used = change.disk_used;
-        member.disk_unpushed = change.disk_unpushed;
-        member.disk_cached = change.disk_cached;
-    }
-    let answer = Answer::of(&member);
-    let Ok(_) = state.put::<Members>(member);
+    worker_at(state, &change.node)?;
+    let _ = state.update::<Members, ()>(&change.node, |member| {
+        member.cpus = (change.cpus != 0).then_some(change.cpus);
+        member.memory_total = (change.memory_total != 0).then_some(change.memory_total);
+        if change.memory_in_use.is_some() {
+            member.memory_in_use = change.memory_in_use;
+        }
+        if change.overcommit.is_some() {
+            member.overcommit = change.overcommit;
+        }
+        if change.memory_reclaimable.is_some() {
+            member.memory_reclaimable = change.memory_reclaimable;
+        }
+        if change.put_away_told
+            || change.memory_put_away.is_some()
+            || change.put_away_room.is_some()
+        {
+            member.memory_put_away = change.memory_put_away;
+            member.put_away_room = change.put_away_room;
+        }
+        if change.disk_told || change.disk.is_some() {
+            member.disk = change.disk;
+            member.disk_used = change.disk_used;
+            member.disk_unpushed = change.disk_unpushed;
+            member.disk_cached = change.disk_cached;
+        }
+    });
+    let answer = Answer::of(worker_at(state, &change.node)?);
     super::room::seen(state, &change.volumes);
     if change.segment != 0
         && let Some(pool) = state.pools.get_mut(&change.node)
