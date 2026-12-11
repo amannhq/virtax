@@ -1006,7 +1006,7 @@ impl<K: Kind> Table<K> {
     /// Every row with its key and the number of its place in blob order, in
     /// key order: a walk of the whole kind, for a reader that makes what it
     /// follows by keys and places anew.
-    pub fn keyed(&self) -> impl Iterator<Item = (&K::Key, u64, &K::Row)> {
+    pub fn keyed_placed(&self) -> impl Iterator<Item = (&K::Key, u64, &K::Row)> {
         self.tallied(0, 0, 1);
         self.rows
             .iter()

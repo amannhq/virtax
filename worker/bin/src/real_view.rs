@@ -139,26 +139,26 @@ impl Index {
             making,
             ..Self::default()
         };
-        for (key, _, row) in agreed.table::<Pools>().keyed() {
+        for (key, _, row) in agreed.table::<Pools>().keyed_placed() {
             index
                 .pools
                 .insert(key.clone(), NodeName::from(row.node.as_str()));
         }
-        for (key, _, row) in agreed.table::<PoolSizes>().keyed() {
+        for (key, _, row) in agreed.table::<PoolSizes>().keyed_placed() {
             index
                 .sizes
                 .insert(key.clone(), PoolVolumeName::from(row.volume.as_str()));
         }
-        for (_, place, row) in agreed.table::<Volumes>().keyed() {
+        for (_, place, row) in agreed.table::<Volumes>().keyed_placed() {
             index.index_volume(row, place, &mut Dirty::default());
         }
-        for (key, place, row) in agreed.table::<PointsTaken>().keyed() {
+        for (key, place, row) in agreed.table::<PointsTaken>().keyed_placed() {
             index.index_taken(key, place, row, &mut Dirty::default());
         }
-        for (key, place, row) in agreed.table::<Regions>().keyed() {
+        for (key, place, row) in agreed.table::<Regions>().keyed_placed() {
             index.index_region(key, place, &row.region, &mut Dirty::default());
         }
-        for (key, place, row) in agreed.table::<Machines>().keyed() {
+        for (key, place, row) in agreed.table::<Machines>().keyed_placed() {
             index.index_machine(key, place, row, &mut Dirty::default());
         }
         for (position, segment) in agreed.segments().positioned() {
@@ -167,7 +167,7 @@ impl Index {
                 (segment.on.clone(), segment.at, place_layer(segment)),
             );
         }
-        for (key, _, row) in agreed.table::<Images>().keyed() {
+        for (key, _, row) in agreed.table::<Images>().keyed_placed() {
             index.index_image(key, Some(row));
         }
         index
