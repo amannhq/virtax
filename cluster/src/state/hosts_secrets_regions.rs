@@ -25,7 +25,20 @@ crate::index!(
         .as_ref()
         .map(|to| to.machine.clone())
 );
-crate::indexes!(pub HostIndexes for Hosts { HostByMachine; unique HostByHostname });
+crate::index!(
+    /// A host by the certificate it shows.
+    pub HostByCertificate on Hosts: String = |host: &proto::Host| host.certificate.clone()
+);
+crate::index!(
+    /// A host by the zone the cluster answers its name in.
+    pub HostByZone on Hosts: String = |host: &proto::Host| match &host.dns {
+        Some(proto::host::Dns::Cluster(by)) => Some(by.zone.clone()),
+        _ => None,
+    }
+);
+crate::indexes!(pub HostIndexes for Hosts {
+    HostByMachine, HostByCertificate, HostByZone; unique HostByHostname
+});
 
 impl Field for Hosts {
     const FIELD: &'static str = "hosts";
@@ -41,7 +54,7 @@ impl Kind for Hosts {
     }
 }
 
-impl Feeds for Hosts {}
+crate::ordered!(Hosts => "hosts_taken");
 
 impl Table<Hosts> {
     /// The host of `hostname`, if any.
@@ -62,15 +75,56 @@ impl Field for Zones {
     type Row = proto::Zone;
 }
 
+crate::index!(
+    /// A zone by its domain's labels, last first, joined by dots: the zones
+    /// a name is under hold one of its own labels' runs from the last, and
+    /// the zones under a domain lie together after its own.
+    pub ZoneByDomain on Zones: String = |zone: &proto::Zone| Some(labels_last_first(&zone.domain))
+);
+crate::indexes!(pub ZoneIndexes for Zones { ZoneByDomain });
+
+/// `name`'s labels, last first, joined by dots: `a.example.com` is
+/// `com.example.a`. A name is under a domain (it is the domain or ends with
+/// a dot and the domain) exactly when the domain's labels are the last of
+/// its own.
+pub fn labels_last_first(name: &str) -> String {
+    name.split('.').rev().collect::<Vec<_>>().join(".")
+}
+
 impl Kind for Zones {
-    type Indexes = NoIndexes;
+    type Indexes = ZoneIndexes;
 
     fn key(row: &proto::Zone) -> String {
         row.id.clone()
     }
 }
 
-impl Feeds for Zones {}
+crate::ordered!(Zones => "zones_taken");
+
+impl Table<Zones> {
+    /// The zones `name` is under, in blob order: the first is the one that
+    /// holds the name.
+    pub fn over(&self, name: &str) -> impl DoubleEndedIterator<Item = &proto::Zone> {
+        let labels: Vec<&str> = name.split('.').rev().collect();
+        let mut keys: Vec<String> = Vec::new();
+        for last in 1..=labels.len() {
+            keys.extend(
+                self.on::<ZoneByDomain>(&labels[..last].join("."))
+                    .map(|zone| zone.id.clone()),
+            );
+        }
+        self.in_order_of(&keys).collect::<Vec<_>>().into_iter()
+    }
+
+    /// The zones `domain` is under or that are under it, in blob order.
+    pub fn overlapping(&self, domain: &str) -> impl DoubleEndedIterator<Item = &proto::Zone> {
+        let own = labels_last_first(domain);
+        let below = format!("{own}.")..format!("{own}/");
+        let mut keys: Vec<String> = self.over(domain).map(|zone| zone.id.clone()).collect();
+        keys.extend(self.by::<ZoneByDomain>(below).map(|zone| zone.id.clone()));
+        self.in_order_of(&keys).collect::<Vec<_>>().into_iter()
+    }
+}
 
 /// The certificates the cluster shows, by id, with their sealed keys: each
 /// is put last when made and written in place after.
@@ -82,7 +136,41 @@ crate::index!(
         .alone
         .clone()
 );
-crate::indexes!(pub CertificateIndexes for Certificates { CertificateByAlone });
+crate::index!(
+    /// A certificate kept in secrets by each secret it is kept in, as
+    /// (store, name).
+    pub CertificateBySecret on Certificates: (String, String) = |kept: &proto::KeptCertificate| kept
+        .certificate
+        .as_ref()
+        .and_then(|certificate| match &certificate.source {
+            Some(proto::certificate::Source::Secrets(from)) => Some(from),
+            _ => None,
+        })
+        .into_iter()
+        .flat_map(|from| from.certificate.iter().chain(from.key.iter()))
+        .map(|secret| (secret.store.clone(), secret.name.clone()))
+        .collect::<std::collections::BTreeSet<_>>()
+);
+crate::index!(
+    /// A certificate by its state, for counting each state's certificates.
+    pub CertificateByState on Certificates: i32 = |kept: &proto::KeptCertificate| kept
+        .certificate
+        .as_ref()
+        .map(|certificate| certificate.state)
+);
+crate::index!(
+    /// An issued certificate by when it expires, as (seconds, nanos): the
+    /// first is the soonest to expire.
+    pub CertificateIssuedByExpiry on Certificates: (i64, i32) = |kept: &proto::KeptCertificate| kept
+        .certificate
+        .as_ref()
+        .filter(|certificate| certificate.state() == proto::certificate::State::Issued)
+        .and_then(|certificate| certificate.expires.as_ref())
+        .map(|expires| (expires.seconds, expires.nanos))
+);
+crate::indexes!(pub CertificateIndexes for Certificates {
+    CertificateByAlone, CertificateBySecret, CertificateByState, CertificateIssuedByExpiry
+});
 
 impl Field for Certificates {
     const FIELD: &'static str = "certificates";
@@ -105,7 +193,7 @@ impl Kind for Certificates {
     }
 }
 
-impl Feeds for Certificates {}
+crate::ordered!(Certificates => "certificates_taken");
 
 /// The stores of secrets, by id, with their sealed values: each is put last
 /// when made and written in place after.
@@ -132,7 +220,7 @@ impl Kind for Stores {
     }
 }
 
-impl Feeds for Stores {}
+crate::ordered!(Stores => "stores_taken");
 
 /// The API keys, by id, with the hash of each one's secret: each is put
 /// last when made and written in place after.
@@ -174,7 +262,7 @@ impl Kind for Keys {
     }
 }
 
-impl Feeds for Keys {}
+crate::ordered!(Keys => "keys_taken");
 
 impl Table<Keys> {
     /// The keys whose secret hashes to `hash`, in blob order.
@@ -200,8 +288,19 @@ impl Field for Credentials {
     type Row = proto::KeptCredential;
 }
 
+crate::index!(
+    /// A credential whose password is a secret by that secret, as (store,
+    /// name).
+    pub CredentialBySecret on Credentials: (String, String) = |kept: &proto::KeptCredential| kept
+        .credential
+        .as_ref()
+        .and_then(|credential| credential.secret.as_ref())
+        .map(|secret| (secret.store.clone(), secret.name.clone()))
+);
+crate::indexes!(pub CredentialIndexes for Credentials { CredentialBySecret });
+
 impl Kind for Credentials {
-    type Indexes = NoIndexes;
+    type Indexes = CredentialIndexes;
 
     fn key(row: &proto::KeptCredential) -> String {
         row.credential
@@ -215,7 +314,7 @@ impl Kind for Credentials {
     }
 }
 
-impl Feeds for Credentials {}
+crate::ordered!(Credentials => "credentials_taken");
 
 /// A machine's memory region as the agreed state lists it, with its ordinal
 /// among the regions its machine reported: written and read as the
