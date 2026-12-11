@@ -254,6 +254,7 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Host.Point": ["host", "to.machine", "to.port"],
   "Port.Allocate": ["range", "address", "port.port_or_range", "port.port", "port.ports.from", "port.ports.to", "to.machine", "to.net", "to.port"],
   "Port.Point": ["port", "to.machine", "to.net", "to.port"],
+  "Machine.Names": ["machine", "net", "names[]"],
   "Gateway.Create": ["range", "address", "port.port_or_range", "port.port", "port.ports.from", "port.ports.to", "to", "keys[].key", "keys[].users[]"],
   "Gateway.List": ["range", "machine"],
   "Gateway.Authorize": ["gateway", "key", "users[]"],
@@ -984,6 +985,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Machine.Create": ({ request }) => {
+      if (!request["start"]?.["from"]) throw new Failed("invalid", "the request leaves out start", { field: "start" }, "virtax.NotGiven");
       devicesWithin(request["devices"], (index) => `devices[${index}]`);
       limited(request["described"]);
       const start: W = request["start"];

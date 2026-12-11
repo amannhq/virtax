@@ -22,6 +22,8 @@ export type Failure = { readonly message: string } & (
   | { class: "missing"; code: "no-such-key"; key: string }
   | { class: "missing"; code: "no-such-pairing" }
   | { class: "missing"; code: "no-such-exec"; exec: string }
+  | { class: "missing"; code: "no-such-service"; service: string }
+  | { class: "missing"; code: "nothing-listens" }
   | { class: "conflict"; code: "exec-name-taken"; exec: string }
   | { class: "missing"; code: "no-such-secret"; store: StoreId; name: string }
   | { class: "missing"; code: "no-such-credential"; credential: CredentialId }
