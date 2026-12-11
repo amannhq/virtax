@@ -4301,6 +4301,30 @@ pub fn segment_of(state: &proto::State, pool: &proto::WorkerPool) -> u64 {
         .unwrap_or(SEGMENT)
 }
 
+/// How many places held or sealed lie in `stretches` (on `pool` alone when
+/// given), each place listed counted once however many of the stretches it
+/// lies in: the places in them read, no other.
+pub fn taken_in(places: Segments<'_>, stretches: &[proto::PoolStretch], pool: Option<&str>) -> u64 {
+    let mut spans: Vec<(&str, u64, u64)> = stretches
+        .iter()
+        .filter(|stretch| pool.is_none_or(|pool| stretch.pool == pool))
+        .filter(|stretch| stretch.from < stretch.to)
+        .map(|stretch| (stretch.pool.as_str(), stretch.from, stretch.to))
+        .collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(&str, u64, u64)> = Vec::with_capacity(spans.len());
+    for (on, from, to) in spans {
+        match merged.last_mut() {
+            Some(last) if last.0 == on && from <= last.2 => last.2 = last.2.max(to),
+            _ => merged.push((on, from, to)),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(on, from, to)| u64::try_from(places.used_in(on, from, to)).unwrap_or(u64::MAX))
+        .fold(0, u64::saturating_add)
+}
+
 pub fn pool_of(state: &State, worker: &str) -> Option<(u64, u64)> {
     let pool = state.pools.get(worker)?;
     let total: u64 = pool
@@ -4308,16 +4332,8 @@ pub fn pool_of(state: &State, worker: &str) -> Option<(u64, u64)> {
         .iter()
         .map(|stretch| stretch.to.saturating_sub(stretch.from))
         .fold(0, u64::saturating_add);
-    let held = state
-        .segments()
-        .taken()
-        .filter(|(on, at)| {
-            pool.stretches
-                .iter()
-                .any(|stretch| stretch.pool == *on && (stretch.from..stretch.to).contains(at))
-        })
-        .count();
-    let used = (held as u64).saturating_mul(segment_of(state, pool));
+    let held = taken_in(state.segments(), &pool.stretches, None);
+    let used = held.saturating_mul(segment_of(state, pool));
     Some((total, total.saturating_sub(used)))
 }
 

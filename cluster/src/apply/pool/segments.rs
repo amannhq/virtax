@@ -11,14 +11,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{layer_of, proto};
-use crate::state::places::{ByHolder, ByLayer, LayerKey};
-use crate::state::{Places, State};
+use crate::state::places::{ByHolder, ByLayer, CHUNK, LayerKey};
+use crate::state::{Derived, Places, State, Taken};
 use proto::segment::{Held, Use};
 
 /// The pool's places as a state lists them.
 #[derive(Clone, Copy)]
 pub struct Segments<'a> {
     places: &'a Places,
+    counted: &'a Derived,
 }
 
 /// How many places of a pool volume are held and sealed.
@@ -29,8 +30,8 @@ pub struct Counts {
 }
 
 impl<'a> Segments<'a> {
-    pub(crate) fn of(places: &'a Places) -> Self {
-        Self { places }
+    pub(crate) fn of(places: &'a Places, counted: &'a Derived) -> Self {
+        Self { places, counted }
     }
 
     /// How many places are listed.
@@ -195,16 +196,37 @@ impl<'a> Segments<'a> {
     }
 
     /// How many of the places of pool volume `on` from `from` up to `to` are
-    /// held or sealed, each place listed counted.
+    /// held or sealed, each place listed counted: the counts of the grid's
+    /// chunks it covers whole read, and the places at its two edges.
     pub fn used_in(self, on: &str, from: u64, to: u64) -> usize {
-        self.places
-            .rows()
-            .filter(|segment| {
-                segment.on == on
-                    && (from..to).contains(&segment.at)
-                    && matches!(segment.r#use, Some(Use::Held(_) | Use::Sealed(_)))
-            })
-            .count()
+        let edge = |from: u64, to: u64| {
+            self.places
+                .listed_in(on, from, to)
+                .filter(|(_, place)| matches!(place.r#use, Some(Use::Held(_) | Use::Sealed(_))))
+                .count()
+        };
+        if from >= to {
+            return 0;
+        }
+        let (first, end) = (from.div_ceil(CHUNK), to / CHUNK);
+        let covered = first
+            .checked_mul(CHUNK)
+            .zip(end.checked_mul(CHUNK))
+            .filter(|_| first < end);
+        let Some((whole_from, whole_to)) = covered else {
+            return edge(from, to);
+        };
+        let whole =
+            usize::try_from(self.counted.pool_taken_chunks(on, first, end)).unwrap_or(usize::MAX);
+        whole
+            .saturating_add(edge(from, whole_from))
+            .saturating_add(edge(whole_to, to))
+    }
+
+    /// How many places of pool volume `on` are held or sealed, each place
+    /// listed counted.
+    pub fn used_on(self, on: &str) -> u64 {
+        self.counted.pool_taken_on(on)
     }
 
     /// Every place held or sealed, as (pool volume, at), in position order.
@@ -217,25 +239,24 @@ impl<'a> Segments<'a> {
 
     /// The pool volumes some place is listed on, by name.
     pub fn volumes(self) -> BTreeSet<&'a str> {
-        self.places
-            .rows()
-            .map(|segment| segment.on.as_str())
-            .collect()
+        self.counted.pool_volumes().collect()
     }
 
     /// For each pool volume a place is listed on, by name, how many of its
     /// places are held and sealed.
     pub fn counts(self) -> BTreeMap<&'a str, Counts> {
-        let mut counts: BTreeMap<&'a str, Counts> = BTreeMap::new();
-        for segment in self.places.rows() {
-            let counted = counts.entry(segment.on.as_str()).or_default();
-            match segment.r#use {
-                Some(Use::Held(_)) => counted.held += 1,
-                Some(Use::Sealed(_)) => counted.sealed += 1,
-                Some(Use::Free(_)) | None => {}
-            }
-        }
-        counts
+        self.counted
+            .pool_volumes()
+            .map(|on| {
+                (
+                    on,
+                    Counts {
+                        held: self.counted.pool_used(on, Taken::Held),
+                        sealed: self.counted.pool_used(on, Taken::Sealed),
+                    },
+                )
+            })
+            .collect()
     }
 }
 

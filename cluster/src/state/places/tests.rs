@@ -829,3 +829,49 @@ fn the_places_indexes_agree_with_a_scan_after_every_write_and_in_every_copy() {
         }
     }
 }
+
+#[test]
+fn what_the_places_feed_is_what_their_rows_make_after_every_write() {
+    use crate::state::derived::Taken;
+    use crate::state::tests::derived::fed_by_writes_is_built_again;
+    let layer = |n: u64| proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::Disk(format!("d{n}"))),
+    };
+    fed_by_writes_is_built_again(
+        2_000,
+        |state, dice| {
+            let on = format!("storage-{}", dice.roll(2));
+            let at = dice.roll(30) * GRID + if dice.roll(9) == 0 { 4096 } else { 0 };
+            let by = format!("w{}", dice.roll(2));
+            let named = layer(dice.roll(4));
+            match dice.roll(5) {
+                0 | 1 => state.hold(
+                    &on,
+                    at,
+                    &held(&by, &format!("d{}", dice.roll(4))).expect("held"),
+                ),
+                2 => state.give_back(&by, Some(&named), &[proto::SegmentAt { on, at }]),
+                3 => state.seal_layer(&named),
+                _ => state.free_layer(&named, dice.roll(2) == 0),
+            }
+        },
+        |state| {
+            let mut wanted = crate::state::Derived::default();
+            for place in state.segments().iter() {
+                wanted.pool_volumes.add(place.on.clone());
+                let taken = match place.r#use {
+                    Some(Use::Held(_)) => Some(Taken::Held),
+                    Some(Use::Sealed(_)) => Some(Taken::Sealed),
+                    Some(Use::Free(_)) | None => None,
+                };
+                if let Some(taken) = taken {
+                    wanted.pool_uses.add((place.on.clone(), taken));
+                    wanted
+                        .pool_chunks
+                        .add((place.on.clone(), place.at / super::CHUNK));
+                }
+            }
+            wanted
+        },
+    );
+}

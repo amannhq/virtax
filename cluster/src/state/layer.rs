@@ -324,7 +324,7 @@ impl State {
 
     /// The pool's places as the state lists them, in the state's order.
     pub fn segments(&self) -> crate::apply::Segments<'_> {
-        crate::apply::Segments::of(PoolPlaces::holding(&self.tables))
+        crate::apply::Segments::of(PoolPlaces::holding(&self.tables), &self.derived)
     }
 
     /// The agreed state but its kinds held as tables, to write.

@@ -125,7 +125,7 @@ pub mod places;
 pub mod table;
 pub mod touched;
 
-pub use derived::{Counted, Derived, LayerRef};
+pub use derived::{Counted, Derived, LayerRef, Taken};
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
 };
