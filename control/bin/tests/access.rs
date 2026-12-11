@@ -593,3 +593,127 @@ async fn a_sign_in_and_a_pairing_outlast_a_restart_of_the_control_node() {
     drop((api, signed_in));
     assert!(running.stop().await.success());
 }
+
+/// Who a person is, as control says it, comes from the newest session they
+/// started, whatever order the sessions' hashes sort in: the same person
+/// signs in with one email, then another, until the session whose hash sorts
+/// last carries another email than the newest one.
+#[tokio::test]
+async fn a_person_is_who_their_newest_session_says_whatever_the_hashes() {
+    use sha2::{Digest, Sha256};
+    let directory = tempfile::tempdir().unwrap();
+    let address = loopback();
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
+        .await
+        .unwrap();
+    let provider = Provider {
+        issuer: format!("http://{}", listener.local_addr().unwrap()),
+        nonces: Arc::default(),
+        people: Arc::default(),
+    };
+    let routes = Router::new()
+        .route("/.well-known/openid-configuration", get(discovery))
+        .route("/token", post(token))
+        .with_state(provider.clone());
+    tokio::spawn(async move { axum::serve(listener, routes).await });
+    let config = directory.path().join("control.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [common]
+            controls = [{{ name = "ctl-0", at = "{address}" }}]
+            kek = "kek"
+            node_key = "node-key"
+
+            [common.sign_in]
+            issuer = "{issuer}"
+            client = "{CLIENT}"
+            console = "{CONSOLE}"
+
+            [own]
+            name = "ctl-0"
+            at = "{address}"
+            listen = "{address}"
+            keep = "{keep}"
+            "#,
+            issuer = provider.issuer,
+            keep = directory.path().join("keep").display()
+        ),
+    )
+    .unwrap();
+    let mut running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-control"),
+        &["--config", config.to_str().unwrap()],
+    );
+    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+    let mut open = AccessClient::new(api.clone());
+    let emails = ["ada@virtax.test", "ada@elsewhere.test"];
+    let mut sessions: Vec<(Vec<u8>, String, String)> = Vec::new();
+    for n in 0..40 {
+        let begun = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                match open.begin(access::BeginRequest {}).await {
+                    Ok(begun) => return begun.into_inner(),
+                    Err(status) if status.code() == Code::Unavailable => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Err(status) => panic!("begin failed: {status}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let at = url::Url::parse(&begun.at).unwrap();
+        let asked: HashMap<String, String> = at.query_pairs().into_owned().collect();
+        let code = format!("code-{n}");
+        let email = emails[n % 2];
+        provider
+            .nonces
+            .lock()
+            .unwrap()
+            .insert(code.clone(), asked["nonce"].clone());
+        provider
+            .people
+            .lock()
+            .unwrap()
+            .insert(code.clone(), (email.to_owned(), serde_json::json!(true)));
+        let session = open
+            .finish(access::FinishRequest {
+                attempt: begun.attempt.clone(),
+                answer: format!("{CONSOLE}/?code={code}&state={}", begun.attempt),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        sessions.push((
+            Sha256::digest(session.token.as_bytes()).to_vec(),
+            email.to_owned(),
+            session.token,
+        ));
+        let last_by_hash = sessions.iter().max().map(|(_, email, _)| email.clone());
+        if n > 0 && last_by_hash.as_deref() != Some(email) {
+            break;
+        }
+    }
+    let (_, newest, token) = sessions.last().cloned().unwrap();
+    let (_, by_hash, _) = sessions.iter().max().cloned().unwrap();
+    assert_ne!(
+        newest, by_hash,
+        "the session whose hash sorts last carries another email than the newest"
+    );
+    let me = access(&api, &token)
+        .me(access::MeRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    let person = me.person.unwrap();
+    assert_eq!(person.id, "person-1");
+    assert_eq!(
+        person.email,
+        newest,
+        "after {} sign-ins, the newest session's email",
+        sessions.len()
+    );
+    running.stop().await;
+}
