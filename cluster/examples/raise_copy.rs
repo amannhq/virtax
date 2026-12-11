@@ -12,7 +12,7 @@
 
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::{Change, RaiseRules, change};
-use virtax_cluster::state::{Machines, State};
+use virtax_cluster::state::State;
 
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -51,9 +51,6 @@ fn main() -> std::io::Result<()> {
     let mut differ = Vec::new();
     macro_rules! part {
         ($($name:ident),*) => { $( if before.$name != after.$name { differ.push(stringify!($name)); } )* };
-    }
-    if before.table::<Machines>() != after.table::<Machines>() {
-        differ.push("machines");
     }
     part!(
         rules,
@@ -94,6 +91,7 @@ fn main() -> std::io::Result<()> {
         called_off,
         asked_on
     );
+    differ.extend(before.differing_tables(&after));
     let mut rest = after.clone();
     rest.rules = before.rules;
     let only_rules = rest == before;

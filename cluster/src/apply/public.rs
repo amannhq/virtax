@@ -1,10 +1,9 @@
-use crate::state::State;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::{
-    Answer, Applied, Refusal, described, fresh_id, given, inside_of, machine_at, malformed, model,
-    nets, proto, removed, secret_exists, update, within_limits,
+    Answer, Applied, Refusal, State, described, fresh_id, given, inside_of, machine_at, malformed,
+    model, nets, proto, removed, secret_exists, update, within_limits,
 };
 use proto::certificate::{FromIssuer, FromSecrets, Source};
 use proto::dns_record::By;

@@ -5,15 +5,18 @@
 //! rest.
 
 use super::kinds::Feeds;
-use super::table::{Kind, NoIndexes};
+use super::table::{Field, Kind, NoIndexes};
 use crate::proto;
 
 pub struct Machines;
 
-impl Kind for Machines {
+impl Field for Machines {
     const FIELD: &'static str = "machines";
     type Key = String;
     type Row = proto::Placed;
+}
+
+impl Kind for Machines {
     type Indexes = NoIndexes;
 
     fn key(row: &proto::Placed) -> String {
