@@ -1967,6 +1967,14 @@ impl Log {
 /// places held by a worker that is no member, and for seeds 7 and 8 a place
 /// off the grid of every worker's segments and one beyond a pebibyte.
 pub fn start(rules: u32, seed: u64) -> Vec<u8> {
+    if seed == 9 {
+        return prost::Message::encode_to_vec(&proto::State {
+            rules,
+            images: idle_out_of_key_order(),
+            image_names: 3,
+            ..Default::default()
+        });
+    }
     if !(5..=8).contains(&seed) && seed < 10 {
         return prost::Message::encode_to_vec(&proto::State {
             rules,
@@ -2024,6 +2032,26 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
 
 /// The agreed state's field number of its places.
 const PLACES_FIELD: u32 = 16;
+
+/// Three images made and named by no volume, listed out of the order of
+/// their digests (b, a, c), for seed 9's start: the first settle gives each
+/// a fresh name in one pass, in the order the images are listed.
+fn idle_out_of_key_order() -> Vec<proto::ImageLayer> {
+    ["b", "a", "c"]
+        .iter()
+        .enumerate()
+        .map(|(at, hex)| {
+            let digest = hex.repeat(64);
+            proto::ImageLayer {
+                digest: format!("sha256:{digest}"),
+                layer: format!("image-{}-n{}", &digest[..24], at + 1),
+                made: true,
+                generation: 1,
+                ..Default::default()
+            }
+        })
+        .collect()
+}
 
 /// What a state kept by builds before the refusals that keep them out may
 /// hold beside its places: two images made and named by no volume, so that
@@ -2208,6 +2236,8 @@ impl Log {
             self.covered_certificates(round);
             self.covered_pairing(round);
             self.covered_many(round);
+            self.covered_images(round);
+            self.covered_stamps(round, &machine, &on);
         }
     }
 
@@ -3341,6 +3371,131 @@ impl Log {
             }],
             made: self.time(),
         }));
+    }
+
+    /// Disks of images whose order reaches what is agreed: two images made,
+    /// the first one's disk removed while the second's stays, so that the
+    /// first settles before one that does not; and three disks of one image
+    /// whose ids are not in the order they were made, the maker removed while
+    /// it makes, so that the next maker is the first made of the others.
+    fn covered_images(&mut self, round: u64) {
+        let made_from = |log: &mut Log, disk: &str, image: &str| {
+            log.push(C::DiskFromImage(proto::DiskFromImage {
+                id: String::from(disk),
+                made: log.time(),
+                image: String::from(image),
+                credentials: None,
+                described: None,
+                live: format!("{disk}-live"),
+                credential: String::new(),
+            }));
+        };
+        let digest = |hex: &str| format!("sha256:{}", hex.repeat(64 / hex.len()));
+        let pair = [
+            (
+                format!("dimg{round}a"),
+                format!("registry.example/settles{round}:1"),
+                digest(&format!("e{round}")),
+            ),
+            (
+                format!("dimg{round}b"),
+                format!("registry.example/stays{round}:1"),
+                digest(&format!("f{round}")),
+            ),
+        ];
+        for (disk, image, digest) in &pair {
+            made_from(self, disk, image);
+            self.report(Reported::Resolved(proto::reported::Resolved {
+                disk: disk.clone(),
+                digest: digest.clone(),
+            }));
+            self.report(Reported::Ready(proto::ReadyDisk {
+                disk: disk.clone(),
+                size: 1 << 30,
+                says: Some(model::ImageSays {
+                    image: image.clone(),
+                    command: vec![String::from("/bin/sh")],
+                    ..Default::default()
+                }),
+            }));
+        }
+        self.push(C::RemoveDisk(proto::RemoveDisk {
+            disk: pair[0].0.clone(),
+        }));
+        let image = format!("registry.example/makers{round}:1");
+        let shared = digest(&format!("{:x}", 7 + round));
+        let makers = [
+            format!("dmk{round}x5"),
+            format!("dmk{round}x9"),
+            format!("dmk{round}x10"),
+        ];
+        for disk in &makers {
+            made_from(self, disk, &image);
+            self.report(Reported::Resolved(proto::reported::Resolved {
+                disk: disk.clone(),
+                digest: shared.clone(),
+            }));
+        }
+        self.push(C::RemoveDisk(proto::RemoveDisk {
+            disk: makers[0].clone(),
+        }));
+        self.report(Reported::Ready(proto::ReadyDisk {
+            disk: makers[1].clone(),
+            size: 1 << 30,
+            says: Some(model::ImageSays {
+                image,
+                command: vec![String::from("/bin/sh")],
+                ..Default::default()
+            }),
+        }));
+    }
+
+    /// Stamped reports a worker sends that are refused for not being its
+    /// own: a machine's that is neither on it nor moving to it, and a freeze
+    /// of a volume it neither holds nor opens; each followed by a report of
+    /// the same worker at the sequence refused, which the stamp the refusal
+    /// still advanced makes a repeat.
+    fn covered_stamps(&mut self, round: u64, machine: &str, on: &str) {
+        let other = WORKERS
+            .iter()
+            .find(|worker| **worker != on)
+            .copied()
+            .unwrap_or(WORKERS[0]);
+        let refused = [
+            Reported::Transition(proto::Transition {
+                machine: String::from(machine),
+                to: model::Phase::Running as i32,
+                on: String::from(other),
+            }),
+            Reported::Waiting(proto::reported::Waiting {
+                machine: String::from(machine),
+                why: Some(format!("not its own, {round}")),
+            }),
+            Reported::Frozen(proto::reported::Frozen {
+                frozen: self
+                    .running
+                    .iter()
+                    .rev()
+                    .find(|(name, _, _)| name == machine)
+                    .map(|(_, disk, _)| disk.clone())
+                    .unwrap_or_default(),
+                live: format!("stamped{round}-live"),
+            }),
+        ];
+        for report in refused {
+            self.stamped(other, report, None);
+            let sequence = self.sequence;
+            self.push(C::Reported(proto::Reported {
+                reported: Some(Reported::Here(proto::reported::Here {
+                    here: format!("{machine}-stamp{round}"),
+                    on: String::from(other),
+                })),
+                by: String::from(other),
+                incarnation: 1,
+                sequence,
+                made_of: None,
+            }));
+        }
     }
 
     fn covered_many(&mut self, round: u64) {
