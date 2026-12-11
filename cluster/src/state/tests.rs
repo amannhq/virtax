@@ -1671,6 +1671,42 @@ fn the_kinds_held_are_the_fields_the_protocol_leaves_out_of_the_rest() {
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftInTheRest {
+    OneValue,
+    ListAwaitingItsTable,
+}
+
+const REST: &[(&str, LeftInTheRest)] = &[
+    ("machines", LeftInTheRest::ListAwaitingItsTable),
+    ("regions", LeftInTheRest::ListAwaitingItsTable),
+    ("image_names", LeftInTheRest::OneValue),
+    ("rules", LeftInTheRest::OneValue),
+];
+
+#[test]
+fn the_fields_left_in_the_rest_are_the_ones_listed_and_no_other() {
+    let rest: Vec<&str> = proto::STATE_FIELDS
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !proto::HELD_FIELDS.contains(name))
+        .collect();
+    let unlisted: Vec<&str> = rest
+        .iter()
+        .copied()
+        .filter(|name| !REST.iter().any(|(listed, _)| listed == name))
+        .collect();
+    let gone: Vec<&str> = REST
+        .iter()
+        .map(|(listed, _)| *listed)
+        .filter(|listed| !rest.contains(listed))
+        .collect();
+    assert!(
+        unlisted.is_empty() && gone.is_empty(),
+        "fields of the agreed state neither held as tables nor listed as left in the rest: {unlisted:?}; listed as left in the rest but held as tables or no field any more: {gone:?}"
+    );
+}
+
 #[test]
 fn a_kind_is_reached_by_its_field_for_its_length_its_order_and_how_two_states_differ() {
     let mut state = State::from(proto::State::default());
