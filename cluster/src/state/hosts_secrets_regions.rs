@@ -318,8 +318,6 @@ impl super::State {
             .into_iter()
             .map(|region| Region { ordinal: 0, region })
             .collect();
-        for row in Regions::taken_in(rows) {
-            let Ok(_) = self.put::<Regions>(row);
-        }
+        let Ok(()) = self.put_many::<Regions>(Regions::taken_in(rows));
     }
 }
