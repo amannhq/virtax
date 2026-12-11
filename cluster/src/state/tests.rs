@@ -1345,5 +1345,6 @@ mod bytes;
 mod derived;
 mod hosts_secrets_regions;
 mod indexes;
+mod paired;
 mod walk;
 mod writes;
