@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use virtax_cluster::proto::{Change, CreateNetwork, ProposeRequest, change};
+use virtax_cluster::state::Networks;
 use virtax_cluster::{
     Cluster, Common, Control, LARGEST_CHANGE, Learner, Node, NodeAddress, NodeName, NotProposed,
     Position, Worker, ports,
@@ -154,9 +155,9 @@ async fn an_entry_near_the_largest_size_and_the_small_ones_after_it_reach_a_lear
         for n in 0..20 {
             assert!(
                 state
-                    .networks
-                    .iter()
-                    .any(|known| known.id == format!("small-{n}")),
+                    .table::<Networks>()
+                    .get(&format!("small-{n}"))
+                    .is_some(),
                 "small-{n} reached the learner"
             );
         }
@@ -211,8 +212,13 @@ async fn a_proposal_over_the_largest_size_is_refused_and_the_next_change_still_r
         reached(&leader.cluster, next).await;
         reached(&learner.cluster, next).await;
         let (_, state) = learner.cluster.repository().agreed();
-        assert!(state.networks.iter().any(|known| known.id == "after"));
-        assert!(state.networks.iter().all(|known| known.id.len() < 64));
+        assert!(state.table::<Networks>().get(&String::from("after")).is_some());
+        assert!(
+            state
+                .table::<Networks>()
+                .in_order()
+                .all(|known| known.id.len() < 64)
+        );
         learner.stop.cancel();
         leader.stop.cancel();
     })

@@ -6,9 +6,10 @@ use rcgen::{CertificateParams, Issuer, KeyPair};
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::configuration::{self, Ca};
 use virtax_cluster::proto::{
-    Certificate, CertificateFailed, CertificateIssued, Health, KeptCertificate, RangeUse, State,
+    Certificate, CertificateFailed, CertificateIssued, Health, KeptCertificate, RangeUse,
     certificate, change::Change, learner,
 };
+use virtax_cluster::state::State;
 use x509_parser::pem::parse_x509_pem;
 
 use crate::acme;
@@ -115,8 +116,8 @@ fn provable(state: &State, hostnames: &[String], challenge: configuration::Chall
     match challenge {
         configuration::Challenge::Dns01 => {
             let answered = state
-                .listeners
-                .iter()
+                .table::<virtax_cluster::state::Listeners>()
+                .in_order()
                 .any(|listener| listener.dns.is_some() && alive.contains(listener.node.as_str()));
             answered
                 && hostnames
@@ -125,8 +126,8 @@ fn provable(state: &State, hostnames: &[String], challenge: configuration::Chall
         }
         configuration::Challenge::Http01 => {
             let held = state
-                .ranges
-                .iter()
+                .table::<virtax_cluster::state::Ranges>()
+                .in_order()
                 .filter(|range| range.r#use() == RangeUse::Hosts)
                 .flat_map(|range| &range.held)
                 .any(|held| alive.contains(held.by.as_str()));
@@ -145,8 +146,8 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
     match challenge {
         configuration::Challenge::Dns01 => {
             let answered = state
-                .listeners
-                .iter()
+                .table::<virtax_cluster::state::Listeners>()
+                .in_order()
                 .any(|listener| listener.dns.is_some() && alive.contains(listener.node.as_str()));
             std::iter::once(answered)
                 .chain(hostnames.iter().map(|name| {
@@ -159,8 +160,8 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
         }
         configuration::Challenge::Http01 => {
             let held = state
-                .ranges
-                .iter()
+                .table::<virtax_cluster::state::Ranges>()
+                .in_order()
                 .filter(|range| range.r#use() == RangeUse::Hosts)
                 .flat_map(|range| &range.held)
                 .any(|held| alive.contains(held.by.as_str()));

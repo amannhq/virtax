@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use virtax_cluster::proto::{Change, CreateNetwork, change};
+use virtax_cluster::state::Networks;
 use virtax_cluster::{Cluster, Common, Control, Node, Position, ports};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -204,7 +205,7 @@ async fn a_learner_whose_copy_was_lost_learns_everything_again() {
         let second = propose(&control.cluster, network("net-2")).await;
         reached(&again.cluster, second).await;
         let (_, state) = again.cluster.repository().agreed();
-        assert_eq!(state.networks.len(), 3);
+        assert_eq!(state.table::<Networks>().len(), 3);
         again.stop.cancel();
         control.stop.cancel();
     })
@@ -273,7 +274,7 @@ async fn a_learner_on_an_empty_copy_is_told_of_the_state_a_snapshot_gives_it_wit
         );
         assert!(told >= last);
         let (_, state) = again.cluster.repository().agreed();
-        assert_eq!(state.networks.len(), 2);
+        assert_eq!(state.table::<Networks>().len(), 2);
         again.stop.cancel();
         control.stop.cancel();
     })

@@ -22,7 +22,7 @@ fn current(repository: &Repository, kek: Option<&SecretKey>, ranges: &[RangeConf
     configured(
         View {
             at: at.0,
-            ..view(&repository.state(), kek)
+            ..view(&repository.merged(), kek)
         },
         ranges,
     )
@@ -86,9 +86,13 @@ pub fn learn(
     learned
 }
 
-pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
+pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> View {
     View {
-        ranges: state.ranges.iter().filter_map(range).collect(),
+        ranges: state
+            .table::<virtax_cluster::state::Ranges>()
+            .in_order()
+            .filter_map(range)
+            .collect(),
         workers: state.members.iter().filter_map(worker).collect(),
         machines: state.machines.iter().map(machine).collect(),
         hosts: state.hosts.iter().filter_map(host).collect(),
@@ -99,8 +103,8 @@ pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
             .filter_map(|kept| certificate(kept, &state.stores, kek))
             .collect(),
         gateways: state
-            .gateways
-            .iter()
+            .table::<virtax_cluster::state::Gateways>()
+            .in_order()
             .filter_map(|kept| gateway(kept, kek))
             .collect(),
         challenges: state
@@ -111,7 +115,11 @@ pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
                 answer: challenge.answer.clone(),
             })
             .collect(),
-        ports: state.ports.iter().filter_map(port).collect(),
+        ports: state
+            .table::<virtax_cluster::state::Ports>()
+            .in_order()
+            .filter_map(port)
+            .collect(),
         ingresses: state.members.iter().filter_map(ingress).collect(),
         own_names: state.own_names.iter().filter_map(own_name).collect(),
         at: 0,
@@ -457,19 +465,41 @@ mod tests {
         toml::Value::String("kek".to_owned()).try_into().unwrap()
     }
 
-    fn state() -> proto::State {
+    fn state() -> virtax_cluster::state::State {
+        let kek = kek();
+        let mut state = virtax_cluster::state::State::from(rest());
+        let Ok(_) = state.put::<virtax_cluster::state::Ranges>(proto::Range {
+            name: "web".to_owned(),
+            r#use: proto::RangeUse::Hosts.into(),
+            blocks: vec!["198.51.100.0/28".to_owned()],
+            held: vec![proto::range::Held {
+                address: "198.51.100.1".to_owned(),
+                by: "ingress-0".to_owned(),
+            }],
+            only: Vec::new(),
+        });
+        let Ok(_) = state.put::<virtax_cluster::state::Gateways>(proto::KeptGateway {
+            gateway: Some(proto::Gateway {
+                id: "g1".to_owned(),
+                address: "198.51.100.4".to_owned(),
+                port: 2200,
+                to: Some("m1".to_owned()),
+                keys: vec![proto::SshKey {
+                    id: "k1".to_owned(),
+                    key: "ssh-ed25519 AAAA".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            host_key: kek::seal(&kek, b"HOST KEY PEM").unwrap(),
+        });
+        state
+    }
+
+    /// The state but its kinds held as tables.
+    fn rest() -> proto::State {
         let kek = kek();
         proto::State {
-            ranges: vec![proto::Range {
-                name: "web".to_owned(),
-                r#use: proto::RangeUse::Hosts.into(),
-                blocks: vec!["198.51.100.0/28".to_owned()],
-                held: vec![proto::range::Held {
-                    address: "198.51.100.1".to_owned(),
-                    by: "ingress-0".to_owned(),
-                }],
-                only: Vec::new(),
-            }],
             members: vec![proto::Member {
                 node: Some(proto::Learner {
                     kind: Some(learner::Kind::Worker(proto::Worker {
@@ -523,21 +553,6 @@ mod tests {
                 key: kek::seal(&kek, b"KEY PEM").unwrap(),
                 chain: "CHAIN PEM".to_owned(),
                 ..Default::default()
-            }],
-            gateways: vec![proto::KeptGateway {
-                gateway: Some(proto::Gateway {
-                    id: "g1".to_owned(),
-                    address: "198.51.100.4".to_owned(),
-                    port: 2200,
-                    to: Some("m1".to_owned()),
-                    keys: vec![proto::SshKey {
-                        id: "k1".to_owned(),
-                        key: "ssh-ed25519 AAAA".to_owned(),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }),
-                host_key: kek::seal(&kek, b"HOST KEY PEM").unwrap(),
             }],
             zones: vec![proto::Zone {
                 id: "z1".to_owned(),
@@ -621,12 +636,18 @@ mod tests {
     #[test]
     fn takes_what_a_range_is_from_the_configuration_and_only_who_holds_it_from_the_state() {
         let mut state = state();
-        state.ranges[0].r#use = proto::RangeUse::Ports.into();
-        state.ranges[0].blocks.clear();
-        state.ranges[0].held.push(proto::range::Held {
+        let mut range = state
+            .table::<virtax_cluster::state::Ranges>()
+            .get(&"web".to_owned())
+            .cloned()
+            .unwrap();
+        range.r#use = proto::RangeUse::Ports.into();
+        range.blocks.clear();
+        range.held.push(proto::range::Held {
             address: "203.0.113.9".to_owned(),
             by: "ingress-0".to_owned(),
         });
+        let Ok(_) = state.put::<virtax_cluster::state::Ranges>(range);
         let ranges = vec![RangeConfig {
             name: RangeName::from("web"),
             range_use: RangeUse::Hosts,

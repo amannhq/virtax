@@ -8,7 +8,7 @@ use virtax_machine::proto::{Network, NoSuchNetwork, NotInAddresses};
 
 use crate::api::{Api, Kind, new_id, now};
 use crate::failure;
-use crate::things::matching;
+use crate::things::matches;
 
 pub fn no_such_network(network: &str) -> Status {
     failure::failure(
@@ -78,9 +78,8 @@ impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Network>, Status> {
         let request = request.into_inner();
         self.state()
-            .networks
-            .iter()
-            .find(|network| network.id == request.network)
+            .table::<virtax_cluster::state::Networks>()
+            .get(&request.network)
             .cloned()
             .map(Response::new)
             .ok_or_else(|| no_such_network(&request.network))
@@ -89,7 +88,13 @@ impl Service for Api {
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
         Ok(Response::new(ListAnswer {
-            networks: matching(&self.state().networks, request.matching.as_ref()),
+            networks: self
+                .state()
+                .table::<virtax_cluster::state::Networks>()
+                .in_order()
+                .filter(|network| matches(*network, request.matching.as_ref()))
+                .cloned()
+                .collect(),
         }))
     }
 

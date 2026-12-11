@@ -604,7 +604,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                for range in &state.ranges {
+                for range in state.table::<crate::state::Ranges>().in_order() {
                     let total: u64 = range
                         .blocks
                         .iter()

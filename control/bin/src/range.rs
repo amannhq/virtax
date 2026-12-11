@@ -3,7 +3,8 @@ use std::time::SystemTime;
 
 use tonic::{Request, Response, Status};
 use virtax_cluster::configuration::{RangeConfig, RangeUse};
-use virtax_cluster::proto::{self, NoSuchRange, State};
+use virtax_cluster::proto::{self, NoSuchRange};
+use virtax_cluster::state::State;
 use virtax_control_api::range::range_server::Range as Service;
 use virtax_control_api::range::{GetRequest, ListAnswer, ListRequest};
 
@@ -32,11 +33,10 @@ fn known(range: &RangeConfig, state: &State) -> proto::Range {
         r#use: used(range.r#use) as i32,
         blocks: range.blocks.iter().map(ToString::to_string).collect(),
         held: state
-            .ranges
-            .iter()
-            .filter(|kept| kept.name == range.name.as_str())
-            .flat_map(|kept| kept.held.iter().cloned())
-            .collect(),
+            .table::<virtax_cluster::state::Ranges>()
+            .get(&range.name.to_string())
+            .map(|kept| kept.held.clone())
+            .unwrap_or_default(),
         only: range.spans(),
     }
 }

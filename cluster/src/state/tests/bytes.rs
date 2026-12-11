@@ -1,6 +1,6 @@
 use prost::Message;
 
-use super::{Accounts, State, account, around, issuers, prost_whole, written};
+use super::{Accounts, State, account, around, issuers, prost_whole, prost_whole_with, written};
 use crate::proto;
 
 fn read(rest: proto::State, accounts: Vec<proto::AcmeAccount>) -> State {
@@ -98,12 +98,8 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     let mut rest = proto::State {
         members: one(),
         machines: one(),
-        networks: one(),
         disks: one(),
         points: one(),
-        ranges: one(),
-        ports: one(),
-        gateways: one(),
         hosts: one(),
         zones: one(),
         certificates: one(),
@@ -122,7 +118,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         making: one(),
         images: one(),
         image_names: 3,
-        listeners: one(),
         reported: one(),
         credentials: one(),
         rules: 4,
@@ -153,7 +148,26 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         account("a", "x", 2),
         account("c", "x", 3),
     ];
-    let reference = prost_whole(&rest, &accounts);
+    let others = [
+        (
+            "networks",
+            vec![virtax_machine::proto::Network::default().encode_to_vec()],
+        ),
+        ("ranges", vec![proto::Range::default().encode_to_vec()]),
+        ("ports", vec![proto::PublicPort::default().encode_to_vec()]),
+        (
+            "gateways",
+            vec![
+                proto::KeptGateway {
+                    gateway: Some(proto::Gateway::default()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        ("listeners", vec![proto::Listener::default().encode_to_vec()]),
+    ];
+    let reference = prost_whole_with(&rest, &accounts, &others);
     let state = State::decode(&reference).expect("read");
     let bytes = state.encode();
     assert_eq!(bytes, reference, "exactly prost's bytes");

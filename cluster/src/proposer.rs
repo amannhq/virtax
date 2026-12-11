@@ -441,8 +441,8 @@ impl Nodes {
             .repository
             .agreed()
             .1
-            .ranges
-            .iter()
+            .table::<crate::state::Ranges>()
+            .in_order()
             .flat_map(|range| {
                 range
                     .held
@@ -1100,9 +1100,8 @@ impl nodes_server::Nodes for Nodes {
             .repository
             .agreed()
             .1
-            .listeners
-            .iter()
-            .find(|listener| listener.node == request.from)
+            .table::<crate::state::Listeners>()
+            .get(&request.from)
             .and_then(|listener| listener.dns.clone());
         if leading && (held != self.holds(&request.from) || config.dns != listens) {
             let change = Change {

@@ -44,9 +44,8 @@ impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<PublicPort>, Status> {
         let request = request.into_inner();
         self.state()
-            .ports
-            .iter()
-            .find(|port| port.id == request.port)
+            .table::<virtax_cluster::state::Ports>()
+            .get(&request.port)
             .cloned()
             .map(Response::new)
             .ok_or_else(|| refused(&NoSuchPort { port: request.port }))
@@ -57,8 +56,8 @@ impl Service for Api {
         Ok(Response::new(ListAnswer {
             ports: self
                 .state()
-                .ports
-                .iter()
+                .table::<virtax_cluster::state::Ports>()
+                .in_order()
                 .filter(|&port| {
                     request
                         .range

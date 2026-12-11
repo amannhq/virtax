@@ -112,11 +112,9 @@ impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Gateway>, Status> {
         let request = request.into_inner();
         self.state()
-            .gateways
-            .iter()
-            .cloned()
-            .filter_map(|kept| kept.gateway)
-            .find(|gateway| gateway.id == request.gateway)
+            .table::<virtax_cluster::state::Gateways>()
+            .get(&request.gateway)
+            .and_then(|kept| kept.gateway.clone())
             .map(Response::new)
             .ok_or_else(|| {
                 refused(&NoSuchGateway {
@@ -130,10 +128,9 @@ impl Service for Api {
         Ok(Response::new(ListAnswer {
             gateways: self
                 .state()
-                .gateways
-                .iter()
-                .cloned()
-                .filter_map(|kept| kept.gateway)
+                .table::<virtax_cluster::state::Gateways>()
+                .in_order()
+                .filter_map(|kept| kept.gateway.clone())
                 .filter(|gateway| {
                     request
                         .range
