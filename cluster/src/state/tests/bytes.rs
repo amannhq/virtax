@@ -114,10 +114,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         sessions: one(),
         attempts: one(),
         pairings: one(),
-        making: one(),
-        images: one(),
         image_names: 3,
-        reported: one(),
         credentials: one(),
         rules: 4,
         ..Default::default()
@@ -168,9 +165,15 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
                 .encode_to_vec(),
             ],
         ),
+        ("making", vec![proto::Making::default().encode_to_vec()]),
+        ("images", vec![proto::ImageLayer::default().encode_to_vec()]),
         (
             "listeners",
             vec![proto::Listener::default().encode_to_vec()],
+        ),
+        (
+            "reported",
+            vec![proto::ReportsUpTo::default().encode_to_vec()],
         ),
     ];
     let reference = prost_whole_with(&rest, &accounts, &others);

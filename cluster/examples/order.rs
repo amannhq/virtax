@@ -125,9 +125,6 @@ lists!(
     sessions,
     attempts,
     pairings,
-    making,
-    images,
-    reported,
     credentials,
 );
 

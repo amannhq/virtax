@@ -6,6 +6,7 @@ use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::State;
 use super::derived::Derived;
+use super::images::{Images, Makings, ReportedUpTo};
 use super::members::Members;
 use super::networks::{Gateways, Listeners, Networks, Ports, Ranges};
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
@@ -193,7 +194,10 @@ held!(
     ports: Table<Ports>,
     gateways: Table<Gateways>,
     accounts: Table<Accounts>,
-    listeners: Table<Listeners>;
+    making: Table<Makings>,
+    images: Table<Images>,
+    listeners: Table<Listeners>,
+    reported: Table<ReportedUpTo>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,
