@@ -2247,13 +2247,22 @@ fn range_free(state: &State, range: &str) -> Result<(), Refusal> {
         }
         .into()
     };
-    for network in state.table::<Networks>().in_order() {
-        if let Some(other) = network.range.as_deref().and_then(block_of)
-            && block.0 < other.0.saturating_add(other.1)
-            && other.0 < block.0.saturating_add(block.1)
-        {
-            return Err(taken(Some(network.id.clone()), None));
-        }
+    let mut overlapping = state.table::<Networks>().in_order().filter(|network| {
+        network
+            .range
+            .as_deref()
+            .and_then(block_of)
+            .is_some_and(|other| {
+                block.0 < other.0.saturating_add(other.1)
+                    && other.0 < block.0.saturating_add(block.1)
+            })
+    });
+    let named = match crate::rules::fifth(state) {
+        true => overlapping.min_by(|one, other| one.id.cmp(&other.id)),
+        false => overlapping.next(),
+    };
+    if let Some(network) = named {
+        return Err(taken(Some(network.id.clone()), None));
     }
     if let Some(address) = machines(state)
         .flat_map(|machine| nets(machine.shape.as_ref()))
