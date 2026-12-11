@@ -11,7 +11,7 @@ use virtax_control_api::zone::{
 
 use crate::api::{Api, Kind, new_id, now};
 use crate::failure::refused;
-use crate::things::matching;
+use crate::things::matches;
 
 #[tonic::async_trait]
 impl Service for Api {
@@ -33,9 +33,8 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         self.state()
-            .zones
-            .iter()
-            .find(|zone| zone.id == request.zone)
+            .table::<virtax_cluster::state::Zones>()
+            .get(&request.zone)
             .cloned()
             .map(Response::new)
             .ok_or_else(|| refused(&NoSuchZone { zone: request.zone }))
@@ -44,7 +43,12 @@ impl Service for Api {
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
         Ok(Response::new(ListAnswer {
-            zones: matching(&self.state().zones, request.matching.as_ref()),
+            zones: self
+                .state()
+                .taken_order::<virtax_cluster::state::Zones>()
+                .filter(|zone| matches(*zone, request.matching.as_ref()))
+                .cloned()
+                .collect(),
         }))
     }
 

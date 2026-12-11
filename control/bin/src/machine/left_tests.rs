@@ -25,8 +25,11 @@ fn disk(id: &str) -> model::Disk {
 }
 
 fn before() -> virtax_cluster::state::State {
-    let mut state: virtax_cluster::state::State = proto::State {
-        machines: vec![proto::Placed {
+    let mut state = crate::machines_held::with(
+        proto::State {
+            ..Default::default()
+        },
+        vec![proto::Placed {
             id: "mch_1".to_owned(),
             shape: Some(model::Shape {
                 devices: vec![block("data", "dsk_data"), block("boot", "dsk_boot")],
@@ -34,9 +37,7 @@ fn before() -> virtax_cluster::state::State {
             }),
             ..Default::default()
         }],
-        ..Default::default()
-    }
-    .into();
+    );
     for id in ["dsk_boot", "dsk_data", "dsk_new"] {
         let Ok(_) = state.put::<virtax_cluster::state::Disks>(disk(id));
     }

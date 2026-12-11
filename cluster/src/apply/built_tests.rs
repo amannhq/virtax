@@ -35,7 +35,10 @@ fn a_node_s_build_is_kept_on_its_member_or_with_the_control_nodes() {
         Some("abc")
     );
     assert_eq!(
-        state.control_builds.get("ctl-0").map(String::as_str),
+        state
+            .table::<ControlBuilds>()
+            .get(&String::from("ctl-0"))
+            .map(|row| row.build.as_str()),
         Some("def")
     );
     apply(&mut state, built("w1", "ghi"));
@@ -76,7 +79,10 @@ fn what_a_node_s_build_applies_is_kept_beside_its_build() {
         Some(proto::Applies { from: 1, to: 2 })
     );
     assert_eq!(
-        state.control_applies.get("ctl-0"),
+        state
+            .table::<ControlApplies>()
+            .get(&String::from("ctl-0"))
+            .map(ControlApplied::applies),
         Some(&proto::Applies { from: 1, to: 3 })
     );
     assert_eq!(
@@ -115,5 +121,8 @@ fn a_node_given_another_build_that_says_nothing_of_rules_applies_nothing_known()
         None,
         "another build that says nothing applies nothing known"
     );
-    assert_eq!(state.control_applies.get("ctl-0"), None);
+    assert_eq!(
+        state.table::<ControlApplies>().get(&String::from("ctl-0")),
+        None
+    );
 }

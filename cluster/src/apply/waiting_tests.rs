@@ -129,11 +129,15 @@ fn a_worker_says_why_a_machine_is_not_where_it_is_wanted_until_it_is() {
     assert_eq!(told.waiting.as_deref(), Some("its disk cannot be opened"));
     done::<proto::Placed>(report(&mut state, why(Some("the vmm did not start"))));
     assert_eq!(
-        state.machines[0].waiting.as_deref(),
+        held::machine(&state, 0).waiting.as_deref(),
         Some("the vmm did not start")
     );
     transition(&mut state, "m1", Phase::Running);
-    assert_eq!(state.machines[0].waiting, None, "it is where it was wanted");
+    assert_eq!(
+        held::machine(&state, 0).waiting,
+        None,
+        "it is where it was wanted"
+    );
 
     let kept: proto::Placed = done(report(&mut state, why(Some("the disk is in use inside"))));
     assert_eq!(
@@ -143,7 +147,7 @@ fn a_worker_says_why_a_machine_is_not_where_it_is_wanted_until_it_is() {
     );
     transition(&mut state, "m1", Phase::Running);
     assert_eq!(
-        state.machines[0].waiting.as_deref(),
+        held::machine(&state, 0).waiting.as_deref(),
         Some("the disk is in use inside")
     );
     let over: proto::Placed = done(report(&mut state, why(None)));

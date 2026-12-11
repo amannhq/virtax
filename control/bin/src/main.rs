@@ -31,6 +31,8 @@ mod issue;
 mod issuer;
 mod limits;
 mod machine;
+#[cfg(test)]
+mod machines_held;
 mod network;
 mod operator;
 mod own;

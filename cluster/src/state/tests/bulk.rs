@@ -5,7 +5,7 @@
 
 use super::allocations::counted;
 use crate::proto;
-use crate::state::table::{Clash, Field, Kind, Table, Untaken};
+use crate::state::table::{Clash, Field, Indexes, Kind, Table, Untaken, entry_writes};
 use crate::state::{Counted, Derived, State};
 
 struct Dice(u64);
@@ -47,25 +47,71 @@ crate::index!(pub(in crate::state) ByHost on Bulk: String = |row| row.directory.
 crate::index!(pub(in crate::state) unique ByDirectory on Bulk: String = |row| Some(row.directory.clone()));
 crate::indexes!(pub(in crate::state) BulkIndexes for Bulk { ByByte, ByHost; unique ByDirectory });
 
+/// Accounts with two unique indexes, by the directory and by each byte of
+/// the credentials (several values a row), declared in one order and in the
+/// other: a row that clashes under both is refused under the one declared
+/// first.
+pub(in crate::state) struct Twice;
+pub(in crate::state) struct TwiceTurned;
+
+impl Field for Twice {
+    const FIELD: &'static str = "twice";
+    type Key = String;
+    type Row = proto::AcmeAccount;
+}
+
+impl Field for TwiceTurned {
+    const FIELD: &'static str = "twice-turned";
+    type Key = String;
+    type Row = proto::AcmeAccount;
+}
+
+impl Kind for Twice {
+    type Indexes = TwiceIndexes;
+
+    fn key(row: &proto::AcmeAccount) -> String {
+        row.issuer.clone()
+    }
+}
+
+impl Kind for TwiceTurned {
+    type Indexes = TwiceTurnedIndexes;
+
+    fn key(row: &proto::AcmeAccount) -> String {
+        row.issuer.clone()
+    }
+}
+
+crate::index!(pub(in crate::state) unique TwiceByDirectory on Twice: String = |row| Some(row.directory.clone()));
+crate::index!(pub(in crate::state) unique TwiceByCredentials on Twice: u8 = |row| row.credentials.iter().copied());
+crate::indexes!(pub(in crate::state) TwiceIndexes for Twice { ; unique TwiceByDirectory, TwiceByCredentials });
+crate::index!(pub(in crate::state) unique TurnedByDirectory on TwiceTurned: String = |row| Some(row.directory.clone()));
+crate::index!(pub(in crate::state) unique TurnedByCredentials on TwiceTurned: u8 = |row| row.credentials.iter().copied());
+crate::indexes!(pub(in crate::state) TwiceTurnedIndexes for TwiceTurned { ; unique TurnedByCredentials, TurnedByDirectory });
+
 /// The table of `rows` as it was taken in before: each row put in turn,
 /// refused at the first row whose put is.
-fn one_at_a_time(rows: Vec<proto::AcmeAccount>) -> Result<Table<Bulk>, Untaken> {
-    let mut table = Table::<Bulk>::default();
+fn one_at_a_time<K>(rows: Vec<proto::AcmeAccount>) -> Result<Table<K>, Untaken>
+where
+    K: Kind<Key = String, Row = proto::AcmeAccount>,
+    K::Indexes: Indexes<K, Clash = Clash<String>>,
+{
+    let mut table = Table::<K>::default();
     for row in rows {
-        if !Bulk::keyed(&row) {
-            return Err(Untaken::NoKey { field: Bulk::FIELD });
+        if !K::keyed(&row) {
+            return Err(Untaken::NoKey { field: K::FIELD });
         }
-        let key = Bulk::key(&row);
+        let key = K::key(&row);
         if table.held(&key).is_some() {
             return Err(Untaken::SameKey {
-                field: Bulk::FIELD,
+                field: K::FIELD,
                 key: format!("{key:?}"),
             });
         }
         if let Err(clash) = table.put(row) {
             let Clash { index, holder } = clash;
             return Err(Untaken::Clash {
-                field: Bulk::FIELD,
+                field: K::FIELD,
                 key: format!("{key:?}"),
                 index,
                 holder: format!("{holder:?}"),
@@ -116,11 +162,18 @@ fn answers(table: &Table<Bulk>) -> Vec<String> {
         ));
     }
     let mut cursor = None;
+    let most = table.in_order().count().div_ceil(7);
+    let mut pages = 0;
     loop {
         let page: Vec<_> = table.page::<ByHost>(cursor.as_ref()).take(7).collect();
         let Some(last) = page.last() else {
             break;
         };
+        pages += 1;
+        assert!(
+            pages <= most,
+            "the pages of ByHost come to more than {most}, all its rows can fill: a page repeats"
+        );
         said.push(format!(
             "{:?}",
             page.iter().map(|row| row.key).collect::<Vec<_>>()
@@ -138,7 +191,7 @@ fn a_kind_taken_in_at_once_is_what_its_rows_put_one_at_a_time_make() {
         let count = dice.roll(80);
         let rows = drawn(&mut dice, count);
         let at_once = Table::<Bulk>::of(rows.clone());
-        let in_turn = one_at_a_time(rows);
+        let in_turn = one_at_a_time::<Bulk>(rows);
         match (&at_once, &in_turn) {
             (Ok(at_once), Ok(in_turn)) => {
                 assert!(at_once == in_turn, "seed {seed}: the rows");
@@ -176,10 +229,114 @@ fn a_refusal_is_said_at_the_row_where_one_at_a_time_says_it() {
     ];
     for rows in cases {
         let at_once = Table::<Bulk>::of(rows.clone()).map(|_| ());
-        let in_turn = one_at_a_time(rows.clone()).map(|_| ());
+        let in_turn = one_at_a_time::<Bulk>(rows.clone()).map(|_| ());
         assert_eq!(at_once, in_turn, "{rows:?}");
         assert!(at_once.is_err());
     }
+}
+
+fn account(issuer: &str, directory: &str, credentials: &[u8]) -> proto::AcmeAccount {
+    proto::AcmeAccount {
+        issuer: issuer.into(),
+        directory: directory.into(),
+        credentials: credentials.to_vec(),
+    }
+}
+
+#[test]
+fn with_two_unique_indexes_a_kind_is_refused_where_and_under_what_one_at_a_time_says() {
+    let both_at_two = vec![
+        account("a", "x", &[1]),
+        account("b", "y", &[2]),
+        account("c", "x", &[2]),
+    ];
+    let first = Table::<Twice>::of(both_at_two.clone()).map(|_| ());
+    assert_eq!(
+        first,
+        one_at_a_time::<Twice>(both_at_two.clone()).map(|_| ())
+    );
+    assert!(
+        matches!(&first, Err(Untaken::Clash { key, index, holder, .. }) if key == "\"c\"" && *index == "TwiceByDirectory" && holder == "\"a\""),
+        "a row that clashes under both is refused under the first declared: {first:?}"
+    );
+    let turned = Table::<TwiceTurned>::of(both_at_two.clone()).map(|_| ());
+    assert_eq!(
+        turned,
+        one_at_a_time::<TwiceTurned>(both_at_two).map(|_| ())
+    );
+    assert!(
+        matches!(&turned, Err(Untaken::Clash { key, index, holder, .. }) if key == "\"c\"" && *index == "TurnedByCredentials" && holder == "\"b\""),
+        "declared the other way round, under the other: {turned:?}"
+    );
+    let apart = vec![
+        account("a", "x", &[1]),
+        account("b", "y", &[2]),
+        account("c", "z", &[2]),
+        account("d", "x", &[3]),
+    ];
+    for (at_once, in_turn) in [
+        (
+            Table::<Twice>::of(apart.clone()).map(|_| ()),
+            one_at_a_time::<Twice>(apart.clone()).map(|_| ()),
+        ),
+        (
+            Table::<TwiceTurned>::of(apart.clone()).map(|_| ()),
+            one_at_a_time::<TwiceTurned>(apart.clone()).map(|_| ()),
+        ),
+    ] {
+        assert_eq!(at_once, in_turn);
+        assert!(
+            matches!(&at_once, Err(Untaken::Clash { key, .. }) if key == "\"c\""),
+            "the earlier row's clash, whichever index is declared first: {at_once:?}"
+        );
+    }
+    let mut refused = 0;
+    for seed in 1..=400_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let count = dice.roll(8);
+        let rows = drawn(&mut dice, count);
+        let twice = Table::<Twice>::of(rows.clone()).map(|table| table.into_rows());
+        assert_eq!(
+            twice,
+            one_at_a_time::<Twice>(rows.clone()).map(|table| table.into_rows()),
+            "seed {seed}"
+        );
+        let turned = Table::<TwiceTurned>::of(rows.clone()).map(|table| table.into_rows());
+        assert_eq!(
+            turned,
+            one_at_a_time::<TwiceTurned>(rows).map(|table| table.into_rows()),
+            "seed {seed}, turned"
+        );
+        refused += usize::from(twice.is_err());
+    }
+    assert!(refused > 40 && refused < 360, "{refused} of 400 refused");
+}
+
+#[test]
+fn a_kind_taken_in_whole_writes_its_indexes_in_one_go_and_never_row_by_row() {
+    let mut dice = Dice(11);
+    let rows: Vec<proto::AcmeAccount> = (0..500_u64)
+        .map(|n| proto::AcmeAccount {
+            issuer: format!("i{n}"),
+            directory: format!("https://d{n}.example"),
+            credentials: (0..dice.roll(4)).map(|_| dice.roll(6) as u8).collect(),
+        })
+        .collect();
+    let before = entry_writes();
+    let table = Table::<Bulk>::of(rows.clone()).expect("taken");
+    assert_eq!(
+        entry_writes() - before,
+        0,
+        "taking the kind in wrote an index's entries row by row"
+    );
+    let before = entry_writes();
+    let in_turn = one_at_a_time::<Bulk>(rows).expect("taken");
+    assert_eq!(
+        entry_writes() - before,
+        3 * 500,
+        "the count sees a put: one write of each of its three indexes"
+    );
+    assert!(table == in_turn);
 }
 
 #[test]

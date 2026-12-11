@@ -192,6 +192,8 @@ impl Exec {
                         rows: window.rows.into(),
                     }),
                     timeout: self.timeout,
+                    r#as: None,
+                    keep: None,
                 }),
             })),
         };

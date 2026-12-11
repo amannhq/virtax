@@ -97,11 +97,22 @@ fn a_change_of_a_disk_touches_its_row_and_no_other() {
         }),
     );
     let after = disk_at(&state, "dsk_a").cloned().expect("the disk");
-    assert_eq!(noted.touched.kinds().collect::<Vec<_>>(), ["disks"]);
+    assert_eq!(
+        noted.touched.kinds().collect::<Vec<_>>(),
+        ["disks", "volumes"]
+    );
     let Some(Rows::Changed(changed)) = noted.touched.of::<Disks>() else {
         panic!("the disk's row is touched: {:?}", noted.touched);
     };
     assert_eq!(changed.len(), 1, "{changed:?}");
+    let Some(Rows::Changed(volumes)) = noted.touched.of::<Volumes>() else {
+        panic!("the disk's volume is touched: {:?}", noted.touched);
+    };
+    assert_eq!(
+        volumes.keys().collect::<Vec<_>>(),
+        [&String::from("dsk_a")],
+        "of the volumes, only this disk's"
+    );
     let wrote = changed.get(&String::from("dsk_a")).expect("its row");
     let Wrote {
         before: Some(was),
@@ -149,7 +160,7 @@ fn a_disk_frozen_for_a_point_goes_with_the_point() {
         }],
         ..Default::default()
     };
-    state.points.push(point);
+    let Ok(_) = state.put::<crate::state::Points>(point);
     let noted = done(
         &mut state,
         Change::RemovePoint(proto::RemovePoint {
@@ -171,34 +182,36 @@ fn a_disk_frozen_for_a_point_goes_with_the_point() {
 
 #[test]
 fn a_point_made_ready_makes_its_disks_ready_even_one_said_failed() {
-    let mut state = State::from(proto::State {
-        volumes: vec![proto::Volume {
+    let mut state = crate::apply::state_of(
+        crate::state::points::holding(
+            proto::State::default(),
+            [model::Point {
+                id: String::from("pnt_1"),
+                disks: vec![model::PointDisk {
+                    name: String::from("boot"),
+                    disk: String::from("dsk_p"),
+                }],
+                ..Default::default()
+            }],
+            [proto::PointTaken {
+                point: String::from("pnt_1"),
+                taken: None,
+                kept: true,
+                machine: String::from("mch_1"),
+            }],
+        ),
+        vec![proto::Volume {
             name: String::from("dsk_p"),
             size: 1 << 30,
             chain: vec![chain_layer("l0", Is::Frozen)],
             ..Default::default()
         }],
-        layers: vec![proto::StoredLayer {
+        vec![proto::StoredLayer {
             layer: Some(disk_layer("l0")),
             whole: true,
             here: Vec::new(),
         }],
-        points: vec![model::Point {
-            id: String::from("pnt_1"),
-            disks: vec![model::PointDisk {
-                name: String::from("boot"),
-                disk: String::from("dsk_p"),
-            }],
-            ..Default::default()
-        }],
-        taken: vec![proto::PointTaken {
-            point: String::from("pnt_1"),
-            taken: None,
-            kept: true,
-            machine: String::from("mch_1"),
-        }],
-        ..Default::default()
-    });
+    );
     put_disk(
         &mut state,
         model::Disk {
@@ -220,7 +233,14 @@ fn a_point_made_ready_makes_its_disks_ready_even_one_said_failed() {
         "the settle of copies leaves a failed disk"
     );
     settle_points(&mut state);
-    assert!(state.points[0].ready);
+    assert!(
+        state
+            .table::<crate::state::Points>()
+            .in_order()
+            .next()
+            .expect("the point")
+            .ready
+    );
     assert!(
         disk_at(&state, "dsk_p").expect("the disk").ready,
         "the point's settle writes its disk ready"

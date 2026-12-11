@@ -76,9 +76,46 @@ async fn a_worker_that_stops_telling_before_the_end_is_unreachable() {
 }
 
 #[tokio::test]
-async fn a_machine_the_worker_is_not_moving_is_not_moving() {
+async fn a_machine_that_is_not_moving_is_not_moving_in_the_control_apis_own_words() {
+    let refused = not_moving("mch_1");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(refused.message(), "the machine is not moving");
     assert_eq!(
-        all(vec![Err(not_moving("mch_1"))]).await,
-        [Err(String::from("virtax.worker.NotMoving"))]
+        virtax_program::failure_detail::<virtax_machine::proto::NotMoving>(
+            &refused,
+            "virtax.machine.NotMoving"
+        ),
+        Some(virtax_machine::proto::NotMoving {
+            machine: String::from("mch_1")
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_worker_that_says_it_is_not_moving_the_machine_is_relayed_as_the_control_api_says_it() {
+    let told = failure::failure(
+        tonic::Code::FailedPrecondition,
+        "the machine is not moving",
+        "virtax.worker.NotMoving",
+        &proto::NotMoving {
+            machine: String::from("mch_1"),
+        },
+    );
+    let relayed: Vec<_> = relayed(tokio_stream::iter(vec![Err(told)]), "mch_1")
+        .collect()
+        .await;
+    let [Err(refused)] = relayed.as_slice() else {
+        panic!("one refusal: {relayed:?}");
+    };
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(refused.message(), "the machine is not moving");
+    assert_eq!(
+        virtax_program::failure_detail::<virtax_machine::proto::NotMoving>(
+            refused,
+            "virtax.machine.NotMoving"
+        ),
+        Some(virtax_machine::proto::NotMoving {
+            machine: String::from("mch_1")
+        })
     );
 }

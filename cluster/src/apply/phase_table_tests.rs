@@ -177,14 +177,15 @@ fn machine_in(shape: Shape) -> State {
     disk(&mut state, "d1");
     done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
-    let machine = &mut state.machines[0];
-    machine.set_phase(shape.phase);
-    machine.set_wanted(shape.wanted);
-    machine.on = match (shape.phase, shape.wanted) {
-        (Phase::Stopped | Phase::Hibernated, Phase::Stopped | Phase::Hibernated) => None,
-        _ => Some(String::from("w1")),
-    };
-    machine.moving = shape.moving.then(|| String::from("w2"));
+    held::change(&mut state, 0, |machine| {
+        machine.set_phase(shape.phase);
+        machine.set_wanted(shape.wanted);
+        machine.on = match (shape.phase, shape.wanted) {
+            (Phase::Stopped | Phase::Hibernated, Phase::Stopped | Phase::Hibernated) => None,
+            _ => Some(String::from("w1")),
+        };
+        machine.moving = shape.moving.then(|| String::from("w2"));
+    });
     state
 }
 
@@ -208,7 +209,7 @@ fn ask(state: &mut State, op: Op) -> Outcome {
             on: String::new(),
         }),
         Op::Capture => {
-            let disks = blocks(state.machines[0].shape.as_ref())
+            let disks = blocks(held::machine(state, 0).shape.as_ref())
                 .map(|block| proto::CapturedDisk {
                     name: block.name.clone(),
                     disk: String::from("p1-disk"),
@@ -320,7 +321,7 @@ fn a_machine_between_phases_refuses_everything_but_a_stop_and_says_where_it_is_g
                     matches!(outcome, Outcome::Done(_)),
                     "a stop is taken from {shape:?}: {outcome:?}"
                 );
-                assert_eq!(state.machines[0].wanted(), Phase::Stopped);
+                assert_eq!(held::machine(&state, 0).wanted(), Phase::Stopped);
                 continue;
             }
             let refused = wrong_phase_of(&outcome).unwrap_or_else(|| {
@@ -346,13 +347,13 @@ fn a_start_asked_during_a_gentle_stop_is_refused_and_the_stop_ends_as_asked() {
     assert!(wrong_phase_of(&ask(&mut state, Op::Start)).is_some());
     assert!(wrong_phase_of(&ask(&mut state, Op::Hibernate)).is_some());
     transition(&mut state, "m1", Phase::Stopped);
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(
         (machine.phase(), machine.wanted()),
         (Phase::Stopped, Phase::Stopped)
     );
     done::<proto::Wanted>(ask(&mut state, Op::Start));
-    assert_eq!(state.machines[0].wanted(), Phase::Running);
+    assert_eq!(held::machine(&state, 0).wanted(), Phase::Running);
 }
 
 #[test]
@@ -360,7 +361,7 @@ fn a_machine_stopped_before_it_could_be_hibernated_is_wanted_stopped_and_says_wh
     for wanted in [Phase::Hibernated, Phase::Paused] {
         let mut state = machine_in(on_its_way_to(Phase::Running, wanted));
         transition(&mut state, "m1", Phase::Stopped);
-        let machine = &state.machines[0];
+        let machine = &held::machine(&state, 0);
         assert_eq!(
             (machine.phase(), machine.wanted()),
             (Phase::Stopped, Phase::Stopped)
@@ -376,7 +377,16 @@ fn a_machine_stopped_before_it_could_be_hibernated_is_wanted_stopped_and_says_wh
                 off.why,
                 "the machine was stopped before it could be hibernated"
             );
-            assert_eq!(state.called_off["m1"].times, 1, "the events say so");
+            assert_eq!(
+                state
+                    .table::<CallsOff>()
+                    .get(&String::from("m1"))
+                    .expect("its row")
+                    .off()
+                    .times,
+                1,
+                "the events say so"
+            );
         }
     }
 }
@@ -398,10 +408,10 @@ fn no_report_from_any_phase_leaves_a_machine_where_nothing_carries_it() {
             let mut state = machine_in(shape);
             transition(&mut state, "m1", to);
             assert!(
-                !stranded(&state.machines[0]),
+                !stranded(&held::machine(&state, 0)),
                 "{shape:?} then {to:?} leaves {:?} wanted {:?}",
-                state.machines[0].phase(),
-                state.machines[0].wanted()
+                held::machine(&state, 0).phase(),
+                held::machine(&state, 0).wanted()
             );
         }
     }
@@ -420,19 +430,19 @@ fn a_stop_asked_at_any_instant_of_any_transition_ends_with_the_machine_stopped()
     for (from, to) in transitions {
         let mut state = machine_in(on_its_way_to(from, to));
         assert!(matches!(ask(&mut state, Op::Stop), Outcome::Done(_)));
-        assert_eq!(state.machines[0].wanted(), Phase::Stopped);
+        assert_eq!(held::machine(&state, 0).wanted(), Phase::Stopped);
         if to != Phase::Hibernated {
             transition(&mut state, "m1", to);
         }
         assert_eq!(
-            state.machines[0].wanted(),
+            held::machine(&state, 0).wanted(),
             Phase::Stopped,
             "{from:?} -> {to:?}: the worker's report of {to:?} leaves the stop asked"
         );
-        if state.machines[0].phase() != Phase::Stopped {
+        if held::machine(&state, 0).phase() != Phase::Stopped {
             transition(&mut state, "m1", Phase::Stopped);
         }
-        let machine = &state.machines[0];
+        let machine = &held::machine(&state, 0);
         assert_eq!(
             (machine.phase(), machine.wanted()),
             (Phase::Stopped, Phase::Stopped),
@@ -444,9 +454,9 @@ fn a_stop_asked_at_any_instant_of_any_transition_ends_with_the_machine_stopped()
 #[test]
 fn a_machine_stopped_before_it_ever_ran_lets_go_of_its_worker_at_once() {
     let mut state = machine_in(on_its_way_to(Phase::Stopped, Phase::Running));
-    assert_eq!(state.machines[0].on.as_deref(), Some("w1"));
+    assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w1"));
     assert!(matches!(ask(&mut state, Op::Stop), Outcome::Done(_)));
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(
         (machine.phase(), machine.wanted()),
         (Phase::Stopped, Phase::Stopped)
@@ -465,12 +475,12 @@ fn a_paused_machine_at_the_handover_of_its_move_is_not_stranded() {
         moving: true,
     });
     assert!(
-        !stranded(&state.machines[0]),
+        !stranded(&held::machine(&state, 0)),
         "the move carries it to paused"
     );
-    state.machines[0].moving = None;
+    held::change(&mut state, 0, |machine| machine.moving = None);
     assert!(
-        stranded(&state.machines[0]),
+        stranded(&held::machine(&state, 0)),
         "with no move under way nothing does"
     );
 }
