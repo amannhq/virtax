@@ -26,9 +26,9 @@ fn disk_layer(name: &str) -> proto::StoredLayerName {
 
 /// The answer as the walk of every list gives it.
 fn walked(state: &State, of: Option<&Of>) -> Vec<proto::VolumeLook> {
-    let rest = state.rest();
     let named = |layer: &proto::StoredLayerName| {
-        rest.segments
+        state
+            .segments()
             .iter()
             .filter(|segment| match &segment.r#use {
                 Some(Use::Held(held)) => held.layer.as_ref() == Some(layer),
@@ -100,7 +100,7 @@ fn every_volume_looked_at_is_answered_as_the_walk_of_the_lists_answers_it() {
                     let mut state = State::decode(&generator::start(rules, seed))
                         .expect("a start the harness wrote reads");
                     let mut asked = 0;
-                    let log = generator::generated(seed, steps);
+                    let log = generator::generated(seed, steps, rules);
                     let changes = log.len();
                     for (at, change) in log.into_iter().enumerate() {
                         let _ = apply_to(&mut state, change);
