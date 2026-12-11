@@ -278,9 +278,7 @@ fn a_captured_point_goes_last_whatever_its_id() {
                 },
                 vec![worker("w1")],
             );
-            for machine in [placed("mch_1", Phase::Running)] {
-                crate::apply::held::put(&mut state, machine);
-            }
+            crate::apply::held::put(&mut state, placed("mch_1", Phase::Running));
             state
         },
         [point("pnt_z"), point("pnt_y")],
@@ -487,9 +485,7 @@ fn an_updated_point_is_answered_as_written() {
                     },
                     vec![worker("w1")],
                 );
-                for machine in [placed("mch_1", Phase::Running)] {
-                    crate::apply::held::put(&mut state, machine);
-                }
+                crate::apply::held::put(&mut state, placed("mch_1", Phase::Running));
                 state
             },
             [point("pnt_b"), point("pnt_a")],
