@@ -63,25 +63,23 @@ fn block(name: &str, disk: &str) -> model::Device {
 
 /// A state shaped like staging's during the walk, `history` times what
 /// history leaves and `pool` times the segments.
-fn generated(history: usize, pool: usize) -> proto::State {
-    let mut state = proto::State {
-        members: WORKERS
-            .iter()
-            .map(|name| {
-                member(proto::learner::Kind::Worker(proto::Worker {
-                    name: String::from(*name),
-                    ..Default::default()
-                }))
-            })
-            .chain(std::iter::once(member(proto::learner::Kind::Ingress(
-                proto::Ingress {
-                    name: String::from("virtax-ingress-0"),
-                    ..Default::default()
-                },
-            ))))
-            .collect(),
-        ..Default::default()
-    };
+fn generated(history: usize, pool: usize) -> State {
+    let members: Vec<proto::Member> = WORKERS
+        .iter()
+        .map(|name| {
+            member(proto::learner::Kind::Worker(proto::Worker {
+                name: String::from(*name),
+                ..Default::default()
+            }))
+        })
+        .chain(std::iter::once(member(proto::learner::Kind::Ingress(
+            proto::Ingress {
+                name: String::from("virtax-ingress-0"),
+                ..Default::default()
+            },
+        ))))
+        .collect();
+    let mut state = proto::State::default();
     let mut disk_layers: Vec<String> = Vec::new();
     let mut memory_layers: Vec<String> = Vec::new();
     for image in 0..IMAGES {
@@ -255,7 +253,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
             r#use: Some(r#use),
         });
     }
-    state
+    crate::state::members::with_members(state, members)
 }
 
 /// The fastest and the median of `work` over enough runs to fill `budget`,
@@ -303,7 +301,7 @@ fn measure_apply_against_the_state_s_size() {
         "shape (history x pool): encoded bytes, volumes, layers over all chains, layers, points, taken, segments; then microseconds, fastest and median"
     );
     for (history, pool) in shapes() {
-        let mut state = State::from(generated(history, pool));
+        let mut state = generated(history, pool);
         assert!(matches!(apply_to(&mut state, noop()), Outcome::Done(_)));
         let encoded = state.encode_to_vec();
         let chains: usize = state.volumes.iter().map(|volume| volume.chain.len()).sum();

@@ -437,7 +437,7 @@ fn around() -> proto::State {
         rules: 4,
         ..Default::default()
     };
-    rest.members.push(proto::Member::default());
+    rest.machines.push(proto::Placed::default());
     rest.keys.push(proto::KeptKey::default());
     rest.volumes.push(proto::Volume::default());
     rest.reported.push(proto::ReportsUpTo::default());
@@ -449,7 +449,7 @@ fn around() -> proto::State {
 /// Fields below the accounts' number alone: nothing follows them.
 fn below() -> proto::State {
     let mut rest = proto::State::default();
-    rest.members.push(proto::Member::default());
+    rest.machines.push(proto::Placed::default());
     rest.keys.push(proto::KeptKey::default());
     rest
 }
@@ -1637,6 +1637,7 @@ mod bytes;
 mod derived;
 pub(in crate::state) mod holdings;
 mod indexes;
+mod members;
 mod paired;
 mod walk;
 mod writes;
@@ -1830,16 +1831,8 @@ fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
 fn a_state_is_made_only_from_a_literal_but_where_listed() {
     let listed: &[(&str, &str)] = &[
         (
-            "cluster/src/apply/measure_tests.rs",
-            "a measurement's generated rest of a size",
-        ),
-        (
             "cluster/src/apply/pool/collect_once_tests.rs",
             "a pass of f18a98c6 that took the rest alone",
-        ),
-        (
-            "cluster/src/apply/pool/collect_oracle_tests.rs",
-            "generated rests and the passes of 0d586ddf that took the rest alone",
         ),
         (
             "cluster/src/apply/pool_tests.rs",
