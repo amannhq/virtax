@@ -66,15 +66,15 @@ pub fn release(state: &mut State, layers: &[proto::StoredLayerName], release: Re
         match state
             .table::<Layers>()
             .get(&key)
-            .map(|known| known.here.is_empty())
+            .map(|known| (known.here.is_empty(), known.whole))
         {
-            Some(true) => {
+            Some((true, _)) => {
                 state.delete::<Layers>(&key);
             }
-            Some(false) => {
+            Some((false, true)) => {
                 state.update::<Layers, _>(&key, |known| known.whole = false);
             }
-            None => {}
+            Some((false, false)) | None => {}
         }
     }
 }
