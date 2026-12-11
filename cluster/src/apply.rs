@@ -2117,9 +2117,12 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
         .into());
     }
     if let Some(point) = state
-        .table::<Points>()
-        .by_in_order::<ByDisk>(change.disk.clone()..=change.disk.clone())
-        .next()
+        .in_taken_order::<Points>(
+            state
+                .table::<Points>()
+                .by_in_order::<ByDisk>(change.disk.clone()..=change.disk.clone()),
+        )
+        .first()
     {
         return Err(model::DiskHeld {
             disk: change.disk,
@@ -4126,6 +4129,9 @@ mod points_held_tests;
 
 #[cfg(test)]
 mod points_cost_tests;
+
+#[cfg(test)]
+mod points_fifth_tests;
 
 /// Fails every point that is not ready yet and that nothing can finish any
 /// more, and gives back what was already kept of it.
