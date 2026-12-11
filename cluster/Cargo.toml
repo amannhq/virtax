@@ -45,9 +45,9 @@ virtax-program = { workspace = true, features = ["testing"] }
 sha2.workspace = true
 
 [features]
-from-rest = []
 telemetry = ["dep:opentelemetry", "virtax-program/otel"]
 counted = []
+from-rest = []
 
 [lints]
 workspace = true

@@ -345,45 +345,94 @@ fn a_write_of_the_places_that_answers_it_wrote_nothing_changes_nothing() {
     assert_eq!(state.segments().len(), 200);
 }
 
+/// Whether a write of the places through the state is refused, and the
+/// state then as it was with nothing touched.
+fn refused(
+    state: &State,
+    key: u64,
+    row: proto::Segment,
+    write: impl FnOnce(&mut Places, Option<proto::Segment>) -> Option<(u64, Option<proto::Segment>)>,
+) -> bool {
+    let mut written = state.clone();
+    let _ = written.take_touched();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        written.write::<PoolPlaces>(key, Some(row), write);
+    }));
+    match outcome {
+        Err(_) => {
+            assert!(
+                written == *state,
+                "a refused write leaves the rows as they were"
+            );
+            assert!(written.take_touched().is_empty(), "and touches nothing");
+            true
+        }
+        Ok(()) => false,
+    }
+}
+
 #[test]
-fn a_write_under_a_key_other_than_the_place_it_writes() {
+fn a_write_under_a_key_other_than_the_place_it_writes_is_refused() {
     let state = State::from_ordered(around(), some_places(200));
-    let replaced_elsewhere = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut state = state.clone();
-        state.write::<PoolPlaces>(5, Some(place("storage-9", 0, free())), |places, row| {
-            let before = places.set(7, row?)?;
-            Some((7, Some(before)))
-        });
-    }));
-    assert_eq!(
-        replaced_elsewhere.is_err(),
-        cfg!(debug_assertions),
-        "a write that answers the row it replaced at another place is caught by the state's check of the replaced row, in a debug build"
-    );
-    let appended_over_a_row = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut state = state.clone();
-        state.write::<PoolPlaces>(5, Some(place("storage-9", 0, free())), |places, row| {
-            Some((places.push(row?), None))
-        });
-    }));
-    assert_eq!(
-        appended_over_a_row.is_err(),
-        cfg!(debug_assertions),
-        "an append under the key of a listed place answers no row where one stands: caught the same way"
-    );
-    let mut beyond = state.clone();
-    let _ = beyond.take_touched();
-    beyond.write::<PoolPlaces>(203, Some(place("storage-9", 0, free())), |places, row| {
-        Some((places.push(row?), None))
-    });
-    let touched = beyond.take_touched();
-    let Some(Rows::Changed(changed)) = touched.of::<PoolPlaces>() else {
-        panic!("written: {touched:?}");
+    let new = || place("storage-9", 0, free());
+    let used = |key: u64| {
+        let mut written = state.segments().get(key).cloned().expect("listed");
+        written.r#use = held("w9", "d9");
+        written
     };
+    let at_another = |key: u64| {
+        move |places: &mut Places, row: Option<proto::Segment>| {
+            let mut written = places.get(key).cloned()?;
+            written.r#use = row?.r#use;
+            let before = places.set(key, written)?;
+            Some((key, Some(before)))
+        }
+    };
+    assert!(
+        refused(&state, 5, used(5), at_another(7)),
+        "a set at 7 under key 5 answering the row it replaced: refused in every build"
+    );
+    assert!(
+        refused(&state, 5, new(), |places, row| Some((
+            places.push(row?),
+            None
+        ))),
+        "a push under the key of a listed place answering none replaced: refused in every build"
+    );
+    assert!(
+        refused(&state, 203, new(), |places, row| Some((
+            places.push(row?),
+            None
+        ))),
+        "a push under a key past the end answering none replaced: refused in every build (the copy holds no row there)"
+    );
     assert_eq!(
-        changed.keys().copied().collect::<Vec<_>>(),
-        [203],
-        "an append under a key past the end, answering nothing replaced, is caught by nothing in the state: it is noted under the key it was given though it lies at 200; the places' own writes are held to the right key by every_write_of_a_place_is_noted_with_its_position_and_a_state_taken_in_is_whole"
+        refused(&state, 5, used(5), |places, _| {
+            for key in [9, 5] {
+                let mut written = places.get(key).cloned()?;
+                written.r#use = held("w9", "d9");
+                places.set(key, written);
+            }
+            let before = state.segments().get(5).cloned();
+            Some((5, before))
+        }),
+        cfg!(debug_assertions),
+        "a write at 5 and at 9 under key 5: refused where debug assertions are on"
+    );
+    assert_eq!(
+        refused(&state, 5, used(5), |places, row| {
+            let before = places.set(5, row?)?;
+            Some((77, Some(before)))
+        }),
+        cfg!(debug_assertions),
+        "a set at 5 answering the place 77: refused where debug assertions are on"
+    );
+    assert!(
+        !refused(&state, 5, used(5), |places, row| {
+            let before = places.set(5, row?)?;
+            Some((5, Some(before)))
+        }),
+        "the places' own shape of a set is taken"
     );
 }
 

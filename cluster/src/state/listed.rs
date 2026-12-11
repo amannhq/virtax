@@ -255,6 +255,33 @@ impl<L: Listing> Holding for Listed<L> {
         self.row(*key)
     }
 
+    fn place(&self, key: &u64) -> Option<u64> {
+        (*key < self.len).then_some(*key)
+    }
+
+    /// The same rows at every position but `key`'s, with one row more when
+    /// `key` is the end: chunks shared are passed over by their pointers,
+    /// so it reads only the chunk of `key` and any chunk not shared.
+    fn alike_but_at(&self, other: &Self, key: &u64) -> bool {
+        let pushed = other.len.checked_add(1) == Some(self.len) && *key == other.len;
+        if self.len != other.len && !pushed {
+            return false;
+        }
+        let Some((at, within)) = split(*key) else {
+            return false;
+        };
+        (0..)
+            .zip(self.chunks.iter().zip(other.chunks.iter()))
+            .all(|(chunk, (one, two))| {
+                Arc::ptr_eq(one, two)
+                    || (chunk != at && one == two)
+                    || (chunk == at
+                        && (0..one.len().max(two.len()))
+                            .filter(|row| *row != within)
+                            .all(|row| one.get(row) == two.get(row)))
+            })
+    }
+
     #[cfg(any(test, feature = "from-rest"))]
     /// The rows listed anew in the order `order` gives by their positions,
     /// each at its new position: a list's writes never take a row out, so
