@@ -4,7 +4,7 @@ use virtax_machine::proto as model;
 
 use super::derived::fed_is_built_again;
 use crate::proto;
-use crate::state::table::{Index, Kind, Table};
+use crate::state::table::{Kind, Table};
 use crate::state::{
     ByDisk, ByMachine, Counted, Held, LayerRef, Placed, Points, Rows, State, Taken, Touched, Wrote,
 };
@@ -74,11 +74,15 @@ fn taken(dice: &mut impl Roll) -> proto::PointTaken {
     }
 }
 
-/// Index `I` as a walk of every row would find it.
-fn scanned<K: Kind, I: Index<K>>(table: &Table<K>) -> Vec<(I::Value, Vec<K::Key>)> {
-    let mut by: BTreeMap<I::Value, Vec<K::Key>> = BTreeMap::new();
+/// What an index holds when it finds each row under `values` of it, as a
+/// walk of every row finds them.
+fn scanned<K: Kind, V: Ord>(
+    table: &Table<K>,
+    values: impl Fn(&K::Row) -> Vec<V>,
+) -> Vec<(V, Vec<K::Key>)> {
+    let mut by: BTreeMap<V, Vec<K::Key>> = BTreeMap::new();
     for row in table.in_order() {
-        for value in I::values(row) {
+        for value in values(row) {
             by.entry(value).or_default().push(K::key(row));
         }
     }
@@ -191,7 +195,14 @@ fn what_taken_feeds_is_its_state_and_memory_layers_after_every_write() {
 fn points_by_disk_are_what_a_walk_finds_and_writes_are_touched() {
     writes_are_touched_and_copies_kept::<Points>(point, |state| {
         let table = state.table::<Points>();
-        assert_eq!(table.entries::<ByDisk>(), scanned::<Points, ByDisk>(table));
+        let disks = |point: &model::Point| {
+            point
+                .disks
+                .iter()
+                .map(|disk| disk.disk.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(table.entries::<ByDisk>(), scanned(table, disks));
     });
 }
 
@@ -199,15 +210,15 @@ fn points_by_disk_are_what_a_walk_finds_and_writes_are_touched() {
 fn taken_by_machine_is_what_a_walk_finds_and_writes_are_touched() {
     writes_are_touched_and_copies_kept::<Taken>(taken, |state| {
         let table = state.table::<Taken>();
+        let machine = |taken: &proto::PointTaken| {
+            Some(taken.machine.clone())
+                .filter(|machine| !machine.is_empty())
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
             table.entries::<ByMachine>(),
-            scanned::<Taken, ByMachine>(table)
-        );
-        assert!(
-            table
-                .entries::<ByMachine>()
-                .iter()
-                .all(|(machine, _)| !machine.is_empty()),
+            scanned(table, machine),
             "a row tied to no machine is in no entry"
         );
     });

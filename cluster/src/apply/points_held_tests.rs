@@ -209,3 +209,35 @@ fn a_point_whose_machine_is_gone_before_it_was_kept_fails_and_its_taken_goes() {
     assert_eq!(point_ids(&state), ["pnt_a", "pnt_b"]);
     assert_eq!(taken_points(&state), ["pnt_b"]);
 }
+
+#[test]
+fn a_disk_two_points_hold_names_the_first_in_blob_order_whatever_its_id() {
+    let holding_disk = |id: &str| model::Point {
+        disks: vec![model::PointDisk {
+            name: String::from("root"),
+            disk: String::from("dsk_1"),
+        }],
+        ..point(id)
+    };
+    let mut state = holding(
+        proto::State {
+            disks: vec![model::Disk {
+                id: String::from("dsk_1"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        [holding_disk("pnt_b"), holding_disk("pnt_a")],
+        [],
+    );
+    let Outcome::Refused(refusal) = apply_to(
+        &mut state,
+        change(Change::RemoveDisk(proto::RemoveDisk {
+            disk: String::from("dsk_1"),
+        })),
+    ) else {
+        panic!("a disk a point holds is not removed");
+    };
+    let held = model::DiskHeld::decode(refusal.detail.as_slice()).expect("its detail");
+    assert_eq!(held.point, "pnt_b");
+}
