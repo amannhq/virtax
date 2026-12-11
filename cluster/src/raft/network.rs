@@ -13,11 +13,15 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tonic::transport::Channel;
 
-use super::Types;
+use super::{Snapshot, Types};
 use crate::ports;
 use crate::proof::{Carry, NodeProof};
 use crate::proto::replica_client::ReplicaClient;
-use crate::proto::{LearnRequest, RestoreRequest, VoteRequest as Asked};
+use crate::proto::restore_piece::Piece;
+use crate::proto::{
+    LearnRequest, RestoreHeader, RestorePiece, RestoreRequest, RestoreTrailer, RestoredCount,
+    RestoredRow, RestoredRows, VoteRequest as Asked,
+};
 use crate::sizes::{BYTES_AT_ONCE, LARGEST_MESSAGE};
 
 #[derive(Clone)]
@@ -156,7 +160,7 @@ impl Peer {
 }
 
 impl RaftNetworkV2<Types> for Peer {
-    type SnapshotData = Vec<u8>;
+    type SnapshotData = Snapshot;
 
     async fn append_entries(
         &mut self,
@@ -217,28 +221,148 @@ impl RaftNetworkV2<Types> for Peer {
     async fn full_snapshot(
         &mut self,
         vote: VoteOf<Types>,
-        snapshot: SnapshotOf<Types, Vec<u8>>,
+        snapshot: SnapshotOf<Types, Snapshot>,
         _cancel: impl Future<Output = ReplicationClosed> + openraft::OptionalSend + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
         let at = snapshot.meta.last_log_id.as_ref().map_or(0, |id| id.index);
         let raft = serde_json::to_vec(&(vote, snapshot.meta))
             .map_err(|error| StreamingError::Network(NetworkError::new(&error)))?;
+        let state = match snapshot.snapshot {
+            Snapshot::Whole(state) => return self.restore_whole(state, at, raft).await,
+            Snapshot::Version(state) => state,
+            Snapshot::Received(_) => {
+                return Err(StreamingError::Network(NetworkError::new(&Failed(
+                    String::from("a store received is installed, never sent on"),
+                ))));
+            }
+        };
+        match self.restore_rows(&state, at, raft.clone()).await {
+            Err(status) if status.code() == tonic::Code::Unimplemented => {
+                tracing::info!(peer = %self.at, "the peer's build takes no state row by row: it is sent the state whole");
+                self.restore_whole(state.encode_to_vec(), at, raft).await
+            }
+            Err(status) => Err(StreamingError::Unreachable(Unreachable::new(&status))),
+            Ok(answer) => restored(&answer.raft),
+        }
+    }
+}
+
+fn restored(raft: &[u8]) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
+    serde_json::from_slice::<Result<SnapshotResponse<Types>, String>>(raft)
+        .map_err(|error| StreamingError::Network(NetworkError::new(&error)))?
+        .map_err(|error| StreamingError::Network(NetworkError::new(&Failed(error))))
+}
+
+/// The pieces a state is sent row by row in, made as the stream takes them:
+/// the header, the rows in pieces of at most [`crate::state::PIECE_BYTES`],
+/// and the trailer, with what the rows sum to.
+fn pieces(
+    state: Arc<crate::state::State>,
+    header: RestoreHeader,
+) -> tokio_stream::wrappers::ReceiverStream<RestorePiece> {
+    let (send, pieces) = tokio::sync::mpsc::channel(2);
+    let header = RestorePiece {
+        piece: Some(Piece::Header(header)),
+    };
+    tokio::task::spawn_blocking(move || {
+        if send.blocking_send(header).is_err() {
+            return;
+        }
+        let mut summed = crate::state::Summed::new();
+        let mut counts: std::collections::BTreeMap<&'static str, u64> =
+            std::collections::BTreeMap::new();
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        let sent = crate::state::each_row(&state, |kind, key, record| {
+            summed.add(kind, &key, &record);
+            *counts.entry(kind).or_default() += 1;
+            bytes += kind.len() + key.len() + record.len();
+            rows.push(RestoredRow {
+                kind: kind.to_owned(),
+                key,
+                record,
+            });
+            if bytes < crate::state::PIECE_BYTES {
+                return true;
+            }
+            bytes = 0;
+            let piece = RestorePiece {
+                piece: Some(Piece::Rows(RestoredRows {
+                    rows: std::mem::take(&mut rows),
+                })),
+            };
+            send.blocking_send(piece).is_ok()
+        });
+        if !sent {
+            return;
+        }
+        if !rows.is_empty() {
+            let piece = RestorePiece {
+                piece: Some(Piece::Rows(RestoredRows { rows })),
+            };
+            if send.blocking_send(piece).is_err() {
+                return;
+            }
+        }
+        let trailer = RestoreTrailer {
+            counts: counts
+                .into_iter()
+                .map(|(kind, rows)| RestoredCount {
+                    kind: kind.to_owned(),
+                    rows,
+                })
+                .collect(),
+            sha256: summed.finish(),
+        };
+        let _ = send.blocking_send(RestorePiece {
+            piece: Some(Piece::Trailer(trailer)),
+        });
+    });
+    tokio_stream::wrappers::ReceiverStream::new(pieces)
+}
+
+impl Peer {
+    /// Sends the state whole, in one request, as the builds before rules 5
+    /// take it.
+    async fn restore_whole(
+        &mut self,
+        state: Vec<u8>,
+        at: u64,
+        raft: Vec<u8>,
+    ) -> Result<SnapshotResponse<Types>, StreamingError<Types>> {
         let replica = self
             .replica
             .as_mut()
             .map_err(|why| StreamingError::Unreachable(Unreachable::new(&Failed(why.clone()))))?;
         let answer = replica
-            .restore(RestoreRequest {
-                state: snapshot.snapshot,
-                at,
-                raft,
-            })
+            .restore(RestoreRequest { state, at, raft })
             .await
             .map_err(|error| StreamingError::Unreachable(Unreachable::new(&error)))?;
-        serde_json::from_slice::<Result<SnapshotResponse<Types>, String>>(&answer.into_inner().raft)
-            .map_err(|error| StreamingError::Network(NetworkError::new(&error)))?
-            .map_err(|error| StreamingError::Network(NetworkError::new(&Failed(error))))
+        restored(&answer.into_inner().raft)
+    }
+
+    /// Sends `state` row by row: the peer answers unimplemented when its
+    /// build takes no state so.
+    async fn restore_rows(
+        &mut self,
+        state: &Arc<crate::state::State>,
+        at: u64,
+        raft: Vec<u8>,
+    ) -> Result<crate::proto::RestoreAnswer, tonic::Status> {
+        let replica = self
+            .replica
+            .as_mut()
+            .map_err(|why| tonic::Status::unavailable(why.clone()))?;
+        let header = RestoreHeader {
+            raft,
+            at,
+            rules: crate::rules_of(state),
+        };
+        replica
+            .restore_rows(pieces(Arc::clone(state), header))
+            .await
+            .map(tonic::Response::into_inner)
     }
 }
 
@@ -247,3 +371,6 @@ mod bounded_tests;
 
 #[cfg(test)]
 mod compact_tests;
+
+#[cfg(test)]
+mod restore_tests;
