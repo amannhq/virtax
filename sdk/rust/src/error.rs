@@ -263,6 +263,8 @@ pub enum Invalid {
     OverLimit {
         /// What is too long or too many.
         what: Limited,
+        /// The API's own sentence, as control sent it.
+        sentence: String,
     },
     /// A part of a rule cannot be read: its action or protocol is none a
     /// rule may have, its block of addresses is none, or it names a port
@@ -436,9 +438,7 @@ impl Invalid {
             }
             Self::NotSmaller { .. } => "a disk can be made larger, never smaller",
             Self::NotASignal { .. } => "this is not the name of a signal",
-            Self::OverLimit { .. } => {
-                "a name, a label or a tag is longer than it may be, or there are too many of something"
-            }
+            Self::OverLimit { sentence, .. } => sentence,
             Self::RuleNotRead { .. } => "a part of a rule cannot be read",
             Self::NotGiven { .. } => "the request leaves out a field",
             Self::NotAName { .. } => {
@@ -520,7 +520,7 @@ impl fmt::Display for Invalid {
             Self::NothingToRun { disk } => Said::new(self.reason()).field("disk", disk),
             Self::NotSmaller { size } => Said::new(self.reason()).field("size", size),
             Self::NotASignal { signal } => Said::new(self.reason()).field("signal", signal),
-            Self::OverLimit { what } => Said::new(self.reason()).field("what", what),
+            Self::OverLimit { what, .. } => Said::new(self.reason()).field("what", what),
             Self::RuleNotRead { rule, what } => Said::new(self.reason())
                 .field("rule", rule)
                 .field("what", what),
@@ -1073,8 +1073,11 @@ impl fmt::Display for Conflict {
 pub enum Exhausted {
     /// No worker has room for the machine: the machine's `waiting` says what every worker lacks.
     NoRoom,
-    /// Every address machines can be given is taken.
-    NoAddressFree,
+    /// No address of the machines' block is free.
+    NoAddressFree {
+        /// The block that is full: the network's range, or the range every net's address is picked from when the network has none.
+        block: String,
+    },
     /// The pool has no room left to hand out.
     PoolFull,
     /// No port is free.
@@ -1097,7 +1100,7 @@ impl Exhausted {
     pub fn reason(&self) -> &str {
         match self {
             Self::NoRoom { .. } => "no worker has room for the machine",
-            Self::NoAddressFree { .. } => "every address machines can be given is taken",
+            Self::NoAddressFree { .. } => "no address of the machines' block is free",
             Self::PoolFull { .. } => "the pool has no room left to hand out",
             Self::NoFreePort { .. } => "no port is free",
             Self::Other { reason, .. } => reason,
@@ -1109,7 +1112,7 @@ impl fmt::Display for Exhausted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoRoom => Said::new(self.reason()),
-            Self::NoAddressFree => Said::new(self.reason()),
+            Self::NoAddressFree { block } => Said::new(self.reason()).field("block", block),
             Self::PoolFull => Said::new(self.reason()),
             Self::NoFreePort { address } => {
                 Said::new(self.reason()).maybe("address", address.as_ref())
@@ -1372,7 +1375,7 @@ fn limited(value: i32) -> Limited {
     }
 }
 
-fn known(name: &str, bytes: &[u8]) -> Option<Error> {
+fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
     let failure = match name {
         "virtax.machine.NameTwice" => {
             let it: model::NameTwice = decoded(bytes)?;
@@ -1398,6 +1401,7 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             let it: model::OverLimit = decoded(bytes)?;
             Error::Invalid(Invalid::OverLimit {
                 what: limited(it.what),
+                sentence: sentence.to_owned(),
             })
         }
         "virtax.machine.RuleNotRead" => {
@@ -1618,7 +1622,10 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             })
         }
         "virtax.machine.NoRoom" => Error::Exhausted(Exhausted::NoRoom),
-        "virtax.cluster.NoAddressFree" => Error::Exhausted(Exhausted::NoAddressFree),
+        "virtax.cluster.NoAddressFree" => {
+            let it: cluster::NoAddressFree = decoded(bytes)?;
+            Error::Exhausted(Exhausted::NoAddressFree { block: it.block })
+        }
         "virtax.cluster.PoolFull" => Error::Exhausted(Exhausted::PoolFull),
         "virtax.control.access.Unproven" => Error::Forbidden(Forbidden::Unproven),
         "virtax.control.access.NeedsPerson" => Error::Forbidden(Forbidden::NeedsPerson),
@@ -1931,7 +1938,7 @@ impl From<tonic::Status> for Error {
             .next()
             .unwrap_or_default()
             .to_owned();
-        known(&name, &detail.value)
+        known(&name, &detail.value, status.message())
             .unwrap_or_else(|| other(class, name, status.message().to_owned()))
     }
 }

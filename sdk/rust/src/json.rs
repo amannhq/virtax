@@ -377,15 +377,11 @@ impl Serialize for Error {
         )?;
         out.field("reason", &self.reason())?;
         match self {
+            Self::Exhausted(Exhausted::NoAddressFree { block }) => out.field("block", block)?,
             Self::Invalid(failure) => invalid(failure, &mut out)?,
             Self::Missing(failure) => missing(failure, &mut out)?,
             Self::Conflict(failure) => conflict(failure, &mut out)?,
-            Self::Exhausted(
-                Exhausted::NoRoom
-                | Exhausted::NoAddressFree
-                | Exhausted::PoolFull
-                | Exhausted::Other { .. },
-            )
+            Self::Exhausted(Exhausted::NoRoom | Exhausted::PoolFull | Exhausted::Other { .. })
             | Self::Forbidden(
                 Forbidden::Unproven | Forbidden::NeedsPerson | Forbidden::Other { .. },
             )
@@ -425,7 +421,7 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
         Invalid::NothingToRun { disk } => out.field("disk", disk),
         Invalid::NotSmaller { size } => out.field("size", size),
         Invalid::NotASignal { signal } => out.field("signal", signal),
-        Invalid::OverLimit { what } => out.field("what", what),
+        Invalid::OverLimit { what, .. } => out.field("what", what),
         Invalid::NotGiven { field } => out.field("field", field),
         Invalid::RuleNotRead { rule, what } => {
             out.field("rule", rule)?;
