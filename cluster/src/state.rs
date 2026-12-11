@@ -109,6 +109,7 @@
 
 pub mod declare;
 pub mod derived;
+pub mod keeper;
 pub mod keys;
 pub mod kinds;
 mod layer;

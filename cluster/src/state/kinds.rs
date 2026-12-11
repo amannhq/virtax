@@ -57,6 +57,14 @@ macro_rules! held {
                 kinds.into_iter()
             }
 
+            /// What `later` touched laid over this, kind by kind: see
+            /// [`Touched::then`].
+            pub(super) fn then(&mut self, later: Self) {
+                $(super::touched::then(&mut self.$field, later.$field);)+
+                $($(#[cfg(test)]
+                super::touched::then(&mut self.$test, later.$test);)+)?
+            }
+
             /// Whether no kind was touched.
             pub(super) fn is_empty(&self) -> bool {
                 let empty = true $(&& self.$field.is_none())+;
@@ -102,11 +110,13 @@ macro_rules! held {
                 Self::default()
             }
 
-            /// The fields held as tables, each with its rows as the agreed
-            /// state writes them, by field number.
-            fn fields(&self) -> Vec<(u32, Vec<u8>)> {
+            /// The fields held as tables but those in `but`, each with its
+            /// rows as the agreed state writes them, by field number.
+            fn fields(&self, but: &[&str]) -> Vec<(u32, Vec<u8>)> {
                 let mut fields = Vec::new();
-                $(fields.push(written(&self.$field));)+
+                $(if !but.contains(&<$kind as Field>::FIELD) {
+                    fields.push(written(&self.$field));
+                })+
                 fields.retain(|(_, bytes)| !bytes.is_empty());
                 fields.sort_by_key(|(number, _)| *number);
                 fields
@@ -452,8 +462,14 @@ impl Tables {
     /// kinds held as tables) as prost writes it, with each kind's rows put
     /// at its place by field number, where prost would have written them.
     pub(super) fn encoded(&self, rest: &proto::State) -> Vec<u8> {
+        self.encoded_but(rest, &[])
+    }
+
+    /// [`Tables::encoded`] without the rows of the kinds held under the
+    /// fields in `but`: as if those kinds had none.
+    pub(super) fn encoded_but(&self, rest: &proto::State, but: &[&str]) -> Vec<u8> {
         let rest = rest.encode_to_vec();
-        let mut fields = self.fields().into_iter().peekable();
+        let mut fields = self.fields(but).into_iter().peekable();
         if fields.peek().is_none() {
             return rest;
         }
