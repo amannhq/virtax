@@ -104,7 +104,7 @@ pub(crate) fn whole(at: &Path, make: impl FnOnce(&Path) -> io::Result<()>) -> io
 
 /// Whether fjall finished making the database at `at`: its version holds
 /// all that fjall writes there.
-fn finished(at: &Path) -> io::Result<bool> {
+pub(crate) fn finished(at: &Path) -> io::Result<bool> {
     match fs::read(at.join(MADE)) {
         Ok(held) => Ok(held == MADE_AS),
         Err(error)
@@ -203,6 +203,11 @@ fn set_aside(dir: &Path, parent: &Path) -> io::Result<()> {
         tracing::warn!(at = %aside.display(), %error, "a stopped making set aside could not be removed");
     }
     Ok(())
+}
+
+/// The directory a database for `at` is made in before it is put there.
+pub(crate) fn making(at: &Path) -> io::Result<PathBuf> {
+    beside(at).map(|(_, making, _)| making)
 }
 
 fn beside(at: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf)> {

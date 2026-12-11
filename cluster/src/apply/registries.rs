@@ -122,9 +122,8 @@ pub fn remove(state: &mut State, change: proto::RemoveCredential) -> Applied {
 pub fn refers_to(state: &State, secret: &model::SecretRef) -> bool {
     state
         .table::<Credentials>()
-        .in_order()
-        .filter_map(|kept| kept.credential.as_ref())
-        .any(|credential| credential.secret.as_ref() == Some(secret))
+        .count::<crate::state::CredentialBySecret>(&(secret.store.clone(), secret.name.clone()))
+        > 0
 }
 
 pub fn signs_in(

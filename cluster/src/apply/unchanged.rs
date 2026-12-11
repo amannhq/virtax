@@ -118,7 +118,10 @@ fn gone(state: &crate::state::State, gone: &proto::reported::Gone) -> Option<Ans
         .then(|| Answer::of(&proto::Noted {}))
 }
 
-fn regions(state: &State, regions: &proto::Regions) -> Option<Answer> {
+/// A report of `regions` that would leave the state as it is: the machine's
+/// rows are the last of all, in the report's order, and nothing else of the
+/// machine's is held.
+pub(super) fn regions(state: &State, regions: &proto::Regions) -> Option<Answer> {
     machine_of(state, &regions.machine)?;
     let table = state.table::<crate::state::Regions>();
     let told = regions.are.len();

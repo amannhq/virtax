@@ -43,7 +43,6 @@ fn no_such_secret(secret: SecretRef) -> Status {
 /// registry credentials. An issuer keeps its keys in the configuration and
 /// never refers to a secret.
 fn used_by(state: &virtax_cluster::state::State, secret: &SecretRef) -> Vec<String> {
-    use virtax_cluster::proto::certificate::Source;
     use virtax_machine::proto::env_value::EnvValue;
     let machines = state
         .table::<virtax_cluster::state::Machines>()
@@ -62,19 +61,15 @@ fn used_by(state: &virtax_cluster::state::State, secret: &SecretRef) -> Vec<Stri
                     .any(|file| file.secret.as_ref() == Some(secret))
                 })
         });
+    let named = (secret.store.clone(), secret.name.clone());
     let certificates = state
         .table::<virtax_cluster::state::Certificates>()
-        .in_order()
-        .filter_map(|kept| kept.certificate.as_ref())
-        .filter(|certificate| {
-            matches!(&certificate.source, Some(Source::Secrets(from))
-                if from.certificate.as_ref() == Some(secret) || from.key.as_ref() == Some(secret))
-        });
+        .on::<virtax_cluster::state::CertificateBySecret>(&named)
+        .filter_map(|kept| kept.certificate.as_ref());
     let credentials = state
         .table::<virtax_cluster::state::Credentials>()
-        .in_order()
-        .filter_map(|kept| kept.credential.as_ref())
-        .filter(|credential| credential.secret.as_ref() == Some(secret));
+        .on::<virtax_cluster::state::CredentialBySecret>(&named)
+        .filter_map(|kept| kept.credential.as_ref());
     let mut ids: Vec<String> = machines
         .map(|machine| machine.id.clone())
         .chain(certificates.map(|certificate| certificate.id.clone()))
@@ -185,8 +180,7 @@ impl Service for Api {
         let matching = request.into_inner().matching;
         let stores = self
             .state()
-            .table::<virtax_cluster::state::Stores>()
-            .in_order()
+            .taken_order::<virtax_cluster::state::Stores>()
             .filter_map(|kept| kept.store.clone())
             .filter(|store| matches(store, matching.as_ref()))
             .collect();

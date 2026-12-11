@@ -25,6 +25,7 @@ impl Service for Api {
         crate::limits::asked(request.port.as_ref())?;
         crate::limits::pointed(request.to.as_ref().map(|to| to.port))?;
         crate::limits::from(request.from.as_ref())?;
+        crate::limits::blocks(request.from.as_ref())?;
         let range = config(self.range(&request.range)?);
         self.propose(Change::AllocatePort(AllocatePort {
             id: new_id(Kind::Port)?,
@@ -93,6 +94,7 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         crate::limits::from(request.from.as_ref())?;
+        crate::limits::blocks(request.from.as_ref())?;
         self.propose(Change::AllowPort(AllowPort {
             port: request.port,
             from: request.from,

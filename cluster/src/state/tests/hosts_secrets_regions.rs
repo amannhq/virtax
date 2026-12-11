@@ -1446,3 +1446,37 @@ fn forgetting_a_machine_s_regions_takes_every_row_of_it_a_gap_or_not() {
         [(String::from("m2"), 5, 0), (String::from("m2"), 6, 1)]
     );
 }
+
+/// A report of a machine's regions as they stand, its rows the last of all,
+/// writes no row: regions are not touched and every row keeps its place. The
+/// same report when another machine's rows stand after them is written, and
+/// puts them last.
+#[test]
+fn a_report_of_the_regions_as_they_stand_writes_none() {
+    let mut state = machines(&["m1", "m2"]);
+    done(&mut state, report_regions("m2", &[1]));
+    done(&mut state, report_regions("m1", &[7, 8]));
+    let before = state.clone();
+    let _ = state.take_touched();
+    let noted = crate::apply::apply_noting(
+        &mut state,
+        proto::Change {
+            change: Some(report_regions("m1", &[7, 8])),
+        },
+    );
+    assert!(matches!(noted.outcome, Outcome::Done(_)));
+    assert!(
+        !noted.touched.kinds().any(|kind| kind == "regions"),
+        "nothing of regions is written"
+    );
+    assert_eq!(placed::<Regions>(&before), placed::<Regions>(&state));
+    done(&mut state, report_regions("m2", &[1]));
+    assert_eq!(
+        regions_in_order(&state),
+        [
+            (String::from("m1"), 7, 0),
+            (String::from("m1"), 8, 1),
+            (String::from("m2"), 1, 0)
+        ]
+    );
+}

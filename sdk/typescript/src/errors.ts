@@ -22,6 +22,10 @@ export type Failure = { readonly message: string } & (
   | { class: "missing"; code: "no-such-key"; key: string }
   | { class: "missing"; code: "no-such-pairing" }
   | { class: "missing"; code: "no-such-exec"; exec: string }
+  | { class: "missing"; code: "no-such-attempt" }
+  | { class: "invalid"; code: "refused" }
+  | { class: "missing"; code: "no-such-service"; service: string }
+  | { class: "missing"; code: "nothing-listens" }
   | { class: "conflict"; code: "exec-name-taken"; exec: string }
   | { class: "missing"; code: "no-such-secret"; store: StoreId; name: string }
   | { class: "missing"; code: "no-such-credential"; credential: CredentialId }
@@ -43,8 +47,6 @@ export type Failure = { readonly message: string } & (
   | { class: "unavailable"; code: "unreachable"; machine: MachineId }
   | { class: "missing"; code: "no-such-guest-service"; service: ServiceName }
   | { class: "missing"; code: "no-such-host-service"; service: ServiceName }
-  | { class: "missing"; code: "nothing-listens" }
-  | { class: "missing"; code: "no-such-service"; service: ServiceName }
   | { class: "invalid"; code: "no-such-user"; user: string }
   | { class: "conflict"; code: "not-moving"; machine: MachineId }
   | { class: "conflict"; code: "not-ready"; disk?: DiskId; point?: PointId }
@@ -76,6 +78,7 @@ export type Failure = { readonly message: string } & (
   | { class: "invalid"; code: "not-a-key" }
   | { class: "invalid"; code: "over-limit"; what: "name" | "labels" | "key" | "value" | "tags" | "tag" | "rules" | "from" | "names" }
   | { class: "missing"; code: "no-such-gateway"; gateway: GatewayId }
+  | { class: "invalid"; code: "not-a-block"; block: string }
   | { class: "unavailable"; code: "rules-not-agreed"; needs: number; agreed: number; waitsFor: NodeName[] }
   | { class: "invalid"; code: "not-in-zone"; name: string; zone: ZoneId }
   | { class: "invalid"; code: "no-issuer" }
@@ -100,6 +103,14 @@ export type Failure = { readonly message: string } & (
   | { class: "unavailable"; code: "no-leader" }
   | { class: "unavailable"; code: "not-settled"; machine: MachineId; on: NodeName }
   | { class: "unavailable"; code: "disks-not-said"; machine: MachineId }
+  | { class: "missing"; code: "not-found"; path: string }
+  | { class: "forbidden"; code: "denied"; path: string }
+  | { class: "conflict"; code: "exists" | "is-directory" | "not-directory" | "not-empty" | "not-regular" | "busy" | "cross-device" | "read-only"; path: string }
+  | { class: "invalid"; code: "loop" | "too-long"; path: string }
+  | { class: "invalid"; code: "bad-path" }
+  | { class: "invalid"; code: "size-mismatch"; said: number; arrived: number }
+  | { class: "exhausted"; code: "no-space"; path: string }
+  | { class: "unavailable"; code: "io-error"; path: string }
   | { class: "unavailable"; code: "no-provider" }
   | { class: "unavailable"; code: "api-unreachable" | "connection-lost" | "certificate-refused" | "timed-out" | "outcome-unknown" | "cancelled" | "closed" }
   | { class: FailureClass; code: string; proposed: true }

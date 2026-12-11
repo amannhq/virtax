@@ -2445,3 +2445,36 @@ fn a_restart_never_lets_go_of_the_hosts_addresses_while_the_old_programs_run() {
         );
     });
 }
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn the_drops_are_said_by_their_reasons_and_by_no_program() {
+    isolated("drops", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-drops");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network.tap(&name, address).expect("the tap");
+        network.apply(&routes(&name)).expect("apply");
+        let ifindex = system::index(name.as_str()).expect("the tap's index");
+        network.drops_since();
+        let spoofed = udp_frame(
+            (Ipv4Addr::new(10, 1, 2, 99), 4444),
+            (Ipv4Addr::new(192, 0, 3, 9), 9999),
+            b"not mine",
+        );
+        let to_a_group = udp_frame(
+            (address, 4444),
+            (Ipv4Addr::new(224, 0, 0, 251), 5353),
+            b"to many",
+        );
+        for frame in [&spoofed, &to_a_group, &to_a_group] {
+            assert_eq!(decided(&mut network, ifindex, frame), SHOT);
+        }
+        let counted = network.drops_since();
+        let mut dropped = counted.dropped.clone();
+        dropped.sort_unstable();
+        assert_eq!(dropped, [("node", 2), ("spoofed", 1)]);
+        assert!(counted.carried_back.is_empty(), "{counted:?}");
+        assert!(network.drops_since().dropped.is_empty());
+    });
+}

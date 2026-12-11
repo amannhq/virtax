@@ -8,9 +8,9 @@ use crate::proto;
 use crate::state::{
     AskOn, AskedOn, ByDisk, ByHidden, ByMachine, CallOff, CallsOff, Carried, CarriedPoint,
     Certificates, ControlApplied, ControlApplies, ControlBuild, ControlBuilds, Credentials, Disks,
-    Keys, LayerKey, Layers, Listeners, Machines, Members, Networks, PointOn, Points, PointsOn,
-    Pools, RangeByHolder, Ranges, Region, Regions, State, Stores, Taken, Unready, VolumeByHolder,
-    VolumeByLayer, Volumes, is_worker, member_name,
+    KeyByHash, Keys, LayerKey, Layers, Listeners, Machines, Members, Networks, PointOn, Points,
+    PointsOn, Pools, RangeByHolder, Ranges, Region, Regions, State, Stores, Taken, Unready,
+    VolumeByHolder, VolumeByLayer, Volumes, is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -216,6 +216,7 @@ failures! {
     proto::NoSuchGateway => "virtax.cluster.NoSuchGateway", Missing, "no such gateway";
     proto::NoSuchSshKey => "virtax.cluster.NoSuchSshKey", Missing, "the gateway has no such key";
     proto::NotAKey => "virtax.cluster.NotAKey", Invalid, "this is not a public key in OpenSSH's form";
+    proto::NotABlock => "virtax.cluster.NotABlock", Invalid, "this is not a block of addresses";
     proto::KeyTwice => "virtax.cluster.KeyTwice", Conflict, "the gateway has this key already";
     proto::NoSuchHost => "virtax.cluster.NoSuchHost", Missing, "no such host";
     proto::NotHibernated => "virtax.cluster.NotHibernated", Conflict, "the machine is not hibernated, or it is waking already";
@@ -1781,9 +1782,13 @@ mod disks_tests;
 fn empty(state: &mut State, layer: &str) -> Applied {
     given(layer, "the empty layer")?;
     let name = disk_layer(layer);
-    let named = state
+    let mut named: Vec<&proto::Volume> = state
         .table::<Volumes>()
-        .by_in_order::<VolumeByLayer>(String::from(layer)..=String::from(layer));
+        .by_in_order::<VolumeByLayer>(String::from(layer)..=String::from(layer))
+        .collect();
+    if crate::rules::fifth(state) {
+        named.sort_by(|one, other| one.name.cmp(&other.name));
+    }
     let mut frozen = false;
     for volume in named {
         if volume.open.is_some() {
@@ -1854,7 +1859,7 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
             "rules every control node and every member can apply, as the state says",
         ));
     }
-    state.rules = raise.to;
+    crate::rules::fifth::raised_to(state, raise.to);
     noted()
 }
 
@@ -2683,6 +2688,9 @@ fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Re
 
 #[cfg(test)]
 mod placement_tests;
+
+#[cfg(test)]
+mod fifth_tests;
 
 fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();
@@ -3577,12 +3585,17 @@ fn refers_to_secret(state: &State, secret: &model::SecretRef) -> bool {
     }) || registries::refers_to(state, secret)
         || state
             .table::<Certificates>()
-            .in_order()
-            .filter_map(|kept| kept.certificate.as_ref())
-            .any(|certificate| {
-                matches!(&certificate.source, Some(proto::certificate::Source::Secrets(from))
-                    if from.certificate.as_ref() == Some(secret) || from.key.as_ref() == Some(secret))
-            })
+            .count::<crate::state::CertificateBySecret>(&(secret.store.clone(), secret.name.clone()))
+            > 0
+        || crate::rules::fifth(state)
+            && state
+                .table::<crate::state::Makings>()
+                .in_order()
+                .filter_map(|making| making.credentials.as_ref())
+                .any(|credentials| {
+                    matches!(&credentials.password,
+                        Some(proto::image_credentials::Password::Secret(named)) if named == secret)
+                })
 }
 
 fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {
@@ -3753,6 +3766,9 @@ fn create_key(state: &mut State, change: proto::CreateKey) -> Applied {
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
     given(&change.of, "the person the key is of")?;
+    if crate::rules::fifth(state) && state.table::<Keys>().count::<KeyByHash>(&change.hash) > 0 {
+        return Err(malformed("a key whose hash no other key has"));
+    }
     let mut key = proto::ApiKey {
         id: change.id,
         of: change.of,
@@ -4003,6 +4019,9 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         }
         Some(Reported::Regions(regions)) => {
             machine_at(state, &regions.machine)?;
+            if unchanged::regions(state, &regions).is_some() {
+                return noted();
+            }
             forget_regions(state, &regions.machine);
             let Ok(()) =
                 state.put_many::<Regions>((0u64..).zip(regions.are).map(|(ordinal, region)| {
