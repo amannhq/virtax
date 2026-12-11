@@ -8,8 +8,9 @@ use fake::{Fake, failure};
 use prost::Message;
 use tonic::Code;
 use virtax::{
-    CertificateChoice, CertificateId, Class, Conflict, Error, Exhausted, HostMode, HostTarget,
-    Invalid, IssuerName, Missing, Password, PortProtocol, Ports, RecordKind, SecretRef, Target,
+    AskedPort, CertificateChoice, CertificateId, Class, Conflict, Error, Exhausted, HostMode,
+    HostTarget, Invalid, IssuerName, Missing, Password, PortProtocol, Ports, RecordKind, SecretRef,
+    Target,
 };
 use virtax_client::api;
 use virtax_cluster_proto as c;
@@ -382,6 +383,46 @@ fn table() -> Vec<Sent> {
             shown: &["range public", "port 22"],
             class: Class::Invalid,
             is: |e| matches!(e, Error::Invalid(Invalid::PortNotGiven { port: 22, .. })),
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "this is not a port, or not a span of ports",
+            name: "virtax.control.port.NotAPort",
+            detail: api::port::NotAPort {
+                port: Some(70000),
+                ports: None,
+            }
+            .encode_to_vec(),
+            shown: &["port 70000"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::NotAPort {
+                        asked: AskedPort::Port(70000)
+                    })
+                )
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "this is not a port, or not a span of ports",
+            name: "virtax.control.port.NotAPort",
+            detail: api::port::NotAPort {
+                port: None,
+                ports: Some(model::PortRange { from: 100, to: 50 }),
+            }
+            .encode_to_vec(),
+            shown: &["ports 100-50"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::NotAPort {
+                        asked: AskedPort::Ports(100, 50)
+                    })
+                )
+            },
         },
         Sent {
             code: Code::InvalidArgument,

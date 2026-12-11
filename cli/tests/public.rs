@@ -132,6 +132,35 @@ use tokio_stream::StreamExt;
 
 #[tonic::async_trait]
 impl port::port_server::Port for Fake {
+    async fn allocate(
+        &self,
+        request: Request<port::AllocateRequest>,
+    ) -> Result<Response<cluster::PublicPort>, Status> {
+        let asked = match request
+            .into_inner()
+            .port
+            .and_then(|port| port.port_or_range)
+        {
+            Some(model::port_or_range::PortOrRange::Ports(span)) => port::NotAPort {
+                port: None,
+                ports: Some(model::PortRange {
+                    from: span.from,
+                    to: span.to + 1,
+                }),
+            },
+            _ => port::NotAPort {
+                port: Some(70000),
+                ports: None,
+            },
+        };
+        Err(virtax_program::failure(
+            tonic::Code::InvalidArgument,
+            "this is not a port, or not a span of ports",
+            "virtax.control.port.NotAPort",
+            &asked,
+        ))
+    }
+
     async fn get(
         &self,
         request: Request<port::GetRequest>,
@@ -943,6 +972,40 @@ async fn a_set_all_with_no_secret_is_refused_before_anything_is_called() {
         );
     }
     assert!(api.heard().is_empty(), "{:?}", api.heard());
+}
+
+#[tokio::test]
+async fn a_number_that_is_not_a_port_is_an_invalid_failure_with_what_was_asked() {
+    let api = serve().await;
+    let out = vx(&api, &["port", "allocate", "edge", "tcp", "--port", "8080"]).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(
+        text(&out.stderr),
+        "error: this is not a port, or not a span of ports\n  port: 70000\n"
+    );
+    let out = vx(
+        &api,
+        &[
+            "port",
+            "allocate",
+            "edge",
+            "tcp",
+            "--port",
+            "65000-65535",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stderr).expect("JSON"),
+        serde_json::json!({
+            "failure": "invalid",
+            "reason": "this is not a port, or not a span of ports",
+            "ports": { "from": 65000, "to": 65536 },
+        })
+    );
 }
 
 #[tokio::test]

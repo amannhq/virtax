@@ -326,6 +326,11 @@ pub enum Invalid {
         /// The port asked for.
         port: u16,
     },
+    /// This is not a port, or not a span of ports.
+    NotAPort {
+        /// The number or the span, as it was asked.
+        asked: AskedPort,
+    },
     /// A host that passes TLS through has no certificate.
     Unneeded {
         /// The host, when it exists already.
@@ -439,6 +444,7 @@ impl Invalid {
                 "the range's addresses are for hosts, and none of their ports is given out"
             }
             Self::PortNotGiven { .. } => "the range never gives out this port",
+            Self::NotAPort { .. } => "this is not a port, or not a span of ports",
             Self::Unneeded { .. } => "a host that passes TLS through has no certificate",
             Self::NotInZone { .. } => "the name is not in the zone",
             Self::NoIssuer => {
@@ -465,6 +471,15 @@ impl Invalid {
             Self::Other { reason, .. } => reason,
         }
     }
+}
+
+/// What was asked for where a port goes, and is not one: [`Invalid::NotAPort`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskedPort {
+    /// A number above 65535.
+    Port(u32),
+    /// A span from the first to the last, one of which is above 65535, or that ends before it begins.
+    Ports(u32, u32),
 }
 
 impl fmt::Display for Invalid {
@@ -498,6 +513,12 @@ impl fmt::Display for Invalid {
             Self::PortNotGiven { range, port } => Said::new(self.reason())
                 .field("range", range)
                 .field("port", port),
+            Self::NotAPort {
+                asked: AskedPort::Port(port),
+            } => Said::new(self.reason()).field("port", port),
+            Self::NotAPort {
+                asked: AskedPort::Ports(from, to),
+            } => Said::new(self.reason()).field("ports", format!("{from}-{to}")),
             Self::Unneeded { host } => Said::new(self.reason()).maybe("host", host.as_ref()),
             Self::NotInZone { name, zone } => Said::new(self.reason())
                 .field("name", name)
@@ -1603,6 +1624,15 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             Error::Invalid(Invalid::PortNotGiven {
                 range: it.range.into(),
                 port: port(it.port),
+            })
+        }
+        "virtax.control.port.NotAPort" => {
+            let it: api::port::NotAPort = decoded(bytes)?;
+            Error::Invalid(Invalid::NotAPort {
+                asked: match (it.port, it.ports) {
+                    (None, Some(span)) => AskedPort::Ports(span.from, span.to),
+                    (port, _) => AskedPort::Port(port.unwrap_or_default()),
+                },
             })
         }
         "virtax.cluster.Unneeded" => {

@@ -6,7 +6,9 @@ use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use crate::certificates::{Certificate, CertificateSource, Issuer, IssuerFound, IssuerList};
 use crate::disk::{Disk, DiskState, ImageSays};
-use crate::error::{Conflict, Error, Exhausted, Forbidden, Invalid, Missing, Unavailable, Unready};
+use crate::error::{
+    AskedPort, Conflict, Error, Exhausted, Forbidden, Invalid, Missing, Unavailable, Unready,
+};
 use crate::hosts::{Host, HostDns, HostTarget};
 use crate::machine::{
     Block, CalledOff, Device, Egress, Ended, EnvValue, Inside, Machine, Most, Net, Ports, Rule,
@@ -86,6 +88,17 @@ impl Serialize for Ports {
                 out.end()
             }
         }
+    }
+}
+
+struct Span(u32, u32);
+
+impl Serialize for Span {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("from", &self.0)?;
+        out.field("to", &self.1)?;
+        out.end()
     }
 }
 
@@ -430,6 +443,12 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
             out.field("range", range)?;
             out.field("port", port)
         }
+        Invalid::NotAPort {
+            asked: AskedPort::Port(port),
+        } => out.field("port", port),
+        Invalid::NotAPort {
+            asked: AskedPort::Ports(from, to),
+        } => out.field("ports", &Span(*from, *to)),
         Invalid::Unneeded { host } => out.maybe("host", host.as_ref()),
         Invalid::NotInZone { name, zone } => {
             out.field("name", name)?;
