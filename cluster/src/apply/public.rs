@@ -692,15 +692,44 @@ fn zone_of<'a>(state: &'a State, name: &str) -> Option<&'a proto::Zone> {
 }
 
 /// Changes each zone as `rewrite` says, where it stands.
-fn rewrite_zones(state: &mut State, mut rewrite: impl FnMut(&mut proto::Zone)) {
+/// Takes the records `gone` picks out of every zone, writing only the zones
+/// that hold one.
+fn take_records(state: &mut State, gone: impl Fn(&proto::DnsRecord) -> bool) {
     let ids: Vec<String> = state
         .table::<Zones>()
         .in_order()
+        .filter(|zone| zone.records.iter().any(&gone))
         .map(|zone| zone.id.clone())
         .collect();
     for id in ids {
-        change_zone(state, &id, &mut rewrite);
+        change_zone(state, &id, |zone| {
+            zone.records.retain(|record| !gone(record))
+        });
     }
+}
+
+/// Puts `records` last in the zone of `id` in place of the records `ours`
+/// picks, writing the zone only when that changes it: not when the records
+/// it picks are already `records`, last.
+fn replace_records(
+    state: &mut State,
+    id: &str,
+    ours: impl Fn(&proto::DnsRecord) -> bool,
+    records: Vec<proto::DnsRecord>,
+) {
+    let Some(zone) = state.table::<Zones>().get(&id.to_owned()) else {
+        return;
+    };
+    let already = records.iter().all(&ours)
+        && zone.records.ends_with(&records)
+        && zone.records.iter().filter(|record| ours(record)).count() == records.len();
+    if already {
+        return;
+    }
+    change_zone(state, id, |zone| {
+        zone.records.retain(|record| !ours(record));
+        zone.records.extend(records);
+    });
 }
 
 /// Changes the zone of `id` where it stands; `None` when there is none.
@@ -816,9 +845,8 @@ pub(super) fn refresh_name_servers(state: &mut State, before: &[proto::Listener]
     let names = listener_names(state);
     for old in before.iter().filter_map(|listener| listener.dns.as_ref()) {
         let name = dns_name(&old.name);
-        rewrite_zones(state, |zone| {
-            zone.records
-                .retain(|record| !listener_record(record, &name) || record.by() != By::Cluster);
+        take_records(state, |record| {
+            listener_record(record, &name) && record.by() == By::Cluster
         });
     }
     for name in &names {
@@ -835,12 +863,22 @@ pub(super) fn refresh_name_servers(state: &mut State, before: &[proto::Listener]
         if addresses.is_empty() {
             continue;
         }
-        change_zone(state, &zone, |zone| {
-            zone.records.retain(|record| !listener_record(record, name));
-            zone.records.extend(address_records(name, &addresses));
-        });
+        replace_records(
+            state,
+            &zone,
+            |record| listener_record(record, name),
+            address_records(name, &addresses),
+        );
     }
-    rewrite_zones(state, |zone| zone.name_servers.clone_from(&names));
+    let ids: Vec<String> = state
+        .table::<Zones>()
+        .in_order()
+        .filter(|zone| zone.name_servers != names)
+        .map(|zone| zone.id.clone())
+        .collect();
+    for id in ids {
+        change_zone(state, &id, |zone| zone.name_servers.clone_from(&names));
+    }
 }
 
 pub(super) fn zone_delegated(state: &mut State, change: proto::ZoneDelegated) -> Applied {
@@ -855,15 +893,13 @@ pub(super) fn zone_delegated(state: &mut State, change: proto::ZoneDelegated) ->
 fn refresh_own_names(state: &mut State, before: &[proto::OwnName]) {
     let addresses = host_addresses(state);
     for old in before {
-        rewrite_zones(state, |zone| {
-            zone.records.retain(|record| {
-                record.name != old.hostname
-                    || record.by() != By::Cluster
-                    || !matches!(
-                        record.kind(),
-                        proto::RecordKind::A | proto::RecordKind::Aaaa
-                    )
-            });
+        take_records(state, |record| {
+            record.name == old.hostname
+                && record.by() == By::Cluster
+                && matches!(
+                    record.kind(),
+                    proto::RecordKind::A | proto::RecordKind::Aaaa
+                )
         });
     }
     let names: Vec<String> = state
@@ -876,12 +912,13 @@ fn refresh_own_names(state: &mut State, before: &[proto::OwnName]) {
             continue;
         };
         let records = address_records(&name, &addresses);
-        change_zone(state, &zone, |zone| {
-            zone.records.retain(|record| {
-                record.name != name || !records.iter().any(|ours| ours.kind == record.kind)
-            });
-            zone.records.extend(records);
-        });
+        let kinds: Vec<i32> = records.iter().map(|record| record.kind).collect();
+        replace_records(
+            state,
+            &zone,
+            |record| record.name == name && kinds.contains(&record.kind),
+            records,
+        );
     }
 }
 
@@ -1285,22 +1322,30 @@ pub(super) fn settle_hosts(state: &mut State) {
         .filter(|zone| zone.delegated)
         .map(|zone| zone.id.clone())
         .collect();
-    let ids: Vec<String> = state
+    let settled = |host: &proto::Host| {
+        let resolves = match &host.dns {
+            Some(proto::host::Dns::Cluster(by)) => handed.contains(&by.zone),
+            _ => host.resolves,
+        };
+        let shown = host.mode() == proto::Mode::Pass
+            || host
+                .certificate
+                .as_ref()
+                .is_some_and(|certificate| issued.contains(certificate));
+        (resolves, resolves && shown)
+    };
+    let moved: Vec<(String, (bool, bool))> = state
         .table::<Hosts>()
         .in_order()
-        .map(|host| host.id.clone())
+        .filter_map(|host| {
+            let now = settled(host);
+            (now != (host.resolves, host.ready)).then(|| (host.id.clone(), now))
+        })
         .collect();
-    for id in ids {
+    for (id, (resolves, ready)) in moved {
         change_host(state, &id, |host| {
-            if let Some(proto::host::Dns::Cluster(by)) = &host.dns {
-                host.resolves = handed.contains(&by.zone);
-            }
-            let shown = host.mode() == proto::Mode::Pass
-                || host
-                    .certificate
-                    .as_ref()
-                    .is_some_and(|certificate| issued.contains(certificate));
-            host.ready = host.resolves && shown;
+            host.resolves = resolves;
+            host.ready = ready;
         });
     }
 }
@@ -1321,6 +1366,9 @@ mod zone_later_tests;
 
 #[cfg(test)]
 mod refresh_tests;
+
+#[cfg(test)]
+mod unchanged_rows_tests;
 
 pub(super) fn host_resolved(state: &mut State, change: proto::HostResolved) -> Applied {
     host_at(state, &change.host)?;
@@ -1799,12 +1847,10 @@ fn unprove(state: &mut State, certificate: &str, hostnames: &[String]) {
         .challenges
         .retain(|challenge| challenge.certificate != certificate);
     let names: Vec<String> = hostnames.iter().map(|name| proof_name(name)).collect();
-    rewrite_zones(state, |zone| {
-        zone.records.retain(|record| {
-            !(names.contains(&record.name)
-                && record.kind() == proto::RecordKind::Txt
-                && record.by() == By::Cluster)
-        });
+    take_records(state, |record| {
+        names.contains(&record.name)
+            && record.kind() == proto::RecordKind::Txt
+            && record.by() == By::Cluster
     });
 }
 
