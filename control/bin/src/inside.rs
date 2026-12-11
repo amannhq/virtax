@@ -40,8 +40,8 @@ impl Service for Api {
             }),
             timeout: exec.timeout.map(|seconds| seconds as f64),
             typed: None,
-            keep: None,
-            name: None,
+            keep: exec.keep,
+            name: exec.r#as,
         };
         let (rest, refusals) = crate::given::after_opening(incoming, |message: ExecRequest| {
             let typed = match crate::given::more(message.request)? {

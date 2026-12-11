@@ -21,7 +21,7 @@ use virtax_control_api::fs::fs_client::FsClient;
 use virtax_control_api::inside::inside_client::InsideClient;
 use virtax_control_api::machine::machine_client::MachineClient;
 use virtax_control_api::{cluster, disk, fs, inside, machine};
-use virtax_init_proto::files;
+use virtax_init_proto::{files, init};
 use virtax_machine::proto::{FromOci, Inside, Phase, Run, Size, Start, start};
 use virtax_program::testing::{Running, tcp};
 
@@ -145,6 +145,26 @@ impl Reach for Fake {
         else {
             return Err(Status::invalid_argument("no start"));
         };
+        if start.method == "/virtax.init.Init/Exec" {
+            let Some(call_request::Request::Chunk(first)) =
+                said.message().await?.and_then(|next| next.request)
+            else {
+                return Err(Status::invalid_argument("no exec"));
+            };
+            let asked = init::ExecRequest::decode(first.bytes.as_slice())
+                .expect("the control node sends an exec request");
+            let told = format!("keep={:?} name={:?}", asked.keep, asked.name);
+            let written = |written: init::written::Written| Chunk {
+                bytes: init::Written {
+                    written: Some(written),
+                }
+                .encode_to_vec(),
+            };
+            return Ok(Response::new(Box::pin(tokio_stream::iter([
+                Ok(written(init::written::Written::Output(told.into_bytes()))),
+                Ok(written(init::written::Written::Taken(init::Taken {}))),
+            ]))));
+        }
         if start.method == "/virtax.files.Files/Write" {
             while said.message().await?.is_some() {}
             let entry = files::Entry {
@@ -421,6 +441,47 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
                 .unwrap()
                 .into_inner();
             not_given(field, refused(answers).await);
+        }
+        let kept = |r#as: Option<&str>, keep: Option<bool>| inside::ExecRequest {
+            request: Some(inside::exec_request::Request::Start(inside::ExecStart {
+                machine: placed.id.clone(),
+                exec: Some(inside::Exec {
+                    command: vec!["sh".to_owned()],
+                    r#as: r#as.map(str::to_owned),
+                    keep,
+                    ..Default::default()
+                }),
+            })),
+        };
+        for (r#as, keep, told) in [
+            (
+                Some("shell"),
+                Some(true),
+                r#"keep=Some(true) name=Some("shell")"#,
+            ),
+            (None, Some(false), "keep=Some(false) name=None"),
+            (None, None, "keep=None name=None"),
+        ] {
+            let written: Vec<inside::Written> = inside
+                .exec(tokio_stream::iter([kept(r#as, keep)]))
+                .await
+                .unwrap()
+                .into_inner()
+                .map(|written| written.expect("init's answer comes back"))
+                .collect()
+                .await;
+            assert_eq!(
+                written,
+                [
+                    inside::Written {
+                        written: Some(inside::written::Written::Output(told.as_bytes().to_vec())),
+                    },
+                    inside::Written {
+                        written: Some(inside::written::Written::Taken(inside::Taken {})),
+                    },
+                ],
+                "as and keep reach init as given, and taken comes back"
+            );
         }
         let answers = inside
             .tunnel(tokio_stream::iter([

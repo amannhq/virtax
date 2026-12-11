@@ -37,7 +37,9 @@ async fn exec_sends_the_command_first_then_what_is_typed_and_gives_back_what_it_
         .env("A", "1")
         .user("deploy")
         .terminal(Terminal::new(80, 24))
-        .timeout(Duration::from_secs(30));
+        .timeout(Duration::from_secs(30))
+        .name("shell")
+        .keep();
     let written: Vec<Written> = client
         .machine("mch_1")
         .exec(
@@ -84,6 +86,8 @@ async fn exec_sends_the_command_first_then_what_is_typed_and_gives_back_what_it_
                         rows: 24
                     }),
                     timeout: Some(30),
+                    r#as: Some("shell".into()),
+                    keep: Some(true),
                 }),
             })),
             Some(Request::Typed(api::Typed {
