@@ -561,6 +561,9 @@ const OTHER_THINGS: &[(&str, &str)] = &[
     ("ingress/bin/src/public.rs", "gateways"),
     ("ingress/bin/src/public.rs", "ranges"),
     ("ingress/bin/src/public.rs", "ports"),
+    ("ingress/bin/tests/learning.rs", "ranges"),
+    ("ingress/bin/tests/learning.rs", "ports"),
+    ("ingress/bin/tests/learning.rs", "gateways"),
     // the gateways a port must not take, worked out while one is allocated
     ("cluster/src/apply/public.rs", "gateways"),
     // the worker's DNS directory, by the network of each address
