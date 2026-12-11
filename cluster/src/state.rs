@@ -138,7 +138,7 @@ pub use access::{
     OwnNames, PairingByCode, PairingByUntil, PairingIndexes, Pairings, SessionByPerson,
     SessionIndexes, Sessions, Until,
 };
-pub use derived::{Counted, Derived, LayerRef};
+pub use derived::{Counted, Derived, LayerRef, Unpointed};
 pub use disks::{DiskSettling, DiskWaiting, Disks};
 pub use hosts_secrets_regions::{
     CertificateByAlone, CertificateIndexes, Certificates, Credentials, HostByHostname,
@@ -164,7 +164,7 @@ pub use networks::{
     PortIndexes, Ports, Ranges,
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
-pub use points::{ByDisk, ByMachine, Points, Taken};
+pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
