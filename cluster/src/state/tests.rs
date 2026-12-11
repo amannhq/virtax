@@ -538,6 +538,8 @@ const OTHER_THINGS: &[(&str, &str)] = &[
     ("control/bin/tests/control.rs", "networks"),
     ("control/bin/tests/public.rs", "ranges"),
     ("control/bin/tests/public.rs", "ports"),
+    ("control/bin/tests/public.rs", "networks"),
+    ("control/bin/tests/public.rs", "gateways"),
     ("sdk/rust/tests/fake/mod.rs", "networks"),
     ("sdk/rust/tests/json.rs", "networks"),
     ("sdk/rust/tests/spans_and_ranges.rs", "networks"),
