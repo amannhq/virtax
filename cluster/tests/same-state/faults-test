@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The faults script's own test: a name that is in no list is an error that
-# says the name; a line asked for as name@filter, as `cut -d'|' -f1` of a
+# says the name, and one in the tree's lists is taken; a line asked for as name@filter, as `cut -d'|' -f1` of a
 # list gives it, is run and caught; a line that does not seed is counted as
 # asked and not run, and fails the script. The second builds the cluster's
 # tests once with a fault seeded.
@@ -24,6 +24,14 @@ if [ "$status" = 2 ] && grep -qF 'no fault is named no-such-fault' <<<"$said"; t
     echo "ok: an unknown name is an error that names it"
 else
     fail "an unknown name: exit $status, said: $said"
+fi
+
+status=0
+said=$(FAULT_LIMIT=1 "$faults" map-entry-kept 2>&1) || status=$?
+if [ "$status" = 3 ] && grep -q '^map-entry-kept: HUNG' <<<"$said"; then
+    echo "ok: a name in the tree's lists is taken (run under a limit of 1s, so HUNG)"
+else
+    fail "a name in the tree's lists: exit $status, said: $said"
 fi
 
 grep '^put-moves-last@state::tests|' "$root/cluster/tests/same-state/faults.d/access-layer.list" >"$work/at.list"

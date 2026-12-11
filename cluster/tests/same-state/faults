@@ -54,7 +54,7 @@ if [ -n "$duplicated" ]; then
     exit 2
 fi
 for one in "$@"; do
-    if ! printf '%s\n' "${names[@]}" "${fields[@]}" | grep -qxF -- "$one"; then
+    if ! grep -qxF -- "$one" <<<"$(printf '%s\n' "${names[@]}" "${fields[@]}")"; then
         echo "no fault is named $one, in any list" >&2
         exit 2
     fi
@@ -179,7 +179,7 @@ for fault in "${faults[@]}"; do
     runs=$(printf '%s\n' "$said" | grep -c 'DIFFERS seed.*first differs' || true)
     last=$(printf '%s\n' "$said" | grep -c 'DIFFERS seed.*the last state differs' || true)
     panicked=$( (printf '%s\n' "$said" | grep -A1 "panicked at" || true) | (grep -v "panicked at\|^--" || true) | head -1)
-    if printf '%s\n' "$said" | grep -q "$did_not_build"; then
+    if grep -q "$did_not_build" <<<"$said"; then
         echo "$name: DID NOT BUILD: $what"
         run_lines=$((run_lines + 1))
         missed=$((missed + 1))
