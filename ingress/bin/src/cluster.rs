@@ -89,7 +89,11 @@ pub fn learn(
 pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> View {
     View {
         ranges: state.ranges.iter().filter_map(range).collect(),
-        workers: state.members.iter().filter_map(worker).collect(),
+        workers: state
+            .table::<virtax_cluster::state::Members>()
+            .in_order()
+            .filter_map(worker)
+            .collect(),
         machines: state.machines.iter().map(machine).collect(),
         hosts: state
             .table::<virtax_cluster::state::Hosts>()
@@ -122,7 +126,11 @@ pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> Vi
             })
             .collect(),
         ports: state.ports.iter().filter_map(port).collect(),
-        ingresses: state.members.iter().filter_map(ingress).collect(),
+        ingresses: state
+            .table::<virtax_cluster::state::Members>()
+            .in_order()
+            .filter_map(ingress)
+            .collect(),
         own_names: state.own_names.iter().filter_map(own_name).collect(),
         at: 0,
     }
@@ -458,13 +466,35 @@ mod tests {
 
     use super::*;
 
+    /// A state of `rest` with `members` put in their order.
+    fn with_members(
+        mut state: virtax_cluster::state::State,
+        members: impl IntoIterator<Item = proto::Member>,
+    ) -> virtax_cluster::state::State {
+        for member in members {
+            let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
+        }
+        state
+    }
+
     fn kek() -> SecretKey {
         toml::Value::String("kek".to_owned()).try_into().unwrap()
     }
 
     fn state() -> virtax_cluster::state::State {
         let kek = kek();
-        let mut state = virtax_cluster::state::State::from(rest());
+        let mut state = with_members(
+            rest(),
+            [proto::Member {
+                node: Some(proto::Learner {
+                    kind: Some(learner::Kind::Worker(proto::Worker {
+                        name: "worker-0".to_owned(),
+                        at: "10.0.0.7".to_owned(),
+                    })),
+                }),
+                ..Default::default()
+            }],
+        );
         for host in [
             proto::Host {
                 id: "h1".to_owned(),
@@ -513,9 +543,9 @@ mod tests {
     }
 
     /// The state but its kinds held as tables.
-    fn rest() -> proto::State {
+    fn rest() -> virtax_cluster::state::State {
         let kek = kek();
-        proto::State {
+        virtax_cluster::state::State::from(proto::State {
             ranges: vec![proto::Range {
                 name: "web".to_owned(),
                 r#use: proto::RangeUse::Hosts.into(),
@@ -525,15 +555,6 @@ mod tests {
                     by: "ingress-0".to_owned(),
                 }],
                 only: Vec::new(),
-            }],
-            members: vec![proto::Member {
-                node: Some(proto::Learner {
-                    kind: Some(learner::Kind::Worker(proto::Worker {
-                        name: "worker-0".to_owned(),
-                        at: "10.0.0.7".to_owned(),
-                    })),
-                }),
-                ..Default::default()
             }],
             machines: vec![proto::Placed {
                 id: "m1".to_owned(),
@@ -587,7 +608,7 @@ mod tests {
                 },
             ],
             ..Default::default()
-        }
+        })
     }
 
     #[test]

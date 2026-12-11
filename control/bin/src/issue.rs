@@ -6,10 +6,10 @@ use rcgen::{CertificateParams, Issuer, KeyPair};
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::configuration::{self, Ca};
 use virtax_cluster::proto::{
-    Certificate, CertificateFailed, CertificateIssued, Health, KeptCertificate, RangeUse, State,
+    Certificate, CertificateFailed, CertificateIssued, Health, KeptCertificate, RangeUse,
     certificate, change::Change, learner,
 };
-use virtax_cluster::state::{Certificates, Hosts, State as Whole, Zones};
+use virtax_cluster::state::{Certificates, Hosts, State, Zones};
 use x509_parser::pem::parse_x509_pem;
 
 use crate::acme;
@@ -101,8 +101,8 @@ fn under(name: &str, domain: &str) -> bool {
 
 fn ingress_alive(state: &State) -> HashSet<&str> {
     state
-        .members
-        .iter()
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
         .filter(|member| member.health() == Health::Alive)
         .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
             learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
@@ -111,7 +111,7 @@ fn ingress_alive(state: &State) -> HashSet<&str> {
         .collect()
 }
 
-fn provable(state: &Whole, hostnames: &[String], challenge: configuration::Challenge) -> bool {
+fn provable(state: &State, hostnames: &[String], challenge: configuration::Challenge) -> bool {
     let alive = ingress_alive(state);
     match challenge {
         configuration::Challenge::Dns01 => {
@@ -144,7 +144,7 @@ fn provable(state: &Whole, hostnames: &[String], challenge: configuration::Chall
     }
 }
 
-fn grounds(state: &Whole, hostnames: &[String], challenge: configuration::Challenge) -> Vec<bool> {
+fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challenge) -> Vec<bool> {
     let alive = ingress_alive(state);
     match challenge {
         configuration::Challenge::Dns01 => {
@@ -181,7 +181,7 @@ fn grounds(state: &Whole, hostnames: &[String], challenge: configuration::Challe
 }
 
 fn way(
-    state: &Whole,
+    state: &State,
     hostnames: &[String],
     acme: &configuration::Acme,
 ) -> configuration::Challenge {

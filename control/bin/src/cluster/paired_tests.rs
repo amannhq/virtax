@@ -5,13 +5,14 @@ use virtax_cluster::proto::{
     CalledOff, Certificate, Gateway, Host, KeptCertificate, KeptCredential, KeptGateway, KeptStore,
     Member, Placed, PublicPort, State, Zone,
 };
-use virtax_cluster::state::{Certificates, Credentials, Hosts, Stores, Zones};
+use virtax_cluster::state::{Certificates, Credentials, Hosts, Members, Stores, Zones};
 
 /// A state with the kinds a node holds as tables listed beside the rest, in
 /// their order, as the reference below reads them.
 #[derive(Debug, Clone, Default)]
 struct Lists {
     rest: State,
+    members: Vec<Member>,
     hosts: Vec<Host>,
     zones: Vec<Zone>,
     certificates: Vec<KeptCertificate>,
@@ -34,16 +35,25 @@ impl std::ops::DerefMut for Lists {
 }
 
 impl Lists {
-    fn of(rest: State) -> Self {
+    /// The lists of the state a node holds, each in its blob order.
+    fn of(held: &virtax_cluster::state::State) -> Self {
         Self {
-            rest,
-            ..Default::default()
+            rest: held.rest(),
+            members: held.table::<Members>().in_order().cloned().collect(),
+            hosts: held.table::<Hosts>().in_order().cloned().collect(),
+            zones: held.table::<Zones>().in_order().cloned().collect(),
+            certificates: held.table::<Certificates>().in_order().cloned().collect(),
+            stores: held.table::<Stores>().in_order().cloned().collect(),
+            credentials: held.table::<Credentials>().in_order().cloned().collect(),
         }
     }
 
     /// The state a node holds with these lists, each row put in its order.
     fn held(&self) -> virtax_cluster::state::State {
         let mut held = virtax_cluster::state::State::from(self.rest.clone());
+        for member in &self.members {
+            let Ok(_) = held.put::<Members>(member.clone());
+        }
         for host in &self.hosts {
             held.put::<Hosts>(host.clone()).expect("hostnames differ");
         }
@@ -61,6 +71,16 @@ impl Lists {
         }
         held
     }
+}
+
+/// The members of `lists`, in their order.
+fn members_of(lists: &Lists) -> Vec<Member> {
+    lists.members.clone()
+}
+
+/// `lists` with its members replaced by `members`, in their order.
+fn set_members(lists: &mut Lists, members: Vec<Member>) {
+    lists.members = members;
 }
 
 // The pairing as it was at d6666079, by ordered maps of every thing: the
@@ -256,9 +276,10 @@ fn differences_at_d6666079(before: &Lists, after: &Lists) -> Vec<event::What> {
         }));
     }
 
+    let (before_members, after_members) = (members_of(before), members_of(after));
     let (old, new) = (
-        by_id_at_d6666079(&before.members, member_name),
-        by_id_at_d6666079(&after.members, member_name),
+        by_id_at_d6666079(&before_members, member_name),
+        by_id_at_d6666079(&after_members, member_name),
     );
     for (name, member) in &new {
         match old.get(name) {
@@ -643,9 +664,10 @@ fn changed(dice: &mut Dice, before: &Lists) -> Lists {
             network.range = Some(String::from("other"));
         },
     );
+    let mut members = members_of(&after);
     shake(
         dice,
-        &mut after.members,
+        &mut members,
         |dice| {
             let name = fresh("w")(dice);
             member(dice, name)
@@ -657,6 +679,7 @@ fn changed(dice: &mut Dice, before: &Lists) -> Lists {
             _ => member.cpus = Some(7),
         },
     );
+    set_members(&mut after, members);
     shake(
         dice,
         &mut after.ports,
@@ -962,7 +985,7 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
             let now = differences(&before, &state);
             assert_eq!(
                 now,
-                differences_at_d6666079(&Lists::of(before.rest()), &Lists::of(state.rest())),
+                differences_at_d6666079(&Lists::of(&before), &Lists::of(&state)),
                 "step {step}"
             );
             told += usize::from(!now.is_empty());
