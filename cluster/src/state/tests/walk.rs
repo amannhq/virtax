@@ -68,13 +68,27 @@ fn a_row_put_where_it_stands_is_what_every_read_gives() {
     let held = table.clone();
     table.put(account("b", "y", 9)).expect("put");
     let b = String::from("b");
-    let put = |row: Option<&proto::AcmeAccount>| row.map(|row| (row.directory.clone(), row.credentials.clone()));
+    let put = |row: Option<&proto::AcmeAccount>| {
+        row.map(|row| (row.directory.clone(), row.credentials.clone()))
+    };
     let new = Some((String::from("y"), vec![9]));
     assert_eq!(put(table.get(&b)), new, "by key");
-    assert_eq!(put(table.in_order().nth(1)), new, "in blob order, at its place");
+    assert_eq!(
+        put(table.in_order().nth(1)),
+        new,
+        "in blob order, at its place"
+    );
     assert_eq!(put(table.in_order().rev().nth(1)), new, "from the end");
-    assert_eq!(put(table.scan(b.clone()..=b.clone()).next()), new, "in key order");
-    assert_eq!(put(table.in_order_of([&b]).next()), new, "by its key in blob order");
+    assert_eq!(
+        put(table.scan(b.clone()..=b.clone()).next()),
+        new,
+        "in key order"
+    );
+    assert_eq!(
+        put(table.in_order_of([&b]).next()),
+        new,
+        "by its key in blob order"
+    );
     assert_eq!(
         issuers_of(table.by_in_order::<ByDirectory>(String::from("y")..=String::from("y"))),
         ["b"],
@@ -135,15 +149,25 @@ fn what_a_table_s_calls_cost_at_1000_and_25000_rows() {
         let started = Instant::now();
         let mut seen = 0;
         for _ in 0..100 {
-            seen += table.in_order().filter(|row| row.directory.ends_with('1')).count();
+            seen += table
+                .in_order()
+                .filter(|row| row.directory.ends_with('1'))
+                .count();
         }
         let walk = each(started.elapsed(), 100);
         let started = Instant::now();
         for _ in 0..100 {
-            seen += listed.iter().filter(|row| row.directory.ends_with('1')).count();
+            seen += listed
+                .iter()
+                .filter(|row| row.directory.ends_with('1'))
+                .count();
         }
         let list_walk = each(started.elapsed(), 100);
-        let keys: Vec<String> = rows.iter().step_by(7).map(|row| row.issuer.clone()).collect();
+        let keys: Vec<String> = rows
+            .iter()
+            .step_by(7)
+            .map(|row| row.issuer.clone())
+            .collect();
         let started = Instant::now();
         for key in &keys {
             seen += table.get(key).map_or(0, |row| row.credentials.len());
