@@ -261,7 +261,9 @@ fn replies(
             let to = public.to.as_ref()?;
             let holder = state
                 .table::<virtax_cluster::state::Ranges>()
-                .in_order()
+                .by_in_order::<virtax_cluster::state::RangeByAddress>(
+                    &public.address..=&public.address,
+                )
                 .flat_map(|range| &range.held)
                 .find(|held| held.address == public.address)?;
             let ingress = hosts
