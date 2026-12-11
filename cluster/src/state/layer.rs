@@ -49,7 +49,10 @@ impl State {
     pub fn decode(whole: &[u8]) -> Result<Self, Unreadable> {
         let agreed = <proto::State as prost::Message>::decode(whole)?;
         let mut touched = Touched::default();
-        let tables = Tables::read(whole, &mut touched)?;
+        let mut tables = Tables::read(whole, &mut touched)?;
+        if crate::rules::fifth(&agreed) {
+            tables.stand_by_key(crate::rules::fifth::waits);
+        }
         Ok(Self {
             agreed,
             derived: tables.derived(),
@@ -346,6 +349,13 @@ impl State {
         crate::apply::Segments::of(&self.agreed)
     }
 
+    /// Every table in the order of its keys from now on, but the kinds
+    /// whose order still waits for a carrier ([`crate::rules::fifth::WAITING`]):
+    /// the raise to the fifth rules.
+    pub(crate) fn stand_by_key(&mut self) {
+        self.tables.stand_by_key(crate::rules::fifth::waits);
+    }
+
     /// The agreed state, for the pool's own calls to write its places.
     pub(crate) fn agreed_mut(&mut self) -> &mut proto::State {
         &mut self.agreed
@@ -380,7 +390,10 @@ impl State {
 impl From<proto::State> for State {
     fn from(agreed: proto::State) -> Self {
         let mut touched = Touched::default();
-        let tables = Tables::none(&mut touched);
+        let mut tables = Tables::none(&mut touched);
+        if crate::rules::fifth(&agreed) {
+            tables.stand_by_key(crate::rules::fifth::waits);
+        }
         Self {
             agreed,
             derived: tables.derived(),

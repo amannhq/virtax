@@ -112,6 +112,8 @@ impl Holding for Positions<Numbered> {
         but(&self.rows) == but(&other.rows)
     }
 
+    fn stand_by_key(&mut self) {}
+
     fn put_again(_: &mut State, _: &[usize]) -> bool {
         false
     }
