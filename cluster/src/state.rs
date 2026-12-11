@@ -85,10 +85,15 @@ use crate::proto;
 
 pub mod declare;
 pub mod kinds;
+pub mod networks;
 pub mod table;
 pub mod touched;
 
 pub use kinds::{Accounts, Held, Tables, Unreadable};
+pub use networks::{
+    GatewayByKey, GatewayByMachine, GatewayIndexes, Gateways, Listeners, Networks, PortByMachine,
+    PortIndexes, Ports, Ranges,
+};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
