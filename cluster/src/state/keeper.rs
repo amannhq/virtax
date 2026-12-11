@@ -168,12 +168,18 @@ fn io(error: fjall::Error) -> io::Error {
 struct Opening<'a> {
     database: &'a Database,
     kinds: BTreeMap<&'static str, Keyspace>,
+    /// How many keyspaces the open made: kinds a build before this one did
+    /// not keep row by row.
+    made: usize,
 }
 
 impl EachKept for Opening<'_> {
     type Error = fjall::Error;
 
     fn kind<K: Kept>(&mut self) -> Result<(), fjall::Error> {
+        if !self.database.keyspace_exists(K::FIELD) {
+            self.made += 1;
+        }
         let keyspace = self
             .database
             .keyspace(K::FIELD, KeyspaceCreateOptions::default)?;
@@ -204,9 +210,14 @@ impl Keeper {
         let mut opening = Opening {
             database: &database,
             kinds: BTreeMap::new(),
+            made: 0,
         };
         each_kept(&mut opening).map_err(io)?;
-        let kinds = opening.kinds;
+        let (kinds, made) = (opening.kinds, opening.made);
+        if made > 0 {
+            database.persist(PersistMode::SyncAll).map_err(io)?;
+            tracing::info!(at = %at.display(), made, "keyspaces this build keeps are made in a store kept before it, and synced before any keep");
+        }
         Ok(Self {
             database,
             meta,
