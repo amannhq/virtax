@@ -624,7 +624,7 @@ fn writer(
                     ),
                 };
                 machine
-                    .install_snapshot(&meta, generator::start(4, 7))
+                    .install_snapshot(&meta, generator::start(4, 7).into())
                     .await
                     .expect("installed");
                 log.purge(id(1)).await.expect("purged");

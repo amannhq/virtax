@@ -45,7 +45,7 @@ async fn a_snapshot_listing_two_rows_of_one_key_is_set_aside_and_holds_the_node_
         last_membership: StoredMembershipOf::<Types>::default(),
     };
     machine
-        .install_snapshot(&meta, twice())
+        .install_snapshot(&meta, twice().into())
         .await
         .expect("taken, set aside, not failed");
     let held = machine.shared().held().expect("the node is held");

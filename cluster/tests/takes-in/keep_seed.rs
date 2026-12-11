@@ -49,7 +49,7 @@ async fn main() -> std::io::Result<()> {
     let mode = args[3].as_str();
     let out = std::path::PathBuf::from(&args[4]);
     std::fs::create_dir_all(&out)?;
-    let changes = generator::generated(seed, 1_500);
+    let changes = generator::generated(seed, 1_500, rules);
     let entries = || {
         changes.iter().enumerate().map(|(at, change)| {
             EntryOf::<Types>::new_normal(
