@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto;
-use virtax_cluster::state::{Accounts, Held, State};
+use virtax_cluster::state::{Accounts, Held, Machines, State};
 use virtax_machine::proto as model;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -110,7 +110,6 @@ fn put_again<K: Held>(state: &mut State, how: How, dice: &mut u64) {
 lists!(
     rest:
     members,
-    machines,
     networks,
     disks,
     points,
@@ -138,6 +137,7 @@ lists!(
     reported,
     credentials;
     held:
+    Machines,
     Accounts,
 );
 

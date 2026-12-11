@@ -5,6 +5,7 @@ use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::derived::Derived;
+use super::machines::Machines;
 use super::table::{Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
 use crate::proto;
@@ -69,7 +70,10 @@ macro_rules! held {
     };
 }
 
-held!(accounts: Table<Accounts>);
+held!(
+    machines: Table<Machines>,
+    accounts: Table<Accounts>,
+);
 
 /// A kind whose writes feed what is derived from several kinds.
 pub trait Feeds: Kind {
@@ -153,6 +157,24 @@ impl Held for Accounts {
 
     fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
         touched.accounts_mut()
+    }
+}
+
+impl Held for Machines {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.machines
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.machines
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.machines()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.machines_mut()
     }
 }
 
