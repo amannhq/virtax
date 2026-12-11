@@ -430,7 +430,7 @@ fn not_whole_by(refusal: &Refusal) {
 
 /// Whether some disk records `layer` as frozen in its chain other than d1.
 fn shared_elsewhere(state: &State, layer: &str) -> bool {
-    crate::apply::listed_volumes(&state)
+    crate::apply::listed_volumes(state)
         .into_iter()
         .any(|volume| {
             volume.name != "d1"

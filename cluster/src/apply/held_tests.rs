@@ -156,7 +156,7 @@ fn stop(state: &mut State, machine: &str) {
 }
 
 fn held(state: &State, volume: &str) -> Option<String> {
-    crate::apply::listed_volumes(&state)
+    crate::apply::listed_volumes(state)
         .into_iter()
         .find(|known| known.name == volume)
         .and_then(|known| known.held.clone())

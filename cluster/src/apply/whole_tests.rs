@@ -103,7 +103,7 @@ fn uses(state: &State) -> Vec<(u64, Option<Use>)> {
 }
 
 fn is_whole(state: &State) -> bool {
-    crate::apply::listed_layers(&state)
+    crate::apply::listed_layers(state)
         .into_iter()
         .any(|known| known.whole && known.layer == Some(disk_layer(LAYER)))
 }
