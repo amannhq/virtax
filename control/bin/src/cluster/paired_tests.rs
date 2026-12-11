@@ -818,11 +818,11 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
         })
     };
     let mut dice = Dice(3);
-    let mut state = State::default();
+    let mut state = virtax_cluster::state::State::default();
     let mut told = 0;
     for step in 0..3_000u64 {
         let machines = state.machines.len() as u64;
-        let some_machine = |dice: &mut Dice, state: &State| {
+        let some_machine = |dice: &mut Dice, state: &virtax_cluster::state::State| {
             state
                 .machines
                 .get(usize::try_from(dice.roll(machines)).expect("small"))

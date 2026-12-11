@@ -4,8 +4,12 @@ use crate::state::State;
 use proto::change::Change;
 use proto::own_name::Program;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn run(state: &mut State, change: Change) {
-    let outcome = apply_to(
+    let outcome = apply(
         state,
         proto::Change {
             change: Some(change),
@@ -114,7 +118,7 @@ fn delegated(state: &mut State) {
     );
 }
 
-fn records<'a>(state: &'a proto::State, name: &str) -> Vec<&'a proto::DnsRecord> {
+fn records<'a>(state: &'a State, name: &str) -> Vec<&'a proto::DnsRecord> {
     state
         .zones
         .iter()
@@ -123,7 +127,7 @@ fn records<'a>(state: &'a proto::State, name: &str) -> Vec<&'a proto::DnsRecord>
         .collect()
 }
 
-fn pointed(state: &proto::State, name: &str) {
+fn pointed(state: &State, name: &str) {
     let records = records(state, name);
     assert_eq!(records.len(), 1, "one record for {name}: {records:?}");
     assert_eq!(records[0].kind(), proto::RecordKind::A);

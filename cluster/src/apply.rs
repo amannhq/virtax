@@ -4380,7 +4380,6 @@ pub use public::{Block, covers, dns_name, under};
 mod tests {
     use super::*;
 
-    /// A change applied as a node applies it, to the whole state.
     fn apply(state: &mut State, change: proto::Change) -> Outcome {
         apply_to(state, change)
     }

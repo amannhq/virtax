@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use prost::Message;
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
-use virtax_cluster::state::State;
 use virtax_machine::proto as model;
 
 struct Dice(u64);
@@ -370,8 +369,8 @@ fn encoded(changes: &[Change]) -> Vec<u8> {
         .collect()
 }
 
-fn applied(rules: u32, changes: &[Change]) -> (State, Vec<String>) {
-    let mut state = State::from(proto::State {
+fn applied(rules: u32, changes: &[Change]) -> (virtax_cluster::state::State, Vec<String>) {
+    let mut state = virtax_cluster::state::State::from(proto::State {
         rules,
         ..Default::default()
     });

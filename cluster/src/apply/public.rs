@@ -1820,11 +1820,16 @@ pub(super) fn forget_machine(state: &mut crate::state::State, machine: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Outcome, apply};
+    use super::super::{Outcome, apply_to};
     use super::*;
+    use crate::state::State;
     use proto::change::Change;
 
-    fn run(state: &mut proto::State, change: Change) -> Outcome {
+    fn apply(state: &mut State, change: proto::Change) -> Outcome {
+        apply_to(state, change)
+    }
+
+    fn run(state: &mut State, change: Change) -> Outcome {
         apply(
             state,
             proto::Change {
@@ -1873,8 +1878,8 @@ mod tests {
         }
     }
 
-    fn cluster() -> crate::state::State {
-        let mut state = crate::state::State::default();
+    fn cluster() -> State {
+        let mut state = State::default();
         state.machines.push(machine("m-1", model::Kind::Oci));
         state.machines.push(machine("m-efi", model::Kind::Efi));
         let Ok(_) = state.put::<Ranges>(proto::Range {
@@ -1960,7 +1965,7 @@ mod tests {
     fn a_port_asked_for_is_given_once_and_then_taken() {
         let mut state = cluster();
         let range = ports(&["203.0.113.0/31"]);
-        let port: proto::PublicPort = done(run_held(
+        let port: proto::PublicPort = done(run(
             &mut state,
             allocate(
                 "port-1",
@@ -1969,7 +1974,7 @@ mod tests {
         ));
         assert_eq!((port.address.as_str(), port.port), ("203.0.113.1", 22));
         assert_eq!(port.range, "edge");
-        let taken = refused(run_held(
+        let taken = refused(run(
             &mut state,
             allocate(
                 "port-2",
@@ -1985,13 +1990,13 @@ mod tests {
         );
         let mut udp = ask(range.clone(), Some("203.0.113.1"), one(22), 3);
         udp.set_protocol(proto::Protocol::Udp);
-        done::<proto::PublicPort>(run_held(&mut state, allocate("port-3", udp)));
-        let other: proto::PublicPort = done(run_held(
+        done::<proto::PublicPort>(run(&mut state, allocate("port-3", udp)));
+        let other: proto::PublicPort = done(run(
             &mut state,
             allocate("port-4", ask(range.clone(), None, one(22), 4)),
         ));
         assert_eq!(other.address, "203.0.113.0");
-        let everywhere = refused(run_held(
+        let everywhere = refused(run(
             &mut state,
             allocate("port-5", ask(range, None, one(22), 5)),
         ));
@@ -2014,27 +2019,27 @@ mod tests {
             }))
         };
         let range = ports(&["203.0.113.9"]);
-        let first: proto::PublicPort = done(run_held(
+        let first: proto::PublicPort = done(run(
             &mut state,
             allocate("p-1", ask(range.clone(), None, span(), 7)),
         ));
-        let second: proto::PublicPort = done(run_held(
+        let second: proto::PublicPort = done(run(
             &mut state,
             allocate("p-2", ask(range.clone(), None, span(), 7)),
         ));
         assert_ne!(first.port, second.port);
-        let none = refused(run_held(
+        let none = refused(run(
             &mut state,
             allocate("p-3", ask(range.clone(), None, span(), 7)),
         ));
         assert_eq!(none.code(), tonic::Code::ResourceExhausted);
         assert_eq!(none.detail_type, "virtax.cluster.NoFreePort");
-        let outside = refused(run_held(
+        let outside = refused(run(
             &mut state,
             allocate("p-4", ask(range, Some("203.0.113.10"), None, 7)),
         ));
         assert_eq!(outside.detail_type, "virtax.cluster.NotInRange");
-        let hosts = refused(run_held(
+        let hosts = refused(run(
             &mut state,
             allocate("p-5", ask(range_hosts(), None, None, 7)),
         ));
@@ -2059,13 +2064,13 @@ mod tests {
             to: Some(to("m-2", "eth0")),
             ..Default::default()
         };
-        let missing = refused(run_held(&mut state, Change::AllocatePort(change.clone())));
+        let missing = refused(run(&mut state, Change::AllocatePort(change.clone())));
         assert_eq!(missing.detail_type, "virtax.machine.NoSuchMachine");
         change.to = Some(to("m-1", "eth9"));
-        let device = refused(run_held(&mut state, Change::AllocatePort(change.clone())));
+        let device = refused(run(&mut state, Change::AllocatePort(change.clone())));
         assert_eq!(device.detail_type, "virtax.machine.NoSuchDevice");
         change.to = Some(to("m-1", "eth0"));
-        let port: proto::PublicPort = done(run_held(&mut state, Change::AllocatePort(change)));
+        let port: proto::PublicPort = done(run(&mut state, Change::AllocatePort(change)));
         assert_eq!(port.to, Some(to("m-1", "eth0")));
         forget_machine(&mut state, "m-1");
         assert_eq!(
@@ -2075,7 +2080,7 @@ mod tests {
                 .map(|port| port.to.clone()),
             Some(None)
         );
-        let released: proto::Removed = done(run_held(
+        let released: proto::Removed = done(run(
             &mut state,
             Change::ReleasePort(proto::ReleasePort {
                 port: String::from("p-1"),
@@ -2112,9 +2117,9 @@ mod tests {
     #[test]
     fn a_gateway_takes_a_port_keeps_its_host_key_and_its_keys_once() {
         let mut state = cluster();
-        let efi = refused(run_held(&mut state, gateway("g-0", Some("m-efi"))));
+        let efi = refused(run(&mut state, gateway("g-0", Some("m-efi"))));
         assert_eq!(efi.detail_type, "virtax.machine.NoInit");
-        let made: proto::Gateway = done(run_held(&mut state, gateway("g-1", Some("m-1"))));
+        let made: proto::Gateway = done(run(&mut state, gateway("g-1", Some("m-1"))));
         assert_eq!((made.address.as_str(), made.port), ("203.0.113.9", 2222));
         assert_eq!(made.keys.len(), 1);
         assert_eq!(
@@ -2125,7 +2130,7 @@ mod tests {
                 .map(|kept| kept.host_key.clone()),
             Some(vec![1, 2, 3])
         );
-        let port = refused(run_held(
+        let port = refused(run(
             &mut state,
             allocate("p-1", ask(ports(&["203.0.113.9"]), None, one(2222), 1)),
         ));
@@ -2136,12 +2141,12 @@ mod tests {
                 key: Some(key),
             })
         };
-        let twice = refused(run_held(&mut state, authorize(key("k-3", "SHA256:one"))));
+        let twice = refused(run(&mut state, authorize(key("k-3", "SHA256:one"))));
         assert_eq!(
             twice.decode::<proto::KeyTwice>().unwrap().key,
             String::from("k-1")
         );
-        let added: proto::SshKey = done(run_held(&mut state, authorize(key("k-4", "SHA256:two"))));
+        let added: proto::SshKey = done(run(&mut state, authorize(key("k-4", "SHA256:two"))));
         assert_eq!(added.id, "k-4");
         let revoke = |key: &str| {
             Change::RevokeSshKey(proto::RevokeSshKey {
@@ -2149,16 +2154,16 @@ mod tests {
                 key: String::from(key),
             })
         };
-        done::<proto::Revoked>(run_held(&mut state, revoke("k-4")));
-        let gone = refused(run_held(&mut state, revoke("k-4")));
+        done::<proto::Revoked>(run(&mut state, revoke("k-4")));
+        let gone = refused(run(&mut state, revoke("k-4")));
         assert_eq!(gone.detail_type, "virtax.cluster.NoSuchSshKey");
-        done::<proto::Removed>(run_held(
+        done::<proto::Removed>(run(
             &mut state,
             Change::RemoveGateway(proto::RemoveGateway {
                 gateway: String::from("g-1"),
             }),
         ));
-        done::<proto::PublicPort>(run_held(
+        done::<proto::PublicPort>(run(
             &mut state,
             allocate("p-2", ask(ports(&["203.0.113.9"]), None, one(2222), 1)),
         ));
@@ -2209,20 +2214,20 @@ mod tests {
     #[test]
     fn a_zone_keeps_the_callers_records_and_the_clusters_for_its_hosts() {
         let mut state = cluster();
-        done::<proto::Zone>(run_held(&mut state, zone("z-1", "Example.com.")));
-        let taken = refused(run_held(&mut state, zone("z-2", "a.example.com")));
+        done::<proto::Zone>(run(&mut state, zone("z-1", "Example.com.")));
+        let taken = refused(run(&mut state, zone("z-2", "a.example.com")));
         assert_eq!(taken.decode::<proto::ZoneTaken>().unwrap().zone, "z-1");
-        let set: proto::Zone = done(run_held(
+        let set: proto::Zone = done(run(
             &mut state,
             record("www.example.com", proto::RecordKind::Txt),
         ));
         assert_eq!(set.records.len(), 1);
-        let outside = refused(run_held(
+        let outside = refused(run(
             &mut state,
             record("www.example.org", proto::RecordKind::Txt),
         ));
         assert_eq!(outside.detail_type, "virtax.cluster.NotInZone");
-        let made: proto::Host = done(run_held(
+        let made: proto::Host = done(run(
             &mut state,
             host("h-1", "app.example.com", issued("c-1", proto::Proof::Dns01)),
         ));
@@ -2234,26 +2239,26 @@ mod tests {
         );
         assert_eq!(made.certificate.as_deref(), Some("c-1"));
         assert_eq!(state.zones[0].records.len(), 2);
-        let by_cluster = refused(run_held(
+        let by_cluster = refused(run(
             &mut state,
             record("app.example.com", proto::RecordKind::A),
         ));
         assert_eq!(by_cluster.detail_type, "virtax.cluster.MadeByCluster");
-        let in_use = refused(run_held(
+        let in_use = refused(run(
             &mut state,
             Change::RemoveZone(proto::RemoveZone {
                 zone: String::from("z-1"),
             }),
         ));
         assert_eq!(in_use.detail_type, "virtax.cluster.ZoneInUse");
-        let shown = refused(run_held(
+        let shown = refused(run(
             &mut state,
             Change::RemoveCertificate(proto::RemoveCertificate {
                 certificate: String::from("c-1"),
             }),
         ));
         assert_eq!(shown.detail_type, "virtax.cluster.CertificateInUse");
-        done::<proto::Removed>(run_held(
+        done::<proto::Removed>(run(
             &mut state,
             Change::RemoveHost(proto::RemoveHost {
                 host: String::from("h-1"),
@@ -2268,10 +2273,10 @@ mod tests {
                 kind: proto::RecordKind::Txt as i32,
             })
         };
-        done::<proto::Zone>(run_held(&mut state, unset("www.example.com")));
-        let none = refused(run_held(&mut state, unset("www.example.com")));
+        done::<proto::Zone>(run(&mut state, unset("www.example.com")));
+        let none = refused(run(&mut state, unset("www.example.com")));
         assert_eq!(none.detail_type, "virtax.cluster.NoSuchRecord");
-        done::<proto::Removed>(run_held(
+        done::<proto::Removed>(run(
             &mut state,
             Change::RemoveZone(proto::RemoveZone {
                 zone: String::from("z-1"),
@@ -2282,17 +2287,17 @@ mod tests {
     #[test]
     fn a_host_has_a_name_of_its_own_and_a_certificate_that_covers_it() {
         let mut state = cluster();
-        let wildcard = refused(run_held(
+        let wildcard = refused(run(
             &mut state,
             host("h-0", "*.example.com", issued("c-0", proto::Proof::Http01)),
         ));
         assert_eq!(wildcard.detail_type, "virtax.cluster.CannotProveWildcard");
-        let outside = refused(run_held(
+        let outside = refused(run(
             &mut state,
             host("h-0", "app.example.com", issued("c-0", proto::Proof::Dns01)),
         ));
         assert_eq!(outside.detail_type, "virtax.cluster.OutsideZones");
-        let made: proto::Host = done(run_held(
+        let made: proto::Host = done(run(
             &mut state,
             host(
                 "h-1",
@@ -2306,7 +2311,7 @@ mod tests {
                 addresses: vec![String::from("198.51.100.10")]
             }))
         );
-        let twice = refused(run_held(
+        let twice = refused(run(
             &mut state,
             host(
                 "h-2",
@@ -2315,7 +2320,7 @@ mod tests {
             ),
         ));
         assert_eq!(twice.detail_type, "virtax.cluster.HostNameTaken");
-        let wide: proto::Certificate = done(run_held(
+        let wide: proto::Certificate = done(run(
             &mut state,
             Change::IssueCertificate(proto::IssueCertificate {
                 id: String::from("c-wide"),
@@ -2336,16 +2341,16 @@ mod tests {
                 }),
             })
         };
-        let certified: proto::Host = done(run_held(&mut state, certify("c-wide")));
+        let certified: proto::Host = done(run(&mut state, certify("c-wide")));
         assert_eq!(certified.certificate.as_deref(), Some("c-wide"));
         assert_eq!(state.certificates.len(), 1);
         let mut pass = host("h-3", "b.example.com", None);
         if let Change::CreateHost(create) = &mut pass {
             create.set_mode(proto::Mode::Pass);
         }
-        let passing: proto::Host = done(run_held(&mut state, pass));
+        let passing: proto::Host = done(run(&mut state, pass));
         assert_eq!(passing.certificate, None);
-        let unneeded = refused(run_held(
+        let unneeded = refused(run(
             &mut state,
             Change::CertifyHost(proto::CertifyHost {
                 host: String::from("h-3"),
@@ -2355,7 +2360,7 @@ mod tests {
             }),
         ));
         assert_eq!(unneeded.detail_type, "virtax.cluster.Unneeded");
-        let not_covered = refused(run_held(
+        let not_covered = refused(run(
             &mut state,
             host(
                 "h-4",
@@ -2364,7 +2369,7 @@ mod tests {
             ),
         ));
         assert_eq!(not_covered.detail_type, "virtax.cluster.NotCovered");
-        let renewed: proto::Certificate = done(run_held(
+        let renewed: proto::Certificate = done(run(
             &mut state,
             Change::RenewCertificate(proto::RenewCertificate {
                 certificate: String::from("c-wide"),
@@ -2376,8 +2381,8 @@ mod tests {
 
     #[test]
     fn an_acme_proof_is_kept_in_the_zone_and_the_challenges_until_the_certificate_is_proved() {
-        let mut state = crate::state::State::default();
-        done::<proto::Zone>(run_held(
+        let mut state = State::default();
+        done::<proto::Zone>(run(
             &mut state,
             Change::CreateZone(proto::CreateZone {
                 id: String::from("z-1"),
@@ -2385,7 +2390,7 @@ mod tests {
                 ..Default::default()
             }),
         ));
-        done::<proto::Certificate>(run_held(
+        done::<proto::Certificate>(run(
             &mut state,
             Change::IssueCertificate(proto::IssueCertificate {
                 id: String::from("c-1"),
@@ -2401,7 +2406,7 @@ mod tests {
             name: String::from("_acme-challenge.Example.com."),
             value: String::from(value),
         };
-        let outside = refused(run_held(
+        let outside = refused(run(
             &mut state,
             Change::Prove(proto::Prove {
                 certificate: String::from("c-1"),
@@ -2413,7 +2418,7 @@ mod tests {
             }),
         ));
         assert_eq!(outside.detail_type, "virtax.cluster.OutsideZones");
-        done::<proto::Certificate>(run_held(
+        done::<proto::Certificate>(run(
             &mut state,
             Change::Prove(proto::Prove {
                 certificate: String::from("c-1"),
@@ -2436,7 +2441,7 @@ mod tests {
         assert_eq!(txt[0].values, ["apex", "wild"]);
         assert_eq!(txt[0].by(), By::Cluster);
         assert_eq!(state.challenges[0].certificate, "c-1");
-        done::<proto::Certificate>(run_held(
+        done::<proto::Certificate>(run(
             &mut state,
             Change::Proved(proto::Proved {
                 certificate: String::from("c-1"),
@@ -2475,13 +2480,15 @@ mod tests {
     #[should_panic(expected = "the change writes a table")]
     fn an_account_is_never_applied_to_the_rest_of_a_state_alone() {
         let mut rest = proto::State::default();
-        let _ = run(
+        let _ = super::super::apply(
             &mut rest,
-            Change::AcmeAccount(proto::AcmeAccount {
-                issuer: String::from("le"),
-                directory: String::from("https://x.example/dir"),
-                credentials: vec![1],
-            }),
+            proto::Change {
+                change: Some(Change::AcmeAccount(proto::AcmeAccount {
+                    issuer: String::from("le"),
+                    directory: String::from("https://x.example/dir"),
+                    credentials: vec![1],
+                })),
+            },
         );
     }
 
@@ -2535,9 +2542,9 @@ mod tests {
     fn the_clusters_own_names_get_certificates_and_records_and_no_host_takes_them() {
         use proto::own_name::Program;
         let mut state = cluster();
-        done::<proto::Zone>(run_held(&mut state, zone("z-1", "example.com")));
+        done::<proto::Zone>(run(&mut state, zone("z-1", "example.com")));
         let set = |names| Change::SetOwnNames(proto::SetOwnNames { names, made: None });
-        done::<proto::Noted>(run_held(
+        done::<proto::Noted>(run(
             &mut state,
             set(vec![
                 own(Program::Api, "API.example.com.", "c-api"),
@@ -2551,7 +2558,7 @@ mod tests {
             .map(|known| known.id.as_str())
             .collect();
         assert_eq!(pending, ["c-api", "c-app"]);
-        let records = |state: &proto::State, name: &str| {
+        let records = |state: &State, name: &str| {
             state.zones[0]
                 .records
                 .iter()
@@ -2560,25 +2567,25 @@ mod tests {
         };
         assert_eq!(records(&state, "api.example.com"), 1);
         assert_eq!(records(&state, "app.example.com"), 1);
-        let taken = refused(run_held(
+        let taken = refused(run(
             &mut state,
             host("h-1", "app.example.com", issued("c-9", proto::Proof::Dns01)),
         ));
         assert_eq!(taken.detail_type, "virtax.cluster.HostNameTaken");
-        let shown = refused(run_held(
+        let shown = refused(run(
             &mut state,
             Change::RemoveCertificate(proto::RemoveCertificate {
                 certificate: String::from("c-api"),
             }),
         ));
         assert_eq!(shown.detail_type, "virtax.cluster.CertificateInUse");
-        let outside = refused(run_held(
+        let outside = refused(run(
             &mut state,
             set(vec![own(Program::Api, "api.example.org", "c-org")]),
         ));
         assert_eq!(outside.detail_type, "virtax.cluster.OutsideZones");
 
-        done::<proto::Noted>(run_held(
+        done::<proto::Noted>(run(
             &mut state,
             set(vec![own(Program::Api, "api.example.com", "c-api")]),
         ));
@@ -2586,7 +2593,7 @@ mod tests {
         assert_eq!(records(&state, "app.example.com"), 0);
         assert_eq!(records(&state, "api.example.com"), 1);
         assert!(certificates(&state).all(|known| known.id != "c-app"));
-        done::<proto::Host>(run_held(
+        done::<proto::Host>(run(
             &mut state,
             host("h-1", "app.example.com", issued("c-9", proto::Proof::Dns01)),
         ));
@@ -2595,7 +2602,7 @@ mod tests {
     #[test]
     fn a_host_is_ready_once_it_resolves_and_its_certificate_is_issued() {
         let mut state = cluster();
-        done::<proto::Host>(run_held(
+        done::<proto::Host>(run(
             &mut state,
             host(
                 "h-1",
@@ -2609,10 +2616,10 @@ mod tests {
                 resolves,
             })
         };
-        let seen: proto::Host = done(run_held(&mut state, resolved(true)));
+        let seen: proto::Host = done(run(&mut state, resolved(true)));
         assert!(seen.resolves);
         assert!(!seen.ready);
-        done::<proto::Certificate>(run_held(
+        done::<proto::Certificate>(run(
             &mut state,
             Change::CertificateIssued(proto::CertificateIssued {
                 certificate: String::from("c-1"),
@@ -2622,9 +2629,9 @@ mod tests {
             }),
         ));
         assert!(state.hosts[0].ready);
-        done::<proto::Host>(run_held(&mut state, resolved(false)));
+        done::<proto::Host>(run(&mut state, resolved(false)));
         assert!(!state.hosts[0].ready);
-        let missing = refused(run_held(
+        let missing = refused(run(
             &mut state,
             Change::HostResolved(proto::HostResolved {
                 host: String::from("h-9"),

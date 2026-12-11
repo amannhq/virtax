@@ -1,7 +1,6 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 
-/// A change applied as a node applies it, to the whole state.
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
 }
