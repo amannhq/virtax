@@ -128,15 +128,15 @@ type Stream_<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 impl Service for Api {
     async fn join(&self, request: Request<JoinRequest>) -> Result<Response<Member>, Status> {
         let request = request.into_inner();
-        let named = request
+        crate::given::Given::given(&request)?;
+        let node = request
             .node
-            .as_ref()
-            .and_then(|node| node.kind.as_ref())
-            .map(|kind| match kind {
-                learner::Kind::Ingress(ingress) => ingress.name.clone(),
-                learner::Kind::Worker(worker) => worker.name.clone(),
-            })
-            .unwrap_or_default();
+            .and_then(|node| node.kind)
+            .unwrap_or_else(|| learner::Kind::Worker(Default::default()));
+        let named = match &node {
+            learner::Kind::Ingress(ingress) => ingress.name.clone(),
+            learner::Kind::Worker(worker) => worker.name.clone(),
+        };
         let applies = request
             .applies
             .or_else(|| self.cluster.applies_said(&named))
@@ -145,9 +145,6 @@ impl Service for Api {
         if !(applies.from <= agreed && agreed <= applies.to) {
             return Err(cannot_follow(applies, agreed));
         }
-        let node = request.node.and_then(|node| node.kind).ok_or_else(|| {
-            Status::invalid_argument("a node that joins is an ingress node or a worker")
-        })?;
         let (kind, name, at) = match &node {
             learner::Kind::Ingress(ingress) => (NodeKind::Ingress, &ingress.name, &ingress.at),
             learner::Kind::Worker(worker) => (NodeKind::Worker, &worker.name, &worker.at),
@@ -177,6 +174,7 @@ impl Service for Api {
     }
 
     async fn drain(&self, request: Request<DrainRequest>) -> Result<Response<Member>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let node = request.into_inner().node;
         self.propose(Change::Drain(DrainNode { node }))
             .await
@@ -184,6 +182,7 @@ impl Service for Api {
     }
 
     async fn exclude(&self, request: Request<ExcludeRequest>) -> Result<Response<Member>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let node = request.into_inner().node;
         self.propose(Change::Exclude(ExcludeNode { node }))
             .await
@@ -191,6 +190,7 @@ impl Service for Api {
     }
 
     async fn include(&self, request: Request<IncludeRequest>) -> Result<Response<Member>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let node = request.into_inner().node;
         self.propose(Change::Include(IncludeNode { node }))
             .await
@@ -198,6 +198,7 @@ impl Service for Api {
     }
 
     async fn leave(&self, request: Request<LeaveRequest>) -> Result<Response<LeaveAnswer>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let node = request.into_inner().node;
         let left: Left = self
             .propose(Change::Leave(LeaveNode { node: node.clone() }))
@@ -291,6 +292,7 @@ impl Service for Api {
     }
 
     async fn node(&self, request: Request<NodeRequest>) -> Result<Response<NodeAnswer>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let name = request.into_inner().node;
         if let Some(control) = controls(self)
             .into_iter()
@@ -312,6 +314,7 @@ impl Service for Api {
     }
 
     async fn undrain(&self, request: Request<UndrainRequest>) -> Result<Response<Member>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let node = request.into_inner().node;
         self.propose(Change::Undrain(UndrainNode { node }))
             .await
@@ -356,6 +359,7 @@ impl Service for Api {
         request: Request<EventsRequest>,
     ) -> Result<Response<Stream_<Event>>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let follow = request.follow.unwrap_or(true);
         let log = Arc::clone(&self.events);
         let mut seen = log.first(request.after);
