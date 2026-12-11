@@ -4438,7 +4438,7 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
 mod collect_tests;
 #[cfg(test)]
 mod granted_set_tests;
-mod images;
+pub(crate) mod images;
 mod order;
 #[cfg(test)]
 mod order_tests;
