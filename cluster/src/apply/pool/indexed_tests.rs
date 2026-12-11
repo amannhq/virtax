@@ -115,5 +115,8 @@ fn the_collection_reads_the_places_of_layers_nothing_refers_to_and_walks_only_th
         assert!(state.segments().on_layer(&disk("d7")).next().is_none());
         costs.push(one);
     }
-    assert_eq!(costs[0], costs[1], "the cost of one layer is the same however many layers there are");
+    assert_eq!(
+        costs[0], costs[1],
+        "the cost of one layer is the same however many layers there are"
+    );
 }

@@ -146,6 +146,10 @@ impl<K: Field> Indexes<K> for NoIndexes {
 /// place for one value, as most rows have one or none.
 pub type Values<V> = smallvec::SmallVec<[V; 1]>;
 
+/// The earliest two rows that hold a value, each with its place in blob
+/// order and its key.
+type Earliest<'r, Q, R> = [Option<(u64, Q, &'r R)>; 2];
+
 /// A row that would hold a value of a unique index another row holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Clash<Key> {
@@ -270,7 +274,7 @@ impl<K: Field, I: Index<K>> Entries<K, I> {
         if !I::UNIQUE {
             return None;
         }
-        let mut held: std::collections::BTreeMap<I::Value, [Option<(u64, Q, &K::Row)>; 2]> =
+        let mut held: std::collections::BTreeMap<I::Value, Earliest<Q, K::Row>> =
             std::collections::BTreeMap::new();
         for (key, row, at) in rows {
             let mut values: Values<I::Value> = Values::new();
