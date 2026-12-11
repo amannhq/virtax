@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{layer_of, proto};
+use crate::state::places::{ByHolder, ByLayer, LayerKey};
 use crate::state::{Places, State};
 use proto::segment::{Held, Use};
 
@@ -46,6 +47,62 @@ impl<'a> Segments<'a> {
         self.places.rows()
     }
 
+    /// The places held or sealed for `layer`, with their positions, in
+    /// position order.
+    pub fn on_layer(
+        self,
+        layer: &proto::StoredLayerName,
+    ) -> impl Iterator<Item = (u64, &'a proto::Segment)> + use<'a> {
+        self.places.on::<ByLayer>(&LayerKey::of(layer))
+    }
+
+    /// The places `by` holds for `layer` (or for no layer), with their
+    /// positions, in position order.
+    pub fn held_by_any(
+        self,
+        by: &str,
+        layer: Option<&proto::StoredLayerName>,
+    ) -> impl Iterator<Item = (u64, &'a proto::Segment)> + use<'a> {
+        self.places
+            .on::<ByHolder>(&(String::from(by), layer.map(LayerKey::of)))
+    }
+
+    /// Every place `by` holds, for any layer or none, with its position, in
+    /// the order of the layers and then of the positions.
+    pub fn held_by_holder(
+        self,
+        by: &str,
+    ) -> impl Iterator<Item = (u64, &'a proto::Segment)> + use<'a> {
+        let holder = String::from(by);
+        self.places
+            .within::<ByHolder>((String::from(by), None)..)
+            .take_while(move |(_, segment)| {
+                matches!(&segment.r#use, Some(Use::Held(held)) if held.by == holder)
+            })
+    }
+
+    /// Every layer some place is held or sealed for, in the index's order:
+    /// a walk of the layers, not of the places.
+    pub fn layers(self) -> impl Iterator<Item = &'a LayerKey> + use<'a> {
+        self.places.values::<ByLayer>()
+    }
+
+    /// The places held or sealed for the layer `layer` names, with their
+    /// positions, in position order.
+    pub fn on_key(
+        self,
+        layer: &LayerKey,
+    ) -> impl Iterator<Item = (u64, &'a proto::Segment)> + use<'a> {
+        self.places.on::<ByLayer>(layer)
+    }
+
+    /// The places as they are held, for the tests that hold their indexes
+    /// against a scan.
+    #[cfg(test)]
+    pub(crate) fn held(self) -> &'a Places {
+        self.places
+    }
+
     /// Every place listed with its position, in position order: a walk of
     /// every place.
     pub fn positioned(self) -> impl Iterator<Item = (u64, &'a proto::Segment)> + use<'a> {
@@ -68,25 +125,20 @@ impl<'a> Segments<'a> {
         self,
         layer: &proto::StoredLayerName,
     ) -> impl Iterator<Item = &'a proto::Segment> + use<'a> {
-        let layer = layer.clone();
         self.places
-            .rows()
-            .filter(move |segment| layer_of(segment) == Some(&layer))
+            .on::<ByLayer>(&LayerKey::of(layer))
+            .map(|(_, segment)| segment)
     }
 
     /// Whether any place is held or sealed for `layer`.
     pub fn has_layer(self, layer: &proto::StoredLayerName) -> bool {
-        self.places
-            .rows()
-            .any(|segment| layer_of(segment) == Some(layer))
+        self.places.count::<ByLayer>(&LayerKey::of(layer)) > 0
     }
 
     /// How many places are held or sealed for `layer`.
     pub fn count_of(self, layer: &proto::StoredLayerName) -> usize {
-        self.places
-            .rows()
-            .filter(|segment| layer_of(segment) == Some(layer))
-            .count()
+        let count = self.places.count::<ByLayer>(&LayerKey::of(layer));
+        usize::try_from(count).unwrap_or(usize::MAX)
     }
 
     /// For each of `layers`, how many places are held or sealed for it: a
@@ -96,9 +148,15 @@ impl<'a> Segments<'a> {
         layers: &HashSet<proto::StoredLayerName>,
     ) -> std::collections::HashMap<&'a proto::StoredLayerName, u32> {
         let mut counts = std::collections::HashMap::new();
-        for layer in self.places.rows().filter_map(layer_of) {
-            if layers.contains(layer) {
-                *counts.entry(layer).or_default() += 1;
+        for layer in layers {
+            let key = LayerKey::of(layer);
+            let count = self.places.count::<ByLayer>(&key);
+            let named = self
+                .places
+                .on::<ByLayer>(&key)
+                .find_map(|(_, segment)| layer_of(segment));
+            if let Some(named) = named {
+                counts.insert(named, u32::try_from(count).unwrap_or(u32::MAX));
             }
         }
         counts
@@ -109,13 +167,10 @@ impl<'a> Segments<'a> {
         self,
         layer: &proto::StoredLayerName,
     ) -> impl Iterator<Item = (&'a proto::Segment, &'a Held)> + use<'a> {
-        let layer = layer.clone();
         self.places
-            .rows()
-            .filter_map(move |segment| match &segment.r#use {
-                Some(Use::Held(held)) if held.layer.as_ref() == Some(&layer) => {
-                    Some((segment, held))
-                }
+            .on::<ByLayer>(&LayerKey::of(layer))
+            .filter_map(|(_, segment)| match &segment.r#use {
+                Some(Use::Held(held)) => Some((segment, held)),
                 _ => None,
             })
     }
@@ -131,10 +186,9 @@ impl<'a> Segments<'a> {
         by: &str,
         layer: &proto::StoredLayerName,
     ) -> impl Iterator<Item = &'a proto::Segment> + use<'a> {
-        let by = String::from(by);
-        self.held_for(layer)
-            .filter(move |(_, held)| held.by == by)
-            .map(|(segment, _)| segment)
+        self.places
+            .on::<ByHolder>(&(String::from(by), Some(LayerKey::of(layer))))
+            .map(|(_, segment)| segment)
     }
 
     /// Whether `by` holds the place at `at` of `on` for `layer`.
@@ -145,12 +199,9 @@ impl<'a> Segments<'a> {
         by: &str,
         layer: Option<&proto::StoredLayerName>,
     ) -> bool {
-        self.places.rows().any(|segment| {
-            segment.on == on
-                && segment.at == at
-                && matches!(&segment.r#use, Some(Use::Held(held))
-                    if held.by == by && held.layer.as_ref() == layer)
-        })
+        self.places
+            .on::<ByHolder>(&(String::from(by), layer.map(LayerKey::of)))
+            .any(|(_, segment)| segment.on == on && segment.at == at)
     }
 
     /// How many of the places of pool volume `on` from `from` up to `to` are
@@ -221,10 +272,8 @@ impl State {
     pub(crate) fn seal_layer(&mut self, layer: &proto::StoredLayerName) {
         let held: Vec<u64> = self
             .segments()
-            .positioned()
-            .filter(|(_, segment)| {
-                matches!(&segment.r#use, Some(Use::Held(held)) if held.layer.as_ref() == Some(layer))
-            })
+            .on_layer(layer)
+            .filter(|(_, segment)| matches!(&segment.r#use, Some(Use::Held(_))))
             .map(|(position, _)| position)
             .collect();
         for position in held {
@@ -257,7 +306,7 @@ impl State {
     ) {
         let changed: Vec<(u64, Option<Use>)> = self
             .segments()
-            .positioned()
+            .on_layer(layer)
             .filter_map(|(position, segment)| {
                 let Some(Use::Held(held)) = &segment.r#use else {
                     return None;
@@ -284,7 +333,7 @@ impl State {
     pub(crate) fn free_layer(&mut self, layer: &proto::StoredLayerName, held_too: bool) {
         let freed: Vec<u64> = self
             .segments()
-            .positioned()
+            .on_layer(layer)
             .filter(|(_, segment)| match &segment.r#use {
                 Some(Use::Sealed(sealed)) => sealed.layer.as_ref() == Some(layer),
                 Some(Use::Held(held)) => held_too && held.layer.as_ref() == Some(layer),
@@ -310,7 +359,7 @@ impl State {
             .collect();
         let freed: Vec<u64> = self
             .segments()
-            .positioned()
+            .held_by_any(by, layer)
             .filter(|(_, segment)| {
                 named.contains(&(segment.on.as_str(), segment.at))
                     && matches!(
@@ -332,9 +381,10 @@ impl State {
         to: &str,
         layers: &HashSet<proto::StoredLayerName>,
     ) {
-        let handed: Vec<(u64, Use)> = self
-            .segments()
-            .positioned()
+        let places = self.segments();
+        let handed: Vec<(u64, Use)> = layers
+            .iter()
+            .flat_map(|layer| places.held_by_any(from, Some(layer)))
             .filter_map(|(position, segment)| match &segment.r#use {
                 Some(Use::Held(held))
                     if held.by == from

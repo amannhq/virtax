@@ -160,8 +160,14 @@ impl<K: Field, I: Index<K>> Entries<K, I> {
         }
     }
 
-    fn keys(&self, values: impl RangeBounds<I::Value>) -> impl Iterator<Item = &K::Key> {
+    /// The keys holding the values in `values`, in value-then-key order.
+    pub(crate) fn keys(&self, values: impl RangeBounds<I::Value>) -> impl Iterator<Item = &K::Key> {
         self.by.range(values).flat_map(|(_, keys)| keys.iter())
+    }
+
+    /// Every value some row holds, in value order: a walk of the index.
+    pub(crate) fn held_values(&self) -> impl Iterator<Item = &I::Value> {
+        self.by.keys()
     }
 
     /// Every value and the keys under it, for the tests that hold the index
@@ -223,7 +229,10 @@ impl<K: Field, I: Index<K>> Entries<K, I> {
     }
 
     /// The keys holding `value`.
-    pub fn holding(&self, value: &I::Value) -> impl Iterator<Item = &K::Key> {
+    pub fn holding<'a>(
+        &'a self,
+        value: &I::Value,
+    ) -> impl Iterator<Item = &'a K::Key> + use<'a, K, I> {
         self.by.get(value).into_iter().flat_map(|keys| keys.iter())
     }
 }

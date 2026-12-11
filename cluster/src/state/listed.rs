@@ -8,14 +8,17 @@ use std::sync::Arc;
 
 use rpds::VectorSync;
 
+use std::ops::RangeBounds;
+
 use super::kinds::{Feeds, Holding, Registered, Unreadable};
-use super::table::{Field, tally};
+use super::table::{Field, Has, Index, Indexes, tally};
 use super::{Rows, State};
 
 /// A kind of the agreed state held as a [`Listed`]: keyed by its position,
 /// with what its holding keeps beside its rows.
 pub trait Listing: Feeds + Field<Key = u64> {
     type Beside: Beside<Self::Row>;
+    type Indexes: Indexes<Self>;
 }
 
 /// What a list keeps beside its rows, worked out from each row as it is
@@ -52,6 +55,7 @@ pub struct Listed<L: Listing> {
     chunks: VectorSync<Arc<Vec<L::Row>>>,
     len: u64,
     beside: L::Beside,
+    indexes: L::Indexes,
 }
 
 impl<L: Listing> Default for Listed<L> {
@@ -60,6 +64,7 @@ impl<L: Listing> Default for Listed<L> {
             chunks: VectorSync::new_sync(),
             len: 0,
             beside: L::Beside::default(),
+            indexes: L::Indexes::default(),
         }
     }
 }
@@ -71,12 +76,13 @@ impl<L: Listing> Clone for Listed<L> {
             chunks: self.chunks.clone(),
             len: self.len,
             beside: self.beside.clone(),
+            indexes: self.indexes.clone(),
         }
     }
 }
 
-/// The same rows at the same positions: what is kept beside follows from
-/// them.
+/// The same rows at the same positions: what is kept beside and the
+/// indexes follow from them.
 impl<L: Listing> PartialEq for Listed<L> {
     fn eq(&self, other: &Self) -> bool {
         tally(0, 0, 2);
@@ -138,11 +144,70 @@ impl<L: Listing> Listed<L> {
         &self.beside
     }
 
+    /// The rows holding exactly `value` of index `I`, with their positions,
+    /// in position order.
+    pub fn on<'a, I: Index<L>>(
+        &'a self,
+        value: &I::Value,
+    ) -> impl Iterator<Item = (u64, &'a L::Row)> + use<'a, L, I>
+    where
+        L::Indexes: Has<L, I>,
+    {
+        self.indexes
+            .entries()
+            .holding(value)
+            .filter_map(|position| self.get(*position).map(|row| (*position, row)))
+    }
+
+    /// The rows holding the values of index `I` in `values`, with their
+    /// positions, in value-then-position order.
+    pub fn within<I: Index<L>>(
+        &self,
+        values: impl RangeBounds<I::Value>,
+    ) -> impl Iterator<Item = (u64, &L::Row)>
+    where
+        L::Indexes: Has<L, I>,
+    {
+        self.indexes
+            .entries()
+            .keys(values)
+            .filter_map(|position| self.get(*position).map(|row| (*position, row)))
+    }
+
+    /// How many rows hold `value` of index `I`.
+    pub fn count<I: Index<L>>(&self, value: &I::Value) -> u64
+    where
+        L::Indexes: Has<L, I>,
+    {
+        tally(1, 0, 0);
+        self.indexes.entries().count(value)
+    }
+
+    /// Every value of index `I` some row holds, in value order: a walk of
+    /// the index, not of the rows.
+    pub fn values<I: Index<L>>(&self) -> impl Iterator<Item = &I::Value>
+    where
+        L::Indexes: Has<L, I>,
+    {
+        tally(0, 0, 1);
+        self.indexes.entries().held_values()
+    }
+
+    /// Index `I`'s entries as they are held, for the tests.
+    #[cfg(test)]
+    pub(crate) fn entries<I: Index<L>>(&self) -> Vec<(I::Value, Vec<u64>)>
+    where
+        L::Indexes: Has<L, I>,
+    {
+        self.indexes.entries().all()
+    }
+
     /// Puts `row` last and answers its position.
     pub(crate) fn push(&mut self, row: L::Row) -> u64 {
         tally(0, 1, 0);
         let position = self.len;
         self.beside.listed(&row, position);
+        self.indexes.write(&position, None, Some(&row));
         let last = self.chunks.len().checked_sub(1);
         match last.and_then(|last| self.chunks.get_mut(last)) {
             Some(chunk) if chunk.len() < CHUNK => Arc::make_mut(chunk).push(row),
@@ -161,6 +226,8 @@ impl<L: Listing> Listed<L> {
     pub(crate) fn set(&mut self, position: u64, row: L::Row) -> Option<L::Row> {
         tally(0, 1, 0);
         let (chunk, within) = split(position)?;
+        let before = self.chunks.get(chunk)?.get(within)?;
+        self.indexes.write(&position, Some(before), Some(&row));
         let chunk = self.chunks.get_mut(chunk)?;
         let held = Arc::make_mut(chunk).get_mut(within)?;
         Some(std::mem::replace(held, row))
@@ -182,10 +249,12 @@ impl<L: Listing> FromIterator<L::Row> for Listed<L> {
     fn from_iter<I: IntoIterator<Item = L::Row>>(rows: I) -> Self {
         let mut chunks = VectorSync::new_sync();
         let mut gathering = <L::Beside as Beside<L::Row>>::Gathering::default();
+        let mut indexes = L::Indexes::default();
         let mut len = 0;
         let mut chunk = Vec::with_capacity(CHUNK);
         for row in rows {
             L::Beside::gather(&mut gathering, &row, len);
+            indexes.write(&len, None, Some(&row));
             chunk.push(row);
             len += 1;
             if chunk.len() == CHUNK {
@@ -200,6 +269,7 @@ impl<L: Listing> FromIterator<L::Row> for Listed<L> {
             chunks,
             len,
             beside: L::Beside::gathered(gathering),
+            indexes,
         }
     }
 }

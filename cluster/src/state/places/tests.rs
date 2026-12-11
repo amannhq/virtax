@@ -320,3 +320,124 @@ fn a_copy_of_the_state_shares_its_places_until_one_writes() {
         "the original keeps its place"
     );
 }
+
+/// The places' indexes as a scan of every place works them out.
+fn scanned(
+    places: &Places,
+) -> (
+    Vec<(super::LayerKey, Vec<u64>)>,
+    Vec<((String, Option<super::LayerKey>), Vec<u64>)>,
+) {
+    let mut by_layer = std::collections::BTreeMap::<super::LayerKey, Vec<u64>>::new();
+    let mut by_holder =
+        std::collections::BTreeMap::<(String, Option<super::LayerKey>), Vec<u64>>::new();
+    for (position, place) in places.positioned() {
+        match &place.r#use {
+            Some(Use::Held(held)) => {
+                let layer = held.layer.as_ref().map(super::LayerKey::of);
+                if let Some(layer) = layer.clone() {
+                    by_layer.entry(layer).or_default().push(position);
+                }
+                by_holder
+                    .entry((held.by.clone(), layer))
+                    .or_default()
+                    .push(position);
+            }
+            Some(Use::Sealed(sealed)) => {
+                if let Some(layer) = sealed.layer.as_ref() {
+                    by_layer
+                        .entry(super::LayerKey::of(layer))
+                        .or_default()
+                        .push(position);
+                }
+            }
+            Some(Use::Free(_)) | None => {}
+        }
+    }
+    (
+        by_layer.into_iter().collect(),
+        by_holder.into_iter().collect(),
+    )
+}
+
+fn drawn_use(dice: &mut Dice) -> Option<Use> {
+    let layer = |dice: &mut Dice| match dice.roll(5) {
+        0 => None,
+        1 => Some(proto::StoredLayerName { name: None }),
+        2 => Some(proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::Memory(format!(
+                "m{}",
+                dice.roll(3)
+            ))),
+        }),
+        3 => Some(proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::State(format!(
+                "p{}",
+                dice.roll(3)
+            ))),
+        }),
+        _ => Some(proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::Disk(format!(
+                "d{}",
+                dice.roll(4)
+            ))),
+        }),
+    };
+    match dice.roll(5) {
+        0 => None,
+        1 => free(),
+        2 => Some(Use::Sealed(proto::segment::Sealed { layer: layer(dice) })),
+        _ => Some(Use::Held(proto::segment::Held {
+            by: format!("w{}", dice.roll(3)),
+            layer: layer(dice),
+            incarnation: dice.roll(3),
+            sequence: dice.roll(9),
+        })),
+    }
+}
+
+#[test]
+fn the_places_indexes_agree_with_a_scan_after_every_write_and_in_every_copy() {
+    for seed in 1..=16_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let rows: Vec<proto::Segment> = (0..dice.roll(80))
+            .map(|n| {
+                let r#use = drawn_use(&mut dice);
+                place("storage-1", n * GRID, r#use)
+            })
+            .collect();
+        let mut places: Places = rows.into_iter().collect();
+        let mut copies = Vec::new();
+        for step in 0..300 {
+            match dice.roll(4) {
+                0 => {
+                    let at = dice.roll(200) * GRID;
+                    let r#use = drawn_use(&mut dice);
+                    places.push(place("storage-2", at, r#use));
+                }
+                1 => copies.push((places.clone(), scanned(&places))),
+                _ if places.listed() > 0 => {
+                    let position = dice.roll(places.listed());
+                    let r#use = drawn_use(&mut dice);
+                    set_use(&mut places, position, r#use);
+                }
+                _ => {}
+            }
+            let (by_layer, by_holder) = scanned(&places);
+            assert_eq!(
+                places.entries::<super::ByLayer>(),
+                by_layer,
+                "seed {seed} step {step}"
+            );
+            assert_eq!(
+                places.entries::<super::ByHolder>(),
+                by_holder,
+                "seed {seed} step {step}"
+            );
+        }
+        for (copy, (by_layer, by_holder)) in copies {
+            assert_eq!(copy.entries::<super::ByLayer>(), by_layer);
+            assert_eq!(copy.entries::<super::ByHolder>(), by_holder);
+        }
+    }
+}
