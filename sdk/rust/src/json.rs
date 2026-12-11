@@ -633,6 +633,10 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
             out.maybe("address", address.as_ref())
         }
         Conflict::KeyTwice { key } => out.field("key", key),
+        Conflict::CannotFollow { applies, agreed } => {
+            out.field("applies", applies)?;
+            out.field("agreed", agreed)
+        }
         Conflict::Exists { path } => out.field("path", &Base64(path)),
         Conflict::IsDirectory { path } => out.field("path", &Base64(path)),
         Conflict::NotDirectory { path } => out.field("path", &Base64(path)),
@@ -722,6 +726,15 @@ impl Serialize for HostService {
         out.field("args", &self.args)?;
         out.maybe("config", self.config.as_ref())?;
         out.field("variables", &self.variables)?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::Applies {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("from", &self.from)?;
+        out.field("to", &self.to)?;
         out.end()
     }
 }

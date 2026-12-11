@@ -66,6 +66,26 @@ impl std::error::Error for NotAPort {}
 
 /// A time the cluster answered, before 1970 as after it: whole seconds from the epoch, then the nanoseconds within
 /// that second, which a timestamp keeps from 0 to 999 999 999.
+/// An answer that leaves out what it must hold: the call fails, since nothing is made up in its place.
+pub(crate) fn left_out(field: &'static str) -> Error {
+    Error::Transport(Transport::Broken {
+        source: Box::new(LeftOut { field }),
+    })
+}
+
+#[derive(Debug)]
+struct LeftOut {
+    field: &'static str,
+}
+
+impl std::fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the answer leaves out {}", self.field)
+    }
+}
+
+impl std::error::Error for LeftOut {}
+
 pub(crate) fn time(at: Option<&prost_types::Timestamp>) -> Option<SystemTime> {
     let at = at?;
     let nanos = u32::try_from(at.nanos)

@@ -82,7 +82,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   are streams, and a write takes one.
 - [`MachineHandle::console`] is a running machine's serial port: it takes a stream of what is typed and answers a
   stream of what the machine writes.
-  [`Client::version`] says which build the cluster runs and which rules it applies changes by.
+  [`Client::version`] says which build the cluster runs and which rules it applies changes by; [`Client::nodes`],
+  [`Client::node`], [`Client::join`], [`Client::pool`], [`Client::totals`] and [`Client::leadership`] are the rest of
+  the cluster's own calls.
 - Ids are their own types ([`MachineId`], [`DiskId`], …) that parse from and print as the cluster's own ids. Every
   choice of the API is an enum ([`Phase`], [`Kind`], [`WhenItEnds`], …), written in kebab-case by `Display` and
   `FromStr`.
@@ -101,6 +103,7 @@ These are beyond the control API's own operations. Each says what it calls:
 - `wait()` on a call that starts, stops, pauses, resumes, hibernates, wakes, moves or makes a machine: it follows the
   cluster's events from before the call and reads the machine until it is there, and ends with an [`Arrival`]. It
   has no time limit of its own; dropping it gives up the wait, never what was asked.
+- [`Drain::wait`]: a worker asked to drain, once it is drained, following the cluster's events about it.
 - [`MachineHandle::watch`]: the machine each time something of it changes, until it is removed.
 - [`MachineHandle::until`]: the machine once it is in a phase, without asking anything of it; it follows the cluster's
   events and reads the machine, and a machine removed meanwhile ends it with `NoSuchMachine`.

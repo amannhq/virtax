@@ -1007,6 +1007,14 @@ pub enum Conflict {
         /// The key it has.
         key: SshKeyId,
     },
+    /// The node's build cannot apply the rules the cluster has agreed to: it is not let in, and asks again once it
+    /// runs a build that can.
+    CannotFollow {
+        /// The rules its build can apply.
+        applies: crate::Applies,
+        /// The rules the cluster has agreed to.
+        agreed: u32,
+    },
     /// Something is at this path already.
     Exists {
         /// The path, as bytes.
@@ -1111,6 +1119,9 @@ impl Conflict {
                 "the range shares addresses with another network's range, or holds an address a net already has"
             }
             Self::KeyTwice { .. } => "the gateway has this key already",
+            Self::CannotFollow { .. } => {
+                "the node's build cannot apply the rules the cluster has agreed to"
+            }
             Self::Exists { .. } => "something is at this path already",
             Self::IsDirectory { .. } => "this is a directory",
             Self::NotDirectory { .. } => "a part of the path is not a directory",
@@ -1196,6 +1207,9 @@ impl fmt::Display for Conflict {
                 .maybe("network", network.as_ref())
                 .maybe("address", address.as_ref()),
             Self::KeyTwice { key } => Said::new(self.reason()).field("key", key),
+            Self::CannotFollow { applies, agreed } => Said::new(self.reason())
+                .field("applies", format!("{}-{}", applies.from, applies.to))
+                .field("agreed", agreed),
             Self::Exists { path } => {
                 Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
@@ -2029,6 +2043,13 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
         "virtax.cluster.NoSuchSshKey" => {
             let it: cluster::NoSuchSshKey = decoded(bytes)?;
             Error::Missing(Missing::NoSuchSshKey { key: it.key.into() })
+        }
+        "virtax.cluster.CannotFollow" => {
+            let it: cluster::CannotFollow = decoded(bytes)?;
+            Error::Conflict(Conflict::CannotFollow {
+                applies: crate::cluster::applies(it.applies?),
+                agreed: it.agreed,
+            })
         }
         "virtax.cluster.KeyTwice" => {
             let it: cluster::KeyTwice = decoded(bytes)?;

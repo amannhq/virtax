@@ -15,6 +15,7 @@ mod json;
 mod machine;
 mod machines;
 mod network;
+mod nodes;
 mod point;
 mod ports;
 mod registry;
@@ -32,7 +33,7 @@ pub use certificates::{
     Issuers, ListCertificates, UpdateCertificate,
 };
 pub use client::{Api, ApiKey, Client, Connecting, InvalidApi, NotASecret, Proof, SessionToken};
-pub use cluster::{Applies, Raise, Version, Waiting};
+pub use cluster::{Applies, Pool, PoolVolumeSeen, Raise, SeenBy, Totals, Version, Waiting};
 pub use disk::{
     CopyDisk, CreateDisk, Disk, DiskHandle, DiskState, Disks, FromImage, FromUrl, ImageSays,
     ListDisks, Password, ReadyDisk, UpdateDisk,
@@ -65,6 +66,10 @@ pub use machines::{
     UpdateMachine,
 };
 pub use network::{CreateNetwork, ListNetworks, Network, NetworkHandle, Networks, UpdateNetwork};
+pub use nodes::{
+    Control, Drain, Health, Ingress, Learner, Member, Membership, Node, NodeHandle, Nodes,
+    Overcommit, Placement, Worker,
+};
 pub use point::{
     ListPoints, Point, PointDisk, PointHandle, PointState, Points, ReadyPoint, UpdatePoint,
 };

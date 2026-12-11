@@ -389,6 +389,76 @@ impl Fake {
 
 #[async_trait]
 impl c::cluster_server::Cluster for Fake {
+    async fn join(
+        &self,
+        request: Request<c::JoinRequest>,
+    ) -> Result<Response<cluster::Member>, Status> {
+        self.answered("Cluster.Join", &request)
+    }
+
+    async fn drain(
+        &self,
+        request: Request<c::DrainRequest>,
+    ) -> Result<Response<cluster::Member>, Status> {
+        self.answered("Cluster.Drain", &request)
+    }
+
+    async fn exclude(
+        &self,
+        request: Request<c::ExcludeRequest>,
+    ) -> Result<Response<cluster::Member>, Status> {
+        self.answered("Cluster.Exclude", &request)
+    }
+
+    async fn include(
+        &self,
+        request: Request<c::IncludeRequest>,
+    ) -> Result<Response<cluster::Member>, Status> {
+        self.answered("Cluster.Include", &request)
+    }
+
+    async fn leave(
+        &self,
+        request: Request<c::LeaveRequest>,
+    ) -> Result<Response<c::LeaveAnswer>, Status> {
+        self.answered("Cluster.Leave", &request)
+    }
+
+    async fn nodes(
+        &self,
+        request: Request<c::NodesRequest>,
+    ) -> Result<Response<c::NodesAnswer>, Status> {
+        self.answered("Cluster.Nodes", &request)
+    }
+
+    async fn node(
+        &self,
+        request: Request<c::NodeRequest>,
+    ) -> Result<Response<c::NodeAnswer>, Status> {
+        self.answered("Cluster.Node", &request)
+    }
+
+    async fn undrain(
+        &self,
+        request: Request<c::UndrainRequest>,
+    ) -> Result<Response<cluster::Member>, Status> {
+        self.answered("Cluster.Undrain", &request)
+    }
+
+    async fn pool(
+        &self,
+        request: Request<c::PoolRequest>,
+    ) -> Result<Response<c::PoolAnswer>, Status> {
+        self.answered("Cluster.Pool", &request)
+    }
+
+    async fn totals(
+        &self,
+        request: Request<c::TotalsRequest>,
+    ) -> Result<Response<c::Totals>, Status> {
+        self.answered("Cluster.Totals", &request)
+    }
+
     async fn leadership(
         &self,
         request: Request<c::LeadershipRequest>,
