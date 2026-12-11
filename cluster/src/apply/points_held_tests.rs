@@ -404,3 +404,23 @@ fn a_hibernation_dropped_keeps_what_was_taken_of_a_visible_point_of_its_machine(
         "it carried on from a dropped one"
     );
 }
+
+/// A hibernation called off drops only what is tied to its machine: a row
+/// of another machine's move, tied to no machine yet, stays, or that
+/// machine's move would be refused once it reports where it moved to.
+#[test]
+fn a_hibernation_dropped_keeps_what_was_taken_of_a_move_tied_to_no_machine() {
+    let mut state = holding(
+        proto::State {
+            machines: vec![placed("mch_1", Phase::Running)],
+            ..Default::default()
+        },
+        [],
+        [
+            taken("mch_1.hibernate.1", "mch_1", false),
+            taken("mz.1", "", false),
+        ],
+    );
+    drop_hibernation(&mut state, 0);
+    assert_eq!(taken_points(&state), ["mz.1"]);
+}

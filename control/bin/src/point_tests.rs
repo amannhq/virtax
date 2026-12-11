@@ -74,3 +74,167 @@ fn waiting_for_a_point_ends_once_the_state_holds_it_ready_or_holds_it_not() {
         Some(tonic::Code::NotFound)
     );
 }
+
+/// A control node of its own, alone in its cluster: it agrees what it is
+/// asked to on its own.
+async fn control_node(keep: &std::path::Path) -> std::sync::Arc<virtax_cluster::Cluster> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let [_, b, c, _] = virtax_program::testing::loopback().octets();
+    let address = std::net::Ipv4Addr::new(127, b, c, 1);
+    let common: virtax_cluster::Common = toml::from_str(&format!(
+        "controls = [{{ name = \"ctl-0\", at = \"{address}\" }}]\nkek = \"kek\"\nnode_key = \"node\""
+    ))
+    .expect("the configuration reads");
+    let cluster = std::sync::Arc::new(
+        virtax_cluster::Cluster::start(
+            virtax_cluster::Node::Control(common.controls[0].clone()),
+            common,
+            &keep.join("ctl-0"),
+        )
+        .await
+        .expect("the node starts"),
+    );
+    cluster
+}
+
+/// A worker that never runs, and a machine on it captured at `pnt_b` and
+/// then at `pnt_a`, which stops before either point's state is kept: two
+/// points held out of the order of their ids, both failed.
+fn two_points_failed() -> Vec<proto::change::Change> {
+    use proto::change::Change;
+    use proto::reported::Reported;
+    use virtax_machine::proto as model;
+    let reported = |reported: Reported| {
+        Change::Reported(proto::Reported {
+            reported: Some(reported),
+            ..Default::default()
+        })
+    };
+    let capture = |point: &str, disk: &str| {
+        Change::CaptureMachine(proto::CaptureMachine {
+            machine: String::from("mch_1"),
+            point: String::from(point),
+            made: None,
+            described: None,
+            disks: vec![proto::CapturedDisk {
+                name: String::from(virtax_cluster::apply::BOOT_BLOCK),
+                disk: String::from(disk),
+                live: format!("{disk}_live"),
+            }],
+        })
+    };
+    let transition = |to: model::Phase| {
+        reported(Reported::Transition(proto::Transition {
+            machine: String::from("mch_1"),
+            to: to as i32,
+            on: String::new(),
+        }))
+    };
+    vec![
+        Change::Join(proto::JoinNode {
+            name: String::from("w1"),
+            at: String::from("10.0.0.1"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: None,
+        }),
+        Change::CreateNetwork(proto::CreateNetwork {
+            id: String::from("net_1"),
+            made: None,
+            described: None,
+            range: None,
+        }),
+        Change::CreateDisk(proto::CreateDisk {
+            id: String::from("dsk_1"),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: String::from("dsk_1_live"),
+            base: String::from("dsk_1_base"),
+        }),
+        reported(Reported::Ready(proto::ReadyDisk {
+            disk: String::from("dsk_1"),
+            size: 0,
+            says: None,
+        })),
+        Change::CreateMachine(proto::CreateMachine {
+            id: String::from("mch_1"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    disk: String::from("dsk_1"),
+                    size: Some(model::Size {
+                        cpus: 2,
+                        memory: 1 << 30,
+                        most: None,
+                    }),
+                })),
+            }),
+            described: None,
+            devices: vec![proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                    name: String::from("eth0"),
+                    network: String::from("net_1"),
+                    address: String::from("10.1.0.2"),
+                    egress: None,
+                    names: Vec::new(),
+                    pick_from: String::new(),
+                    kept: Vec::new(),
+                })),
+            }],
+            on: String::from("w1"),
+        }),
+        transition(model::Phase::Running),
+        capture("pnt_b", "dsk_b"),
+        capture("pnt_a", "dsk_a"),
+        transition(model::Phase::Stopped),
+    ]
+}
+
+/// The point service of a control node holding two points answers get, list
+/// and ready from the points it holds, in the order it holds them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_node_answers_get_list_and_ready_from_the_points_it_holds() {
+    use virtax_control_api::point::point_server::Point as _;
+    use virtax_control_api::point::{GetRequest, ReadyRequest};
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let keep = tempfile::tempdir().expect("a directory");
+        let cluster = control_node(keep.path()).await;
+        for change in two_points_failed() {
+            let change = proto::Change {
+                change: Some(change),
+            };
+            loop {
+                match cluster.proposer().propose(change.clone()).await {
+                    Ok((_, Some(virtax_cluster::apply::Outcome::Done(_)))) => break,
+                    Ok((_, outcome)) => panic!("the change is applied: {outcome:?}"),
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                }
+            }
+        }
+        let api = crate::api::Api::new(cluster);
+        let got = api
+            .get(tonic::Request::new(GetRequest {
+                point: String::from("pnt_a"),
+            }))
+            .await
+            .expect("the point is got")
+            .into_inner();
+        assert_eq!(got.id, "pnt_a");
+        let listed = api
+            .list(tonic::Request::new(ListRequest::default()))
+            .await
+            .expect("the points are listed")
+            .into_inner();
+        assert_eq!(ids(&listed.points), ["pnt_b", "pnt_a"]);
+        let ready = api
+            .ready(tonic::Request::new(ReadyRequest {
+                point: String::from("pnt_a"),
+            }))
+            .await
+            .expect("a failed point is answered at once")
+            .into_inner();
+        assert!(ready.failed.is_some(), "{ready:?}");
+    })
+    .await
+    .expect("the test finishes within a minute");
+}
