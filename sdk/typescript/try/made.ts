@@ -1,3 +1,4 @@
+import * as grpc from "@grpc/grpc-js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { VirtaxError, type Client } from "@virtax/sdk";
 import { outward } from "../src/internal/ids.js";
@@ -35,26 +36,67 @@ function slug(words: string): string {
 
 const cleaning = new AsyncLocalStorage<true>();
 
+const reads = /\.(Get|List|Ready|Events|Leadership|Logs|Moving|Nodes|Me|Read|Stat|ReadText)$/;
+
 export class Made {
   readonly things: Thing[] = [];
   example = "setup";
   #cleaning: Promise<void> | undefined;
   readonly #calls: Calls;
   #closing = false;
+  #signal: number | undefined;
   readonly #drained = new Set<string>();
   readonly #left = new Set<string>();
   readonly #removed = new Set<string>();
+  readonly #refused = new Map<string, string>();
+  #behind = 0;
+  readonly #streams = new Set<grpc.InterceptingCall>();
+  readonly #certifying = new Map<string, boolean[]>();
+
+  readonly #track: grpc.Interceptor = (options, nextCall) => {
+    if (this.#refusing()) {
+      return new grpc.InterceptingCall(nextCall(options), {
+        start: (_metadata, listener) => {
+          setImmediate(() => listener.onReceiveStatus({ code: grpc.status.UNAVAILABLE, details: this.refusal().message, metadata: new grpc.Metadata() }));
+        },
+        sendMessage: () => {},
+        halfClose: () => {},
+      });
+    }
+    const { requestStream, responseStream } = options.method_definition;
+    if (!requestStream && !responseStream) return new grpc.InterceptingCall(nextCall(options));
+    const call: grpc.InterceptingCall = new grpc.InterceptingCall(nextCall(options), {
+      start: (metadata, _listener, next) =>
+        next(
+          metadata,
+          new grpc.ListenerBuilder()
+            .withOnReceiveStatus((status, done) => {
+              this.#streams.delete(call);
+              done(status);
+            })
+            .build(),
+        ),
+    });
+    this.#streams.add(call);
+    return call;
+  };
 
   constructor(calls: Calls) {
     this.#calls = calls;
+    calls.opening = () => {
+      if (this.#refusing()) throw this.refusal();
+      return { interceptors: [this.#track] };
+    };
     calls.sending = (operation, request) => {
-      if (this.#closing && cleaning.getStore() === undefined) throw this.refusal();
       const node = (request as { node?: string }).node;
       if (operation === "Cluster.Drain" && node !== undefined) this.#drained.add(node);
-      if (operation === "Cluster.Undrain" && node !== undefined) this.#drained.delete(node);
       if (operation === "Cluster.Leave" && node !== undefined) {
         this.#drained.delete(node);
         this.#left.add(node);
+      }
+      if (operation === "Host.Create" || operation === "Host.Certify") {
+        const named = (request as { certificate?: { certificate?: string } }).certificate?.certificate;
+        this.#certifying.set(operation, [...(this.#certifying.get(operation) ?? []), !named]);
       }
       const making = makes[operation];
       if (making === undefined) return request;
@@ -64,11 +106,27 @@ export class Made {
       return { ...request, described };
     };
     calls.onMade = (operation, answer) => {
+      if (operation === "Cluster.Undrain") this.#drained.delete(answer["node"]?.["worker"]?.["name"] ?? answer["node"]?.["ingress"]?.["name"]);
+      const alongside: Thing[] = [];
+      if (operation === "Machine.Capture") {
+        for (const frozen of (answer["disks"] ?? []) as { disk?: string }[]) if (frozen.disk) alongside.push({ kind: "disk", id: frozen.disk, name: `of point ${answer["id"]}` });
+      }
+      if (this.#certifying.get(operation)?.shift() && typeof answer["certificate"] === "string" && answer["certificate"] !== "") {
+        alongside.push({ kind: "certificate", id: answer["certificate"], name: `of host ${answer["hostname"] ?? answer["id"]}` });
+      }
+      for (const thing of alongside) if (!this.things.some((known) => known.kind === thing.kind && known.id === thing.id)) this.things.push(thing);
       const making = makes[operation];
       if (making === undefined) return;
       const thing = (making.kind === "key" ? answer["key"] : answer) as { id?: string; name?: string } | undefined;
       if (thing?.id) this.things.push({ kind: making.kind, id: thing.id, name: thing.name ?? "" });
     };
+    calls.onFailed = (operation) => {
+      this.#certifying.get(operation)?.shift();
+    };
+  }
+
+  #refusing(): boolean {
+    return this.#closing && cleaning.getStore() === undefined;
   }
 
   inFlight(): string[] {
@@ -76,7 +134,16 @@ export class Made {
   }
 
   get interrupted(): boolean {
-    return this.#closing;
+    return this.#signal !== undefined;
+  }
+
+  /** What the run exits with: 1 when anything is left behind, else the signal's code when it was interrupted, else 0. */
+  exitCode(): number {
+    return this.#behind > 0 ? 1 : (this.#signal ?? 0);
+  }
+
+  interrupt(code: number): void {
+    this.#signal = code;
   }
 
   refusal(): VirtaxError {
@@ -85,12 +152,17 @@ export class Made {
 
   cleanUp(client: Client, say: (line: string) => void): Promise<void> {
     this.#closing = true;
+    for (const call of this.#streams) call.cancelWithStatus(grpc.status.CANCELLED, "what the examples made is being removed");
     this.#cleaning ??= cleaning.run(true, () => this.#cleanUp(client, say));
     return this.#cleaning;
   }
 
+  #changing(): string[] {
+    return [...this.#calls.pending.keys()].filter((operation) => !reads.test(operation));
+  }
+
   mayBeLeft(): string[] {
-    const unanswered = [...this.#calls.pending.keys()].filter((operation) => operation in makes).map((operation) => `${operation} still unanswered`);
+    const unanswered = this.#changing().map((operation) => `${operation} still unanswered`);
     const things = this.things.filter((thing) => !this.#removed.has(`${thing.kind} ${thing.id}`)).map((thing) => `${thing.kind} ${thing.id} ${thing.name}`);
     const workers = [...this.#drained].map((node) => `worker ${node} drained`);
     const gone = [...this.#left].map((node) => `worker ${node} left`);
@@ -98,30 +170,30 @@ export class Made {
   }
 
   async #settled(): Promise<void> {
-    while ([...this.#calls.pending.keys()].some((operation) => operation in makes)) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
+    while (this.#changing().length > 0) await new Promise((resolve) => setTimeout(resolve, 50));
   }
 
   async #cleanUp(client: Client, say: (line: string) => void): Promise<void> {
     await this.#settled();
-    const done = new Set<string>();
-    const left: string[] = [];
-    for (;;) {
-      const todo = [...this.things].reverse().filter((thing) => !done.has(`${thing.kind} ${thing.id}`));
-      if (todo.length === 0) break;
-      for (const thing of todo) {
+    for (let removedInPass = 1; removedInPass > 0; ) {
+      removedInPass = 0;
+      for (const thing of [...this.things].reverse()) {
         const key = `${thing.kind} ${thing.id}`;
-        done.add(key);
+        if (this.#removed.has(key)) continue;
         try {
           await remove(client, thing);
-          this.#removed.add(key);
         } catch (error) {
-          if (error instanceof VirtaxError && error.failure.class === "missing") this.#removed.add(key);
-          else left.push(`${key} ${thing.name} (${describeFailure(error)})`);
+          if (!(error instanceof VirtaxError && error.failure.class === "missing")) {
+            this.#refused.set(key, describeFailure(error));
+            continue;
+          }
         }
+        this.#removed.add(key);
+        this.#refused.delete(key);
+        removedInPass += 1;
       }
     }
+    const left = this.things.filter((thing) => !this.#removed.has(`${thing.kind} ${thing.id}`)).map((thing) => `${thing.kind} ${thing.id} ${thing.name} (${this.#refused.get(`${thing.kind} ${thing.id}`)})`);
     for (const node of [...this.#drained]) {
       try {
         await client.node.undrain(node as never);
@@ -129,9 +201,10 @@ export class Made {
         left.push(`worker ${node} drained (${describeFailure(error)})`);
       }
     }
+    for (const node of this.#left) left.push(`worker ${node} left`);
+    this.#behind = left.length;
     say(`clean removed ${this.#removed.size} of the ${this.things.length} things made`);
     for (const thing of left) say(`left behind: ${thing}`);
-    for (const node of this.#left) say(`left behind: worker ${node} left`);
   }
 }
 
@@ -182,13 +255,15 @@ export function onInterrupt(cleanUp: () => Promise<void>, made: Made, say: (line
     process.on(signal, () => {
       if (made.interrupted) {
         say(`\n${signal} again: ending now`);
-        for (const thing of made.mayBeLeft()) say(`left behind: ${thing}`);
-        process.exit(code);
+        const left = made.mayBeLeft();
+        for (const thing of left) say(`left behind: ${thing}`);
+        process.exit(left.length > 0 ? 1 : code);
       }
+      made.interrupt(code);
       say(`\n${signal}: removing what was made`);
       const flying = made.inFlight();
       if (flying.length > 0) say(`still on its way: ${flying.join(", ")}`);
-      void cleanUp().finally(() => process.exit(code));
+      void cleanUp().finally(() => process.exit(made.exitCode()));
     });
   }
 }

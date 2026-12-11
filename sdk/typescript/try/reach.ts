@@ -1,3 +1,4 @@
+import type * as grpc from "@grpc/grpc-js";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { connect, VirtaxError, type Client } from "@virtax/sdk";
@@ -52,8 +53,10 @@ export interface Calls {
   readonly pending: Map<string, number>;
   readonly failedAt: WeakMap<VirtaxError, string>;
   answered: string | undefined;
+  opening?: () => grpc.CallOptions | undefined;
   sending?: (operation: string, request: object) => object;
   onMade?: (operation: string, answer: Record<string, any>) => void;
+  onFailed?: (operation: string) => void;
 }
 
 export function watchCalls(): Calls {
@@ -64,6 +67,7 @@ export function watchCalls(): Calls {
     else calls.pending.set(operation, count);
   };
   watchWith({
+    opening: () => calls.opening?.(),
     sending: (operation, request) => calls.sending?.(operation, request) ?? request,
     started: (operation) => calls.pending.set(operation, (calls.pending.get(operation) ?? 0) + 1),
     answered: (operation, answer) => {
@@ -74,6 +78,7 @@ export function watchCalls(): Calls {
     failed: (operation, error) => {
       done(operation);
       calls.failedAt.set(error, operation);
+      calls.onFailed?.(operation);
     },
   });
   return calls;
