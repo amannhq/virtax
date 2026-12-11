@@ -2337,6 +2337,10 @@ impl Log {
             incarnation: 1,
             sequence: self.sequence,
         }));
+        self.push(C::Health(proto::FoundHealth {
+            node: node("w8"),
+            found: proto::Found::Dead as i32,
+        }));
         self.push(C::Drain(proto::DrainNode { node: node("w8") }));
         self.push(C::Leave(proto::LeaveNode { node: node("w8") }));
         for (build, applies) in [
