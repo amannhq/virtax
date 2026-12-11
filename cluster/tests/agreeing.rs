@@ -345,6 +345,21 @@ fn account(issuer: &str, credential: u8) -> Change {
     }
 }
 
+fn disk(id: &str) -> Change {
+    Change {
+        change: Some(change::Change::CreateDisk(
+            virtax_cluster::proto::CreateDisk {
+                id: id.to_owned(),
+                made: None,
+                size: 1 << 30,
+                described: None,
+                live: format!("{id}-live"),
+                base: format!("{id}-base"),
+            },
+        )),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -356,6 +371,8 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let worker = learner(&common, at, keep.path()).await;
         propose(&control.cluster, account("le", 1)).await;
         propose(&control.cluster, account("zs", 2)).await;
+        propose(&control.cluster, disk("dsk_b")).await;
+        propose(&control.cluster, disk("dsk_a")).await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
@@ -409,6 +426,19 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             issuers(&learned),
             issuers(&leader),
             "the snapshot carried every account"
+        );
+        let disks = |state: &virtax_cluster::state::State| -> Vec<String> {
+            state
+                .table::<virtax_cluster::state::Disks>()
+                .in_order()
+                .map(|disk| disk.id.clone())
+                .collect()
+        };
+        assert_eq!(disks(&leader), ["dsk_b", "dsk_a"]);
+        assert_eq!(
+            disks(&learned),
+            disks(&leader),
+            "the snapshot carried every disk, in the order they were made"
         );
         assert!(
             *learned == *leader,

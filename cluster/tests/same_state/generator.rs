@@ -1998,15 +1998,22 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
         rules,
         ..Default::default()
     };
-    if matches!(seed, 6..=8) || seed >= 10 {
-        seeded_beside(&mut state);
-    }
+    let disks = match matches!(seed, 6..=8) || seed >= 10 {
+        true => seeded_beside(&mut state),
+        false => Vec::new(),
+    };
     let mut whole = prost::Message::encode_to_vec(&state);
+    for disk in &disks {
+        prost::encoding::message::encode(DISKS_FIELD, disk, &mut whole);
+    }
     for segment in &segments {
         prost::encoding::message::encode(PLACES_FIELD, segment, &mut whole);
     }
     whole
 }
+
+/// The agreed state's field number of its disks.
+const DISKS_FIELD: u32 = 4;
 
 /// The agreed state's field number of its places.
 const PLACES_FIELD: u32 = 16;
@@ -2014,8 +2021,10 @@ const PLACES_FIELD: u32 = 16;
 /// What a state kept by builds before the refusals that keep them out may
 /// hold beside its places: two images made and named by no volume, so that
 /// both get a fresh name in one pass; two zones, one inside the other; and
-/// every address of a range for ports held by two nodes.
-fn seeded_beside(state: &mut proto::State) {
+/// every address of a range for ports held by two nodes. Answers the disks
+/// of those images, which the agreed state's Rust type has no field for.
+fn seeded_beside(state: &mut proto::State) -> Vec<model::Disk> {
+    let mut disks = Vec::new();
     for name in ["a", "b", "c"] {
         let digest = format!("sha256:{}", name.repeat(64));
         let layer = format!("image{name}-1");
@@ -2029,7 +2038,7 @@ fn seeded_beside(state: &mut proto::State) {
             says: None,
             maker: disk.clone(),
         });
-        state.disks.push(model::Disk {
+        disks.push(model::Disk {
             id: disk.clone(),
             size: 1 << 30,
             ..Default::default()
@@ -2083,4 +2092,5 @@ fn seeded_beside(state: &mut proto::State) {
             ..Default::default()
         });
     }
+    disks
 }

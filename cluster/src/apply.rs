@@ -1639,6 +1639,8 @@ fn disk_waiting(state: &mut State, report: proto::reported::DiskWaiting) -> Appl
 
 #[cfg(test)]
 mod disk_waiting_tests;
+#[cfg(test)]
+mod disks_tests;
 
 fn empty(state: &mut State, layer: &str) -> Applied {
     given(layer, "the empty layer")?;
