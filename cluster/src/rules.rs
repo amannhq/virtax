@@ -2,7 +2,7 @@
 //! raised: the spec's upgrade.
 
 use crate::proto::{self, Applies};
-use crate::state::{ControlApplies, ControlBuilds, State};
+use crate::state::{ControlApplies, ControlBuilds, Members, State, member_name};
 
 /// A node that holds a raise back, with what its build applies when it has
 /// said; one that is down has not.
@@ -45,11 +45,8 @@ fn can(applies: Option<Applies>, rules: u32) -> bool {
 /// The leader judges a raise by it, and every node judges the raise again by
 /// it as it applies it, so that the two can never disagree.
 fn said(state: &State) -> Vec<(String, Option<Applies>)> {
-    let members = state.members.iter().filter_map(|member| {
-        let name = match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => worker.name.clone(),
-            proto::learner::Kind::Ingress(ingress) => ingress.name.clone(),
-        };
+    let members = state.table::<Members>().in_order().filter_map(|member| {
+        let name = String::from(member_name(member)?);
         let alive = member.health() == proto::Health::Alive;
         Some((name, member.applies.filter(|_| alive)))
     });
@@ -125,8 +122,8 @@ pub fn raisable(state: &State, controls: &[String]) -> Option<u32> {
 /// part, and its copy of the state would differ from the others for good.
 pub fn all_run(state: &State, build: &str) -> bool {
     state
-        .members
-        .iter()
+        .table::<Members>()
+        .in_order()
         .filter(|member| member.health() == proto::Health::Alive)
         .all(|member| member.build.as_deref() == Some(build))
         && state

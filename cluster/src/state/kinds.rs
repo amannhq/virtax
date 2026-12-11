@@ -9,6 +9,7 @@ use super::derived::{Derived, LayerRef};
 use super::maps::{
     AskedOn, CallsOff, Carried, ControlApplies, ControlBuilds, PointsOn, PoolSizes, Pools,
 };
+use super::members::Members;
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
 use crate::proto;
@@ -188,6 +189,7 @@ macro_rules! held {
 }
 
 held!(
+    members: Table<Members>,
     accounts: Table<Accounts>,
     control_builds: Table<ControlBuilds>,
     carried: Table<Carried>,

@@ -8,7 +8,7 @@ use virtax_machine::proto::Phase;
 
 /// The collection as it was at f18a98c6, before it skipped what is empty and
 /// asked each layer once: the reference the cheaper one is compared against.
-fn collect_at_f18a98c6(state: &mut State) {
+fn collect_at_f18a98c6(state: &mut State, members: &HashSet<String>) {
     let carried: Vec<String> = state
         .table::<Carried>()
         .in_order()
@@ -64,14 +64,6 @@ fn collect_at_f18a98c6(state: &mut State) {
         points: &state.points,
         hidden: &carried,
     });
-    let members: HashSet<&str, Quickly> = state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
-        .collect();
     let mut last: Option<(proto::StoredLayerName, bool)> = None;
     let mut holds = |layer: &proto::StoredLayerName| match &last {
         Some((seen, held)) if seen == layer => *held,
@@ -175,8 +167,14 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
     for (_, pass) in passes {
         pass(state);
     }
+    let members: HashSet<String> = state
+        .table::<crate::state::Members>()
+        .in_order()
+        .filter_map(crate::state::member_name)
+        .map(String::from)
+        .collect();
     let mut before = state.clone();
-    collect_at_f18a98c6(&mut before);
+    collect_at_f18a98c6(&mut before, &members);
     let start = state.clone();
     let mut now = start.clone();
     collect(&mut now);

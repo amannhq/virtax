@@ -41,12 +41,23 @@ fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> 
     prost_whole_with(rest, accounts, &[])
 }
 
-/// [`prost_whole`] with map entries too, each a field's name and its entry
-/// as the entry message's own bytes (one entry a map, so that the order
-/// prost writes a map's entries in is not in question).
+/// [`prost_whole`] with the rows of other kinds held as tables, each field
+/// by name with its rows written out.
 fn prost_whole_with(
     rest: &proto::State,
     accounts: &[proto::AcmeAccount],
+    others: &[(&str, Vec<Vec<u8>>)],
+) -> Vec<u8> {
+    prost_whole_of(rest, accounts, others, &[])
+}
+
+/// [`prost_whole_with`] with map entries too, each a field's name and its
+/// entry as the entry message's own bytes (one entry a map, so that the
+/// order prost writes a map's entries in is not in question).
+fn prost_whole_of(
+    rest: &proto::State,
+    accounts: &[proto::AcmeAccount],
+    others: &[(&str, Vec<Vec<u8>>)],
     entries: &[(&str, Vec<u8>)],
 ) -> Vec<u8> {
     use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value};
@@ -86,6 +97,26 @@ fn prost_whole_with(
                 .collect(),
         ),
     );
+    for (name, rows) in others {
+        let field = state.get_field_by_name(name).expect("a field of the state");
+        let row = field
+            .kind()
+            .as_message()
+            .expect("a field of records")
+            .clone();
+        whole.set_field(
+            &field,
+            Value::List(
+                rows.iter()
+                    .map(|bytes| {
+                        Value::Message(
+                            DynamicMessage::decode(row.clone(), bytes.as_slice()).expect("read"),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+    }
     let _ = whole.descriptor();
     whole.encode_to_vec()
 }
@@ -422,7 +453,7 @@ fn around() -> proto::State {
         rules: 4,
         ..Default::default()
     };
-    rest.members.push(proto::Member::default());
+    rest.machines.push(proto::Placed::default());
     rest.challenges.push(proto::Http01::default());
     rest.volumes.push(proto::Volume::default());
     rest.own_names.push(proto::OwnName::default());
@@ -433,7 +464,7 @@ fn around() -> proto::State {
 /// Fields below the accounts' number alone: nothing follows them.
 fn below() -> proto::State {
     let mut rest = proto::State::default();
-    rest.members.push(proto::Member::default());
+    rest.machines.push(proto::Placed::default());
     rest.challenges.push(proto::Http01::default());
     rest
 }
@@ -1621,6 +1652,7 @@ mod derived;
 pub(in crate::state) mod holdings;
 mod indexes;
 mod maps;
+mod members;
 mod paired;
 mod walk;
 mod writes;
@@ -1820,6 +1852,10 @@ fn a_state_is_made_only_from_a_literal_but_where_listed() {
         (
             "cluster/src/apply/pool/collect_oracle_tests.rs",
             "generated rests and the passes of 0d586ddf that took the rest alone",
+        ),
+        (
+            "cluster/src/apply/pool/collect_once_tests.rs",
+            "a pass of f18a98c6 that took the rest alone",
         ),
         (
             "cluster/src/apply/pool_tests.rs",

@@ -60,9 +60,11 @@ fn at(rules: u32, state: &State) -> State {
 fn raised(state: &mut State) {
     let _ = state.put::<ControlBuilds>(ControlBuild::new(String::from("ctl-0"), String::from("b")));
     let _ = state.put::<ControlApplies>(ControlApplied::new(String::from("ctl-0"), crate::APPLIES));
-    for member in &mut state.members {
-        member.health = proto::Health::Alive as i32;
-        member.applies = Some(crate::APPLIES);
+    for at in 0..state.table::<Members>().len() {
+        crate::state::members::edit_member(state, at, |member| {
+            member.health = proto::Health::Alive as i32;
+            member.applies = Some(crate::APPLIES);
+        });
     }
     done(apply(
         state,

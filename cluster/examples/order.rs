@@ -123,7 +123,6 @@ const MAPS: &[&str] = &[
 
 lists!(
     rest:
-    members,
     machines,
     networks,
     disks,

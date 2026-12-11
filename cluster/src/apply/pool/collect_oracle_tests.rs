@@ -26,6 +26,7 @@ fn before(state: &mut State) {
     for point in gone {
         state.delete::<PointsOn>(&point);
     }
+    let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
     let state = state.agreed_mut();
     let points: HashSet<String> = state
         .points
@@ -53,7 +54,6 @@ fn before(state: &mut State) {
     });
     old_images::settle(state);
     old_images::forget_unmade(state);
-    let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
     let referenced = OldReferenced::of(state, &carried);
     for segment in &mut state.segments {
         let free = match &segment.r#use {
@@ -88,14 +88,11 @@ fn before(state: &mut State) {
     });
 }
 
-fn members(state: &proto::State) -> HashSet<&str> {
+fn members(state: &State) -> HashSet<&str> {
     state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
+        .table::<crate::state::Members>()
+        .in_order()
+        .filter_map(crate::state::member_name)
         .collect()
 }
 
@@ -396,11 +393,8 @@ fn worker(name: &str) -> proto::Member {
 }
 
 fn state(dice: &mut Dice) -> State {
-    let state = proto::State {
-        members: vec![worker("w1"), worker("w2")],
-        ..Default::default()
-    };
-    let mut state = State::from(state);
+    let mut state =
+        crate::state::members::with_members(proto::State::default(), [worker("w1"), worker("w2")]);
     for at in 0..dice.roll(40) {
         let r#use = match dice.roll(4) {
             0 => None,

@@ -118,6 +118,7 @@ pub mod derived;
 pub mod kinds;
 mod layer;
 pub mod maps;
+pub mod members;
 pub mod table;
 pub mod touched;
 
@@ -129,6 +130,7 @@ pub use maps::{
     ControlApplies, ControlBuild, ControlBuilds, Entry, PointOn, PointsOn, Pool, PoolSize,
     PoolSizes, Pools,
 };
+pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{

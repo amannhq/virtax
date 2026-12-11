@@ -288,16 +288,18 @@ pub fn collect(state: &mut State) -> Collected {
     super::images::settle(state);
     super::images::forget_unmade(state);
     let points_on = state.table::<PointsOn>().len();
-    collect_agreed(state.agreed_mut(), sizes, &carried, points_on)
+    let members = state.table::<crate::state::Members>().clone();
+    collect_agreed(state.agreed_mut(), &members, sizes, &carried, points_on)
 }
 
 /// The collection of what nothing keeps, once the points and images are
 /// settled: `sizes` is what the state's sizes were before.
-/// `carried` is every hidden point something carries and `points_on` how
-/// many points have the worker they were captured on noted, neither of
-/// which the collection changes.
+/// `members` are the cluster's members, `carried` every hidden point
+/// something carries and `points_on` how many points have the worker they
+/// were captured on noted, none of which the collection changes.
 fn collect_agreed(
     state: &mut proto::State,
+    members: &crate::state::Table<crate::state::Members>,
     sizes: (usize, usize, u64, usize, usize),
     carried: &[String],
     points_on: usize,
@@ -311,14 +313,6 @@ fn collect_agreed(
         points: &state.points,
         hidden: carried,
     });
-    let members: HashSet<&str, Quickly> = state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
-        .collect();
     let mut last: Option<(proto::StoredLayerName, bool)> = None;
     let mut holds = |layer: &proto::StoredLayerName| match &last {
         Some((seen, held)) if seen == layer => *held,
@@ -332,7 +326,7 @@ fn collect_agreed(
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed.layer.as_ref().is_some_and(|layer| !holds(layer)),
             Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
-                !holds(layer) && (!members.contains(held.by.as_str()) || named_first(layer))
+                !holds(layer) && (members.get(&held.by).is_none() || named_first(layer))
             }),
             Some(Use::Free(_)) | None => false,
         };

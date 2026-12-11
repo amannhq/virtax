@@ -5,7 +5,22 @@ use virtax_cluster::proto::{
     CalledOff, Certificate, Gateway, Host, KeptCertificate, KeptGateway, Member, Placed,
     PublicPort, Zone,
 };
-use virtax_cluster::state::{CallOff, CallsOff, ControlBuild, ControlBuilds, State as Held};
+use virtax_cluster::state::{CallOff, CallsOff, ControlBuild, ControlBuilds, Members, State};
+
+/// The members of `state` in blob order, as the list was.
+fn members_of(state: &State) -> Vec<Member> {
+    state.table::<Members>().in_order().cloned().collect()
+}
+
+/// `state` with its members replaced by `members`, in their order.
+fn set_members(state: &mut State, members: Vec<Member>) {
+    for member in members_of(state) {
+        state.delete::<Members>(&String::from(member_name(&member)));
+    }
+    for member in members {
+        let Ok(_) = state.put::<Members>(member);
+    }
+}
 
 // The pairing as it was at d6666079, by ordered maps of every thing: the
 // reference the side-by-side walk is compared against.
@@ -44,7 +59,7 @@ fn changes_at_d6666079<T: PartialEq>(
     }
 }
 
-fn differences_at_d6666079(before: &Held, after: &Held) -> Vec<event::What> {
+fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
         Changed, DiskCreated, DiskReady, DiskRemoved, MachineCalledOff, MachineCreated,
@@ -201,9 +216,10 @@ fn differences_at_d6666079(before: &Held, after: &Held) -> Vec<event::What> {
         }));
     }
 
+    let (before_members, after_members) = (members_of(before), members_of(after));
     let (old, new) = (
-        by_id_at_d6666079(&before.members, member_name),
-        by_id_at_d6666079(&after.members, member_name),
+        by_id_at_d6666079(&before_members, member_name),
+        by_id_at_d6666079(&after_members, member_name),
     );
     for (name, member) in &new {
         match old.get(name) {
@@ -390,8 +406,8 @@ fn member(dice: &mut Dice, name: String) -> Member {
 
 /// One of every kind of thing the events tell of, each list with its own
 /// ids, cast by `dice`.
-fn state(dice: &mut Dice) -> Held {
-    let mut state = Held::default();
+fn state(dice: &mut Dice) -> State {
+    let mut state = State::default();
     let count = |dice: &mut Dice| dice.roll(8);
     let mut seen = std::collections::HashSet::new();
     let mut fresh = |dice: &mut Dice, prefix: &str| loop {
@@ -447,7 +463,7 @@ fn state(dice: &mut Dice) -> Held {
     }
     for _ in 0..count(dice) {
         let name = fresh(dice, "w");
-        state.members.push(member(dice, name));
+        let Ok(_) = state.put::<Members>(member(dice, name));
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "prt");
@@ -511,7 +527,7 @@ fn state(dice: &mut Dice) -> Held {
 /// `before` changed by `dice` as changes and their passes change a state:
 /// things changed in place, made at the end or in the middle, removed, and
 /// now and then a list in another order.
-fn changed(dice: &mut Dice, before: &Held) -> Held {
+fn changed(dice: &mut Dice, before: &State) -> State {
     fn shake<T: Clone>(
         dice: &mut Dice,
         list: &mut Vec<T>,
@@ -593,9 +609,10 @@ fn changed(dice: &mut Dice, before: &Held) -> Held {
             network.range = Some(String::from("other"));
         },
     );
+    let mut members = members_of(&after);
     shake(
         dice,
-        &mut after.members,
+        &mut members,
         |dice| {
             let name = fresh("w")(dice);
             member(dice, name)
@@ -607,6 +624,7 @@ fn changed(dice: &mut Dice, before: &Held) -> Held {
             _ => member.cpus = Some(7),
         },
     );
+    set_members(&mut after, members);
     shake(
         dice,
         &mut after.ports,
@@ -698,7 +716,7 @@ fn every_pair_of_states_gives_the_events_it_gave_before() {
         let now = differences(&before, &after);
         assert_eq!(now, then, "before {before:?}\nafter {after:?}");
         told += usize::from(!now.is_empty());
-        let order = |state: &Held| {
+        let order = |state: &State| {
             state
                 .machines
                 .iter()
@@ -787,7 +805,7 @@ fn pairing_finds_what_ordered_maps_found() {
 #[test]
 fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
     use virtax_cluster::proto::{change::Change as Kind, reported::Reported};
-    let apply = |state: &mut Held, change: Kind| {
+    let apply = |state: &mut State, change: Kind| {
         virtax_cluster::apply::apply_to(
             state,
             virtax_cluster::proto::Change {
@@ -802,11 +820,11 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
         })
     };
     let mut dice = Dice(3);
-    let mut state = Held::default();
+    let mut state = State::default();
     let mut told = 0;
     for step in 0..3_000u64 {
         let machines = state.machines.len() as u64;
-        let some_machine = |dice: &mut Dice, state: &Held| {
+        let some_machine = |dice: &mut Dice, state: &State| {
             state
                 .machines
                 .get(usize::try_from(dice.roll(machines)).expect("small"))

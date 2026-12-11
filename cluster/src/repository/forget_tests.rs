@@ -120,9 +120,11 @@ fn differs(view: &State, want: &State, what: &str) {
     if view.table::<Accounts>() != want.table::<Accounts>() {
         println!("rv: {what}: differs in accounts");
     }
+    if view.table::<crate::state::Members>() != want.table::<crate::state::Members>() {
+        println!("rv: {what}: differs in members");
+    }
     part!(
-        members, machines, networks, disks, points, volumes, segments, layers, taken, regions,
-        reported
+        machines, networks, disks, points, volumes, segments, layers, taken, regions, reported
     );
     macro_rules! table {
         ($($kind:ident),*) => { $( if view.table::<$kind>() != want.table::<$kind>() { println!("rv: {what}: differs in {}", stringify!($kind)); } )* };
