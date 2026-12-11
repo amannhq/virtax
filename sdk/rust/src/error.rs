@@ -1354,10 +1354,6 @@ fn secret(secret: Option<model::SecretRef>) -> SecretRef {
     SecretRef::new(secret.store, secret.name)
 }
 
-fn port(value: u32) -> u16 {
-    u16::try_from(value).unwrap_or(u16::MAX)
-}
-
 fn limited(value: i32) -> Limited {
     match model::over_limit::What::try_from(value) {
         Ok(model::over_limit::What::Name) | Err(_) => Limited::Name,
@@ -1695,7 +1691,7 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             let it: cluster::PortNotGiven = decoded(bytes)?;
             Error::Invalid(Invalid::PortNotGiven {
                 range: it.range.into(),
-                port: port(it.port),
+                port: u16::try_from(it.port).ok()?,
             })
         }
         "virtax.control.port.NotAPort" => {
@@ -1800,7 +1796,7 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
         "virtax.cluster.PortTaken" => {
             let it: cluster::PortTaken = decoded(bytes)?;
             Error::Conflict(Conflict::PortTaken {
-                port: port(it.port),
+                port: u16::try_from(it.port).ok()?,
                 address: it.address,
             })
         }
