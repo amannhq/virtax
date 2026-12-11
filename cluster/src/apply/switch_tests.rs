@@ -629,7 +629,7 @@ fn a_moving_machine_is_neither_plugged_nor_unplugged_until_its_move_is_over() {
 #[test]
 fn a_block_plugged_into_a_running_machine_is_open_on_its_worker_and_moves_with_it() {
     fn plugged_of(state: &State, name: &str) -> Option<(Option<String>, Option<String>)> {
-        crate::apply::listed_volumes(&state)
+        crate::apply::listed_volumes(state)
             .into_iter()
             .find(|volume| volume.name == name)
             .map(|volume| (volume.open.clone(), volume.held.clone()))
@@ -877,7 +877,7 @@ fn plug_d2() -> proto::Change {
 }
 
 fn volume_of<'a>(state: &'a State, name: &str) -> &'a proto::Volume {
-    crate::apply::listed_volumes(&state)
+    crate::apply::listed_volumes(state)
         .into_iter()
         .find(|volume| volume.name == name)
         .expect("the volume")

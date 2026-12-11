@@ -151,7 +151,7 @@ mod old_images {
     }
 
     pub fn settle(state: &mut State) {
-        let chains: Vec<(String, String)> = crate::apply::listed_volumes(&state)
+        let chains: Vec<(String, String)> = crate::apply::listed_volumes(state)
             .into_iter()
             .flat_map(|volume| {
                 volume
@@ -217,7 +217,7 @@ mod old_images {
     }
 
     pub fn forget_unmade(state: &mut State) {
-        let named: std::collections::HashSet<&str> = crate::apply::listed_volumes(&state)
+        let named: std::collections::HashSet<&str> = crate::apply::listed_volumes(state)
             .into_iter()
             .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
             .collect();
@@ -248,7 +248,7 @@ mod old_copies {
     use crate::state::State;
 
     pub(super) fn settle_copies(state: &mut State) {
-        let whole: HashSet<String> = crate::apply::listed_layers(&state)
+        let whole: HashSet<String> = crate::apply::listed_layers(state)
             .into_iter()
             .filter(|known| known.whole)
             .filter_map(|known| match known.layer.as_ref()?.name.as_ref()? {
@@ -294,7 +294,7 @@ struct OldReferenced {
 
 impl OldReferenced {
     fn of(state: &State) -> Self {
-        let disks = crate::apply::listed_volumes(&state)
+        let disks = crate::apply::listed_volumes(state)
             .into_iter()
             .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.clone()))
             .chain(state.images.iter().map(|image| image.layer.clone()))
