@@ -1486,6 +1486,9 @@ mod refresh_tests;
 #[cfg(test)]
 mod unchanged_rows_tests;
 
+#[cfg(test)]
+mod fifth_tests;
+
 pub(super) fn host_resolved(state: &mut State, change: proto::HostResolved) -> Applied {
     host_at(state, &change.host)?;
     change_host(state, &change.host, |host| host.resolves = change.resolves);
