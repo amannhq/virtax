@@ -424,3 +424,60 @@ fn a_hibernation_dropped_keeps_what_was_taken_of_a_move_tied_to_no_machine() {
     drop_hibernation(&mut state, 0);
     assert_eq!(taken_points(&state), ["mz.1"]);
 }
+
+/// An update answers the point as it is written, each part it sets: the
+/// row after the write, never the row before it.
+#[test]
+fn an_updated_point_is_answered_as_written() {
+    let labels = HashMap::from([(String::from("env"), String::from("prod"))]);
+    let tags = vec![String::from("nightly")];
+    let cases = [
+        model::Described {
+            name: Some(String::from("renamed")),
+            ..Default::default()
+        },
+        model::Described {
+            labels: Some(model::Labels {
+                labels: labels.clone(),
+            }),
+            ..Default::default()
+        },
+        model::Described {
+            tags: Some(model::Tags { tags: tags.clone() }),
+            ..Default::default()
+        },
+    ];
+    for described in cases {
+        let mut state = holding(
+            proto::State {
+                members: vec![worker("w1")],
+                machines: vec![placed("mch_1", Phase::Running)],
+                ..Default::default()
+            },
+            [point("pnt_b"), point("pnt_a")],
+            [],
+        );
+        let outcome = apply_to(
+            &mut state,
+            change(Change::UpdatePoint(proto::UpdatePoint {
+                point: String::from("pnt_a"),
+                described: Some(described.clone()),
+            })),
+        );
+        let Outcome::Done(answer) = outcome else {
+            panic!("the update is applied: {outcome:?}");
+        };
+        let answered: model::Point = answer.decode().expect("a point");
+        let written = state
+            .table::<Points>()
+            .get(&String::from("pnt_a"))
+            .cloned()
+            .expect("the point");
+        assert_eq!(answered, written, "{described:?}: the row as written");
+        assert_ne!(
+            answered,
+            point("pnt_a"),
+            "{described:?}: not the row before"
+        );
+    }
+}
