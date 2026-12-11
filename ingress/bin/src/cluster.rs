@@ -461,24 +461,132 @@ mod tests {
 
     use super::*;
 
+    /// A state of `rest` with `members` put in their order.
+    fn with_members(
+        rest: proto::State,
+        members: impl IntoIterator<Item = proto::Member>,
+    ) -> virtax_cluster::state::State {
+        let mut state = virtax_cluster::state::State::from(rest);
+        for member in members {
+            let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
+        }
+        state
+    }
+
     fn kek() -> SecretKey {
         toml::Value::String("kek".to_owned()).try_into().unwrap()
     }
 
-    fn state() -> proto::State {
+    fn state() -> virtax_cluster::state::State {
         let kek = kek();
-        proto::State {
-            ranges: vec![proto::Range {
-                name: "web".to_owned(),
-                r#use: proto::RangeUse::Hosts.into(),
-                blocks: vec!["198.51.100.0/28".to_owned()],
-                held: vec![proto::range::Held {
-                    address: "198.51.100.1".to_owned(),
-                    by: "ingress-0".to_owned(),
+        with_members(
+            proto::State {
+                ranges: vec![proto::Range {
+                    name: "web".to_owned(),
+                    r#use: proto::RangeUse::Hosts.into(),
+                    blocks: vec!["198.51.100.0/28".to_owned()],
+                    held: vec![proto::range::Held {
+                        address: "198.51.100.1".to_owned(),
+                        by: "ingress-0".to_owned(),
+                    }],
+                    only: Vec::new(),
                 }],
-                only: Vec::new(),
-            }],
-            members: vec![proto::Member {
+                machines: vec![proto::Placed {
+                    id: "m1".to_owned(),
+                    shape: Some(Shape {
+                        devices: vec![Device {
+                            kind: Some(device::Kind::Net(NetDevice {
+                                name: "eth0".to_owned(),
+                                address: Some("10.1.0.2".to_owned()),
+                                ..Default::default()
+                            })),
+                        }],
+                        ..Default::default()
+                    }),
+                    on: Some("worker-0".to_owned()),
+                    phase: virtax_machine::proto::Phase::Running.into(),
+                    ..Default::default()
+                }],
+                hosts: vec![
+                    proto::Host {
+                        id: "h1".to_owned(),
+                        hostname: "*.app.example.test".to_owned(),
+                        mode: proto::Mode::Http.into(),
+                        to: Some(proto::HostTarget {
+                            machine: "m1".to_owned(),
+                            port: 8080,
+                        }),
+                        certificate: Some("c1".to_owned()),
+                        ..Default::default()
+                    },
+                    proto::Host {
+                        id: "h2".to_owned(),
+                        hostname: "broken.example.test".to_owned(),
+                        mode: proto::Mode::Tls.into(),
+                        ..Default::default()
+                    },
+                ],
+                certificates: vec![proto::KeptCertificate {
+                    certificate: Some(proto::Certificate {
+                        id: "c1".to_owned(),
+                        hostnames: vec!["*.app.example.test".to_owned()],
+                        ..Default::default()
+                    }),
+                    key: kek::seal(&kek, b"KEY PEM").unwrap(),
+                    chain: "CHAIN PEM".to_owned(),
+                    ..Default::default()
+                }],
+                gateways: vec![proto::KeptGateway {
+                    gateway: Some(proto::Gateway {
+                        id: "g1".to_owned(),
+                        address: "198.51.100.4".to_owned(),
+                        port: 2200,
+                        to: Some("m1".to_owned()),
+                        keys: vec![proto::SshKey {
+                            id: "k1".to_owned(),
+                            key: "ssh-ed25519 AAAA".to_owned(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    host_key: kek::seal(&kek, b"HOST KEY PEM").unwrap(),
+                }],
+                zones: vec![proto::Zone {
+                    id: "z1".to_owned(),
+                    domain: "example.test".to_owned(),
+                    name_servers: vec!["ns1.example.test".to_owned()],
+                    records: vec![proto::DnsRecord {
+                        name: "*.app.example.test".to_owned(),
+                        kind: proto::RecordKind::A.into(),
+                        values: vec!["198.51.100.1".to_owned()],
+                        ttl: 60,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                challenges: vec![proto::Http01 {
+                    token: "t".to_owned(),
+                    answer: "t.print".to_owned(),
+                    hostname: "a.example.test".to_owned(),
+                    certificate: String::new(),
+                }],
+                own_names: vec![
+                    proto::OwnName {
+                        program: proto::own_name::Program::Api.into(),
+                        hostname: "api.example.test".to_owned(),
+                        certificate: "c1".to_owned(),
+                        from: vec!["192.0.2.0/24".to_owned()],
+                    },
+                    proto::OwnName {
+                        program: proto::own_name::Program::Console.into(),
+                        hostname: "not a name".to_owned(),
+                        certificate: "c1".to_owned(),
+                        from: Vec::new(),
+                    },
+                ],
+                ..Default::default()
+            },
+            vec![proto::Member {
                 node: Some(proto::Learner {
                     kind: Some(learner::Kind::Worker(proto::Worker {
                         name: "worker-0".to_owned(),
@@ -487,101 +595,7 @@ mod tests {
                 }),
                 ..Default::default()
             }],
-            machines: vec![proto::Placed {
-                id: "m1".to_owned(),
-                shape: Some(Shape {
-                    devices: vec![Device {
-                        kind: Some(device::Kind::Net(NetDevice {
-                            name: "eth0".to_owned(),
-                            address: Some("10.1.0.2".to_owned()),
-                            ..Default::default()
-                        })),
-                    }],
-                    ..Default::default()
-                }),
-                on: Some("worker-0".to_owned()),
-                phase: virtax_machine::proto::Phase::Running.into(),
-                ..Default::default()
-            }],
-            hosts: vec![
-                proto::Host {
-                    id: "h1".to_owned(),
-                    hostname: "*.app.example.test".to_owned(),
-                    mode: proto::Mode::Http.into(),
-                    to: Some(proto::HostTarget {
-                        machine: "m1".to_owned(),
-                        port: 8080,
-                    }),
-                    certificate: Some("c1".to_owned()),
-                    ..Default::default()
-                },
-                proto::Host {
-                    id: "h2".to_owned(),
-                    hostname: "broken.example.test".to_owned(),
-                    mode: proto::Mode::Tls.into(),
-                    ..Default::default()
-                },
-            ],
-            certificates: vec![proto::KeptCertificate {
-                certificate: Some(proto::Certificate {
-                    id: "c1".to_owned(),
-                    hostnames: vec!["*.app.example.test".to_owned()],
-                    ..Default::default()
-                }),
-                key: kek::seal(&kek, b"KEY PEM").unwrap(),
-                chain: "CHAIN PEM".to_owned(),
-                ..Default::default()
-            }],
-            gateways: vec![proto::KeptGateway {
-                gateway: Some(proto::Gateway {
-                    id: "g1".to_owned(),
-                    address: "198.51.100.4".to_owned(),
-                    port: 2200,
-                    to: Some("m1".to_owned()),
-                    keys: vec![proto::SshKey {
-                        id: "k1".to_owned(),
-                        key: "ssh-ed25519 AAAA".to_owned(),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }),
-                host_key: kek::seal(&kek, b"HOST KEY PEM").unwrap(),
-            }],
-            zones: vec![proto::Zone {
-                id: "z1".to_owned(),
-                domain: "example.test".to_owned(),
-                name_servers: vec!["ns1.example.test".to_owned()],
-                records: vec![proto::DnsRecord {
-                    name: "*.app.example.test".to_owned(),
-                    kind: proto::RecordKind::A.into(),
-                    values: vec!["198.51.100.1".to_owned()],
-                    ttl: 60,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            challenges: vec![proto::Http01 {
-                token: "t".to_owned(),
-                answer: "t.print".to_owned(),
-                hostname: "a.example.test".to_owned(),
-                certificate: String::new(),
-            }],
-            own_names: vec![
-                proto::OwnName {
-                    program: proto::own_name::Program::Api.into(),
-                    hostname: "api.example.test".to_owned(),
-                    certificate: "c1".to_owned(),
-                    from: vec!["192.0.2.0/24".to_owned()],
-                },
-                proto::OwnName {
-                    program: proto::own_name::Program::Console.into(),
-                    hostname: "not a name".to_owned(),
-                    certificate: "c1".to_owned(),
-                    from: Vec::new(),
-                },
-            ],
-            ..Default::default()
-        }
+        )
     }
 
     #[test]

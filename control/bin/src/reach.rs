@@ -234,9 +234,7 @@ impl Api {
     ) -> Result<(ReachClient<InterceptedService<Channel, Carry>>, String), Status> {
         let state = self.state();
         let at = on
-            .and_then(|on| {
-                worker_address(&state, on)
-            })
+            .and_then(|on| worker_address(&state, on))
             .ok_or_else(|| unreachable(machine))?;
         let channel = self
             .workers
@@ -336,9 +334,7 @@ impl Api {
         let at = placed
             .on
             .as_ref()
-            .and_then(|on| {
-                worker_address(&state, on)
-            })
+            .and_then(|on| worker_address(&state, on))
             .ok_or_else(|| unreachable(machine))?;
         let channel = self
             .workers
