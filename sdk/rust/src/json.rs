@@ -9,6 +9,7 @@ use crate::disk::{Disk, DiskState, ImageSays};
 use crate::error::{
     AskedPort, Conflict, Error, Exhausted, Forbidden, Given, Invalid, Missing, Unavailable, Unready,
 };
+use crate::gateways::{Gateway, HostKey, SshKey};
 use crate::hosts::{Host, HostDns, HostTarget};
 use crate::machine::{
     Block, CalledOff, Device, Egress, Ended, EnvValue, Inside, Machine, Most, Net, Ports, Rule,
@@ -19,8 +20,19 @@ use crate::point::{Point, PointDisk, PointState};
 use crate::ports::{Held, PublicPort, Range, Target};
 use crate::registry::RegistryCredential;
 use crate::secrets::{Secret, SecretStore};
+use crate::services::{GuestService, HostService};
 use crate::units::Bytes;
 use crate::zones::{DnsRecord, Zone};
+
+/// Bytes as JSON writes them: a string in base64.
+struct Base64<'a>(&'a [u8]);
+
+impl Serialize for Base64<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine;
+        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(self.0))
+    }
+}
 
 struct Time(SystemTime);
 
@@ -377,22 +389,25 @@ impl Serialize for Error {
         )?;
         out.field("reason", &self.reason())?;
         match self {
+            Self::Exhausted(Exhausted::NoAddressFree { block }) => out.field("block", block)?,
             Self::Invalid(failure) => invalid(failure, &mut out)?,
             Self::Missing(failure) => missing(failure, &mut out)?,
             Self::Conflict(failure) => conflict(failure, &mut out)?,
-            Self::Exhausted(
-                Exhausted::NoRoom
-                | Exhausted::NoAddressFree
-                | Exhausted::PoolFull
-                | Exhausted::Other { .. },
-            )
+            Self::Exhausted(Exhausted::NoRoom | Exhausted::PoolFull | Exhausted::Other { .. })
             | Self::Forbidden(
                 Forbidden::Unproven | Forbidden::NeedsPerson | Forbidden::Other { .. },
             )
+            | Self::Unavailable(Unavailable::NoProvider)
             | Self::Unavailable(
                 Unavailable::NoLeader | Unavailable::NotInApi | Unavailable::Other { .. },
             )
             | Self::Transport(_) => {}
+            Self::Forbidden(Forbidden::NotAdmitted { email }) => out.field("email", email)?,
+            Self::Forbidden(Forbidden::Denied { path })
+            | Self::Exhausted(Exhausted::NoSpace { path })
+            | Self::Unavailable(Unavailable::IoError { path }) => {
+                out.field("path", &Base64(path))?
+            }
             Self::Exhausted(Exhausted::NoFreePort { address }) => {
                 out.maybe("address", address.as_ref())?
             }
@@ -425,7 +440,7 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
         Invalid::NothingToRun { disk } => out.field("disk", disk),
         Invalid::NotSmaller { size } => out.field("size", size),
         Invalid::NotASignal { signal } => out.field("signal", signal),
-        Invalid::OverLimit { what } => out.field("what", what),
+        Invalid::OverLimit { what, .. } => out.field("what", what),
         Invalid::NotGiven { field } => out.field("field", field),
         Invalid::RuleNotRead { rule, what } => {
             out.field("rule", rule)?;
@@ -493,6 +508,7 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
             out.field("range", range)?;
             out.field("addresses", addresses)
         }
+        Invalid::NotABlock { block } => out.field("block", block),
         Invalid::NotOfTheNetwork { address, range } => {
             out.field("address", address)?;
             out.field("range", range)
@@ -500,6 +516,15 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
         Invalid::NoApi { variable } | Invalid::NotReadable { variable } => {
             out.field("variable", variable)
         }
+        Invalid::Loop { path } => out.field("path", &Base64(path)),
+        Invalid::TooLong { path } => out.field("path", &Base64(path)),
+        Invalid::BadPath => Ok(()),
+        Invalid::SizeMismatch { said, arrived } => {
+            out.field("said", said)?;
+            out.field("arrived", arrived)
+        }
+        Invalid::NoSuchUser { user } => out.field("user", user),
+        Invalid::Refused => Ok(()),
         Invalid::Other { .. } => Ok(()),
     }
 }
@@ -517,6 +542,8 @@ fn missing<M: SerializeMap>(failure: &Missing, out: &mut Object<M>) -> Result<()
         Missing::NoSuchNode { node } => out.field("node", node),
         Missing::NoSuchRange { range } => out.field("range", range),
         Missing::NoSuchPort { port } => out.field("port", port),
+        Missing::NoSuchGateway { gateway } => out.field("gateway", gateway),
+        Missing::NoSuchSshKey { key } => out.field("key", key),
         Missing::NoSuchHost { host } => out.field("host", host),
         Missing::NoSuchZone { zone } => out.field("zone", zone),
         Missing::NoSuchRecord { name, kind } => {
@@ -525,6 +552,15 @@ fn missing<M: SerializeMap>(failure: &Missing, out: &mut Object<M>) -> Result<()
         }
         Missing::NoSuchIssuer { issuer } => out.field("issuer", issuer),
         Missing::NoSuchCertificate { certificate } => out.field("certificate", certificate),
+        Missing::NothingListens => Ok(()),
+        Missing::NoSuchExec { exec } => out.field("exec", exec),
+        Missing::NoSuchGuestService { service }
+        | Missing::NoSuchHostService { service }
+        | Missing::NoSuchService { service } => out.field("service", service),
+        Missing::NotFound { path } => out.field("path", &Base64(path)),
+        Missing::NoSuchAttempt => Ok(()),
+        Missing::NoSuchPairing => Ok(()),
+        Missing::NoSuchKey { key } => out.field("key", key),
         Missing::Other { .. } => Ok(()),
     }
 }
@@ -601,6 +637,21 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
             out.maybe("network", network.as_ref())?;
             out.maybe("address", address.as_ref())
         }
+        Conflict::KeyTwice { key } => out.field("key", key),
+        Conflict::NotMoving { machine } => out.field("machine", machine),
+        Conflict::ExecNameTaken { exec } => out.field("exec", exec),
+        Conflict::CannotFollow { applies, agreed } => {
+            out.field("applies", applies)?;
+            out.field("agreed", agreed)
+        }
+        Conflict::Exists { path } => out.field("path", &Base64(path)),
+        Conflict::IsDirectory { path } => out.field("path", &Base64(path)),
+        Conflict::NotDirectory { path } => out.field("path", &Base64(path)),
+        Conflict::NotEmpty { path } => out.field("path", &Base64(path)),
+        Conflict::NotRegular { path } => out.field("path", &Base64(path)),
+        Conflict::Busy { path } => out.field("path", &Base64(path)),
+        Conflict::CrossDevice { path } => out.field("path", &Base64(path)),
+        Conflict::ReadOnly { path } => out.field("path", &Base64(path)),
         Conflict::Other { .. } => Ok(()),
     }
 }
@@ -655,6 +706,79 @@ impl Serialize for PublicPort {
         out.field("protocol", &self.protocol)?;
         out.maybe("to", self.to.as_ref())?;
         out.field("from", &self.from)?;
+        described_fields!(out, self);
+        out.end()
+    }
+}
+
+impl Serialize for GuestService {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("name", &self.name)?;
+        out.field("image", &self.image)?;
+        out.field("command", &self.command)?;
+        out.field("hooks", &self.hooks)?;
+        out.maybe("keeps", self.keeps.as_ref())?;
+        out.end()
+    }
+}
+
+impl Serialize for HostService {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("name", &self.name)?;
+        out.field("at", &self.at)?;
+        out.field("image", &self.image)?;
+        out.field("command", &self.command)?;
+        out.field("args", &self.args)?;
+        out.maybe("config", self.config.as_ref())?;
+        out.field("variables", &self.variables)?;
+        out.end()
+    }
+}
+
+impl Serialize for crate::Applies {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("from", &self.from)?;
+        out.field("to", &self.to)?;
+        out.end()
+    }
+}
+
+impl Serialize for HostKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("key", &self.key)?;
+        out.field("fingerprint", &self.fingerprint)?;
+        out.end()
+    }
+}
+
+impl Serialize for SshKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("id", &self.id)?;
+        out.field("key", &self.key)?;
+        out.field("fingerprint", &self.fingerprint)?;
+        out.field("users", &self.users)?;
+        described_fields!(out, self);
+        out.end()
+    }
+}
+
+impl Serialize for Gateway {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("id", &self.id)?;
+        out.field("range", &self.range)?;
+        out.field("address", &self.address)?;
+        out.field("port", &self.port)?;
+        out.field("held", &self.held)?;
+        out.maybe("to", self.to.as_ref())?;
+        out.field("from", &self.from)?;
+        out.field("hostKey", &self.host_key)?;
+        out.field("keys", &self.keys)?;
         described_fields!(out, self);
         out.end()
     }

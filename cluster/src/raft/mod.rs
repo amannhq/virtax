@@ -1,7 +1,7 @@
 pub(crate) mod entry;
 mod log;
 mod machine;
-mod made;
+pub(crate) mod made;
 #[cfg(feature = "telemetry")]
 pub mod metrics;
 #[cfg(not(feature = "telemetry"))]
@@ -19,6 +19,8 @@ pub mod metrics {
     pub fn proposed(_: &'static str) {}
 
     pub fn copy_differed() {}
+
+    pub fn places_first_missed() {}
 
     pub fn copy_brought_up() {}
 

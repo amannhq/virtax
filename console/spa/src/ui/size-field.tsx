@@ -48,11 +48,16 @@ export function SizeField({
 }) {
   const [unit, setUnit] = useState<Unit>(unitFor(holds));
   const [typed, setTyped] = useState(holds === undefined ? "" : written(holds, unitFor(holds)));
+  const [handedLast, setHandedLast] = useState(holds);
 
-  if (holds !== undefined && bytesFrom(typed, unit) !== holds) {
-    const next = unitFor(holds);
-    setUnit(next);
-    setTyped(holds === undefined ? "" : written(holds, next));
+  if (holds !== handedLast) {
+    setHandedLast(holds);
+    if (holds === undefined) setTyped("");
+    else if (bytesFrom(typed, unit) !== holds) {
+      const next = unitFor(holds);
+      setUnit(next);
+      setTyped(written(holds, next));
+    }
   }
 
   const bytes = bytesFrom(typed, unit);
@@ -79,6 +84,7 @@ export function SizeField({
       holds={typed}
       set={(next) => {
         setTyped(next);
+        setHandedLast(handed(next, unit));
         set(handed(next, unit));
       }}
       hint={hint}
@@ -100,6 +106,7 @@ export function SizeField({
           choose={(next) => {
             const now = next ?? unit;
             setUnit(now);
+            setHandedLast(handed(typed, now));
             set(handed(typed, now));
           }}
           triggerClassName="-ml-px w-[76px] shrink-0 rounded-l-none font-mono focus-visible:relative focus-visible:z-[1]"

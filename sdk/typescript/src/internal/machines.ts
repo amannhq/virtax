@@ -42,6 +42,19 @@ export function kindOut(wire: unknown): Kind {
   return word(wire, "kind") as Kind;
 }
 
+function progressOut(wire: W): MoveProgress {
+  return {
+    machine: outward("machine", wire["machine"]),
+    from: wire["from"],
+    to: wire["to"],
+    step: word(wire["step"], "step") as MoveProgress["step"],
+    ...(present(wire, "round") ? { round: Number(wire["round"]) } : {}),
+    ...(present(wire, "remaining") ? { remaining: Number(wire["remaining"]) } : {}),
+    ...(present(wire, "held_still") ? { heldStill: Number(wire["held_still"]) } : {}),
+    ...(present(wire, "why") ? { why: wire["why"] } : {}),
+  };
+}
+
 export function phaseOut(wire: unknown): Phase {
   return word(wire, "phase") as Phase;
 }
@@ -608,20 +621,7 @@ export class Machines$ implements Machines {
   }
 
   async *moving(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<MoveProgress> {
-    const id = ref(machine);
-    const first = await this.wire.unary("Machine", "Get", { machine: inward("machine", id) }, options);
-    const to: string | undefined = first["moving"] || undefined;
-    if (to === undefined) return;
-    const from: string = first["on"] ?? "";
-    yield { machine: id, from, to, step: "preparing" };
-    let step: "done" | "failed";
-    try {
-      step = await this.#until(id, async () => {}, (now) => (now["moving"] ? undefined : now["on"] === to ? "done" : "failed"), options.signal);
-    } catch (error) {
-      if (options.signal?.aborted) return;
-      throw error;
-    }
-    yield { machine: id, from, to, step };
+    for await (const progress of this.wire.stream("Machine", "Moving", { machine: inward("machine", ref(machine)) }, options)) yield progressOut(progress);
   }
 
   async addDevice(machine: Ref<Machine>, device: Device): Promise<Machine> {
@@ -757,8 +757,16 @@ export class Machines$ implements Machines {
     if (options.user !== undefined) exec["user"] = options.user;
     if (options.terminal !== undefined) exec["terminal"] = { ...options.terminal };
     if (options.timeout !== undefined) exec["timeout"] = options.timeout;
+    if (options.as !== undefined) exec["as"] = options.as;
+    if (options.keep !== undefined) exec["keep"] = options.keep;
     const { machine: id, ...rest } = exec;
     await call.send({ start: { machine: id, exec: rest } });
+    return processOf(call);
+  }
+
+  async join(machine: OciMachine | MachineId, as: string, options: Cancel = {}): Promise<Process> {
+    const call = this.wire.duplex("Inside", "Join", options);
+    await call.send({ start: { machine: inward("machine", ref(machine)), exec: as } });
     return processOf(call);
   }
 
@@ -820,9 +828,9 @@ function chunks(call: ReturnType<Wire["duplex"]>, field: "typed" | "chunk"): Dup
 function processOf(call: ReturnType<Wire["duplex"]>): Process {
   const output = queue<Uint8Array>();
   const errors = queue<Uint8Array>();
-  let exited: (value: { code: number } | { signal: string }) => void = () => {};
+  let exited: (value: { code: number } | { signal: string } | { taken: true }) => void = () => {};
   let broken: (error: unknown) => void = () => {};
-  const exit = new Promise<{ code: number } | { signal: string }>((resolve, reject) => {
+  const exit = new Promise<{ code: number } | { signal: string } | { taken: true }>((resolve, reject) => {
     exited = resolve;
     broken = reject;
   });
@@ -834,7 +842,7 @@ function processOf(call: ReturnType<Wire["duplex"]>): Process {
         else if (written["written"] === "exited") {
           const how = written["exited"];
           exited(how["exited"] === "signal" ? { signal: how["signal"] } : { code: how["code"] ?? 0 });
-        }
+        } else if (written["written"] === "taken") exited({ taken: true });
       }
       exited({ signal: "lost" });
     } catch (error) {

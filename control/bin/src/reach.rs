@@ -116,8 +116,8 @@ where
     }
 }
 use proto::{
-    CallRequest, CallStart, Chunk, ConsoleRequest, ConsoleStart, NotMoving, ProgressRequest,
-    call_request, console_request,
+    CallRequest, CallStart, Chunk, ConsoleRequest, ConsoleStart, ProgressRequest, call_request,
+    console_request,
 };
 use virtax_control_api::machine::{MoveProgress, move_progress};
 
@@ -143,7 +143,8 @@ fn lost(status: &Status) -> bool {
 }
 
 fn translated(status: Status, machine: &str) -> Status {
-    match failure::detail_name(&status) {
+    match failure::detail_name(&status).as_deref() {
+        Some("virtax.worker.NotMoving") => failure::renamed(&status, "virtax.machine.NotMoving"),
         Some(name) => match name.strip_prefix("virtax.files.") {
             Some(failure) => failure::renamed(&status, &format!("virtax.control.fs.{failure}")),
             None => status,
@@ -163,8 +164,8 @@ pub fn not_moving(machine: &str) -> Status {
     failure::failure(
         Code::FailedPrecondition,
         "the machine is not moving",
-        "virtax.worker.NotMoving",
-        &NotMoving {
+        "virtax.machine.NotMoving",
+        &virtax_machine::proto::NotMoving {
             machine: machine.to_owned(),
         },
     )
@@ -234,16 +235,7 @@ impl Api {
     ) -> Result<(ReachClient<InterceptedService<Channel, Carry>>, String), Status> {
         let state = self.state();
         let at = on
-            .and_then(|on| {
-                state.members.iter().find_map(|member| {
-                    match member.node.as_ref()?.kind.as_ref()? {
-                        learner::Kind::Worker(worker) if &worker.name == on => {
-                            Some(worker.at.clone())
-                        }
-                        _ => None,
-                    }
-                })
-            })
+            .and_then(|on| worker_address(&state, on))
             .ok_or_else(|| unreachable(machine))?;
         let channel = self
             .workers
@@ -257,9 +249,8 @@ impl Api {
     pub async fn progress(&self, machine: &str) -> Result<Progress, Status> {
         let state = self.state();
         let placed = state
-            .machines
-            .iter()
-            .find(|placed| placed.id == machine)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&String::from(machine))
             .ok_or_else(|| no_such_machine(machine))?;
         if placed.moving.is_none() {
             return Err(not_moving(machine));
@@ -285,14 +276,7 @@ impl Api {
     /// it and says false.
     pub(crate) async fn runs_on(&self, worker: &str, machine: &str, at: u64, keep: bool) -> Heard {
         let state = self.state();
-        let address =
-            state
-                .members
-                .iter()
-                .find_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-                    learner::Kind::Worker(found) if found.name == worker => Some(found.at.clone()),
-                    _ => None,
-                });
+        let address = worker_address(&state, worker);
         let Some(address) = address else {
             return Heard::Silent;
         };
@@ -318,9 +302,8 @@ impl Api {
     ) -> Result<(ReachClient<InterceptedService<Channel, Carry>>, String), Status> {
         let state = self.state();
         let placed = state
-            .machines
-            .iter()
-            .find(|placed| placed.id == machine)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&String::from(machine))
             .ok_or_else(|| no_such_machine(machine))?;
         let kind = placed
             .shape
@@ -350,16 +333,7 @@ impl Api {
         let at = placed
             .on
             .as_ref()
-            .and_then(|on| {
-                state.members.iter().find_map(|member| {
-                    match member.node.as_ref()?.kind.as_ref()? {
-                        learner::Kind::Worker(worker) if &worker.name == on => {
-                            Some(worker.at.clone())
-                        }
-                        _ => None,
-                    }
-                })
-            })
+            .and_then(|on| worker_address(&state, on))
             .ok_or_else(|| unreachable(machine))?;
         let channel = self
             .workers
@@ -500,3 +474,15 @@ impl Api {
 
 #[cfg(test)]
 mod progress_tests;
+
+/// The address of the worker named `name`: none when no member is a worker
+/// of that name.
+fn worker_address(state: &virtax_cluster::state::State, name: &str) -> Option<String> {
+    let member = state
+        .table::<virtax_cluster::state::Members>()
+        .get(&name.to_owned())?;
+    match member.node.as_ref()?.kind.as_ref()? {
+        learner::Kind::Worker(worker) => Some(worker.at.clone()),
+        learner::Kind::Ingress(_) => None,
+    }
+}

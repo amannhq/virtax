@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Writes the fixtures of cluster/tests/same_state.rs with the build of BASE,
-# the commit before the change they judge: BASE is checked out on its own,
-# given this tree's test (which reaches a node's state only through
-# same_state/adapter.rs, and BASE keeps its own adapter when it has one),
-# run there in write mode, and what it wrote replaces the fixtures here,
-# with the commit that wrote them.
+# the commit before the change they judge: BASE is checked out on its own
+# and fitted with this tree's harness (cluster/tests/same-state/fit), the
+# test is run there in write mode, and what it wrote replaces the fixtures
+# here, with the commit that wrote them.
 #
 #   cluster/tests/same-state/make BASE
 set -euo pipefail
@@ -21,35 +20,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-git -C "$root" worktree add --quiet --detach "$tree" "$base"
-mkdir -p "$tree/cluster/tests/same_state"
-cp "$root/cluster/tests/same_state.rs" "$tree/cluster/tests/"
-for file in "$root"/cluster/tests/same_state/*.rs; do
-    name=$(basename "$file")
-    # The commit before reaches its state through its own adapter, when it has one.
-    if [ "$name" = adapter.rs ] && [ -f "$tree/cluster/tests/same_state/adapter.rs" ]; then
-        continue
-    fi
-    cp "$file" "$tree/cluster/tests/same_state/"
-done
-# A start is handed over whole, as bytes, since the agreed state's Rust type
-# may hold no field for some of what it lists; an adapter of before that has
-# no way to take one in is given the one every adapter since P0 can have.
-adapter="$tree/cluster/tests/same_state/adapter.rs"
-if [ -f "$adapter" ] && ! grep -q 'pub fn hold_whole' "$adapter"; then
-    cat >> "$adapter" <<'RUST'
-
-/// The state a node holds, taken in from the agreed state written whole.
-pub fn hold_whole(whole: &[u8]) -> Held {
-    State::decode(whole).expect("a start the harness wrote reads")
-}
-RUST
-fi
-for crate in prost-reflect protox; do
-    if ! grep -q "^$crate" "$tree/cluster/Cargo.toml"; then
-        sed -i "/^\[dev-dependencies\]/a $crate.workspace = true" "$tree/cluster/Cargo.toml"
-    fi
-done
+"$here/fit" "$base" "$tree"
 
 VIRTAX_WRITE_SAME_STATE="$out" CARGO_TARGET_DIR="${SAME_STATE_TARGET:-$root/target/same-state-base}" \
     cargo test --quiet --manifest-path "$tree/Cargo.toml" -p virtax-cluster --test same_state \

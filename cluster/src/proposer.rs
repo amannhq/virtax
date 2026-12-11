@@ -437,12 +437,13 @@ impl Nodes {
     }
 
     fn holds(&self, node: &str) -> Vec<crate::proto::RangeHeld> {
+        let holder = String::from(node);
         let mut held: Vec<crate::proto::RangeHeld> = self
             .repository
             .agreed()
             .1
-            .ranges
-            .iter()
+            .table::<crate::state::Ranges>()
+            .by_in_order::<crate::state::RangeByHolder>(&holder..=&holder)
             .flat_map(|range| {
                 range
                     .held
@@ -484,7 +485,7 @@ fn stamped(mut change: Change) -> Change {
 /// such reports out of `change`, alone or in a batch, and says where each
 /// stood with its refusal, and what is left to propose, if anything.
 fn without_taken_of_failed(
-    state: &crate::proto::State,
+    state: &crate::state::State,
     change: Change,
 ) -> (Option<Change>, Vec<(usize, crate::apply::Refusal)>) {
     use crate::proto::change::Change as C;
@@ -596,7 +597,7 @@ fn report_kind(change: &Change) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn changes_nothing(state: &crate::proto::State, change: &Change) -> Option<Outcome> {
+pub(crate) fn changes_nothing(state: &crate::state::State, change: &Change) -> Option<Outcome> {
     let Some(crate::proto::change::Change::Reported(reported)) = &change.change else {
         return None;
     };
@@ -706,16 +707,8 @@ impl Nodes {
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let state = self.repository.agreed().1;
         let recorded = state
-            .members
-            .iter()
-            .find(|member| {
-                let name = match member.node.as_ref().and_then(|node| node.kind.as_ref()) {
-                    Some(crate::proto::learner::Kind::Worker(worker)) => &worker.name,
-                    Some(crate::proto::learner::Kind::Ingress(ingress)) => &ingress.name,
-                    None => return false,
-                };
-                name == from
-            })
+            .table::<crate::state::Members>()
+            .get(&from.to_owned())
             .map(|member| (member.build.as_deref(), member.applies));
         let Some((recorded, recorded_applies)) = recorded else {
             return;
@@ -781,13 +774,10 @@ impl Nodes {
             return;
         }
         let told = held.filter(|held| !held.is_empty()).cloned();
-        let recorded = state.members.iter().find_map(|member| {
-            let name = match member.node.as_ref()?.kind.as_ref()? {
-                crate::proto::learner::Kind::Worker(worker) => &worker.name,
-                crate::proto::learner::Kind::Ingress(ingress) => &ingress.name,
-            };
-            (name == from).then(|| member.held.clone())
-        });
+        let recorded = state
+            .table::<crate::state::Members>()
+            .get(&from.to_owned())
+            .map(|member| member.held.clone());
         let Some(recorded) = recorded else {
             return;
         };
@@ -965,17 +955,19 @@ impl nodes_server::Nodes for Nodes {
         }
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let agreed = self.repository.agreed().1;
-        let kept = agreed.pools.get(&request.from).cloned();
-        let sizes = agreed.pool_sizes.clone();
+        let kept = agreed
+            .table::<crate::state::Pools>()
+            .get(&request.from)
+            .map(|pool| pool.pool().clone());
+        let sizes: std::collections::HashMap<String, u64> = agreed
+            .table::<crate::state::PoolSizes>()
+            .in_order()
+            .map(|size| (size.volume.clone(), size.size))
+            .collect();
         let recorded = agreed
-            .members
-            .iter()
-            .find(|member| {
-                matches!(
-                    member.node.as_ref().and_then(|node| node.kind.as_ref()),
-                    Some(crate::proto::learner::Kind::Worker(worker)) if worker.name == request.from
-                )
-            })
+            .table::<crate::state::Members>()
+            .get(&request.from)
+            .filter(|member| crate::state::is_worker(member))
             .cloned();
         if leading
             && let Some(member) = recorded
@@ -1063,14 +1055,13 @@ impl nodes_server::Nodes for Nodes {
         request: Request<crate::proto::KeysRequest>,
     ) -> Result<Response<crate::proto::KeysAnswer>, Status> {
         let of = request.into_inner().of;
-        let keys = self
-            .repository
-            .agreed()
-            .1
-            .keys
-            .iter()
+        let (_, state) = self.repository.agreed();
+        let keys = state
+            .in_taken_order::<crate::state::Keys>(
+                state.table::<crate::state::Keys>().of_person(&of),
+            )
+            .into_iter()
             .filter_map(|kept| kept.key.clone())
-            .filter(|key| key.of == of)
             .collect();
         Ok(Response::new(crate::proto::KeysAnswer { keys }))
     }
@@ -1100,9 +1091,8 @@ impl nodes_server::Nodes for Nodes {
             .repository
             .agreed()
             .1
-            .listeners
-            .iter()
-            .find(|listener| listener.node == request.from)
+            .table::<crate::state::Listeners>()
+            .get(&request.from)
             .and_then(|listener| listener.dns.clone());
         if leading && (held != self.holds(&request.from) || config.dns != listens) {
             let change = Change {

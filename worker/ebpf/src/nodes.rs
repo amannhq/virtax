@@ -5,17 +5,58 @@ use aya_ebpf::programs::TcContext;
 use virtax_network_maps::{Config, protocol};
 
 use crate::maps;
-use crate::packet::{Packet, same};
+use crate::packet::{End, Packet, same};
 
 const AF_INET: u8 = 2;
 const NAMES: [u8; 2] = 53u16.to_be_bytes();
 const ACK: u8 = 0x10;
+const RST: u8 = 0x04;
 
-/// Whether `packet` may open something rather than answer: anything but
-/// TCP, and a TCP segment that acknowledges nothing, as the one asking for a
-/// connection does (or a later fragment, whose flags cannot be read).
-pub fn opens(packet: &Packet) -> bool {
-    packet.ip.protocol != protocol::TCP || packet.tcp_flags() & ACK == 0
+/// What a packet a machine sends to a node may be.
+pub enum Claim {
+    /// It can only open something: anything but TCP and UDP, a TCP segment
+    /// that acknowledges nothing, as the one asking for a connection does,
+    /// and a later fragment, whose ports and flags cannot be read.
+    Opens,
+    /// It may answer what the node opened: a TCP segment that acknowledges
+    /// or resets, or a UDP datagram. It passes only for a flow the node
+    /// opened.
+    MayAnswer,
+}
+
+pub fn claim(packet: &Packet) -> Claim {
+    match packet.ip.protocol {
+        protocol::TCP if packet.tcp_flags() & (ACK | RST) != 0 => Claim::MayAnswer,
+        protocol::UDP if packet.ports().is_some() => Claim::MayAnswer,
+        _ => Claim::Opens,
+    }
+}
+
+/// Whether what this host sends a machine in `packet` is answered only
+/// through a record: it comes from an address a machine opens nothing to.
+/// What comes from the gateway's names, a host service or the outside is
+/// answered by the machine through rules of its own, and recorded never.
+pub fn answered_only_by_a_record(packet: &Packet, config: &Config) -> bool {
+    let source = packet.ip.source;
+    if same(&source, &config.gateway) {
+        return !packet
+            .ports()
+            .is_some_and(|ports| same(&ports.source, &NAMES));
+    }
+    !maps::is_service(source)
+        && (maps::node_kind(source) != 0
+            || never_outside(source)
+            || maps::in_a_wide_range_here(source))
+}
+
+/// Whether `packet`, from a machine, answers a flow this node opened to it;
+/// a TCP answer that resets the flow, or acknowledges the end of one both
+/// sides closed, ends its record once it passes.
+pub fn answers_what_this_node_opened(packet: &Packet) -> bool {
+    matches!(claim(packet), Claim::MayAnswer)
+        && packet
+            .flow(End::Source)
+            .is_some_and(|flow| maps::answered(&flow, packet.tcp_flags()))
 }
 
 /// Whether `address` is every address at once (the limited broadcast), every
@@ -27,6 +68,12 @@ pub fn reaches_many(address: [u8; 4], config: &Config) -> bool {
     address == [255; 4]
         || u32::from_ne_bytes(address) == broadcast
         || matches!(address[0], 224..=239)
+}
+
+/// Whether `address` is one the host never sends out: its loopback, the
+/// unspecified block, multicast and broadcast. Taken for the host's own.
+pub fn never_outside(address: [u8; 4]) -> bool {
+    matches!(address[0], 0 | 127 | 224..)
 }
 
 /// Whether `packet` asks the names the worker answers at the gateway.

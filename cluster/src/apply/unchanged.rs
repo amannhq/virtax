@@ -1,18 +1,21 @@
 use std::collections::HashSet;
 
-use super::{Answer, Outcome, Phase, blocks, member_name, memory_layer, proto};
+use super::{
+    Answer, Outcome, Phase, State, blocks, machine_of, machines, member_name, memory_layer, proto,
+};
+use crate::state::{MemberByMembership, Members};
 use proto::reported::Reported;
 
 /// What applying a report answers, when it is certain that applying it
 /// changes nothing but the reporter's last told sequence; `None` whenever it
 /// might change anything else.
-pub(crate) fn by(state: &proto::State, reported: &proto::Reported) -> Option<Outcome> {
+pub(crate) fn by(state: &State, reported: &proto::Reported) -> Option<Outcome> {
     if !reported.by.is_empty() {
         let told = (reported.incarnation, reported.sequence);
         if state
-            .reported
-            .iter()
-            .any(|known| known.node == reported.by && (known.incarnation, known.sequence) >= told)
+            .table::<crate::state::ReportedUpTo>()
+            .told(&reported.by)
+            .is_some_and(|known| known >= told)
         {
             return Some(Outcome::Done(Answer::of(&proto::Noted {})));
         }
@@ -32,15 +35,12 @@ pub(crate) fn by(state: &proto::State, reported: &proto::Reported) -> Option<Out
     Some(Outcome::Done(answer))
 }
 
-fn transition(state: &proto::State, transition: &proto::Transition) -> Option<Answer> {
+fn transition(state: &State, transition: &proto::Transition) -> Option<Answer> {
     let to = transition.to();
     if !matches!(to, Phase::Running | Phase::Paused) || transition.to != to as i32 {
         return None;
     }
-    let machine = state
-        .machines
-        .iter()
-        .find(|machine| machine.id == transition.machine)?;
+    let machine = machine_of(state, &transition.machine)?;
     if machine.phase != transition.to || machine.wanted != transition.to {
         return None;
     }
@@ -60,42 +60,40 @@ fn transition(state: &proto::State, transition: &proto::Transition) -> Option<An
     let disks: HashSet<&str> = blocks(machine.shape.as_ref())
         .map(|block| block.disk.as_str())
         .collect();
-    let opened = state.volumes.iter().all(|volume| {
-        !disks.contains(volume.name.as_str())
-            || (volume.open.as_ref() == Some(on) && volume.held.as_ref() == Some(on))
+    let opened = disks.iter().all(|disk| {
+        super::volume(state, disk).is_none_or(|volume| {
+            volume.open.as_ref() == Some(on) && volume.held.as_ref() == Some(on)
+        })
     });
     (opened && !drains_settle(state)).then(|| Answer::of(machine))
 }
 
-fn drains_settle(state: &proto::State) -> bool {
+fn drains_settle(state: &State) -> bool {
     let draining: Vec<&str> = state
-        .members
-        .iter()
-        .filter(|member| member.membership() == proto::Membership::Draining)
+        .table::<Members>()
+        .on::<MemberByMembership>(&proto::Membership::Draining)
         .filter_map(member_name)
         .collect();
     if draining.is_empty() {
         return false;
     }
-    let busy: HashSet<&str> = state
-        .machines
-        .iter()
+    let busy: HashSet<&str> = machines(state)
         .filter_map(|machine| machine.on.as_deref())
         .collect();
     draining.iter().any(|name| !busy.contains(name))
 }
 
-fn waiting(state: &proto::State, waiting: &proto::reported::Waiting) -> Option<Answer> {
-    let machine = state
-        .machines
-        .iter()
-        .find(|machine| machine.id == waiting.machine)?;
+fn waiting(state: &State, waiting: &proto::reported::Waiting) -> Option<Answer> {
+    let machine = machine_of(state, &waiting.machine)?;
     let why = waiting.why.as_ref().filter(|why| !why.is_empty());
     (machine.waiting.as_ref() == why).then(|| Answer::of(machine))
 }
 
-fn disk_waiting(state: &proto::State, waiting: &proto::reported::DiskWaiting) -> Option<Answer> {
-    let disk = state.disks.iter().find(|disk| disk.id == waiting.disk)?;
+fn disk_waiting(
+    state: &crate::state::State,
+    waiting: &proto::reported::DiskWaiting,
+) -> Option<Answer> {
+    let disk = state.table::<crate::state::Disks>().get(&waiting.disk)?;
     let why = waiting
         .why
         .as_ref()
@@ -103,47 +101,39 @@ fn disk_waiting(state: &proto::State, waiting: &proto::reported::DiskWaiting) ->
     (disk.waiting.as_ref() == why).then(|| Answer::of(disk))
 }
 
-fn layer<'a>(state: &'a proto::State, name: &str) -> Option<&'a proto::StoredLayer> {
-    let layer = memory_layer(name);
-    state
-        .layers
-        .iter()
-        .find(|known| known.layer.as_ref() == Some(&layer))
+fn layer<'a>(state: &'a crate::state::State, name: &str) -> Option<&'a proto::StoredLayer> {
+    super::stored_layer(state, &memory_layer(name))
 }
 
-fn here(state: &proto::State, here: &proto::reported::Here) -> Option<Answer> {
+fn here(state: &crate::state::State, here: &proto::reported::Here) -> Option<Answer> {
     layer(state, &here.here)?
         .here
         .contains(&here.on)
         .then(|| Answer::of(&proto::Noted {}))
 }
 
-fn gone(state: &proto::State, gone: &proto::reported::Gone) -> Option<Answer> {
+fn gone(state: &crate::state::State, gone: &proto::reported::Gone) -> Option<Answer> {
     layer(state, &gone.gone)
         .is_none_or(|known| !known.here.contains(&gone.on))
         .then(|| Answer::of(&proto::Noted {}))
 }
 
-fn regions(state: &proto::State, regions: &proto::Regions) -> Option<Answer> {
-    if !state
-        .machines
-        .iter()
-        .any(|machine| machine.id == regions.machine)
-    {
-        return None;
-    }
+/// A report of `regions` that would leave the state as it is: the machine's
+/// rows are the last of all, in the report's order, and nothing else of the
+/// machine's is held.
+pub(super) fn regions(state: &State, regions: &proto::Regions) -> Option<Answer> {
+    machine_of(state, &regions.machine)?;
+    let table = state.table::<crate::state::Regions>();
     let told = regions.are.len();
-    let mine = state
-        .regions
-        .iter()
-        .filter(|region| region.machine == regions.machine)
-        .count();
-    let start = state.regions.len().checked_sub(told)?;
-    let last = state.regions[start..]
-        .iter()
-        .zip(&regions.are)
+    let mine = table.of_machine(&regions.machine).count();
+    table.len().checked_sub(told)?;
+    let last = table
+        .in_order()
+        .rev()
+        .take(told)
+        .zip(regions.are.iter().rev())
         .all(|(known, region)| {
-            *known
+            known.region
                 == proto::MachineRegion {
                     machine: regions.machine.clone(),
                     at: region.at,

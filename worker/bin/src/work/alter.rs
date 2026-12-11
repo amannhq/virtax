@@ -7,7 +7,7 @@ use virtax_init_proto::init;
 use virtax_machine::proto as machine;
 use virtax_vmm as vmm;
 
-use super::{Hand, STILL_AFTER, lock, phase, refused};
+use super::{Hand, STILL_AFTER, durable, lock, phase, refused};
 use crate::cluster::Cluster;
 use crate::link::Order;
 use crate::names::*;
@@ -224,7 +224,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             tracing::info!(%id, net = %net.name, "the net comes to the machine");
             let added = async {
                 let tap = self.tap(id, net)?;
-                self.keep_held();
+                self.keep_held(durable::Keeping::Synced);
                 self.plug(id, Plug::Net { net, tap }).await
             };
             added
@@ -458,7 +458,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Some(entry) = lock(&self.held).0.get_mut(id) {
             entry.taps.retain(|tap| !left.contains(tap));
         }
-        self.keep_held();
+        self.keep_held(durable::Keeping::Synced);
     }
 
     fn routed_to(&self, tap: &str) -> bool {
@@ -487,7 +487,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             changed
         });
         if changed {
-            self.keep_held();
+            self.keep_held(durable::Keeping::Synced);
         }
     }
 

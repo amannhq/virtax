@@ -125,7 +125,7 @@ async fn open(directory: &std::path::Path) -> (Log, Machine) {
 
 /// One generated log at `rules`, through every way a node holds the state.
 async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<String> {
-    let changes = generator::generated(seed, STEPS);
+    let changes = generator::generated(seed, STEPS, rules);
     let afresh = oracle(shape, seed, rules, &changes);
     let mut differ = Vec::new();
 
@@ -252,4 +252,79 @@ fn a_node_holds_exactly_the_state_built_afresh_after_every_change_of_long_genera
             .collect()
     });
     assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// The pool's places' indexes against a scan after every change of the
+/// generated logs.
+mod places_indexed {
+    use std::collections::BTreeMap;
+
+    use super::{apply, generator};
+    use crate::proto::segment::Use;
+    use crate::state::places::{ByHolder, ByLayer, LayerKey};
+
+    type Scanned = (
+        Vec<(LayerKey, Vec<u64>)>,
+        Vec<((String, Option<LayerKey>), Vec<u64>)>,
+    );
+
+    fn scanned(state: &crate::state::State) -> Scanned {
+        let mut by_layer = BTreeMap::<LayerKey, Vec<u64>>::new();
+        let mut by_holder = BTreeMap::<(String, Option<LayerKey>), Vec<u64>>::new();
+        for (position, place) in state.segments().positioned() {
+            match &place.r#use {
+                Some(Use::Held(held)) => {
+                    let layer = held.layer.as_ref().map(LayerKey::of);
+                    if let Some(layer) = layer.clone() {
+                        by_layer.entry(layer).or_default().push(position);
+                    }
+                    by_holder
+                        .entry((held.by.clone(), layer))
+                        .or_default()
+                        .push(position);
+                }
+                Some(Use::Sealed(sealed)) => {
+                    if let Some(layer) = sealed.layer.as_ref() {
+                        by_layer
+                            .entry(LayerKey::of(layer))
+                            .or_default()
+                            .push(position);
+                    }
+                }
+                Some(Use::Free(_)) | None => {}
+            }
+        }
+        (
+            by_layer.into_iter().collect(),
+            by_holder.into_iter().collect(),
+        )
+    }
+
+    #[test]
+    fn the_places_indexes_agree_with_a_scan_after_every_change_of_generated_logs() {
+        for seed in 1..=8 {
+            for rules in 1..=4 {
+                let mut state = crate::state::State::decode(&generator::start(rules, seed))
+                    .expect("a start the harness wrote");
+                for (at, change) in generator::generated(seed, 600, rules)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let _ = apply::apply_to(&mut state, change);
+                    let (by_layer, by_holder) = scanned(&state);
+                    let held = state.segments().held();
+                    assert_eq!(
+                        held.entries::<ByLayer>(),
+                        by_layer,
+                        "seed {seed}, rules {rules}, change {at}"
+                    );
+                    assert_eq!(
+                        held.entries::<ByHolder>(),
+                        by_holder,
+                        "seed {seed}, rules {rules}, change {at}"
+                    );
+                }
+            }
+        }
+    }
 }

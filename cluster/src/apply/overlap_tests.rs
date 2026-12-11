@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::{PoolSize, PoolSizes};
 use prost::Message;
 
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
@@ -36,7 +37,7 @@ fn cluster() -> State {
             }),
         ));
     }
-    state.pool_sizes.insert(String::from("p0"), 256 * GIB);
+    let _ = state.put::<PoolSizes>(PoolSize::new(String::from("p0"), 256 * GIB));
     state
 }
 
@@ -57,7 +58,11 @@ fn tells(state: &mut State, node: &str, from: u64, to: u64) {
 }
 
 fn held(state: &State, node: &str) -> Vec<(u64, u64)> {
-    state.pools[node]
+    state
+        .table::<Pools>()
+        .get(&String::from(node))
+        .expect("its pool")
+        .pool()
         .stretches
         .iter()
         .map(|stretch| (stretch.from / GIB, stretch.to / GIB))
@@ -66,9 +71,9 @@ fn held(state: &State, node: &str) -> Vec<(u64, u64)> {
 
 fn no_place_has_two_holders(state: &State) {
     let all: Vec<&proto::PoolStretch> = state
-        .pools
-        .values()
-        .flat_map(|pool| &pool.stretches)
+        .table::<Pools>()
+        .in_order()
+        .flat_map(|row| &row.pool().stretches)
         .collect();
     for (at, a) in all.iter().enumerate() {
         for b in &all[at + 1..] {

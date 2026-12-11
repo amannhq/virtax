@@ -1,4 +1,5 @@
 import * as grpc from "@grpc/grpc-js";
+import { createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
 import { isIP } from "node:net";
 import protobuf from "protobufjs";
 import { protos } from "../internal/wire.js";
@@ -16,7 +17,208 @@ function now(): { seconds: number; nanos: number } {
   return { seconds: Math.floor(Date.now() / 1000), nanos: 0 };
 }
 
+const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63, rules: 32, names: 16 } as const;
+
+const overLimit = (what: string) => new Failed("invalid", "a name, a label or a tag is longer than it may be, or there are too many of something", { what }, "virtax.machine.OverLimit");
+
+/** A net's name as control keeps it, or none when DNS does not allow it: no trailing dot, lower case, labels of letters, digits and hyphens of at most 63, 253 in all. */
+function internalName(name: string): string | undefined {
+  const kept = (name.endsWith(".") ? name.slice(0, -1) : name).replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  const fits = kept.length > 0 && kept.length <= 253 && kept.split(".").every((label) => label.length > 0 && label.length <= 63 && /^[A-Za-z0-9-]+$/.test(label));
+  return fits ? kept : undefined;
+}
+
+/** What control's door refuses of a net's names, as limits.rs's names: more than it may have, then the first that is no name. Answers the names as control keeps them. */
+function namesWithin(names: readonly string[] | undefined): string[] {
+  if ((names ?? []).length > limits.names) throw overLimit("WHAT_NAMES");
+  return (names ?? []).map((name) => {
+    const kept = internalName(name);
+    if (kept === undefined) throw new Failed("invalid", "a name of a net is not one DNS allows: letters, digits, hyphens and dots, labels of at most 63 and 253 in all", { name }, "virtax.machine.NotAName");
+    return kept;
+  });
+}
+
+/** Whether a rule's to is an address block as control's limits.rs reads one: an address, and a prefix no longer than it. */
+function ruleBlock(to: string): boolean {
+  const at = to.indexOf("/");
+  const [address, prefix] = at < 0 ? [to, undefined] : [to.slice(0, at), to.slice(at + 1)];
+  const family = address.includes("%") ? 0 : isIP(address);
+  if (family === 0) return false;
+  if (prefix === undefined) return true;
+  if (!/^\+?[0-9]+$/.test(prefix) || Number(prefix) > 255) return false;
+  return Number(prefix) <= (family === 4 ? 32 : 128);
+}
+
+const aPort = (port: unknown): boolean => typeof port === "number" && port >= 1 && port <= 65535;
+
+/** The part of a rule that cannot be read first, in the order a rule has its parts, as control's limits.rs: action, to, protocol, ports. */
+function unread(rule: W): string | undefined {
+  if (typeof rule["action"] === "number") return "WHAT_ACTION";
+  if (!ruleBlock(rule["to"] ?? "")) return "WHAT_TO";
+  if (typeof rule["protocol"] === "number") return "WHAT_PROTOCOL";
+  const ports: W[] = rule["ports"] ?? [];
+  const read = ports.every((one) => {
+    if (one["port_or_range"] === "port") return aPort(one["port"]);
+    if (one["port_or_range"] === "ports") return aPort(one["ports"]?.["from"]) && aPort(one["ports"]?.["to"]) && one["ports"]["from"] <= one["ports"]["to"];
+    return false;
+  });
+  return read ? undefined : "WHAT_PORTS";
+}
+
+/** What control's door refuses of an egress, as limits.rs's rules: the first rule that cannot be read, every rule read before any is counted, then more rules than a net may have, counted by their ports. */
+function rulesWithin(egress: W | null | undefined): void {
+  const rules: W[] | undefined = egress?.["egress"] === "rules" || egress?.["rules"] ? egress?.["rules"]?.["rules"] : undefined;
+  if (!rules) return;
+  rules.forEach((rule, at) => {
+    const what = unread(rule);
+    if (what !== undefined) throw new Failed("invalid", "a part of a rule cannot be read", { rule: at, what }, "virtax.machine.RuleNotRead");
+  });
+  if (rules.reduce((counted, rule) => counted + Math.max(1, (rule["ports"] ?? []).length), 0) > limits.rules) throw overLimit("WHAT_RULES");
+}
+
+/** What given.rs refuses of a net's names before the limits are judged: a name left empty, as NotGiven with its place. */
+function namesGiven(names: readonly string[] | undefined, at: string): void {
+  const empty = (names ?? []).findIndex((name) => name === "" || name === undefined || name === null);
+  if (empty >= 0) throw new Failed("invalid", `the request leaves out ${at}[${empty}]`, { field: `${at}[${empty}]` }, "virtax.NotGiven");
+}
+
+/** What control's door refuses of the nets a machine is given: first an empty name anywhere, as given.rs does, then net by net in order, as limits.rs's devices: the net's rules, then its names. */
+function devicesWithin(devices: readonly W[] | undefined, at: (index: number) => string): void {
+  (devices ?? []).forEach((device, index) => {
+    if (device["net"]) namesGiven(device["net"]["names"], `${at(index)}.net.names`);
+  });
+  for (const device of devices ?? []) {
+    const net = device["net"];
+    if (!net) continue;
+    rulesWithin(net["egress"]);
+    namesWithin(net["names"]);
+  }
+}
+
+/** What control's apply refuses of a name, labels and tags, in its order: the name, how many labels, a key, a value, how many tags, a tag. */
+function limited(described: W | null | undefined): void {
+  if (!described) return;
+  const over = overLimit;
+  const long = (text: string, most: number) => [...text].length > most;
+  if (typeof described["name"] === "string" && long(described["name"], limits.name)) throw over("WHAT_NAME");
+  const labels: Record<string, string> | undefined = described["labels"]?.["labels"];
+  if (labels) {
+    if (Object.keys(labels).length > limits.labels) throw over("WHAT_LABELS");
+    if (Object.keys(labels).some((key) => long(key, limits.key))) throw over("WHAT_KEY");
+    if (Object.values(labels).some((value) => long(value, limits.value))) throw over("WHAT_VALUE");
+  }
+  const tags: string[] | undefined = described["tags"]?.["tags"];
+  if (tags) {
+    if (new Set(tags).size > limits.tags) throw over("WHAT_TAGS");
+    if (tags.some((tag) => long(tag, limits.tag))) throw over("WHAT_TAG");
+  }
+}
+
+function pems(bytes: Uint8Array): { label: string; der: Buffer }[] | undefined {
+  const lines = new TextDecoder().decode(bytes).split(/\r?\n/);
+  const found: { label: string; der: Buffer }[] = [];
+  for (let at = 0; at < lines.length; at += 1) {
+    if (!lines[at]!.startsWith("-----BEGIN ")) continue;
+    const label = lines[at]!.slice("-----BEGIN ".length).replace(/-+\s*$/, "");
+    const end = lines.findIndex((line, after) => after > at && line.startsWith(`-----END ${label}-----`));
+    if (end < 0) return undefined;
+    const body = lines.slice(at + 1, end).join("").trim();
+    if (body.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(body)) return undefined;
+    found.push({ label, der: Buffer.from(body, "base64") });
+    at = end;
+  }
+  return found;
+}
+
+type Tlv = { tag: number; body: number; end: number };
+
+function tlv(der: Buffer, at: number): Tlv | undefined {
+  if (at + 2 > der.length) return undefined;
+  let length = der[at + 1]!;
+  let body = at + 2;
+  if (length & 0x80) {
+    const count = length & 0x7f;
+    if (count < 1 || count > 4 || body + count > der.length) return undefined;
+    length = 0;
+    for (let byte = 0; byte < count; byte += 1) length = length * 256 + der[body + byte]!;
+    body += count;
+  }
+  return body + length > der.length ? undefined : { tag: der[at]!, body, end: body + length };
+}
+
+function inside(der: Buffer, of: Tlv): Tlv[] {
+  const parts: Tlv[] = [];
+  for (let at = of.body; at < of.end; ) {
+    const part = tlv(der, at);
+    if (part === undefined) return [];
+    parts.push(part);
+    at = part.end;
+  }
+  return parts;
+}
+
+/** An EC private key (SEC1) that names its curve, when it says one, and holds its public key. */
+function ecHeld(der: Buffer, of: Tlv | undefined): boolean {
+  if (of?.tag !== 0x30) return false;
+  const parts = inside(der, of);
+  const curve = parts.find((part) => part.tag === 0xa0);
+  if (curve !== undefined && inside(der, curve)[0]?.tag !== 0x06) return false;
+  return parts.some((part) => part.tag === 0xa1);
+}
+
+/** Whether an EC key names its curve and holds its public key, in PKCS#8 or SEC1. */
+function ecNamedAndHeld(der: Buffer, pkcs8: boolean): boolean {
+  if (!pkcs8) return ecHeld(der, tlv(der, 0));
+  const top = tlv(der, 0);
+  if (top?.tag !== 0x30) return false;
+  const [, algorithm, key] = inside(der, top);
+  if (algorithm?.tag !== 0x30 || key?.tag !== 0x04) return false;
+  if (inside(der, algorithm)[1]?.tag !== 0x06) return false;
+  return ecHeld(der, tlv(der, key.body));
+}
+
+const keyTypes: Record<string, "pkcs8" | "pkcs1" | "sec1"> = { "PRIVATE KEY": "pkcs8", "RSA PRIVATE KEY": "pkcs1", "EC PRIVATE KEY": "sec1" };
+
+/** The key of a given pair, as the spec's "a certificate made elsewhere is taken only as every ingress node can serve it" (ingress/certificates.ts) says: the first key block, of a kind it names. */
+function servedKey(key: Uint8Array): KeyObject | undefined {
+  const block = pems(key)?.find((one) => keyTypes[one.label] !== undefined);
+  if (block === undefined) return undefined;
+  const type = keyTypes[block.label]!;
+  let loaded: KeyObject;
+  try {
+    loaded = createPrivateKey({ key: block.der, format: "der", type });
+  } catch {
+    return undefined;
+  }
+  const details = loaded.asymmetricKeyDetails ?? {};
+  const served =
+    (loaded.asymmetricKeyType === "rsa" && type !== "sec1" && (details.modulusLength ?? 0) >= 2048 && (details.modulusLength ?? 0) <= 4096) ||
+    (loaded.asymmetricKeyType === "ec" && type !== "pkcs1" && ["prime256v1", "secp384r1"].includes(details.namedCurve ?? "") && ecNamedAndHeld(block.der, type === "pkcs8")) ||
+    (loaded.asymmetricKeyType === "ed25519" && type === "pkcs8");
+  return served ? loaded : undefined;
+}
+
+/** A given pair as the spec says the ingress serves it: the certificate is the first block labelled CERTIFICATE, any other block passed over; its key is the certificate's own. */
+function readCertificate(certificate: Uint8Array, key: Uint8Array): { hostnames: string[]; expires: number } | undefined {
+  const own = servedKey(key);
+  if (own === undefined) return undefined;
+  const der = pems(certificate)?.find((one) => one.label === "CERTIFICATE")?.der;
+  if (der === undefined) return undefined;
+  let parsed: X509Certificate;
+  try {
+    parsed = new X509Certificate(der);
+  } catch {
+    return undefined;
+  }
+  const spki = (one: KeyObject) => one.export({ type: "spki", format: "der" });
+  if (!spki(createPublicKey(own)).equals(spki(parsed.publicKey))) return undefined;
+  const named = (parsed.subjectAltName ?? "").split(", ").filter((name) => name.startsWith("DNS:")).map((name) => name.slice(4).toLowerCase());
+  const hostnames = named.length > 0 ? named : parsed.subject.split("\n").filter((line) => line.startsWith("CN=")).map((line) => line.slice(3).toLowerCase());
+  return hostnames.length === 0 ? undefined : { hostnames, expires: Math.floor(Date.parse(parsed.validTo) / 1000) };
+}
+
 function describedOf(request: W): W {
+  limited(request["described"]);
   const given: W = request["described"] ?? {};
   return { name: given["name"] ?? "", labels: given["labels"]?.["labels"] ?? {}, tags: given["tags"]?.["tags"] ?? [] };
 }
@@ -29,6 +231,7 @@ function inherit(given: W, from: W): W {
 }
 
 function redescribe(thing: W, request: W): W {
+  limited(request["described"]);
   const given: W = request["described"] ?? {};
   if (given["name"] !== undefined && given["name"] !== null) thing["name"] = given["name"];
   if (given["labels"]) thing["labels"] = { ...given["labels"]["labels"] };
@@ -109,10 +312,88 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Host.Point": ["host", "to.machine", "to.port"],
   "Port.Allocate": ["range", "address", "port.port_or_range", "port.port", "port.ports.from", "port.ports.to", "to.machine", "to.net", "to.port"],
   "Port.Point": ["port", "to.machine", "to.net", "to.port"],
+  "Machine.Names": ["machine", "net", "names[]"],
   "Gateway.Create": ["range", "address", "port.port_or_range", "port.port", "port.ports.from", "port.ports.to", "to", "keys[].key", "keys[].users[]"],
   "Gateway.List": ["range", "machine"],
   "Gateway.Authorize": ["gateway", "key", "users[]"],
   "Zone.Set": ["zone", "name", "values", "ttl"],
+  "Gateway.Point": ["gateway", "to"],
+  "Gateway.Revoke": ["gateway", "key"],
+  "Machine.Get": ["machine"],
+  "Machine.Update": ["machine"],
+  "Machine.Remove": ["machine"],
+  "Machine.Start": ["machine"],
+  "Machine.Stop": ["machine"],
+  "Machine.Pause": ["machine"],
+  "Machine.Resume": ["machine"],
+  "Machine.Hibernate": ["machine"],
+  "Machine.Wake": ["machine"],
+  "Machine.Capture": ["machine"],
+  "Machine.Moving": ["machine"],
+  "Inside.Logs": ["machine"],
+  "Host.Get": ["host"],
+  "Host.Update": ["host"],
+  "Host.Allow": ["host"],
+  "Host.ProxyProtocol": ["host"],
+  "Host.Ready": ["host"],
+  "Host.Remove": ["host"],
+  "Gateway.Get": ["gateway"],
+  "Gateway.Update": ["gateway"],
+  "Gateway.Allow": ["gateway"],
+  "Gateway.Remove": ["gateway"],
+  "Port.Get": ["port"],
+  "Port.Update": ["port"],
+  "Port.Allow": ["port"],
+  "Port.Release": ["port"],
+  "Range.Get": ["range"],
+  "Zone.Create": ["domain"],
+  "Zone.Get": ["zone"],
+  "Zone.Update": ["zone"],
+  "Zone.Remove": ["zone"],
+  "Certificate.Get": ["certificate"],
+  "Certificate.Update": ["certificate"],
+  "Certificate.Ready": ["certificate"],
+  "Certificate.Renew": ["certificate"],
+  "Certificate.Remove": ["certificate"],
+  "Issuer.Get": ["issuer"],
+  "Network.Get": ["network"],
+  "Network.Update": ["network"],
+  "Network.Remove": ["network"],
+  "Point.Get": ["point"],
+  "Point.Update": ["point"],
+  "Point.Ready": ["point"],
+  "Point.Remove": ["point"],
+  "Disk.Copy": ["disk"],
+  "Disk.Get": ["disk"],
+  "Disk.Update": ["disk"],
+  "Disk.Ready": ["disk"],
+  "Disk.Remove": ["disk"],
+  "Disk.FromUrl": ["url"],
+  "Secret.GetStore": ["store"],
+  "Secret.UpdateStore": ["store"],
+  "Secret.RemoveStore": ["store"],
+  "Secret.List": ["store"],
+  "Access.Finish": ["attempt", "answer"],
+  "Access.Pairing": ["code"],
+  "Access.Approve": ["code"],
+  "Access.Paired": ["pairing"],
+  "Access.GetKey": ["key"],
+  "Access.UpdateKey": ["key"],
+  "Access.RevokeKey": ["key"],
+  "Cluster.Drain": ["node"],
+  "Cluster.Exclude": ["node"],
+  "Cluster.Include": ["node"],
+  "Cluster.Leave": ["node"],
+  "Cluster.Node": ["node"],
+  "Cluster.Undrain": ["node"],
+  "HostService.Get": ["service"],
+  "GuestService.Get": ["service"],
+  "Fs.Read": ["machine", "path", "user"],
+  "Fs.Stat": ["machine", "path", "user"],
+  "Fs.List": ["machine", "path", "user"],
+  "Fs.Mkdir": ["machine", "path", "user"],
+  "Fs.Remove": ["machine", "path", "user"],
+  "Fs.Realpath": ["machine", "path", "user"],
 };
 
 function requestType(method: string): protobuf.Type {
@@ -187,10 +468,15 @@ function strings(blob: Buffer): Buffer[] | undefined {
   return parts;
 }
 
+/** Trims as Rust's str::trim does: Unicode White_Space only, so a byte-order mark stays. */
+function trimmed(text: string): string {
+  return text.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g, "");
+}
+
 /** Whether a public key is in OpenSSH's form as control reads it: one line, the algorithm and the key apart by one space, the key strict, padded base64, whose blob names the same algorithm and, for ecdsa, the same curve; an ed25519 key holds 32 bytes. It does not judge whether the numbers of an rsa, dss or ecdsa key make a key. */
 export function aKey(text: string): boolean {
-  const line = text.trim();
-  if (/[\r\n\t]/.test(line)) return false;
+  const line = trimmed(text);
+  if (/[\r\n]/.test(line)) return false;
   const [algorithm, body] = line.split(" ");
   if (algorithm === undefined || body === undefined || !keyAlgorithms.includes(algorithm)) return false;
   if (body.length === 0 || body.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(body) || Buffer.from(body, "base64").toString("base64") !== body) return false;
@@ -218,6 +504,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     zones: new Map<string, W>(),
     certificates: new Map<string, W>(),
     keys: new Map<string, W>(),
+    attempts: new Set<string>(),
     credentials: new Map<string, W>(),
     files: new Map<string, Map<string, W>>(),
     events: [] as W[],
@@ -258,7 +545,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
   const get = (kind: string, map: Map<string, W>, id: string): W => {
     const found = map.get(id);
-    if (!found) throw missing(kind, id);
+    if (!found) throw kind === "port" ? missing(kind, id, "no such public port") : missing(kind, id);
     return found;
   };
 
@@ -285,6 +572,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     const found = state.credentials.get(id);
     if (!found) throw new Failed("missing", "no such registry credential", { credential: id });
     return found;
+  };
+  const secretValue = (ref: W): Uint8Array => {
+    const value = state.stores.get(ref["store"])?.["secrets"].includes(ref["name"]) ? state.values.get(`${ref["store"]}/${ref["name"]}`) : undefined;
+    if (value === undefined) throw new Failed("missing", "no such secret", { secret: ref });
+    return value;
   };
   const secretOf = (ref: W) => {
     const s = store(ref["store"]);
@@ -348,7 +640,18 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       for (const other of state.machines.values()) {
         if (other["shape"]["devices"].some((d: W) => d["net"]?.["address"] === address)) throw new Failed("conflict", "another net in the cluster has the address", { address });
       }
-      m["shape"]["devices"].push({ net: { name: net["name"], network: net["network"], address, egress: net["egress"] ?? { everything: true }, names: [...(net["names"] ?? [])] } });
+      m["shape"]["devices"].push({ net: { name: net["name"], network: net["network"], address, egress: net["egress"] ?? { everything: true }, names: (net["names"] ?? []).map((name: string) => internalName(name) ?? name) } });
+    }
+  };
+
+  const givenAddressesFit = (devices: W[]) => {
+    for (const device of devices) {
+      const given: string | undefined = device?.["net"]?.["address"];
+      if (!given) continue;
+      const range: string = state.networks.get(device["net"]["network"])?.["range"] ?? ADDRESSES;
+      const [first, last] = block(range);
+      const at = isIP(given) === 4 ? given.split(".").reduce((all, part) => all * 256 + Number(part), 0) : -1;
+      if (at < first + 2 || at >= last) throw new Failed("invalid", "the address is not one of the network's range", { address: given, range }, "virtax.machine.NotOfTheNetwork");
     }
   };
 
@@ -430,7 +733,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   };
   const blocksOf = (request: W): string[] => {
     const blocks: string[] = request["from"]?.["blocks"] ?? [];
-    if (!blocks.every(aBlock)) throw new Failed("invalid", "the change does not carry what applying it needs", { what: "address blocks such as 203.0.113.0/28" }, "virtax.cluster.Malformed");
+    const wrong = blocks.find((block) => !aBlock(block));
+    if (wrong !== undefined) throw new Failed("invalid", "this is not a block of addresses", { block: wrong }, "virtax.cluster.NotABlock");
     return blocks;
   };
   const notAKey = () => new Failed("invalid", "this is not a public key in OpenSSH's form", {}, "virtax.cluster.NotAKey");
@@ -537,6 +841,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       }
     });
   };
+
+  /** Commands kept under a name, by machine and name, as init keeps them: the call that has each now, and how to run it again for a caller that joins. */
+  const kept = new Map<string, { call: any; command: string[]; terminal: boolean }>();
 
   const bytesOf = (said: string | Uint8Array) => (typeof said === "string" ? encoder.encode(said) : said);
 
@@ -679,6 +986,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       }),
 
     "Network.Create": ({ request }) => {
+      limited(request["described"]);
       const range: string | undefined = request["range"] ?? undefined;
       if (range !== undefined) {
         const taken = [...state.networks.values()].find((other) => other["range"] !== undefined && overlap(other["range"], range));
@@ -751,6 +1059,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Machine.Create": ({ request }) => {
+      if (!request["start"]?.["from"]) throw new Failed("invalid", "the request leaves out start", { field: "start" }, "virtax.NotGiven");
+      devicesWithin(request["devices"], (index) => `devices[${index}]`);
+      limited(request["described"]);
+      givenAddressesFit(request["devices"] ?? []);
       const start: W = request["start"];
       const m: W = {
         id: newId("mch"),
@@ -886,6 +1198,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Plug": ({ request }) => {
+      devicesWithin([request["device"]], () => "device");
+      givenAddressesFit([request["device"]]);
       const m = machine(request["machine"]);
       plugDevice(m, request["device"]);
       return m;
@@ -899,6 +1213,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Egress": ({ request }) => {
+      rulesWithin(request["egress"]);
       const m = machine(request["machine"]);
       const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
       if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });
@@ -906,18 +1221,35 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Names": ({ request }) => {
+      namesGiven(request["names"], "names");
+      const names = namesWithin(request["names"]);
       const m = machine(request["machine"]);
       const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
       if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });
-      net["net"]["names"] = [...(request["names"] ?? [])];
+      net["net"]["names"] = names;
       return m;
     },
+    "Machine.Moving": (call) => {
+      const m = machine(call.request["machine"]);
+      if (!m["moving"]) throw new Failed("conflict", "the machine is not moving", { machine: m["id"] }, "virtax.machine.NotMoving");
+      const going = { machine: m["id"], from: m["on"], to: m["moving"] };
+      const memory = Number(m["shape"]["memory"]);
+      call.write({ ...going, step: "STEP_PREPARING" });
+      call.write({ ...going, step: "STEP_COPYING_MEMORY", round: 0, remaining: memory });
+      call.write({ ...going, step: "STEP_COPYING_MEMORY", round: 1, remaining: memory / 64 });
+      call.write({ ...going, step: "STEP_SWITCHING_OVER", round: 2, remaining: 0 });
+      call.write({ ...going, step: "STEP_DONE", held_still: 40 });
+    },
     "Machine.Console": (call) =>
-      new Promise<void>((resolve) => {
+      new Promise<void>((resolve, reject) => {
         call.sendMetadata(new grpc.Metadata());
         call.on("data", (request: W) => {
           if (request["machine"]) {
-            machine(request["machine"]);
+            try {
+              machine(request["machine"]);
+            } catch (error) {
+              return reject(error);
+            }
             call.write({ bytes: encoder.encode("login: ") });
           } else if (request["typed"]) call.write({ bytes: request["typed"]["bytes"] });
         });
@@ -997,6 +1329,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "RegistryCredential.Create": ({ request }) => {
+      limited(request["described"]);
       if (request["secret"]) secretOf(request["secret"]);
       const made: W = { id: newId("rgc"), registry: registryNamed(request["registry"]), username: request["username"], ...describedOf(request), made: now() };
       if (request["secret"]) made["secret"] = { ...request["secret"] };
@@ -1032,8 +1365,44 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
             return reject(error);
           }
           const exec: W = request["start"]["exec"];
+          const named = exec["keep"] && exec["as"] ? `${request["start"]["machine"]}/${exec["as"]}` : undefined;
+          if (named !== undefined) {
+            if (kept.has(named)) {
+              return reject(new Failed("conflict", "a command of that name runs in the machine already", { exec: exec["as"] }, "virtax.init.ExecNameTaken"));
+            }
+            kept.set(named, { call, command: exec["command"], terminal: Boolean(exec["terminal"]) });
+            call.on("finish", () => {
+              if (kept.get(named)?.call === call) kept.delete(named);
+            });
+          }
           if (scripted) run(call, request["start"]["machine"], exec);
           else shell(call, exec["command"], Boolean(exec["terminal"]));
+          call.on("finish", () => resolve());
+          call.on("cancelled", () => resolve());
+        });
+      }),
+    "Inside.Join": (call) =>
+      new Promise<void>((resolve, reject) => {
+        call.sendMetadata(new grpc.Metadata());
+        call.once("data", (request: W) => {
+          const start: W = request["start"];
+          try {
+            const m = machine(start["machine"]);
+            oci(m);
+            running(m, "PHASE_RUNNING");
+          } catch (error) {
+            return reject(error);
+          }
+          const named = `${start["machine"]}/${start["exec"]}`;
+          const had = kept.get(named);
+          if (!had) return reject(new Failed("missing", "no command of that name is kept in the machine", { exec: start["exec"] }, "virtax.init.NoSuchExec"));
+          had.call.write({ taken: {} });
+          had.call.end();
+          kept.set(named, { ...had, call });
+          call.on("finish", () => {
+            if (kept.get(named)?.call === call) kept.delete(named);
+          });
+          shell(call, had.command, true);
           call.on("finish", () => resolve());
           call.on("cancelled", () => resolve());
         });
@@ -1160,14 +1529,14 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Range.List": () => ({ ranges }),
 
     "Port.Allocate": ({ request }) => {
-      allGiven("Port.Allocate", request);
       askedAPort(request);
       pointedAPort(request["to"]);
       fromWithin(request);
+      const from = blocksOf(request);
       const protocol = request["protocol"];
       const range = rangeOf(request);
+      limited(request["described"]);
       const to = target(request["to"]);
-      const from = blocksOf(request);
       const { address, port } = allocate(range, request, protocol);
       const made = { id: newId("prt"), range: request["range"], address, port, protocol, to, from, ...describedOf(request), made: now() };
       state.ports.set(made.id, made);
@@ -1179,15 +1548,16 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     }),
     "Port.Update": ({ request }) => redescribe(get("port", state.ports, request["port"]), request),
     "Port.Point": ({ request }) => {
-      allGiven("Port.Point", request);
       pointedAPort(request["to"]);
       const p = get("port", state.ports, request["port"]);
       p["to"] = target(request["to"]);
       return p;
     },
     "Port.Allow": ({ request }) => {
+      fromWithin(request);
+      const from = blocksOf(request);
       const p = get("port", state.ports, request["port"]);
-      p["from"] = request["from"]?.["blocks"] ?? [];
+      p["from"] = from;
       return p;
     },
     "Port.Release": ({ request }) => {
@@ -1197,12 +1567,14 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Gateway.Create": ({ request }) => {
-      allGiven("Gateway.Create", request);
       askedAPort(request);
+      fromWithin(request);
+      blocksOf(request);
       const range = rangeOf(request);
       if ((request["keys"] ?? []).some((key: W) => !aKey(key["key"]))) throw notAKey();
+      limited(request["described"]);
       if (request["to"]) oci(machine(request["to"]));
-      blocksOf(request);
+      for (const key of request["keys"] ?? []) limited(key["name"] === undefined || key["name"] === null ? undefined : { name: key["name"] });
       const { address, port } = allocate(range, request, "PROTOCOL_TCP");
       const made = {
         id: newId("gtw"),
@@ -1222,7 +1594,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Gateway.Get": ({ request }) => get("gateway", state.gateways, request["gateway"]),
     "Gateway.List": ({ request }) => {
-      allGiven("Gateway.List", request);
       return {
         gateways: listOf(state.gateways, request, (g) => (request["range"] === undefined || g["range"] === request["range"]) && (request["machine"] === undefined || g["to"] === request["machine"])),
       };
@@ -1234,7 +1605,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return g;
     },
     "Gateway.Authorize": ({ request }) => {
-      allGiven("Gateway.Authorize", request);
       if (!aKey(request["key"])) throw notAKey();
       const g = get("gateway", state.gateways, request["gateway"]);
       const key = { id: newId("shk"), key: request["key"], fingerprint: "SHA256:key", users: request["users"], ...describedOf(request), made: now() };
@@ -1248,8 +1618,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Gateway.Update": ({ request }) => redescribe(get("gateway", state.gateways, request["gateway"]), request),
     "Gateway.Allow": ({ request }) => {
+      fromWithin(request);
+      const from = blocksOf(request);
       const g = get("gateway", state.gateways, request["gateway"]);
-      g["from"] = request["from"]?.["blocks"] ?? [];
+      g["from"] = from;
       return g;
     },
     "Gateway.Remove": ({ request }) => {
@@ -1259,20 +1631,20 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Host.Create": ({ request }) => {
-      allGiven("Host.Create", request);
       pointedAPort(request["to"]);
       fromWithin(request);
+      const from = blocksOf(request);
       const mode = request["mode"] ?? "MODE_HTTP";
       const choice: W | null = request["certificate"];
       if (mode === "MODE_PASS" && choice) throw new Failed("invalid", "a host that passes TLS through has no certificate", {});
       const issuer: string | undefined = mode === "MODE_PASS" || choice?.["choice"] === "certificate" ? undefined : (choice?.["issuer"] ?? "letsencrypt-http");
       if (issuer !== undefined && !issuers.includes(issuer)) throw new Failed("missing", "the configuration has no such issuer", { issuer });
+      limited(request["described"]);
       if ([...state.hosts.values()].some((h) => h["hostname"] === request["hostname"])) throw new Failed("conflict", "another host has this name in DNS", { hostname: request["hostname"] });
       if (request["to"]) {
         machine(request["to"]["machine"]);
         portNumber(request["to"]["port"]);
       }
-      const from = blocksOf(request);
       let certificate: string | undefined;
       if (issuer === undefined && choice?.["choice"] === "certificate") {
         const found = get("certificate", state.certificates, choice["certificate"]);
@@ -1307,7 +1679,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     }),
     "Host.Ready": ({ request }) => get("host", state.hosts, request["host"]),
     "Host.Point": ({ request }) => {
-      allGiven("Host.Point", request);
       pointedAPort(request["to"]);
       const h = get("host", state.hosts, request["host"]);
       if (request["to"]) {
@@ -1318,8 +1689,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return h;
     },
     "Host.Allow": ({ request }) => {
+      fromWithin(request);
+      const from = blocksOf(request);
       const h = get("host", state.hosts, request["host"]);
-      h["from"] = request["from"]?.["blocks"] ?? [];
+      h["from"] = from;
       return h;
     },
     "Host.ProxyProtocol": ({ request }) => {
@@ -1342,6 +1715,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Zone.Create": ({ request }) => {
+      limited(request["described"]);
       const domain: string = request["domain"];
       const other = [...state.zones.values()].find((z) => domain === z["domain"] || domain.endsWith(`.${z["domain"]}`) || z["domain"].endsWith(`.${domain}`));
       if (other) throw new Failed("conflict", "another zone already covers this name, or a name under it", { zone: other["id"] });
@@ -1352,7 +1726,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Zone.Get": ({ request }) => get("zone", state.zones, request["zone"]),
     "Zone.List": ({ request }) => ({ zones: listOf(state.zones, request) }),
     "Zone.Set": ({ request }) => {
-      allGiven("Zone.Set", request);
       const z = get("zone", state.zones, request["zone"]);
       z["records"] = z["records"].filter((r: W) => !(r["name"] === request["name"] && r["kind"] === request["kind"]));
       z["records"].push({ name: request["name"], kind: request["kind"], values: request["values"], ttl: request["ttl"], by: "BY_CALLER" });
@@ -1387,13 +1760,15 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Certificate.Given": ({ request }) => {
-      store(request["certificate"]["store"]);
-      const made = { id: newId("crt"), hostnames: ["example.com", "www.example.com"], secrets: { certificate: request["certificate"], key: request["key"] }, state: "STATE_ISSUED", ...describedOf(request), made: now() };
+      const read = readCertificate(secretValue(request["certificate"]), secretValue(request["key"]));
+      if (read === undefined) throw new Failed("invalid", "the secrets do not hold a certificate and the key that goes with it", { certificate: request["certificate"], key: request["key"] });
+      const made = { id: newId("crt"), hostnames: read.hostnames, secrets: { certificate: request["certificate"], key: request["key"] }, state: "STATE_ISSUED", expires: { seconds: read.expires, nanos: 0 }, ...describedOf(request), made: now() };
       state.certificates.set(made.id, made);
       return made;
     },
     "Certificate.Issue": ({ request }) => certificateFor(request["hostnames"], request["issuer"], request),
     "Certificate.Get": ({ request }) => get("certificate", state.certificates, request["certificate"]),
+    "Certificate.Update": ({ request }) => redescribe(get("certificate", state.certificates, request["certificate"]), request),
     "Certificate.List": ({ request }) => ({
       certificates: listOf(state.certificates, request, (c) => (request["issuer"] === undefined || c["issuer"]?.["issuer"] === request["issuer"]) && (request["covering"] === undefined || covers(c, request["covering"]))),
     }),
@@ -1405,6 +1780,28 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return { removed: request["certificate"] };
     },
 
+    "Access.Provider": () => ({ issuer: "https://accounts.virtax.example" }),
+    "Access.Begin": () => {
+      const attempt = newId("att");
+      state.attempts.add(attempt);
+      return { attempt, at: `https://accounts.virtax.example/auth?state=${attempt}` };
+    },
+    "Access.Finish": ({ request }) => {
+      if (!state.attempts.delete(request["attempt"])) throw new Failed("missing", "no such sign-in is under way; it may have taken too long", {}, "virtax.control.access.NoSuchAttempt");
+      if (!String(request["answer"]).includes("code=")) throw new Failed("invalid", "the provider's answer does not vouch for anyone", {}, "virtax.control.access.Refused");
+      return { token: "session-token", person: { id: "person-1", email: "ada@example.com", name: "Ada" }, until: { seconds: Math.floor(Date.now() / 1000) + 30 * 86400, nanos: 0 } };
+    },
+    "Access.Pairing": (call) => {
+      const proof = call.metadata.get("authorization")[0]?.toString();
+      if (proof !== undefined && proof !== "Bearer session-token") throw new Failed("forbidden", "only a person who is signed in can do this, not an API key", {});
+      if (call.request["code"] !== "ABCD-EFGH") throw new Failed("missing", "no program is waiting with this code; it may have taken too long", {}, "virtax.control.access.NoSuchPairing");
+      return { what: "vx on build-7", since: now() };
+    },
+    "Access.GetKey": ({ request }) => {
+      const key = state.keys.get(request["key"]);
+      if (!key) throw new Failed("missing", "no such API key", { key: request["key"] }, "virtax.control.access.NoSuchKey");
+      return key;
+    },
     "Access.Pair": () => ({ pairing: "pairing-1", code: "ABCD-EFGH", at: "https://console.virtax.example/pair" }),
     "Access.Paired": () => ({ token: "session-token", person: { id: "person-1", email: "ada@example.com", name: "Ada" }, until: { seconds: Math.floor(Date.now() / 1000) + 30 * 86400, nanos: 0 } }),
     "Access.Me": (call) => {
@@ -1441,7 +1838,18 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "HostService.List": () => ({ host_services: [] }),
   };
 
-  const server = await fake({ ...handlers, ...overrides }, at);
+  const guarded: Handlers = Object.fromEntries(
+    Object.entries(handlers).map(([method, handler]) => [
+      method,
+      givenOrder[method] === undefined
+        ? handler
+        : (call: Parameters<typeof handler>[0]) => {
+            if (call.request !== undefined) allGiven(method, call.request);
+            return handler(call);
+          },
+    ]),
+  );
+  const server = await fake({ ...guarded, ...overrides }, at);
   return {
     server,
     state,
@@ -1467,6 +1875,9 @@ function entryOf(path: string, entry: W): W {
     gid: 1000,
   };
 }
+
+/** The addresses the fake gives machines, as control's configuration names them. */
+const ADDRESSES = "10.232.0.0/16";
 
 function block(range: string): [number, number] {
   const [address = "", bits = "32"] = range.split("/");

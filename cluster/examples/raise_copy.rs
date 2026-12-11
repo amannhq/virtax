@@ -52,46 +52,7 @@ fn main() -> std::io::Result<()> {
     macro_rules! part {
         ($($name:ident),*) => { $( if before.$name != after.$name { differ.push(stringify!($name)); } )* };
     }
-    part!(
-        rules,
-        members,
-        machines,
-        networks,
-        disks,
-        points,
-        ranges,
-        ports,
-        gateways,
-        hosts,
-        zones,
-        certificates,
-        own_names,
-        stores,
-        keys,
-        challenges,
-        volumes,
-        segments,
-        layers,
-        taken,
-        regions,
-        sessions,
-        attempts,
-        pairings,
-        making,
-        images,
-        image_names,
-        listeners,
-        control_builds,
-        control_applies,
-        reported,
-        carried,
-        point_on,
-        credentials,
-        pools,
-        pool_sizes,
-        called_off,
-        asked_on
-    );
+    part!(rules, image_names);
     differ.extend(before.differing_tables(&after));
     let mut rest = after.clone();
     rest.rules = before.rules;

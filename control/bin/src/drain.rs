@@ -1,9 +1,8 @@
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use virtax_cluster::proto::{
-    Member, Membership, MoveMachine, Placed, State, change::Change, learner,
-};
+use virtax_cluster::proto::{Member, Membership, MoveMachine, Placed, change::Change, learner};
+use virtax_cluster::state::{MemberByMembership, Members, State};
 use virtax_machine::proto::Phase;
 
 use crate::api::Api;
@@ -40,15 +39,16 @@ struct Draining<'a> {
 }
 
 fn draining(state: &State) -> Vec<Draining<'_>> {
+    let draining = Membership::Draining;
     state
-        .members
-        .iter()
+        .table::<Members>()
+        .by_in_order::<MemberByMembership>(draining..=draining)
         .filter_map(draining_worker)
         .map(|worker| {
             let on = || {
                 state
-                    .machines
-                    .iter()
+                    .table::<virtax_cluster::state::Machines>()
+                    .in_order()
                     .filter(move |machine| machine.on.as_deref() == Some(worker))
             };
             let moving = on().filter(|machine| under_way(machine, worker)).count();
@@ -64,7 +64,7 @@ fn draining(state: &State) -> Vec<Draining<'_>> {
         .collect()
 }
 
-async fn moved<F, Moving>(state: &State, mut move_one: F) -> Vec<String>
+async fn moved<F, Moving>(state: &virtax_cluster::state::State, mut move_one: F) -> Vec<String>
 where
     F: FnMut(String, String) -> Moving,
     Moving: Future<Output = bool>,
