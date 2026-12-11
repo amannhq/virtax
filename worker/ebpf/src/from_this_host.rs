@@ -1,5 +1,5 @@
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Config, wrapped};
+use virtax_network_maps::{Config, protocol, wrapped};
 
 use crate::decision::{Decision, Reason};
 use crate::packet::{End, Frame, IPV4, same};
@@ -26,10 +26,14 @@ fn decide(ctx: &TcContext, config: &Config) -> Decision {
     let Some(net) = maps::net(destination) else {
         return Decision::Drop(Reason::NoRoute);
     };
-    if nodes::host_opens(&packet, config)
+    if nodes::answered_only_by_a_record(&packet, config)
         && let Some(flow) = packet.flow(End::Destination)
     {
-        maps::node_opened(&flow);
+        match packet.ip.protocol {
+            protocol::TCP => maps::node_sent(&flow, packet.tcp_flags()),
+            protocol::UDP => maps::node_opened(&flow, 0),
+            _ => {}
+        }
     }
     deliver::to_net(frame, config, &net, destination, wrapped::NORMAL)
 }
