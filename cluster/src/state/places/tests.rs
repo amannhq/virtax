@@ -875,3 +875,57 @@ fn what_the_places_feed_is_what_their_rows_make_after_every_write() {
         },
     );
 }
+
+fn listed_by_scan(places: &Places, on: &str, from: u64, to: u64) -> Vec<u64> {
+    places
+        .positioned()
+        .filter(|(_, row)| row.on == on && (from..to).contains(&row.at))
+        .map(|(position, _)| position)
+        .collect()
+}
+
+fn listed(places: &Places, on: &str, from: u64, to: u64) -> Vec<u64> {
+    let mut positions: Vec<u64> = places
+        .listed_in(on, from, to)
+        .map(|(position, _)| position)
+        .collect();
+    positions.sort_unstable();
+    positions
+}
+
+#[test]
+fn the_places_listed_in_a_stretch_are_every_listing_a_scan_finds_however_the_list_was_made() {
+    for seed in 1..=24_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let rows: Vec<proto::Segment> = (0..dice.roll(600))
+            .map(|_| {
+                let (on, at) = match seed % 2 {
+                    0 => drawn(&mut dice),
+                    _ => (format!("storage-{}", dice.roll(2)), GRID * dice.roll(150)),
+                };
+                place(&on, at, free())
+            })
+            .collect();
+        let mut pushed = Places::default();
+        for row in &rows {
+            pushed.push(row.clone());
+        }
+        let gathered: Places = rows.iter().cloned().collect();
+        for _ in 0..200 {
+            let (on, from) = drawn(&mut dice);
+            let (_, end) = drawn(&mut dice);
+            let (from, to) = (from.min(end), from.max(end).saturating_add(dice.roll(3)));
+            let scanned = listed_by_scan(&pushed, &on, from, to);
+            assert_eq!(
+                listed(&pushed, &on, from, to),
+                scanned,
+                "seed {seed}: listed one by one, {on} from {from} to {to}"
+            );
+            assert_eq!(
+                listed(&gathered, &on, from, to),
+                scanned,
+                "seed {seed}: taken in whole, {on} from {from} to {to}"
+            );
+        }
+    }
+}
