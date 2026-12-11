@@ -1,21 +1,26 @@
 #!/bin/bash
-# Names the memory layers a worker's host module holds with no region (a layer a region left behind: nothing
-# uses it, and a module swap refuses while one is held), read only. The module lists no layer names, so every
-# memory layer name in the worker's log and its storage server's log is collected, in one pass over each at idle
-# priority, and asked of the module one by one with `virtax-module-look holds`; the names it holds are printed
-# with their runs and bytes, and their sum beside what the module says it holds in memory. A name the logs never
-# had is not found: then the sum falls short, and it says so. Each log's size is said first, and each pass is cut
-# short after LEFTOVER_SECONDS (a log can be over 100 GB): a pass cut short is said, and its names may be missing.
-# Nothing is changed and nothing is forgotten: a layer shown held is forgotten only by a person, on the worker
-# with the worker stopped, with `virtax-module-look forget NAME...`, once the cluster's state names it nowhere
-# (no point, no machine's region, no layer listed there); rollout's help says where a roll has the worker
+# Names the memory layers a worker's host module holds with no region (a layer a region left behind, or one the
+# worker keeps for a machine still coming), read only. First the worker's own record: left-over.json beside its
+# held.json (its --held), which names each machine's regions left over and the layers kept for a machine that may
+# be sent here again, with why; each machine's entries are printed and their layers asked of the module with
+# `virtax-module-look holds`. Then, only for what that does not account for, every memory layer name in the
+# worker's log and its storage server's log is collected, in one pass over each at idle priority, and asked one by
+# one. The names it holds are printed with their runs and bytes, each with its keeper (kept for a machine, under a
+# region left over) or none, and their sum beside what the module says it holds in memory. A name neither the
+# record nor the logs had is not found: then the sum falls short, and it says so. Each log's size is said first,
+# and each pass is cut short after LEFTOVER_SECONDS (a log can be over 100 GB): a pass cut short is said, and its
+# names may be missing. Nothing is changed and nothing is forgotten: a layer the worker keeps is given up by the
+# worker itself and is never offered; a layer shown held with no keeper is forgotten only by a person, on the
+# worker with both its units stopped, with `virtax-module-look forget NAME...`, once the cluster's state names it
+# nowhere (no point, no machine's region, no layer listed there); rollout's help says where a roll has the worker
 # stopped.
 #
 # usage: leftover-layers WORKER [NODE]
 #   WORKER: an ssh destination of a worker host; NODE: its node name in the unit names and run/ (WORKER).
 # env: LEFTOVER_NODE_DIR (/mnt/virtax-data/virtax-worker/node), LEFTOVER_LOOK (a virtax-module-look that knows
 #   holds; by default the node's own, else the newest staged one under /var/tmp/virtax-*/ that does),
-#   LEFTOVER_SECONDS (600: how long each log's pass may take).
+#   LEFTOVER_SECONDS (600: how long each log's pass may take), LEFTOVER_HELD (the worker's held.json; by default
+#   its unit's --held, else /var/lib/virtax/worker/held.json).
 set -euo pipefail
 
 [ $# -ge 1 ] || { sed -n '2,/^set /p' "$0" | grep '^#' | sed 's/^# \{0,1\}//' >&2; exit 2; }
@@ -23,7 +28,7 @@ worker=$1 node=${2:-$1}
 
 # On the worker, as root: the look, the names from both logs, each name asked, and the sums.
 leftovers() {
-    local node=$1 node_dir=$2 seconds=$3 look=${4:-}
+    local node=$1 node_dir=$2 seconds=$3 look=${4:-} held_file=${5:-}
     set -uo pipefail
     local knows look_ok=""
     knows() {
@@ -42,49 +47,114 @@ leftovers() {
     local held
     held=$("$look_ok" held) || { echo "the host module's held does not read" >&2; return 1; }
     echo "the host module holds: $held"
-    local run=$node_dir/run/$node logs=() log
-    for log in "$run/worker/worker.log" "$run/storage.log"; do
-        [ -f "$log" ] && logs+=("$log")
-    done
-    [ ${#logs[@]} -gt 0 ] || { echo "no worker or storage server log under $run" >&2; return 1; }
-    local names="" found status cut=""
-    for log in "${logs[@]}"; do
-        echo "$log: $(du -h --apparent-size "$log" | cut -f1)"
-    done
-    for log in "${logs[@]}"; do
-        status=0
-        found=$(timeout "$seconds" ionice -c3 nice -n 19 grep -a -o -E 'mch_[0-9a-f]{20}\.[0-9a-f]{16}' "$log") || status=$?
-        if [ "$status" = 124 ]; then
-            echo "CUT SHORT: the pass over $log was stopped after $seconds s (LEFTOVER_SECONDS): names it holds further on are missing"
-            cut=1
-        fi
-        names=$(printf '%s\n%s\n' "$names" "$found" | grep . | sort -u || :)
-    done
-    echo "memory layer names in ${logs[*]}: $(grep -c . <<<"$names" || :)"
-    local answers=""
-    if [ -n "$names" ]; then
-        answers=$(xargs "$look_ok" holds <<<"$names") || { echo "the module did not answer holds" >&2; return 1; }
+    if [ -z "$held_file" ]; then
+        held_file=$(systemctl show -p ExecStart --value "virtax-worker-$node" 2>/dev/null | grep -o -- '--held [^ ]*' | cut -d' ' -f2 || :)
+        held_file=${held_file:-/var/lib/virtax/worker/held.json}
+    fi
+    local record=${held_file%/*}/left-over.json recorded="{}"
+    if [ -f "$record" ]; then
+        recorded=$(cat "$record") || { echo "$record does not read" >&2; return 1; }
+        echo "the worker's record $record:"
+    else
+        echo "the worker's record $record: none (it keeps nothing and nothing is left over)"
     fi
     python3 -c '
 import json, sys
-held, found, cut = json.loads(sys.argv[1]), [json.loads(line) for line in sys.argv[2].splitlines() if line.strip()], sys.argv[3] == "1"
+record = json.loads(sys.argv[1])
+for machine, entries in sorted(record.items()):
+    for entry in entries:
+        under = entry.get("under", [])
+        if entry.get("kept") is not None:
+            print("  kept for %s (%s): %d layers%s" % (machine, entry["kept"], len(under), "".join(" " + layer for layer in under)))
+        else:
+            print("  left over for %s: region %s, its own layer %s, on %d layers%s" % (machine, entry["region"], entry["own"], len(under), "".join(" " + layer for layer in under)))
+' "$recorded" || { echo "$record does not parse" >&2; return 1; }
+    local named
+    named=$(python3 -c '
+import json, sys
+record = json.loads(sys.argv[1])
+names = set()
+for entries in record.values():
+    for entry in entries:
+        names.update(entry.get("under", []))
+        if entry.get("kept") is None and entry.get("own"):
+            names.add(entry["own"])
+print("\n".join(sorted(names)))
+' "$recorded")
+    local recorded_answers=""
+    if [ -n "$named" ]; then
+        recorded_answers=$(xargs "$look_ok" holds <<<"$named") || { echo "the module did not answer holds" >&2; return 1; }
+    fi
+    local accounted
+    accounted=$(python3 -c '
+import json, sys
+held = json.loads(sys.argv[1])
+found = [json.loads(line) for line in sys.argv[2].splitlines() if line.strip()]
+print(1 if sum(1 for layer in found if layer.get("held")) >= held["layers"] else 0)
+' "$held" "$recorded_answers")
+    local run=$node_dir/run/$node logs=() log names="" found status cut="" answers=""
+    if [ "$accounted" = 1 ]; then
+        echo "the record names every layer the module holds: the logs are not read"
+    else
+        for log in "$run/worker/worker.log" "$run/storage.log"; do
+            [ -f "$log" ] && logs+=("$log")
+        done
+        [ ${#logs[@]} -gt 0 ] || { echo "no worker or storage server log under $run" >&2; return 1; }
+        for log in "${logs[@]}"; do
+            echo "$log: $(du -h --apparent-size "$log" | cut -f1)"
+        done
+        for log in "${logs[@]}"; do
+            status=0
+            found=$(timeout "$seconds" ionice -c3 nice -n 19 grep -a -o -E 'mch_[0-9a-f]{20}\.[0-9a-f]{16}' "$log") || status=$?
+            if [ "$status" = 124 ]; then
+                echo "CUT SHORT: the pass over $log was stopped after $seconds s (LEFTOVER_SECONDS): names it holds further on are missing"
+                cut=1
+            fi
+            names=$(printf '%s\n%s\n' "$names" "$found" | grep . | sort -u || :)
+        done
+        names=$(comm -23 <(printf '%s\n' "$names" | grep . | sort -u) <(printf '%s\n' "$named" | grep . | sort -u) || :)
+        echo "memory layer names in ${logs[*]} the record does not name: $(grep -c . <<<"$names" || :)"
+        if [ -n "$names" ]; then
+            answers=$(xargs "$look_ok" holds <<<"$names") || { echo "the module did not answer holds" >&2; return 1; }
+        fi
+    fi
+    python3 -c '
+import json, sys
+held, record, cut = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[5] == "1"
+found = [json.loads(line) for line in (sys.argv[3] + "\n" + sys.argv[4]).splitlines() if line.strip()]
+keeper = {}
+for machine, entries in record.items():
+    for entry in entries:
+        if entry.get("kept") is not None:
+            for layer in entry.get("under", []):
+                keeper[layer] = "kept for %s (%s)" % (machine, entry["kept"])
+        else:
+            for layer in entry.get("under", []):
+                keeper.setdefault(layer, "under region %s left over for %s" % (entry["region"], machine))
+            keeper.setdefault(entry["own"], "the own layer of region %s left over for %s" % (entry["region"], machine))
 kept = [layer for layer in found if layer.get("held")]
 total = sum(layer["bytes"] for layer in kept)
 for layer in kept:
-    print("held: %s, %d runs, %d bytes" % (layer["layer"], layer["runs"], layer["bytes"]))
+    print("held: %s, %d runs, %d bytes, %s" % (layer["layer"], layer["runs"], layer["bytes"], keeper.get(layer["layer"], "NO KEEPER")))
+for layer in found:
+    if not layer.get("held") and layer["layer"] in keeper:
+        print("not held: %s, %s: the record names a layer the module no longer holds" % (layer["layer"], keeper[layer["layer"]]))
 print("%d of %d names are held: %d bytes in all; the module says %d layers, %d bytes in memory, %d regions" % (
     len(kept), len(found), total, held["layers"], held["in_memory"], held["regions"]))
 if len(kept) < held["layers"]:
-    print("NOT ALL NAMED: the module holds %d layers, and the logs name %d of them%s" % (held["layers"], len(kept), " (a pass was cut short)" if cut else ""))
+    print("NOT ALL NAMED: the module holds %d layers, and the record and the logs name %d of them%s" % (held["layers"], len(kept), " (a pass was cut short)" if cut else ""))
 elif cut:
     print("NOT ALL NAMED, perhaps: a pass was cut short, though the names found account for every layer")
-if kept and held["regions"] == 0:
-    print("to forget them, once the cluster names them nowhere: virtax-module-look forget %s" % " ".join(layer["layer"] for layer in kept))
-' "$held" "$answers" "$cut"
+orphans = [layer["layer"] for layer in kept if layer["layer"] not in keeper]
+if orphans and held["regions"] == 0:
+    print("to forget those with no keeper, once the cluster names them nowhere: virtax-module-look forget %s" % " ".join(orphans))
+if any(layer["layer"] in keeper for layer in kept):
+    print("the layers the record keeps are given up by the worker itself, as their machines come or go: never forget them by hand")
+' "$held" "$recorded" "$recorded_answers" "$answers" "$cut"
 }
 
 if [ "${LEFTOVER_HERE:-}" = 1 ]; then
-    leftovers "$node" "${LEFTOVER_NODE_DIR:-/mnt/virtax-data/virtax-worker/node}" "${LEFTOVER_SECONDS:-600}" "${LEFTOVER_LOOK:-}"
+    leftovers "$node" "${LEFTOVER_NODE_DIR:-/mnt/virtax-data/virtax-worker/node}" "${LEFTOVER_SECONDS:-600}" "${LEFTOVER_LOOK:-}" "${LEFTOVER_HELD:-}"
     exit
 fi
-ssh "$worker" "sudo bash -s" <<<"$(declare -f leftovers); leftovers $(printf '%q ' "$node" "${LEFTOVER_NODE_DIR:-/mnt/virtax-data/virtax-worker/node}" "${LEFTOVER_SECONDS:-600}" "${LEFTOVER_LOOK:-}")"
+ssh "$worker" "sudo bash -s" <<<"$(declare -f leftovers); leftovers $(printf '%q ' "$node" "${LEFTOVER_NODE_DIR:-/mnt/virtax-data/virtax-worker/node}" "${LEFTOVER_SECONDS:-600}" "${LEFTOVER_LOOK:-}" "${LEFTOVER_HELD:-}")"

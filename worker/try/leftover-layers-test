@@ -1,10 +1,13 @@
 #!/bin/bash
 # leftover-layers, tested on this machine with a fake node directory (a worker log and a storage server log
-# that name memory layers, some more than once) and stand-in looks, so that nothing reaches a host or a module:
-# the names the module holds are printed with their runs and bytes and summed, and the forget it would take is
-# said; a module holding a layer the logs never named is said to be not all named; with a region held, no
-# forget is offered; a look that does not know holds is refused; each log's size is said first, and a pass
-# that takes longer than LEFTOVER_SECONDS is cut short and said, and its names counted as not all named.
+# that name memory layers, some more than once, and the worker's left-over.json) and stand-in looks, so that
+# nothing reaches a host or a module: the names the module holds are printed with their runs and bytes and
+# summed, and the forget it would take is said; a module holding a layer the logs never named is said to be not
+# all named; with a region held, no forget is offered; a look that does not know holds is refused; each log's
+# size is said first, and a pass that takes longer than LEFTOVER_SECONDS is cut short and said, and its names
+# counted as not all named. With a record: each machine's entries are printed, the layers it keeps are shown
+# with their keeper and never offered to forget, the logs are read only for what it does not account for, and
+# a name it keeps that the module no longer holds is said.
 #
 # usage: leftover-layers-test [LEFTOVER-LAYERS]     prints one line per case, then PASS or FAIL
 #
@@ -41,25 +44,42 @@ esac
 LOOK
     chmod +x "$here/look"
 }
-run() { LEFTOVER_HERE=1 LEFTOVER_NODE_DIR=$node LEFTOVER_LOOK=$here/look bash "$script" worker-9 > "$here/out" 2>&1; status=$?; }
+mkdir -p "$here/worker"
+run() { LEFTOVER_HERE=1 LEFTOVER_NODE_DIR=$node LEFTOVER_LOOK=$here/look LEFTOVER_HELD=$here/worker/held.json bash "$script" worker-9 > "$here/out" 2>&1; status=$?; }
 result() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; sed 's/^/  /' "$here/out"; failed=1; fi; }
 failed=0
 
 stand_in '{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers":2,"regions":0}' "$a=4370432 $b=4665344"; run
-result "the names held are printed, summed, and the forget offered" '[ $status = 0 ] && grep -q "held: $a, 3 runs, 4370432 bytes" "$here/out" && grep -q "held: $b, 3 runs, 4665344 bytes" "$here/out" && grep -q "2 of 3 names are held: 9035776 bytes in all" "$here/out" && grep -q "virtax-module-look forget $a $b" "$here/out"'
-result "each name is asked once, from both logs" 'grep -q "memory layer names in .*worker.log .*storage.log: 3" "$here/out"'
+result "the names held are printed, summed, and the forget offered" '[ $status = 0 ] && grep -q "held: $a, 3 runs, 4370432 bytes" "$here/out" && grep -q "held: $b, 3 runs, 4665344 bytes" "$here/out" && grep -q "2 of 3 names are held: 9035776 bytes in all" "$here/out" && grep -q "virtax-module-look forget $a $b" "$here/out" && grep -q "record .*left-over.json: none" "$here/out"'
+result "each name is asked once, from both logs" 'grep -q "memory layer names in .*worker.log .*storage.log the record does not name: 3" "$here/out"'
 result "each log's size is said before its pass" 'grep -q "worker.log: [0-9]" "$here/out" && grep -q "storage.log: [0-9]" "$here/out" && [ "$(grep -v "memory layer names" "$here/out" | grep -n "storage.log: [0-9]" | cut -d: -f1)" -lt "$(grep -n "memory layer names" "$here/out" | cut -d: -f1)" ]'
 
 # A pass that does not end in time: an ionice that hangs, with one second allowed.
 mkdir -p "$here/slow" && printf '#!/bin/bash\nexec sleep 30\n' > "$here/slow/ionice" && chmod +x "$here/slow/ionice"
 PATH=$here/slow:$PATH LEFTOVER_SECONDS=1 run
-result "a pass cut short is said, and the layers it may have named are not all named" 'grep -q "CUT SHORT: the pass over .*worker.log was stopped after 1 s" "$here/out" && grep -q "NOT ALL NAMED: the module holds 2 layers, and the logs name 0 of them (a pass was cut short)" "$here/out"'
+result "a pass cut short is said, and the layers it may have named are not all named" 'grep -q "CUT SHORT: the pass over .*worker.log was stopped after 1 s" "$here/out" && grep -q "NOT ALL NAMED: the module holds 2 layers, and the record and the logs name 0 of them (a pass was cut short)" "$here/out"'
 
 stand_in '{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers":3,"regions":0}' "$a=4370432 $b=4665344"; run
-result "a layer the logs never named is said" 'grep -q "NOT ALL NAMED: the module holds 3 layers, and the logs name 2 of them" "$here/out"'
+result "a layer the logs never named is said" 'grep -q "NOT ALL NAMED: the module holds 3 layers, and the record and the logs name 2 of them" "$here/out"'
 
 stand_in '{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers":2,"regions":1}' "$a=4370432"; run
 result "with a region held no forget is offered" '! grep -q "virtax-module-look forget" "$here/out"'
+
+# The worker's record: a layer kept for a machine still coming, and a region left over on another.
+k=mch_aaaaaaaaaaaaaaaaaaaa.18f0000000000001
+cat > "$here/worker/left-over.json" <<JSON
+{"mch_aaaaaaaaaaaaaaaaaaaa": [{"region": "kept", "own": "", "under": ["$a"], "kept": "on its way here"}],
+ "mch_bbbbbbbbbbbbbbbbbbbb": [{"region": "mch_bbbbbbbbbbbbbbbbbbbb.r1", "own": "$k", "attempt": "t1"}]}
+JSON
+stand_in '{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers":2,"regions":0}' "$a=4370432 $b=4665344"; run
+result "the record's entries are printed, each machine's with why" '[ $status = 0 ] && grep -q "kept for mch_aaaaaaaaaaaaaaaaaaaa (on its way here): 1 layers $a" "$here/out" && grep -q "left over for mch_bbbbbbbbbbbbbbbbbbbb: region mch_bbbbbbbbbbbbbbbbbbbb.r1, its own layer $k, on 0 layers" "$here/out"'
+result "a layer the record keeps is shown with its keeper and never offered" 'grep -q "held: $a, 3 runs, 4370432 bytes, kept for mch_aaaaaaaaaaaaaaaaaaaa (on its way here)" "$here/out" && grep -q "virtax-module-look forget $b\$" "$here/out" && grep -q "never forget them by hand" "$here/out"'
+result "the logs are read only for what the record does not account for" 'grep -q "held: $b, 3 runs, 4665344 bytes, NO KEEPER" "$here/out" && grep -q "the record does not name: 2" "$here/out"'
+result "a layer the record names that the module no longer holds is said" 'grep -q "not held: $k, the own layer of region mch_bbbbbbbbbbbbbbbbbbbb.r1 left over for mch_bbbbbbbbbbbbbbbbbbbb" "$here/out"'
+
+stand_in '{"abi":2,"in_memory":4370432,"put_away":0,"room":0,"layers":1,"regions":0}' "$a=4370432"; run
+result "with every layer in the record the logs are not read and nothing is offered" 'grep -q "the record names every layer the module holds: the logs are not read" "$here/out" && ! grep -q "worker.log: [0-9]" "$here/out" && ! grep -q "virtax-module-look forget" "$here/out"'
+rm "$here/worker/left-over.json"
 
 cat > "$here/look" <<'LOOK'
 #!/bin/bash

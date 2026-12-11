@@ -1,0 +1,76 @@
+#!/bin/bash
+# What rollout says of a worker's own record of what it keeps (left-over.json beside its held.json), tested with
+# a fake worker directory and stand-ins for the host (systemctl, ssh, control's record), so that nothing here
+# reaches a host or a module: node_holds lists each machine's kept layers with why and each region left over;
+# drained prints them and warns, without failing, when the host module holds layers with no region, saying how
+# many the record accounts for and that the rest have no keeper; verify's lines say the same; a record that
+# does not parse is warned of; with regions held, layers are not called regionless.
+#
+# usage: rollout-record-test [ROLLOUT]     prints one line per case, then PASS or FAIL
+#
+# shellcheck disable=SC2016 # each case's check is a string run by eval
+set -uo pipefail
+tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
+here=$(mktemp -d)
+mkdir -p "$here/worker"
+eval "$(sed -n '/^say() {/p;/^fail() {/p;/^record_lines() {/,/^}/p;/^node_holds() {/,/^}/p;/^drained() {/,/^}/p' "$tool")"
+systemctl() {
+    [ "${1:-}" = show ] || return 0
+    case "$*" in
+    *virtax-worker-*) echo "argv[]=/node/bin/virtax-worker --config /node/node.toml --held $here/worker/held.json --taps vx ; ignore_errors=no" ;;
+    *) echo "" ;;
+    esac
+}
+pids_named() { :; }
+# The host is this machine, without sudo; control's record says the worker is drained.
+ssh() { shift; eval "$(cat)"; }
+control_record() { echo '{"applied": 7, "member": true, "membership": "drained", "on": [], "moving": [], "volumes": [], "segments": 0, "segment_layers": {}}'; }
+control_host=ctl-test
+a=mch_78e9609a869e1c280eba.18ee83ceaff9b595
+b=mch_92546b9aa4cfa43d928b.18eecfcd540e0545
+echo '{}' > "$here/worker/held.json"
+cat > "$here/worker/left-over.json" <<JSON
+{"mch_aaaaaaaaaaaaaaaaaaaa": [{"region": "kept", "own": "", "under": ["$a", "$b"], "kept": "on its way here"}],
+ "mch_bbbbbbbbbbbbbbbbbbbb": [{"region": "mch_bbbbbbbbbbbbbbbbbbbb.r1", "own": "mch_bbbbbbbbbbbbbbbbbbbb.18f0000000000001", "under": ["$a"], "attempt": "t1"}]}
+JSON
+
+result() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; sed 's/^/  /' "$here/out"; failed=1; fi; }
+failed=0
+
+node_holds worker-9 > "$here/out" 2>&1
+result "node_holds lists what the record keeps and what is left over" 'grep -q "^kept	mch_aaaaaaaaaaaaaaaaaaaa	on its way here	2$" "$here/out" && grep -q "^left_over	mch_bbbbbbbbbbbbbbbbbbbb	mch_bbbbbbbbbbbbbbbbbbbb.r1	2$" "$here/out" && grep -q "^layers	" "$here/out"'
+
+# As a module holding five layers and no region says it.
+eval "$(declare -f node_holds | sed '1s/^node_holds/host_holds/')"
+holds_with() { host_holds worker-9 2>/dev/null | sed "s/^regions\t[^\t]*/regions\t$1/; s/^layers\t[^\t]*/layers\t$2/"; }
+record_lines worker-0 "$(holds_with 0 5)" > "$here/out"
+result "layers with no region are warned of, with what the record accounts for and what has no keeper" 'grep -q "^WARN	node: the host module holds 5 layers with no region; the worker.s record accounts for 4, 1 have no keeper: name them with worker/try/leftover-layers worker-0" "$here/out"'
+result "each kept entry is said with its machine, why and count" 'grep -q "^-	node: layers kept for mch_aaaaaaaaaaaaaaaaaaaa (on its way here): 2, in the worker.s left-over.json" "$here/out" && grep -q "^-	node: region mch_bbbbbbbbbbbbbbbbbbbb.r1 left over for mch_bbbbbbbbbbbbbbbbbbbb, 2 layers with it" "$here/out"'
+record_lines worker-0 "$(holds_with 0 4)" > "$here/out"
+result "layers all kept by the record are warned of as kept" 'grep -q "^WARN	node: the host module holds 4 layers with no region, all kept by the worker.s record" "$here/out"'
+record_lines worker-0 "$(holds_with 2 9)" > "$here/out"
+result "with regions held, layers are not called regionless" '! grep -q "^WARN" "$here/out" && grep -q "layers kept for mch_aaaaaaaaaaaaaaaaaaaa" "$here/out"'
+
+# drained, on a module of the stand-in host: a worker named as the tool knows them, the module seen through
+# record_lines' input as node_holds gives it, with five layers and no region.
+node_holds() { holds_with 0 5; }
+drained worker-0 > "$here/out" 2>&1; status=$?
+result "drained prints the record and warns, and the worker is still drained" '[ $status = 0 ] && grep -q "  -    node: layers kept for mch_aaaaaaaaaaaaaaaaaaaa (on its way here): 2" "$here/out" && grep -q "  WARN node: the host module holds 5 layers with no region" "$here/out" && grep -q "worker-0 is DRAINED" "$here/out"'
+record_lines worker-0 "$(holds_with 0 5)" | sed 's/^-\t/note: /; s/^WARN\t/WARN: /' > "$here/out"
+result "verify's lines say the same, as notes and a warning" 'grep -q "^note: node: layers kept for mch_aaaaaaaaaaaaaaaaaaaa" "$here/out" && grep -q "^WARN: node: the host module holds 5 layers with no region" "$here/out"'
+
+echo '{"mch_aaaaaaaaaaaaaaaaaaaa": [' > "$here/worker/left-over.json"
+record_lines worker-0 "$(host_holds worker-9 2>/dev/null)" > "$here/out"
+result "a record that does not parse is warned of" 'grep -q "^WARN	node: the worker.s .*left-over.json does not parse" "$here/out"'
+
+rm "$here/worker/left-over.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "with no record every layer with no region has no keeper" 'grep -q "accounts for 0, 3 have no keeper" "$here/out"'
+
+rm -rf "$here"
+if [ $failed = 0 ]; then
+    echo PASS
+else
+    echo FAIL
+    exit 1
+fi
