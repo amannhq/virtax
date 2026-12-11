@@ -76,7 +76,7 @@ pub fn create(state: &mut State, change: proto::CreateCredential) -> Applied {
 }
 
 pub fn change(state: &mut State, change: proto::UpdateCredential) -> Applied {
-    let mut kept = at(state, &change.credential)?.clone();
+    at(state, &change.credential)?;
     if let Some(proto::update_credential::Password::Secret(secret)) = &change.password {
         secret_exists(state, secret)?;
     }
@@ -86,24 +86,31 @@ pub fn change(state: &mut State, change: proto::UpdateCredential) -> Applied {
     if let Some(by) = &change.described {
         within_limits(by)?;
     }
-    match change.password {
-        Some(proto::update_credential::Password::Sealed(sealed)) => {
-            kept.sealed = sealed;
-            credential_mut(&mut kept).secret = None;
+    let updated = state.update::<Credentials, _>(&change.credential, |kept| {
+        match change.password {
+            Some(proto::update_credential::Password::Sealed(sealed)) => {
+                kept.sealed = sealed;
+                credential_mut(kept).secret = None;
+            }
+            Some(proto::update_credential::Password::Secret(secret)) => {
+                kept.sealed.clear();
+                credential_mut(kept).secret = Some(secret);
+            }
+            None => {}
         }
-        Some(proto::update_credential::Password::Secret(secret)) => {
-            kept.sealed.clear();
-            credential_mut(&mut kept).secret = Some(secret);
+        let credential = credential_mut(kept);
+        if let Some(username) = change.username {
+            credential.username = username;
         }
-        None => {}
+        update(credential, change.described)
+    });
+    match updated {
+        Some(Ok(answer)) => answer,
+        None => Err(model::NoSuchCredential {
+            credential: change.credential,
+        }
+        .into()),
     }
-    let credential = credential_mut(&mut kept);
-    if let Some(username) = change.username {
-        credential.username = username;
-    }
-    let answer = update(credential, change.described)?;
-    let Ok(_) = state.put::<Credentials>(kept);
-    Ok(answer)
 }
 
 pub fn remove(state: &mut State, change: proto::RemoveCredential) -> Applied {

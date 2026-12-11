@@ -735,10 +735,14 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::RemovePoint(change) => remove_point(state, change),
         Change::CreateStore(change) => create_store(state, change),
         Change::UpdateStore(change) => {
-            let mut kept = store_at(state, &change.store)?.clone();
-            let answer = update(store_mut(&mut kept), change.described)?;
-            let Ok(_) = state.put::<Stores>(kept);
-            Ok(answer)
+            store_at(state, &change.store)?;
+            let by = change.described.unwrap_or_default();
+            within_limits(&by)?;
+            match state.update::<Stores, _>(&change.store, |kept| update(store_mut(kept), Some(by)))
+            {
+                Some(Ok(updated)) => updated,
+                None => Err(no_such_store(&change.store)),
+            }
         }
         Change::SetSecret(change) => set_secret(state, change),
         Change::SetAllSecrets(change) => set_all_secrets(state, change),
@@ -746,10 +750,13 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::RemoveStore(change) => remove_store(state, change),
         Change::CreateKey(change) => create_key(state, change),
         Change::UpdateKey(change) => {
-            let mut kept = key_at(state, &change.key, &change.of)?.clone();
-            let answer = update(key_mut(&mut kept), change.described)?;
-            let Ok(_) = state.put::<Keys>(kept);
-            Ok(answer)
+            key_at(state, &change.key, &change.of)?;
+            let by = change.described.unwrap_or_default();
+            within_limits(&by)?;
+            match state.update::<Keys, _>(&change.key, |kept| update(key_mut(kept), Some(by))) {
+                Some(Ok(updated)) => updated,
+                None => Err(proto::NoSuchKey { key: change.key }.into()),
+            }
         }
         Change::RevokeKey(change) => {
             key_at(state, &change.key, &change.of)?;
@@ -883,12 +890,29 @@ fn point_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
 }
 
 fn store_at<'a>(state: &'a State, id: &str) -> Result<&'a proto::KeptStore, Refusal> {
-    state.table::<Stores>().get(&id.to_owned()).ok_or_else(|| {
-        model::NoSuchStore {
-            store: String::from(id),
-        }
-        .into()
-    })
+    state
+        .table::<Stores>()
+        .get(&id.to_owned())
+        .ok_or_else(|| no_such_store(id))
+}
+
+fn no_such_store(id: &str) -> Refusal {
+    model::NoSuchStore {
+        store: String::from(id),
+    }
+    .into()
+}
+
+/// Changes the store of `id` where it stands.
+fn change_store(
+    state: &mut State,
+    id: &str,
+    change: impl FnOnce(&mut proto::KeptStore) -> Answer,
+) -> Applied {
+    match state.update::<Stores, _>(&id.to_owned(), change) {
+        Some(Ok(answer)) => Ok(answer),
+        None => Err(no_such_store(id)),
+    }
 }
 
 fn key_at<'a>(state: &'a State, id: &str, of: &str) -> Result<&'a proto::KeptKey, Refusal> {
@@ -3465,26 +3489,25 @@ fn set_secret(state: &mut State, change: proto::SetSecret) -> Applied {
         return Err(malformed("the secret"));
     };
     given(&secret.name, "the secret's name")?;
-    let mut kept = store_at(state, &secret.store)?.clone();
-    kept.sealed.insert(secret.name.clone(), change.sealed);
-    match change.made {
-        Some(made) => kept.set.insert(secret.name.clone(), made),
-        None => kept.set.remove(&secret.name),
-    };
-    let store = store_mut(&mut kept);
-    if !store.secrets.contains(&secret.name) {
-        store.secrets.push(secret.name);
-        store.secrets.sort();
-    }
-    let answer = Answer::of(store);
-    let Ok(_) = state.put::<Stores>(kept);
-    Ok(answer)
+    store_at(state, &secret.store)?;
+    change_store(state, &secret.store, |kept| {
+        kept.sealed.insert(secret.name.clone(), change.sealed);
+        match change.made {
+            Some(made) => kept.set.insert(secret.name.clone(), made),
+            None => kept.set.remove(&secret.name),
+        };
+        let store = store_mut(kept);
+        if !store.secrets.contains(&secret.name) {
+            store.secrets.push(secret.name);
+            store.secrets.sort();
+        }
+        Answer::of(store)
+    })
 }
 
 fn set_all_secrets(state: &mut State, change: proto::SetAllSecrets) -> Applied {
-    let mut store = store_at(state, &change.store)?.clone();
     let kept = names(&change.sealed);
-    let before = store_of(&store);
+    let before = store_of(store_at(state, &change.store)?);
     if let Some(name) = before
         .secrets
         .iter()
@@ -3507,7 +3530,7 @@ fn set_all_secrets(state: &mut State, change: proto::SetAllSecrets) -> Applied {
         }
         .into());
     }
-    store.set = change
+    let set = change
         .made
         .map(|made| {
             change
@@ -3517,11 +3540,12 @@ fn set_all_secrets(state: &mut State, change: proto::SetAllSecrets) -> Applied {
                 .collect()
         })
         .unwrap_or_default();
-    store.sealed = change.sealed;
-    store_mut(&mut store).secrets = kept;
-    let answer = Answer::of(store_mut(&mut store));
-    let Ok(_) = state.put::<Stores>(store);
-    Ok(answer)
+    change_store(state, &change.store, |store| {
+        store.set = set;
+        store.sealed = change.sealed;
+        store_mut(store).secrets = kept;
+        Answer::of(store_mut(store))
+    })
 }
 
 fn remove_secret(state: &mut State, change: proto::RemoveSecret) -> Applied {
@@ -3535,14 +3559,14 @@ fn remove_secret(state: &mut State, change: proto::RemoveSecret) -> Applied {
         }
         .into());
     }
-    let mut kept = store_at(state, &secret.store)?.clone();
-    kept.sealed.remove(&secret.name);
-    kept.set.remove(&secret.name);
-    let store = store_mut(&mut kept);
-    store.secrets.retain(|name| *name != secret.name);
-    let answer = Answer::of(store);
-    let Ok(_) = state.put::<Stores>(kept);
-    Ok(answer)
+    store_at(state, &secret.store)?;
+    change_store(state, &secret.store, |kept| {
+        kept.sealed.remove(&secret.name);
+        kept.set.remove(&secret.name);
+        let store = store_mut(kept);
+        store.secrets.retain(|name| *name != secret.name);
+        Answer::of(store)
+    })
 }
 
 fn remove_store(state: &mut State, change: proto::RemoveStore) -> Applied {
