@@ -131,6 +131,24 @@ impl<K: Kind> Indexes<K> for NoIndexes {
 /// place for one value, as most rows have one or none.
 pub type Values<V> = smallvec::SmallVec<[V; 1]>;
 
+/// The values of `values` that `other` does not hold, in their order: by a
+/// look through `other` while it is short, by a set of it once it is long,
+/// so that two long lists are told apart in n log n, not n².
+fn only_in<'v, V: Ord>(values: &'v [V], other: &'v [V]) -> Vec<&'v V> {
+    const SHORT: usize = 8;
+    if other.len() <= SHORT {
+        return values
+            .iter()
+            .filter(|value| !other.contains(value))
+            .collect();
+    }
+    let other: std::collections::BTreeSet<&V> = other.iter().collect();
+    values
+        .iter()
+        .filter(|value| !other.contains(value))
+        .collect()
+}
+
 /// A row that would hold a value of a unique index another row holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Clash<Key> {
@@ -158,9 +176,10 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
     }
 
     /// Moves `key` from the values `gone` to the values `made`: a value in
-    /// both keeps its entry as it is.
+    /// both keeps its entry as it is, so a row whose values barely change
+    /// (a chain one layer longer) writes only the values that did.
     pub fn write(&mut self, key: &K::Key, gone: Values<I::Value>, made: Values<I::Value>) {
-        for value in gone.iter().filter(|value| !made.contains(value)) {
+        for value in only_in(&gone, &made) {
             if let Some(keys) = self.by.get(value) {
                 let mut keys = keys.clone();
                 keys.remove_mut(key);
@@ -173,14 +192,14 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
                 };
             }
         }
-        for value in made.into_iter().filter(|value| !gone.contains(value)) {
+        for value in only_in(&made, &gone) {
             let mut keys = self
                 .by
-                .get(&value)
+                .get(value)
                 .cloned()
                 .unwrap_or_else(RedBlackTreeSetSync::new_sync);
             keys.insert_mut(key.clone());
-            self.by.insert_mut(value, keys);
+            self.by.insert_mut(value.clone(), keys);
         }
     }
 
