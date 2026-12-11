@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use prost::Message;
 
-use super::table::{Index, Kind, Table};
+use super::table::{Field, Index, Kind, Table};
 use super::{Accounts, Placed, Rows, State, Untaken, Wrote, cost_of};
 use crate::proto;
 
@@ -83,10 +83,13 @@ fn issuers<K: Kind<Row = proto::AcmeAccount>>(table: &Table<K>) -> Vec<String> {
 /// on, declared as any kind declares them.
 struct ByDirectoryKind;
 
-impl Kind for ByDirectoryKind {
+impl Field for ByDirectoryKind {
     const FIELD: &'static str = "accounts";
     type Key = String;
     type Row = proto::AcmeAccount;
+}
+
+impl Kind for ByDirectoryKind {
     type Indexes = DirectoryIndexes;
 
     fn key(row: &proto::AcmeAccount) -> String {
@@ -106,10 +109,13 @@ crate::indexes!(DirectoryIndexes for ByDirectoryKind { ByDirectory });
 /// Accounts again, whose directory is unique.
 struct UniqueKind;
 
-impl Kind for UniqueKind {
+impl Field for UniqueKind {
     const FIELD: &'static str = "accounts";
     type Key = String;
     type Row = proto::AcmeAccount;
+}
+
+impl Kind for UniqueKind {
     type Indexes = UniqueIndexes;
 
     fn key(row: &proto::AcmeAccount) -> String {
@@ -571,8 +577,23 @@ fn bare_state_reads(text: &str, in_the_cluster_crate: bool) -> Vec<String> {
             for (at, _) in collapsed.match_indices(&format!("{base}::{{")) {
                 if starts_a_path(at) {
                     let inside = &collapsed[at + base.len() + 3..];
-                    let inside = &inside[..inside.find('}').unwrap_or(inside.len())];
-                    for part in inside.split(',') {
+                    let (mut parts, mut nested, mut from) = (Vec::new(), 0usize, 0);
+                    for (at, c) in inside.char_indices() {
+                        match c {
+                            '{' => nested += 1,
+                            '}' if nested == 0 => {
+                                parts.push(&inside[from..at]);
+                                break;
+                            }
+                            '}' => nested -= 1,
+                            ',' if nested == 0 => {
+                                parts.push(&inside[from..at]);
+                                from = at + 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    for part in parts {
                         if let Some(alias) = part.trim().strip_prefix("self as ") {
                             aliases.push(identifier(alias));
                         }
@@ -768,6 +789,7 @@ fn every_spelling_of_a_read_into_the_generated_state_is_found() {
         "use virtax_cluster::proto as cluster;\nlet state = cluster::State::decode_length_delimited(bytes)?;",
         "use virtax_cluster_proto::{self as zz};\nlet state = <zz::State as prost::Message>::decode(bytes)?;",
         "use virtax_cluster_proto::{Change, self as zz};\nlet state = zz::State::decode(bytes)?;",
+        "use virtax_cluster_proto::{change::{Change}, self as zz};\nlet state = zz::State::decode(bytes)?;",
         "use virtax_cluster_proto as cluster;\nuse cluster as zz;\nlet state = <zz::State as prost::Message>::decode(bytes)?;",
         "use virtax_cluster::proto as a;\nuse a as b;\nuse b as c;\nlet state = c::State::decode(bytes)?;",
         "let state: Result<proto::State, _> = <_>::decode(bytes);",
@@ -1116,7 +1138,7 @@ pub(crate) mod allocations {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
-    use super::{Kind, Table, account, proto};
+    use super::{Field, Kind, Table, account, proto};
 
     thread_local! {
         static COUNTING: Cell<bool> = const { Cell::new(false) };
@@ -1167,10 +1189,13 @@ pub(crate) mod allocations {
         ($kind:ident, $indexes:ident) => {
             struct $kind;
 
-            impl Kind for $kind {
+            impl Field for $kind {
                 const FIELD: &'static str = "accounts";
                 type Key = String;
                 type Row = proto::AcmeAccount;
+            }
+
+            impl Kind for $kind {
                 type Indexes = $indexes;
 
                 fn key(row: &proto::AcmeAccount) -> String {
@@ -1219,6 +1244,7 @@ pub(crate) mod allocations {
 
 mod bytes;
 mod derived;
+pub(in crate::state) mod holdings;
 mod indexes;
 mod writes;
 
@@ -1258,11 +1284,4 @@ fn a_kind_is_reached_by_its_field_for_its_length_its_order_and_how_two_states_di
         ["accounts"],
         "put again by its own writes, which are noted"
     );
-    let backwards: Vec<String> = state
-        .table::<Accounts>()
-        .in_order()
-        .rev()
-        .map(|row| row.issuer.clone())
-        .collect();
-    assert_eq!(backwards, ["b", "a", "c"], "in_order walks from either end");
 }

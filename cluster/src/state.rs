@@ -45,7 +45,7 @@
 //! 3. move every reader and writer onto [`State::table`], [`State::put`]
 //!    and [`State::delete`]. Where today's code walks the list and its order
 //!    reaches an outcome, the agreed bytes or an answer (the kind's identity
-//!    sheet says where), it walks [`Table::in_order`] (from either end) or
+//!    sheet says where), it walks [`Table::in_order`] or
 //!    [`Table::by_in_order`]; elsewhere a key or an index. Then its proofs:
 //!    same_state on every seed and rules against fixtures the base wrote, an
 //!    index against a scan after every write, and its seeded faults in
@@ -110,8 +110,8 @@ pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
-    Clash, ClashOf, Cost, Cursor, Entries, Has, Index, Indexes, Kind, NoIndexes, Paged, Table,
-    Untaken, Values,
+    Clash, ClashOf, Cost, Cursor, Entries, Field, Has, Index, Indexes, Kind, NoIndexes, Paged,
+    Table, Untaken, Values,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
 
@@ -328,6 +328,33 @@ impl State {
             None,
         );
         Some(before)
+    }
+
+    /// A write to a kind whose holding is not a [`Table`]: `row` under `key`
+    /// (`None`: taken out), made by `write` on the holding, which answers
+    /// the place of the row it wrote and the row it replaced, or `None` when
+    /// it wrote nothing. What the write feeds is worked out first, from the
+    /// row the holding has under `key`, and kept only once the write is made;
+    /// the write is noted touched, as [`State::put`] notes a table's.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the pool's places are its first holding")
+    )]
+    pub(crate) fn write<K: Registered>(
+        &mut self,
+        key: K::Key,
+        row: Option<K::Row>,
+        write: impl FnOnce(&mut K::Holding, Option<K::Row>) -> Option<(u64, Option<K::Row>)>,
+    ) -> Option<K::Row> {
+        let derived = self.fed::<K>(K::holding(&self.tables).held(&key), row.as_ref());
+        let (at, before) = write(K::holding_mut(&mut self.tables), row.clone())?;
+        self.derived = derived;
+        self.touched.wrote::<K>(
+            key,
+            before.clone().map(|row| Placed { at, row }),
+            row.map(|row| Placed { at, row }),
+        );
+        before
     }
 
     /// What the writes touched since the last take, or since the state was

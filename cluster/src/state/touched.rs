@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::kinds::{Registered, Slots};
-use super::table::Kind;
+use super::table::Field;
 
 /// A row with the number of its place in blob order. Rows are written in
 /// the order of these numbers, so a row put again keeps its number and a row
@@ -25,10 +25,10 @@ pub struct Wrote<R> {
 }
 
 /// Each key written whose row or place is not what it was.
-pub type Written<K> = BTreeMap<<K as Kind>::Key, Wrote<<K as Kind>::Row>>;
+pub type Written<K> = BTreeMap<<K as Field>::Key, Wrote<<K as Field>::Row>>;
 
 /// What a kind's rows came to since the last take.
-pub enum Rows<K: Kind> {
+pub enum Rows<K: Field> {
     /// The kind was taken in whole (a state loaded, a snapshot installed):
     /// every row counts as touched.
     Whole,
@@ -36,7 +36,7 @@ pub enum Rows<K: Kind> {
     Changed(Written<K>),
 }
 
-impl<K: Kind> Clone for Rows<K> {
+impl<K: Field> Clone for Rows<K> {
     fn clone(&self) -> Self {
         match self {
             Self::Whole => Self::Whole,
@@ -45,7 +45,7 @@ impl<K: Kind> Clone for Rows<K> {
     }
 }
 
-impl<K: Kind> PartialEq for Rows<K> {
+impl<K: Field> PartialEq for Rows<K> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Whole, Self::Whole) => true,
@@ -55,7 +55,7 @@ impl<K: Kind> PartialEq for Rows<K> {
     }
 }
 
-impl<K: Kind> std::fmt::Debug for Rows<K> {
+impl<K: Field> std::fmt::Debug for Rows<K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Whole => f.write_str("Whole"),

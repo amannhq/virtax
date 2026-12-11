@@ -6,6 +6,18 @@ use std::ops::RangeBounds;
 
 use rpds::{RedBlackTreeMapSync, RedBlackTreeSetSync};
 
+/// What the agreed state holds under one of its fields as rows: the field,
+/// its rows and what keys them. Every [`Kind`] is one. A kind whose rows are
+/// keyed by their place in a list is one without being a [`Kind`]: it has no
+/// key to work out from a row, and a holding that is not a [`Table`] holds
+/// it.
+pub trait Field: Sized + 'static {
+    /// The kind's field of the agreed state.
+    const FIELD: &'static str;
+    type Key: Ord + Clone + Debug + Send + Sync + 'static;
+    type Row: prost::Message + Default + Clone + PartialEq + Debug + Send + Sync + 'static;
+}
+
 /// A kind of thing in the agreed state, held as a [`Table`] of rows by key.
 ///
 /// Blob order, for the agreed state written whole as it is today: every row
@@ -16,11 +28,7 @@ use rpds::{RedBlackTreeMapSync, RedBlackTreeSetSync};
 /// the same key gives a new number, so the row goes last. The rows are
 /// written in number order; a state taken in whole numbers its rows in list
 /// order. Numbers are never kept.
-pub trait Kind: Sized + 'static {
-    /// The kind's field of the agreed state.
-    const FIELD: &'static str;
-    type Key: Ord + Clone + Debug + Send + Sync + 'static;
-    type Row: prost::Message + Default + Clone + PartialEq + Debug + Send + Sync + 'static;
+pub trait Kind: Field {
     type Indexes: Indexes<Self>;
 
     fn key(row: &Self::Row) -> Self::Key;
@@ -348,9 +356,8 @@ pub(super) fn tally(_: u64, _: u64, _: u64) {}
 #[cfg(any(test, feature = "counted"))]
 pub(super) fn untallied<T>(call: impl FnOnce() -> T) -> T {
     let outer = COUNTING.replace(None);
-    let made = call();
-    COUNTING.set(outer);
-    made
+    let _counting_again = std::mem::DropGuard::new(outer, |outer| COUNTING.set(outer));
+    call()
 }
 
 #[cfg(not(any(test, feature = "counted")))]
@@ -476,12 +483,12 @@ impl<K: Kind> Table<K> {
     }
 
     /// The rows in blob order, for the encoder: a walk of the whole kind.
-    pub(super) fn ordered_rows(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
+    pub(super) fn ordered_rows(&self) -> impl Iterator<Item = &K::Row> {
         self.tallied(0, 0, 1);
         self.ordered()
     }
 
-    fn ordered(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
+    fn ordered(&self) -> impl Iterator<Item = &K::Row> {
         self.order
             .iter()
             .filter_map(|(_, key)| self.rows.get(key).map(|(_, row)| row))
@@ -628,7 +635,7 @@ impl<K: Kind> Table<K> {
 
     /// Every row in blob order: a walk of the whole kind, which a change is
     /// never to need once its reads go through keys and indexes.
-    pub fn in_order(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
+    pub fn in_order(&self) -> impl Iterator<Item = &K::Row> {
         self.tallied(0, 0, 1);
         self.ordered()
     }
