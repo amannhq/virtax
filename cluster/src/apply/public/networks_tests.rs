@@ -562,3 +562,45 @@ fn a_copy_of_a_state_shares_its_networks_ranges_ports_gateways_and_listeners() {
     });
     assert_eq!(copied, 0, "a copy shares every table and index");
 }
+
+#[test]
+fn the_addresses_of_hosts_ranges_are_said_in_the_order_the_ranges_were_first_held() {
+    let mut state = State::default();
+    for (node, range, address) in [
+        ("node-1", "zz", "198.51.100.9"),
+        ("node-2", "aa", "198.51.100.1"),
+    ] {
+        done::<proto::Noted>(applied(
+            &mut state,
+            hold(node, &[(range, address, proto::RangeUse::Hosts)], None),
+        ));
+    }
+    let said: Vec<String> = host_addresses(&state)
+        .into_iter()
+        .map(|address| address.to_string())
+        .collect();
+    assert_eq!(said, ["198.51.100.9", "198.51.100.1"]);
+}
+
+#[test]
+fn a_port_pointed_elsewhere_keeps_its_place() {
+    let mut state = State::default();
+    for row in [port("p-b", Some("m-1")), port("p-a", Some("m-1"))] {
+        let Ok(_) = state.put::<Ports>(row);
+    }
+    done::<proto::PublicPort>(applied(
+        &mut state,
+        Change::PointPort(proto::PointPort {
+            port: String::from("p-b"),
+            to: None,
+        }),
+    ));
+    assert_eq!(ids::<Ports>(&state), ["p-b", "p-a"]);
+    assert_eq!(
+        state
+            .table::<Ports>()
+            .get(&String::from("p-b"))
+            .map(|port| port.to.clone()),
+        Some(None)
+    );
+}

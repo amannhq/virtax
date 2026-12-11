@@ -90,13 +90,7 @@ impl Service for Api {
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
         Ok(Response::new(ListAnswer {
-            networks: self
-                .state()
-                .table::<virtax_cluster::state::Networks>()
-                .in_order()
-                .filter(|network| matches(*network, request.matching.as_ref()))
-                .cloned()
-                .collect(),
+            networks: listed(&self.state(), &request),
         }))
     }
 
@@ -131,3 +125,16 @@ impl Service for Api {
 
 #[cfg(test)]
 mod range_tests;
+
+/// The networks a list answers, in the order they were made.
+fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Network> {
+    state
+        .table::<virtax_cluster::state::Networks>()
+        .in_order()
+        .filter(|network| matches(*network, request.matching.as_ref()))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod listed_tests;

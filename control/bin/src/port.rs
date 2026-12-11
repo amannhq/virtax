@@ -57,24 +57,7 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         Ok(Response::new(ListAnswer {
-            ports: self
-                .state()
-                .table::<virtax_cluster::state::Ports>()
-                .in_order()
-                .filter(|&port| {
-                    request
-                        .range
-                        .as_ref()
-                        .is_none_or(|range| *range == port.range)
-                })
-                .filter(|&port| {
-                    request.machine.as_ref().is_none_or(|machine| {
-                        port.to.as_ref().is_some_and(|to| to.machine == *machine)
-                    })
-                })
-                .filter(|port| matches(*port, request.matching.as_ref()))
-                .cloned()
-                .collect(),
+            ports: listed(&self.state(), &request),
         }))
     }
 
@@ -130,3 +113,28 @@ impl Service for Api {
             })
     }
 }
+
+/// The ports a list answers, in the order they were allocated.
+fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<PublicPort> {
+    state
+        .table::<virtax_cluster::state::Ports>()
+        .in_order()
+        .filter(|&port| {
+            request
+                .range
+                .as_ref()
+                .is_none_or(|range| *range == port.range)
+        })
+        .filter(|&port| {
+            request
+                .machine
+                .as_ref()
+                .is_none_or(|machine| port.to.as_ref().is_some_and(|to| to.machine == *machine))
+        })
+        .filter(|port| matches(*port, request.matching.as_ref()))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod listed_tests;

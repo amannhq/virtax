@@ -484,3 +484,44 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
         )]
     );
 }
+
+/// Two things of one kind written by one change are told in the order of
+/// their ids, whatever order the state holds them in, as when they were
+/// lists: changed ones first, then gone ones.
+#[test]
+fn things_changed_together_are_told_in_the_order_of_their_ids() {
+    let mut before = Whole::default();
+    for (id, port) in [("prt_b", 1), ("prt_a", 2)] {
+        assert!(
+            before
+                .put::<Ports>(PublicPort {
+                    id: String::from(id),
+                    port,
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+    }
+    let mut after = before.clone();
+    for id in ["prt_b", "prt_a"] {
+        edit::<Ports>(&mut after, id, |port| port.port += 10);
+    }
+    assert_eq!(
+        changed(&super::differences(&before, &after)),
+        [
+            (Of::Port, String::from("prt_a"), false),
+            (Of::Port, String::from("prt_b"), false),
+        ]
+    );
+    let mut emptied = before.clone();
+    for id in ["prt_b", "prt_a"] {
+        emptied.delete::<Ports>(&String::from(id));
+    }
+    assert_eq!(
+        changed(&super::differences(&before, &emptied)),
+        [
+            (Of::Port, String::from("prt_a"), true),
+            (Of::Port, String::from("prt_b"), true),
+        ]
+    );
+}
