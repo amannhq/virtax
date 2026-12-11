@@ -1,7 +1,7 @@
 pub(crate) mod entry;
 mod log;
 mod machine;
-mod made;
+pub(crate) mod made;
 #[cfg(feature = "telemetry")]
 pub mod metrics;
 #[cfg(not(feature = "telemetry"))]
@@ -20,6 +20,8 @@ pub mod metrics {
 
     pub fn copy_differed() {}
 
+    pub fn places_first_missed() {}
+
     pub fn copy_brought_up() {}
 
     pub fn copy_copied() {}
@@ -36,7 +38,8 @@ use crate::apply::Outcome;
 use crate::node::NodeName;
 
 pub use log::Log;
-pub use machine::{Current, Machine, Shared};
+pub(crate) use machine::receiving_place;
+pub use machine::{Current, Machine, Shared, Snapshot};
 pub use network::Network;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

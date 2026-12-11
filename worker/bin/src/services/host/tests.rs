@@ -3,11 +3,12 @@ use std::sync::Mutex;
 use super::*;
 
 const SERVE: &str = r#"#!/bin/sh
-printf '%s\n' "$@" > "$OUT/args.$$"
 env > "$OUT/env.$$"
 pwd > "$OUT/pwd.$$"
 id -u > "$OUT/uid.$$"
 id -G > "$OUT/groups.$$"
+printf '%s\n' "$@" > "$OUT/.args.$$"
+mv "$OUT/.args.$$" "$OUT/args.$$"
 if [ -n "$END" ]; then exit 3; fi
 exec sleep 600
 "#;

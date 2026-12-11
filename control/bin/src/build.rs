@@ -4,6 +4,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::Cluster;
 use virtax_cluster::proto::{Built, Noted, RaiseRules, change::Change};
+use virtax_cluster::state::{ControlApplies, ControlBuilds};
 
 use crate::api::Api;
 
@@ -17,8 +18,14 @@ pub async fn tell(api: Api, stop: CancellationToken) {
             () = tokio::time::sleep(EVERY) => {}
         }
         let state = api.state();
-        let recorded = state.control_builds.get(&own).cloned();
-        let applies = state.control_applies.get(&own).copied();
+        let recorded = state
+            .table::<ControlBuilds>()
+            .get(&own)
+            .map(|row| row.build.clone());
+        let applies = state
+            .table::<ControlApplies>()
+            .get(&own)
+            .map(|row| *row.applies());
         let told = virtax_cluster::rules::all_run(&state, virtax_cluster::BUILD)
             .then_some(virtax_cluster::APPLIES);
         if recorded.as_deref() == Some(virtax_cluster::BUILD) && (told.is_none() || applies == told)

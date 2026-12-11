@@ -1046,6 +1046,7 @@ async fn a_machine_with_almost_as_many_layers_as_a_region_may_have_moves_with_no
         .change(|state| {
             if let Some(m) = state.machines.get_mut(&id) {
                 m.moving = Some("worker-1".into());
+                m.held_still_at_most = Some(Duration::from_secs(60));
             }
         })
         .unwrap();

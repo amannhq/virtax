@@ -7,6 +7,7 @@ use openraft::vote::RaftLeaderId;
 use super::*;
 use crate::proto::{self, change::Change as Kind};
 use crate::raft::Proposal;
+use crate::state::Carried;
 
 fn id(index: u64) -> LogIdOf<Types> {
     LogIdOf::<Types>::new(CommittedLeaderIdOf::<Types>::new(1, 7), index)
@@ -82,6 +83,7 @@ impl Reference {
             applied: None,
             membership: StoredMembershipOf::<Types>::default(),
             state: State::default(),
+            touched: Default::default(),
         })
     }
 
@@ -392,7 +394,7 @@ async fn what_readers_have_is_the_state_as_applied_after_every_batch_of_a_long_r
                     last_membership: reference.0.membership.clone(),
                 };
                 machine
-                    .install_snapshot(&meta, reference.bytes())
+                    .install_snapshot(&meta, reference.bytes().into())
                     .await
                     .expect("the snapshot is installed");
                 same(&machine, &reference, &format!("{case}: after a snapshot"));
@@ -421,10 +423,10 @@ async fn what_readers_have_is_the_state_as_applied_after_every_batch_of_a_long_r
             same(&machine, &reference, &case);
             let state = &reference.0.state;
             for (seen, there) in reached.iter_mut().zip([
-                !state.points.is_empty(),
-                !state.carried.is_empty(),
-                !state.segments.is_empty(),
-                !state.volumes.is_empty(),
+                !state.table::<crate::state::Points>().is_empty(),
+                !state.table::<Carried>().is_empty(),
+                !state.segments().is_empty(),
+                !state.table::<crate::state::Volumes>().is_empty(),
             ]) {
                 *seen |= there;
             }
@@ -478,7 +480,7 @@ async fn a_snapshot_installed_while_a_reader_holds_a_copy_replaces_both_copies()
         last_membership: reference.0.membership.clone(),
     };
     machine
-        .install_snapshot(&meta, reference.bytes())
+        .install_snapshot(&meta, reference.bytes().into())
         .await
         .expect("installed");
     same(&machine, &reference, "after the snapshot");
@@ -605,7 +607,7 @@ async fn a_snapshot_set_aside_leaves_both_copies_as_they_were() {
         last_membership: StoredMembershipOf::<Types>::default(),
     };
     machine
-        .install_snapshot(&meta, newer.encode_to_vec())
+        .install_snapshot(&meta, newer.encode_to_vec().into())
         .await
         .expect("set aside");
     assert!(machine.shared().held().is_some(), "the node is held up");
@@ -706,9 +708,9 @@ async fn a_change_applied_before_an_error_is_in_what_readers_get_after_the_next_
             .shared()
             .current()
             .state
-            .networks
-            .iter()
-            .any(|network| network.id == "n-four"),
+            .table::<crate::state::Networks>()
+            .get(&String::from("n-four"))
+            .is_some(),
         "readers have the change applied before the error"
     );
     let next = vec![entry(6, change(6, &mut dice))];
@@ -999,7 +1001,7 @@ async fn a_copy_brought_up_runs_only_the_collections_that_changed_something() {
         reference
             .0
             .state
-            .segments
+            .segments()
             .iter()
             .all(|segment| matches!(segment.r#use, Some(proto::segment::Use::Free(_)))),
         "mem-a's place is free again in the state as applied"
@@ -1044,7 +1046,7 @@ async fn a_snapshot_drops_the_batches_and_what_was_noted_of_them() {
         last_membership: reference.0.membership.clone(),
     };
     machine
-        .install_snapshot(&meta, reference.bytes())
+        .install_snapshot(&meta, reference.bytes().into())
         .await
         .expect("installed");
     assert!(

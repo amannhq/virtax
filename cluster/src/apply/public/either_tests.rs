@@ -11,7 +11,7 @@ fn names(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| String::from(*name)).collect()
 }
 
-fn refused_for(state: &proto::State, asked: &[&str]) -> Option<String> {
+fn refused_for(state: &State, asked: &[&str]) -> Option<String> {
     provable(state, &names(asked), &either())
         .err()
         .map(|refusal| refusal.decode::<proto::OutsideZones>().unwrap().hostname)
@@ -19,14 +19,12 @@ fn refused_for(state: &proto::State, asked: &[&str]) -> Option<String> {
 
 #[test]
 fn an_issuer_that_proves_both_ways_refuses_only_what_neither_way_can_prove() {
-    let state = proto::State {
-        zones: vec![proto::Zone {
-            id: String::from("z-1"),
-            domain: String::from("staging.virtax.dev"),
-            ..Default::default()
-        }],
+    let mut state = State::default();
+    let Ok(_) = state.put::<crate::state::Zones>(proto::Zone {
+        id: String::from("z-1"),
+        domain: String::from("staging.virtax.dev"),
         ..Default::default()
-    };
+    });
     assert_eq!(refused_for(&state, &["api.staging.virtax.dev"]), None);
     assert_eq!(
         refused_for(&state, &["demo3.virtax.dev"]),

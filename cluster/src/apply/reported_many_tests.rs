@@ -208,12 +208,18 @@ fn a_worker_s_reports_in_one_change_are_applied_in_their_order_each_as_if_alone(
     assert_eq!(refused(&told.outcomes[3]), None);
     assert!(
         state
-            .taken
-            .iter()
+            .table::<Taken>()
+            .in_order()
             .any(|taken| taken.point == "m1.h1" && taken.kept)
     );
     assert_eq!(
-        state.reported[0].sequence, 4,
+        state
+            .table::<crate::state::ReportedUpTo>()
+            .in_order()
+            .next()
+            .unwrap()
+            .sequence,
+        4,
         "the last report counts as told"
     );
 }
@@ -231,8 +237,8 @@ fn a_report_in_a_batch_not_newer_than_one_applied_is_passed_over() {
     );
     assert_eq!(told.outcomes.len(), 2);
     assert!(
-        state.segments.iter().all(|segment| segment.at != 0),
+        state.segments().iter().all(|segment| segment.at != 0),
         "a report older than the last applied is not applied again"
     );
-    assert!(state.segments.iter().any(|segment| segment.at == 1 << 26));
+    assert!(state.segments().iter().any(|segment| segment.at == 1 << 26));
 }

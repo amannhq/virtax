@@ -1,4 +1,5 @@
 use super::{Answer, Applied, Refusal, given, malformed, proto, worker_at};
+use crate::state::{Pool, PoolSize, PoolSizes, Pools, State};
 
 pub const PIECE: u64 = 64 << 30;
 
@@ -6,26 +7,22 @@ fn overlaps(a: &proto::PoolStretch, b: &proto::PoolStretch) -> bool {
     a.pool == b.pool && a.from < b.to && b.from < a.to
 }
 
-fn handed(state: &proto::State) -> Vec<&proto::PoolStretch> {
+fn handed(state: &State) -> Vec<&proto::PoolStretch> {
     state
-        .pools
-        .values()
-        .flat_map(|pool| &pool.stretches)
+        .table::<Pools>()
+        .in_order()
+        .flat_map(|pool| &pool.pool().stretches)
         .collect()
 }
 
 /// What of the stretches a worker tells is held by no other node: the parts
 /// another node holds are left out, so that no place has two holders.
-pub fn unheld(
-    state: &proto::State,
-    node: &str,
-    told: Vec<proto::PoolStretch>,
-) -> Vec<proto::PoolStretch> {
+pub fn unheld(state: &State, node: &str, told: Vec<proto::PoolStretch>) -> Vec<proto::PoolStretch> {
     let others: Vec<&proto::PoolStretch> = state
-        .pools
-        .iter()
-        .filter(|(holder, _)| holder.as_str() != node)
-        .flat_map(|(_, pool)| &pool.stretches)
+        .table::<Pools>()
+        .in_order()
+        .filter(|pool| pool.node != node)
+        .flat_map(|pool| &pool.pool().stretches)
         .collect();
     let mut left = told;
     for other in others {
@@ -55,7 +52,7 @@ pub fn unheld(
     left
 }
 
-fn free_pieces(state: &proto::State, pool: &str, size: u64) -> Vec<proto::PoolStretch> {
+fn free_pieces(state: &State, pool: &str, size: u64) -> Vec<proto::PoolStretch> {
     let taken = handed(state);
     (0..size.div_ceil(PIECE))
         .map(|at| proto::PoolStretch {
@@ -67,14 +64,17 @@ fn free_pieces(state: &proto::State, pool: &str, size: u64) -> Vec<proto::PoolSt
         .collect()
 }
 
-pub fn wanted(state: &mut proto::State, report: proto::reported::RoomWanted) -> Applied {
+pub fn wanted(state: &mut State, report: proto::reported::RoomWanted) -> Applied {
     given(&report.node, "the worker that wants room")?;
     worker_at(state, &report.node)?;
-    let mut volumes: Vec<(&String, &u64)> = state.pool_sizes.iter().collect();
-    volumes.sort();
+    let volumes: Vec<(String, u64)> = state
+        .table::<PoolSizes>()
+        .in_order()
+        .map(|size| (size.volume.clone(), size.size))
+        .collect();
     let piece = volumes
         .iter()
-        .map(|(pool, size)| free_pieces(state, pool, **size))
+        .map(|(pool, size)| free_pieces(state, pool, *size))
         .filter(|free| !free.is_empty())
         .max_by_key(|free| {
             (
@@ -85,20 +85,20 @@ pub fn wanted(state: &mut proto::State, report: proto::reported::RoomWanted) -> 
         .and_then(|free| free.into_iter().next())
         .ok_or_else(|| Refusal::from(proto::PoolFull {}))?;
     let segment = state
-        .pools
-        .values()
-        .map(|pool| pool.segment)
+        .table::<Pools>()
+        .in_order()
+        .map(|pool| pool.pool().segment)
         .max()
         .unwrap_or(0);
-    state
-        .pools
-        .entry(report.node)
-        .or_insert_with(|| proto::WorkerPool {
+    let mut pool = state.table::<Pools>().get(&report.node).map_or_else(
+        || proto::WorkerPool {
             stretches: Vec::new(),
             segment,
-        })
-        .stretches
-        .push(piece.clone());
+        },
+        |pool| pool.pool().clone(),
+    );
+    pool.stretches.push(piece.clone());
+    let Ok(_) = state.put::<Pools>(Pool::new(report.node, pool));
     Ok(Answer::of(&proto::RoomHanded { piece: Some(piece) }))
 }
 
@@ -110,7 +110,7 @@ pub fn given_back(state: &mut crate::state::State, report: proto::reported::Room
     if piece.from >= piece.to {
         return Err(malformed("a piece that is not empty"));
     }
-    let Some(pool) = state.pools.get(&report.node) else {
+    let Some(pool) = state.table::<Pools>().get(&report.node).map(Pool::pool) else {
         return Err(malformed("a piece the worker has been handed"));
     };
     let Some(at) = pool.stretches.iter().position(|stretch| {
@@ -122,7 +122,11 @@ pub fn given_back(state: &mut crate::state::State, report: proto::reported::Room
     if used {
         return Err(malformed("a piece none of the worker's segments is in"));
     }
-    let Some(pool) = state.pools.get_mut(&report.node) else {
+    let Some(mut pool) = state
+        .table::<Pools>()
+        .get(&report.node)
+        .map(|pool| pool.pool().clone())
+    else {
         return Err(malformed("a piece the worker has been handed"));
     };
     let stretch = pool.stretches.remove(at);
@@ -135,13 +139,18 @@ pub fn given_back(state: &mut crate::state::State, report: proto::reported::Room
             });
         }
     }
+    let Ok(_) = state.put::<Pools>(Pool::new(report.node, pool));
     Ok(Answer::of(&proto::Noted {}))
 }
 
-pub fn seen(state: &mut proto::State, volumes: &[proto::PoolSeen]) {
+pub fn seen(state: &mut State, volumes: &[proto::PoolSeen]) {
     for volume in volumes {
-        let size = state.pool_sizes.entry(volume.pool.clone()).or_default();
-        *size = (*size).max(volume.size);
+        let size = state
+            .table::<PoolSizes>()
+            .get(&volume.pool)
+            .map_or(0, |known| known.size)
+            .max(volume.size);
+        let Ok(_) = state.put::<PoolSizes>(PoolSize::new(volume.pool.clone(), size));
     }
 }
 

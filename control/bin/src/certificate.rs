@@ -15,7 +15,6 @@ use virtax_control_api::certificate::{
 };
 use virtax_machine::proto::{NoSuchSecret, SecretRef};
 use x509_parser::extensions::GeneralName;
-use x509_parser::pem::parse_x509_pem;
 
 use crate::api::{Api, Kind, new_id, now};
 use crate::failure::refused;
@@ -29,13 +28,16 @@ pub struct Read {
 
 pub fn read(certificate: &[u8], key: &[u8]) -> Option<Read> {
     let key = PrivateKeyDer::from_pem_slice(key).ok()?;
-    let (_, pem) = parse_x509_pem(certificate).ok()?;
-    let parsed = pem.parse_x509().ok()?;
+    let chain = CertificateDer::pem_slice_iter(certificate)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let first = chain.first()?.clone();
+    let (_, parsed) = x509_parser::parse_x509_certificate(&first).ok()?;
     let signing = rustls::crypto::ring::default_provider()
         .key_provider
         .load_private_key(key)
         .ok()?;
-    CertifiedKey::new(vec![CertificateDer::from(pem.contents.clone())], signing)
+    CertifiedKey::new(vec![first.clone()], signing)
         .keys_match()
         .ok()?;
     let mut hostnames: Vec<String> = parsed
@@ -65,7 +67,8 @@ pub fn read(certificate: &[u8], key: &[u8]) -> Option<Read> {
 }
 
 impl Api {
-    fn secret(&self, secret: &SecretRef) -> Result<Vec<u8>, Status> {
+    /// The secret's value, opened, and the sealed value it was opened from.
+    fn secret(&self, secret: &SecretRef) -> Result<(Vec<u8>, Vec<u8>), Status> {
         let missing = || {
             refused(&NoSuchSecret {
                 secret: Some(secret.clone()),
@@ -73,19 +76,16 @@ impl Api {
         };
         let state = self.state();
         let sealed = state
-            .stores
-            .iter()
-            .find(|kept| {
-                kept.store
-                    .as_ref()
-                    .is_some_and(|store| store.id == secret.store)
-            })
+            .table::<virtax_cluster::state::Stores>()
+            .get(&secret.store)
             .and_then(|kept| kept.sealed.get(&secret.name))
             .ok_or_else(missing)?;
         let key = self.cluster.common().kek.as_ref().ok_or_else(|| {
             Status::failed_precondition("the configuration has no kek to keep secrets with")
         })?;
-        virtax_cluster::kek::open(key, sealed).map_err(|error| Status::internal(error.to_string()))
+        let opened = virtax_cluster::kek::open(key, sealed)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok((opened, sealed.clone()))
     }
 }
 
@@ -100,7 +100,9 @@ impl Service for Api {
         crate::given::Given::given(&request)?;
         let certificate = request.certificate.unwrap_or_default();
         let key = request.key.unwrap_or_default();
-        let read = read(&self.secret(&certificate)?, &self.secret(&key)?).ok_or_else(|| {
+        let (certificate_pem, certificate_read) = self.secret(&certificate)?;
+        let (key_pem, key_read) = self.secret(&key)?;
+        let read = read(&certificate_pem, &key_pem).ok_or_else(|| {
             refused(&NotACertificate {
                 certificate: Some(certificate.clone()),
                 key: Some(key.clone()),
@@ -117,6 +119,8 @@ impl Service for Api {
                 nanos: 0,
             }),
             described: request.described,
+            certificate_read,
+            key_read,
         }))
         .await
         .map(Response::new)
@@ -141,11 +145,9 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         self.state()
-            .certificates
-            .iter()
-            .cloned()
-            .filter_map(|kept| kept.certificate)
-            .find(|certificate| certificate.id == request.certificate)
+            .table::<virtax_cluster::state::Certificates>()
+            .get(&request.certificate)
+            .and_then(|kept| kept.certificate.clone())
             .map(Response::new)
             .ok_or_else(|| {
                 refused(&NoSuchCertificate {
@@ -164,9 +166,8 @@ impl Service for Api {
         Ok(Response::new(ListAnswer {
             certificates: self
                 .state()
-                .certificates
-                .iter().cloned()
-                .filter_map(|kept| kept.certificate)
+                .taken_order::<virtax_cluster::state::Certificates>()
+                .filter_map(|kept| kept.certificate.clone())
                 .filter(|certificate| {
                     request.issuer.as_ref().is_none_or(|issuer| {
                         matches!(&certificate.source, Some(Source::Issuer(from)) if from.issuer == *issuer)
@@ -204,10 +205,9 @@ impl Service for Api {
         crate::given::Given::given(&request)?;
         self.until_found(|state| {
             match state
-                .certificates
-                .iter()
-                .filter_map(|kept| kept.certificate.as_ref())
-                .find(|certificate| certificate.id == request.certificate)
+                .table::<virtax_cluster::state::Certificates>()
+                .get(&request.certificate)
+                .and_then(|kept| kept.certificate.as_ref())
             {
                 None => Some(Err(refused(&NoSuchCertificate {
                     certificate: request.certificate.clone(),
@@ -271,6 +271,70 @@ mod tests {
         ($name:literal) => {
             include_bytes!(concat!("../tests/fixtures/given/", $name, ".pem")).as_slice()
         };
+    }
+
+    #[test]
+    fn the_certificate_secret_is_read_as_the_ingress_reads_it() {
+        let taken = [
+            (
+                "a key block before the certificate",
+                given!("rsa.key-first"),
+                given!("rsa.key"),
+            ),
+            (
+                "EC parameters before the certificate",
+                given!("p256.parameters-first"),
+                given!("p256.key"),
+            ),
+        ];
+        for (what, certificate, key) in taken {
+            assert!(read(certificate, key).is_some(), "{what}");
+        }
+        let refused = [
+            (
+                "a certificate labelled X509 CERTIFICATE",
+                given!("rsa.x509-label"),
+                given!("rsa.key"),
+            ),
+            (
+                "a certificate labelled TRUSTED CERTIFICATE",
+                given!("rsa.trusted"),
+                given!("rsa.key"),
+            ),
+            (
+                "RSA of 8192 bits, PKCS#8",
+                given!("rsa8192"),
+                given!("rsa8192.key"),
+            ),
+            (
+                "RSA of 8192 bits, PKCS#1",
+                given!("rsa8192"),
+                given!("rsa8192.pkcs1.key"),
+            ),
+            (
+                "P-256 without its public key, SEC1",
+                given!("p256"),
+                given!("p256.no-public.sec1.key"),
+            ),
+            (
+                "P-256 without its public key, PKCS#8",
+                given!("p256"),
+                given!("p256.no-public.key"),
+            ),
+            (
+                "P-256 with explicit curve parameters, SEC1",
+                given!("p256"),
+                given!("p256.explicit.sec1.key"),
+            ),
+            (
+                "P-256 with explicit curve parameters, PKCS#8",
+                given!("p256"),
+                given!("p256.explicit.key"),
+            ),
+        ];
+        for (what, certificate, key) in refused {
+            assert_eq!(read(certificate, key), None, "{what}");
+        }
     }
 
     #[test]

@@ -86,7 +86,8 @@ fn table() -> Vec<Sent> {
                 matches!(
                     e,
                     Error::Invalid(Invalid::OverLimit {
-                        what: Limited::Tags
+                        what: Limited::Tags,
+                        ..
                     })
                 )
             },
@@ -105,7 +106,8 @@ fn table() -> Vec<Sent> {
                 matches!(
                     e,
                     Error::Invalid(Invalid::OverLimit {
-                        what: Limited::From
+                        what: Limited::From,
+                        ..
                     })
                 )
             },
@@ -661,15 +663,15 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::ResourceExhausted,
-            sentence: "every address machines can be given is taken",
+            sentence: "no address of the machines' block is free",
             name: "virtax.cluster.NoAddressFree",
             detail: cluster::NoAddressFree {
                 block: "10.0.0.0/24".into(),
             }
             .encode_to_vec(),
-            shown: &[],
+            shown: &["block 10.0.0.0/24"],
             class: Class::Exhausted,
-            is: |e| matches!(e, Error::Exhausted(Exhausted::NoAddressFree)),
+            is: |e| matches!(e, Error::Exhausted(Exhausted::NoAddressFree { block }) if block == "10.0.0.0/24"),
         },
         Sent {
             code: Code::ResourceExhausted,

@@ -389,15 +389,11 @@ impl Serialize for Error {
         )?;
         out.field("reason", &self.reason())?;
         match self {
+            Self::Exhausted(Exhausted::NoAddressFree { block }) => out.field("block", block)?,
             Self::Invalid(failure) => invalid(failure, &mut out)?,
             Self::Missing(failure) => missing(failure, &mut out)?,
             Self::Conflict(failure) => conflict(failure, &mut out)?,
-            Self::Exhausted(
-                Exhausted::NoRoom
-                | Exhausted::NoAddressFree
-                | Exhausted::PoolFull
-                | Exhausted::Other { .. },
-            )
+            Self::Exhausted(Exhausted::NoRoom | Exhausted::PoolFull | Exhausted::Other { .. })
             | Self::Forbidden(
                 Forbidden::Unproven | Forbidden::NeedsPerson | Forbidden::Other { .. },
             )
@@ -444,7 +440,7 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
         Invalid::NothingToRun { disk } => out.field("disk", disk),
         Invalid::NotSmaller { size } => out.field("size", size),
         Invalid::NotASignal { signal } => out.field("signal", signal),
-        Invalid::OverLimit { what } => out.field("what", what),
+        Invalid::OverLimit { what, .. } => out.field("what", what),
         Invalid::NotGiven { field } => out.field("field", field),
         Invalid::RuleNotRead { rule, what } => {
             out.field("rule", rule)?;
@@ -512,6 +508,7 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
             out.field("range", range)?;
             out.field("addresses", addresses)
         }
+        Invalid::NotABlock { block } => out.field("block", block),
         Invalid::NotOfTheNetwork { address, range } => {
             out.field("address", address)?;
             out.field("range", range)
@@ -556,6 +553,7 @@ fn missing<M: SerializeMap>(failure: &Missing, out: &mut Object<M>) -> Result<()
         Missing::NoSuchIssuer { issuer } => out.field("issuer", issuer),
         Missing::NoSuchCertificate { certificate } => out.field("certificate", certificate),
         Missing::NothingListens => Ok(()),
+        Missing::NoSuchExec { exec } => out.field("exec", exec),
         Missing::NoSuchGuestService { service }
         | Missing::NoSuchHostService { service }
         | Missing::NoSuchService { service } => out.field("service", service),
@@ -641,6 +639,7 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
         }
         Conflict::KeyTwice { key } => out.field("key", key),
         Conflict::NotMoving { machine } => out.field("machine", machine),
+        Conflict::ExecNameTaken { exec } => out.field("exec", exec),
         Conflict::CannotFollow { applies, agreed } => {
             out.field("applies", applies)?;
             out.field("agreed", agreed)

@@ -1,6 +1,6 @@
 use super::super::{Outcome, apply_to};
 use super::proto;
-use crate::state::State;
+use crate::state::{PoolSize, PoolSizes, Pools, State};
 use proto::change::Change;
 use proto::reported::Reported;
 
@@ -52,7 +52,12 @@ fn told(state: &mut State, node: &str, segment: u64) {
 }
 
 fn segment_of(state: &State, node: &str) -> u64 {
-    state.pools[node].segment
+    state
+        .table::<Pools>()
+        .get(&String::from(node))
+        .expect("its pool")
+        .pool()
+        .segment
 }
 
 #[test]
@@ -60,7 +65,7 @@ fn a_worker_s_pool_record_says_its_segment_size_however_it_was_made() {
     let mut state = State::default();
     join(&mut state, "w1");
     join(&mut state, "w2");
-    state.pool_sizes.insert(String::from("pool-a"), 1 << 40);
+    let _ = state.put::<PoolSizes>(PoolSize::new(String::from("pool-a"), 1 << 40));
     want(&mut state, "w1");
     assert_eq!(
         segment_of(&state, "w1"),
