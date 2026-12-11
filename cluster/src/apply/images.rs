@@ -2,11 +2,10 @@ use super::{
     Answer, Applied, Refusal, chain_layer, changed_disk, disk_at, disk_layer, malformed, model,
     noted, proto, stored, update_disk, volume, volumes_with,
 };
-use crate::state::{Images, Makings, State, UnmadeImage, Volumes};
+use crate::state::{ImageByLayer, Images, Makings, PoolPlaces, Rows, State, UnmadeImage, Volumes};
 use proto::chain_layer::Is;
-use std::collections::HashSet;
-
-use super::pool::Quickly;
+use proto::stored_layer_name::Name;
+use std::collections::BTreeSet;
 
 struct Digest<'a> {
     hex: &'a str,
@@ -44,37 +43,115 @@ fn old_name(layer: &str) -> bool {
         .is_some_and(|(_, last)| !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-/// The images' layers that some volume's chain names.
-fn named_images(state: &State) -> HashSet<&str, Quickly> {
+fn named(state: &State, layer: &str) -> bool {
+    volumes_with(state, layer).next().is_some()
+}
+
+fn unsettled_one(state: &State, image: &proto::ImageLayer) -> Option<(String, bool)> {
+    let making = state.table::<Makings>();
+    let named = named(state, &image.layer);
+    let idle_reset = !named && (image.made || !image.maker.is_empty());
+    let stuck = named
+        && !image.made
+        && old_name(&image.layer)
+        && !super::pool::has_segments(state, &super::disk_layer(&image.layer))
+        && volumes_with(state, &image.layer).all(|volume| making.get(&volume.name).is_some());
+    (idle_reset || stuck).then(|| (image.digest.clone(), idle_reset))
+}
+
+/// The images a change may have left to settle, by digest: those it wrote,
+/// and those whose layer a written volume's chain names or named, a written
+/// making's volume names, or a written place holds or held; `None` when a
+/// kind was taken in whole, and every image is one.
+fn touched_images(state: &State) -> Option<BTreeSet<String>> {
+    let touched = state.touched();
+    let mut digests = BTreeSet::new();
+    let mut layers = BTreeSet::new();
+    match touched.of::<Images>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => digests.extend(
+            written
+                .iter()
+                .filter(|(_, wrote)| wrote.after.is_some())
+                .map(|(digest, _)| digest.clone()),
+        ),
+        None => {}
+    }
+    match touched.of::<Volumes>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => {
+            for wrote in written.values() {
+                for placed in wrote.before.iter().chain(&wrote.after) {
+                    layers.extend(placed.row.chain.iter().map(|layer| layer.layer.clone()));
+                }
+            }
+        }
+        None => {}
+    }
+    match touched.of::<Makings>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => {
+            for disk in written.keys() {
+                if let Some(volume) = state.table::<Volumes>().get(disk) {
+                    layers.extend(volume.chain.iter().map(|layer| layer.layer.clone()));
+                }
+            }
+        }
+        None => {}
+    }
+    match touched.of::<PoolPlaces>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => {
+            for wrote in written.values() {
+                for placed in wrote.before.iter().chain(&wrote.after) {
+                    if let Some(proto::StoredLayerName {
+                        name: Some(Name::Disk(layer)),
+                    }) = super::pool::layer_of(&placed.row)
+                    {
+                        layers.insert(layer.clone());
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    let images = state.table::<Images>();
+    for layer in layers {
+        digests.extend(
+            images
+                .by::<ImageByLayer>(layer.clone()..=layer)
+                .map(|image| image.digest.clone()),
+        );
+    }
+    Some(digests)
+}
+
+fn walked(state: &State) -> Vec<(String, bool)> {
     state
         .table::<Images>()
         .in_order()
-        .map(|image| image.layer.as_str())
-        .filter(|layer| volumes_with(state, layer).next().is_some())
+        .filter_map(|image| unsettled_one(state, image))
         .collect()
 }
 
 /// The image layers to give a fresh name, by digest, each with whether it
 /// is an idle one to reset (else a stuck one whose volumes are moved to the
-/// new name).
-fn unsettled(state: &State) -> Vec<(String, bool)> {
-    let named = named_images(state);
-    let making = state.table::<Makings>();
-    state
-        .table::<Images>()
-        .in_order()
-        .filter_map(|image| {
-            let named = named.contains(image.layer.as_str());
-            let idle_reset = !named && (image.made || !image.maker.is_empty());
-            let stuck = named
-                && !image.made
-                && old_name(&image.layer)
-                && !super::pool::has_segments(state, &super::disk_layer(&image.layer))
-                && volumes_with(state, &image.layer)
-                    .all(|volume| making.get(&volume.name).is_some());
-            (idle_reset || stuck).then(|| (image.digest.clone(), idle_reset))
-        })
-        .collect()
+/// new name), in the images' order.
+pub(crate) fn unsettled(state: &State) -> Vec<(String, bool)> {
+    let found = match touched_images(state) {
+        None => walked(state),
+        Some(digests) => state
+            .table::<Images>()
+            .in_order_of(&digests)
+            .filter_map(|image| unsettled_one(state, image))
+            .collect(),
+    };
+    debug_assert_eq!(
+        found,
+        walked(state),
+        "the images a change touched are the walk's"
+    );
+    found
 }
 
 pub fn settle(state: &mut State) {
@@ -127,10 +204,9 @@ pub fn forget_unmade(state: &mut State) {
     if unsure.is_empty() {
         return;
     }
-    let named = named_images(state);
     let gone: Vec<String> = unsure
         .into_iter()
-        .filter(|(_, layer)| !named.contains(layer.as_str()))
+        .filter(|(_, layer)| !named(state, layer))
         .map(|(digest, _)| digest)
         .collect();
     for digest in gone {
