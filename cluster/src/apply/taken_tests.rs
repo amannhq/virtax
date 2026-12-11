@@ -1,6 +1,11 @@
 use super::*;
 use prost::Message;
 
+/// A change applied as a node applies it, to the whole state.
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -15,7 +20,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
 }
 
 fn report(state: &mut State, reported: Reported) -> Outcome {
-    apply_to(
+    apply(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -37,7 +42,7 @@ fn transition(state: &mut State, machine: &str, to: Phase) {
 
 fn cluster() -> State {
     let mut state = State::default();
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -46,7 +51,7 @@ fn cluster() -> State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply_to(
+    done::<model::Network>(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -90,7 +95,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
 
 fn hibernating(state: &mut State, machines: &[(&str, &str)]) {
     for (machine, address) in machines {
-        done::<model::Disk>(apply_to(
+        done::<model::Disk>(apply(
             state,
             change(Change::CreateDisk(proto::CreateDisk {
                 id: format!("{machine}-disk"),
@@ -109,12 +114,12 @@ fn hibernating(state: &mut State, machines: &[(&str, &str)]) {
                 says: None,
             }),
         ));
-        done::<proto::Placed>(apply_to(
+        done::<proto::Placed>(apply(
             state,
             efi_machine(machine, &format!("{machine}-disk"), address),
         ));
         transition(state, machine, Phase::Running);
-        done::<proto::Wanted>(apply_to(
+        done::<proto::Wanted>(apply(
             state,
             change(Change::HibernateMachine(proto::HibernateMachine {
                 machine: String::from(*machine),

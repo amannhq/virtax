@@ -1,5 +1,10 @@
 use super::*;
 
+/// A change applied as a node applies it, to the whole state.
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -24,7 +29,7 @@ fn refused(outcome: Outcome) -> String {
 fn cluster() -> State {
     let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
-        done(apply_to(
+        done(apply(
             &mut state,
             change(Change::Join(proto::JoinNode {
                 name: String::from(name),
@@ -33,7 +38,7 @@ fn cluster() -> State {
                 applies: None,
             })),
         ));
-        done(apply_to(
+        done(apply(
             &mut state,
             change(Change::Health(proto::FoundHealth {
                 node: String::from(name),
@@ -41,14 +46,14 @@ fn cluster() -> State {
             })),
         ));
     }
-    done(apply_to(
+    done(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
             ..Default::default()
         })),
     ));
-    done(apply_to(
+    done(apply(
         &mut state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from("d1"),
@@ -58,7 +63,7 @@ fn cluster() -> State {
             ..Default::default()
         })),
     ));
-    done(apply_to(
+    done(apply(
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
@@ -69,7 +74,7 @@ fn cluster() -> State {
             ..Default::default()
         })),
     ));
-    done(apply_to(
+    done(apply(
         &mut state,
         change(Change::CreateMachine(proto::CreateMachine {
             id: String::from("m1"),
@@ -95,7 +100,7 @@ fn cluster() -> State {
             ..Default::default()
         })),
     ));
-    done(apply_to(
+    done(apply(
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Transition(proto::Transition {
@@ -121,7 +126,7 @@ fn host(state: &mut State, id: &str, machine: &str, wakes: Option<bool>) -> prot
         ..Default::default()
     };
     create.set_mode(proto::Mode::Pass);
-    done(apply_to(state, change(Change::CreateHost(create))))
+    done(apply(state, change(Change::CreateHost(create))))
         .decode()
         .unwrap()
 }
@@ -158,9 +163,9 @@ fn a_host_that_wakes_its_hibernated_machine_wakes_it_as_machine_wake_would() {
     host(&mut state, "h-wakes", "m1", Some(true));
     let start = hibernated(state);
     let mut by_host = start.clone();
-    let woken = apply_to(&mut by_host, wake_for("h-wakes", "m1"));
+    let woken = apply(&mut by_host, wake_for("h-wakes", "m1"));
     let mut by_caller = start.clone();
-    let asked = apply_to(
+    let asked = apply(
         &mut by_caller,
         change(Change::WakeMachine(proto::WakeMachine {
             machine: String::from("m1"),
@@ -222,7 +227,7 @@ fn a_node_can_wake_nothing_a_host_that_wakes_does_not_point_at() {
         ),
     ] {
         let mut after = start.clone();
-        assert_eq!(refused(apply_to(&mut after, asked)), why, "{case}");
+        assert_eq!(refused(apply(&mut after, asked)), why, "{case}");
         assert!(after == start, "{case}: a refused wake changes nothing");
     }
 }
@@ -230,7 +235,7 @@ fn a_node_can_wake_nothing_a_host_that_wakes_does_not_point_at() {
 #[test]
 fn a_move_carries_the_longest_it_may_hold_the_machine_still() {
     let mut state = cluster();
-    let placed: proto::Placed = done(apply_to(
+    let placed: proto::Placed = done(apply(
         &mut state,
         change(Change::MoveMachine(proto::MoveMachine {
             machine: String::from("m1"),

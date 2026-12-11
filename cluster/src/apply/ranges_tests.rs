@@ -1,10 +1,15 @@
 use super::*;
 use model::port_or_range::PortOrRange;
 
+/// A change applied as a node applies it, to the whole state.
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 const SHARED: &str = "109.94.97.83";
 
 fn run(state: &mut State, change: Change) -> Outcome {
-    apply_to(
+    apply(
         state,
         proto::Change {
             change: Some(change),

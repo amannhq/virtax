@@ -1,6 +1,11 @@
 use super::*;
 use prost::Message;
 
+/// A change applied as a node applies it, to the whole state.
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -15,7 +20,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
 }
 
 fn report(state: &mut State, reported: Reported) -> Outcome {
-    apply_to(
+    apply(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -37,7 +42,7 @@ fn transition(state: &mut State, machine: &str, to: Phase) {
 
 fn cluster() -> State {
     let mut state = State::default();
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -46,7 +51,7 @@ fn cluster() -> State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply_to(
+    done::<model::Network>(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -88,7 +93,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
 }
 
 fn disk(state: &mut State, id: &str) {
-    done::<model::Disk>(apply_to(
+    done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -119,7 +124,7 @@ fn refused(outcome: Outcome) -> Refusal {
 #[test]
 fn a_stopped_machine_is_on_no_worker_and_a_start_places_it_anew() {
     let mut state = cluster();
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w2"),
@@ -129,10 +134,10 @@ fn a_stopped_machine_is_on_no_worker_and_a_start_places_it_anew() {
         })),
     ));
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     assert!(state.machines[0].on.is_some());
-    done::<proto::Wanted>(apply_to(
+    done::<proto::Wanted>(apply(
         &mut state,
         change(Change::StopMachine(proto::StopMachine {
             machine: String::from("m1"),
@@ -156,10 +161,10 @@ fn a_stopped_machine_is_on_no_worker_and_a_start_places_it_anew() {
         }))
     };
     assert_eq!(
-        refused(apply_to(&mut state, start("nowhere"))).detail_type,
+        refused(apply(&mut state, start("nowhere"))).detail_type,
         "virtax.cluster.NoSuchNode"
     );
-    done::<proto::Wanted>(apply_to(&mut state, start("w2")));
+    done::<proto::Wanted>(apply(&mut state, start("w2")));
     assert_eq!(state.machines[0].on.as_deref(), Some("w2"));
     assert_eq!(state.machines[0].wanted(), Phase::Running);
 }
