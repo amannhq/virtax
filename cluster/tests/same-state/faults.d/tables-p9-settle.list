@@ -2,7 +2,7 @@
 settling-takes-the-failed|cluster/src/state/disks.rs|a failed disk is held as settling, so the settle of copies makes it ready|s/\(!disk\.ready && disk\.failed\.is_none\(\)\)/(!disk.ready)/
 settling-takes-the-failed-unit@apply::disks_tests|cluster/src/state/disks.rs|a failed disk is held as settling, so the settle of copies makes it ready|s/\(!disk\.ready && disk\.failed\.is_none\(\)\)/(!disk.ready)/
 settling-misses-the-frozen|cluster/src/state/disks.rs|a frozen disk not yet ready is not held as settling|s/\(!disk\.ready && disk\.failed\.is_none\(\)\)/(!disk.ready \&\& !disk.frozen \&\& disk.failed.is_none())/
-settling-misses-the-frozen-unit@apply::|cluster/src/state/disks.rs|a frozen disk not yet ready is not held as settling|s/\(!disk\.ready && disk\.failed\.is_none\(\)\)/(!disk.ready \&\& !disk.frozen \&\& disk.failed.is_none())/
+settling-misses-the-frozen-unit@apply::point_tests|cluster/src/state/disks.rs|a frozen disk not yet ready is not held as settling|s/\(!disk\.ready && disk\.failed\.is_none\(\)\)/(!disk.ready \&\& !disk.frozen \&\& disk.failed.is_none())/
 settling-holds-nothing|cluster/src/state/disks.rs|no disk is held as settling, so no copy is ever made ready by the settle|s/\(!disk\.ready && disk\.failed\.is_none\(\)\)/(false)/
 settling-holds-nothing-unit@apply::copy_tests|cluster/src/state/disks.rs|no disk is held as settling, so no copy is ever made ready by the settle|s/\(!disk\.ready && disk\.failed\.is_none\(\)\)/(false)/
 waiting-takes-the-unready|cluster/src/state/disks.rs|a disk not yet ready that waits is held as waiting, so its reason is forgotten at once|s/\(disk\.ready && disk\.waiting\.is_some\(\)\)/(disk.waiting.is_some())/
