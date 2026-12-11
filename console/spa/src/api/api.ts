@@ -46,6 +46,7 @@ import type { Unreachable } from "./types/inside";
 import type { BlockName, BootBlockStays, Bytes, MachineId, NameInUse, NetName, NoSuchDevice, NoSuchMachine, OverMost, Phase, WrongPhase } from "./types/machine";
 import type {
   AddressTaken,
+  NotOfTheNetwork,
   Described,
   Device,
   Disk,
@@ -180,6 +181,7 @@ export type Api = {
       | DiskInUse
       | DiskFrozen
       | AddressTaken
+      | NotOfTheNetwork
       | Mismatch
       | NoSuchNode
       | NotWorker
@@ -201,7 +203,7 @@ export type Api = {
     resize(request: { machine: MachineId; cpus?: number; memory?: Bytes }): Answer<Placed | NoSuchMachine | WrongPhase | OverMost | NoLeader>;
     plug(
       request: { machine: MachineId; device: Device },
-    ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | NoSuchDisk | NotReady | DiskInUse | DiskNotLetGo | DiskFrozen | NoSuchNetwork | AddressTaken | NoLeader>;
+    ): Answer<Placed | NoSuchMachine | WrongPhase | NameInUse | NoSuchDisk | NotReady | DiskInUse | DiskNotLetGo | DiskFrozen | NoSuchNetwork | AddressTaken | NotOfTheNetwork | NoLeader>;
     unplug(request: { machine: MachineId; name: BlockName | NetName }): Answer<Placed | NoSuchMachine | WrongPhase | NoSuchDevice | BootBlockStays | NoLeader>;
     egress(request: { machine: MachineId; net: NetName; egress: Egress }): Answer<Placed | NoSuchMachine | NoSuchDevice | NoLeader>;
     names(request: { machine: MachineId; net: NetName; names: InternalName[] }): Answer<Placed | NoSuchMachine | NoSuchDevice | OverLimit | NoLeader>;

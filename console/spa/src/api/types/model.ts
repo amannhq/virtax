@@ -146,6 +146,7 @@ export type NothingToRun = Invalid<"no command was given, and the boot disk was 
 export type NotSmaller = Invalid<"a disk can be made larger, never smaller", { size: Bytes }>;
 export type Mismatch = Conflict<"the devices do not line up with the point the machine is to start from", { device: BlockName | NetName }>;
 export type AddressTaken = Conflict<"another net in the cluster has the address", { address: MachineAddress }>;
+export type NotOfTheNetwork = Invalid<"the address is not one of the network's range", { address: MachineAddress; range: AddressBlock }>;
 export type NoInit = Conflict<"nothing of virtax runs inside an efi machine", { machine: MachineId }>;
 export type NoRoom = Exhausted<"no worker has room for the machine">;
 

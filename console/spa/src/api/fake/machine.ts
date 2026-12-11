@@ -3,7 +3,7 @@ import type { NodeName, Placed } from "../types/cluster";
 import type { NoSuchNode, NotWorker } from "../types/control";
 import type { Chunk } from "../types/init";
 import type { BlockName, MachineAddress, MachineId, NetName, NoSuchMachine, Phase, WrongPhase } from "../types/machine";
-import type { AddressTaken, Size, Device, DiskFrozen, DiskInUse, Inside, NoRoom, NoSuchDisk, NoSuchNetwork, NoSuchSecret, NoSuchStore, NotReady, SecretRef } from "../types/model";
+import type { AddressTaken, NotOfTheNetwork, Size, Device, DiskFrozen, DiskInUse, Inside, NoRoom, NoSuchDisk, NoSuchNetwork, NoSuchSecret, NoSuchStore, NotReady, SecretRef } from "../types/model";
 import type { NoSuchGuestService } from "../types/services";
 import { read, stream, write, type Ctx } from "./answer";
 import { diskFrozen, noSuchDisk, secretMissing, user } from "./disk";
@@ -24,6 +24,21 @@ export function addressTaken(world: World, address: MachineAddress): AddressTake
   return taken ? { failure: "conflict", reason: "another net in the cluster has the address", address } : undefined;
 }
 
+/** The block every net's address comes from in the fake: no network of it has a range of its own. */
+const BLOCK = "10.20.0.0/16";
+
+/** A given address a net may have: one of the block, not its own address, its gateway's or its last. */
+export function notOfTheNetwork(address: MachineAddress): NotOfTheNetwork | undefined {
+  const refused: NotOfTheNetwork = { failure: "invalid", reason: "the address is not one of the network's range", address, range: BLOCK };
+  const parts = address.split(".");
+  if (parts.length !== 4 || parts.some((part) => !/^(0|[1-9][0-9]{0,2})$/.test(part) || Number(part) > 255)) return refused;
+  const at = parts.reduce((sum, part) => sum * 256 + Number(part), 0);
+  const [start, length] = BLOCK.split("/");
+  const first = start.split(".").reduce((sum, part) => sum * 256 + Number(part), 0);
+  const last = first + 2 ** (32 - Number(length)) - 1;
+  return at < first + 2 || at >= last ? refused : undefined;
+}
+
 export function freeAddress(world: World): MachineAddress {
   for (;;) {
     const address = `10.20.${Math.floor(Math.random() * 4)}.${2 + Math.floor(Math.random() * 250)}`;
@@ -31,7 +46,7 @@ export function freeAddress(world: World): MachineAddress {
   }
 }
 
-type DeviceTrouble = NoSuchDisk | NotReady | DiskInUse | DiskFrozen | NoSuchNetwork | AddressTaken;
+type DeviceTrouble = NoSuchDisk | NotReady | DiskInUse | DiskFrozen | NoSuchNetwork | AddressTaken | NotOfTheNetwork;
 
 function checkDevice(world: World, device: Device, self?: MachineId): DeviceTrouble | undefined {
   if (device.kind === "block") {
@@ -44,7 +59,7 @@ function checkDevice(world: World, device: Device, self?: MachineId): DeviceTrou
     return undefined;
   }
   if (!world.networks.some((each) => each.id === device.network)) return noSuchNetwork(device.network);
-  if (device.address) return addressTaken(world, device.address);
+  if (device.address) return notOfTheNetwork(device.address) ?? addressTaken(world, device.address);
   return undefined;
 }
 
