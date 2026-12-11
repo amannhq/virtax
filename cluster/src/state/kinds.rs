@@ -7,6 +7,7 @@ use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 use super::State;
 use super::derived::Derived;
 use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
+use super::images::{Images, Makings, ReportedUpTo};
 use super::members::Members;
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
@@ -194,6 +195,9 @@ held!(
     stores: Table<Stores>,
     keys: Table<Keys>,
     accounts: Table<Accounts>,
+    making: Table<Makings>,
+    images: Table<Images>,
+    reported: Table<ReportedUpTo>,
     credentials: Table<Credentials>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,

@@ -124,10 +124,7 @@ lists!(
     sessions,
     attempts,
     pairings,
-    making,
-    images,
     listeners,
-    reported,
 );
 
 fn reordered<T>(items: &mut [T], how: How, dice: &mut u64) {

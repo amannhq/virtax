@@ -52,6 +52,9 @@ const HELD: &[&str] = &[
     "stores",
     "keys",
     "accounts",
+    "making",
+    "images",
+    "reported",
     "credentials",
 ];
 
