@@ -2,8 +2,10 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { connect, GiB, VirtaxError, type Client, type OciMachine } from "@virtax/sdk";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import protobuf from "protobufjs";
 import { known } from "../src/internal/failures.js";
-import { control, type Control } from "../src/testing/control.js";
+import { protos, Wire } from "../src/internal/wire.js";
+import { control, givenOrder, type Control } from "../src/testing/control.js";
 
 let cluster: Control;
 let client: Client;
@@ -159,47 +161,168 @@ const requests: Record<string, string> = {
   "Port.Point": "port::PointRequest",
   "Gateway.Create": "gateway::CreateRequest",
   "Gateway.List": "gateway::ListRequest",
+  "Gateway.Authorize": "gateway::AuthorizeRequest",
   "Host.Create": "host::CreateRequest",
   "Host.Point": "host::PointRequest",
 };
 
+const leaves: Record<string, string> = { filled: "", some_filled: "", more_than_nothing: "", bytes_filled: "", given: "", not_given: "", each_filled: "[]" };
+const plumbing = new Set(["of", "Ok", "Some", "Err"]);
+
+/** The fields given.rs checks for each request, in the order it checks them, following every helper it calls; a call it cannot follow fails by name. */
 function namedByControl(): Record<string, string[]> {
   const source = readFileSync(join(import.meta.dir, "../../../control/bin/src/given.rs"), "utf8");
-  const body = (head: string) => {
+  const block = (head: string) => {
     const start = source.indexOf(head);
     if (start < 0) throw new Error(`given.rs has no ${head}`);
     let depth = 0;
     for (let at = source.indexOf("{", start); at < source.length; at++) {
       if (source[at] === "{") depth++;
-      if (source[at] === "}" && --depth === 0) return source.slice(start, at);
+      if (source[at] === "}" && --depth === 0) return source.slice(source.indexOf("{", start) + 1, at);
     }
     throw new Error(`${head} does not end`);
   };
-  const chains = (text: string, from: string) => [...text.matchAll(new RegExp(`${from}((?:\\.then\\("[a-z_]+"\\))+)`, "g"))].map((match) => [...match[1]!.matchAll(/"([a-z_]+)"/g)].map((name) => name[1]).join("."));
-  const helpers: Record<string, string[]> = Object.fromEntries(["target", "host_target", "port_or_range", "certificate_choice"].map((name) => [name, chains(body(`fn ${name}(`), "field")]));
-  return Object.fromEntries(
-    Object.entries(requests).map(([method, request]) => {
-      const text = body(`impl Given for ${request} {`);
-      const fields = [...text.matchAll(/(\w+)\((?:[^;()]|\(\))*?&of\("([a-z_]+)"\)|let at = of\("([a-z_]+)"\)\.at\(index\)|at\.then\("([a-z_]+)"\)/g)].flatMap((match): string[] => {
-        if (match[3] !== undefined) return [];
-        if (match[4] !== undefined) return [`keys[].${match[4]}${match[4] === "users" ? "[]" : ""}`];
-        const helper = helpers[match[1]!];
-        return helper === undefined ? [match[2]!] : helper.map((then) => `${match[2]}.${then}`);
-      });
-      return [method, fields];
-    }),
-  );
+  const argumentsOf = (text: string, open: number) => {
+    let depth = 0;
+    for (let at = open; at < text.length; at++) {
+      if (text[at] === "(") depth++;
+      if (text[at] === ")" && --depth === 0) return text.slice(open + 1, at);
+    }
+    throw new Error(`a call in given.rs does not end: ${text.slice(open, open + 40)}`);
+  };
+  const walked = new Map<string, string[]>();
+  const fieldsOf = (body: string, base: string, where: string): string[] => {
+    const lists = new Map([...body.matchAll(/let (\w+) = of\("([a-z_]+)"\)\.at\(\w+\);/g)].map((found) => [found[1]!, `${found[2]}[]`]));
+    const pathIn = (args: string): string => {
+      const chain = (rest: string) => [...rest.matchAll(/\.then\("([a-z_]+)"\)/g)].map((one) => one[1]).join(".");
+      const named = /&of\("([a-z_]+)"\)((?:\.then\("[a-z_]+"\))*)/.exec(args);
+      if (named) return [named[1], chain(named[2]!)].filter(Boolean).join(".");
+      const listed = /&(\w+)((?:\.then\("[a-z_]+"\))+)/.exec(args);
+      if (listed && lists.has(listed[1]!)) return `${lists.get(listed[1]!)}.${chain(listed[2]!)}`;
+      const field = /&field((?:\.then\("[a-z_]+"\))*)/.exec(args);
+      if (field && base !== "") return [base, chain(field[1]!)].filter(Boolean).join(".");
+      throw new Error(`given.rs: cannot tell which field ${where} names in (${args})`);
+    };
+    const fields: string[] = [];
+    for (const call of body.matchAll(/(?<![\w.:]|fn )([a-z_][a-z0-9_]*)\(/g)) {
+      const name = call[1]!;
+      if (plumbing.has(name)) continue;
+      const args = argumentsOf(body, call.index! + name.length);
+      if (name in leaves) fields.push(`${pathIn(args)}${leaves[name]}`);
+      else if (walked.has(name) || source.includes(`fn ${name}(`)) {
+        if (!["target", "host_target", "port_or_range", "certificate_choice"].includes(name)) throw new Error(`given.rs: ${where} calls ${name}, which this test does not walk`);
+        if (!walked.has(name)) walked.set(name, fieldsOf(block(`fn ${name}(`), "\u0000", name));
+        const prefix = pathIn(args);
+        fields.push(...walked.get(name)!.map((inner) => inner.replace("\u0000", prefix)));
+      } else throw new Error(`given.rs: ${where} calls ${name}, which this test does not know`);
+    }
+    return fields;
+  };
+  return Object.fromEntries(Object.entries(requests).map(([method, request]) => [method, fieldsOf(block(`impl Given for ${request} {`), "", request)]));
 }
 
-test("the fake names what a request leaves out field by field in control's order, before anything is looked up, and every field control checks is walked", async () => {
-  const walked = leftOut(client);
+test("the fake's table of what each request must give is given.rs's, in given.rs's order", () => {
   const control = namedByControl();
+  for (const method of Object.keys(requests)) expect([method, givenOrder[method]]).toEqual([method, control[method]]);
+  expect(Object.keys(givenOrder).sort()).toEqual(Object.keys(requests).sort());
+});
+
+test("the fake names what a request leaves out field by field in control's order, before anything is looked up, and every field it checks is walked", async () => {
+  const walked = leftOut(client);
   for (const [method, cases] of Object.entries(walked)) {
     const fields = cases.map(([field]) => field.replace(/\[\d+\]/g, "[]"));
-    expect([...fields, ...(notReachable[method] ?? [])].sort()).toEqual([...new Set(control[method])].sort());
+    expect([method, fields]).toEqual([method, givenOrder[method]!.filter((field) => !(notReachable[method] ?? []).includes(field))]);
     for (const [field, call] of cases) {
       expect(await failure(call())).toEqual({ class: "invalid", code: "not-given", field, message: `the request leaves out ${field}` });
     }
+  }
+});
+
+const bases: Record<string, Record<string, unknown>> = {
+  "Host.Create": { hostname: "a.example.com", to: { machine: "mch_none", port: 80 }, certificate: { issuer: "nobody" } },
+  "Host.Point": { host: "hst_none", to: { machine: "mch_none", port: 80 } },
+  "Port.Allocate": { range: "nowhere", protocol: "PROTOCOL_TCP", address: "192.0.2.1", port: { ports: { from: 80, to: 90 } }, to: { machine: "mch_none", net: "main", port: 80 } },
+  "Port.Point": { port: "prt_none", to: { machine: "mch_none", net: "main", port: 80 } },
+  "Gateway.Create": { range: "nowhere", address: "192.0.2.1", port: { port: 2222 }, to: "mch_none", keys: [{ key: "k", users: ["root"] }] },
+  "Gateway.List": { range: "r", machine: "m" },
+  "Gateway.Authorize": { gateway: "gtw_none", key: "k", users: ["root"] },
+};
+
+function typeOf(method: string): protobuf.Type {
+  const [service, name] = method.split(".") as [string, string];
+  const snake = service.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+  return protos().root.lookupService(`virtax.control.${snake}.${service}`).methods[name]!.resolvedRequestType!;
+}
+
+function chooseIn(type: protobuf.Type, message: Record<string, unknown>, member: string): void {
+  const choice = type.fields[member]?.partOf;
+  if (choice && !choice.name.startsWith("_")) for (const other of choice.oneof) if (other !== member) delete message[other];
+}
+
+/** The request with one field left out: a string empty, a number nothing, a choice made of neither, the first of a list. */
+function leaveOut(type: protobuf.Type, message: Record<string, unknown>, path: string[]): void {
+  const [head, ...rest] = path as [string, ...string[]];
+  const name = head.replace("[]", "");
+  const choice = type.oneofs?.[name];
+  if (choice && !name.startsWith("_")) {
+    for (const member of choice.oneof) delete message[member];
+    return;
+  }
+  const field = type.fields[name]!;
+  chooseIn(type, message, name);
+  if (rest.length === 0 && !head.endsWith("[]")) {
+    message[name] = field.type === "string" ? "" : 0;
+    return;
+  }
+  if (head.endsWith("[]")) {
+    const list = message[name] as unknown[];
+    if (rest.length === 0) list[0] = field.type === "string" ? "" : 0;
+    else leaveOut(field.resolvedType as protobuf.Type, list[0] as Record<string, unknown>, rest);
+    return;
+  }
+  const inner = (message[name] ??= {}) as Record<string, unknown>;
+  const innerType = field.resolvedType as protobuf.Type;
+  const next = rest[0]!.replace("[]", "");
+  if (innerType.fields[next]?.partOf && innerType.fields[next]!.type !== "string" && rest.length > 1) inner[next] ??= { from: 80, to: 90 };
+  leaveOut(innerType, inner, rest);
+}
+
+function sameChoice(type: protobuf.Type, one: string, other: string): boolean {
+  const parts = (path: string) => path.split(".").map((part) => part.replace("[]", ""));
+  const [a, b] = [parts(one), parts(other)];
+  let at = type;
+  for (let depth = 0; depth < Math.min(a.length, b.length); depth++) {
+    const [x, y] = [at.fields[a[depth]!], at.fields[b[depth]!]];
+    if (a[depth] !== b[depth]) return x?.partOf !== undefined && x?.partOf !== null && x.partOf === y?.partOf && !x.partOf.name.startsWith("_");
+    if (!(x?.resolvedType instanceof protobuf.Type)) return false;
+    at = x.resolvedType;
+  }
+  return false;
+}
+
+test("with two fields that sit side by side in the fake's table both left out, the fake names the first, for every operation", async () => {
+  const wire = new Wire("api.virtax.example", "key-1");
+  await wire.open();
+  try {
+    for (const [method, order] of Object.entries(givenOrder)) {
+      const type = typeOf(method);
+      for (let at = 0; at + 1 < order.length; at++) {
+        const [first, second] = [order[at]!, order[at + 1]!];
+        if (sameChoice(type, first, second)) continue;
+        const request = structuredClone(bases[method]!);
+        leaveOut(type, request, second.split("."));
+        leaveOut(type, request, first.split("."));
+        const [service, name] = method.split(".") as [string, string];
+        const answer = await wire.unary(service, name, request).then(
+          () => undefined,
+          (caught: unknown) => (caught as VirtaxError).failure,
+        );
+        const named = first.replace(/\[\]/g, "[0]");
+        expect([method, first, second, answer]).toMatchObject([method, first, second, { code: "not-given", field: named }]);
+      }
+    }
+  } finally {
+    wire.close();
   }
 });
 
@@ -267,4 +390,49 @@ test("gateways are listed whole, and as none for a range or a machine that has n
   expect(await client.gateway.list({ range: "nowhere" })).toEqual([]);
   expect(await client.gateway.list({ machine: none })).toEqual([]);
   expect(await client.gateway.list({ machine: "mch_none" })).toEqual([]);
+});
+
+const ED = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItzvmlY9NWBDhOylN/2CYJ2xtsX/BAlFi7eLQaXgMzf";
+const EC = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBC0NNu0fJH0fDfA4Ti+BtDXWjxBzTZiLyfN/IQ/eBA3vdp+DizcZI9cJ5Fj+a8uVJkigTZi4oqYvwFg2hbCqOcg=";
+
+function otherCurve(key: string): string {
+  const [algorithm, body] = key.split(" ") as [string, string];
+  const blob = Buffer.from(body, "base64");
+  const at = blob.indexOf("nistp256", 4 + blob.readUInt32BE(0));
+  blob.write("nistp384", at);
+  return `${algorithm} ${blob.toString("base64")}`;
+}
+
+test("a key is judged as control reads it: one line, one space, strict padded base64, the curve the algorithm names", async () => {
+  const unpadded = EC.replace(/=+$/, "");
+  const rows: [string, string, boolean][] = [
+    ["an ed25519 key with a comment", `${ED} person@laptop`, true],
+    ["an ecdsa key", EC, true],
+    ["a key with a newline at its end", `${ED}\n`, true],
+    ["two keys with a newline between", `${ED}\n${EC}`, false],
+    ["a tab between algorithm and key", ED.replace(" ", "\t"), false],
+    ["two spaces between algorithm and key", ED.replace(" ", "  "), false],
+    ["base64 without its padding", unpadded, false],
+    ["base64 with one = too many", `${EC}=`, false],
+    ["an ecdsa blob naming another curve", otherCurve(EC), false],
+  ];
+  for (const [row, key, good] of rows) {
+    const answer = await failure(client.gateway.create({ range: "public", to: "mch_none", keys: [{ key }] }));
+    expect([row, (answer as { code: string }).code]).toEqual([row, good ? "no-such-machine" : "not-a-key"]);
+  }
+});
+
+test("Gateway.Authorize judges the key before it looks the gateway up, as control does in its handler", async () => {
+  expect(await failure(client.gateway.authorize("gtw_none", "not a key"))).toMatchObject({ class: "invalid", code: "not-a-key" });
+  expect(await failure(client.gateway.authorize("gtw_none", `${ED}\n${EC}`))).toMatchObject({ code: "not-a-key" });
+  expect(await failure(client.gateway.authorize("gtw_none", ED))).toMatchObject({ class: "missing", code: "no-such-gateway" });
+});
+
+test("more than 16 blocks in from is over the limit at the door, after what is not given and before the range or the machine is looked up", async () => {
+  const from = Array.from({ length: 17 }, (_, at) => `192.0.2.${at}`);
+  const over = { class: "invalid", code: "over-limit" };
+  expect(await failure(client.port.allocate({ range: "nowhere", protocol: "tcp", from }))).toMatchObject(over);
+  expect(await failure(client.host.create({ hostname: "a.example.com", to: { machine: "mch_none", port: 80 }, from }))).toMatchObject(over);
+  expect(await failure(client.port.allocate({ range: "", protocol: "tcp", from }))).toMatchObject({ code: "not-given", field: "range" });
+  expect((await client.port.allocate({ range: "public", protocol: "tcp", from: from.slice(1) })).from).toHaveLength(16);
 });

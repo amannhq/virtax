@@ -145,7 +145,7 @@ test("gateways: made with keys, pointed, allowed, a key authorized and revoked",
   const gateway = await client.gateway.create({ range: "public", port: 2222, to: machine, keys: [{ key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdBL44CUm9300laeu1jmBa6W4p7RkF0Uh43utAqf6Hk", users: ["root"] }] });
   expect(gateway).toMatchObject({ address: "198.51.100.0", port: 2222, held: "ingress-1", to: machine.id, hostKey: { fingerprint: "SHA256:fake" } });
   expect(gateway.keys[0]).toMatchObject({ key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdBL44CUm9300laeu1jmBa6W4p7RkF0Uh43utAqf6Hk", users: ["root"] });
-  const key = await client.gateway.authorize(gateway, "ssh-ed25519 AAAA two", { name: "two" });
+  const key = await client.gateway.authorize(gateway, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItzvmlY9NWBDhOylN/2CYJ2xtsX/BAlFi7eLQaXgMzf", { name: "two" });
   expect(key.id.startsWith("shk_")).toBe(true);
   await client.gateway.revoke(gateway, key.id);
   expect((await client.gateway.allow(gateway, ["192.0.2.0/24"])).from).toEqual(["192.0.2.0/24"]);
