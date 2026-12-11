@@ -116,23 +116,7 @@
 pub mod declare;
 pub mod derived;
 pub mod images;
-#[cfg_attr(
-    not(any(test, feature = "keeper-rig")),
-    expect(dead_code, reason = "no node keeps its state here until rules 5")
-)]
-#[cfg_attr(
-    feature = "keeper-rig",
-    allow(dead_code, reason = "the power-cut rig uses a part of it")
-)]
 mod keeper;
-#[cfg_attr(
-    not(any(test, feature = "keeper-rig")),
-    expect(dead_code, reason = "the keeper, beside it, is its first user")
-)]
-#[cfg_attr(
-    feature = "keeper-rig",
-    allow(dead_code, reason = "the power-cut rig uses a part of it")
-)]
 mod keys;
 pub mod kinds;
 mod layer;
@@ -147,6 +131,7 @@ pub use derived::{Counted, Derived, LayerRef};
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
 };
+pub(crate) use keeper::{KEY_ORDER, Keeper, KeptAt};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
