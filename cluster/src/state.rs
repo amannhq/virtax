@@ -138,7 +138,7 @@ pub use access::{
     PairingIndexes, Pairings, SessionByPerson, SessionIndexes, Sessions,
 };
 pub use derived::{Counted, Derived, LayerRef};
-pub use disks::Disks;
+pub use disks::{DiskSettling, DiskWaiting, Disks};
 pub use hosts_secrets_regions::{
     CertificateByAlone, CertificateIndexes, Certificates, Credentials, HostByHostname,
     HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Region, Regions,

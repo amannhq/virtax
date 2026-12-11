@@ -1,7 +1,7 @@
 //! The disks: what a caller sees of each disk, by id.
 
 use super::kinds::Feeds;
-use super::table::{Field, Kind, NoIndexes};
+use super::table::{Field, Kind, Table};
 use virtax_machine::proto as model;
 
 /// The disks, by id: a disk is put once, under an id nothing else has
@@ -10,6 +10,20 @@ use virtax_machine::proto as model;
 /// order they were made in, which the control API's list answers in.
 pub struct Disks;
 
+crate::index!(
+    /// The disks neither ready nor failed: those a change can make ready by
+    /// settling its copies, read after every change instead of every disk.
+    pub DiskSettling on Disks: () = |disk: &model::Disk| (!disk.ready && disk.failed.is_none())
+        .then_some(())
+);
+crate::index!(
+    /// The ready disks that still keep the reason they waited, which the
+    /// settle after every change forgets.
+    pub DiskWaiting on Disks: () = |disk: &model::Disk| (disk.ready && disk.waiting.is_some())
+        .then_some(())
+);
+crate::indexes!(pub DiskIndexes for Disks { DiskSettling, DiskWaiting });
+
 impl Field for Disks {
     const FIELD: &'static str = "disks";
     type Key = String;
@@ -17,7 +31,7 @@ impl Field for Disks {
 }
 
 impl Kind for Disks {
-    type Indexes = NoIndexes;
+    type Indexes = DiskIndexes;
 
     fn key(row: &model::Disk) -> String {
         row.id.clone()
@@ -26,3 +40,15 @@ impl Kind for Disks {
 
 /// A disk names no layer (its volume does), so its writes feed nothing.
 impl Feeds for Disks {}
+
+impl Table<Disks> {
+    /// The disks neither ready nor failed, in blob order.
+    pub fn settling(&self) -> impl DoubleEndedIterator<Item = &model::Disk> {
+        self.by_in_order::<DiskSettling>(..)
+    }
+
+    /// The ready disks that keep the reason they waited, in blob order.
+    pub fn waiting(&self) -> impl DoubleEndedIterator<Item = &model::Disk> {
+        self.by_in_order::<DiskWaiting>(..)
+    }
+}
