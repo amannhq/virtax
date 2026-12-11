@@ -737,6 +737,11 @@ pub enum Missing {
     },
     /// Nothing listens there inside the machine.
     NothingListens,
+    /// No command of that name is kept in the machine.
+    NoSuchExec {
+        /// The name given.
+        exec: String,
+    },
     /// The machine has no such guest service.
     NoSuchService {
         /// The service named.
@@ -799,6 +804,7 @@ impl Missing {
             Self::NoSuchIssuer { .. } => "the configuration has no such issuer",
             Self::NoSuchCertificate { .. } => "no such certificate",
             Self::NothingListens => "nothing listens there inside the machine",
+            Self::NoSuchExec { .. } => "no command of that name is kept in the machine",
             Self::NoSuchService { .. } => "the machine has no such guest service",
             Self::NoSuchGuestService { .. } => "the configuration has no such guest service",
             Self::NoSuchHostService { .. } => "the configuration has no such host service",
@@ -843,6 +849,7 @@ impl fmt::Display for Missing {
                 Said::new(self.reason()).field("certificate", certificate)
             }
             Self::NothingListens => Said::new(self.reason()),
+            Self::NoSuchExec { exec } => Said::new(self.reason()).field("exec", exec),
             Self::NoSuchGuestService { service }
             | Self::NoSuchHostService { service }
             | Self::NoSuchService { service } => Said::new(self.reason()).field("service", service),
@@ -1040,6 +1047,11 @@ pub enum Conflict {
         /// The key it has.
         key: SshKeyId,
     },
+    /// A command of that name runs in the machine already.
+    ExecNameTaken {
+        /// The name given.
+        exec: String,
+    },
     /// The machine is not moving.
     NotMoving {
         /// The machine.
@@ -1157,6 +1169,7 @@ impl Conflict {
                 "the range shares addresses with another network's range, or holds an address a net already has"
             }
             Self::KeyTwice { .. } => "the gateway has this key already",
+            Self::ExecNameTaken { .. } => "a command of that name runs in the machine already",
             Self::NotMoving { .. } => "the machine is not moving",
             Self::CannotFollow { .. } => {
                 "the node's build cannot apply the rules the cluster has agreed to"
@@ -1246,6 +1259,7 @@ impl fmt::Display for Conflict {
                 .maybe("network", network.as_ref())
                 .maybe("address", address.as_ref()),
             Self::KeyTwice { key } => Said::new(self.reason()).field("key", key),
+            Self::ExecNameTaken { exec } => Said::new(self.reason()).field("exec", exec),
             Self::NotMoving { machine } => Said::new(self.reason()).field("machine", machine),
             Self::CannotFollow { applies, agreed } => Said::new(self.reason())
                 .field("applies", format!("{}-{}", applies.from, applies.to))
@@ -2168,6 +2182,14 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             Error::Missing(Missing::NoSuchCertificate {
                 certificate: it.certificate.into(),
             })
+        }
+        "virtax.init.NoSuchExec" => {
+            let it: api::inside::NoSuchExec = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchExec { exec: it.exec })
+        }
+        "virtax.init.ExecNameTaken" => {
+            let it: api::inside::ExecNameTaken = decoded(bytes)?;
+            Error::Conflict(Conflict::ExecNameTaken { exec: it.exec })
         }
         "virtax.init.NothingListens" => {
             let _: api::inside::NothingListens = decoded(bytes)?;
