@@ -246,12 +246,24 @@ impl LayerStore {
         self.local_from.load(Ordering::Acquire)
     }
 
+    /// Puts the layer's record in place whole and on disk: written aside and
+    /// synced, renamed over the record, and the directory synced, so that a
+    /// power loss leaves the record before or the one after, never an empty
+    /// one that names no layer.
     fn save_state(&self, state: &LayerState) -> Result<(), StoreError> {
         let path = self.dir.join("layer");
         let temporary = self.dir.join("layer.new");
-        fs::write(&temporary, state.encode())
+        let mut file =
+            fs::File::create(&temporary).map_err(io(format!("writing {}", temporary.display())))?;
+        std::io::Write::write_all(&mut file, &state.encode())
             .map_err(io(format!("writing {}", temporary.display())))?;
-        fs::rename(&temporary, &path).map_err(io(format!("renaming {}", path.display())))
+        file.sync_all()
+            .map_err(io(format!("syncing {}", temporary.display())))?;
+        drop(file);
+        fs::rename(&temporary, &path).map_err(io(format!("renaming {}", path.display())))?;
+        fs::File::open(&self.dir)
+            .and_then(|directory| directory.sync_all())
+            .map_err(io(format!("syncing {}", self.dir.display())))
     }
 
     fn load_have(&self) -> Result<(), StoreError> {
