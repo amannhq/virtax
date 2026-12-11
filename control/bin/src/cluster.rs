@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -428,6 +429,7 @@ fn about(event: &Event, machine: Option<&str>, node: Option<&str>) -> bool {
 
 /// What changed between two lists of things that each have an id no other
 /// thing of its list has, as the state's lists do.
+#[cfg(test)]
 struct Paired<'a, T> {
     /// What is new or no longer the same, with what it was if it was there,
     /// in the order of its id.
@@ -439,6 +441,7 @@ struct Paired<'a, T> {
 /// Pairs `before` and `after`. Lists keep their order as changes are
 /// applied, so they are walked side by side while their ids match, and only
 /// what follows the first place they differ is matched by id.
+#[cfg(test)]
 fn paired<'a, T: PartialEq>(
     before: &'a [T],
     after: &'a [T],

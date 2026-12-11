@@ -278,7 +278,7 @@ fn a_captured_point_goes_last_whatever_its_id() {
                 },
                 vec![worker("w1")],
             );
-            for machine in vec![placed("mch_1", Phase::Running)] {
+            for machine in [placed("mch_1", Phase::Running)] {
                 crate::apply::held::put(&mut state, machine);
             }
             state
@@ -313,7 +313,7 @@ fn a_hidden_point_tied_to_its_hibernating_machine_keeps_its_place() {
                 },
                 vec![worker("w1")],
             );
-            for machine in vec![owner, placed("mch_2", Phase::Running)] {
+            for machine in [owner, placed("mch_2", Phase::Running)] {
                 crate::apply::held::put(&mut state, machine);
             }
             state
@@ -362,7 +362,7 @@ fn a_move_ties_what_was_taken_to_its_machine_in_its_place() {
                 },
                 vec![worker("w1"), worker("w2")],
             );
-            for machine in vec![moving, placed("mch_2", Phase::Running)] {
+            for machine in [moving, placed("mch_2", Phase::Running)] {
                 crate::apply::held::put(&mut state, machine);
             }
             state
@@ -487,7 +487,7 @@ fn an_updated_point_is_answered_as_written() {
                     },
                     vec![worker("w1")],
                 );
-                for machine in vec![placed("mch_1", Phase::Running)] {
+                for machine in [placed("mch_1", Phase::Running)] {
                     crate::apply::held::put(&mut state, machine);
                 }
                 state
