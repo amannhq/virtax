@@ -85,24 +85,35 @@ fn a_grant_and_a_layer_s_reads_cost_by_the_places_they_touch_not_by_the_pool() {
     }
 }
 
+/// What the collection of the places reads, once the images are settled:
+/// the images' own steps read the images and are held to their cost by
+/// their own tests.
+fn places_collected(state: &mut State) -> crate::state::Cost {
+    crate::apply::images::settle(state);
+    crate::apply::images::forget_unmade(state);
+    cost_of(|| {
+        super::collect_agreed(state, (0, 0, 0, 0, 0));
+    })
+}
+
 #[test]
 fn the_collection_reads_the_places_of_layers_nothing_refers_to_and_walks_only_the_layers() {
-    let mut state = many(1_000);
-    let quiet = cost_of(|| {
-        super::collect(&mut state);
-    });
-    assert!(
-        quiet.fits(0, 1),
-        "with every layer referred to it reads no place and walks only the index of layers: {quiet:?}"
-    );
-    state.volumes.retain(|volume| volume.name != "v7");
-    let mut collected = state.clone();
-    let one = cost_of(|| {
-        super::collect(&mut collected);
-    });
-    assert!(
-        one.fits(8, 1),
-        "a layer nothing refers to: its places read and freed, no other: {one:?}"
-    );
-    assert!(collected.segments().on_layer(&disk("d7")).next().is_none());
+    let mut costs = Vec::new();
+    for layers in [10, 1_000] {
+        let mut state = many(layers);
+        let quiet = places_collected(&mut state);
+        assert!(
+            quiet.fits(0, 1),
+            "{layers} layers, every one referred to: it reads no place and walks only the index of layers: {quiet:?}"
+        );
+        state.volumes.retain(|volume| volume.name != "v7");
+        let one = places_collected(&mut state);
+        assert!(
+            one.fits(4 * 4, 1),
+            "{layers} layers, one nothing refers to: each of its four places read, its holder asked and freed, no other: {one:?}"
+        );
+        assert!(state.segments().on_layer(&disk("d7")).next().is_none());
+        costs.push(one);
+    }
+    assert_eq!(costs[0], costs[1], "the cost of one layer is the same however many layers there are");
 }

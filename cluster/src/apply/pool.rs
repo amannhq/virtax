@@ -170,7 +170,7 @@ impl<'a> Referenced<'a> {
     /// [`Referenced::holds`] for a layer as the places' index names it.
     fn holds_key(&self, layer: &LayerKey) -> bool {
         match layer {
-            LayerKey::Disk(name) => self.disks.contains(name.as_str()),
+            LayerKey::Disk(name) => self.disks.contains(name.as_str()) || self.images.names(name),
             LayerKey::Memory(name) => self.memory.contains(name.as_str()),
             LayerKey::State(point) => self.states.contains(point.as_str()),
             LayerKey::Unnamed => true,
