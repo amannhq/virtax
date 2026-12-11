@@ -171,3 +171,39 @@ test("null where a number must be given is refused before anything is sent; wher
   const moved = cluster.server.calls.filter((one) => one.method === "Machine.Move").at(-1)!.request as Record<string, unknown>;
   expect(moved["held_still_at_most"] ?? undefined).toBeUndefined();
 });
+
+test("a duplex whose answers were read before its first message is refused is cancelled there, not left open", async () => {
+  await client.close();
+  await cluster.close();
+  let cancelled = () => {};
+  const ended = new Promise<"cancelled">((resolve) => {
+    cancelled = () => resolve("cancelled");
+  });
+  cluster = await control({
+    handlers: {
+      "Inside.Exec": (call: { on(event: string, listener: () => void): void }) =>
+        new Promise<void>((resolve) => {
+          call.on("cancelled", () => {
+            cancelled();
+            resolve();
+          });
+        }),
+    },
+  });
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  const wire = new Wire("api.virtax.example", "key-1");
+  await wire.open();
+  try {
+    const call = wire.duplex("Inside", "Exec");
+    void (async () => {
+      for await (const _ of call.answers);
+    })().catch(() => undefined);
+    for (let tries = 0; tries < 200 && !cluster.server.calls.some((one) => one.method === "Inside.Exec"); tries += 1) await new Promise((later) => setTimeout(later, 10));
+    expect(cluster.server.calls.some((one) => one.method === "Inside.Exec")).toBe(true);
+    const error = (await call.send({ start: { machine: "mch_x", exec: { command: ["sh"], terminal: { columns: -1, rows: 24 } } } }).catch((caught: unknown) => caught)) as Error;
+    expect([error.constructor.name, error.message]).toEqual(["RangeError", `The value of "start.exec.terminal.columns" is out of range. It must be >= 0 && <= 4294967295. Received -1`]);
+    expect(await Promise.race([ended, new Promise((later) => setTimeout(() => later("still open"), 2_000))])).toBe("cancelled");
+  } finally {
+    wire.close();
+  }
+});
