@@ -777,3 +777,69 @@ fn what_a_waiting_change_costs_by_how_many_wait() {
         );
     }
 }
+
+#[test]
+fn the_prune_by_key_leaves_the_bytes_and_touched_a_prune_in_blob_order_leaves() {
+    use crate::state::{Attempts, Pairings};
+    let mut state = State::default();
+    for (n, id) in ["z9", "a1", "m5", "b2", "y8", "c3", "x7", "d4"]
+        .into_iter()
+        .enumerate()
+    {
+        let until = at(if n % 3 == 0 { 50 } else { 500 });
+        let Ok(_) = state.put::<Attempts>(proto::SignInAttempt {
+            id: id.into(),
+            nonce: "n".into(),
+            until,
+        });
+        state
+            .put::<Pairings>(proto::WaitingPairing {
+                id: format!("p{id}"),
+                code: format!("C{}", 7 - n),
+                until: at(if n % 2 == 0 { 50 } else { 500 }),
+                ..Default::default()
+            })
+            .expect("a code of its own");
+    }
+    let _ = state.take_touched();
+    let mut by_order = state.clone();
+    let made = at(100);
+    for gone in by_order
+        .table::<Attempts>()
+        .in_order()
+        .filter(|attempt| !lasts(attempt.until.as_ref(), made.as_ref()))
+        .map(|attempt| attempt.id.clone())
+        .collect::<Vec<_>>()
+    {
+        by_order.delete::<Attempts>(&gone);
+    }
+    for gone in by_order
+        .table::<Pairings>()
+        .in_order()
+        .filter(|pairing| !lasts(pairing.until.as_ref(), made.as_ref()))
+        .map(|pairing| pairing.id.clone())
+        .collect::<Vec<_>>()
+    {
+        by_order.delete::<Pairings>(&gone);
+    }
+    let in_order = by_order.take_touched();
+    let noted = crate::apply::apply_noting(
+        &mut state,
+        proto::Change {
+            change: Some(Change::TakeSignIn(proto::TakeSignIn {
+                attempt: "nobody".into(),
+                made,
+            })),
+        },
+    );
+    assert!(matches!(noted.outcome, Outcome::Refused(_)), "nobody waits");
+    assert_eq!(state.table::<Attempts>().len(), 5, "three sign-ins went");
+    assert_eq!(state.table::<Pairings>().len(), 4, "four pairings went");
+    assert_eq!(state.encode(), by_order.encode(), "the same bytes");
+    assert_eq!(noted.touched.of::<Attempts>(), in_order.of::<Attempts>());
+    assert_eq!(noted.touched.of::<Pairings>(), in_order.of::<Pairings>());
+    assert_eq!(
+        noted.touched.kinds().collect::<Vec<_>>(),
+        in_order.kinds().collect::<Vec<_>>()
+    );
+}
