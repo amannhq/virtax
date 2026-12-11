@@ -362,9 +362,16 @@ async fn files_and_the_console_reach_a_machine_through_its_worker() {
             .await
             .unwrap_err();
         assert_eq!(still.code(), Code::FailedPrecondition, "{still:?}");
-        assert!(
-            String::from_utf8_lossy(still.details()).contains("virtax.worker.NotMoving"),
-            "a machine that is not moving is said to be not moving: {still:?}"
+        assert_eq!(still.message(), "the machine is not moving");
+        assert_eq!(
+            virtax_program::failure_detail::<virtax_machine::proto::NotMoving>(
+                &still,
+                "virtax.machine.NotMoving"
+            ),
+            Some(virtax_machine::proto::NotMoving {
+                machine: placed.id.clone()
+            }),
+            "a machine that is not moving is said to be not moving in the control API's own words"
         );
 
         let not_given = |field: &str, refused: Status| {

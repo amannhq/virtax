@@ -28,6 +28,8 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "disk-frozen"; disk: DiskId }
   | { class: "conflict"; code: "disk-held-by-point"; disk: DiskId; point: PointId }
   | { class: "conflict"; code: "disk-not-let-go"; disk: DiskId; worker: NodeName }
+  | { class: "conflict"; code: "never-ready"; disk: DiskId; why: string }
+  | { class: "conflict"; code: "not-moving"; machine: MachineId }
   | { class: "conflict"; code: "not-ready"; disk?: DiskId; point?: PointId }
   | { class: "conflict"; code: "point-failed"; point: PointId; why: string }
   | { class: "conflict"; code: "wrong-phase"; phase: Phase; toward?: Phase }
@@ -74,8 +76,10 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "range-taken"; range: string; network?: NetworkId; address?: string }
   | { class: "exhausted"; code: "no-room" }
   | { class: "exhausted"; code: "no-free-port"; address?: string }
+  | { class: "exhausted"; code: "no-address-free"; block: string }
   | { class: "forbidden"; code: "unproven" }
   | { class: "forbidden"; code: "needs-person" }
+  | { class: "forbidden"; code: "not-admitted"; email: string }
   | { class: "unavailable"; code: "no-leader" }
   | { class: "unavailable"; code: "not-settled"; machine: MachineId; on: NodeName }
   | { class: "unavailable"; code: "disks-not-said"; machine: MachineId }
