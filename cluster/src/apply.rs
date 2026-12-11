@@ -729,10 +729,16 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::SetEnvironment(change) => environment(state, change),
         Change::SetServices(change) => services(state, change),
         Change::UpdatePoint(change) => {
-            let mut point = point_of(state, &change.point)?.clone();
-            let answer = update(&mut point, change.described)?;
-            let Ok(_) = state.put::<Points>(point);
-            Ok(answer)
+            let described = change.described;
+            let Some(Ok(updated)) =
+                state.update::<Points, _>(&change.point, |point| update(point, described))
+            else {
+                return Err(model::NoSuchPoint {
+                    point: change.point,
+                }
+                .into());
+            };
+            updated
         }
         Change::RemovePoint(change) => remove_point(state, change),
         Change::CreateStore(change) => create_store(state, change),
@@ -2956,10 +2962,9 @@ fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
     if let Some(left) = left.filter(|left| *left != moved.to) {
         state.hand_over(&left, &moved.to, &layers);
     }
-    if let Some(mut taken) = state.table::<Taken>().get(&moved.from).cloned() {
+    state.update::<Taken, _>(&moved.from, |taken| {
         taken.machine.clone_from(&moved.machine);
-        let Ok(_) = state.put::<Taken>(taken);
-    }
+    });
     state
         .regions
         .retain(|region| region.machine != moved.machine);
@@ -3768,19 +3773,19 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             let of = taken
                 .of
                 .ok_or_else(|| malformed("what the point is made of"))?;
-            let known = match state.table::<Taken>().get(&taken.point) {
-                Some(known) => proto::PointTaken {
-                    taken: Some(of),
-                    ..known.clone()
-                },
-                None => proto::PointTaken {
-                    point: taken.point.clone(),
-                    taken: Some(of),
-                    kept: false,
-                    machine: String::new(),
-                },
-            };
-            let Ok(_) = state.put::<Taken>(known);
+            match state.table::<Taken>().get(&taken.point) {
+                Some(_) => {
+                    state.update::<Taken, _>(&taken.point, |known| known.taken = Some(of));
+                }
+                None => {
+                    let Ok(_) = state.put::<Taken>(proto::PointTaken {
+                        point: taken.point.clone(),
+                        taken: Some(of),
+                        kept: false,
+                        machine: String::new(),
+                    });
+                }
+            }
             let hidden = state.table::<Points>().get(&taken.point).is_none();
             let taken_of = match taken.machine.as_str() {
                 "" => taken
@@ -3808,10 +3813,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 drop_taken_of(state, &owner, |known| {
                     known.point == taken.point || carried.contains(&known.point)
                 });
-                if let Some(mut known) = state.table::<Taken>().get(&taken.point).cloned() {
-                    known.machine = owner;
-                    let Ok(_) = state.put::<Taken>(known);
-                }
+                state.update::<Taken, _>(&taken.point, |known| known.machine = owner);
             }
             settle_points(state);
             noted()
@@ -3896,19 +3898,16 @@ fn kept(state: &mut State, point: String, by: &str, of: Option<&proto::Places>) 
 
 /// A known point's state kept, its places sealed already.
 fn kept_sealed(state: &mut State, point: String) -> Applied {
-    let taken = state.table::<Taken>().get(&point).cloned();
-    let judged = taken.is_some();
-    if let Some(mut taken) = taken {
-        taken.kept = true;
-        let Ok(_) = state.put::<Taken>(taken);
-    }
+    let judged = state
+        .update::<Taken, _>(&point, |taken| taken.kept = true)
+        .is_some();
     let fourth = crate::rules::fourth(state);
-    if !judged
-        && let Some(mut known) = state.table::<Points>().get(&point).cloned()
-        && !(fourth && known.failed.is_some())
-    {
-        known.ready = true;
-        let Ok(_) = state.put::<Points>(known);
+    if !judged {
+        state.update::<Points, _>(&point, |known| {
+            if !(fourth && known.failed.is_some()) {
+                known.ready = true;
+            }
+        });
     }
     settle_points(state);
     noted()
@@ -3973,10 +3972,7 @@ fn fail_points(state: &mut State) {
         }
     }
     for (id, why) in failed {
-        if let Some(mut point) = state.table::<Points>().get(&id).cloned() {
-            point.failed = Some(why);
-            let Ok(_) = state.put::<Points>(point);
-        }
+        state.update::<Points, _>(&id, |point| point.failed = Some(why));
         state.carried.remove(&id);
         state.delete::<Taken>(&id);
         state.point_on.remove(&id);
@@ -4092,12 +4088,18 @@ fn settle_points(state: &mut State) {
     }
     let mut ready_disks = HashSet::new();
     for (id, ready) in ready_points {
-        if let Some(mut point) = state.table::<Points>().get(&id).cloned() {
+        let disks = state.update::<Points, _>(&id, |point| {
             point.ready = point.ready || ready;
-            if point.ready {
-                ready_disks.extend(point.disks.iter().map(|disk| disk.disk.clone()));
-            }
-            let Ok(_) = state.put::<Points>(point);
+            point.ready.then(|| {
+                point
+                    .disks
+                    .iter()
+                    .map(|disk| disk.disk.clone())
+                    .collect::<Vec<_>>()
+            })
+        });
+        if let Some(Ok(Some(disks))) = disks {
+            ready_disks.extend(disks);
         }
     }
     for disk in &mut state.disks {

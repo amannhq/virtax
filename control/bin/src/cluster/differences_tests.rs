@@ -264,9 +264,9 @@ fn a_change_of_any_part_of_a_thing_is_said() {
             Of::Point,
             "pnt_1",
             Box::new(|s| {
-                let mut point = s.table::<Points>().in_order().next().cloned().unwrap();
-                point.name = String::from("before");
-                let Ok(_) = s.put::<Points>(point);
+                s.update::<Points, _>(&String::from("pnt_1"), |point| {
+                    point.name = String::from("before");
+                });
             }),
         ),
         (
