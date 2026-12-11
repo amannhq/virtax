@@ -2215,7 +2215,30 @@ impl Log {
             self.covered_many(round);
             self.covered_images(round);
             self.covered_stamps(round, &machine, &on);
+            if round + 1 == ROUNDS {
+                self.covered_waiting_start(&machine, &on);
+            }
         }
+    }
+
+    /// A start that waits for its disk, which the worker the machine ran on
+    /// still holds, naming another worker: the log ends with it asked on.
+    fn covered_waiting_start(&mut self, machine: &str, on: &str) {
+        let other = WORKERS
+            .iter()
+            .find(|worker| **worker != on)
+            .copied()
+            .unwrap_or(WORKERS[0]);
+        self.push(C::StopMachine(proto::StopMachine {
+            machine: String::from(machine),
+            force: true,
+            grace: 0,
+        }));
+        self.transition(machine, model::Phase::Stopped, on);
+        self.push(C::StartMachine(proto::StartMachine {
+            machine: String::from(machine),
+            on: String::from(other),
+        }));
     }
 
     fn covered_nodes(&mut self, round: u64) {
@@ -2358,6 +2381,13 @@ impl Log {
                 node: format!("ctl-{}", round % 2),
                 build,
                 applies,
+            }));
+        }
+        if round + 1 == ROUNDS {
+            self.push(C::Built(proto::Built {
+                node: String::from("ctl-0"),
+                build: String::from("ctl-last"),
+                applies: Some(proto::Applies { from: 1, to: 4 }),
             }));
         }
         self.push(C::Leave(proto::LeaveNode { node: node("i9") }));
@@ -2720,7 +2750,9 @@ impl Log {
             }],
             on: String::from(on),
         }));
-        self.push(C::RemovePoint(proto::RemovePoint { point }));
+        if round + 1 < ROUNDS {
+            self.push(C::RemovePoint(proto::RemovePoint { point }));
+        }
         self.push(C::WakeMachine(proto::WakeMachine {
             machine: m(),
             on: String::new(),
