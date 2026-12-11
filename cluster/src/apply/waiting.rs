@@ -131,14 +131,19 @@ pub fn take_pairing(state: &mut State, change: proto::TakePairing) -> Applied {
 mod tests {
     use super::super::{Outcome, apply_to};
     use super::*;
+    use crate::state::State;
     use proto::change::Change;
+
+    fn apply(state: &mut State, change: proto::Change) -> Outcome {
+        apply_to(state, change)
+    }
 
     fn at(seconds: i64) -> Option<prost_types::Timestamp> {
         Some(prost_types::Timestamp { seconds, nanos: 0 })
     }
 
     fn run(state: &mut State, change: Change) -> Outcome {
-        apply_to(
+        apply(
             state,
             proto::Change {
                 change: Some(change),

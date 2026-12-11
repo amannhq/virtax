@@ -1771,11 +1771,16 @@ pub(super) fn forget_machine(state: &mut proto::State, machine: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Outcome, apply};
+    use super::super::{Outcome, apply_to};
     use super::*;
+    use crate::state::State;
     use proto::change::Change;
 
-    fn run(state: &mut proto::State, change: Change) -> Outcome {
+    fn apply(state: &mut State, change: proto::Change) -> Outcome {
+        apply_to(state, change)
+    }
+
+    fn run(state: &mut State, change: Change) -> Outcome {
         apply(
             state,
             proto::Change {
@@ -1824,8 +1829,8 @@ mod tests {
         }
     }
 
-    fn cluster() -> proto::State {
-        let mut state = proto::State::default();
+    fn cluster() -> State {
+        let mut state = State::default();
         state.machines.push(machine("m-1", model::Kind::Oci));
         state.machines.push(machine("m-efi", model::Kind::Efi));
         state.ranges.push(proto::Range {
@@ -2314,8 +2319,8 @@ mod tests {
 
     #[test]
     fn an_acme_proof_is_kept_in_the_zone_and_the_challenges_until_the_certificate_is_proved() {
-        let mut state = crate::state::State::default();
-        done::<proto::Zone>(run_held(
+        let mut state = State::default();
+        done::<proto::Zone>(run(
             &mut state,
             Change::CreateZone(proto::CreateZone {
                 id: String::from("z-1"),
@@ -2323,7 +2328,7 @@ mod tests {
                 ..Default::default()
             }),
         ));
-        done::<proto::Certificate>(run_held(
+        done::<proto::Certificate>(run(
             &mut state,
             Change::IssueCertificate(proto::IssueCertificate {
                 id: String::from("c-1"),
@@ -2339,7 +2344,7 @@ mod tests {
             name: String::from("_acme-challenge.Example.com."),
             value: String::from(value),
         };
-        let outside = refused(run_held(
+        let outside = refused(run(
             &mut state,
             Change::Prove(proto::Prove {
                 certificate: String::from("c-1"),
@@ -2351,7 +2356,7 @@ mod tests {
             }),
         ));
         assert_eq!(outside.detail_type, "virtax.cluster.OutsideZones");
-        done::<proto::Certificate>(run_held(
+        done::<proto::Certificate>(run(
             &mut state,
             Change::Prove(proto::Prove {
                 certificate: String::from("c-1"),
@@ -2381,7 +2386,7 @@ mod tests {
                 .map(|challenge| challenge.certificate.as_str()),
             Some("c-1")
         );
-        done::<proto::Certificate>(run_held(
+        done::<proto::Certificate>(run(
             &mut state,
             Change::Proved(proto::Proved {
                 certificate: String::from("c-1"),
@@ -2420,13 +2425,15 @@ mod tests {
     #[should_panic(expected = "the change writes a table")]
     fn an_account_is_never_applied_to_the_rest_of_a_state_alone() {
         let mut rest = proto::State::default();
-        let _ = run(
+        let _ = super::super::apply(
             &mut rest,
-            Change::AcmeAccount(proto::AcmeAccount {
-                issuer: String::from("le"),
-                directory: String::from("https://x.example/dir"),
-                credentials: vec![1],
-            }),
+            proto::Change {
+                change: Some(Change::AcmeAccount(proto::AcmeAccount {
+                    issuer: String::from("le"),
+                    directory: String::from("https://x.example/dir"),
+                    credentials: vec![1],
+                })),
+            },
         );
     }
 
@@ -2479,10 +2486,10 @@ mod tests {
     #[test]
     fn the_clusters_own_names_get_certificates_and_records_and_no_host_takes_them() {
         use proto::own_name::Program;
-        let mut state = crate::state::State::from(cluster());
-        done::<proto::Zone>(run_held(&mut state, zone("z-1", "example.com")));
+        let mut state = cluster();
+        done::<proto::Zone>(run(&mut state, zone("z-1", "example.com")));
         let set = |names| Change::SetOwnNames(proto::SetOwnNames { names, made: None });
-        done::<proto::Noted>(run_held(
+        done::<proto::Noted>(run(
             &mut state,
             set(vec![
                 own(Program::Api, "API.example.com.", "c-api"),
@@ -2503,7 +2510,7 @@ mod tests {
             .map(|known| known.id.as_str())
             .collect();
         assert_eq!(pending, ["c-api", "c-app"]);
-        let records = |state: &proto::State, name: &str| {
+        let records = |state: &State, name: &str| {
             state.zones[0]
                 .records
                 .iter()
@@ -2512,25 +2519,25 @@ mod tests {
         };
         assert_eq!(records(&state, "api.example.com"), 1);
         assert_eq!(records(&state, "app.example.com"), 1);
-        let taken = refused(run_held(
+        let taken = refused(run(
             &mut state,
             host("h-1", "app.example.com", issued("c-9", proto::Proof::Dns01)),
         ));
         assert_eq!(taken.detail_type, "virtax.cluster.HostNameTaken");
-        let shown = refused(run_held(
+        let shown = refused(run(
             &mut state,
             Change::RemoveCertificate(proto::RemoveCertificate {
                 certificate: String::from("c-api"),
             }),
         ));
         assert_eq!(shown.detail_type, "virtax.cluster.CertificateInUse");
-        let outside = refused(run_held(
+        let outside = refused(run(
             &mut state,
             set(vec![own(Program::Api, "api.example.org", "c-org")]),
         ));
         assert_eq!(outside.detail_type, "virtax.cluster.OutsideZones");
 
-        done::<proto::Noted>(run_held(
+        done::<proto::Noted>(run(
             &mut state,
             set(vec![own(Program::Api, "api.example.com", "c-api")]),
         ));
@@ -2538,7 +2545,7 @@ mod tests {
         assert_eq!(records(&state, "app.example.com"), 0);
         assert_eq!(records(&state, "api.example.com"), 1);
         assert!(certificates(&state).all(|known| known.id != "c-app"));
-        done::<proto::Host>(run_held(
+        done::<proto::Host>(run(
             &mut state,
             host("h-1", "app.example.com", issued("c-9", proto::Proof::Dns01)),
         ));
