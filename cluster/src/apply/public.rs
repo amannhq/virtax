@@ -890,35 +890,55 @@ pub(super) fn zone_delegated(state: &mut State, change: proto::ZoneDelegated) ->
     Ok(Answer::of(zone_at(state, &change.zone)?))
 }
 
+/// Takes the cluster's addresses of the names in `before` out of every zone,
+/// then puts each own name's addresses last in its zone, in the own names'
+/// order: each zone's records are worked out whole first, and a zone whose
+/// records come out different is written once.
 fn refresh_own_names(state: &mut State, before: &[proto::OwnName]) {
     let addresses = host_addresses(state);
-    for old in before {
-        take_records(state, |record| {
-            record.name == old.hostname
-                && record.by() == By::Cluster
-                && matches!(
-                    record.kind(),
-                    proto::RecordKind::A | proto::RecordKind::Aaaa
-                )
-        });
+    let old = |record: &proto::DnsRecord| {
+        record.by() == By::Cluster
+            && matches!(
+                record.kind(),
+                proto::RecordKind::A | proto::RecordKind::Aaaa
+            )
+            && before.iter().any(|old| old.hostname == record.name)
+    };
+    let kept = |zone: &proto::Zone| -> Vec<proto::DnsRecord> {
+        zone.records
+            .iter()
+            .filter(|record| !old(record))
+            .cloned()
+            .collect()
+    };
+    let mut worked: BTreeMap<String, Vec<proto::DnsRecord>> = BTreeMap::new();
+    for zone in state
+        .table::<Zones>()
+        .in_order()
+        .filter(|zone| zone.records.iter().any(&old))
+    {
+        worked.insert(zone.id.clone(), kept(zone));
     }
-    let names: Vec<String> = state
-        .own_names
-        .iter()
-        .map(|own| own.hostname.clone())
-        .collect();
-    for name in names {
-        let Some(zone) = zone_of(state, &name).map(|zone| zone.id.clone()) else {
+    for own in &state.own_names {
+        let name = &own.hostname;
+        let Some(zone) = zone_of(state, name) else {
             continue;
         };
-        let records = address_records(&name, &addresses);
-        let kinds: Vec<i32> = records.iter().map(|record| record.kind).collect();
-        replace_records(
-            state,
-            &zone,
-            |record| record.name == name && kinds.contains(&record.kind),
-            records,
-        );
+        let records = worked.entry(zone.id.clone()).or_insert_with(|| kept(zone));
+        let ours = address_records(name, &addresses);
+        records.retain(|record| {
+            record.name != *name || !ours.iter().any(|mine| mine.kind == record.kind)
+        });
+        records.extend(ours);
+    }
+    for (id, records) in worked {
+        let same = state
+            .table::<Zones>()
+            .get(&id)
+            .is_some_and(|zone| zone.records == records);
+        if !same {
+            change_zone(state, &id, |zone| zone.records = records);
+        }
     }
 }
 
