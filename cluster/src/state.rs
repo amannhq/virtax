@@ -134,6 +134,7 @@ pub mod points;
 #[cfg(feature = "keeper-rig")]
 pub mod rig;
 pub mod runs;
+mod streamed;
 pub mod table;
 pub mod taken;
 pub mod touched;
@@ -175,6 +176,7 @@ pub use networks::{
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
 pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
+pub(crate) use streamed::{PIECE_BYTES, Summed, each_row};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
