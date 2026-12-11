@@ -113,6 +113,78 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Gateway.List": ["range", "machine"],
   "Gateway.Authorize": ["gateway", "key", "users[]"],
   "Zone.Set": ["zone", "name", "values", "ttl"],
+  "Gateway.Point": ["gateway", "to"],
+  "Gateway.Revoke": ["gateway", "key"],
+  "Machine.Get": ["machine"],
+  "Machine.Update": ["machine"],
+  "Machine.Remove": ["machine"],
+  "Machine.Start": ["machine"],
+  "Machine.Stop": ["machine"],
+  "Machine.Pause": ["machine"],
+  "Machine.Resume": ["machine"],
+  "Machine.Hibernate": ["machine"],
+  "Machine.Wake": ["machine"],
+  "Machine.Capture": ["machine"],
+  "Inside.Logs": ["machine"],
+  "Host.Get": ["host"],
+  "Host.Update": ["host"],
+  "Host.Allow": ["host"],
+  "Host.ProxyProtocol": ["host"],
+  "Host.Ready": ["host"],
+  "Host.Remove": ["host"],
+  "Gateway.Get": ["gateway"],
+  "Gateway.Update": ["gateway"],
+  "Gateway.Allow": ["gateway"],
+  "Gateway.Remove": ["gateway"],
+  "Port.Get": ["port"],
+  "Port.Update": ["port"],
+  "Port.Allow": ["port"],
+  "Port.Release": ["port"],
+  "Range.Get": ["range"],
+  "Zone.Create": ["domain"],
+  "Zone.Get": ["zone"],
+  "Zone.Update": ["zone"],
+  "Zone.Remove": ["zone"],
+  "Certificate.Get": ["certificate"],
+  "Certificate.Ready": ["certificate"],
+  "Certificate.Renew": ["certificate"],
+  "Certificate.Remove": ["certificate"],
+  "Issuer.Get": ["issuer"],
+  "Network.Get": ["network"],
+  "Network.Update": ["network"],
+  "Network.Remove": ["network"],
+  "Point.Get": ["point"],
+  "Point.Update": ["point"],
+  "Point.Ready": ["point"],
+  "Point.Remove": ["point"],
+  "Disk.Copy": ["disk"],
+  "Disk.Get": ["disk"],
+  "Disk.Update": ["disk"],
+  "Disk.Ready": ["disk"],
+  "Disk.Remove": ["disk"],
+  "Disk.FromUrl": ["url"],
+  "Secret.GetStore": ["store"],
+  "Secret.UpdateStore": ["store"],
+  "Secret.RemoveStore": ["store"],
+  "Secret.List": ["store"],
+  "Access.Approve": ["code"],
+  "Access.Paired": ["pairing"],
+  "Access.UpdateKey": ["key"],
+  "Access.RevokeKey": ["key"],
+  "Cluster.Drain": ["node"],
+  "Cluster.Exclude": ["node"],
+  "Cluster.Include": ["node"],
+  "Cluster.Leave": ["node"],
+  "Cluster.Node": ["node"],
+  "Cluster.Undrain": ["node"],
+  "HostService.Get": ["service"],
+  "GuestService.Get": ["service"],
+  "Fs.Read": ["machine", "path", "user"],
+  "Fs.Stat": ["machine", "path", "user"],
+  "Fs.List": ["machine", "path", "user"],
+  "Fs.Mkdir": ["machine", "path", "user"],
+  "Fs.Remove": ["machine", "path", "user"],
+  "Fs.Realpath": ["machine", "path", "user"],
 };
 
 function requestType(method: string): protobuf.Type {
@@ -1160,7 +1232,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Range.List": () => ({ ranges }),
 
     "Port.Allocate": ({ request }) => {
-      allGiven("Port.Allocate", request);
       askedAPort(request);
       pointedAPort(request["to"]);
       fromWithin(request);
@@ -1179,7 +1250,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     }),
     "Port.Update": ({ request }) => redescribe(get("port", state.ports, request["port"]), request),
     "Port.Point": ({ request }) => {
-      allGiven("Port.Point", request);
       pointedAPort(request["to"]);
       const p = get("port", state.ports, request["port"]);
       p["to"] = target(request["to"]);
@@ -1197,7 +1267,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Gateway.Create": ({ request }) => {
-      allGiven("Gateway.Create", request);
       askedAPort(request);
       const range = rangeOf(request);
       if ((request["keys"] ?? []).some((key: W) => !aKey(key["key"]))) throw notAKey();
@@ -1222,7 +1291,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Gateway.Get": ({ request }) => get("gateway", state.gateways, request["gateway"]),
     "Gateway.List": ({ request }) => {
-      allGiven("Gateway.List", request);
       return {
         gateways: listOf(state.gateways, request, (g) => (request["range"] === undefined || g["range"] === request["range"]) && (request["machine"] === undefined || g["to"] === request["machine"])),
       };
@@ -1234,7 +1302,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return g;
     },
     "Gateway.Authorize": ({ request }) => {
-      allGiven("Gateway.Authorize", request);
       if (!aKey(request["key"])) throw notAKey();
       const g = get("gateway", state.gateways, request["gateway"]);
       const key = { id: newId("shk"), key: request["key"], fingerprint: "SHA256:key", users: request["users"], ...describedOf(request), made: now() };
@@ -1259,7 +1326,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Host.Create": ({ request }) => {
-      allGiven("Host.Create", request);
       pointedAPort(request["to"]);
       fromWithin(request);
       const mode = request["mode"] ?? "MODE_HTTP";
@@ -1307,7 +1373,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     }),
     "Host.Ready": ({ request }) => get("host", state.hosts, request["host"]),
     "Host.Point": ({ request }) => {
-      allGiven("Host.Point", request);
       pointedAPort(request["to"]);
       const h = get("host", state.hosts, request["host"]);
       if (request["to"]) {
@@ -1352,7 +1417,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Zone.Get": ({ request }) => get("zone", state.zones, request["zone"]),
     "Zone.List": ({ request }) => ({ zones: listOf(state.zones, request) }),
     "Zone.Set": ({ request }) => {
-      allGiven("Zone.Set", request);
       const z = get("zone", state.zones, request["zone"]);
       z["records"] = z["records"].filter((r: W) => !(r["name"] === request["name"] && r["kind"] === request["kind"]));
       z["records"].push({ name: request["name"], kind: request["kind"], values: request["values"], ttl: request["ttl"], by: "BY_CALLER" });
@@ -1441,7 +1505,18 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "HostService.List": () => ({ host_services: [] }),
   };
 
-  const server = await fake({ ...handlers, ...overrides }, at);
+  const guarded: Handlers = Object.fromEntries(
+    Object.entries(handlers).map(([method, handler]) => [
+      method,
+      givenOrder[method] === undefined
+        ? handler
+        : (call: Parameters<typeof handler>[0]) => {
+            if (call.request !== undefined) allGiven(method, call.request);
+            return handler(call);
+          },
+    ]),
+  );
+  const server = await fake({ ...guarded, ...overrides }, at);
   return {
     server,
     state,
