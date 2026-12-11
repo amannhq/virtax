@@ -33,7 +33,7 @@ opentelemetry = { workspace = true, optional = true }
 virtax-program = { workspace = true, features = ["config"] }
 
 [dev-dependencies]
-virtax-cluster = { path = ".", features = ["from-rest"] }
+virtax-cluster = { path = ".", features = ["from-rest", "counted"] }
 opentelemetry_sdk.workspace = true
 prost-reflect.workspace = true
 protox.workspace = true

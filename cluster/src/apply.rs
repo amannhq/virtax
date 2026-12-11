@@ -527,11 +527,50 @@ fn tell_stranded(state: &mut State) {
     }
 }
 
+/// The keys of `K` the change being applied wrote; `None` when the kind
+/// was taken in whole since the last take, so that a pass looks at every
+/// row. From the fifth rules on only: below them a pass looks at every row
+/// as it always did.
+pub(super) fn written<K: crate::state::Registered>(state: &State) -> Option<BTreeSet<K::Key>> {
+    if crate::rules_of(state) < 5 {
+        return None;
+    }
+    match state.touched().of::<K>() {
+        None => Some(BTreeSet::new()),
+        Some(crate::state::Rows::Whole) => None,
+        Some(crate::state::Rows::Changed(changed)) => Some(changed.keys().cloned().collect()),
+    }
+}
+
+/// A machine that waits to be started or woken where a worker was asked.
+fn waits_on_a_worker(machine: &proto::Placed) -> bool {
+    machine.on.is_none() && matches!(machine.wanted(), Phase::Running | Phase::Paused)
+}
+
+/// Forgets the worker a start or a wake asked of every machine that no
+/// longer waits. Such a row goes stale only where the change wrote its
+/// machine or the row itself, so from the fifth rules those are all it
+/// looks at; every row otherwise.
 fn forget_asked_on(state: &mut State) {
+    if let (Some(machines), Some(asked)) = (written::<Machines>(state), written::<AskedOn>(state)) {
+        let gone: Vec<String> = machines
+            .union(&asked)
+            .filter(|machine| state.table::<AskedOn>().get(*machine).is_some())
+            .filter(|machine| {
+                !state
+                    .table::<Machines>()
+                    .get(*machine)
+                    .is_some_and(waits_on_a_worker)
+            })
+            .cloned()
+            .collect();
+        for machine in gone {
+            state.delete::<AskedOn>(&machine);
+        }
+        return;
+    }
     let waiting: HashSet<String> = machines(state)
-        .filter(|machine| {
-            machine.on.is_none() && matches!(machine.wanted(), Phase::Running | Phase::Paused)
-        })
+        .filter(|machine| waits_on_a_worker(machine))
         .map(|machine| machine.id.clone())
         .collect();
     let gone: Vec<String> = state
@@ -545,7 +584,24 @@ fn forget_asked_on(state: &mut State) {
     }
 }
 
+/// Forgets what was called off of every machine that is gone. Such a row
+/// goes stale only where the change took its machine out or wrote the row
+/// itself, so from the fifth rules those are all it looks at; every row
+/// otherwise.
 fn forget_called_off(state: &mut State) {
+    if let (Some(machines), Some(calls)) = (written::<Machines>(state), written::<CallsOff>(state))
+    {
+        let gone: Vec<String> = machines
+            .union(&calls)
+            .filter(|machine| state.table::<CallsOff>().get(*machine).is_some())
+            .filter(|machine| state.table::<Machines>().get(*machine).is_none())
+            .cloned()
+            .collect();
+        for machine in gone {
+            state.delete::<CallsOff>(&machine);
+        }
+        return;
+    }
     let gone: Vec<String> = state
         .table::<CallsOff>()
         .in_order()
@@ -2782,13 +2838,8 @@ fn remove_machine(state: &mut State, change: proto::RemoveMachine) -> Applied {
         state.update::<Volumes, _>(&String::from(disk), |volume| volume.open = None);
     }
     forget_regions(state, &change.machine);
-    let carried: HashSet<String> = state
-        .table::<Carried>()
-        .in_order()
-        .map(|carried| carried.hidden.clone())
-        .collect();
-    drop_taken_of(state, &change.machine, |known| {
-        carried.contains(&known.point)
+    drop_taken_of(state, &change.machine, |state, known| {
+        carries(state, &known.point)
     });
     public::forget_machine(state, &change.machine);
     settle_drains(state);
@@ -3946,13 +3997,8 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 change_machine(state, &owner, |machine| {
                     machine.from = Some(taken.point.clone());
                 })?;
-                let carried: HashSet<String> = state
-                    .table::<Carried>()
-                    .in_order()
-                    .map(|carried| carried.hidden.clone())
-                    .collect();
-                drop_taken_of(state, &owner, |known| {
-                    known.point == taken.point || carried.contains(&known.point)
+                drop_taken_of(state, &owner, |state, known| {
+                    known.point == taken.point || carries(state, &known.point)
                 });
                 state.update::<Taken, _>(&taken.point, |known| known.machine = owner);
             }
@@ -4250,11 +4296,16 @@ mod hibernation_called_off_tests;
 
 /// Takes out what was taken of the points tied to `machine`, but for the
 /// rows `kept` keeps.
-fn drop_taken_of(state: &mut State, machine: &str, kept: impl Fn(&proto::PointTaken) -> bool) {
-    let gone: Vec<String> = state
+fn drop_taken_of(
+    state: &mut State,
+    machine: &str,
+    kept: impl Fn(&State, &proto::PointTaken) -> bool,
+) {
+    let read: &State = state;
+    let gone: Vec<String> = read
         .table::<Taken>()
         .on::<ByMachine>(&String::from(machine))
-        .filter(|known| !kept(known))
+        .filter(|known| !kept(read, known))
         .map(|known| known.point.clone())
         .collect();
     for point in gone {
@@ -4407,13 +4458,8 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
         forget_regions(state, &transition.machine);
     }
     if to == Phase::Stopped {
-        let carried: HashSet<String> = state
-            .table::<Carried>()
-            .in_order()
-            .map(|carried| carried.hidden.clone())
-            .collect();
-        drop_taken_of(state, &transition.machine, |known| {
-            carried.contains(&known.point)
+        drop_taken_of(state, &transition.machine, |state, known| {
+            carries(state, &known.point)
         });
     }
     if arrived && let Some(point) = &carried {
@@ -4473,10 +4519,8 @@ pub fn segment_of(state: &State, pool: &proto::WorkerPool) -> u64 {
     }
     state
         .table::<Pools>()
-        .in_order()
-        .map(|pool| pool.pool().segment)
-        .max()
-        .filter(|segment| *segment != 0)
+        .highest::<crate::state::BySegment>()
+        .copied()
         .unwrap_or(SEGMENT)
 }
 

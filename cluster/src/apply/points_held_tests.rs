@@ -135,7 +135,7 @@ fn what_is_taken_out_by_machine_is_what_the_list_retain_took_out() {
     let mut state = holding(proto::State::default(), [], rows);
     let kept = |known: &proto::PointTaken| known.point == "mch_1.hibernate.2";
     listed.retain(|known| known.machine != "mch_1" || kept(known));
-    drop_taken_of(&mut state, "mch_1", kept);
+    drop_taken_of(&mut state, "mch_1", |_, known| kept(known));
     let held: Vec<proto::PointTaken> = state.table::<Taken>().in_order().cloned().collect();
     assert_eq!(held, listed);
     drop_taken_tied(&mut state, "mch_2.move.1", "mch_1");

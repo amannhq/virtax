@@ -788,12 +788,12 @@ fn a_waiting_change_reads_the_sign_ins_and_the_pairings_whose_time_is_up_and_no_
         let cost = begun(ended(waiting(waits), gone));
         let both = 2 * u64::from(gone);
         assert_eq!(
-            cost,
-            crate::state::Cost {
-                read: baseline.read + both,
-                written: baseline.written + both,
-                walks: baseline.walks,
-            },
+            (cost.read, cost.written, cost.walks),
+            (
+                baseline.read + both,
+                baseline.written + both,
+                baseline.walks
+            ),
             "{waits} waiting and {gone} ended: a read and a delete for each sign-in and pairing whose time is up, \
              against the baseline, what every change costs for other kinds: {baseline:?}"
         );

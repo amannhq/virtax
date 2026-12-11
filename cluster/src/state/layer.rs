@@ -6,6 +6,7 @@ use std::ops::{Deref, DerefMut};
 
 #[cfg(any(test, feature = "from-rest"))]
 use super::kinds;
+use super::table::{length_of, tally_bytes, tally_handed};
 use super::{
     ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Touched,
     Unreadable,
@@ -208,11 +209,13 @@ impl State {
         let derived = self.fed::<K>(K::table(&self.tables).held(&key), Some(&row));
         let (at, before) = K::table_mut(&mut self.tables).put(row.clone())?;
         self.derived = derived;
-        self.touched.wrote::<K>(
+        let length = length_of(&row);
+        let again = self.touched.wrote::<K>(
             key,
             before.clone().map(|row| Placed { at, row }),
             Some(Placed { at, row }),
         );
+        tally_bytes(length, again);
         Ok(before)
     }
 
@@ -231,6 +234,7 @@ impl State {
         change: impl FnOnce(&mut K::Row) -> T,
     ) -> Option<Result<T, ClashOf<K>>> {
         let held = self.table::<K>().get(key)?;
+        tally_handed(length_of(held));
         let mut row = held.clone();
         let made = change(&mut row);
         if row == *held {
@@ -290,6 +294,7 @@ impl State {
         write: impl FnOnce(&mut K::Holding, Option<K::Row>) -> Option<(u64, Option<K::Row>)>,
     ) -> Option<K::Row> {
         let held = K::holding(&self.tables);
+        tally_handed(row.as_ref().and_then(length_of));
         let derived = self.fed::<K>(held.held(&key), row.as_ref());
         let mut holding = held.clone();
         holding.mark_for_a_write();
@@ -310,12 +315,21 @@ impl State {
         }
         *K::holding_mut(&mut self.tables) = holding;
         self.derived = derived;
-        self.touched.wrote::<K>(
+        let length = row.as_ref().and_then(length_of);
+        let again = self.touched.wrote::<K>(
             key,
             before.clone().map(|row| Placed { at, row }),
             row.map(|row| Placed { at, row }),
         );
+        tally_bytes(length, again);
         before
+    }
+
+    /// What the writes touched since the last take, or since the state was
+    /// taken in whole, left where it is: for a pass after a change that
+    /// looks only at the rows the change wrote.
+    pub fn touched(&self) -> &Touched {
+        &self.touched
     }
 
     /// What the writes touched since the last take, or since the state was

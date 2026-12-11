@@ -221,6 +221,10 @@ impl<K: Field, I: Index<K>> Entries<K, I> {
         self.by.keys()
     }
 
+    fn highest(&self) -> Option<&I::Value> {
+        self.by.last().map(|(value, _)| value)
+    }
+
     /// Every value and the keys under it, for the tests that hold the index
     /// against a scan.
     #[cfg(test)]
@@ -471,11 +475,7 @@ pub fn cost_of(call: impl FnOnce()) -> Cost {
     let outer = COUNTING.replace(Some(Cost::default()));
     call();
     let inner = COUNTING.get().unwrap_or_default();
-    COUNTING.set(outer.map(|outer| Cost {
-        read: outer.read + inner.read,
-        written: outer.written + inner.written,
-        walks: outer.walks + inner.walks,
-    }));
+    COUNTING.set(outer.map(|outer| outer.and(inner)));
     inner
 }
 
@@ -494,13 +494,61 @@ pub(crate) fn entry_writes() -> u64 {
 /// Counts reads, writes and walks for the call under [`cost_of`], if any.
 #[cfg(any(test, feature = "counted"))]
 pub(super) fn tally(read: u64, written: u64, walks: u64) {
+    counted(Cost {
+        read,
+        written,
+        walks,
+        ..Cost::default()
+    });
+}
+
+/// The encoded length of `row`, for [`tally_bytes`]: worked out only in
+/// test builds and under the `counted` feature.
+#[cfg(any(test, feature = "counted"))]
+pub(super) fn length_of(row: &impl prost::Message) -> Option<usize> {
+    Some(row.encoded_len())
+}
+
+#[cfg(not(any(test, feature = "counted")))]
+pub(super) fn length_of(_: &impl prost::Message) -> Option<usize> {
+    None
+}
+
+/// Counts a row a write put, of `length` bytes, for the call under
+/// [`cost_of`], if any: under `rewritten` too when the change being applied
+/// had written its key already (`again`).
+#[cfg(any(test, feature = "counted"))]
+pub(super) fn tally_bytes(length: Option<usize>, again: bool) {
+    let bytes = length.map_or(0, |length| u64::try_from(length).unwrap_or(u64::MAX));
+    counted(Cost {
+        bytes,
+        rewritten: if again { bytes } else { 0 },
+        ..Cost::default()
+    });
+}
+
+#[cfg(not(any(test, feature = "counted")))]
+pub(super) fn tally_bytes(_: Option<usize>, _: bool) {}
+
+/// Counts a row handed to an update or a write, of `length` bytes, changed
+/// or not, for the call under [`cost_of`], if any.
+#[cfg(any(test, feature = "counted"))]
+pub(super) fn tally_handed(length: Option<usize>) {
+    counted(Cost {
+        handed: 1,
+        handed_bytes: length.map_or(0, |length| u64::try_from(length).unwrap_or(u64::MAX)),
+        ..Cost::default()
+    });
+}
+
+#[cfg(not(any(test, feature = "counted")))]
+pub(super) fn tally_handed(_: Option<usize>) {}
+
+#[cfg(any(test, feature = "counted"))]
+fn counted(more: Cost) {
     COUNTING.with(|counting| {
         if let Some(cost) = counting.get() {
-            counting.set(Some(Cost {
-                read: cost.read + read,
-                written: cost.written + written,
-                walks: cost.walks + walks,
-            }));
+            counting.set(Some(cost.and(more)));
         }
     });
 }
@@ -530,9 +578,30 @@ pub struct Cost {
     pub read: u64,
     pub written: u64,
     pub walks: u64,
+    /// The encoded length of every row the state's writes put.
+    pub bytes: u64,
+    /// The part of `bytes` put under a key the same change had written.
+    pub rewritten: u64,
+    /// The rows handed to an update or a write, changed or not.
+    pub handed: u64,
+    /// The encoded length of the rows in `handed`.
+    pub handed_bytes: u64,
 }
 
 impl Cost {
+    #[cfg(any(test, feature = "counted"))]
+    fn and(self, other: Self) -> Self {
+        Self {
+            read: self.read + other.read,
+            written: self.written + other.written,
+            walks: self.walks + other.walks,
+            bytes: self.bytes.saturating_add(other.bytes),
+            rewritten: self.rewritten.saturating_add(other.rewritten),
+            handed: self.handed + other.handed,
+            handed_bytes: self.handed_bytes.saturating_add(other.handed_bytes),
+        }
+    }
+
     /// Whether it read and wrote at most `rows` rows and walked a whole kind
     /// at most `walks` times.
     pub fn fits(&self, rows: u64, walks: u64) -> bool {
@@ -893,6 +962,16 @@ impl<K: Kind> Table<K> {
             .entries()
             .holding(value)
             .filter_map(|key| self.get(key))
+    }
+
+    /// The highest value any row holds of index `I`, read off the index's
+    /// last entry; `None` when no row holds one.
+    pub fn highest<I: Index<K>>(&self) -> Option<&I::Value>
+    where
+        K::Indexes: Has<K, I>,
+    {
+        self.tallied(1, 0, 0);
+        self.indexes.entries().highest()
     }
 
     /// The rows from `value` of index `I` on, in value-then-key order: a

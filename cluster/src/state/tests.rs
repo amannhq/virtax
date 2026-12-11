@@ -431,7 +431,11 @@ fn the_cost_counts_reads_writes_and_walks() {
         super::Cost {
             read: 1,
             written: 2,
-            walks: 0
+            walks: 0,
+            bytes: 0,
+            rewritten: 0,
+            handed: 0,
+            handed_bytes: 0,
         }
     );
     let walked = cost_of(|| {
@@ -442,6 +446,42 @@ fn the_cost_counts_reads_writes_and_walks() {
         let _ = table.scan("a".to_string()..).take(1).count();
     });
     assert_eq!(paged.read, 1, "a page of a scan reads what it gives");
+}
+
+#[test]
+fn the_cost_counts_the_bytes_a_write_puts_and_those_put_again_under_a_key_written_since_the_take() {
+    let mut state = State::from(proto::State::default());
+    let _ = state.take_touched();
+    let first = account("a", "x", 1);
+    let longer = account("a", &"y".repeat(300), 1);
+    let length = |row: &proto::AcmeAccount| u64::try_from(row.encoded_len()).expect("small");
+    let once = cost_of(|| {
+        let Ok(_) = state.put::<Accounts>(first.clone());
+    });
+    assert_eq!((once.bytes, once.rewritten), (length(&first), 0));
+    let twice = cost_of(|| {
+        let Ok(_) = state.put::<Accounts>(longer.clone());
+        let _ = state.delete::<Accounts>(&"a".into());
+        let Ok(_) = state.put::<Accounts>(first.clone());
+    });
+    assert_eq!(
+        (twice.bytes, twice.rewritten),
+        (length(&longer) + length(&first), length(&longer)),
+        "a key written since the take is written again; a delete puts no bytes, and the row it takes out was not there at the take, so the put after it is a first"
+    );
+    let _ = state.take_touched();
+    let after_the_take = cost_of(|| {
+        let Some(Ok(())) = state.update::<Accounts, _>(&"a".into(), |row| {
+            row.directory = String::from("z");
+        }) else {
+            panic!("updated");
+        };
+    });
+    assert_eq!(
+        after_the_take.rewritten, 0,
+        "the take starts a change afresh"
+    );
+    assert_eq!(after_the_take.bytes, length(&account("a", "z", 1)));
 }
 
 /// The agreed state's other fields around the accounts (24): prost writes
@@ -1666,6 +1706,39 @@ fn the_kinds_held_are_the_fields_the_protocol_leaves_out_of_the_rest() {
     assert_eq!(
         held, left_out,
         "a field in HELD (build.rs) is in the held! list, and the other way round"
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftInTheRest {
+    OneValue,
+}
+
+const REST: &[(&str, LeftInTheRest)] = &[
+    ("image_names", LeftInTheRest::OneValue),
+    ("rules", LeftInTheRest::OneValue),
+];
+
+#[test]
+fn the_fields_left_in_the_rest_are_the_ones_listed_and_no_other() {
+    let rest: Vec<&str> = proto::STATE_FIELDS
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !proto::HELD_FIELDS.contains(name))
+        .collect();
+    let unlisted: Vec<&str> = rest
+        .iter()
+        .copied()
+        .filter(|name| !REST.iter().any(|(listed, _)| listed == name))
+        .collect();
+    let gone: Vec<&str> = REST
+        .iter()
+        .map(|(listed, _)| *listed)
+        .filter(|listed| !rest.contains(listed))
+        .collect();
+    assert!(
+        unlisted.is_empty() && gone.is_empty(),
+        "fields of the agreed state neither held as tables nor listed as left in the rest: {unlisted:?}; listed as left in the rest but held as tables or no field any more: {gone:?}"
     );
 }
 
