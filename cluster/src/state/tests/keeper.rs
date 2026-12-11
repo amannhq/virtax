@@ -874,3 +874,135 @@ fn from_rules_five_a_store_reads_back_as_the_state_order_included() {
     assert_eq!(by_node.differing_tables(&other), ["accounts"]);
     assert!(differing(&by_node, &other).is_empty(), "the same rows");
 }
+
+/// Every file under `dir` with where `needle` stands in it.
+fn holding(dir: &Path, needle: &[u8]) -> Vec<(std::path::PathBuf, usize)> {
+    let mut found = Vec::new();
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(at) = left.pop() {
+        for entry in std::fs::read_dir(&at).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                left.push(path);
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("a file");
+            if let Some(offset) = bytes
+                .windows(needle.len())
+                .position(|window| window == needle)
+            {
+                found.push((path, offset));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// What a store spoiled under the keeper reads as: refused, or an older
+/// keep whole; never the position `at` with rows other than `state`'s.
+fn never_wrong(place: &Path, at: &KeptAt, state: &State, before: Option<(&KeptAt, &State)>) {
+    let Ok(keeper) = Keeper::open(place) else {
+        return;
+    };
+    match keeper.read_in_key_order() {
+        Err(_) => {}
+        Ok(None) => assert!(before.is_none(), "a store with a keep reads as empty"),
+        Ok(Some((kept_at, kept))) if kept_at == *at => {
+            assert!(
+                differing(&kept, state).is_empty(),
+                "read wrong at its own position"
+            );
+        }
+        Ok(Some((kept_at, kept))) => {
+            let Some((before_at, before)) = before else {
+                panic!("read at {kept_at:?}, a position never kept");
+            };
+            assert_eq!(kept_at, *before_at);
+            assert!(
+                differing(&kept, before).is_empty(),
+                "the keep before, read wrong"
+            );
+        }
+    }
+}
+
+fn marked(credential: u8) -> proto::AcmeAccount {
+    account(
+        "https://a-marked-issuer.example",
+        "https://a-marked-directory.example",
+        credential,
+    )
+}
+
+/// A byte of a kept value flipped on disk, in the journal or in a table
+/// file, is caught by the store's own checksums: the store is refused or
+/// reads an older keep, never a wrong row.
+#[test]
+fn a_kept_value_flipped_on_disk_is_never_read_as_a_row() {
+    for flushed in [false, true] {
+        let dir = tempfile::tempdir().expect("a directory");
+        let place = dir.path().join("state");
+        let mut keeper = Keeper::open(&place).expect("a store");
+        let mut state = start();
+        let Ok(_) = state.put::<Accounts>(marked(1));
+        let touched = state.take_touched();
+        keeper.keep(&at(1), &touched, &state).expect("kept");
+        if flushed {
+            keeper.flush().expect("flushed");
+        }
+        drop(keeper);
+        let kept = record(&marked(1));
+        let found = holding(&place, &kept);
+        let spoiled: Vec<_> = found
+            .iter()
+            .filter(|(path, _)| {
+                let journal = path.extension().is_some_and(|extension| extension == "jnl");
+                journal != flushed
+            })
+            .collect();
+        assert!(
+            !spoiled.is_empty(),
+            "the record is in a {} file: {found:?}",
+            if flushed { "table" } else { "journal" }
+        );
+        for (path, offset) in spoiled {
+            let mut bytes = std::fs::read(path).expect("a file");
+            bytes[offset + kept.len() / 2] ^= 0x01;
+            std::fs::write(path, bytes).expect("written");
+        }
+        never_wrong(&place, &at(1), &state, None);
+    }
+}
+
+/// The journal cut at the edge of a field of a kept record leaves the keep
+/// it was in out whole: the store reads the keep before, or is refused.
+#[test]
+fn a_kept_value_cut_at_a_fields_edge_is_never_read_as_a_row() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let place = dir.path().join("state");
+    let mut keeper = Keeper::open(&place).expect("a store");
+    let mut state = start();
+    let Ok(_) = state.put::<Accounts>(account("a", "d", 1));
+    let touched = state.take_touched();
+    keeper.keep(&at(1), &touched, &state).expect("kept");
+    let before = state.clone();
+    let Ok(_) = state.put::<Accounts>(marked(2));
+    let touched = state.take_touched();
+    keeper.keep(&at(2), &touched, &state).expect("kept");
+    drop(keeper);
+    let kept = record(&marked(2));
+    let found = holding(&place, &kept);
+    let (journal, offset) = found
+        .iter()
+        .find(|(path, _)| path.extension().is_some_and(|extension| extension == "jnl"))
+        .expect("the record in the journal");
+    let edge = offset + kept.len() - 3;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(journal)
+        .expect("the journal");
+    file.set_len(edge as u64).expect("cut");
+    drop(file);
+    never_wrong(&place, &at(2), &state, Some((&at(1), &before)));
+}

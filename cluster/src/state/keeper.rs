@@ -275,6 +275,16 @@ impl Keeper {
         self.fail_before_commit = true;
     }
 
+    /// Writes what the memtables hold into the store's tables, for the
+    /// tests that spoil a value there.
+    #[cfg(test)]
+    pub(crate) fn flush(&self) -> io::Result<()> {
+        for keyspace in self.kinds.values().chain([&self.meta]) {
+            keyspace.rotate_memtable_and_wait().map_err(io)?;
+        }
+        Ok(())
+    }
+
     /// The position the store stands for, `None` when it holds nothing yet.
     pub(crate) fn position(&self) -> Result<Option<KeptAt>, StoreUnreadable> {
         let snapshot = self.database.snapshot();
