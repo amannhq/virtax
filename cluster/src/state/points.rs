@@ -3,6 +3,7 @@
 
 use virtax_machine::proto as model;
 
+use super::kinds::Feeds;
 use super::table::Kind;
 use crate::proto;
 use crate::{index, indexes};
@@ -30,6 +31,8 @@ index!(
 
 indexes!(pub PointIndexes for Points { ByDisk });
 
+impl Feeds for Points {}
+
 /// What was taken of each point, by the point (a hidden one too): a report
 /// that a point was taken puts it in place or last, and it is otherwise
 /// changed in place or removed.
@@ -53,6 +56,8 @@ index!(
 );
 
 indexes!(pub TakenIndexes for Taken { ByMachine });
+
+impl Feeds for Taken {}
 
 /// `rest` with `points` and `taken` put in their order, for the tests that
 /// build a state by hand.
