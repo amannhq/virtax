@@ -8,11 +8,10 @@ use virtax_machine::proto::Phase;
 
 /// The collection as it was at f18a98c6, before it skipped what is empty and
 /// asked each layer once: the reference the cheaper one is compared against.
-fn collect_at_f18a98c6(
-    state: &mut proto::State,
-    places: &mut [proto::Segment],
-    members: &HashSet<String>,
-) {
+fn collect_at_f18a98c6(held: &mut State, members: &HashSet<String>) {
+    let mut listed: Vec<proto::Segment> = held.segments().iter().cloned().collect();
+    let places: &mut [proto::Segment] = &mut listed;
+    let state: &mut proto::State = held;
     let points: HashSet<&str, Quickly> = state
         .points
         .iter()
@@ -48,15 +47,13 @@ fn collect_at_f18a98c6(
     state
         .point_on
         .retain(|point, _| unready.contains(point.as_str()));
-    {
-        let mut held = State::from(std::mem::take(state));
-        crate::apply::images::settle(&mut held);
-        *state = held.into_rest();
-    }
-    crate::apply::images::forget_unmade(state);
+    crate::apply::images::settle(held);
+    crate::apply::images::forget_unmade(held);
+    let images = held.table::<crate::state::Images>().clone();
+    let state: &mut proto::State = held;
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
-        images: &state.images,
+        images: &images,
         taken: &state.taken,
         regions: &state.regions,
         points: &state.points,
@@ -97,6 +94,7 @@ fn collect_at_f18a98c6(
         known.whole = false;
         !known.here.is_empty()
     });
+    held.list_places_anew(listed);
 }
 
 fn used_at_f18a98c6(
@@ -176,9 +174,7 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
         .map(String::from)
         .collect();
     let mut before = state.clone();
-    let mut places: Vec<proto::Segment> = state.segments().iter().cloned().collect();
-    collect_at_f18a98c6(before.agreed_mut(), &mut places, &members);
-    before.list_places_anew(places);
+    collect_at_f18a98c6(&mut before, &members);
     let start = state.clone();
     let mut now = state.clone();
     collect(&mut now);
@@ -191,7 +187,7 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
     seen.taken_kept += u64::from(!now.taken.is_empty());
     let referenced = Referenced::of(Referrers {
         volumes: &start.volumes,
-        images: &start.images,
+        images: start.table::<crate::state::Images>(),
         taken: &start.taken,
         regions: &start.regions,
         points: &start.points,

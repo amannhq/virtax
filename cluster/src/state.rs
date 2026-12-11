@@ -116,6 +116,7 @@
 
 pub mod declare;
 pub mod derived;
+pub mod images;
 pub mod kinds;
 mod layer;
 pub mod listed;
@@ -125,6 +126,9 @@ pub mod table;
 pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef};
+pub use images::{
+    ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
+};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
 pub use listed::{Beside, Listed, Listing};

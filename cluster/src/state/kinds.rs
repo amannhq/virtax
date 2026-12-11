@@ -7,6 +7,7 @@ use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 #[cfg(any(test, feature = "from-rest"))]
 use super::State;
 use super::derived::Derived;
+use super::images::{Images, Makings, ReportedUpTo};
 use super::listed::Listed;
 use super::members::Members;
 use super::places::PoolPlaces;
@@ -192,7 +193,10 @@ macro_rules! held {
 held!(
     members: Table<Members>,
     accounts: Table<Accounts>,
-    segments: Listed<PoolPlaces>;
+    segments: Listed<PoolPlaces>,
+    making: Table<Makings>,
+    images: Table<Images>,
+    reported: Table<ReportedUpTo>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,
