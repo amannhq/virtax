@@ -7,6 +7,8 @@ import "virtax/cluster/cluster.proto";
 service Replica {
   rpc Learn(LearnRequest) returns (LearnAnswer);
   rpc Restore(RestoreRequest) returns (RestoreAnswer);
+  // From rules 5: the state sent row by row, a piece at a time.
+  rpc RestoreRows(stream RestorePiece) returns (RestoreAnswer);
   rpc Vote(VoteRequest) returns (VoteAnswer);
 }
 
@@ -54,6 +56,47 @@ message RestoreRequest {
   bytes state = 1;
   uint64 at = 2;
   bytes raft = 3;
+}
+
+// One piece of a state sent row by row: the header first, then the rows of
+// each kind kept row by row in the order of their keys, kind by kind, and the
+// rest as the row "rest" of the kind "#meta", in pieces of at most a mebibyte;
+// the trailer last.
+message RestorePiece {
+  oneof piece {
+    RestoreHeader header = 1;
+    RestoredRows rows = 2;
+    RestoreTrailer trailer = 3;
+  }
+}
+
+message RestoreHeader {
+  // The sender's vote and the snapshot's meta, as RestoreRequest.raft.
+  bytes raft = 1;
+  uint64 at = 2;
+  uint32 rules = 3;
+}
+
+message RestoredRows {
+  repeated RestoredRow rows = 1;
+}
+
+message RestoredRow {
+  string kind = 1;
+  bytes key = 2;
+  bytes record = 3;
+}
+
+message RestoreTrailer {
+  repeated RestoredCount counts = 1;
+  // SHA-256 over every row sent, in order: each of kind, key and record as
+  // its length (eight bytes, big-endian) and its bytes.
+  bytes sha256 = 2;
+}
+
+message RestoredCount {
+  string kind = 1;
+  uint64 rows = 2;
 }
 
 message RestoreAnswer {

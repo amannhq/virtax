@@ -100,6 +100,9 @@ pub struct Cluster {
     helds: Helds,
     said: Said,
     heard: Arc<heard::Heard>,
+    /// Where a state sent to this node row by row is written; none on a node
+    /// that keeps no copy.
+    receiving: Option<std::path::PathBuf>,
     /// The control node this node takes to lead, followed once for every
     /// caller of [`Cluster::leading`]; none on a node that keeps no copy.
     leader: Option<tokio::sync::watch::Receiver<Option<u64>>>,
@@ -181,6 +184,7 @@ impl Cluster {
             helds: Helds::default(),
             said: Said::default(),
             heard,
+            receiving: None,
             leader: None,
             raise_due: RaiseDue::default(),
             raise_answer: RaiseAnswer::default(),
@@ -231,6 +235,7 @@ impl Cluster {
             helds: Helds::default(),
             said: Said::default(),
             heard,
+            receiving: Some(raft::receiving_place(keep)),
             leader: Some(leader),
             raise_due: RaiseDue::default(),
             raise_answer: RaiseAnswer::default(),
@@ -401,6 +406,7 @@ impl Cluster {
             proto::replica_server::ReplicaServer::new(replica::Replica::new(
                 self.raft.clone(),
                 Arc::clone(&self.heard),
+                self.receiving.clone().map(replica::Receiving::at),
             ))
             .max_decoding_message_size(LARGEST_MESSAGE)
             .max_encoding_message_size(LARGEST_MESSAGE),
