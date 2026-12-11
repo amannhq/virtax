@@ -93,7 +93,7 @@ fn by_field(a: &State, b: &State) -> Vec<&'static str> {
 fn listed(a: &State, b: &State) -> Vec<&'static str> {
     let mut differ = Vec::new();
     macro_rules! part {
-        ($($name:ident),*) => { $( if a.$name != b.$name { differ.push(stringify!($name)); } )* };
+        ($($name:ident),*) => { $( if a.$name() != b.$name() { differ.push(stringify!($name)); } )* };
     }
     part!(rules, image_names);
     differ.extend(a.differing_tables(b));
@@ -131,7 +131,7 @@ mod tests {
     fn two_states_differing_in_a_part_the_list_misses_are_still_different() {
         let a = with("le");
         let mut b = with("le");
-        b.rules = 5;
+        b = b.with_rules(5);
         let nothing = |_: &State, _: &State| Vec::new();
         assert_eq!(super::differing_by(&a, &b, nothing), ["rules"]);
         assert_eq!(super::differing_by(&a, &a, nothing), Vec::<&str>::new());

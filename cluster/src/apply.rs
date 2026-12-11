@@ -1889,7 +1889,7 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
             "rules every control node and every member can apply, as the state says",
         ));
     }
-    state.rules = raise.to;
+    state.set_rules(raise.to);
     noted()
 }
 

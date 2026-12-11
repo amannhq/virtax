@@ -374,7 +374,7 @@ fn a_call_off_that_reaches_the_cluster_after_the_switch_was_agreed_is_refused_an
 fn a_switch_whose_worker_has_reported_since_is_refused_under_the_second_rules_only() {
     let since = |rules: u32| {
         let mut state = moving();
-        state.rules = rules;
+        state.set_rules(rules);
         done(apply(
             &mut state,
             report(
@@ -416,7 +416,7 @@ fn back() -> proto::Change {
 
 fn switched(rules: u32) -> State {
     let mut state = moving();
-    state.rules = rules;
+    state.set_rules(rules);
     done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
     state
 }
@@ -1188,7 +1188,7 @@ fn told_phase(sequence: u64, to: Phase) -> proto::Change {
 /// it: still arriving from w1, though w2 runs it, or holds it paused.
 fn switched_in(rules: u32, phase: Phase) -> State {
     let mut state = moving();
-    state.rules = rules;
+    state.set_rules(rules);
     held::change(&mut state, 0, |machine| machine.set_phase(phase));
     held::change(&mut state, 0, |machine| machine.set_wanted(phase));
     done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));

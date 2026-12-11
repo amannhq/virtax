@@ -50,13 +50,11 @@ fn main() -> std::io::Result<()> {
     }
     let mut differ = Vec::new();
     macro_rules! part {
-        ($($name:ident),*) => { $( if before.$name != after.$name { differ.push(stringify!($name)); } )* };
+        ($($name:ident),*) => { $( if before.$name() != after.$name() { differ.push(stringify!($name)); } )* };
     }
     part!(rules, image_names);
     differ.extend(before.differing_tables(&after));
-    let mut rest = after.clone();
-    rest.rules = before.rules;
-    let only_rules = rest == before;
+    let only_rules = after.clone().with_rules(before.rules()) == before;
     println!(
         "changed: {}{}",
         if differ.is_empty() {

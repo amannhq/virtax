@@ -2304,3 +2304,119 @@ fn a_lock_that_does_not_hold_what_the_manifests_ask_fails_the_gate_in_words_and_
         "the lock was written"
     );
 }
+
+/// The lines of `text` that write or read a whole agreed state, as the
+/// layer's [`State::encode`] and [`State::decode`] do: a state's own
+/// encode, or a decode into one. Comment lines are not read, and a file
+/// that names nothing of the cluster crate is not read at all, since its
+/// `State` is another (the vmm's saved state).
+fn whole_state_spellings(text: &str, in_the_cluster_crate: bool) -> Vec<String> {
+    if !in_the_cluster_crate && !text.contains("virtax_cluster") {
+        return Vec::new();
+    }
+    const SPELLINGS: [&str; 6] = [
+        "State::decode(",
+        "state.encode()",
+        "state.encode_to_vec()",
+        "agreed.encode()",
+        "agreed.encode_to_vec()",
+        "Agreed::decode(",
+    ];
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .filter(|line| {
+            let squeezed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            SPELLINGS.iter().any(|spelling| {
+                squeezed.match_indices(spelling).any(|(at, _)| {
+                    !squeezed[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                        || spelling.starts_with(|c: char| c.is_lowercase())
+                })
+            })
+        })
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_whole_encode_or_decode_of_the_agreed_state_is_found_however_it_is_spelled() {
+    let found = [
+        ("let state = State::decode(&snapshot);", true),
+        ("snapshot: self.kept.state.encode_to_vec(),", true),
+        ("let bytes = shared.current().state.encode();", true),
+        (
+            "let held = virtax_cluster::state::State::decode(&bytes)?;",
+            false,
+        ),
+        ("fs::write(path, agreed.encode())", false),
+        ("let state = Agreed::decode(&bytes);", false),
+    ];
+    for (text, in_cluster) in found {
+        let text = format!("use virtax_cluster::state;\n{text}");
+        assert_eq!(whole_state_spellings(&text, in_cluster).len(), 1, "{text}");
+    }
+    let fine = [
+        ("let state = LayerState::decode(&record);", true),
+        ("// let state = State::decode(&snapshot);", true),
+        ("State::decode(body).map_err(Undecodable::Damaged)", false),
+        ("let change = change.encode_to_vec();", true),
+        ("fs::write(&temporary, layer.encode())", true),
+    ];
+    for (text, in_cluster) in fine {
+        assert_eq!(
+            whole_state_spellings(text, in_cluster),
+            Vec::<String>::new(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn nothing_but_the_layer_and_the_keep_below_the_fifth_rules_writes_or_reads_the_state_whole() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    let allowed = |relative: &Path| {
+        relative == Path::new("cluster/src/state.rs")
+            || relative.starts_with("cluster/src/state")
+            || relative == Path::new("cluster/src/raft/machine.rs")
+    };
+    let a_tool = |relative: &Path| {
+        relative.components().any(|part| {
+            ["tests", "examples", "try", "benches"]
+                .contains(&part.as_os_str().to_str().unwrap_or(""))
+        }) || relative
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem == "tests" || stem.ends_with("_tests"))
+    };
+    let mut found = Vec::new();
+    let mut in_the_keep = 0;
+    for file in sources(workspace) {
+        let relative = file.strip_prefix(workspace).expect("under it");
+        if a_tool(relative) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).expect("read");
+        let lines = whole_state_spellings(&text, relative.starts_with("cluster"));
+        if allowed(relative) {
+            in_the_keep += lines.len();
+            continue;
+        }
+        found.extend(
+            lines
+                .into_iter()
+                .map(|line| format!("{}: {line}", relative.display())),
+        );
+    }
+    assert!(
+        in_the_keep > 0,
+        "the walk finds the keep's and the snapshot's own whole encode and decode"
+    );
+    assert!(
+        found.is_empty(),
+        "the agreed state written or read whole outside the layer and the keep below the fifth rules: {found:#?}"
+    );
+}

@@ -2,8 +2,6 @@
 //! what the writes touched, private to this module, so that a kind's own
 //! module beside it reads and writes only through [`State`]'s calls.
 
-use std::ops::{Deref, DerefMut};
-
 #[cfg(any(test, feature = "from-rest"))]
 use super::kinds;
 use super::table::{length_of, tally_bytes, tally_handed};
@@ -62,12 +60,15 @@ impl State {
     }
 
     /// The agreed state but its kinds held as tables, which its Rust type
-    /// has no field for: never the whole state ([`State::encode`] is).
+    /// has no field for: never the whole state ([`State::encode`] is). For
+    /// tests and tools alone: readers ask the state's own calls.
+    #[cfg(any(test, feature = "from-rest"))]
     pub fn into_rest(self) -> proto::State {
         self.agreed
     }
 
     /// [`State::into_rest`], copied.
+    #[cfg(any(test, feature = "from-rest"))]
     pub fn rest(&self) -> proto::State {
         self.agreed.clone()
     }
@@ -325,6 +326,35 @@ impl State {
         before
     }
 
+    /// The rules the state names, as it holds them: [`crate::rules_of`]
+    /// reads them as the first where none are named.
+    pub fn rules(&self) -> u32 {
+        self.agreed.rules
+    }
+
+    /// Names `rules`: only the raise writes them.
+    pub(crate) fn set_rules(&mut self, rules: u32) {
+        self.agreed.rules = rules;
+    }
+
+    /// The state naming `rules`, for tests and tools that make a state at
+    /// some rules: only the `from-rest` feature has it.
+    #[cfg(any(test, feature = "from-rest"))]
+    pub fn with_rules(mut self, rules: u32) -> Self {
+        self.agreed.rules = rules;
+        self
+    }
+
+    /// How many names the cluster has given images' layers so far.
+    pub fn image_names(&self) -> u64 {
+        self.agreed.image_names
+    }
+
+    /// The count of the names given images' layers, to give the next from.
+    pub(crate) fn image_names_mut(&mut self) -> &mut u64 {
+        &mut self.agreed.image_names
+    }
+
     /// What the writes touched since the last take, or since the state was
     /// taken in whole, left where it is: for a pass after a change that
     /// looks only at the rows the change wrote.
@@ -487,22 +517,6 @@ impl PartialEq for State {
 impl PartialEq<proto::State> for State {
     fn eq(&self, other: &proto::State) -> bool {
         self.tables == Tables::default() && self.agreed == *other
-    }
-}
-
-impl Deref for State {
-    type Target = proto::State;
-
-    fn deref(&self) -> &proto::State {
-        &self.agreed
-    }
-}
-
-/// Writes every part of the agreed state but the kinds held as tables,
-/// which have no field here at all.
-impl DerefMut for State {
-    fn deref_mut(&mut self) -> &mut proto::State {
-        &mut self.agreed
     }
 }
 

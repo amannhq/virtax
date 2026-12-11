@@ -6,8 +6,8 @@ use tonic::{Code, Request, Response, Status, Streaming};
 use virtax_cluster::proto::{
     CaptureMachine, CapturedDisk, CreateMachine, HibernateMachine, MoveMachine, NewDevice, NewNet,
     PauseMachine, Placed, PlugDevice, RemoveMachine, Removed, ResizeMachine, ResumeMachine,
-    SetEgress, SetNames, StartMachine, State, StopMachine, UnplugDevice, UpdateMachine,
-    WakeMachine, Wanted, change::Change, new_device,
+    SetEgress, SetNames, StartMachine, StopMachine, UnplugDevice, UpdateMachine, WakeMachine,
+    Wanted, change::Change, new_device,
 };
 use virtax_control_api::machine::machine_server::Machine as Service;
 use virtax_control_api::machine::{
@@ -52,11 +52,7 @@ fn addresses(block: &str) -> Result<(Ipv4Addr, u32), Status> {
 }
 
 impl Api {
-    fn new_devices(
-        &self,
-        _state: &State,
-        devices: Vec<device::Kind>,
-    ) -> Result<Vec<NewDevice>, Status> {
+    fn new_devices(&self, devices: Vec<device::Kind>) -> Result<Vec<NewDevice>, Status> {
         let common = self.cluster.common();
         let block = common.addresses.as_str().to_owned();
         addresses(&block)?;
@@ -375,14 +371,13 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         let kinds = kinds(&request.devices);
-        let state = self.state();
         crate::limits::devices(&request.devices)?;
         if let Some(start::From::Oci(oci)) =
             request.start.as_ref().and_then(|start| start.from.as_ref())
         {
             self.known_services(oci.inside.iter().flat_map(|inside| &inside.services))?;
         }
-        let devices = self.new_devices(&state, kinds)?;
+        let devices = self.new_devices(kinds)?;
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine)?,
             made: Some(now()),
@@ -597,8 +592,7 @@ impl Service for Api {
         crate::given::Given::given(&request)?;
         let kinds = kinds(request.device.as_slice());
         crate::limits::devices(&request.device)?;
-        let state = self.state();
-        let device = self.new_devices(&state, kinds)?.pop();
+        let device = self.new_devices(kinds)?.pop();
         self.propose(Change::PlugDevice(PlugDevice {
             machine: request.machine,
             device,

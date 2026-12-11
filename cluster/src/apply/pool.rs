@@ -275,7 +275,7 @@ pub fn collect(state: &mut State) -> Collected {
     let sizes = (
         state.table::<Taken>().len(),
         state.table::<PointsOn>().len(),
-        state.image_names,
+        state.image_names(),
         state.table::<Images>().len(),
         state.table::<Layers>().len(),
     );
@@ -397,7 +397,7 @@ fn collect_agreed(
     let now = (
         state.table::<Taken>().len(),
         state.table::<PointsOn>().len(),
-        state.image_names,
+        state.image_names(),
         state.table::<Images>().len(),
         state.table::<Layers>().len(),
     );

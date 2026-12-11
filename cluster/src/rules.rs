@@ -23,7 +23,7 @@ pub struct Raise {
 /// refused once the worker it leaves has reported since, a layer of a held
 /// volume is not recorded empty, a machine moved and not yet run on its
 /// destination is arriving and may be brought back.
-pub fn second(state: &proto::State) -> bool {
+pub fn second(state: &crate::state::State) -> bool {
     crate::rules_of(state) >= 2
 }
 
@@ -31,7 +31,7 @@ pub fn second(state: &proto::State) -> bool {
 /// layer's report may name its places and the places held for it are made to
 /// agree, a copy or a capture is refused at its own change for a disk that is
 /// not whole or not let go, and a failed point is never taken nor ready.
-pub fn fourth(state: &proto::State) -> bool {
+pub fn fourth(state: &crate::state::State) -> bool {
     crate::rules_of(state) >= 4
 }
 

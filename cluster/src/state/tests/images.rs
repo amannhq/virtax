@@ -216,9 +216,9 @@ fn images_and_makings_through_every_change_that_writes_them_keep_their_indexes_t
             },
             _ => Change::RemoveDisk(proto::RemoveDisk { disk }),
         };
-        let names = state.image_names;
+        let names = state.image_names();
         applied(&mut state, change, &format!("step {step}"));
-        settled += usize::from(state.image_names != names);
+        settled += usize::from(state.image_names() != names);
     }
     assert!(
         settled > 100,

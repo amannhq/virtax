@@ -224,12 +224,6 @@ impl Repository {
         )
     }
 
-    /// The agreed state with this node's own changes on top; see
-    /// [`Repository::merged`].
-    pub fn state(&self) -> crate::proto::State {
-        self.merged().rest()
-    }
-
     /// The agreed state with this node's own changes on top: what this node
     /// would see if its changes still on their way were applied, in their
     /// order, to the version it has. It is not a prediction of what they come
