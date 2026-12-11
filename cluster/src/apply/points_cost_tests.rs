@@ -164,3 +164,29 @@ fn forgetting_who_holds_a_point_reads_those_points_alone_however_many_are_ready(
         "a ready point's holder is forgotten, an unready one's kept"
     );
 }
+
+#[test]
+fn forgetting_what_was_taken_reads_what_has_no_point_alone_however_many_points_have_it() {
+    let cost = |points: u64| {
+        let ids: Vec<String> = (0..points).map(|at| format!("pnt_{at:06}")).collect();
+        let mut state = holding(
+            proto::State::default(),
+            ids.iter()
+                .map(|id| point(id, true, &id.replace("pnt", "dsk"))),
+            ids.iter()
+                .map(|id| taken(id))
+                .chain([taken("mch_gone.hibernate.1"), taken("pnt_removed")]),
+        );
+        let cost = cost_of(|| pool::forget_taken(&mut state));
+        let left: Vec<String> = state.derived().unpointed().alone().cloned().collect();
+        (cost, left, state.table::<Taken>().len())
+    };
+    let ((few, left, held), (many, _, held_many)) = (cost(1_000), cost(100_000));
+    assert_eq!(few, many, "the same reads with a hundred times the points");
+    assert!(
+        few.fits(6, 0),
+        "{few:?}: no walk of the points or of what was taken"
+    );
+    assert!(left.is_empty(), "what nothing keeps is forgotten: {left:?}");
+    assert_eq!((held, held_many), (1_000, 100_000));
+}

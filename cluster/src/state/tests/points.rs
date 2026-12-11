@@ -169,6 +169,7 @@ fn what_points_feed_is_their_state_layers_after_every_write() {
         let mut wanted = Derived::default();
         for row in state.table::<Points>().in_order() {
             wanted.layers.add(LayerRef::State(row.id.clone()));
+            wanted.unpointed.point(None, Some(&row.id));
         }
         wanted
     });
@@ -180,6 +181,7 @@ fn what_taken_feeds_is_its_state_and_memory_layers_after_every_write() {
         let mut wanted = Derived::default();
         for row in state.table::<Taken>().in_order() {
             wanted.layers.add(LayerRef::State(row.point.clone()));
+            wanted.unpointed.taken(None, Some(&row.point));
             for layer in row
                 .taken
                 .iter()
@@ -191,6 +193,59 @@ fn what_taken_feeds_is_its_state_and_memory_layers_after_every_write() {
         }
         wanted
     });
+}
+
+#[test]
+fn what_was_taken_of_points_with_no_row_is_what_a_walk_finds_after_every_write_of_either() {
+    let mut state = State::from(proto::State::default());
+    let mut dice = Dice(0x51_7cc1_b727_220a);
+    let mut alone_seen = false;
+    for step in 0..4_000 {
+        match dice.roll(4) {
+            0 => {
+                let row = point(&mut dice);
+                state.delete::<Points>(&row.id);
+            }
+            1 => {
+                let _ = state.put::<Points>(point(&mut dice));
+            }
+            2 => {
+                let row = taken(&mut dice);
+                state.delete::<Taken>(&row.point);
+            }
+            _ => {
+                let mut row = taken(&mut dice);
+                if dice.roll(2) == 0 {
+                    row.point = format!("pnt_{}", dice.roll(40));
+                }
+                let _ = state.put::<Taken>(row);
+            }
+        }
+        let walked: Vec<&String> = state
+            .table::<Taken>()
+            .in_order()
+            .map(|taken| &taken.point)
+            .filter(|point| state.table::<Points>().get(point).is_none())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let alone: Vec<&String> = state.derived().unpointed().alone().collect();
+        assert_eq!(
+            alone, walked,
+            "step {step}: what is alone is what a walk finds"
+        );
+        alone_seen |= !alone.is_empty() && state.table::<Points>().len() > 0;
+        let taken_in = State::decode(&state.encode()).expect("read");
+        assert_eq!(
+            taken_in.derived(),
+            state.derived(),
+            "step {step}: what the writes fed is not what the bytes build again"
+        );
+    }
+    assert!(
+        alone_seen,
+        "the run never held a point and what was taken of another"
+    );
 }
 
 #[test]

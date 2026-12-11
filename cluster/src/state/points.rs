@@ -51,6 +51,9 @@ impl Feeds for Points {
     fn feed(derived: &mut Derived, before: Option<&model::Point>, after: Option<&model::Point>) {
         let state = |point: &model::Point| LayerRef::State(point.id.clone());
         derived.layers.moved(before.map(state), after.map(state));
+        derived
+            .unpointed
+            .point(before.map(|point| &point.id), after.map(|point| &point.id));
     }
 }
 
@@ -92,6 +95,10 @@ impl Feeds for Taken {
         derived.layers.moved(
             before.into_iter().flat_map(referred),
             after.into_iter().flat_map(referred),
+        );
+        derived.unpointed.taken(
+            before.map(|taken| &taken.point),
+            after.map(|taken| &taken.point),
         );
     }
 }

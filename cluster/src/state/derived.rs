@@ -154,6 +154,92 @@ impl<V: Ord + Clone + std::fmt::Debug> std::fmt::Debug for Counted<V> {
     }
 }
 
+/// What was taken of points that have no row of their own (hidden points,
+/// and points removed since), by the point: what the pool's collection
+/// looks through for what nothing keeps any more. Fed by the points and by
+/// what was taken of them, each by its key alone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Unpointed {
+    points: Counted<String>,
+    taken: Counted<String>,
+    alone: Counted<String>,
+}
+
+impl Unpointed {
+    /// Empty and gathering, for a whole state taken in: what is alone is
+    /// worked out once both kinds are gathered.
+    fn gathering() -> Self {
+        Self {
+            points: Counted::gathering(),
+            taken: Counted::gathering(),
+            alone: Counted::default(),
+        }
+    }
+
+    /// What was gathered, made shared once, with what is alone worked out.
+    fn gathered(self) -> Self {
+        let points = self.points.gathered();
+        let taken = self.taken.gathered();
+        let mut alone = Counted::gathering();
+        for point in taken.counts.keys() {
+            if !points.counts.contains_key(point) {
+                alone.add(point.clone());
+            }
+        }
+        Self {
+            points,
+            taken,
+            alone: alone.gathered(),
+        }
+    }
+
+    fn gathering_now(&self) -> bool {
+        self.points.gathering.is_some()
+    }
+
+    /// A point's row under `before` is replaced by one under `after`.
+    pub(super) fn point(&mut self, before: Option<&String>, after: Option<&String>) {
+        if let Some(point) = before {
+            self.points.take(point);
+            if !self.gathering_now() && self.taken.counts.contains_key(point) {
+                self.alone.add(point.clone());
+            }
+        }
+        if let Some(point) = after {
+            self.points.add(point.clone());
+            if !self.gathering_now() && self.alone.counts.contains_key(point) {
+                self.alone.take(point);
+            }
+        }
+    }
+
+    /// What was taken of the point `before` is replaced by what was taken
+    /// of the point `after`.
+    pub(super) fn taken(&mut self, before: Option<&String>, after: Option<&String>) {
+        if let Some(point) = before {
+            self.taken.take(point);
+            if !self.gathering_now() && self.alone.counts.contains_key(point) {
+                self.alone.take(point);
+            }
+        }
+        if let Some(point) = after {
+            self.taken.add(point.clone());
+            if !self.gathering_now() && !self.points.counts.contains_key(point) {
+                self.alone.add(point.clone());
+            }
+        }
+    }
+
+    /// The points what was taken of has no row of its own, in their order:
+    /// one read each.
+    pub fn alone(&self) -> impl Iterator<Item = &String> {
+        self.alone
+            .counts
+            .keys()
+            .inspect(|_| super::table::tally(1, 0, 0))
+    }
+}
+
 /// A stored layer as the rows that refer to it name it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LayerRef {
@@ -184,6 +270,8 @@ pub struct Derived {
     /// and images; memory layers by points taken and machines' regions;
     /// state layers by points, points taken and what is carried.
     pub(super) layers: Counted<LayerRef>,
+    /// What was taken of points that have no row of their own.
+    pub(super) unpointed: Unpointed,
     /// Accounts by directory, fed by the accounts table: the hook's own
     /// proof until a real feeder is converted.
     #[cfg(test)]
@@ -196,6 +284,7 @@ impl Derived {
     pub(super) fn gathering() -> Self {
         Self {
             layers: Counted::gathering(),
+            unpointed: Unpointed::gathering(),
             #[cfg(test)]
             directories: Counted::gathering(),
         }
@@ -205,9 +294,17 @@ impl Derived {
     pub(super) fn gathered(self) -> Self {
         Self {
             layers: self.layers.gathered(),
+            unpointed: self.unpointed.gathered(),
             #[cfg(test)]
             directories: self.directories.gathered(),
         }
+    }
+}
+
+impl Derived {
+    /// What was taken of points that have no row of their own.
+    pub fn unpointed(&self) -> &Unpointed {
+        &self.unpointed
     }
 }
 

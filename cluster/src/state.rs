@@ -123,7 +123,7 @@ pub mod points;
 pub mod table;
 pub mod touched;
 
-pub use derived::{Counted, Derived, LayerRef};
+pub use derived::{Counted, Derived, LayerRef, Unpointed};
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
 };

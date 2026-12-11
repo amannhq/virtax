@@ -375,17 +375,14 @@ pub(super) fn forget_point_on(state: &mut State) {
         .retain(|point, _| points.get(point).is_some_and(|point| !point.ready));
 }
 
-/// Forgets the points taken that no point, machine or carry keeps.
-fn forget_taken(state: &mut State) {
-    if state.table::<Taken>().is_empty() {
+/// Forgets the points taken that no point, machine or carry keeps: only
+/// what was taken of a point with no row of its own can be.
+pub(super) fn forget_taken(state: &mut State) {
+    let alone: Vec<String> = state.derived().unpointed().alone().cloned().collect();
+    if alone.is_empty() {
         return;
     }
-    let points: HashSet<&str, Quickly> = state
-        .table::<Points>()
-        .in_order()
-        .map(|point| point.id.as_str())
-        .chain(state.carried.values().map(String::as_str))
-        .collect();
+    let carried: HashSet<&str, Quickly> = state.carried.values().map(String::as_str).collect();
     let machines: HashSet<&str, Quickly> = state
         .machines
         .iter()
@@ -402,9 +399,9 @@ fn forget_taken(state: &mut State) {
         .any(|machine| machine.moving.is_some());
     let gone: Vec<String> = state
         .table::<Taken>()
-        .in_order()
+        .in_order_of(&alone)
         .filter(|taken| {
-            !(points.contains(taken.point.as_str())
+            !(carried.contains(taken.point.as_str())
                 || (moving && taken.machine.is_empty())
                 || (!taken.machine.is_empty() && machines.contains(taken.machine.as_str()))
                 || carried_on.contains(taken.point.as_str()))
