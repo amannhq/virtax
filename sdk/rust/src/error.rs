@@ -689,6 +689,16 @@ pub enum Missing {
         /// The id given.
         certificate: CertificateId,
     },
+    /// The configuration has no such guest service.
+    NoSuchGuestService {
+        /// The name given.
+        service: String,
+    },
+    /// The configuration has no such host service.
+    NoSuchHostService {
+        /// The name given.
+        service: String,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -721,6 +731,8 @@ impl Missing {
             Self::NoSuchRecord { .. } => "the zone has no such record",
             Self::NoSuchIssuer { .. } => "the configuration has no such issuer",
             Self::NoSuchCertificate { .. } => "no such certificate",
+            Self::NoSuchGuestService { .. } => "the configuration has no such guest service",
+            Self::NoSuchHostService { .. } => "the configuration has no such host service",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -752,6 +764,9 @@ impl fmt::Display for Missing {
             Self::NoSuchIssuer { issuer } => Said::new(self.reason()).field("issuer", issuer),
             Self::NoSuchCertificate { certificate } => {
                 Said::new(self.reason()).field("certificate", certificate)
+            }
+            Self::NoSuchGuestService { service } | Self::NoSuchHostService { service } => {
+                Said::new(self.reason()).field("service", service)
             }
             Self::Other { .. } => Said::new(self.reason()),
         }
@@ -1827,6 +1842,18 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             let it: cluster::NoSuchCertificate = decoded(bytes)?;
             Error::Missing(Missing::NoSuchCertificate {
                 certificate: it.certificate.into(),
+            })
+        }
+        "virtax.cluster.NoSuchGuestService" => {
+            let it: cluster::NoSuchGuestService = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchGuestService {
+                service: it.service,
+            })
+        }
+        "virtax.cluster.NoSuchHostService" => {
+            let it: cluster::NoSuchHostService = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchHostService {
+                service: it.service,
             })
         }
         "virtax.cluster.PortTaken" => {

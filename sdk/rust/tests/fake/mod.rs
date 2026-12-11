@@ -137,6 +137,12 @@ impl Fake {
                 .add_service(api::gateway::gateway_server::GatewayServer::new(
                     fake.clone(),
                 ))
+                .add_service(
+                    api::guest_service::guest_service_server::GuestServiceServer::new(fake.clone()),
+                )
+                .add_service(
+                    api::host_service::host_service_server::HostServiceServer::new(fake.clone()),
+                )
                 .add_service(api::zone::zone_server::ZoneServer::new(fake.clone()))
                 .add_service(api::issuer::issuer_server::IssuerServer::new(fake.clone()))
                 .add_service(
@@ -986,6 +992,16 @@ canned!(api::port::port_server::Port, "Port" => {
     point(api::port::PointRequest) -> cluster::PublicPort, "Point";
     allow(api::port::AllowRequest) -> cluster::PublicPort, "Allow";
     release(api::port::ReleaseRequest) -> api::port::ReleaseAnswer, "Release";
+});
+
+canned!(api::guest_service::guest_service_server::GuestService, "GuestService" => {
+    get(api::guest_service::GetRequest) -> cluster::GuestService, "Get";
+    list(api::guest_service::ListRequest) -> api::guest_service::ListAnswer, "List";
+});
+
+canned!(api::host_service::host_service_server::HostService, "HostService" => {
+    get(api::host_service::GetRequest) -> cluster::HostService, "Get";
+    list(api::host_service::ListRequest) -> api::host_service::ListAnswer, "List";
 });
 
 canned!(api::gateway::gateway_server::Gateway, "Gateway" => {

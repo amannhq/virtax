@@ -72,8 +72,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   port 7400.
 - One accessor per service, in the plural, makes and finds things: [`Client::machines`], [`Client::disks`],
   [`Client::networks`], [`Client::points`], [`Client::ranges`], [`Client::ports`], [`Client::gateways`],
-  [`Client::hosts`], [`Client::zones`], [`Client::issuers`], [`Client::certificates`], [`Client::secrets`] and
-  [`Client::registry_credentials`]. One thing is a handle, in the singular, with a method for each operation on it:
+  [`Client::hosts`], [`Client::zones`], [`Client::issuers`], [`Client::certificates`], [`Client::secrets`],
+  [`Client::registry_credentials`], [`Client::guest_services`] and [`Client::host_services`]. One thing is a handle, in the singular, with a method for each operation on it:
   [`Client::machine`], [`Client::disk`], [`Client::network`], [`Client::point`], [`Client::port`],
   [`Client::gateway`], [`Client::host`], [`Client::zone`], [`Client::certificate`], [`Client::store`] and
   [`Client::registry_credential`].

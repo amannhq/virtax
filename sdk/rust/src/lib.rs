@@ -18,6 +18,7 @@ mod point;
 mod ports;
 mod registry;
 mod secrets;
+mod services;
 mod units;
 mod wait;
 mod wire;
@@ -76,6 +77,7 @@ pub use registry::{
 pub use secrets::{
     CreateStore, ListStores, Secret, SecretStore, Secrets, StoreHandle, UpdateStore,
 };
+pub use services::{GuestService, GuestServices, Hook, HostService, HostServices};
 pub use units::Bytes;
 pub use wait::{Arrival, Arriving, Watch};
 pub use words::UnknownWord;

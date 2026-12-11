@@ -20,6 +20,7 @@ use crate::point::{Point, PointDisk, PointState};
 use crate::ports::{Held, PublicPort, Range, Target};
 use crate::registry::RegistryCredential;
 use crate::secrets::{Secret, SecretStore};
+use crate::services::{GuestService, HostService};
 use crate::units::Bytes;
 use crate::zones::{DnsRecord, Zone};
 
@@ -528,6 +529,9 @@ fn missing<M: SerializeMap>(failure: &Missing, out: &mut Object<M>) -> Result<()
         }
         Missing::NoSuchIssuer { issuer } => out.field("issuer", issuer),
         Missing::NoSuchCertificate { certificate } => out.field("certificate", certificate),
+        Missing::NoSuchGuestService { service } | Missing::NoSuchHostService { service } => {
+            out.field("service", service)
+        }
         Missing::Other { .. } => Ok(()),
     }
 }
@@ -660,6 +664,32 @@ impl Serialize for PublicPort {
         out.maybe("to", self.to.as_ref())?;
         out.field("from", &self.from)?;
         described_fields!(out, self);
+        out.end()
+    }
+}
+
+impl Serialize for GuestService {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("name", &self.name)?;
+        out.field("image", &self.image)?;
+        out.field("command", &self.command)?;
+        out.field("hooks", &self.hooks)?;
+        out.maybe("keeps", self.keeps.as_ref())?;
+        out.end()
+    }
+}
+
+impl Serialize for HostService {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = object(serializer)?;
+        out.field("name", &self.name)?;
+        out.field("at", &self.at)?;
+        out.field("image", &self.image)?;
+        out.field("command", &self.command)?;
+        out.field("args", &self.args)?;
+        out.maybe("config", self.config.as_ref())?;
+        out.field("variables", &self.variables)?;
         out.end()
     }
 }
