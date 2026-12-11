@@ -254,6 +254,18 @@ impl host::host_server::Host for Fake {
                 format!("host.create to={}:{}", to.machine, to.port),
             );
         }
+        if request.hostname == "rules.example.com" {
+            return Err(virtax_program::failure(
+                tonic::Code::Unavailable,
+                "the cluster's nodes do not all run a build that can do this yet",
+                "virtax.control.machine.RulesNotAgreed",
+                &virtax_control_api::machine::RulesNotAgreed {
+                    needs: 2,
+                    agreed: 1,
+                    waits_for: vec!["worker-1".to_owned()],
+                },
+            ));
+        }
         Ok(Response::new(a_host()))
     }
 
@@ -433,6 +445,14 @@ impl gateway::gateway_server::Gateway for Fake {
             &self.heard,
             format!("gateway.authorize {} {:?}", request.key, request.users),
         );
+        if request.key.contains("AAAAnot") {
+            return Err(virtax_program::failure(
+                tonic::Code::InvalidArgument,
+                "this is not a public key in OpenSSH's form",
+                "virtax.cluster.NotAKey",
+                &virtax_cluster::proto::NotAKey {},
+            ));
+        }
         Ok(Response::new(cluster::SshKey {
             id: "k-1".into(),
             key: request.key,
@@ -1034,6 +1054,47 @@ async fn a_number_that_is_not_a_port_is_an_invalid_failure_with_what_was_asked()
             "failure": "invalid",
             "reason": "this is not a port, or not a span of ports",
             "ports": { "from": 65000, "to": 65536 },
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_key_that_is_not_one_and_rules_not_agreed_are_printed_as_their_classes() {
+    let api = serve().await;
+    let file = api.home.join("bad.pub");
+    std::fs::write(&file, "ssh-ed25519 AAAAnotakeyx\n").expect("a key file");
+    let file = file.to_string_lossy().into_owned();
+    let out = vx(&api, &["gateway", "authorize", "g-1", &file]).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        text(&out.stderr),
+        "error: this is not a public key in OpenSSH's form\n"
+    );
+    let out = vx(&api, &["gateway", "authorize", "g-1", &file, "--json"]).await;
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stderr).expect("JSON"),
+        serde_json::json!({
+            "failure": "invalid",
+            "reason": "this is not a public key in OpenSSH's form",
+        })
+    );
+    let out = vx(&api, &["host", "create", "rules.example.com"]).await;
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(
+        text(&out.stderr),
+        "error: the cluster's nodes do not all run a build that can do this yet\n  agreed: 1\n  needs: 2\n  waitsFor: worker-1\n"
+    );
+    let out = vx(&api, &["host", "create", "rules.example.com", "--json"]).await;
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stderr).expect("JSON"),
+        serde_json::json!({
+            "failure": "unavailable",
+            "reason": "the cluster's nodes do not all run a build that can do this yet",
+            "needs": 2,
+            "agreed": 1,
+            "waitsFor": ["worker-1"],
         })
     );
 }

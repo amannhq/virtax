@@ -1671,8 +1671,9 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             let it: api::port::NotAPort = decoded(bytes)?;
             Error::Invalid(Invalid::NotAPort {
                 asked: match (it.port, it.ports) {
+                    (Some(port), _) => AskedPort::Port(port),
                     (None, Some(span)) => AskedPort::Ports(span.from, span.to),
-                    (port, _) => AskedPort::Port(port.unwrap_or_default()),
+                    (None, None) => return None,
                 },
             })
         }
