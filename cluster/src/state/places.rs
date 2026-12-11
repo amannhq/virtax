@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rpds::RedBlackTreeMapSync;
 
@@ -395,6 +396,23 @@ impl Firsts {
             }
         }
     }
+
+    /// Makes the place at `at` of `on` look listed nowhere: for the tests
+    /// that hold [`Listed::first`] to its check of an empty answer.
+    #[cfg(test)]
+    pub(crate) fn forget(&mut self, on: &str, at: u64) {
+        if let Some((chunk, within)) = slot(at)
+            && let Some(slots) = self
+                .grid
+                .get_mut(on)
+                .and_then(|chunks| chunks.get_mut(&chunk))
+        {
+            slots.set(within, 0);
+        }
+        if let Some(places) = self.off.get_mut(on) {
+            places.remove_mut(&at);
+        }
+    }
 }
 
 impl Listed<PoolPlaces> {
@@ -403,18 +421,17 @@ impl Listed<PoolPlaces> {
     /// one that names another row is a fault of the map, said, and the place
     /// is then looked for in every row, so that no wrong row is ever given.
     pub fn first(&self, on: &str, at: u64) -> Option<(u64, &proto::Segment)> {
-        let position = self.beside().first(on, at)?;
+        let Some(position) = self.beside().first(on, at) else {
+            debug_assert!(
+                on_purpose() || !self.rows().any(|row| row.on == on && row.at == at),
+                "the map of where places are first listed has no place on {on} at {at}, which is listed"
+            );
+            return None;
+        };
         match self.get(position) {
             Some(row) if row.on == on && row.at == at => Some((position, row)),
             named => {
-                tracing::error!(
-                    on,
-                    at,
-                    position,
-                    named_on = named.map(|row| row.on.as_str()),
-                    named_at = named.map(|row| row.at),
-                    "the map of where places are first listed names another row: every place is read to find it"
-                );
+                missed(on, at, position, named);
                 self.positioned()
                     .find(|(_, row)| row.on == on && row.at == at)
             }
@@ -424,3 +441,67 @@ impl Listed<PoolPlaces> {
 
 #[cfg(test)]
 mod tests;
+
+/// How many times this process found the map of where places are first
+/// listed out of step with the rows, since it started.
+static MISSED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static MISSED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ON_PURPOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How many times this process found the map of where places are first
+/// listed naming a row that is not the place asked for: each time the
+/// place was found by reading every row instead.
+pub fn first_places_missed() -> u64 {
+    MISSED.load(Ordering::Relaxed)
+}
+
+/// [`first_places_missed`] counted on this thread alone, for the tests that
+/// put the map out of step on purpose while others run beside them.
+#[cfg(test)]
+pub(crate) fn missed_here() -> u64 {
+    MISSED_HERE.get()
+}
+
+/// Lets this thread's map of first places be out of step until the guard is
+/// dropped: for the tests that make it so on purpose. Anywhere else a build
+/// with debug assertions stops at the first miss.
+#[cfg(test)]
+pub(crate) fn out_of_step_on_purpose() -> impl Drop {
+    let before = ON_PURPOSE.replace(true);
+    std::mem::DropGuard::new(before, |before| ON_PURPOSE.set(before))
+}
+
+#[cfg(test)]
+fn on_purpose() -> bool {
+    ON_PURPOSE.get()
+}
+
+#[cfg(not(test))]
+fn on_purpose() -> bool {
+    false
+}
+
+/// Notes that the map named `position` for the place on `on` at `at` and the
+/// row there, `named`, is another: counted and logged in every build, and a
+/// failure where debug assertions are on.
+fn missed(on: &str, at: u64, position: u64, named: Option<&proto::Segment>) {
+    MISSED.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    MISSED_HERE.set(MISSED_HERE.get() + 1);
+    tracing::error!(
+        on,
+        at,
+        position,
+        named_on = named.map(|row| row.on.as_str()),
+        named_at = named.map(|row| row.at),
+        "the map of where places are first listed names another row: every place is read to find it"
+    );
+    debug_assert!(
+        on_purpose(),
+        "the map of where places are first listed names the row at {position} for the place on {on} at {at}"
+    );
+}

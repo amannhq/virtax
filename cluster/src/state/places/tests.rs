@@ -511,6 +511,7 @@ fn misled(at: u64, position: u64) -> State {
 
 #[test]
 fn a_map_of_first_places_that_names_another_row_never_gives_that_row() {
+    let _on_purpose = super::out_of_step_on_purpose();
     for (at, position) in [(2 * GRID, 0), (3 * GRID + 4096, 1)] {
         let state = misled(at, position);
         let found = state
@@ -563,6 +564,7 @@ fn a_map_of_first_places_that_names_another_row_never_gives_that_row() {
 
 #[test]
 fn a_grant_of_a_taken_place_is_refused_though_the_map_names_a_free_row() {
+    let _on_purpose = super::out_of_step_on_purpose();
     let mut state = misled(2 * GRID, 0);
     let granted = crate::apply::apply_to(
         &mut state,
@@ -590,6 +592,65 @@ fn a_grant_of_a_taken_place_is_refused_though_the_map_names_a_free_row() {
         state.segments().get(2).and_then(|row| row.r#use.clone()),
         held("w1", "d1")
     );
+}
+
+#[test]
+fn a_map_put_off_by_one_is_counted_and_a_hold_lands_on_the_right_volume_s_place() {
+    let _on_purpose = super::out_of_step_on_purpose();
+    let mut state = misled(2 * GRID, 1);
+    let before = super::missed_here();
+    let everywhere = super::first_places_missed();
+    state.hold("storage-1", 2 * GRID, &held("w2", "d2").expect("held"));
+    assert_eq!(
+        super::missed_here() - before,
+        1,
+        "the one lookup the hold made is counted as a miss"
+    );
+    assert!(super::first_places_missed() > everywhere);
+    assert_eq!(
+        state.segments().get(2).cloned(),
+        Some(place("storage-1", 2 * GRID, held("w2", "d2"))),
+        "the hold lands on storage-1's place"
+    );
+    assert_eq!(
+        state.segments().get(1).cloned(),
+        Some(place("storage-2", GRID, free())),
+        "the row the map named, on storage-2, is left as it was"
+    );
+    assert_eq!(state.segments().len(), 4, "and nothing is listed again");
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_map_out_of_step_stops_a_build_with_debug_assertions_unless_a_test_means_it() {
+    let state = misled(2 * GRID, 1);
+    let named = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.segments().at("storage-1", 2 * GRID).map(|(at, _)| at)
+    }));
+    assert!(
+        named.is_err(),
+        "a row the map names wrongly fails: {named:?}"
+    );
+    let mut lost: Places = [
+        place("storage-1", 0, free()),
+        place("storage-1", GRID, free()),
+    ]
+    .into_iter()
+    .collect();
+    lost.beside_mut().forget("storage-1", GRID);
+    let forgot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lost.first("storage-1", GRID).map(|(at, _)| at)
+    }));
+    assert!(
+        forgot.is_err(),
+        "a listed place the map lacks fails: {forgot:?}"
+    );
+    let _on_purpose = super::out_of_step_on_purpose();
+    assert_eq!(
+        state.segments().at("storage-1", 2 * GRID).map(|(at, _)| at),
+        Some(2)
+    );
+    assert_eq!(lost.first("storage-1", GRID).map(|(at, _)| at), None);
 }
 
 #[test]
