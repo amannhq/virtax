@@ -391,6 +391,21 @@ put_whole() {
     sync "$(dirname "$dest")"
 }
 
+# Puts TEXT in place as DEST with MODE, whole on disk as put_whole puts a file; a DEST that already holds TEXT with
+# MODE is left alone.
+put_text() {
+    local dest=$1 mode=$2 text=$3 staged
+    staged=$(mktemp)
+    printf '%s' "$text" >"$staged"
+    if [ -f "$dest" ] && cmp -s "$staged" "$dest" && [ "$(stat -c '%a' "$dest")" = "${mode#0}" ]; then
+        rm -f "$staged"
+        return 0
+    fi
+    mkdir -p "$(dirname "$dest")"
+    put_whole "$staged" "$dest" "$mode"
+    rm -f "$staged"
+}
+
 # Makes the module index depmod wrote for the kernel the module at DEST is installed for whole on disk.
 modules_whole() {
     local index file
@@ -622,7 +637,7 @@ install_host_module() {
 
     dest="/lib/modules/$running/extra/virtax_host.ko"
     mkdir -p "$(dirname "$dest")"
-    printf 'virtax_host\n' >/etc/modules-load.d/virtax.conf
+    put_text /etc/modules-load.d/virtax.conf 0644 $'virtax_host\n'
 
     if [ -f "$dest" ] && cmp -s "$module" "$dest"; then
         if ! grep -q '^virtax_host ' /proc/modules; then
@@ -725,9 +740,7 @@ ensure_amd_avic() {
     fi
 
     local conf="/etc/modprobe.d/99-virtax-kvm-amd.conf"
-    mkdir -p /etc/modprobe.d
-    printf 'options kvm_amd avic=1\n' >"$conf"
-    chmod 0644 "$conf"
+    put_text "$conf" 0644 $'options kvm_amd avic=1\n'
 
     local current
     current=$(tr -d '[:space:]' <"$param")
@@ -775,13 +788,11 @@ ensure_intel_apicv() {
     fi
 
     local conf="/etc/modprobe.d/99-virtax-kvm-intel.conf"
-    mkdir -p /etc/modprobe.d
     if [ "$has_ipiv_param" -eq 1 ]; then
-        printf 'options kvm_intel enable_apicv=1 enable_ipiv=1\n' >"$conf"
+        put_text "$conf" 0644 $'options kvm_intel enable_apicv=1 enable_ipiv=1\n'
     else
-        printf 'options kvm_intel enable_apicv=1\n' >"$conf"
+        put_text "$conf" 0644 $'options kvm_intel enable_apicv=1\n'
     fi
-    chmod 0644 "$conf"
 
     local apicv_current ipiv_current=""
     apicv_current=$(tr -d '[:space:]' <"$apicv_param")
@@ -895,9 +906,7 @@ fetch_sums
 install_server_bundle
 
 if [ "$role" = "worker" ]; then
-    if [ ! -f /etc/modules-load.d/virtax.conf ]; then
-        printf 'virtax_host\n' >/etc/modules-load.d/virtax.conf
-    fi
+    put_text /etc/modules-load.d/virtax.conf 0644 $'virtax_host\n'
     if ! grep -q '^virtax_host ' /proc/modules; then
         /sbin/modprobe virtax_host
     fi

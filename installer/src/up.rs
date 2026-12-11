@@ -383,8 +383,7 @@ async fn preflight(
 ) -> Result<()> {
     println!("virtax-install: running preflight checks over SSH...");
     let mut checks = tokio::task::JoinSet::new();
-    let salt = fresh_salt()?;
-    let authority = spec.cluster.issuers.is_empty();
+    let mut asked = asking(spec)?;
     let strict = strict_keys(spec);
     let mut failed = Vec::new();
     for key in &strict {
@@ -398,15 +397,20 @@ async fn preflight(
             .map(|key| strict_check(key, role, &manifest.version))
             .collect::<String>()
     };
+    let mut ask = |name: &str| {
+        asked
+            .remove(name)
+            .with_context(|| format!("node '{name}' is named twice in the cluster file"))
+    };
 
     for node in &spec.control {
         let name = node.name.clone();
         let target = node.ssh.clone();
         let check = strict_checks("control");
-        let asked = identity_script("/etc/virtax/control.toml", &salt, authority);
+        let asked = ask(&name)?;
         checks.spawn(async move {
             preflight_host(&name, &target, None, &check).await?;
-            looked_at(name, &target, &asked).await
+            looked_at(name, &target, asked).await
         });
     }
     for node in &spec.worker {
@@ -414,29 +418,28 @@ async fn preflight(
         let target = node.ssh.clone();
         let kernel = kernel_check(&manifest.version, &manifest.kernels());
         let check = strict_checks("worker");
-        let asked = identity_script("/etc/virtax/worker.toml", &salt, authority);
+        let asked = ask(&name)?;
         checks.spawn(async move {
             preflight_host(&name, &target, Some(&kernel), &check).await?;
-            looked_at(name, &target, &asked).await
+            looked_at(name, &target, asked).await
         });
     }
     for node in &spec.ingress {
         let name = node.name.clone();
         let target = node.ssh.clone();
         let check = strict_checks("ingress");
-        let asked = identity_script("/etc/virtax/ingress.toml", &salt, authority);
+        let asked = ask(&name)?;
         checks.spawn(async move {
             preflight_host(&name, &target, None, &check).await?;
-            looked_at(name, &target, &asked).await
+            looked_at(name, &target, asked).await
         });
     }
 
-    // Every node is checked before any is changed, and every failure is named, not only the first.
     let mut others = Vec::new();
     while let Some(joined) = checks.join_next().await {
         match joined.context("preflight task panicked")? {
-            Ok((name, said)) => {
-                if judge(&said, &salt, state, authority) == Identity::Other {
+            Ok((name, said, asked)) => {
+                if judge(&said, &asked.salt, state, asked.authority) == Identity::Other {
                     others.push(name);
                 }
             }
@@ -447,14 +450,47 @@ async fn preflight(
     not_this_cluster(others)
 }
 
+/// What each host of the cluster file is asked of the keys it runs with: a
+/// salt of its own, fresh for this run, and the look at every node
+/// configuration it may hold.
+pub(crate) struct Asked {
+    pub(crate) salt: String,
+    pub(crate) authority: bool,
+    pub(crate) script: String,
+}
+
+pub(crate) fn asking(spec: &ClusterSpec) -> Result<BTreeMap<String, Asked>> {
+    let authority = spec.cluster.issuers.is_empty();
+    let names = spec
+        .control
+        .iter()
+        .map(|node| &node.name)
+        .chain(spec.worker.iter().map(|node| &node.name))
+        .chain(spec.ingress.iter().map(|node| &node.name));
+    let mut asked = BTreeMap::new();
+    for name in names {
+        let salt = fresh_salt()?;
+        let script = identity_script(CONFIGURATIONS, &salt, authority);
+        asked.insert(
+            name.clone(),
+            Asked {
+                salt,
+                authority,
+                script,
+            },
+        );
+    }
+    Ok(asked)
+}
+
 /// What a host says of the keys it runs with, through `asked`.
-async fn looked_at(name: String, target: &str, asked: &str) -> Result<(String, String)> {
-    let output = ssh::run_stdin(target, "sudo -n sh -s", asked.as_bytes())
+async fn looked_at(name: String, target: &str, asked: Asked) -> Result<(String, String, Asked)> {
+    let output = ssh::run_stdin(target, "sudo -n sh -s", asked.script.as_bytes())
         .await
         .with_context(|| {
             format!("failed to look at the keys node '{name}' ({target}) runs with")
         })?;
-    Ok((name, output.stdout))
+    Ok((name, output.stdout, asked))
 }
 
 /// The refusal that names every host running with other keys than the
@@ -495,58 +531,76 @@ pub(crate) fn certificate_body(pem: &str) -> String {
         .collect()
 }
 
-/// The host's look at the keys in `config`: each digested on the host with
-/// `salt`, so that no key, nor a bare digest of one, leaves it. A host
-/// without the file runs nothing of a cluster yet.
-pub(crate) fn identity_script(config: &str, salt: &str, authority: bool) -> String {
+/// Where a host keeps the configuration of each node it may run.
+pub(crate) const CONFIGURATIONS: &str = "/etc/virtax/";
+const NODE_CONFIGURATIONS: [&str; 3] = ["control", "worker", "ingress"];
+
+/// The host's look at the keys in every node configuration under `directory`,
+/// whatever node this run makes of it: each digested on the host with `salt`,
+/// so that no key, nor a bare digest of one, leaves it. A host with none runs
+/// nothing of a cluster yet. A configuration with no certificate tells no
+/// authority.
+pub(crate) fn identity_script(directory: &str, salt: &str, authority: bool) -> String {
     let mut script = format!(
         r#"set -eu
-f={config}
-if [ ! -e "$f" ]; then echo fresh; exit 0; fi
 salt={salt}
-said() {{ printf '%s:%s' "$salt" "$2" | sha256sum | cut -d' ' -f1 | sed "s/^/$1 /"; }}
-value() {{ sed -n '/^\[common\]$/,/^\[/s/^'"$1"'[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' "$f" | head -n 1; }}
-said sealing-key "$(value kek)"
-said node-key "$(value node_key)"
+said() {{ printf '%s:%s' "$salt" "$3" | sha256sum | cut -d' ' -f1 | sed "s/^/$1 $2 /"; }}
+value() {{ sed -n '/^\[common\]$/,/^\[/s/^'"$2"'[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' "$1" | head -n 1; }}
+looked=0
+for name in {names}; do
+f={directory}$name.toml
+[ -e "$f" ] || continue
+looked=1
+said "$name" sealing-key "$(value "$f" kek)"
+said "$name" node-key "$(value "$f" node_key)"
 "#,
-        config = shell_quote(config),
         salt = shell_quote(salt),
+        names = NODE_CONFIGURATIONS.join(" "),
+        directory = shell_quote(directory),
     );
     if authority {
         script.push_str(
-            r#"said authority "$(awk '/-----BEGIN CERTIFICATE-----/{on=1;next} /-----END CERTIFICATE-----/{if(on)exit} on' "$f" | tr -d ' 
-')"
+            r#"body=$(awk '/-----BEGIN CERTIFICATE-----/{on=1;next} /-----END CERTIFICATE-----/{if(on)exit} on' "$f" | tr -d ' 
+')
+[ -z "$body" ] || said "$name" authority "$body"
 "#,
         );
     }
+    script.push_str("done\n[ \"$looked\" = 1 ] || echo fresh\n");
     script
 }
 
-/// Whether what a host said is this state's keys.
+/// Whether what a host said is this state's keys: every node configuration
+/// it holds has the state's sealing key and node key, and, where the cluster
+/// has an authority of its own and the configuration names one, the state's.
 pub(crate) fn judge(said: &str, salt: &str, state: &ClusterState, authority: bool) -> Identity {
     if said.lines().any(|line| line.trim() == "fresh") {
         return Identity::Fresh;
     }
-    let found: BTreeMap<&str, &str> = said
-        .lines()
-        .filter_map(|line| line.trim().split_once(' '))
-        .collect();
-    let mut wanted = vec![
-        ("sealing-key", salted(salt, &state.kek)),
-        ("node-key", salted(salt, &state.node_key)),
-    ];
-    if authority {
-        let body = state
-            .ca_cert_pem
-            .as_deref()
-            .map(certificate_body)
-            .unwrap_or_default();
-        wanted.push(("authority", salted(salt, &body)));
+    let mut told: BTreeMap<&str, BTreeMap<&str, &str>> = BTreeMap::new();
+    for line in said.lines() {
+        let mut words = line.split_whitespace();
+        if let (Some(file), Some(what), Some(digest), None) =
+            (words.next(), words.next(), words.next(), words.next())
+        {
+            told.entry(file).or_default().insert(what, digest);
+        }
     }
-    match wanted
-        .iter()
-        .all(|(name, digest)| found.get(name) == Some(&digest.as_str()))
-    {
+    let kek = salted(salt, &state.kek);
+    let node_key = salted(salt, &state.node_key);
+    let body = state
+        .ca_cert_pem
+        .as_deref()
+        .map(|pem| salted(salt, &certificate_body(pem)));
+    let same = |of: &BTreeMap<&str, &str>| {
+        of.get("sealing-key") == Some(&kek.as_str())
+            && of.get("node-key") == Some(&node_key.as_str())
+            && match (authority, of.get("authority")) {
+                (true, Some(digest)) => body.as_deref() == Some(*digest),
+                (true, None) | (false, _) => true,
+            }
+    };
+    match !told.is_empty() && told.values().all(same) {
         true => Identity::Same,
         false => Identity::Other,
     }
@@ -1301,10 +1355,16 @@ pub(crate) fn parse_probe_output(stdout: &str) -> ProbeResult {
     let mut result = ProbeResult::default();
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if let Some(reason) = trimmed.strip_prefix("drain:") {
-            result.drain_reasons.push(reason.to_owned());
-        } else if let Some(reason) = trimmed.strip_prefix("start:") {
-            result.start_reasons.push(reason.to_owned());
+        let (reasons, reason) = match (
+            trimmed.strip_prefix("drain:"),
+            trimmed.strip_prefix("start:"),
+        ) {
+            (Some(reason), _) => (&mut result.drain_reasons, reason),
+            (None, Some(reason)) => (&mut result.start_reasons, reason),
+            (None, None) => continue,
+        };
+        if !reasons.iter().any(|known| known == reason) {
+            reasons.push(reason.to_owned());
         }
     }
     result

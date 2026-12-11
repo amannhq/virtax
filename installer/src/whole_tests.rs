@@ -14,8 +14,11 @@ use rcgen::KeyPair;
 use tempfile::TempDir;
 
 use crate::failure::{Failure, Lack};
-use crate::state::{ClusterState, Disk, Steps};
-use crate::up::{Identity, certificate_body, identity_script, judge};
+use crate::spec::ClusterSpec;
+use crate::state::{ClusterState, Disk, Steps, private_file, write_whole};
+use crate::up::{
+    CONFIGURATIONS, Identity, asking, certificate_body, identity_script, judge, parse_probe_output,
+};
 
 const INSTALL_NODE: &str = include_str!("../node/install-node.sh");
 
@@ -194,6 +197,7 @@ fn a_state_made_by_the_build_before_reads_as_whole() {
 enum Step {
     CreateDir(PathBuf),
     CreateFile(PathBuf),
+    SyncFile(PathBuf),
     SyncDir(PathBuf),
     Rename(PathBuf, PathBuf),
 }
@@ -234,6 +238,11 @@ impl Steps for Recorded {
         Disk.create_file(path, bytes)
     }
 
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        self.take(Step::SyncFile(path.to_owned()))?;
+        Disk.sync_file(path)
+    }
+
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
         self.take(Step::SyncDir(path.to_owned()))?;
         Disk.sync_dir(path)
@@ -261,9 +270,13 @@ fn an_empty_state_directory_is_made_whole_aside_and_put_in_place_as_one() {
         steps[1..],
         [
             Step::CreateFile(making.join("kek")),
+            Step::SyncFile(making.join("kek")),
             Step::CreateFile(making.join("node-key")),
+            Step::SyncFile(making.join("node-key")),
             Step::CreateFile(making.join("ca-key.pem")),
+            Step::SyncFile(making.join("ca-key.pem")),
             Step::CreateFile(making.join("ca.pem")),
+            Step::SyncFile(making.join("ca.pem")),
             Step::SyncDir(making.clone()),
             Step::Rename(making.clone(), dir.clone()),
             Step::SyncDir(parent.path().to_owned()),
@@ -291,6 +304,11 @@ fn a_run_cut_after_any_step_of_the_making_leaves_nothing_that_reads_as_a_state()
         let dir = parent.path().join("state");
         let cut_short = ClusterState::load_or_make(&dir, true, &Recorded::new(Some(cut)));
         assert!(cut_short.is_err(), "the run is cut after {cut} steps");
+        assert_eq!(
+            makings(parent.path()),
+            Vec::<String>::new(),
+            "a run that fails after {cut} steps leaves no making with keys"
+        );
         let empty = std::fs::read_dir(&dir).map(|mut entries| entries.next().is_none());
         match empty {
             Err(_) | Ok(true) => {}
@@ -304,14 +322,18 @@ fn a_run_cut_after_any_step_of_the_making_leaves_nothing_that_reads_as_a_state()
             state.is_ok(),
             "the next run after a cut at {cut} has a whole state"
         );
-        let left: Vec<_> = std::fs::read_dir(parent.path())
-            .expect("the parent reads")
-            .flatten()
-            .map(|entry| entry.file_name())
-            .filter(|name| name.to_string_lossy().contains(".making-"))
-            .collect();
+        let left = makings(parent.path());
         assert!(left.is_empty(), "nothing of a cut making is left: {left:?}");
     }
+}
+
+fn makings(parent: &Path) -> Vec<String> {
+    std::fs::read_dir(parent)
+        .expect("the parent reads")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".making-"))
+        .collect()
 }
 
 /// Stand-in programs that write down how they were called and then do what
@@ -615,10 +637,14 @@ fn configuration(state: &ClusterState) -> String {
     )
 }
 
-fn said(config: &Path, salt: &str) -> String {
+fn said(directory: &Path, salt: &str) -> String {
     let output = Command::new("sh")
         .arg("-c")
-        .arg(identity_script(&config.display().to_string(), salt, true))
+        .arg(identity_script(
+            &format!("{}/", directory.display()),
+            salt,
+            true,
+        ))
         .output()
         .expect("sh runs");
     assert!(output.status.success());
@@ -638,15 +664,15 @@ fn a_host_tells_whether_it_runs_with_the_state_s_keys_without_telling_a_key() {
     let salt = "5a".repeat(32);
 
     assert_eq!(
-        judge(&said(&config, &salt), &salt, &ours, true),
+        judge(&said(dir.path(), &salt), &salt, &ours, true),
         Identity::Fresh
     );
 
     std::fs::write(&config, configuration(&ours)).unwrap();
-    let told = said(&config, &salt);
+    let told = said(dir.path(), &salt);
     assert_eq!(judge(&told, &salt, &ours, true), Identity::Same);
     assert_eq!(judge(&told, &salt, &theirs, true), Identity::Other);
-    let script = identity_script(&config.display().to_string(), &salt, true);
+    let script = identity_script(&format!("{}/", dir.path().display()), &salt, true);
     for state in [&ours, &theirs] {
         let body = certificate_body(state.ca_cert_pem.as_deref().unwrap());
         for secret in [state.kek.as_str(), state.node_key.as_str(), body.as_str()] {
@@ -683,4 +709,543 @@ fn not_this_cluster_names_every_such_node_as_a_conflict() {
     );
     assert_eq!(failure.exit(), 4);
     assert!(crate::up::not_this_cluster(Vec::new()).is_ok());
+}
+
+/// Steps that stop at the first file of a making until `go` says so, or until
+/// long enough has passed for a second run to do all it does without waiting.
+struct Stopping {
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl Steps for Stopping {
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        Disk.create_dir(path)
+    }
+
+    fn create_file(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if !self.stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = self
+                .go
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_millis(500));
+        }
+        Disk.create_file(path, bytes)
+    }
+
+    fn sync_file(&self, path: &Path) -> io::Result<()> {
+        Disk.sync_file(path)
+    }
+
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        Disk.sync_dir(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        Disk.rename(from, to)
+    }
+}
+
+#[test]
+fn a_second_run_while_the_first_makes_the_state_takes_the_first_s_state() {
+    let parent = TempDir::new().expect("a directory");
+    let dir = parent.path().join("state");
+    let (tell, go) = std::sync::mpsc::channel();
+    let stopping = Stopping {
+        go: Mutex::new(go),
+        stopped: std::sync::atomic::AtomicBool::new(false),
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| ClusterState::load_or_make(&dir, true, &stopping));
+        while !stopping.stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let second = scope.spawn(|| {
+            let second = ClusterState::load_or_init(&dir, true);
+            let _ = tell.send(());
+            second
+        });
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let first = first.expect("the first run makes the state");
+    let second = second.expect("the second run takes it");
+    let kept = ClusterState::load_or_init(&dir, true).expect("whole");
+    for state in [&second, &kept] {
+        assert!(
+            state.kek == first.kek
+                && state.node_key == first.node_key
+                && state.ca_key_pem == first.ca_key_pem,
+            "one state, the first run's"
+        );
+    }
+    assert!(makings(parent.path()).is_empty());
+}
+
+#[test]
+fn many_runs_at_once_on_an_empty_directory_end_with_one_state_they_all_hold() {
+    for _ in 0..10 {
+        let parent = TempDir::new().expect("a directory");
+        let dir = parent.path().join("state");
+        let states: Vec<_> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| ClusterState::load_or_init(&dir, true)))
+                .collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        let kept = ClusterState::load_or_init(&dir, true).expect("whole");
+        for state in states {
+            let state = state.expect("every run takes a whole state");
+            assert!(state.kek == kept.kek && state.ca_key_pem == kept.ca_key_pem);
+        }
+        assert!(makings(parent.path()).is_empty());
+    }
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("it reads")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_authority_made_later_is_written_aside_and_synced_before_either_is_put_in_place() {
+    let parent = TempDir::new().expect("a directory");
+    let dir = parent.path().join("state");
+    ClusterState::load_or_init(&dir, false).expect("a state without an authority");
+    let recorded = Recorded::new(None);
+    ClusterState::load_or_make(&dir, true, &recorded).expect("the authority is made");
+    let steps = recorded.steps.lock().unwrap().clone();
+    let (Step::CreateFile(key), Step::CreateFile(certificate)) = (&steps[0], &steps[2]) else {
+        panic!("written aside first: {steps:?}");
+    };
+    for (aside, name) in [(key, "ca-key.pem"), (certificate, "ca.pem")] {
+        assert_eq!(aside.parent(), Some(dir.as_path()));
+        assert!(
+            aside
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!(".{name}.new-"))
+        );
+    }
+    assert_eq!(
+        steps,
+        [
+            Step::CreateFile(key.clone()),
+            Step::SyncFile(key.clone()),
+            Step::CreateFile(certificate.clone()),
+            Step::SyncFile(certificate.clone()),
+            Step::Rename(key.clone(), dir.join("ca-key.pem")),
+            Step::Rename(certificate.clone(), dir.join("ca.pem")),
+            Step::SyncDir(dir.clone()),
+        ]
+    );
+}
+
+#[test]
+fn a_run_cut_between_the_authority_s_two_puts_is_finished_by_the_next_run() {
+    let parent = TempDir::new().expect("a directory");
+    let dir = parent.path().join("state");
+    ClusterState::load_or_init(&dir, false).expect("a state without an authority");
+    assert!(
+        ClusterState::load_or_make(&dir, true, &Recorded::new(Some(5))).is_err(),
+        "the run is cut at the second put"
+    );
+    let left = names(&dir);
+    assert!(left.contains(&"ca-key.pem".to_owned()) && !left.contains(&"ca.pem".to_owned()));
+    assert!(left.iter().any(|name| name.starts_with(".ca.pem.new-")));
+    let key = std::fs::read(dir.join("ca-key.pem")).unwrap();
+
+    let state = ClusterState::load_or_init(&dir, true).expect("the next run goes on");
+    assert!(state.ca_key_pem.as_deref().map(str::as_bytes) == Some(key.as_slice()));
+    assert_eq!(
+        names(&dir),
+        ["api-key", "ca-key.pem", "ca.pem", "kek", "node-key"]
+            .into_iter()
+            .filter(|name| *name != "api-key")
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    );
+    let again = ClusterState::load_or_init(&dir, true).expect("whole");
+    assert!(again.ca_cert_pem == state.ca_cert_pem && again.ca_key_pem == state.ca_key_pem);
+}
+
+#[test]
+fn a_lone_half_of_the_authority_beside_a_file_that_does_not_belong_to_it_is_refused() {
+    let (_parent, dir) = whole_state();
+    let other = state_with(&"c3".repeat(32), &"d4".repeat(32));
+    std::fs::remove_file(dir.join("ca.pem")).unwrap();
+    std::fs::write(
+        dir.join(".ca.pem.new-0011223344556677"),
+        other.ca_cert_pem.as_deref().unwrap(),
+    )
+    .unwrap();
+    let before = files(&dir);
+    assert_eq!(refusal(&dir, true), vec![Lack::Authority]);
+    assert!(files(&dir) == before, "nothing is touched");
+
+    std::fs::remove_file(dir.join(".ca.pem.new-0011223344556677")).unwrap();
+    let before = files(&dir);
+    assert_eq!(refusal(&dir, true), vec![Lack::Authority]);
+    assert!(files(&dir) == before, "nothing is touched");
+}
+
+#[test]
+fn a_state_given_as_a_link_is_made_where_the_link_leads() {
+    for dangling in [false, true] {
+        let parent = TempDir::new().expect("a directory");
+        let target = parent.path().join("kept");
+        if !dangling {
+            std::fs::create_dir(&target).unwrap();
+        }
+        let link = parent.path().join("state");
+        std::os::unix::fs::symlink("kept", &link).unwrap();
+        let state = ClusterState::load_or_init(&link, true).expect("made where the link leads");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(names(parent.path()), ["kept", "state"]);
+        assert_eq!(names(&target), ["ca-key.pem", "ca.pem", "kek", "node-key"]);
+        let again = ClusterState::load_or_init(&link, true).expect("whole");
+        assert!(again.kek == state.kek);
+        assert_eq!(state.dir(), link.as_path());
+    }
+}
+
+#[test]
+fn a_file_the_disk_creates_is_its_owner_s_alone_before_a_byte_is_written() {
+    let dir = TempDir::new().expect("a directory");
+    let path = dir.path().join("kek");
+    let file = private_file(&path).expect("created");
+    let meta = file.metadata().expect("its metadata");
+    assert_eq!(meta.len(), 0, "nothing is written yet");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert!(
+        private_file(&path).is_err(),
+        "a file that is there is not opened"
+    );
+}
+
+#[test]
+fn the_disk_s_syncs_ask_the_kernel_to_sync() {
+    let dir = TempDir::new().expect("a directory");
+    let path = dir.path().join("file");
+    Disk.create_file(&path, b"bytes").expect("created");
+    assert!(Disk.sync_file(&path).is_ok() && Disk.sync_dir(dir.path()).is_ok());
+    let device = Path::new("/dev/null");
+    assert!(
+        Disk.sync_file(device).is_err() && Disk.sync_dir(device).is_err(),
+        "a device that cannot be synced says so: the sync reaches the kernel"
+    );
+}
+
+#[test]
+fn write_whole_writes_aside_syncs_and_puts_in_place() {
+    let dir = TempDir::new().expect("a directory");
+    let recorded = Recorded::new(None);
+    write_whole(&recorded, dir.path(), "api-key", b"vx_key\n").expect("written");
+    let steps = recorded.steps.lock().unwrap().clone();
+    let Step::CreateFile(aside) = &steps[0] else {
+        panic!("written aside first: {steps:?}");
+    };
+    assert_eq!(aside.parent(), Some(dir.path()));
+    assert!(
+        aside
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".api-key.new-")
+    );
+    assert_eq!(
+        steps,
+        [
+            Step::CreateFile(aside.clone()),
+            Step::SyncFile(aside.clone()),
+            Step::Rename(aside.clone(), dir.path().join("api-key")),
+            Step::SyncDir(dir.path().to_owned()),
+        ]
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("api-key")).unwrap(),
+        b"vx_key\n"
+    );
+    assert_eq!(names(dir.path()), ["api-key"]);
+}
+
+fn called(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_record_is_written_aside_synced_and_put_in_place() {
+    let dir = TempDir::new().expect("a directory");
+    let (bin, log) = (dir.path().join("bin"), dir.path().join("log"));
+    std::fs::create_dir(&bin).unwrap();
+    logging(&bin, &log, &["sync", "mv"]);
+    let program = dir.path().join("virtax-ingress");
+    std::fs::write(&program, b"the release's program").unwrap();
+    let lines = dir.path().join("lines");
+    std::fs::write(
+        &lines,
+        format!("{}  {}\n", bare("the release's program"), program.display()),
+    )
+    .unwrap();
+    let record = dir
+        .path()
+        .join("var")
+        .join("installed-server-version-ingress");
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "set -euo pipefail\n{}\nwrite_record \"$1\" r2 \"$2\"\n",
+            install_node_function("write_record")
+        ))
+        .arg("bash")
+        .arg(&record)
+        .arg(&lines)
+        .env("PATH", path_with(&bin))
+        .output()
+        .expect("bash runs");
+    assert!(output.status.success());
+    let (record_text, parent) = (record.display(), dir.path().join("var"));
+    assert_eq!(
+        called(&log),
+        [
+            format!("sync {record_text}.new"),
+            format!("mv -f {record_text}.new {record_text}"),
+            format!("sync {}", parent.display()),
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        format!("r2\n{}", std::fs::read_to_string(&lines).unwrap())
+    );
+}
+
+#[test]
+fn the_module_index_is_synced_with_its_directory() {
+    let dir = TempDir::new().expect("a directory");
+    let (bin, log) = (dir.path().join("bin"), dir.path().join("log"));
+    std::fs::create_dir(&bin).unwrap();
+    logging(&bin, &log, &["sync"]);
+    let index = dir
+        .path()
+        .join("lib")
+        .join("modules")
+        .join("6.17.0-1-generic");
+    std::fs::create_dir_all(index.join("extra")).unwrap();
+    for name in ["modules.dep", "modules.dep.bin", "modules.alias.bin"] {
+        std::fs::write(index.join(name), b"index").unwrap();
+    }
+    let module = index.join("extra").join("virtax_host.ko");
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "set -euo pipefail\n{}\nmodules_whole \"$1\"\n",
+            install_node_function("modules_whole")
+        ))
+        .arg("bash")
+        .arg(&module)
+        .env("PATH", path_with(&bin))
+        .output()
+        .expect("bash runs");
+    assert!(output.status.success());
+    let index = index.display();
+    assert_eq!(
+        called(&log),
+        [
+            format!("sync {index}/modules.dep"),
+            format!("sync {index}/modules.dep.bin"),
+            format!("sync {index}/modules.alias.bin"),
+            format!("sync {index}"),
+        ]
+    );
+}
+
+#[test]
+fn the_module_s_load_and_options_files_are_put_whole() {
+    for written_in_place in [
+        ">/etc/modules-load.d/",
+        ">\"$conf\"",
+        "> /etc/modules-load.d/",
+        "> \"$conf\"",
+    ] {
+        assert!(
+            !INSTALL_NODE.contains(written_in_place),
+            "install-node.sh writes {written_in_place} in place"
+        );
+    }
+    for put in [
+        "put_text /etc/modules-load.d/virtax.conf 0644",
+        "put_text \"$conf\" 0644 $'options kvm_amd avic=1\\n'",
+        "put_text \"$conf\" 0644 $'options kvm_intel enable_apicv=1\\n'",
+    ] {
+        assert!(INSTALL_NODE.contains(put), "install-node.sh has {put}");
+    }
+
+    let dir = TempDir::new().expect("a directory");
+    let (bin, log) = (dir.path().join("bin"), dir.path().join("log"));
+    std::fs::create_dir(&bin).unwrap();
+    logging(&bin, &log, &["sync", "mv"]);
+    let dest = dir
+        .path()
+        .join("etc")
+        .join("modules-load.d")
+        .join("virtax.conf");
+    let put = || {
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -euo pipefail\n{}\n{}\nput_text \"$1\" 0644 $'virtax_host\\n'\n",
+                install_node_function("put_whole"),
+                install_node_function("put_text")
+            ))
+            .arg("bash")
+            .arg(&dest)
+            .env("PATH", path_with(&bin))
+            .output()
+            .expect("bash runs");
+        assert!(output.status.success());
+    };
+    put();
+    let shown = dest.display();
+    assert_eq!(
+        called(&log),
+        [
+            format!("sync {shown}.new"),
+            format!("mv -f {shown}.new {shown}"),
+            format!("sync {}", dest.parent().unwrap().display()),
+        ]
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), b"virtax_host\n");
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    std::fs::remove_file(&log).unwrap();
+    put();
+    assert!(
+        called(&log).is_empty(),
+        "a file that is already so is left alone"
+    );
+}
+
+const OWN_ISSUER: &str = r#"
+[[cluster.issuers]]
+kind = "acme"
+name = "letsencrypt"
+directory = "https://acme-v02.api.letsencrypt.org/directory"
+email = "ops@example.com"
+challenges = ["http-01"]
+"#;
+
+#[test]
+fn each_host_is_asked_with_a_salt_of_its_own_fresh_for_each_run() {
+    let example = include_str!("../cluster.example.toml");
+    let spec = ClusterSpec::parse(example).expect("the example is valid");
+    let first = asking(&spec).expect("asked");
+    let second = asking(&spec).expect("asked");
+    assert!(first.len() >= 3, "a control, a worker and an ingress node");
+    let mut salts = std::collections::BTreeSet::new();
+    for asked in first.values().chain(second.values()) {
+        assert!(asked.salt.len() == 64 && asked.salt.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(asked.script.contains(&asked.salt));
+        assert!(salts.insert(asked.salt.clone()), "no salt is used twice");
+        assert!(
+            asked.authority && asked.script.contains("said \"$name\" authority"),
+            "the authority is asked where the cluster has its own"
+        );
+    }
+
+    let with_issuers =
+        ClusterSpec::parse(&format!("{example}{OWN_ISSUER}")).expect("issuers of its own");
+    for asked in asking(&with_issuers).expect("asked").values() {
+        assert!(
+            !asked.authority && !asked.script.contains("authority"),
+            "a cluster with issuers of its own is not asked for an authority"
+        );
+    }
+}
+
+#[test]
+fn every_node_configuration_on_a_host_is_looked_at_whatever_node_it_is_made() {
+    let ours = state_with(&"c3".repeat(32), &"d4".repeat(32));
+    let theirs = state_with(&"e5".repeat(32), &"f6".repeat(32));
+    let salt = "5a".repeat(32);
+    let dir = TempDir::new().expect("a directory");
+    std::fs::write(dir.path().join("control.toml"), configuration(&theirs)).unwrap();
+    assert_eq!(
+        judge(&said(dir.path(), &salt), &salt, &ours, true),
+        Identity::Other,
+        "another cluster's control configuration on a host made a worker"
+    );
+    std::fs::write(dir.path().join("worker.toml"), configuration(&ours)).unwrap();
+    assert_eq!(
+        judge(&said(dir.path(), &salt), &salt, &ours, true),
+        Identity::Other,
+        "one configuration of another cluster is enough"
+    );
+    std::fs::write(dir.path().join("control.toml"), configuration(&ours)).unwrap();
+    std::fs::write(dir.path().join("storage.toml"), "[storage]\n").unwrap();
+    assert_eq!(
+        judge(&said(dir.path(), &salt), &salt, &ours, true),
+        Identity::Same
+    );
+    assert_eq!(CONFIGURATIONS, "/etc/virtax/");
+}
+
+#[test]
+fn a_host_with_the_state_s_keys_and_no_certificate_is_this_cluster() {
+    let ours = state_with(&"c3".repeat(32), &"d4".repeat(32));
+    let other_authority = state_with(&ours.kek, &ours.node_key);
+    let salt = "5a".repeat(32);
+    let dir = TempDir::new().expect("a directory");
+    std::fs::write(
+        dir.path().join("worker.toml"),
+        format!(
+            "[common]\nkek = \"{}\"\nnode_key = \"{}\"\n\n[own]\nname = \"w\"\n",
+            ours.kek, ours.node_key
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        judge(&said(dir.path(), &salt), &salt, &ours, true),
+        Identity::Same,
+        "the authority is new to it"
+    );
+    std::fs::write(
+        dir.path().join("worker.toml"),
+        configuration(&other_authority),
+    )
+    .unwrap();
+    assert_eq!(
+        judge(&said(dir.path(), &salt), &salt, &ours, true),
+        Identity::Other,
+        "another certificate is another cluster"
+    );
+}
+
+#[test]
+fn a_reason_two_records_give_is_said_once() {
+    let probed = parse_probe_output(
+        "drain:an installed file that is not the release's own: none is recorded\n\
+         drain:an installed file that is not the release's own: none is recorded\n\
+         start:virtax-worker.service inactive\n",
+    );
+    assert_eq!(
+        probed.summary(),
+        "an installed file that is not the release's own: none is recorded, virtax-worker.service inactive"
+    );
 }
