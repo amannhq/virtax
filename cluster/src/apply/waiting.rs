@@ -1,6 +1,7 @@
 use super::{Answer, Applied, given, malformed, proto, start_session};
 use crate::state::{
-    AttemptByUntil, Attempts, PairingByCode, PairingByUntil, Pairings, State, Until,
+    AttemptByUntil, Attempts, PairingByCode, PairingByUntil, Pairings, SessionByUntil, Sessions,
+    State, Until,
 };
 
 fn prune(state: &mut State, made: Option<&prost_types::Timestamp>) {
@@ -20,6 +21,16 @@ fn prune(state: &mut State, made: Option<&prost_types::Timestamp>) {
         .collect();
     for id in &gone {
         state.delete::<Pairings>(id);
+    }
+    if crate::rules::fifth(state) {
+        let ended: Vec<Vec<u8>> = state
+            .table::<Sessions>()
+            .by::<SessionByUntil>(..=up_to)
+            .map(|session| session.hash.clone())
+            .collect();
+        for hash in &ended {
+            state.delete::<Sessions>(hash);
+        }
     }
 }
 
@@ -249,5 +260,98 @@ mod tests {
             "virtax.cluster.NotWaiting"
         );
         assert!(state.table::<Pairings>().is_empty());
+    }
+
+    fn person(id: &str, email: &str) -> proto::Person {
+        proto::Person {
+            id: String::from(id),
+            email: String::from(email),
+            name: None,
+        }
+    }
+
+    fn start(hash: u8, who: proto::Person, until: Option<prost_types::Timestamp>) -> Change {
+        Change::StartSession(proto::StartSession {
+            person: Some(who),
+            hash: vec![hash; 32],
+            until,
+        })
+    }
+
+    fn take_nobody(made: i64) -> Change {
+        Change::TakeSignIn(proto::TakeSignIn {
+            attempt: String::from("nobody"),
+            made: at(made),
+        })
+    }
+
+    #[test]
+    fn below_the_fifth_rules_an_ended_session_stays_and_no_person_is_kept() {
+        use crate::state::{People, Sessions};
+        let mut state = State::default();
+        done::<proto::Started>(run(&mut state, start(1, person("ann", "a@x"), at(100))));
+        let _ = run(&mut state, take_nobody(200));
+        assert_eq!(state.table::<Sessions>().len(), 1);
+        assert!(state.table::<People>().is_empty());
+    }
+
+    #[test]
+    fn from_the_fifth_rules_a_waiting_change_removes_the_sessions_that_ended() {
+        use crate::state::Sessions;
+        let mut state = State::default();
+        crate::rules::fifth::raised(&mut state);
+        done::<proto::Started>(run(&mut state, start(1, person("ann", "a@x"), at(100))));
+        done::<proto::Started>(run(&mut state, start(2, person("ann", "a@x"), at(300))));
+        done::<proto::Started>(run(&mut state, start(3, person("bob", "b@x"), None)));
+        let _ = run(&mut state, take_nobody(100));
+        assert!(
+            state.table::<Sessions>().get(&vec![1; 32]).is_none(),
+            "ends at the change"
+        );
+        assert!(state.table::<Sessions>().get(&vec![2; 32]).is_some());
+        let _ = run(&mut state, take_nobody(10_000));
+        assert!(state.table::<Sessions>().get(&vec![2; 32]).is_none());
+        assert!(
+            state.table::<Sessions>().get(&vec![3; 32]).is_some(),
+            "a session that names no end never ends"
+        );
+    }
+
+    #[test]
+    fn from_the_fifth_rules_each_sign_in_keeps_the_person_as_it_names_them() {
+        use crate::state::People;
+        let mut state = State::default();
+        crate::rules::fifth::raised(&mut state);
+        done::<proto::Started>(run(&mut state, start(1, person("ann", "old@x"), at(100))));
+        done::<proto::Started>(run(&mut state, start(2, person("ann", "new@x"), at(100))));
+        let _ = run(&mut state, take_nobody(1_000));
+        assert_eq!(
+            state.table::<People>().get(&String::from("ann")),
+            Some(&person("ann", "new@x")),
+            "the latest sign-in's, kept after its session ended"
+        );
+    }
+
+    #[test]
+    fn the_raise_keeps_each_person_as_their_newest_session_names_them() {
+        use crate::state::People;
+        let mut state = State::default();
+        done::<proto::Started>(run(&mut state, start(9, person("ann", "first@x"), at(100))));
+        done::<proto::Started>(run(
+            &mut state,
+            start(1, person("ann", "newest@x"), at(100)),
+        ));
+        done::<proto::Started>(run(&mut state, start(5, person("bob", "b@x"), at(100))));
+        assert!(state.table::<People>().is_empty());
+        crate::rules::fifth::raised(&mut state);
+        assert_eq!(
+            state.table::<People>().get(&String::from("ann")),
+            Some(&person("ann", "newest@x")),
+            "the session started last, not the one first by key"
+        );
+        assert_eq!(
+            state.table::<People>().get(&String::from("bob")),
+            Some(&person("bob", "b@x"))
+        );
     }
 }
