@@ -521,6 +521,7 @@ const HELD: &[&str] = proto::HELD_FIELDS;
 const OTHER_THINGS: &[(&str, &str)] = &[
     // the control API's answer of the cluster's nodes
     ("cli/src/completion.rs", "members"),
+    ("control/bin/tests/control.rs", "members"),
     ("cli/src/cluster.rs", "members"),
     ("installer/src/up.rs", "members"),
     ("installer/src/control_api.rs", "members"),
