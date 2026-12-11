@@ -237,6 +237,16 @@ function words(type: protobuf.Type, value: Record<string, unknown>): Record<stri
   return out;
 }
 
+/** A failure's type by its name; one of init's, which control passes on under init's name, by the same message the control API declares for it. */
+function lookedUp(root: protobuf.Root, name: string): protobuf.Type {
+  try {
+    return root.lookupType(name);
+  } catch (missing) {
+    if (!name.startsWith("virtax.init.")) throw missing;
+    return root.lookupType(`virtax.control.inside.${name.slice("virtax.init.".length)}`);
+  }
+}
+
 function detailOf(bytes: string | Buffer | undefined): Detail | undefined {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return undefined;
   try {
@@ -244,7 +254,7 @@ function detailOf(bytes: string | Buffer | undefined): Detail | undefined {
     const { root } = protos();
     for (const any of status.details ?? []) {
       const name = any.type_url.slice(any.type_url.lastIndexOf("/") + 1);
-      const type = root.lookupType(name);
+      const type = lookedUp(root, name);
       const value = any.value ?? new Uint8Array();
       return { type: name, fields: words(type, type.toObject(type.decode(value), { longs: Number, enums: String, defaults: true, oneofs: false })) };
     }

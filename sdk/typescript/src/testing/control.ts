@@ -538,6 +538,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     });
   };
 
+  /** Commands kept under a name, by machine and name, as init keeps them: the call that has each now, and how to run it again for a caller that joins. */
+  const kept = new Map<string, { call: any; command: string[]; terminal: boolean }>();
+
   const bytesOf = (said: string | Uint8Array) => (typeof said === "string" ? encoder.encode(said) : said);
 
   const run = (call: any, machine: string, exec: W) => {
@@ -1032,8 +1035,44 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
             return reject(error);
           }
           const exec: W = request["start"]["exec"];
+          const named = exec["keep"] && exec["as"] ? `${request["start"]["machine"]}/${exec["as"]}` : undefined;
+          if (named !== undefined) {
+            if (kept.has(named)) {
+              return reject(new Failed("conflict", "a command of that name runs in the machine already", { exec: exec["as"] }, "virtax.init.ExecNameTaken"));
+            }
+            kept.set(named, { call, command: exec["command"], terminal: Boolean(exec["terminal"]) });
+            call.on("finish", () => {
+              if (kept.get(named)?.call === call) kept.delete(named);
+            });
+          }
           if (scripted) run(call, request["start"]["machine"], exec);
           else shell(call, exec["command"], Boolean(exec["terminal"]));
+          call.on("finish", () => resolve());
+          call.on("cancelled", () => resolve());
+        });
+      }),
+    "Inside.Join": (call) =>
+      new Promise<void>((resolve, reject) => {
+        call.sendMetadata(new grpc.Metadata());
+        call.once("data", (request: W) => {
+          const start: W = request["start"];
+          try {
+            const m = machine(start["machine"]);
+            oci(m);
+            running(m, "PHASE_RUNNING");
+          } catch (error) {
+            return reject(error);
+          }
+          const named = `${start["machine"]}/${start["exec"]}`;
+          const had = kept.get(named);
+          if (!had) return reject(new Failed("missing", "no command of that name is kept in the machine", { exec: start["exec"] }, "virtax.init.NoSuchExec"));
+          had.call.write({ taken: {} });
+          had.call.end();
+          kept.set(named, { ...had, call });
+          call.on("finish", () => {
+            if (kept.get(named)?.call === call) kept.delete(named);
+          });
+          shell(call, had.command, true);
           call.on("finish", () => resolve());
           call.on("cancelled", () => resolve());
         });
