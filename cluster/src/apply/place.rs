@@ -131,7 +131,9 @@ pub fn check(state: &proto::State, worker: &str, need: Need) -> Result<(), Refus
 }
 
 pub fn where_open<'a>(state: &State, disks: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    super::volumes_of(state, disks).find_map(|volume| volume.open.clone())
+    super::volumes_of(state, disks)
+        .into_iter()
+        .find_map(|volume| volume.open.clone())
 }
 
 pub fn where_held<'a>(
@@ -139,6 +141,7 @@ pub fn where_held<'a>(
     disks: impl IntoIterator<Item = &'a str>,
 ) -> Option<(String, String)> {
     super::volumes_of(state, disks)
+        .into_iter()
         .find_map(|volume| Some((volume.name.clone(), volume.held.clone()?)))
 }
 

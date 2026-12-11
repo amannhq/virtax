@@ -4,7 +4,7 @@ use super::{
     Answer, Applied, Is, Phase, Refusal, blocks, disk_layer, given, machine_at, proto,
     settle_drains, worker_at,
 };
-use crate::state::State;
+use crate::state::{State, Volumes};
 
 fn refused(machine: &str, why: &str) -> Refusal {
     proto::NotSwitched {
@@ -119,7 +119,7 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
     let carried = machine.from.take();
     let answer = Answer::of(&*machine);
     for told in &switch.volumes {
-        super::change_volume(state, &told.volume, |volume| {
+        state.update::<Volumes, _>(&String::from(&told.volume), |volume| {
             volume.open = Some(switch.to.clone());
             volume.held = Some(switch.to.clone());
             volume.left = Some(proto::LiveLeft {

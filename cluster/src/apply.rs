@@ -1016,7 +1016,7 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
         .map(|volume| volume.name.clone())
         .collect();
     for name in held {
-        change_volume(state, &name, |volume| volume.held = None);
+        state.update::<Volumes, _>(&String::from(&name), |volume| volume.held = None);
     }
     state.reported.retain(|known| known.node != change.node);
     if state
@@ -1177,17 +1177,18 @@ fn stored(
     layer: proto::StoredLayerName,
     change: impl FnOnce(&mut proto::StoredLayer),
 ) {
-    let mut known = state
-        .table::<Layers>()
-        .get(&LayerKey::named(&layer))
-        .cloned()
-        .unwrap_or_else(|| proto::StoredLayer {
-            layer: Some(layer),
-            whole: false,
-            here: Vec::new(),
-        });
-    change(&mut known);
-    let Ok(_) = state.put::<Layers>(known);
+    let key = LayerKey::named(&layer);
+    if state.table::<Layers>().get(&key).is_some() {
+        state.update::<Layers, _>(&key, change);
+        return;
+    }
+    let mut made = proto::StoredLayer {
+        layer: Some(layer),
+        whole: false,
+        here: Vec::new(),
+    };
+    change(&mut made);
+    let Ok(_) = state.put::<Layers>(made);
 }
 
 /// The stored layer `layer`, if the state has it.
@@ -1206,18 +1207,6 @@ fn whole_layer(state: &State, layer: &proto::StoredLayerName) -> bool {
 /// The volume of disk `name`.
 fn volume<'a>(state: &'a State, name: &str) -> Option<&'a proto::Volume> {
     state.table::<Volumes>().get(&String::from(name))
-}
-
-/// Changes the volume of disk `name` with `change`, at its place; a disk
-/// without a volume is left as it is.
-fn change_volume(state: &mut State, name: &str, change: impl FnOnce(&mut proto::Volume)) {
-    let Some(mut known) = volume(state, name).cloned() else {
-        return;
-    };
-    change(&mut known);
-    if volume(state, name) != Some(&known) {
-        let Ok(_) = state.put::<Volumes>(known);
-    }
 }
 
 /// The state `rest` with `volumes` and `layers`, each in its order, for
@@ -1243,9 +1232,9 @@ pub(crate) fn state_of(
 /// tests: the volume is there.
 #[cfg(test)]
 pub(crate) fn edit_volume(state: &mut State, name: &str, change: impl FnOnce(&mut proto::Volume)) {
-    let mut known = volume(state, name).expect("the volume").clone();
-    change(&mut known);
-    let Ok(_) = state.put::<Volumes>(known);
+    let Some(Ok(())) = state.update::<Volumes, _>(&String::from(name), change) else {
+        panic!("the volume {name}");
+    };
 }
 
 /// Every volume, in the order the state lists them, for the tests.
@@ -1264,12 +1253,9 @@ pub(crate) fn listed_layers(state: &State) -> Vec<&proto::StoredLayer> {
 fn volumes_of<'a, 'd>(
     state: &'a State,
     disks: impl IntoIterator<Item = &'d str>,
-) -> impl Iterator<Item = &'a proto::Volume> {
-    let disks: Vec<&str> = disks.into_iter().collect();
-    state
-        .table::<Volumes>()
-        .in_order()
-        .filter(move |volume| disks.contains(&volume.name.as_str()))
+) -> Vec<&'a proto::Volume> {
+    let disks: Vec<String> = disks.into_iter().map(String::from).collect();
+    state.table::<Volumes>().in_order_of(&disks).collect()
 }
 
 /// The volumes whose chain has the disk layer `layer`, by name: no order.
@@ -1653,9 +1639,11 @@ fn frozen_layers(state: &mut State, disk: &str, live: &str) -> Vec<proto::ChainL
             .last()
             .filter(|top| top.is() == Is::Live)
             .is_some_and(|top| !pool::has_segments(state, &disk_layer(&top.layer)));
-    change_volume(state, disk, |volume| match volume.chain.last_mut() {
-        Some(top) if empty => top.layer = String::from(live),
-        _ => freeze(volume, live),
+    state.update::<Volumes, _>(&String::from(disk), |volume| {
+        match volume.chain.last_mut() {
+            Some(top) if empty => top.layer = String::from(live),
+            _ => freeze(volume, live),
+        }
     });
     let chain: Vec<_> = volume(state, disk)
         .into_iter()
@@ -1802,7 +1790,7 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
         .collect();
     let mut live: HashSet<proto::StoredLayerName> = HashSet::new();
     for disk in &disks {
-        change_volume(state, disk, |volume| {
+        state.update::<Volumes, _>(&String::from(disk), |volume| {
             volume.open = Some(from.clone());
             volume.held = Some(from.clone());
             volume.left = None;
@@ -1991,7 +1979,9 @@ fn grow_disk(state: &mut State, change: proto::GrowDisk) -> Applied {
         return Err(model::DiskFrozen { disk: change.disk }.into());
     }
     state.disks[at].size = change.size;
-    change_volume(state, &change.disk, |volume| volume.size = change.size);
+    state.update::<Volumes, _>(&String::from(&change.disk), |volume| {
+        volume.size = change.size
+    });
     Ok(Answer::of(&state.disks[at]))
 }
 
@@ -2715,7 +2705,7 @@ fn remove_machine(state: &mut State, change: proto::RemoveMachine) -> Applied {
         .map(|block| block.disk.clone())
         .collect();
     for disk in &disks {
-        change_volume(state, disk, |volume| volume.open = None);
+        state.update::<Volumes, _>(&String::from(disk), |volume| volume.open = None);
     }
     state
         .regions
@@ -2885,7 +2875,7 @@ fn placed(machine: &mut proto::Placed, placing: place::Placing) {
 fn dropped(state: &mut State, report: &proto::reported::Dropped) -> Applied {
     given(&report.node, "the worker that let the volumes go")?;
     for name in &report.volumes {
-        change_volume(state, name, |volume| {
+        state.update::<Volumes, _>(&String::from(name), |volume| {
             if volume.held.as_deref() == Some(report.node.as_str()) {
                 volume.held = None;
             }
@@ -3015,7 +3005,7 @@ fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
     let answer = Answer::of(&*machine);
     let mut layers = HashSet::new();
     for disk in &disks {
-        change_volume(state, disk, |volume| {
+        state.update::<Volumes, _>(&String::from(disk), |volume| {
             volume.open = Some(moved.to.clone());
             volume.held = Some(moved.to.clone());
             layers.extend(volume.chain.iter().map(|layer| disk_layer(&layer.layer)));
@@ -3185,7 +3175,7 @@ fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
         .push(model::Device { kind: Some(kind) });
     let answer = Answer::of(machine);
     if let Some((disk, on)) = opened {
-        change_volume(state, &disk, |volume| {
+        state.update::<Volumes, _>(&String::from(&disk), |volume| {
             volume.open = Some(on.clone());
             volume.held = Some(on);
         });
@@ -3221,7 +3211,7 @@ fn unplug(state: &mut State, change: proto::UnplugDevice) -> Applied {
     let removed = shape.devices.remove(position);
     let answer = Answer::of(machine);
     if let Some(model::device::Kind::Block(block)) = removed.kind {
-        change_volume(state, &block.disk, |volume| volume.open = None);
+        state.update::<Volumes, _>(&String::from(&block.disk), |volume| volume.open = None);
     }
     Ok(answer)
 }
@@ -3786,7 +3776,9 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 );
                 return noted();
             }
-            change_volume(state, &frozen.frozen, |volume| freeze(volume, &frozen.live));
+            state.update::<Volumes, _>(&String::from(&frozen.frozen), |volume| {
+                freeze(volume, &frozen.live)
+            });
             stored(state, disk_layer(&frozen.live), |_| {});
             noted()
         }
@@ -3800,10 +3792,9 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         }
         Some(Reported::Gone(gone)) => {
             let layer = memory_layer(&gone.gone);
-            if let Some(mut known) = stored_layer(state, &layer).cloned() {
+            state.update::<Layers, _>(&LayerKey::named(&layer), |known| {
                 known.here.retain(|node| *node != gone.on);
-                let Ok(_) = state.put::<Layers>(known);
-            }
+            });
             noted()
         }
         Some(Reported::Kept(point)) => kept(state, point, &by, made_of.as_ref()),
@@ -4274,7 +4265,7 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
         .collect();
     let answer = Answer::of(&*machine);
     for disk in &disks {
-        change_volume(state, disk, |volume| {
+        state.update::<Volumes, _>(&String::from(disk), |volume| {
             volume.open.clone_from(&open);
             if open.is_some() {
                 volume.held.clone_from(&open);

@@ -102,7 +102,7 @@ fn collected_at_f18a98c6(state: &mut State) -> Vec<LayerWrite> {
             }
             match known.here.is_empty() {
                 true => Some(LayerWrite::Delete(LayerKey::named(layer))),
-                false => Some(LayerWrite::NotWhole(known.clone())),
+                false => Some(LayerWrite::NotWhole(LayerKey::named(layer))),
             }
         })
         .collect();
@@ -117,9 +117,8 @@ fn collect_at_f18a98c6(state: &mut State) {
             LayerWrite::Delete(key) => {
                 state.delete::<Layers>(&key);
             }
-            LayerWrite::NotWhole(mut known) => {
-                known.whole = false;
-                let Ok(_) = state.put::<Layers>(known);
+            LayerWrite::NotWhole(key) => {
+                state.update::<Layers, _>(&key, |known| known.whole = false);
             }
         }
     }

@@ -2,7 +2,7 @@ use super::{
     Answer, Applied, Refusal, chain_layer, disk_at, disk_layer, malformed, model, noted, proto,
     stored, volume, volumes_with,
 };
-use crate::state::State;
+use crate::state::{State, Volumes};
 use proto::chain_layer::Is;
 use std::collections::HashSet;
 
@@ -98,7 +98,7 @@ pub fn settle(state: &mut State) {
             .map(|volume| volume.name.clone())
             .collect();
         for name in named {
-            super::change_volume(state, &name, |volume| {
+            state.update::<Volumes, _>(&String::from(&name), |volume| {
                 for layer in &mut volume.chain {
                     if layer.layer == old {
                         layer.layer.clone_from(&fresh);
@@ -185,7 +185,7 @@ pub fn resolved(state: &mut State, resolved: proto::reported::Resolved) -> Appli
     };
     let layer = state.images[image].layer.clone();
     state.making[making].digest.clone_from(&resolved.digest);
-    super::change_volume(state, &resolved.disk, |volume| {
+    state.update::<Volumes, _>(&String::from(&resolved.disk), |volume| {
         volume.chain.insert(0, chain_layer(&layer, Is::Frozen));
     });
     stored(state, disk_layer(&layer), |_| {});
@@ -204,7 +204,7 @@ fn ready(state: &mut State, disk: &str, size: u64, says: Option<model::ImageSays
     let at = disk_at(state, disk)?;
     state.making.retain(|making| making.disk != disk);
     if size != 0 {
-        super::change_volume(state, disk, |volume| volume.size = size);
+        state.update::<Volumes, _>(&String::from(disk), |volume| volume.size = size);
     }
     let disk = &mut state.disks[at];
     disk.ready = true;

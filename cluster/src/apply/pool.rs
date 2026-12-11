@@ -64,13 +64,16 @@ pub fn release(state: &mut State, layers: &[proto::StoredLayerName], release: Re
         }
         free(state, layer, release);
         let key = LayerKey::named(layer);
-        match state.table::<Layers>().get(&key).cloned() {
-            Some(known) if known.here.is_empty() => {
+        match state
+            .table::<Layers>()
+            .get(&key)
+            .map(|known| known.here.is_empty())
+        {
+            Some(true) => {
                 state.delete::<Layers>(&key);
             }
-            Some(mut known) => {
-                known.whole = false;
-                let Ok(_) = state.put::<Layers>(known);
+            Some(false) => {
+                state.update::<Layers, _>(&key, |known| known.whole = false);
             }
             None => {}
         }
@@ -274,9 +277,8 @@ pub fn collect(state: &mut State) -> Collected {
             LayerWrite::Delete(key) => {
                 state.delete::<Layers>(&key);
             }
-            LayerWrite::NotWhole(mut known) => {
-                known.whole = false;
-                let Ok(_) = state.put::<Layers>(known);
+            LayerWrite::NotWhole(key) => {
+                state.update::<Layers, _>(&key, |known| known.whole = false);
             }
         }
     }
@@ -296,7 +298,7 @@ pub fn collect(state: &mut State) -> Collected {
 /// What the collection writes to a stored layer nothing keeps.
 enum LayerWrite {
     Delete(LayerKey),
-    NotWhole(proto::StoredLayer),
+    NotWhole(LayerKey),
 }
 
 /// The collection of what nothing keeps, once the points and images are
@@ -370,7 +372,7 @@ fn collect_agreed(
         changed |= known.whole;
         match (known.here.is_empty(), known.whole) {
             (true, _) => written.push(LayerWrite::Delete(LayerKey::of(known.layer.as_ref()))),
-            (false, true) => written.push(LayerWrite::NotWhole(known.clone())),
+            (false, true) => written.push(LayerWrite::NotWhole(LayerKey::of(known.layer.as_ref()))),
             (false, false) => {}
         }
     }
