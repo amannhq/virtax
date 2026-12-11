@@ -43,7 +43,7 @@ fn credential_mut(kept: &mut proto::KeptCredential) -> &mut model::RegistryCrede
     kept.credential.get_or_insert_with(Default::default)
 }
 
-pub fn create(state: &mut proto::State, change: proto::CreateCredential) -> Applied {
+pub fn create(state: &mut crate::state::State, change: proto::CreateCredential) -> Applied {
     let mut credential = change
         .credential
         .ok_or_else(|| malformed("the credential"))?;
