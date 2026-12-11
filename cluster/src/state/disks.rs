@@ -22,7 +22,35 @@ crate::index!(
     pub DiskWaiting on Disks: () = |disk: &model::Disk| (disk.ready && disk.waiting.is_some())
         .then_some(())
 );
-crate::indexes!(pub DiskIndexes for Disks { DiskSettling, DiskWaiting });
+/// Where a disk stands, as the disks gauge counts it: a failed disk is
+/// failed whatever else it is, then a frozen one frozen, then ready, and
+/// any other is being made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiskState {
+    Making,
+    Ready,
+    Failed,
+    Frozen,
+}
+
+impl DiskState {
+    pub fn of(disk: &model::Disk) -> Self {
+        match disk {
+            model::Disk {
+                failed: Some(_), ..
+            } => Self::Failed,
+            model::Disk { frozen: true, .. } => Self::Frozen,
+            model::Disk { ready: true, .. } => Self::Ready,
+            _ => Self::Making,
+        }
+    }
+}
+
+crate::index!(
+    /// Every disk by where it stands, for the gauge's counts.
+    pub DiskByState on Disks: DiskState = |disk: &model::Disk| Some(DiskState::of(disk))
+);
+crate::indexes!(pub DiskIndexes for Disks { DiskSettling, DiskWaiting, DiskByState });
 
 impl Field for Disks {
     const FIELD: &'static str = "disks";

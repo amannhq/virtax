@@ -33,3 +33,21 @@ fn the_disks_gauge_counts_the_table_s_disks_by_state() {
         [("making", 0), ("ready", 0), ("failed", 0), ("frozen", 0)]
     );
 }
+
+#[test]
+fn the_disks_gauge_reads_four_counts_and_walks_no_disk() {
+    let mut state = State::default();
+    for n in 0..1_000u32 {
+        let Ok(_) = state.put::<Disks>(Disk {
+            id: format!("dsk_{n:04}"),
+            ready: !n.is_multiple_of(3),
+            frozen: n.is_multiple_of(7),
+            failed: n.is_multiple_of(11).then(|| String::from("gone")),
+            ..Default::default()
+        });
+    }
+    let mut counts = [("", 0); 4];
+    let cost = crate::state::cost_of(|| counts = disks_by_state(&state));
+    assert!(cost.fits(4, 0), "{cost:?}");
+    assert_eq!(counts.iter().map(|(_, count)| count).sum::<u64>(), 1_000);
+}
