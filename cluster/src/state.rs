@@ -87,6 +87,7 @@ pub mod declare;
 pub mod kinds;
 pub mod table;
 pub mod touched;
+pub mod volumes;
 
 pub use kinds::{Accounts, Held, Tables, Unreadable};
 #[cfg(any(test, feature = "counted"))]
@@ -96,6 +97,7 @@ pub use table::{
     Untaken, Values,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
+pub use volumes::{LayerKey, Layers, VolumeByHolder, VolumeByLayer, Volumes};
 
 /// The agreed state with what is worked out from it beside it.
 ///

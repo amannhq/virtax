@@ -1,0 +1,75 @@
+//! The volumes and the stored layers: what the pool keeps of each disk and
+//! of each layer it holds places for.
+
+use super::table::{Kind, NoIndexes};
+use crate::proto;
+use proto::stored_layer_name::Name;
+
+/// The volumes, one per disk, by the disk's id: made only with their disk,
+/// and taken out only with it.
+pub struct Volumes;
+
+crate::index!(
+    /// The volumes whose chain has a layer: one entry for each layer of the
+    /// chain.
+    pub VolumeByLayer on Volumes: String = |volume| volume.chain.iter().map(|layer| layer.layer.clone())
+);
+crate::index!(
+    /// The volumes a worker still holds.
+    pub VolumeByHolder on Volumes: String = |volume| volume.held.clone()
+);
+crate::indexes!(pub VolumeIndexes for Volumes { VolumeByLayer, VolumeByHolder });
+
+impl Kind for Volumes {
+    const FIELD: &'static str = "volumes";
+    type Key = String;
+    type Row = proto::Volume;
+    type Indexes = VolumeIndexes;
+
+    fn key(row: &proto::Volume) -> String {
+        row.name.clone()
+    }
+}
+
+/// A stored layer's name as the layers table keys it: every name a row can
+/// hold, the absent one and the one that names no kind included, so that
+/// what a state holds today is taken in as it is.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LayerKey {
+    Absent,
+    Unnamed,
+    Disk(String),
+    Memory(String),
+    State(String),
+}
+
+impl LayerKey {
+    pub fn of(name: Option<&proto::StoredLayerName>) -> Self {
+        match name.map(|name| name.name.as_ref()) {
+            None => Self::Absent,
+            Some(None) => Self::Unnamed,
+            Some(Some(Name::Disk(name))) => Self::Disk(name.clone()),
+            Some(Some(Name::Memory(name))) => Self::Memory(name.clone()),
+            Some(Some(Name::State(point))) => Self::State(point.clone()),
+        }
+    }
+
+    pub fn named(name: &proto::StoredLayerName) -> Self {
+        Self::of(Some(name))
+    }
+}
+
+/// The stored layers: a disk's or a memory layer, found or made by name
+/// (`apply::stored`), and taken out by the pool's collection.
+pub struct Layers;
+
+impl Kind for Layers {
+    const FIELD: &'static str = "layers";
+    type Key = LayerKey;
+    type Row = proto::StoredLayer;
+    type Indexes = NoIndexes;
+
+    fn key(row: &proto::StoredLayer) -> LayerKey {
+        LayerKey::of(row.layer.as_ref())
+    }
+}
