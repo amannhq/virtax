@@ -5819,11 +5819,16 @@ async fn a_start_waiting_for_its_disk_holds_up_no_other_machine_and_what_is_want
     })
     .await
     .expect("m's start is left as soon as it is wanted stopped, and its disk is let go");
-    assert_eq!(
-        bench.local.state().machines[&MachineId::from("m")].on,
-        None,
-        "m is on no worker"
-    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.local.state().machines[&MachineId::from("m")]
+            .on
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("m is on no worker once its storage server says its disk is let go");
     bench.here.lock().unwrap().warming_slowly.clear();
     assert_eq!(bench.phase("n"), Phase::Running);
     bench.end().await;
