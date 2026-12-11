@@ -60,8 +60,8 @@ fn most_from_an_older_build(cpus: u32, memory: u64) -> model::MostGiven {
 }
 
 fn shaped_from(most: model::MostGiven) -> Option<model::Most> {
-    let mut state = proto::State::default();
-    let joined = apply(
+    let mut state = State::default();
+    let joined = apply_to(
         &mut state,
         proto::Change {
             change: Some(Change::Join(proto::JoinNode {
@@ -108,7 +108,7 @@ fn shaped_from(most: model::MostGiven) -> Option<model::Most> {
             on: String::from("w1"),
         }),
     ] {
-        let outcome = apply(
+        let outcome = apply_to(
             &mut state,
             proto::Change {
                 change: Some(change),
