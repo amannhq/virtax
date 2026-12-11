@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::proto::{Member, Membership, MoveMachine, Placed, change::Change, learner};
+use virtax_cluster::state::{MemberByMembership, Members, State};
 use virtax_machine::proto::Phase;
 
 use crate::api::Api;
@@ -37,10 +38,11 @@ struct Draining<'a> {
     movable: Vec<&'a str>,
 }
 
-fn draining(state: &virtax_cluster::state::State) -> Vec<Draining<'_>> {
+fn draining(state: &State) -> Vec<Draining<'_>> {
+    let draining = Membership::Draining;
     state
-        .members
-        .iter()
+        .table::<Members>()
+        .by_in_order::<MemberByMembership>(draining..=draining)
         .filter_map(draining_worker)
         .map(|worker| {
             let on = || {

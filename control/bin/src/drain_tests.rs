@@ -2,6 +2,17 @@ use super::*;
 use virtax_cluster::proto::Worker;
 use virtax_cluster::state::State;
 
+/// A state of `rest` with `members` put in their order.
+fn with_members(
+    mut state: virtax_cluster::state::State,
+    members: impl IntoIterator<Item = virtax_cluster::proto::Member>,
+) -> virtax_cluster::state::State {
+    for member in members {
+        let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
+    }
+    state
+}
+
 fn worker(name: &str, membership: Membership) -> Member {
     let mut member = Member {
         node: Some(virtax_cluster::proto::Learner {
@@ -37,15 +48,12 @@ fn stuck(id: &str) -> Placed {
 }
 
 fn cluster(machines: Vec<Placed>) -> State {
-    crate::machines_held::with(
-        virtax_cluster::proto::State {
-            members: vec![
-                worker("w1", Membership::Draining),
-                worker("w2", Membership::Serving),
-            ],
-            ..Default::default()
-        },
-        machines,
+    with_members(
+        crate::machines_held::with(virtax_cluster::proto::State::default(), machines),
+        vec![
+            worker("w1", Membership::Draining),
+            worker("w2", Membership::Serving),
+        ],
     )
 }
 
@@ -135,5 +143,28 @@ async fn a_draining_worker_s_machines_are_moved_in_the_order_they_were_made_not_
         moving(&mut state, &[]).await,
         ["mch_z", "mch_m"],
         "the first two made, two at a time"
+    );
+}
+
+#[tokio::test]
+async fn draining_workers_have_their_machines_moved_in_the_order_they_joined_not_by_name() {
+    let mut state = with_members(
+        crate::machines_held::with(
+            virtax_cluster::proto::State::default(),
+            vec![
+                settled("a1", "w1", Phase::Running),
+                settled("b1", "w0", Phase::Running),
+            ],
+        ),
+        vec![
+            worker("w1", Membership::Draining),
+            worker("w2", Membership::Serving),
+            worker("w0", Membership::Draining),
+        ],
+    );
+    assert_eq!(
+        moving(&mut state, &[]).await,
+        ["a1", "b1"],
+        "w1 joined before w0"
     );
 }

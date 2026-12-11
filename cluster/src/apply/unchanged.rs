@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
 use super::{
-    Answer, Outcome, Phase, blocks, machine_of, machines, member_name, memory_layer, proto,
+    Answer, Outcome, Phase, State, blocks, machine_of, machines, member_name, memory_layer, proto,
 };
-use crate::state::State;
+use crate::state::{MemberByMembership, Members};
 use proto::reported::Reported;
 
 /// What applying a report answers, when it is certain that applying it
@@ -69,9 +69,8 @@ fn transition(state: &State, transition: &proto::Transition) -> Option<Answer> {
 
 fn drains_settle(state: &State) -> bool {
     let draining: Vec<&str> = state
-        .members
-        .iter()
-        .filter(|member| member.membership() == proto::Membership::Draining)
+        .table::<Members>()
+        .on::<MemberByMembership>(&proto::Membership::Draining)
         .filter_map(member_name)
         .collect();
     if draining.is_empty() {

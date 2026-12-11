@@ -14,6 +14,13 @@ fn each<T: prost::Message>(items: &[T]) -> (usize, usize) {
     (items.len(), items.iter().map(prost::Message::encoded_len).sum())
 }
 
+fn table<K: virtax_cluster::state::Kind>(rows: &virtax_cluster::state::Table<K>) -> (usize, usize) {
+    (
+        rows.len(),
+        rows.in_order().map(prost::Message::encoded_len).sum(),
+    )
+}
+
 fn timed<T>(times: u32, mut work: impl FnMut() -> T) -> Duration {
     let started = Instant::now();
     for _ in 0..times {
@@ -34,8 +41,14 @@ fn a_kept_state_what_it_holds_and_what_its_view_costs() {
     let state = virtax_cluster::state::State::decode(&bytes).expect("a state");
     println!("virtax-try: state {} bytes encoded", bytes.len());
     for (what, (count, size)) in [
-        ("members", each(&state.members)),
-        ("machines", each(&state.table::<virtax_cluster::state::Machines>().in_order().cloned().collect::<Vec<_>>())),
+        (
+            "members",
+            table(state.table::<virtax_cluster::state::Members>()),
+        ),
+        (
+            "machines",
+            table(state.table::<virtax_cluster::state::Machines>()),
+        ),
         ("disks", each(&state.disks)),
         ("points", each(&state.points)),
         ("volumes", each(&state.volumes)),

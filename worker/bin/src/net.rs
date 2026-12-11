@@ -118,10 +118,12 @@ fn egress(egress: Option<&model::Egress>) -> Egress {
     }
 }
 
-fn members(state: &cluster::State) -> impl Iterator<Item = (&str, Ipv4Addr, HostKind)> {
+fn members(
+    state: &virtax_cluster::state::State,
+) -> impl Iterator<Item = (&str, Ipv4Addr, HostKind)> {
     state
-        .members
-        .iter()
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
         .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
             cluster::learner::Kind::Worker(worker) => {
                 Some((worker.name.as_str(), address(&worker.at)?, HostKind::Worker))
@@ -248,6 +250,17 @@ fn replies(
 mod tests {
     use super::*;
 
+    /// A state of `rest` with `members` put in their order.
+    fn with_members(
+        mut state: virtax_cluster::state::State,
+        members: impl IntoIterator<Item = cluster::Member>,
+    ) -> virtax_cluster::state::State {
+        for member in members {
+            let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
+        }
+        state
+    }
+
     fn worker(name: &str, at: &str) -> cluster::Member {
         cluster::Member {
             node: Some(cluster::Learner {
@@ -316,18 +329,18 @@ mod tests {
 
     #[test]
     fn the_nets_are_routed_in_the_order_their_machines_were_made_not_by_id() {
-        let state = crate::machines_held::with(
-            cluster::State {
-                members: vec![
-                    worker("worker-0", "10.1.0.1"),
-                    worker("worker-1", "10.1.0.2"),
+        let state = with_members(
+            crate::machines_held::with(
+                cluster::State::default(),
+                vec![
+                    machine("mch_z", "worker-1", "10.64.0.9"),
+                    machine("mch_m", "worker-0", "10.64.0.7"),
+                    machine("mch_a", "worker-1", "10.64.0.5"),
                 ],
-                ..Default::default()
-            },
+            ),
             vec![
-                machine("mch_z", "worker-1", "10.64.0.9"),
-                machine("mch_m", "worker-0", "10.64.0.7"),
-                machine("mch_a", "worker-1", "10.64.0.5"),
+                worker("worker-0", "10.1.0.1"),
+                worker("worker-1", "10.1.0.2"),
             ],
         );
         let routes = routes(&state, 7, &"worker-0".into(), &|machine, net| {
@@ -392,23 +405,23 @@ mod tests {
             ),
         ];
         for (rules, at) in unread {
-            let state = crate::machines_held::with(
-                cluster::State {
-                    members: vec![worker("worker-0", "10.1.0.1")],
-                    ..Default::default()
-                },
-                vec![
-                    with_rules(machine("mch_a", "worker-0", "10.64.0.2"), rules.clone()),
-                    with_rules(
-                        machine("mch_b", "worker-0", "10.64.0.3"),
-                        vec![written(
-                            Allow,
-                            "10.9.0.0/16",
-                            vec![Port(443), span(8000, 8099)],
-                        )],
-                    ),
-                    machine("mch_c", "worker-0", "10.64.0.4"),
-                ],
+            let state = with_members(
+                crate::machines_held::with(
+                    cluster::State::default(),
+                    vec![
+                        with_rules(machine("mch_a", "worker-0", "10.64.0.2"), rules.clone()),
+                        with_rules(
+                            machine("mch_b", "worker-0", "10.64.0.3"),
+                            vec![written(
+                                Allow,
+                                "10.9.0.0/16",
+                                vec![Port(443), span(8000, 8099)],
+                            )],
+                        ),
+                        machine("mch_c", "worker-0", "10.64.0.4"),
+                    ],
+                ),
+                vec![worker("worker-0", "10.1.0.1")],
             );
             let routes = routes(&state, 7, &"worker-0".into(), &|machine, net| {
                 format!("t-{machine}-{net}")
@@ -497,12 +510,9 @@ mod tests {
             {
                 net.egress = egress;
             }
-            let state = crate::machines_held::with(
-                cluster::State {
-                    members: vec![worker("worker-0", "10.1.0.1")],
-                    ..Default::default()
-                },
-                vec![placed],
+            let state = with_members(
+                crate::machines_held::with(cluster::State::default(), vec![placed]),
+                vec![worker("worker-0", "10.1.0.1")],
             );
             routes(&state, 7, &"worker-0".into(), &|machine, net| {
                 format!("t-{machine}-{net}")
@@ -523,18 +533,18 @@ mod tests {
 
     #[test]
     fn a_rule_about_ipv6_addresses_is_read_as_matching_nothing_a_machine_sends() {
-        let state = crate::machines_held::with(
-            cluster::State {
-                members: vec![worker("worker-0", "10.1.0.1")],
-                ..Default::default()
-            },
-            vec![with_rules(
-                machine("mch_a", "worker-0", "10.64.0.2"),
-                vec![
-                    written(model::rule::Action::Deny, "::/0", Vec::new()),
-                    written(model::rule::Action::Deny, "10.9.0.0/16", Vec::new()),
-                ],
-            )],
+        let state = with_members(
+            crate::machines_held::with(
+                cluster::State::default(),
+                vec![with_rules(
+                    machine("mch_a", "worker-0", "10.64.0.2"),
+                    vec![
+                        written(model::rule::Action::Deny, "::/0", Vec::new()),
+                        written(model::rule::Action::Deny, "10.9.0.0/16", Vec::new()),
+                    ],
+                )],
+            ),
+            vec![worker("worker-0", "10.1.0.1")],
         );
         let routes = routes(&state, 7, &"worker-0".into(), &|machine, net| {
             format!("t-{machine}-{net}")
@@ -550,17 +560,17 @@ mod tests {
 
     #[test]
     fn a_net_here_goes_to_its_tap_and_one_elsewhere_to_its_worker() {
-        let state = crate::machines_held::with(
-            cluster::State {
-                members: vec![
-                    worker("worker-0", "10.1.0.1"),
-                    worker("worker-1", "10.1.0.2"),
+        let state = with_members(
+            crate::machines_held::with(
+                cluster::State::default(),
+                vec![
+                    machine("mch_a", "worker-0", "10.64.0.2"),
+                    machine("mch_b", "worker-1", "10.64.0.3"),
                 ],
-                ..Default::default()
-            },
+            ),
             vec![
-                machine("mch_a", "worker-0", "10.64.0.2"),
-                machine("mch_b", "worker-1", "10.64.0.3"),
+                worker("worker-0", "10.1.0.1"),
+                worker("worker-1", "10.1.0.2"),
             ],
         );
         let routes = routes(&state, 7, &"worker-0".into(), &|machine, net| {
@@ -591,41 +601,43 @@ mod tests {
 
     #[test]
     fn what_a_public_port_points_at_answers_back_through_its_ingress_node() {
-        let state = crate::machines_held::with(
-            cluster::State {
-                members: vec![
-                    worker("worker-0", "10.1.0.1"),
-                    cluster::Member {
-                        node: Some(cluster::Learner {
-                            kind: Some(cluster::learner::Kind::Ingress(cluster::Ingress {
-                                name: "ingress-0".into(),
-                                at: "10.1.0.9".into(),
-                            })),
+        let state = with_members(
+            crate::machines_held::with(
+                cluster::State {
+                    ranges: vec![cluster::Range {
+                        held: vec![cluster::range::Held {
+                            address: "203.0.113.7".into(),
+                            by: "ingress-0".into(),
+                        }],
+                        ..Default::default()
+                    }],
+                    ports: vec![cluster::PublicPort {
+                        address: "203.0.113.7".into(),
+                        port: 443,
+                        protocol: cluster::Protocol::Tcp.into(),
+                        to: Some(cluster::Target {
+                            machine: "mch_a".into(),
+                            net: "eth0".into(),
+                            port: 8443,
                         }),
                         ..Default::default()
-                    },
-                ],
-                ranges: vec![cluster::Range {
-                    held: vec![cluster::range::Held {
-                        address: "203.0.113.7".into(),
-                        by: "ingress-0".into(),
                     }],
                     ..Default::default()
-                }],
-                ports: vec![cluster::PublicPort {
-                    address: "203.0.113.7".into(),
-                    port: 443,
-                    protocol: cluster::Protocol::Tcp.into(),
-                    to: Some(cluster::Target {
-                        machine: "mch_a".into(),
-                        net: "eth0".into(),
-                        port: 8443,
+                },
+                vec![machine("mch_a", "worker-0", "10.64.0.2")],
+            ),
+            vec![
+                worker("worker-0", "10.1.0.1"),
+                cluster::Member {
+                    node: Some(cluster::Learner {
+                        kind: Some(cluster::learner::Kind::Ingress(cluster::Ingress {
+                            name: "ingress-0".into(),
+                            at: "10.1.0.9".into(),
+                        })),
                     }),
                     ..Default::default()
-                }],
-                ..Default::default()
-            },
-            vec![machine("mch_a", "worker-0", "10.64.0.2")],
+                },
+            ],
         );
         let routes = routes(&state, 1, &"worker-0".into(), &|_, _| "tap".into());
         assert_eq!(

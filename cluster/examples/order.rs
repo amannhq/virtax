@@ -106,7 +106,6 @@ fn lists() -> Vec<&'static str> {
 
 lists!(
     rest:
-    members,
     networks,
     disks,
     points,

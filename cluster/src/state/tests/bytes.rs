@@ -97,7 +97,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         vec![T::default()]
     }
     let mut rest = proto::State {
-        members: one(),
         networks: one(),
         disks: one(),
         points: one(),
@@ -153,8 +152,14 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         account("a", "x", 2),
         account("c", "x", 3),
     ];
-    let machines = vec![proto::Placed::default().encode_to_vec()];
-    let reference = prost_whole_with(&rest, &accounts, &[("machines", machines)]);
+    let others = [
+        (
+            "members",
+            vec![super::members::worker("w1").encode_to_vec()],
+        ),
+        ("machines", vec![proto::Placed::default().encode_to_vec()]),
+    ];
+    let reference = prost_whole_with(&rest, &accounts, &others);
     let state = State::decode(&reference).expect("read");
     let bytes = state.encode();
     assert_eq!(bytes, reference, "exactly prost's bytes");

@@ -437,7 +437,8 @@ fn around() -> proto::State {
         rules: 4,
         ..Default::default()
     };
-    rest.members.push(proto::Member::default());
+    rest.networks
+        .push(virtax_machine::proto::Network::default());
     rest.challenges.push(proto::Http01::default());
     rest.volumes.push(proto::Volume::default());
     rest.own_names.push(proto::OwnName::default());
@@ -449,7 +450,8 @@ fn around() -> proto::State {
 /// Fields below the accounts' number alone: nothing follows them.
 fn below() -> proto::State {
     let mut rest = proto::State::default();
-    rest.members.push(proto::Member::default());
+    rest.networks
+        .push(virtax_machine::proto::Network::default());
     rest.challenges.push(proto::Http01::default());
     rest
 }
@@ -1636,6 +1638,7 @@ mod bytes;
 mod derived;
 pub(in crate::state) mod holdings;
 mod indexes;
+mod members;
 mod paired;
 mod walk;
 mod writes;

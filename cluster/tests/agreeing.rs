@@ -333,6 +333,23 @@ async fn a_learner_hears_each_change_with_the_trace_it_was_proposed_with() {
     .expect("the test finishes within two minutes");
 }
 
+/// A node of `name` joins: a worker, or an ingress node for a name that
+/// starts with "ingress".
+fn joined(name: &str) -> Change {
+    let kind = match name.starts_with("ingress") {
+        true => virtax_cluster::proto::NodeKind::Ingress,
+        false => virtax_cluster::proto::NodeKind::Worker,
+    };
+    Change {
+        change: Some(change::Change::Join(virtax_cluster::proto::JoinNode {
+            name: name.to_owned(),
+            at: String::from("10.0.0.9"),
+            kind: kind as i32,
+            applies: None,
+        })),
+    }
+}
+
 fn account(issuer: &str, credential: u8) -> Change {
     Change {
         change: Some(change::Change::AcmeAccount(
@@ -345,18 +362,12 @@ fn account(issuer: &str, credential: u8) -> Change {
     }
 }
 
-/// The changes that give the machines a row: a worker to place it on, a
-/// disk, ready, and a machine made from it.
+/// The changes that give the machines a row: a disk, ready, and a machine
+/// made from it.
 fn a_machine() -> Vec<Change> {
     use virtax_cluster::proto as p;
     use virtax_machine::proto as model;
     [
-        change::Change::Join(p::JoinNode {
-            name: "worker-made".to_owned(),
-            at: "10.9.9.9".to_owned(),
-            kind: p::NodeKind::Worker as i32,
-            applies: Some(virtax_cluster::APPLIES),
-        }),
         change::Change::CreateDisk(p::CreateDisk {
             id: "dsk_1".to_owned(),
             size: 1 << 30,
@@ -405,6 +416,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let worker = learner(&common, at, keep.path()).await;
         propose(&control.cluster, account("le", 1)).await;
         propose(&control.cluster, account("zs", 2)).await;
+        for name in ["worker-9", "ingress-9"] {
+            propose(&control.cluster, joined(name)).await;
+        }
         for made in a_machine() {
             propose(&control.cluster, made).await;
         }
@@ -461,6 +475,19 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             issuers(&learned),
             issuers(&leader),
             "the snapshot carried every account"
+        );
+        let members = |state: &virtax_cluster::state::State| -> Vec<virtax_cluster::proto::Member> {
+            state
+                .table::<virtax_cluster::state::Members>()
+                .in_order()
+                .cloned()
+                .collect()
+        };
+        assert_eq!(members(&leader).len(), 2);
+        assert_eq!(
+            members(&learned),
+            members(&leader),
+            "the snapshot carried every member, in join order"
         );
         assert!(
             *learned == *leader,
