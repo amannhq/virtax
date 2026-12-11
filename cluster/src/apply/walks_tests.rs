@@ -10,20 +10,22 @@ fn apply(state: &mut State, change: proto::Change) -> Outcome {
 
 /// Settles drains as the build before did.
 fn settle_drains_before(state: &mut State) {
-    let busy: HashSet<String> = state
-        .machines
-        .iter()
+    let busy: HashSet<String> = machines(state)
         .filter_map(|machine| machine.on.clone())
         .collect();
-    let mut members: Vec<proto::Member> = state.table::<Members>().in_order().cloned().collect();
-    for member in &mut members {
-        if member.membership() == proto::Membership::Draining
-            && member_name(member).is_some_and(|name| !busy.contains(name))
-        {
+    let drained: Vec<String> = state
+        .table::<Members>()
+        .in_order()
+        .filter(|member| member.membership() == proto::Membership::Draining)
+        .filter_map(member_name)
+        .filter(|name| !busy.contains(*name))
+        .map(String::from)
+        .collect();
+    for name in drained {
+        let _ = state.update::<Members, ()>(&name, |member| {
             member.set_membership(proto::Membership::Drained);
-        }
+        });
     }
-    *state = crate::state::members::with_members(state.rest(), members);
 }
 
 /// Picks a free address of a network's range as the build before did.
@@ -35,9 +37,7 @@ fn free_in_range_before(
 ) -> Result<String, Refusal> {
     let (first, size) =
         block_of(range).ok_or_else(|| malformed("an IPv4 block for the network's range"))?;
-    let taken: HashSet<&str> = state
-        .machines
-        .iter()
+    let taken: HashSet<&str> = machines(state)
         .flat_map(|machine| nets(machine.shape.as_ref()))
         .filter_map(|net| net.address.as_deref())
         .collect();
@@ -72,9 +72,7 @@ fn free_address_before(
     }
     let size = 1u32 << (32 - prefix);
     let first = (u32::from(address) & !(size - 1)) + 2;
-    let taken: HashSet<&str> = state
-        .machines
-        .iter()
+    let taken: HashSet<&str> = machines(state)
         .flat_map(|machine| nets(machine.shape.as_ref()))
         .filter_map(|net| net.address.as_deref())
         .collect();
@@ -161,7 +159,7 @@ fn state(dice: &mut Dice) -> State {
         .enumerate()
     {
         if dice.roll(3) != 0 {
-            state.networks.push(model::Network {
+            let Ok(_) = state.put::<Networks>(model::Network {
                 id: format!("n{n}"),
                 range: Some(String::from(*range)),
                 ..Default::default()
@@ -169,15 +167,18 @@ fn state(dice: &mut Dice) -> State {
         }
     }
     for n in 0..dice.roll(30) {
-        state.machines.push(proto::Placed {
-            id: format!("m{n}"),
-            on: (dice.roll(4) != 0).then(|| format!("w{}", dice.roll(5))),
-            shape: Some(model::Shape {
-                devices: (0..dice.roll(3)).map(|_| net(address(dice))).collect(),
+        held::put(
+            &mut state,
+            proto::Placed {
+                id: format!("m{n}"),
+                on: (dice.roll(4) != 0).then(|| format!("w{}", dice.roll(5))),
+                shape: Some(model::Shape {
+                    devices: (0..dice.roll(3)).map(|_| net(address(dice))).collect(),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            },
+        );
     }
     for n in 0..dice.roll(6) {
         let membership = match dice.roll(3) {
@@ -187,7 +188,11 @@ fn state(dice: &mut Dice) -> State {
         };
         members.push(member(&format!("w{n}"), membership));
     }
-    crate::state::members::with_members(state.into_rest(), members)
+    for member in members {
+        let Ok(_) = state.put::<Members>(member);
+    }
+    let _ = state.take_touched();
+    state
 }
 
 #[test]
@@ -401,11 +406,12 @@ fn over_a_random_run_of_changes_drains_and_free_addresses_are_as_before_after_ev
                     }
                 }
                 5..=7 => {
-                    let Some(machine) = state
-                        .machines
-                        .get(
-                            usize::try_from(dice.roll(state.machines.len().max(1) as u64))
-                                .expect("small"),
+                    let Some(machine) = machines(&state)
+                        .nth(
+                            usize::try_from(
+                                dice.roll(state.table::<Machines>().len().max(1) as u64),
+                            )
+                            .expect("small"),
                         )
                         .map(|machine| machine.id.clone())
                     else {

@@ -3,7 +3,7 @@ use prost::Message;
 use super::{Firsts, GRID, Places};
 use crate::proto;
 use crate::proto::segment::Use;
-use crate::state::{Placed, PoolPlaces, Rows, State, Wrote};
+use crate::state::{Layers, Placed, PoolPlaces, PoolSize, PoolSizes, Rows, State, Wrote};
 
 fn held(by: &str, layer: &str) -> Option<Use> {
     Some(Use::Held(proto::segment::Held {
@@ -159,8 +159,15 @@ fn a_position_no_slot_holds_is_kept_beside_the_grid() {
 }
 
 /// What prost writes for the agreed state with every field: written through
-/// the protocol's own descriptors, the places set as its segments.
-fn prost_whole(rest: &proto::State, places: &[proto::Segment]) -> Vec<u8> {
+/// the protocol's own descriptors, the places set as its segments and
+/// `size` as the one entry of its pool sizes and `layer` as its one stored
+/// layer.
+fn prost_whole(
+    rest: &proto::State,
+    places: &[proto::Segment],
+    size: &PoolSize,
+    layer: &proto::StoredLayer,
+) -> Vec<u8> {
     use prost_reflect::{DescriptorPool, DynamicMessage, Value};
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let files = protox::compile(
@@ -175,8 +182,14 @@ fn prost_whole(rest: &proto::State, places: &[proto::Segment]) -> Vec<u8> {
     let segment = pool
         .get_message_by_name("virtax.cluster.Segment")
         .expect("a place");
-    let mut whole =
-        DynamicMessage::decode(state.clone(), rest.encode_to_vec().as_slice()).expect("read");
+    let mut bytes = rest.encode_to_vec();
+    let sizes = state
+        .get_field_by_name("pool_sizes")
+        .expect("the pool sizes field");
+    prost::encoding::message::encode(sizes.number(), size, &mut bytes);
+    let layers = state.get_field_by_name("layers").expect("the layers field");
+    prost::encoding::message::encode(layers.number(), layer, &mut bytes);
+    let mut whole = DynamicMessage::decode(state.clone(), bytes.as_slice()).expect("read");
     let field = state
         .get_field_by_name("segments")
         .expect("the segments field");
@@ -201,17 +214,20 @@ fn around() -> proto::State {
     proto::State {
         rules: 4,
         image_names: 3,
-        layers: vec![proto::StoredLayer {
-            layer: Some(proto::StoredLayerName {
-                name: Some(proto::stored_layer_name::Name::Disk(String::from(
-                    "d0-live",
-                ))),
-            }),
-            whole: true,
-            here: vec![String::from("w1")],
-        }],
-        pool_sizes: [(String::from("storage-1"), 1 << 40)].into_iter().collect(),
         ..Default::default()
+    }
+}
+
+/// The stored layer the places' bytes test holds beside them.
+fn stored() -> proto::StoredLayer {
+    proto::StoredLayer {
+        layer: Some(proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::Disk(String::from(
+                "d0-live",
+            ))),
+        }),
+        whole: true,
+        here: vec![String::from("w1")],
     }
 }
 
@@ -242,9 +258,16 @@ fn a_state_with_places_is_written_byte_for_byte_as_prost_writes_it_and_reads_bac
         if count > 3 {
             rows.push(rows[1].clone());
         }
-        let state = State::from_ordered(around(), rows.clone());
+        let size = PoolSize::new(String::from("storage-1"), 1 << 40);
+        let mut state = State::from_ordered(around(), rows.clone());
+        let Ok(_) = state.put::<PoolSizes>(size.clone());
+        let Ok(_) = state.put::<Layers>(stored());
         let kept = state.encode();
-        assert_eq!(kept, prost_whole(&around(), &rows), "{count} places");
+        assert_eq!(
+            kept,
+            prost_whole(&around(), &rows, &size, &stored()),
+            "{count} places"
+        );
         assert_eq!(kept.len(), state.encoded_len());
         let again = State::decode(&kept).expect("read");
         assert!(again == state, "{count} places read back");
@@ -832,7 +855,7 @@ fn the_places_indexes_agree_with_a_scan_after_every_write_and_in_every_copy() {
 
 #[test]
 fn what_the_places_feed_is_what_their_rows_make_after_every_write() {
-    use crate::state::derived::Taken;
+    use crate::state::derived::PlaceTaken;
     use crate::state::tests::derived::fed_by_writes_is_built_again;
     let layer = |n: u64| proto::StoredLayerName {
         name: Some(proto::stored_layer_name::Name::Disk(format!("d{n}"))),
@@ -860,8 +883,8 @@ fn what_the_places_feed_is_what_their_rows_make_after_every_write() {
             for place in state.segments().iter() {
                 wanted.pool_volumes.add(place.on.clone());
                 let taken = match place.r#use {
-                    Some(Use::Held(_)) => Some(Taken::Held),
-                    Some(Use::Sealed(_)) => Some(Taken::Sealed),
+                    Some(Use::Held(_)) => Some(PlaceTaken::Held),
+                    Some(Use::Sealed(_)) => Some(PlaceTaken::Sealed),
                     Some(Use::Free(_)) | None => None,
                 };
                 if let Some(taken) = taken {

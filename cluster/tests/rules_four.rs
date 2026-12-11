@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use prost::Message;
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
+use virtax_cluster::state::Points;
 use virtax_machine::proto as model;
 
 struct Dice(u64);
@@ -453,15 +454,15 @@ fn under_the_fourth_rules_the_same_log_marks_no_disk_not_let_go_or_whole_readies
     assert_eq!(fourth_marked, 0);
     assert!(
         third
-            .points
-            .iter()
+            .table::<Points>()
+            .in_order()
             .any(|point| point.failed.is_some() && point.ready),
         "the log exercises a failed point marked ready under the third rules"
     );
     assert!(
         fourth
-            .points
-            .iter()
+            .table::<Points>()
+            .in_order()
             .all(|point| point.failed.is_none() || !point.ready)
     );
     let free = |state: &virtax_cluster::state::State| {

@@ -21,6 +21,15 @@ use virtax_storage::engine::{
 
 use super::*;
 use crate::real::{Fitted, Real};
+use virtax_cluster::state::{PoolSizes, Pools};
+
+/// The size the agreed state says the pool volume `volume` has.
+fn size_of(agreed: &virtax_cluster::state::State, volume: &str) -> Option<u64> {
+    agreed
+        .table::<PoolSizes>()
+        .get(&String::from(volume))
+        .map(|row| row.size)
+}
 use crate::state::{AnyLayer, PIECE, Stretch};
 
 mod answered;
@@ -258,9 +267,12 @@ impl Pool {
             "the cluster records worker-0's stretch and the pool's sizes before worker-1 comes",
             |pool| {
                 let agreed = pool.agreed();
-                agreed.pools.contains_key("worker-0")
-                    && agreed.pool_sizes.get("p0") == Some(&P0)
-                    && agreed.pool_sizes.get("p1") == Some(&P1)
+                agreed
+                    .table::<Pools>()
+                    .get(&String::from("worker-0"))
+                    .is_some()
+                    && size_of(&agreed, "p0") == Some(P0)
+                    && size_of(&agreed, "p1") == Some(P1)
             },
         )
         .await;
@@ -401,9 +413,14 @@ impl Pool {
     fn pieces(&self) -> BTreeMap<String, Vec<cluster::PoolStretch>> {
         let agreed = self.agreed();
         let held: Vec<(&String, &cluster::PoolStretch)> = agreed
-            .pools
-            .iter()
-            .flat_map(|(node, pool)| pool.stretches.iter().map(move |stretch| (node, stretch)))
+            .table::<Pools>()
+            .in_order()
+            .flat_map(|row| {
+                row.pool()
+                    .stretches
+                    .iter()
+                    .map(move |stretch| (&row.node, stretch))
+            })
             .collect();
         for (index, (node, one)) in held.iter().enumerate() {
             for (other_node, other) in &held[index + 1..] {
@@ -414,10 +431,9 @@ impl Pool {
             }
         }
         agreed
-            .into_rest()
-            .pools
-            .into_iter()
-            .map(|(node, pool)| (node, pool.stretches))
+            .table::<Pools>()
+            .in_order()
+            .map(|row| (row.node.clone(), row.pool().stretches.clone()))
             .collect()
     }
 
@@ -468,8 +484,8 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
         "control learns the pool's sizes and worker-0's whole volume",
         |pool| {
             let agreed = pool.agreed();
-            agreed.pool_sizes.get("p0") == Some(&P0)
-                && agreed.pool_sizes.get("p1") == Some(&P1)
+            size_of(&agreed, "p0") == Some(P0)
+                && size_of(&agreed, "p1") == Some(P1)
                 && pool.held("worker-0") > 0
         },
     )
@@ -499,7 +515,10 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
                 .table::<virtax_cluster::state::Makings>()
                 .get(&String::from("dsk-a"))
                 .is_none()
-                && agreed.volumes.iter().any(|volume| volume.name == "dsk-a")
+                && agreed
+                    .table::<virtax_cluster::state::Volumes>()
+                    .get(&String::from("dsk-a"))
+                    .is_some()
         },
     )
     .await;
@@ -544,7 +563,10 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
             .table::<virtax_cluster::state::Makings>()
             .get(&String::from("dsk-b"))
             .is_none()
-            && agreed.volumes.iter().any(|volume| volume.name == "dsk-b")
+            && agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from("dsk-b"))
+                .is_some()
     })
     .await;
     let writer = Arc::clone(&pool.workers[1]);
@@ -702,7 +724,10 @@ async fn a_worker_whose_segments_come_and_go_grants_again_where_they_were_given_
             .table::<virtax_cluster::state::Makings>()
             .get(&String::from("dsk-c"))
             .is_none()
-            && agreed.volumes.iter().any(|volume| volume.name == "dsk-c")
+            && agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from("dsk-c"))
+                .is_some()
     })
     .await;
     let writer = Arc::clone(&pool.workers[1]);

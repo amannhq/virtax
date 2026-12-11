@@ -1,4 +1,4 @@
-use super::{Answer, Applied, Refusal, proto};
+use super::{Answer, Applied, Refusal, machine_of, machines, proto};
 use crate::state::{ReportedUpTo, State};
 use proto::reported::Reported;
 
@@ -27,22 +27,18 @@ pub fn reported(state: &mut State, reported: proto::Reported) -> Applied {
 /// A freeze is taken only from the worker that has the volume: the one that
 /// holds it, or opens it, or the one its machine is moving to. A volume no
 /// worker has takes a freeze from any.
-fn its_volume(state: &proto::State, reported: &proto::Reported) -> Result<(), Refusal> {
+fn its_volume(state: &State, reported: &proto::Reported) -> Result<(), Refusal> {
     let Some(Reported::Frozen(frozen)) = &reported.reported else {
         return Ok(());
     };
-    let Some(volume) = state
-        .volumes
-        .iter()
-        .find(|volume| volume.name == frozen.frozen)
-    else {
+    let Some(volume) = super::volume(state, &frozen.frozen) else {
         return Ok(());
     };
     let Some(holder) = volume.held.as_deref().or(volume.open.as_deref()) else {
         return Ok(());
     };
     let by = reported.by.as_str();
-    let moving_here = state.machines.iter().any(|machine| {
+    let moving_here = machines(state).any(|machine| {
         machine.moving.as_deref() == Some(by)
             && super::blocks(machine.shape.as_ref()).any(|block| block.disk == volume.name)
     });
@@ -63,7 +59,7 @@ fn its_volume(state: &proto::State, reported: &proto::Reported) -> Result<(), Re
     .into())
 }
 
-pub(super) fn its_worker(state: &proto::State, reported: &proto::Reported) -> Result<(), Refusal> {
+pub(super) fn its_worker(state: &State, reported: &proto::Reported) -> Result<(), Refusal> {
     let machine = match &reported.reported {
         Some(Reported::Transition(transition)) => &transition.machine,
         Some(Reported::Regions(regions)) => &regions.machine,
@@ -73,7 +69,7 @@ pub(super) fn its_worker(state: &proto::State, reported: &proto::Reported) -> Re
         Some(Reported::Waiting(waiting)) => &waiting.machine,
         _ => return Ok(()),
     };
-    let Some(placed) = state.machines.iter().find(|placed| placed.id == *machine) else {
+    let Some(placed) = machine_of(state, machine) else {
         return Ok(());
     };
     let by = Some(reported.by.as_str());

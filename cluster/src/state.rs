@@ -114,26 +114,54 @@
 //! `assert!(cost_of(|| list()).fits(20, 0))`, at most 20 rows and no
 //! walk of a whole kind.
 
+pub mod access;
 pub mod declare;
 pub mod derived;
+pub mod disks;
+pub mod hosts_secrets_regions;
 pub mod images;
 pub mod kinds;
 mod layer;
 pub mod listed;
+pub mod machines;
+pub mod maps;
 pub mod members;
+pub mod networks;
 pub mod places;
+pub mod points;
 pub mod table;
 pub mod touched;
+pub mod volumes;
 
-pub use derived::{Counted, Derived, LayerRef, Taken};
+pub use access::{
+    Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges, OwnNames, PairingByCode,
+    PairingIndexes, Pairings, SessionByPerson, SessionIndexes, Sessions,
+};
+pub use derived::{Counted, Derived, LayerRef, PlaceTaken};
+pub use disks::Disks;
+pub use hosts_secrets_regions::{
+    CertificateByAlone, CertificateIndexes, Certificates, Credentials, HostByHostname,
+    HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Stores, Zones,
+};
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
 };
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
-pub use layer::State;
+pub use layer::{Refused, State};
 pub use listed::{Beside, Listed, Listing};
+pub use machines::Machines;
+pub use maps::{
+    AskOn, AskedOn, ByHidden, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,
+    ControlApplies, ControlBuild, ControlBuilds, Entry, PointOn, PointsOn, Pool, PoolSize,
+    PoolSizes, Pools,
+};
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
+pub use networks::{
+    GatewayByKey, GatewayByMachine, GatewayIndexes, Gateways, Listeners, Networks, PortByMachine,
+    PortIndexes, Ports, Ranges,
+};
 pub use places::{Places, PoolPlaces, first_places_missed};
+pub use points::{ByDisk, ByMachine, Points, Taken};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
@@ -141,6 +169,7 @@ pub use table::{
     Paged, Pairs, Table, Untaken, Values,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
+pub use volumes::{LayerKey, Layers, VolumeByHolder, VolumeByLayer, Volumes};
 
 #[cfg(test)]
 pub(crate) mod tests;

@@ -125,7 +125,7 @@ async fn open(directory: &std::path::Path) -> (Log, Machine) {
 
 /// One generated log at `rules`, through every way a node holds the state.
 async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<String> {
-    let changes = generator::generated(seed, STEPS);
+    let changes = generator::generated(seed, STEPS, rules);
     let afresh = oracle(shape, seed, rules, &changes);
     let mut differ = Vec::new();
 
@@ -306,7 +306,10 @@ mod places_indexed {
             for rules in 1..=4 {
                 let mut state = crate::state::State::decode(&generator::start(rules, seed))
                     .expect("a start the harness wrote");
-                for (at, change) in generator::generated(seed, 600).into_iter().enumerate() {
+                for (at, change) in generator::generated(seed, 600, rules)
+                    .into_iter()
+                    .enumerate()
+                {
                     let _ = apply::apply_to(&mut state, change);
                     let (by_layer, by_holder) = scanned(&state);
                     let held = state.segments().held();

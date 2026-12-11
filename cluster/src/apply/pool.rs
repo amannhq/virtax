@@ -2,8 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::proto;
-use crate::state::places::LayerKey;
-use crate::state::{Images, State, Table};
+use crate::state::places::LayerKey as PlaceKey;
+use crate::state::{
+    ByHidden, Carried, Images, LayerKey, Layers, Machines, Points, PointsOn, State, Table, Taken,
+    Volumes,
+};
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
 
@@ -19,23 +22,30 @@ pub fn has_segments(state: &State, layer: &proto::StoredLayerName) -> bool {
     state.segments().has_layer(layer)
 }
 
-pub fn point_known(state: &proto::State, point: &str) -> bool {
-    state.points.iter().any(|known| known.id == point)
-        || state.taken.iter().any(|taken| taken.point == point)
-        || state.carried.values().any(|hidden| hidden == point)
+pub fn point_known(state: &State, point: &str) -> bool {
+    let point = String::from(point);
+    state.table::<Points>().get(&point).is_some()
+        || state.table::<Taken>().get(&point).is_some()
+        || state.table::<Carried>().count::<ByHidden>(&point) > 0
+}
+
+/// Every hidden point something carries, for the parts of the collection
+/// that hold the rest of the state alone.
+fn hidden_points(state: &State) -> Vec<String> {
+    state
+        .table::<Carried>()
+        .in_order()
+        .map(|carried| carried.hidden.clone())
+        .collect()
 }
 
 fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
     match layer.name.as_ref() {
         Some(Name::Disk(name)) => {
-            state
-                .volumes
-                .iter()
-                .any(|volume| volume.chain.iter().any(|known| known.layer == *name))
-                || state.table::<Images>().names(name)
+            super::volumes_with(state, name).next().is_some() || state.table::<Images>().names(name)
         }
         Some(Name::Memory(name)) => {
-            state.taken.iter().any(|taken| {
+            state.table::<Taken>().in_order().any(|taken| {
                 taken.taken.as_ref().is_some_and(|made| {
                     made.memory
                         .iter()
@@ -63,15 +73,18 @@ pub fn release(state: &mut State, layers: &[proto::StoredLayerName], release: Re
             continue;
         }
         free(state, layer, release);
-        let at = state
-            .layers
-            .iter()
-            .position(|known| known.layer.as_ref() == Some(layer));
-        match at {
-            Some(at) if state.layers[at].here.is_empty() => {
-                state.layers.remove(at);
+        let key = LayerKey::named(layer);
+        match state
+            .table::<Layers>()
+            .get(&key)
+            .map(|known| known.here.is_empty())
+        {
+            Some(true) => {
+                state.delete::<Layers>(&key);
             }
-            Some(at) => state.layers[at].whole = false,
+            Some(false) => {
+                state.update::<Layers, _>(&key, |known| known.whole = false);
+            }
             None => {}
         }
     }
@@ -112,23 +125,23 @@ struct Referenced<'a> {
 
 /// The parts of the state that say which layers are referenced.
 struct Referrers<'a> {
-    volumes: &'a [proto::Volume],
+    volumes: &'a Table<Volumes>,
     images: &'a Table<Images>,
-    taken: &'a [proto::PointTaken],
+    taken: &'a Table<Taken>,
     regions: &'a [proto::MachineRegion],
-    points: &'a [super::model::Point],
-    carried: &'a HashMap<String, String>,
+    points: &'a Table<Points>,
+    hidden: &'a [String],
 }
 
 impl<'a> Referrers<'a> {
-    fn of(state: &'a State) -> Self {
+    fn of(state: &'a State, hidden: &'a [String]) -> Self {
         Self {
-            volumes: &state.volumes,
+            volumes: state.table::<Volumes>(),
             images: state.table::<Images>(),
-            taken: &state.taken,
+            taken: state.table::<Taken>(),
             regions: &state.regions,
-            points: &state.points,
-            carried: &state.carried,
+            points: state.table::<Points>(),
+            hidden,
         }
     }
 }
@@ -137,12 +150,12 @@ impl<'a> Referenced<'a> {
     fn of(by: Referrers<'a>) -> Self {
         let disks = by
             .volumes
-            .iter()
+            .in_order()
             .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
             .collect();
         let memory = by
             .taken
-            .iter()
+            .in_order()
             .filter_map(|taken| taken.taken.as_ref())
             .flat_map(|made| made.memory.iter())
             .flat_map(|region| region.layers.iter().map(String::as_str))
@@ -154,10 +167,10 @@ impl<'a> Referenced<'a> {
             .collect();
         let states = by
             .points
-            .iter()
+            .in_order()
             .map(|point| point.id.as_str())
-            .chain(by.taken.iter().map(|taken| taken.point.as_str()))
-            .chain(by.carried.values().map(String::as_str))
+            .chain(by.taken.in_order().map(|taken| taken.point.as_str()))
+            .chain(by.hidden.iter().map(String::as_str))
             .collect();
         Self {
             disks,
@@ -168,12 +181,12 @@ impl<'a> Referenced<'a> {
     }
 
     /// [`Referenced::holds`] for a layer as the places' index names it.
-    fn holds_key(&self, layer: &LayerKey) -> bool {
+    fn holds_key(&self, layer: &PlaceKey) -> bool {
         match layer {
-            LayerKey::Disk(name) => self.disks.contains(name.as_str()) || self.images.names(name),
-            LayerKey::Memory(name) => self.memory.contains(name.as_str()),
-            LayerKey::State(point) => self.states.contains(point.as_str()),
-            LayerKey::Unnamed => true,
+            PlaceKey::Disk(name) => self.disks.contains(name.as_str()) || self.images.names(name),
+            PlaceKey::Memory(name) => self.memory.contains(name.as_str()),
+            PlaceKey::State(point) => self.states.contains(point.as_str()),
+            PlaceKey::Unnamed => true,
         }
     }
 
@@ -224,8 +237,9 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
             "the worker whose storage tells what it keeps",
         ));
     }
+    let carried = hidden_points(state);
     let freed: Vec<u64> = {
-        let referenced = Referenced::of(Referrers::of(state));
+        let referenced = Referenced::of(Referrers::of(state, &carried));
         let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
         state
             .segments()
@@ -257,37 +271,47 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
 /// layer is asked once whether something refers to it.
 pub fn collect(state: &mut State) -> Collected {
     let sizes = (
-        state.taken.len(),
-        state.point_on.len(),
+        state.table::<Taken>().len(),
+        state.table::<PointsOn>().len(),
         state.image_names,
         state.table::<Images>().len(),
-        state.layers.len(),
+        state.table::<Layers>().len(),
     );
-    {
-        let state = state.agreed_mut();
-        forget_taken(state);
-        if !state.point_on.is_empty() {
-            let unready: HashSet<&str, Quickly> = state
-                .points
-                .iter()
-                .filter(|point| !point.ready)
-                .map(|point| point.id.as_str())
-                .collect();
-            state
-                .point_on
-                .retain(|point, _| unready.contains(point.as_str()));
+    let carried = hidden_points(state);
+    forget_taken(state, &carried);
+    if !state.table::<PointsOn>().is_empty() {
+        let unready: HashSet<&str, Quickly> = state
+            .table::<Points>()
+            .in_order()
+            .filter(|point| !point.ready)
+            .map(|point| point.id.as_str())
+            .collect();
+        let gone: Vec<String> = state
+            .table::<PointsOn>()
+            .in_order()
+            .filter(|on| !unready.contains(on.point.as_str()))
+            .map(|on| on.point.clone())
+            .collect();
+        for point in gone {
+            state.delete::<PointsOn>(&point);
         }
     }
     super::images::settle(state);
     super::images::forget_unmade(state);
-    collect_agreed(state, sizes)
+    collect_agreed(state, sizes, &carried)
 }
 
 /// The collection of what nothing keeps, once the points and images are
 /// settled: `sizes` is what the state's sizes were before.
-fn collect_agreed(state: &mut State, sizes: (usize, usize, u64, usize, usize)) -> Collected {
+/// `carried` is every hidden point something carries, which the collection
+/// does not change.
+fn collect_agreed(
+    state: &mut State,
+    sizes: (usize, usize, u64, usize, usize),
+    carried: &[String],
+) -> Collected {
     let (freed, held) = {
-        let referenced = Referenced::of(Referrers::of(state));
+        let referenced = Referenced::of(Referrers::of(state, carried));
         let members = state.table::<crate::state::Members>();
         let places = state.segments();
         let freed: Vec<u64> = places
@@ -305,8 +329,8 @@ fn collect_agreed(state: &mut State, sizes: (usize, usize, u64, usize, usize)) -
             .map(|(position, _)| position)
             .collect();
         let held: Vec<bool> = state
-            .layers
-            .iter()
+            .table::<Layers>()
+            .in_order()
             .map(|known| {
                 known
                     .layer
@@ -321,31 +345,50 @@ fn collect_agreed(state: &mut State, sizes: (usize, usize, u64, usize, usize)) -
         state.use_place(position, segments::free());
     }
     let used = used(state, &held);
-    let mut at = 0;
-    state.layers.retain_mut(|known| {
+    let mut written = Vec::new();
+    for (at, known) in state.table::<Layers>().in_order().enumerate() {
         let kept = held.get(at).copied().unwrap_or(false) || used.get(at).copied().unwrap_or(false);
-        at += 1;
         if known.layer.is_none() {
-            return false;
+            written.push(LayerWrite::Delete(LayerKey::of(None)));
+            continue;
         }
         if kept {
-            return true;
+            continue;
         }
         changed |= known.whole;
-        known.whole = false;
-        !known.here.is_empty()
-    });
+        match (known.here.is_empty(), known.whole) {
+            (true, _) => written.push(LayerWrite::Delete(LayerKey::of(known.layer.as_ref()))),
+            (false, true) => written.push(LayerWrite::NotWhole(LayerKey::of(known.layer.as_ref()))),
+            (false, false) => {}
+        }
+    }
+    for write in written {
+        match write {
+            LayerWrite::Delete(key) => {
+                state.delete::<Layers>(&key);
+            }
+            LayerWrite::NotWhole(key) => {
+                state.update::<Layers, _>(&key, |known| known.whole = false);
+            }
+        }
+    }
     let now = (
-        state.taken.len(),
-        state.point_on.len(),
+        state.table::<Taken>().len(),
+        state.table::<PointsOn>().len(),
         state.image_names,
         state.table::<Images>().len(),
-        state.layers.len(),
+        state.table::<Layers>().len(),
     );
     match changed || now != sizes {
         true => Collected::Something,
         false => Collected::Nothing,
     }
+}
+
+/// What the collection writes to a stored layer nothing keeps.
+enum LayerWrite {
+    Delete(LayerKey),
+    NotWhole(LayerKey),
 }
 
 /// Whether a collection changed the state it was given. Collecting is a
@@ -357,61 +400,63 @@ pub enum Collected {
     Something,
 }
 
-/// Forgets the points taken that no point, machine or carry keeps.
-fn forget_taken(state: &mut proto::State) {
-    if state.taken.is_empty() {
+/// Forgets the points taken that no point, machine or carry keeps:
+/// `carried` is every hidden point something carries.
+fn forget_taken(state: &mut State, carried: &[String]) {
+    if state.table::<Taken>().is_empty() {
         return;
     }
+    let made = state.table::<Machines>().clone();
     let points: HashSet<&str, Quickly> = state
-        .points
-        .iter()
+        .table::<Points>()
+        .in_order()
         .map(|point| point.id.as_str())
-        .chain(state.carried.values().map(String::as_str))
+        .chain(carried.iter().map(String::as_str))
         .collect();
-    let machines: HashSet<&str, Quickly> = state
-        .machines
-        .iter()
-        .map(|machine| machine.id.as_str())
-        .collect();
-    let carried_on: HashSet<&str, Quickly> = state
-        .machines
-        .iter()
+    let machines: HashSet<&str, Quickly> =
+        made.in_order().map(|machine| machine.id.as_str()).collect();
+    let carried_on: HashSet<&str, Quickly> = made
+        .in_order()
         .filter_map(|machine| machine.from.as_deref())
         .collect();
-    let moving = state
-        .machines
-        .iter()
-        .any(|machine| machine.moving.is_some());
-    state.taken.retain(|taken| {
-        points.contains(taken.point.as_str())
-            || (moving && taken.machine.is_empty())
-            || (!taken.machine.is_empty() && machines.contains(taken.machine.as_str()))
-            || carried_on.contains(taken.point.as_str())
-    });
+    let moving = made.in_order().any(|machine| machine.moving.is_some());
+    let gone: Vec<String> = state
+        .table::<Taken>()
+        .in_order()
+        .filter(|taken| {
+            !(points.contains(taken.point.as_str())
+                || (moving && taken.machine.is_empty())
+                || (!taken.machine.is_empty() && machines.contains(taken.machine.as_str()))
+                || carried_on.contains(taken.point.as_str()))
+        })
+        .map(|taken| taken.point.clone())
+        .collect();
+    for point in gone {
+        state.delete::<Taken>(&point);
+    }
 }
 
 /// For each of the state's layers, whether it is named, not `held` by a
 /// reference, and still has a segment held or sealed for it; the segments
 /// are looked through only when some named layer is not referenced.
 fn used(state: &State, held: &[bool]) -> Vec<bool> {
-    let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = state
-        .layers
-        .iter()
+    let layers = state.table::<Layers>();
+    let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = layers
+        .in_order()
         .zip(held)
         .filter(|(_, held)| !**held)
         .filter_map(|(known, _)| known.layer.as_ref())
         .map(|layer| (layer, false))
         .collect();
     if asked.is_empty() {
-        return vec![false; state.layers.len()];
+        return vec![false; layers.len()];
     }
     let places = state.segments();
     for (layer, found) in &mut asked {
         *found = places.has_layer(layer);
     }
-    state
-        .layers
-        .iter()
+    layers
+        .in_order()
         .map(|known| {
             known
                 .layer

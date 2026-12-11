@@ -21,8 +21,11 @@ pub struct Counted<V: Ord + Clone> {
 impl<V: Ord + Clone> Counted<V> {
     /// One more row stands for `value`.
     pub fn add(&mut self, value: V) {
-        if let Some(gathering) = &mut self.gathering {
-            *gathering.entry(value).or_default() += 1;
+        let Self { counts, gathering } = self;
+        if let Some(gathering) = gathering {
+            *gathering
+                .entry(value)
+                .or_insert_with_key(|value| counts.get(value).copied().unwrap_or(0)) += 1;
             return;
         }
         let count = self.counts.get(&value).copied().unwrap_or(0);
@@ -45,14 +48,17 @@ impl<V: Ord + Clone> Counted<V> {
     /// same on all of them. The count's own tests and every feeder's are what
     /// keep it from happening.
     pub fn take(&mut self, value: &V) {
-        if let Some(gathering) = &mut self.gathering {
-            match gathering.get_mut(value) {
-                Some(1) => {
-                    gathering.remove(value);
-                }
-                Some(count) => *count -= 1,
-                None => panic!("a count taken from a value no row stood for"),
-            }
+        let Self { counts, gathering } = self;
+        if let Some(gathering) = gathering {
+            let count = match gathering.get_mut(value) {
+                Some(count) => count,
+                None => gathering
+                    .entry(value.clone())
+                    .or_insert(counts.get(value).copied().unwrap_or(0)),
+            };
+            *count = count
+                .checked_sub(1)
+                .expect("a count taken from a value no row stood for");
             return;
         }
         match self.counts.get(value).copied() {
@@ -75,12 +81,24 @@ impl<V: Ord + Clone> Counted<V> {
         }
     }
 
+    /// The same count, gathering what is added and taken from now in a
+    /// plain map of the counts it changes, for a write of many rows: read
+    /// nothing of it before [`Counted::gathered`] makes it.
+    pub(super) fn gather(&mut self) {
+        self.gathering
+            .get_or_insert_with(std::collections::BTreeMap::new);
+    }
+
     /// What was gathered, made shared once: the same counts as each value
-    /// added one at a time.
+    /// added and taken one at a time.
     pub(super) fn gathered(mut self) -> Self {
         if let Some(gathering) = self.gathering.take() {
             for (value, count) in gathering {
-                self.counts.insert_mut(value, count);
+                if count == 0 {
+                    self.counts.remove_mut(&value);
+                } else {
+                    self.counts.insert_mut(value, count);
+                }
             }
         }
         self
@@ -202,7 +220,7 @@ pub struct Derived {
     pub(super) pool_volumes: Counted<String>,
     /// The pool's places held and sealed, by pool volume and use, each place
     /// listed counted: fed by the places.
-    pub(super) pool_uses: Counted<(String, Taken)>,
+    pub(super) pool_uses: Counted<(String, PlaceTaken)>,
     /// The pool's places held and sealed, by pool volume and the chunk of
     /// the grid they lie in, each place listed counted: fed by the places.
     pub(super) pool_chunks: Counted<(String, u64)>,
@@ -210,7 +228,7 @@ pub struct Derived {
 
 /// How a place of the pool that is not free is used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Taken {
+pub enum PlaceTaken {
     Held,
     Sealed,
 }
@@ -226,7 +244,7 @@ impl Derived {
     }
 
     /// How many places of pool volume `on` are used as `taken`.
-    pub fn pool_used(&self, on: &str, taken: Taken) -> u64 {
+    pub fn pool_used(&self, on: &str, taken: PlaceTaken) -> u64 {
         self.pool_uses.count(&(String::from(on), taken))
     }
 
@@ -246,7 +264,7 @@ impl Derived {
     /// How many places of pool volume `on` are held or sealed, each place
     /// listed counted.
     pub fn pool_taken_on(&self, on: &str) -> u64 {
-        self.pool_used(on, Taken::Held) + self.pool_used(on, Taken::Sealed)
+        self.pool_used(on, PlaceTaken::Held) + self.pool_used(on, PlaceTaken::Sealed)
     }
 }
 
@@ -262,6 +280,15 @@ impl Derived {
             pool_uses: Counted::gathering(),
             pool_chunks: Counted::gathering(),
         }
+    }
+
+    /// The same, gathering what a write of many rows feeds: read nothing
+    /// of it before [`Derived::gathered`] makes it.
+    pub(super) fn gather(mut self) -> Self {
+        self.layers.gather();
+        #[cfg(test)]
+        self.directories.gather();
+        self
     }
 
     /// What was gathered, made shared once.

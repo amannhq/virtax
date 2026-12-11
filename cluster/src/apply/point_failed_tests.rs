@@ -115,7 +115,7 @@ fn disk(state: &mut State, id: &str) {
 }
 
 fn capture(state: &mut State, machine: &str, point: &str) {
-    let disks = blocks(state.machines[0].shape.as_ref())
+    let disks = blocks(held::machine(state, 0).shape.as_ref())
         .map(|block| proto::CapturedDisk {
             name: block.name.clone(),
             disk: format!("{point}-disk"),
@@ -175,7 +175,11 @@ fn stop(state: &mut State, machine: &str) {
 }
 
 fn point<'a>(state: &'a State, id: &str) -> &'a model::Point {
-    state.points.iter().find(|point| point.id == id).unwrap()
+    state
+        .table::<Points>()
+        .in_order()
+        .find(|point| point.id == id)
+        .unwrap()
 }
 
 fn running() -> State {
@@ -199,7 +203,12 @@ fn a_point_whose_machine_stops_before_its_state_is_kept_fails_says_why_and_start
         failed.failed.as_deref(),
         Some("its machine stopped before the point's state was kept")
     );
-    assert!(state.taken.iter().all(|taken| taken.point != "p1"));
+    assert!(
+        state
+            .table::<Taken>()
+            .in_order()
+            .all(|taken| taken.point != "p1")
+    );
     assert!(
         matches!(
             state
@@ -254,8 +263,10 @@ fn a_point_whose_machine_is_being_moved_does_not_fail_at_the_handover() {
         })),
     ));
     capture(&mut state, "m1", "p1");
-    state.machines[0].moving = Some(String::from("w2"));
-    state.machines[0].set_phase(Phase::Stopped);
+    held::change(&mut state, 0, |machine| {
+        machine.moving = Some(String::from("w2"))
+    });
+    held::change(&mut state, 0, |machine| machine.set_phase(Phase::Stopped));
     done::<proto::Noted>(apply(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected::default())),
@@ -267,9 +278,7 @@ fn a_point_whose_machine_is_being_moved_does_not_fail_at_the_handover() {
 fn a_point_whose_worker_left_before_its_state_was_kept_fails() {
     let mut state = running();
     capture(&mut state, "m1", "p1");
-    state
-        .point_on
-        .insert(String::from("p1"), String::from("w-gone"));
+    let _ = state.put::<PointsOn>(PointOn::new(String::from("p1"), String::from("w-gone")));
     done::<proto::Noted>(apply(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected::default())),

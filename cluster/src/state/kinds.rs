@@ -1,18 +1,28 @@
 //! The kinds of the agreed state that are held as tables, and the one
 //! encoder that writes them back at their place in the agreed state.
 
+use super::machines::Machines;
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 #[cfg(any(test, feature = "from-rest"))]
 use super::State;
-use super::derived::Derived;
+use super::access::{Attempts, Challenges, OwnNames, Pairings, Sessions};
+use super::derived::{Derived, LayerRef};
+use super::disks::Disks;
+use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
 use super::images::{Images, Makings, ReportedUpTo};
 use super::listed::Listed;
+use super::maps::{
+    AskedOn, CallsOff, Carried, ControlApplies, ControlBuilds, PointsOn, PoolSizes, Pools,
+};
 use super::members::Members;
+use super::networks::{Gateways, Listeners, Networks, Ports, Ranges};
 use super::places::PoolPlaces;
+use super::points::{Points, Taken};
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
+use super::volumes::{Layers, Volumes};
 use crate::proto;
 
 /// The one list of the kinds held in [`Tables`], one line a kind: its
@@ -192,11 +202,41 @@ macro_rules! held {
 
 held!(
     members: Table<Members>,
+    machines: Table<Machines>,
+    networks: Table<Networks>,
+    disks: Table<Disks>,
+    points: Table<Points>,
+    ranges: Table<Ranges>,
+    ports: Table<Ports>,
+    gateways: Table<Gateways>,
+    hosts: Table<Hosts>,
+    zones: Table<Zones>,
+    certificates: Table<Certificates>,
+    own_names: Table<OwnNames>,
+    stores: Table<Stores>,
+    keys: Table<Keys>,
+    challenges: Table<Challenges>,
     accounts: Table<Accounts>,
+    volumes: Table<Volumes>,
     segments: Listed<PoolPlaces>,
+    layers: Table<Layers>,
+    taken: Table<Taken>,
+    sessions: Table<Sessions>,
+    attempts: Table<Attempts>,
+    pairings: Table<Pairings>,
     making: Table<Makings>,
     images: Table<Images>,
-    reported: Table<ReportedUpTo>;
+    listeners: Table<Listeners>,
+    control_builds: Table<ControlBuilds>,
+    reported: Table<ReportedUpTo>,
+    carried: Table<Carried>,
+    point_on: Table<PointsOn>,
+    credentials: Table<Credentials>,
+    pools: Table<Pools>,
+    pool_sizes: Table<PoolSizes>,
+    called_off: Table<CallsOff>,
+    asked_on: Table<AskedOn>,
+    control_applies: Table<ControlApplies>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,
@@ -365,6 +405,31 @@ impl Kind for Accounts {
         row.issuer.clone()
     }
 }
+
+impl Feeds for ControlBuilds {}
+
+/// What is carried refers to the state layer of the hidden point it carries
+/// (apply::pool's collection keeps a carried point's state).
+impl Feeds for Carried {
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        derived.layers.moved(
+            before.map(|row| LayerRef::State(row.hidden.clone())),
+            after.map(|row| LayerRef::State(row.hidden.clone())),
+        );
+    }
+}
+
+impl Feeds for PointsOn {}
+
+impl Feeds for Pools {}
+
+impl Feeds for PoolSizes {}
+
+impl Feeds for CallsOff {}
+
+impl Feeds for AskedOn {}
+
+impl Feeds for ControlApplies {}
 
 impl Feeds for Accounts {
     #[cfg(test)]

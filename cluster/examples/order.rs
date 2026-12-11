@@ -15,7 +15,8 @@
 //! It prints, for each kind of change and each list, how many of the changes
 //! tried came out otherwise, with the first such change, and the lists that
 //! never decided anything. Its test (`cargo test -p virtax-cluster --example
-//! order`) runs one seed briefly, so that a build where it cannot run fails.
+//! order`) runs a few seeds briefly, so that a build where it cannot run
+//! fails: seeds whose first changes hold two rows of every held kind.
 
 #![allow(
     deprecated,
@@ -98,37 +99,32 @@ fn lists() -> Vec<&'static str> {
         .filter_map(|(field, _)| {
             REST.iter()
                 .chain(Tables::FIELDS)
+                .filter(|name| !MAPS.contains(name))
                 .find(|name| *name == field)
                 .copied()
         })
         .collect()
 }
 
+/// The agreed state's maps, held as tables whose rows stand in key order:
+/// no order of theirs is tried one by one, and all of them are put again by
+/// their own writes together, as "(maps)". That try cannot change their
+/// order, since a table in key order puts its rows back where they were: it
+/// stays to show that no hash order is left for an outcome to depend on.
+const MAPS: &[&str] = &[
+    "control_builds",
+    "carried",
+    "point_on",
+    "pools",
+    "pool_sizes",
+    "called_off",
+    "asked_on",
+    "control_applies",
+];
+
 lists!(
     rest:
-    machines,
-    networks,
-    disks,
-    points,
-    ranges,
-    ports,
-    gateways,
-    hosts,
-    zones,
-    certificates,
-    own_names,
-    stores,
-    keys,
-    challenges,
-    volumes,
-    layers,
-    taken,
     regions,
-    sessions,
-    attempts,
-    pairings,
-    listeners,
-    credentials,
 );
 
 fn reordered<T>(items: &mut [T], how: How, dice: &mut u64) {
@@ -147,37 +143,25 @@ fn reordered<T>(items: &mut [T], how: How, dice: &mut u64) {
     }
 }
 
-/// Every map of the state built anew, from its entries in reverse, so that
-/// it iterates in another order.
-fn maps_anew(state: &mut proto::State) {
-    fn anew<K: std::hash::Hash + Eq, V>(map: &mut std::collections::HashMap<K, V>) {
-        let entries: Vec<(K, V)> = map.drain().collect();
-        *map = entries.into_iter().rev().collect();
+/// Every map's rows taken out and put back by their own writes: in key
+/// order, whatever order they are put in.
+fn maps_anew(state: &mut State) {
+    for map in MAPS {
+        let order: Vec<usize> = (0..state.rows_of(map).unwrap_or(0)).collect();
+        assert_eq!(
+            state.put_again(map, &order),
+            Some(true),
+            "the map {map} is put again by its own writes"
+        );
     }
-    anew(&mut state.control_builds);
-    anew(&mut state.carried);
-    anew(&mut state.point_on);
-    anew(&mut state.pools);
-    anew(&mut state.pool_sizes);
-    anew(&mut state.called_off);
-    anew(&mut state.asked_on);
-    anew(&mut state.control_applies);
 }
 
+/// The most rows any map has.
 fn maps(state: &State) -> usize {
-    [
-        state.control_builds.len(),
-        state.carried.len(),
-        state.point_on.len(),
-        state.pools.len(),
-        state.pool_sizes.len(),
-        state.called_off.len(),
-        state.asked_on.len(),
-        state.control_applies.len(),
-    ]
-    .into_iter()
-    .max()
-    .unwrap_or(0)
+    MAPS.iter()
+        .filter_map(|map| state.rows_of(map))
+        .max()
+        .unwrap_or(0)
 }
 
 fn kind(change: &proto::Change) -> String {
@@ -236,7 +220,10 @@ fn run(
     let mut tally = Tally::new();
     let mut state = adapter::hold_whole(&generator::start(rules, seed));
     let mut dice = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    for (at, change) in generator::generated(seed, steps).into_iter().enumerate() {
+    for (at, change) in generator::generated(seed, steps, rules)
+        .into_iter()
+        .enumerate()
+    {
         let mut after = state.clone();
         let outcome = apply_to(&mut after, change.clone());
         let want = (
@@ -343,12 +330,15 @@ mod tests {
 
     #[test]
     fn the_order_run_runs_and_reorders_every_held_kind() {
-        let all = super::tallied(&[7], &[4], 120);
+        let all = super::tallied(&[5, 7, 29, 74, 141, 172, 333, 364], &[4], 300);
         let tried: usize = all.values().map(|(tried, ..)| tried).sum();
         assert!(tried > 1_000, "the order run tried {tried} reorders");
+        let maps_tried = all.keys().any(|(_, list, _)| *list == "(maps)");
         for held in proto::HELD_FIELDS.iter().chain(Tables::FIELDS) {
+            let reordered = all.keys().any(|(_, list, _)| list == held)
+                || (super::MAPS.contains(held) && maps_tried);
             assert!(
-                all.keys().any(|(_, list, _)| list == held),
+                reordered,
                 "{held} is held but never reordered: give this test a seed or a length that holds two of its rows"
             );
         }

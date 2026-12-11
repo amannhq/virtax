@@ -198,7 +198,7 @@ fn captured_while_hibernated() -> State {
     done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     hibernated_again(&mut state, "m1.h1", 0);
-    let disks = blocks(state.machines[0].shape.as_ref())
+    let disks = blocks(held::machine(&state, 0).shape.as_ref())
         .map(|block| proto::CapturedDisk {
             name: block.name.clone(),
             disk: String::from("p1-disk"),
@@ -216,11 +216,17 @@ fn captured_while_hibernated() -> State {
     );
     assert!(
         state
-            .points
-            .iter()
+            .table::<Points>()
+            .in_order()
             .any(|point| point.id == "p1" && point.ready)
     );
-    assert_eq!(state.carried.get("p1").map(String::as_str), Some("m1.h1"));
+    assert_eq!(
+        state
+            .table::<Carried>()
+            .get(&String::from("p1"))
+            .map(|row| row.hidden.as_str()),
+        Some("m1.h1")
+    );
     state
 }
 
@@ -246,7 +252,10 @@ fn a_point_carried_on_a_hibernation_keeps_all_it_needs_whatever_its_machine_does
         }),
     );
     assert!(
-        state.taken.iter().any(|taken| taken.point == "m1.h1"),
+        state
+            .table::<Taken>()
+            .in_order()
+            .any(|taken| taken.point == "m1.h1"),
         "the taking the point rides on is kept"
     );
     assert_eq!(
@@ -256,8 +265,8 @@ fn a_point_carried_on_a_hibernation_keeps_all_it_needs_whatever_its_machine_does
     );
     assert!(
         state
-            .points
-            .iter()
+            .table::<Points>()
+            .in_order()
             .any(|point| point.id == "p1" && point.ready)
     );
     disk(&mut state, "p1-copy");
@@ -312,18 +321,18 @@ fn a_machine_waiting_to_start_from_a_point_that_is_gone_rests_stopped_and_says_w
             ..Default::default()
         })),
     ));
-    let m2 = |state: &State| {
-        state
-            .machines
-            .iter()
-            .find(|machine| machine.id == "m2")
-            .cloned()
-            .unwrap()
-    };
+    let m2 = |state: &State| machine_of(state, "m2").cloned().unwrap();
     assert_eq!(m2(&state).wanted(), Phase::Running);
-    state.carried.clear();
-    state.taken.retain(|taken| taken.point != "m1.h1");
-    state.machines.retain(|machine| machine.id != "m1");
+    let carried: Vec<String> = state
+        .table::<Carried>()
+        .in_order()
+        .map(|row| row.point.clone())
+        .collect();
+    for point in carried {
+        state.delete::<Carried>(&point);
+    }
+    state.delete::<Taken>(&String::from("m1.h1"));
+    state.delete::<Machines>(&String::from("m1"));
     done::<proto::Noted>(apply(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected::default())),
@@ -338,23 +347,40 @@ fn a_machine_waiting_to_start_from_a_point_that_is_gone_rests_stopped_and_says_w
     let off = resting.called_off.expect("its start is called off");
     assert_eq!(off.doing(), proto::Doing::Start);
     assert_eq!(off.why, "the point it was to carry on from, m1.h1, is gone");
-    assert_eq!(state.called_off["m2"].times, 1, "the events say so");
+    assert_eq!(
+        state
+            .table::<CallsOff>()
+            .get(&String::from("m2"))
+            .expect("its row")
+            .off()
+            .times,
+        1,
+        "the events say so"
+    );
 }
 
 #[test]
 fn the_taking_a_removed_point_rode_on_is_given_back_once_nothing_else_needs_it() {
     let mut state = captured_while_hibernated();
     woken(&mut state);
-    assert!(state.taken.iter().any(|taken| taken.point == "m1.h1"));
+    assert!(
+        state
+            .table::<Taken>()
+            .in_order()
+            .any(|taken| taken.point == "m1.h1")
+    );
     ask(
         &mut state,
         Change::RemovePoint(proto::RemovePoint {
             point: String::from("p1"),
         }),
     );
-    assert!(state.carried.is_empty());
+    assert!(state.table::<Carried>().is_empty());
     assert!(
-        state.taken.iter().all(|taken| taken.point != "m1.h1"),
+        state
+            .table::<Taken>()
+            .in_order()
+            .all(|taken| taken.point != "m1.h1"),
         "no point rides on it and its machine runs on without it"
     );
     assert_eq!(state_at(&state, 0), "free", "its state is given back");
@@ -370,7 +396,10 @@ fn the_taking_a_hibernated_machine_wakes_from_stays_when_a_point_on_it_is_remove
         }),
     );
     assert!(
-        state.taken.iter().any(|taken| taken.point == "m1.h1"),
+        state
+            .table::<Taken>()
+            .in_order()
+            .any(|taken| taken.point == "m1.h1"),
         "the machine still wakes from it"
     );
     assert_eq!(state_at(&state, 0), "sealed");

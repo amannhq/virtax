@@ -14,7 +14,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OpenFlags};
-use virtax_cluster::proto::{State, segment::Use};
+use virtax_cluster::proto::segment::Use;
+use virtax_cluster::state::{Pools, State};
 
 #[derive(Default)]
 struct Counted {
@@ -34,22 +35,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("places STATE.sqlite: the keep's state.sqlite, or a copy of it")?;
     let keep = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let bytes: Vec<u8> = keep.query_row("SELECT state FROM kept", [], |row| row.get(0))?;
-    let held = virtax_cluster::state::State::decode(&bytes)?;
-    let state: State = held.rest();
+    let state = State::decode(&bytes)?;
     let sizes: BTreeMap<&str, u64> = state
-        .pools
-        .iter()
-        .map(|(worker, pool)| {
+        .table::<Pools>()
+        .in_order()
+        .map(|row| {
             (
-                worker.as_str(),
-                virtax_cluster::apply::segment_of(&state, pool),
+                row.node.as_str(),
+                virtax_cluster::apply::segment_of(&state, row.pool()),
             )
         })
         .collect();
     let smallest = sizes.values().copied().filter(|size| *size != 0).min();
     let mut seen = BTreeSet::new();
     let mut volumes: BTreeMap<&str, Counted> = BTreeMap::new();
-    for segment in held.segments().iter() {
+    for segment in state.segments().iter() {
         let counted = volumes.entry(segment.on.as_str()).or_default();
         counted.places += 1;
         if !seen.insert((segment.on.as_str(), segment.at)) {
@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "rules {}, {} places, workers' segment sizes {:?} (smallest {smallest:?})",
         state.rules,
-        held.segments().len(),
+        state.segments().len(),
         sizes.values().collect::<BTreeSet<_>>()
     );
     println!(
@@ -93,7 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             counted.off_smallest
         );
     }
-    print_runs(&held, smallest.unwrap_or(64 << 20));
+    print_runs(&state, smallest.unwrap_or(64 << 20));
     Ok(())
 }
 

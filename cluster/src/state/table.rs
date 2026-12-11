@@ -43,6 +43,12 @@ pub trait Kind: Field {
         true
     }
 
+    /// Whether the kind's rows stand in the order of their keys, in memory
+    /// and as they are written, rather than in the order they were first
+    /// put: a protobuf map's, whose entries come in no set order on the
+    /// wire, so that every node writes them alike.
+    const KEY_ORDERED: bool = false;
+
     /// The rows a whole agreed state lists, as the kind takes them in when
     /// a state is loaded or installed: as they are, unless the kind's rows
     /// are worked out from the list (a protobuf map's entries, the last of a
@@ -685,9 +691,18 @@ impl<K: Kind> Table<K> {
     }
 
     /// The one walk of the rows in blob order, which every other walk of
-    /// the whole kind (in_order, the encoder, equality, Debug) goes through.
+    /// the whole kind (in_order, the encoder, equality, Debug) goes through:
+    /// the rows by place, or by key for a kind whose rows stand in key order.
     fn ordered(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
-        self.order.values().map(|row| &**row)
+        let (by_key, by_place) = match K::KEY_ORDERED {
+            true => (Some(self.rows.values()), None),
+            false => (None, Some(self.order.values())),
+        };
+        by_key
+            .into_iter()
+            .flatten()
+            .map(|(_, row)| &**row)
+            .chain(by_place.into_iter().flatten().map(|row| &**row))
     }
 
     fn tallied(&self, read: u64, written: u64, walks: u64) {
@@ -769,16 +784,21 @@ impl<K: Kind> Table<K> {
         &self,
         keys: impl IntoIterator<Item = &'k K::Key>,
     ) -> impl DoubleEndedIterator<Item = &K::Row> {
-        let mut found: Vec<(u64, &K::Row)> = keys
+        let mut found: Vec<(u64, &K::Key, &K::Row)> = keys
             .into_iter()
             .filter_map(|key| {
                 self.tallied(1, 0, 0);
-                self.rows.get(key).map(|(number, row)| (*number, &**row))
+                self.rows
+                    .get_key_value(key)
+                    .map(|(key, (number, row))| (*number, key, &**row))
             })
             .collect();
-        found.sort_by_key(|(number, _)| *number);
-        found.dedup_by_key(|(number, _)| *number);
-        found.into_iter().map(|(_, row)| row)
+        match K::KEY_ORDERED {
+            true => found.sort_by_key(|(_, key, _)| *key),
+            false => found.sort_by_key(|(number, _, _)| *number),
+        }
+        found.dedup_by_key(|(number, _, _)| *number);
+        found.into_iter().map(|(_, _, row)| row)
     }
 
     /// How many rows hold `value` of index `I`.

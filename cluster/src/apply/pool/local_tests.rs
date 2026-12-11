@@ -71,14 +71,18 @@ fn state() -> State {
         );
         assert!(matches!(joined, Outcome::Done(_)), "{joined:?}");
     }
-    state.volumes.push(proto::Volume {
-        name: String::from("v"),
-        chain: vec![proto::ChainLayer {
-            layer: String::from("d-live"),
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
+    assert!(
+        state
+            .put::<crate::state::Volumes>(proto::Volume {
+                name: String::from("v"),
+                chain: vec![proto::ChainLayer {
+                    layer: String::from("d-live"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .is_ok_and(|before| before.is_none())
+    );
     state.list_places_anew(vec![
         held(1, "w1", memory("m-half")),
         held(2, "w1", memory("m-half")),
@@ -169,7 +173,7 @@ fn a_layer_its_worker_still_keeps_stays_held() {
 #[test]
 fn a_layer_a_taken_entry_a_region_or_a_point_names_is_never_let_go() {
     let mut taken = state();
-    taken.taken.push(proto::PointTaken {
+    let Ok(_) = taken.put::<Taken>(proto::PointTaken {
         point: String::from("p-other"),
         taken: Some(proto::Taken {
             memory: vec![proto::MemoryRegion {
@@ -188,7 +192,7 @@ fn a_layer_a_taken_entry_a_region_or_a_point_names_is_never_let_go() {
         ..Default::default()
     });
     let mut point = state();
-    point.points.push(virtax_machine::proto::Point {
+    let Ok(_) = point.put::<Points>(virtax_machine::proto::Point {
         id: String::from("p-half"),
         ready: true,
         ..Default::default()

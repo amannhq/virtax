@@ -7,7 +7,7 @@ use super::{Change, Repository, of_the_pool};
 use crate::apply;
 use crate::proto;
 use crate::raft::Shared;
-use crate::state::{Accounts, State};
+use crate::state::{Accounts, Carried, Machines, Points, PointsOn, PoolSizes, Pools, State, Taken};
 
 fn account(issuer: &str, credential: u8) -> Change {
     Change {
@@ -123,10 +123,32 @@ fn differs(view: &State, want: &State, what: &str) {
     if view.table::<crate::state::Members>() != want.table::<crate::state::Members>() {
         println!("rv: {what}: differs in members");
     }
-    part!(
-        machines, networks, disks, points, volumes, layers, taken, regions, carried, point_on,
-        pools, pool_sizes
-    );
+    if view.table::<crate::state::Networks>() != want.table::<crate::state::Networks>() {
+        println!("rv: {what}: differs in networks");
+    }
+    if view.table::<Points>() != want.table::<Points>() {
+        println!("rv: {what}: differs in points");
+    }
+    if view.table::<Taken>() != want.table::<Taken>() {
+        println!("rv: {what}: differs in taken");
+    }
+    if view.table::<crate::state::Volumes>() != want.table::<crate::state::Volumes>() {
+        println!("rv: {what}: differs in volumes");
+    }
+    if view.table::<crate::state::Layers>() != want.table::<crate::state::Layers>() {
+        println!("rv: {what}: differs in layers");
+    }
+    if view.table::<crate::state::Disks>() != want.table::<crate::state::Disks>() {
+        println!("rv: {what}: differs in disks");
+    }
+    if view.table::<Machines>() != want.table::<Machines>() {
+        println!("rv: {what}: differs in machines");
+    }
+    part!(regions);
+    macro_rules! table {
+        ($($kind:ident),*) => { $( if view.table::<$kind>() != want.table::<$kind>() { println!("rv: {what}: differs in {}", stringify!($kind)); } )* };
+    }
+    table!(Carried, PointsOn, Pools, PoolSizes);
     if view.table::<crate::state::ReportedUpTo>() != want.table::<crate::state::ReportedUpTo>() {
         println!("rv: {what}: differs in reported");
     }

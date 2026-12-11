@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::proto;
 use crate::proto::segment::Use;
-use crate::state::{State, cost_of};
+use crate::state::{Pool, Pools, State, Volumes, cost_of};
 
 fn disk(name: &str) -> proto::StoredLayerName {
     proto::StoredLayerName {
@@ -25,7 +25,7 @@ fn held(by: &str, layer: &str) -> Use {
 /// A state with `layers` layers of four places each, every layer named by
 /// a volume's chain, and as many free places again.
 fn many(layers: u64) -> State {
-    let volumes = (0..layers)
+    let volumes: Vec<proto::Volume> = (0..layers)
         .map(|n| proto::Volume {
             name: format!("v{n}"),
             chain: vec![proto::ChainLayer {
@@ -43,14 +43,37 @@ fn many(layers: u64) -> State {
             _ => Use::Free(proto::segment::Free {}),
         }),
     });
-    State::from_ordered(
+    let mut state = State::from_ordered(
         proto::State {
             rules: 4,
-            volumes,
             ..Default::default()
         },
         places,
-    )
+    );
+    for volume in volumes {
+        let Ok(_) = state.put::<Volumes>(volume);
+    }
+    state
+}
+
+/// `state` with `stretches` handed to `node`.
+fn handed(state: &mut State, node: &str, stretches: Vec<proto::PoolStretch>) {
+    let Ok(_) = state.put::<Pools>(Pool::new(
+        String::from(node),
+        proto::WorkerPool {
+            stretches,
+            segment: 64 << 20,
+        },
+    ));
+}
+
+/// The stretches handed to `node`.
+fn stretches_of(state: &State, node: &str) -> Vec<proto::PoolStretch> {
+    state
+        .table::<Pools>()
+        .get(&String::from(node))
+        .map(|row| row.pool().stretches.clone())
+        .unwrap_or_default()
 }
 
 #[test]
@@ -94,8 +117,9 @@ fn a_grant_and_a_layer_s_reads_cost_by_the_places_they_touch_not_by_the_pool() {
 fn places_collected(state: &mut State) -> crate::state::Cost {
     crate::apply::images::settle(state);
     crate::apply::images::forget_unmade(state);
+    let carried = super::hidden_points(state);
     cost_of(|| {
-        super::collect_agreed(state, (0, 0, 0, 0, 0));
+        super::collect_agreed(state, (0, 0, 0, 0, 0), &carried);
     })
 }
 
@@ -109,7 +133,7 @@ fn the_collection_reads_the_places_of_layers_nothing_refers_to_and_walks_only_th
             quiet.fits(0, 1),
             "{layers} layers, every one referred to: it reads no place and walks only the index of layers: {quiet:?}"
         );
-        state.volumes.retain(|volume| volume.name != "v7");
+        state.delete::<Volumes>(&String::from("v7"));
         let one = places_collected(&mut state);
         assert!(
             one.fits(4 * 4, 1),
@@ -146,16 +170,20 @@ fn by_scan(state: &State, worker: &str) -> Scanned {
         .filter(|place| matches!(place.r#use, Some(Use::Held(_) | Use::Sealed(_))))
         .map(|place| (place.on.clone(), place.at))
         .collect();
-    let held = state.pools.get(worker).map(|pool| {
-        taken
-            .iter()
-            .filter(|(on, at)| {
-                pool.stretches
-                    .iter()
-                    .any(|stretch| stretch.pool == *on && (stretch.from..stretch.to).contains(at))
-            })
-            .count() as u64
-    });
+    let held = state
+        .table::<Pools>()
+        .get(&String::from(worker))
+        .map(|row| {
+            let pool = row.pool();
+            taken
+                .iter()
+                .filter(|(on, at)| {
+                    pool.stretches.iter().any(|stretch| {
+                        stretch.pool == *on && (stretch.from..stretch.to).contains(at)
+                    })
+                })
+                .count() as u64
+        });
     let mut counts = BTreeMap::new();
     for place in state.segments().iter() {
         let counted: &mut (u64, u64) = counts.entry(place.on.clone()).or_default();
@@ -205,15 +233,8 @@ fn the_pool_s_figures_are_what_walking_every_place_finds() {
                 }
             })
             .collect();
-        let mut rest = proto::State::default();
-        rest.pools.insert(
-            String::from("w0"),
-            proto::WorkerPool {
-                stretches,
-                segment: 64 << 20,
-            },
-        );
-        let mut state = State::from_ordered(rest, places);
+        let mut state = State::from_ordered(proto::State::default(), places);
+        handed(&mut state, "w0", stretches);
         for _ in 0..dice.roll(60) {
             let on = format!("storage-{}", dice.roll(2) + 1);
             let at = (dice.roll(span + 200) << 26) + if dice.roll(10) == 0 { 4096 } else { 0 };
@@ -230,15 +251,14 @@ fn the_pool_s_figures_are_what_walking_every_place_finds() {
         assert_eq!(
             Some(super::super::taken_in(
                 state.segments(),
-                &state.pools["w0"].stretches,
+                &stretches_of(&state, "w0"),
                 None
             )),
             held_scanned,
             "seed {seed}: the places in a worker's stretches"
         );
-        let segment = super::super::segment_of(&state, &state.pools["w0"]);
-        let total: u64 = state.pools["w0"]
-            .stretches
+        let segment = 64 << 20;
+        let total: u64 = stretches_of(&state, "w0")
             .iter()
             .map(|stretch| stretch.to.saturating_sub(stretch.from))
             .fold(0, u64::saturating_add);
@@ -286,20 +306,16 @@ fn the_pool_s_figures_are_what_walking_every_place_finds() {
 
 #[test]
 fn the_pool_s_figures_read_the_places_they_count_and_walk_none() {
-    let state = many(1_000);
-    let mut rest = state.rest();
-    rest.pools.insert(
-        String::from("w1"),
-        proto::WorkerPool {
-            stretches: vec![proto::PoolStretch {
-                pool: String::from("storage-1"),
-                from: 0,
-                to: 8 << 26,
-            }],
-            segment: 64 << 20,
-        },
+    let mut state = many(1_000);
+    handed(
+        &mut state,
+        "w1",
+        vec![proto::PoolStretch {
+            pool: String::from("storage-1"),
+            from: 0,
+            to: 8 << 26,
+        }],
     );
-    let state = State::from_ordered(rest, state.segments().iter().cloned());
     let free = cost_of(|| {
         assert!(super::super::pool_of(&state, "w1").is_some());
     });

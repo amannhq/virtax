@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{layer_of, proto};
 use crate::state::places::{ByHolder, ByLayer, CHUNK, LayerKey};
-use crate::state::{Derived, Places, State, Taken};
+use crate::state::{Derived, PlaceTaken, Places, State};
 use proto::segment::{Held, Use};
 
 /// The pool's places as a state lists them.
@@ -294,8 +294,8 @@ impl<'a> Segments<'a> {
                 (
                     on,
                     Counts {
-                        held: self.counted.pool_used(on, Taken::Held),
-                        sealed: self.counted.pool_used(on, Taken::Sealed),
+                        held: self.counted.pool_used(on, PlaceTaken::Held),
+                        sealed: self.counted.pool_used(on, PlaceTaken::Sealed),
                     },
                 )
             })

@@ -20,7 +20,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::{self, Change};
-use virtax_cluster::state::State;
+use virtax_cluster::state::{Layers, State, Taken, Volumes};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -73,16 +73,23 @@ fn applied(log: &[u8], rules: u32) -> std::io::Result<(State, String, [u8; 32])>
 
 /// The parts of `state` that hold no map, as a state of their own.
 fn without_maps(state: &State) -> State {
-    State::from_ordered(
+    let mut parts = State::from_ordered(
         proto::State {
-            layers: state.layers.clone(),
-            volumes: state.volumes.clone(),
-            taken: state.taken.clone(),
             regions: state.regions.clone(),
             ..Default::default()
         },
         state.segments().iter().cloned(),
-    )
+    );
+    for taken in state.table::<Taken>().in_order() {
+        let Ok(_) = parts.put::<Taken>(taken.clone());
+    }
+    for layer in state.table::<Layers>().in_order() {
+        let Ok(_) = parts.put::<Layers>(layer.clone());
+    }
+    for volume in state.table::<Volumes>().in_order() {
+        let Ok(_) = parts.put::<Volumes>(volume.clone());
+    }
+    parts
 }
 
 #[cfg(test)]

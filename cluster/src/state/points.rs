@@ -1,0 +1,125 @@
+//! The points machines were captured at, and what was taken of each point
+//! (its memory and disks), hidden points included.
+
+use virtax_machine::proto as model;
+
+use super::derived::{Derived, LayerRef};
+use super::kinds::Feeds;
+use super::table::{Field, Kind};
+use crate::proto;
+use crate::{index, indexes};
+
+/// The points, by id: a capture puts a new one last (its id is fresh), and
+/// a point is otherwise changed in place or removed.
+pub struct Points;
+
+impl Field for Points {
+    const FIELD: &'static str = "points";
+    type Key = String;
+    type Row = model::Point;
+}
+
+impl Kind for Points {
+    type Indexes = PointIndexes;
+
+    fn key(row: &model::Point) -> String {
+        row.id.clone()
+    }
+}
+
+index!(
+    /// The points holding a frozen disk, one entry for each of a point's
+    /// disks.
+    pub ByDisk on Points: String = |point| point.disks.iter().map(|disk| disk.disk.clone())
+);
+
+indexes!(pub PointIndexes for Points { ByDisk });
+
+/// A point refers to the state layer its state is kept in, named by it.
+impl Feeds for Points {
+    fn feed(derived: &mut Derived, before: Option<&model::Point>, after: Option<&model::Point>) {
+        let state = |point: &model::Point| LayerRef::State(point.id.clone());
+        derived.layers.moved(before.map(state), after.map(state));
+    }
+}
+
+/// What was taken of each point, by the point (a hidden one too): a report
+/// that a point was taken puts it in place or last, and it is otherwise
+/// changed in place or removed.
+pub struct Taken;
+
+impl Field for Taken {
+    const FIELD: &'static str = "taken";
+    type Key = String;
+    type Row = proto::PointTaken;
+}
+
+impl Kind for Taken {
+    type Indexes = TakenIndexes;
+
+    fn key(row: &proto::PointTaken) -> String {
+        row.point.clone()
+    }
+}
+
+index!(
+    /// What was taken of the points of a machine, by the machine it is tied
+    /// to: a row tied to none is in no entry.
+    pub ByMachine on Taken: String = |taken| (!taken.machine.is_empty()).then(|| taken.machine.clone())
+);
+
+indexes!(pub TakenIndexes for Taken { ByMachine });
+
+/// What was taken of a point refers to the point's state layer and to every
+/// memory layer of its regions, each as often as it names it.
+impl Feeds for Taken {
+    fn feed(
+        derived: &mut Derived,
+        before: Option<&proto::PointTaken>,
+        after: Option<&proto::PointTaken>,
+    ) {
+        derived.layers.moved(
+            before.into_iter().flat_map(referred),
+            after.into_iter().flat_map(referred),
+        );
+    }
+}
+
+/// The layers `taken` refers to.
+fn referred(taken: &proto::PointTaken) -> impl Iterator<Item = LayerRef> + '_ {
+    let memory = taken
+        .taken
+        .iter()
+        .flat_map(|made| made.memory.iter())
+        .flat_map(|region| region.layers.iter())
+        .map(|layer| LayerRef::Memory(layer.clone()));
+    std::iter::once(LayerRef::State(taken.point.clone())).chain(memory)
+}
+
+/// `rest` with `points` and `taken` put in their order, for the tests that
+/// build a state by hand.
+#[cfg(test)]
+pub(crate) fn holding(
+    rest: proto::State,
+    points: impl IntoIterator<Item = model::Point>,
+    taken: impl IntoIterator<Item = proto::PointTaken>,
+) -> super::State {
+    holding_in(super::State::from(rest), points, taken)
+}
+
+/// [`holding`] for a state made already.
+#[cfg(test)]
+pub(crate) fn holding_in(
+    mut state: super::State,
+    points: impl IntoIterator<Item = model::Point>,
+    taken: impl IntoIterator<Item = proto::PointTaken>,
+) -> super::State {
+    for point in points {
+        let Ok(_) = state.put::<Points>(point);
+    }
+    for taken in taken {
+        let Ok(_) = state.put::<Taken>(taken);
+    }
+    let _ = state.take_touched();
+    state
+}

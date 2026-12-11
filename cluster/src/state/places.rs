@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rpds::{RedBlackTreeMapSync, RedBlackTreeSetSync};
 
-use super::derived::{Derived, Taken};
+use super::derived::{Derived, PlaceTaken};
 use super::kinds::Feeds;
 use super::listed::{Beside, Listed, Listing};
 use super::table::{Field, untallied};
@@ -33,8 +33,8 @@ impl Feeds for PoolPlaces {
     fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
         let volume = |place: &proto::Segment| place.on.clone();
         let taken = |place: &proto::Segment| match place.r#use {
-            Some(Use::Held(_)) => Some(Taken::Held),
-            Some(Use::Sealed(_)) => Some(Taken::Sealed),
+            Some(Use::Held(_)) => Some(PlaceTaken::Held),
+            Some(Use::Sealed(_)) => Some(PlaceTaken::Sealed),
             Some(Use::Free(_)) | None => None,
         };
         derived

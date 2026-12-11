@@ -1,5 +1,6 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+use crate::state::Pool;
 
 const MIB: u64 = 1 << 20;
 
@@ -24,11 +25,8 @@ fn a_worker_s_pool_is_its_stretches_and_its_free_part_what_no_layer_holds() {
     let held = proto::segment::Use::Held(Default::default());
     let sealed = proto::segment::Use::Sealed(Default::default());
     let free = proto::segment::Use::Free(Default::default());
-    let state = State::from_ordered(
-        proto::State {
-            pools: [(String::from("w1"), pool)].into(),
-            ..Default::default()
-        },
+    let mut state = State::from_ordered(
+        proto::State::default(),
         vec![
             segment("pool-a", 0, Some(held)),
             segment("pool-a", 64 * MIB, Some(sealed.clone())),
@@ -37,6 +35,7 @@ fn a_worker_s_pool_is_its_stretches_and_its_free_part_what_no_layer_holds() {
             segment("pool-b", 0, Some(sealed)),
         ],
     );
+    let _ = state.put::<Pools>(Pool::new(String::from("w1"), pool));
     assert_eq!(pool_of(&state, "w1"), Some((1024 * MIB, 896 * MIB)));
     assert_eq!(
         pool_of(&state, "w2"),

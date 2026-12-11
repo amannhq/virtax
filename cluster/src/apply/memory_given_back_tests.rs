@@ -214,9 +214,8 @@ fn the_layers_a_merge_replaces_are_given_back_once_nothing_has_them() {
         "the merged layer is kept"
     );
     assert!(
-        state
-            .layers
-            .iter()
+        crate::apply::listed_layers(&state)
+            .into_iter()
             .all(|known| known.layer != Some(memory_layer("m1.a"))),
         "the cluster forgets a layer it gave back"
     );
@@ -232,7 +231,7 @@ fn a_replaced_layer_a_point_or_another_machine_has_under_it_stays() {
         "10.1.0.2",
         &[("m1.a", 0), ("m1.b", SEGMENT)],
     );
-    let captured: Vec<proto::CapturedDisk> = blocks(state.machines[0].shape.as_ref())
+    let captured: Vec<proto::CapturedDisk> = blocks(held::machine(&state, 0).shape.as_ref())
         .map(|block| proto::CapturedDisk {
             name: block.name.clone(),
             disk: String::from("p1-disk"),
@@ -249,7 +248,10 @@ fn a_replaced_layer_a_point_or_another_machine_has_under_it_stays() {
         })),
     );
     assert!(
-        state.points.iter().any(|point| point.id == "p1"),
+        state
+            .table::<Points>()
+            .in_order()
+            .any(|point| point.id == "p1"),
         "the point is captured"
     );
     done::<proto::Noted>(report(

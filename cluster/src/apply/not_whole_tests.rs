@@ -39,22 +39,25 @@ fn with(
     holder: Option<&str>,
     segments: Vec<proto::Segment>,
 ) -> State {
-    State::from_ordered(
-        proto::State {
-            volumes: vec![proto::Volume {
-                name: String::from("d"),
-                size: 1 << 30,
-                chain: chain
-                    .iter()
-                    .map(|(layer, is)| chain_layer(layer, *is))
-                    .collect(),
-                open: open.map(String::from),
-                held: holder.map(String::from),
-                left: None,
-            }],
-            ..Default::default()
-        },
-        segments,
+    crate::apply::state_of(
+        State::from_ordered(
+            proto::State {
+                ..Default::default()
+            },
+            segments,
+        ),
+        vec![proto::Volume {
+            name: String::from("d"),
+            size: 1 << 30,
+            chain: chain
+                .iter()
+                .map(|(layer, is)| chain_layer(layer, *is))
+                .collect(),
+            open: open.map(String::from),
+            held: holder.map(String::from),
+            left: None,
+        }],
+        Vec::new(),
     )
 }
 
@@ -208,14 +211,18 @@ fn a_frozen_layer_being_sealed_by_the_writer_of_a_volume_sharing_it_is_not_refus
         None,
         vec![held("w1", "l0")],
     );
-    state.volumes.push(proto::Volume {
-        name: String::from("source"),
-        size: 1 << 30,
-        chain: vec![chain_layer("l0", Is::Frozen), chain_layer("l1", Is::Live)],
-        open: Some(String::from("w1")),
-        held: Some(String::from("w1")),
-        left: None,
-    });
+    assert!(
+        state
+            .put::<crate::state::Volumes>(proto::Volume {
+                name: String::from("source"),
+                size: 1 << 30,
+                chain: vec![chain_layer("l0", Is::Frozen), chain_layer("l1", Is::Live)],
+                open: Some(String::from("w1")),
+                held: Some(String::from("w1")),
+                left: None,
+            })
+            .is_ok_and(|before| before.is_none())
+    );
     assert_eq!(
         not_whole(&state.clone(), "d"),
         None,
@@ -251,7 +258,7 @@ fn a_disk_whose_machine_is_arriving_or_whose_let_go_is_under_way_is_not_let_go()
         Some("w2"),
         vec![held("w2", "l0")],
     );
-    arriving.machines.push(arriving_machine("d", "w1"));
+    held::put(&mut arriving, arriving_machine("d", "w1"));
     assert_eq!(
         not_let_go(&arriving.clone(), "d"),
         Some(model::DiskNotLetGo {
@@ -325,7 +332,7 @@ fn a_disk_whose_machine_is_being_stopped_or_hibernated_is_not_let_go_yet() {
         machine.set_wanted(wanted);
         machine.set_phase(phase);
         machine.arriving = None;
-        state.machines.push(machine);
+        held::put(&mut state, machine);
         state
     };
     let refused = Some(model::DiskNotLetGo {
