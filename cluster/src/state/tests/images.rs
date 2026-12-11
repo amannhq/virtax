@@ -14,7 +14,7 @@ use crate::proto::reported::Reported;
 use crate::state::table::{Has, Index};
 use crate::state::{
     Derived, Held, ImageByLayer, Images, Kind, LayerRef, MakingByDigest, Makings, ReportedUpTo,
-    Rows, State, Table, Touched,
+    Rows, State, Table, Touched, UnmadeImage,
 };
 
 fn scanned<K: Kind, I: Index<K>>(table: &Table<K>) -> Vec<(I::Value, Vec<K::Key>)> {
@@ -92,6 +92,7 @@ fn applied(state: &mut State, change: Change, what: &str) -> Outcome {
         },
     );
     agrees::<Images, ImageByLayer>(state.table::<Images>(), what);
+    agrees::<Images, UnmadeImage>(state.table::<Images>(), what);
     agrees::<Makings, MakingByDigest>(state.table::<Makings>(), what);
     follows::<Images>(&before, state, &noted.touched, what);
     follows::<Makings>(&before, state, &noted.touched, what);
