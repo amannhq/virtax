@@ -291,3 +291,41 @@ fn volumes_and_stored_layers_taken_in_whole_or_written_are_said_touched() {
     };
     assert_eq!(layers.keys().collect::<Vec<_>>(), [&LayerKey::Absent]);
 }
+
+#[test]
+fn a_state_listing_one_stored_layer_twice_is_refused_at_load_not_read_as_one() {
+    let number = proto::STATE_FIELDS
+        .iter()
+        .find(|(name, _)| *name == "layers")
+        .map(|(_, number)| *number)
+        .expect("the layers' field");
+    for twice in [
+        None,
+        Some(proto::StoredLayerName { name: None }),
+        Some(proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::Memory(String::from("m"))),
+        }),
+    ] {
+        let mut whole = Vec::new();
+        for here in ["w1", "w2"] {
+            let row = proto::StoredLayer {
+                layer: twice.clone(),
+                whole: false,
+                here: vec![String::from(here)],
+            };
+            prost::encoding::message::encode(number, &row, &mut whole);
+        }
+        assert!(
+            matches!(
+                State::decode(&whole),
+                Err(crate::state::Unreadable::Rows(
+                    crate::state::Untaken::SameKey {
+                        field: "layers",
+                        ..
+                    }
+                ))
+            ),
+            "{twice:?} listed twice"
+        );
+    }
+}
