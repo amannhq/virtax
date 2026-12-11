@@ -1,0 +1,186 @@
+//! The public names the cluster serves (hosts, zones and certificates), the
+//! secrets it keeps (stores, API keys and registry credentials), held as
+//! tables.
+
+use super::table::{Kind, NoIndexes, Table};
+use crate::proto;
+
+/// The hosts served under a name, by id: a create puts its host last, a
+/// remove takes it out, and every other write is in place. No two hosts
+/// share a hostname, and a host's hostname never changes.
+pub struct Hosts;
+
+crate::index!(
+    /// A host by its hostname, which no two hosts share.
+    pub unique HostByHostname on Hosts: String = |host: &proto::Host| Some(
+        host.hostname.clone()
+    )
+);
+crate::index!(
+    /// A host by the machine it goes to.
+    pub HostByMachine on Hosts: String = |host: &proto::Host| host
+        .to
+        .as_ref()
+        .map(|to| to.machine.clone())
+);
+crate::indexes!(pub HostIndexes for Hosts { HostByMachine; unique HostByHostname });
+
+impl Kind for Hosts {
+    const FIELD: &'static str = "hosts";
+    type Key = String;
+    type Row = proto::Host;
+    type Indexes = HostIndexes;
+
+    fn key(row: &proto::Host) -> String {
+        row.id.clone()
+    }
+}
+
+impl Table<Hosts> {
+    /// The host of `hostname`, if any.
+    pub fn named(&self, hostname: &str) -> Option<&proto::Host> {
+        self.on::<HostByHostname>(&hostname.to_owned()).next()
+    }
+}
+
+/// The zones the cluster answers for, by id, each with its records: a
+/// create puts its zone last, a remove takes it out, and every other write
+/// is in place. Which zone holds a name is the first in blob order whose
+/// domain the name is under.
+pub struct Zones;
+
+impl Kind for Zones {
+    const FIELD: &'static str = "zones";
+    type Key = String;
+    type Row = proto::Zone;
+    type Indexes = NoIndexes;
+
+    fn key(row: &proto::Zone) -> String {
+        row.id.clone()
+    }
+}
+
+/// The certificates the cluster shows, by id, with their sealed keys: each
+/// is put last when made and written in place after.
+pub struct Certificates;
+
+crate::index!(
+    /// A certificate by the one host it was issued for alone.
+    pub CertificateByAlone on Certificates: String = |kept: &proto::KeptCertificate| kept
+        .alone
+        .clone()
+);
+crate::indexes!(pub CertificateIndexes for Certificates { CertificateByAlone });
+
+impl Kind for Certificates {
+    const FIELD: &'static str = "certificates";
+    type Key = String;
+    type Row = proto::KeptCertificate;
+    type Indexes = CertificateIndexes;
+
+    fn key(row: &proto::KeptCertificate) -> String {
+        row.certificate
+            .as_ref()
+            .map(|certificate| certificate.id.clone())
+            .unwrap_or_default()
+    }
+
+    fn keyed(row: &proto::KeptCertificate) -> bool {
+        row.certificate.is_some()
+    }
+}
+
+/// The stores of secrets, by id, with their sealed values: each is put last
+/// when made and written in place after.
+pub struct Stores;
+
+impl Kind for Stores {
+    const FIELD: &'static str = "stores";
+    type Key = String;
+    type Row = proto::KeptStore;
+    type Indexes = NoIndexes;
+
+    fn key(row: &proto::KeptStore) -> String {
+        row.store
+            .as_ref()
+            .map(|store| store.id.clone())
+            .unwrap_or_default()
+    }
+
+    fn keyed(row: &proto::KeptStore) -> bool {
+        row.store.is_some()
+    }
+}
+
+/// The API keys, by id, with the hash of each one's secret: each is put
+/// last when made and written in place after.
+pub struct Keys;
+
+crate::index!(
+    /// A key by the hash of its secret: a caller is signed in with the
+    /// first unexpired key of its hash in blob order.
+    pub KeyByHash on Keys: Vec<u8> = |kept: &proto::KeptKey| Some(kept.hash.clone())
+);
+crate::index!(
+    /// A key by the person it is of: a person's keys are listed in blob
+    /// order.
+    pub KeyByOf on Keys: String = |kept: &proto::KeptKey| kept
+        .key
+        .as_ref()
+        .map(|key| key.of.clone())
+);
+crate::indexes!(pub KeyIndexes for Keys { KeyByHash, KeyByOf });
+
+impl Kind for Keys {
+    const FIELD: &'static str = "keys";
+    type Key = String;
+    type Row = proto::KeptKey;
+    type Indexes = KeyIndexes;
+
+    fn key(row: &proto::KeptKey) -> String {
+        row.key
+            .as_ref()
+            .map(|key| key.id.clone())
+            .unwrap_or_default()
+    }
+
+    fn keyed(row: &proto::KeptKey) -> bool {
+        row.key.is_some()
+    }
+}
+
+impl Table<Keys> {
+    /// The keys whose secret hashes to `hash`, in blob order.
+    pub fn hashed(&self, hash: &[u8]) -> impl Iterator<Item = &proto::KeptKey> {
+        let hash = hash.to_vec();
+        self.by_in_order::<KeyByHash>(hash.clone()..=hash)
+    }
+
+    /// The keys of `person`, in blob order.
+    pub fn of_person(&self, person: &str) -> impl Iterator<Item = &proto::KeptKey> {
+        let person = person.to_owned();
+        self.by_in_order::<KeyByOf>(person.clone()..=person)
+    }
+}
+
+/// The credentials images are fetched with, by id, with their sealed
+/// passwords: each is put last when made and written in place after.
+pub struct Credentials;
+
+impl Kind for Credentials {
+    const FIELD: &'static str = "credentials";
+    type Key = String;
+    type Row = proto::KeptCredential;
+    type Indexes = NoIndexes;
+
+    fn key(row: &proto::KeptCredential) -> String {
+        row.credential
+            .as_ref()
+            .map(|credential| credential.id.clone())
+            .unwrap_or_default()
+    }
+
+    fn keyed(row: &proto::KeptCredential) -> bool {
+        row.credential.is_some()
+    }
+}

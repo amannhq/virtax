@@ -84,10 +84,15 @@ use std::ops::{Deref, DerefMut};
 use crate::proto;
 
 pub mod declare;
+pub mod hosts_secrets_regions;
 pub mod kinds;
 pub mod table;
 pub mod touched;
 
+pub use hosts_secrets_regions::{
+    CertificateByAlone, CertificateIndexes, Certificates, Credentials, HostByHostname,
+    HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Stores, Zones,
+};
 pub use kinds::{Accounts, Held, Tables, Unreadable};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
