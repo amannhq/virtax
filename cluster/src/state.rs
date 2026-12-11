@@ -151,7 +151,7 @@ pub use layer::State;
 pub use listed::{Beside, Listed, Listing};
 pub use machines::Machines;
 pub use maps::{
-    AskOn, AskedOn, ByHidden, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,
+    AskOn, AskedOn, ByHidden, BySegment, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,
     ControlApplies, ControlBuild, ControlBuilds, Entry, PointOn, PointsOn, Pool, PoolSize,
     PoolSizes, Pools,
 };

@@ -477,7 +477,10 @@ fn the_cost_counts_the_bytes_a_write_puts_and_those_put_again_under_a_key_writte
             panic!("updated");
         };
     });
-    assert_eq!(after_the_take.rewritten, 0, "the take starts a change afresh");
+    assert_eq!(
+        after_the_take.rewritten, 0,
+        "the take starts a change afresh"
+    );
     assert_eq!(after_the_take.bytes, length(&account("a", "z", 1)));
 }
 

@@ -264,7 +264,25 @@ pub fn collect(state: &mut State) -> Collected {
     );
     let carried = hidden_points(state);
     forget_taken(state, &carried);
-    if !state.table::<PointsOn>().is_empty() {
+    if let (Some(points), Some(on)) = (
+        super::written::<Points>(state),
+        super::written::<PointsOn>(state),
+    ) {
+        let gone: Vec<String> = points
+            .union(&on)
+            .filter(|point| state.table::<PointsOn>().get(*point).is_some())
+            .filter(|point| {
+                !state
+                    .table::<Points>()
+                    .get(*point)
+                    .is_some_and(|point| !point.ready)
+            })
+            .cloned()
+            .collect();
+        for point in gone {
+            state.delete::<PointsOn>(&point);
+        }
+    } else if !state.table::<PointsOn>().is_empty() {
         let unready: HashSet<&str, Quickly> = state
             .table::<Points>()
             .in_order()

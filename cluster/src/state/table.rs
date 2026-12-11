@@ -194,6 +194,10 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
         self.by.range(values).flat_map(|(_, keys)| keys.iter())
     }
 
+    fn highest(&self) -> Option<&I::Value> {
+        self.by.last().map(|(value, _)| value)
+    }
+
     /// Every value and the keys under it, for the tests that hold the index
     /// against a scan.
     #[cfg(test)]
@@ -816,6 +820,16 @@ impl<K: Kind> Table<K> {
             .entries()
             .holding(value)
             .filter_map(|key| self.get(key))
+    }
+
+    /// The highest value any row holds of index `I`, read off the index's
+    /// last entry; `None` when no row holds one.
+    pub fn highest<I: Index<K>>(&self) -> Option<&I::Value>
+    where
+        K::Indexes: Has<K, I>,
+    {
+        self.tallied(1, 0, 0);
+        self.indexes.entries().highest()
     }
 
     /// The rows from `value` of index `I` on, in value-then-key order: a
