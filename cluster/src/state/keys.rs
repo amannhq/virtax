@@ -54,6 +54,13 @@ pub(crate) enum KeyUnread {
     #[error("a key's string is not UTF-8")]
     NotUtf8,
     #[error("a key's shape {tag:#04x} is none this build knows")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no kind kept has a key of several shapes until LayerKey"
+        )
+    )]
     Shape { tag: u8 },
     #[error("{left} bytes are left after the key")]
     Trailing { left: usize },
@@ -263,6 +270,13 @@ pub(crate) enum NotHeld {
     #[error("the row kept under key {key} has no key")]
     NoKey { key: String },
     #[error("no row is kept at place {at}, and the places of a list follow one another from 0")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no kind kept is listed by position until the pool's places"
+        )
+    )]
     Hole { at: u64 },
     #[error("{0}")]
     Unreadable(#[from] super::Unreadable),
