@@ -1,20 +1,13 @@
 use super::{Answer, Applied, given, malformed, proto, start_session};
-use crate::state::{Attempts, PairingByCode, Pairings, State};
-
-fn later(until: Option<&prost_types::Timestamp>, made: Option<&prost_types::Timestamp>) -> bool {
-    let at = |time: Option<&prost_types::Timestamp>| time.map(|time| (time.seconds, time.nanos));
-    match (at(until), at(made)) {
-        (Some(until), Some(made)) => until > made,
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
-}
+use crate::state::{
+    AttemptByUntil, Attempts, PairingByCode, PairingByUntil, Pairings, State, Until,
+};
 
 fn prune(state: &mut State, made: Option<&prost_types::Timestamp>) {
+    let up_to = Until::of(made);
     let gone: Vec<String> = state
         .table::<Attempts>()
-        .scan(..)
-        .filter(|attempt| !later(attempt.until.as_ref(), made))
+        .by::<AttemptByUntil>(..=up_to)
         .map(|attempt| attempt.id.clone())
         .collect();
     for id in &gone {
@@ -22,8 +15,7 @@ fn prune(state: &mut State, made: Option<&prost_types::Timestamp>) {
     }
     let gone: Vec<String> = state
         .table::<Pairings>()
-        .scan(..)
-        .filter(|pairing| !later(pairing.until.as_ref(), made))
+        .by::<PairingByUntil>(..=up_to)
         .map(|pairing| pairing.id.clone())
         .collect();
     for id in &gone {

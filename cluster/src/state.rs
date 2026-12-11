@@ -134,11 +134,12 @@ pub mod touched;
 pub mod volumes;
 
 pub use access::{
-    Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges, OwnNames, PairingByCode,
-    PairingIndexes, Pairings, SessionByPerson, SessionIndexes, Sessions,
+    AttemptByUntil, AttemptIndexes, Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges,
+    OwnNames, PairingByCode, PairingByUntil, PairingIndexes, Pairings, SessionByPerson,
+    SessionIndexes, Sessions, Until,
 };
 pub use derived::{Counted, Derived, LayerRef};
-pub use disks::Disks;
+pub use disks::{DiskSettling, DiskWaiting, Disks};
 pub use hosts_secrets_regions::{
     CertificateByAlone, CertificateIndexes, Certificates, Credentials, HostByHostname,
     HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Region, Regions,
@@ -146,6 +147,7 @@ pub use hosts_secrets_regions::{
 };
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
+    UnmadeImage,
 };
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;

@@ -1,0 +1,4 @@
+# Images not made, by a partial index: name[@tests it must fail]|file|what it does|perl substitution (no @: the same_state run)
+unmade-index-dropped|cluster/src/state/images.rs|an image not made is never entered as one|s/\(!image\.made\)\.then\(\|\| image\n        \.digest\n        \.clone\(\)\)/None::<String>/
+unmade-index-dropped-unit@image|cluster/src/state/images.rs|an image not made is never entered as one|s/\(!image\.made\)\.then\(\|\| image\n        \.digest\n        \.clone\(\)\)/None::<String>/
+unmade-index-takes-made-unit@image|cluster/src/state/images.rs|a made image is entered as not made|s/\(!image\.made\)\.then\(\|\| image\n/Some(image\n/

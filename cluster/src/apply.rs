@@ -560,8 +560,7 @@ fn forget_called_off(state: &mut State) {
 fn forget_disks_waiting(state: &mut State) {
     let waiting: Vec<String> = state
         .table::<Disks>()
-        .in_order()
-        .filter(|disk| disk.ready && disk.waiting.is_some())
+        .waiting()
         .map(|disk| disk.id.clone())
         .collect();
     for id in waiting {
@@ -1987,8 +1986,8 @@ fn settle_copies(state: &mut State) {
     let making = state.table::<crate::state::Makings>();
     let waiting: Vec<&model::Disk> = state
         .table::<Disks>()
-        .in_order()
-        .filter(|disk| !disk.ready && disk.failed.is_none() && making.get(&disk.id).is_none())
+        .settling()
+        .filter(|disk| making.get(&disk.id).is_none())
         .collect();
     if waiting.is_empty() {
         return;
@@ -4438,7 +4437,7 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
 mod collect_tests;
 #[cfg(test)]
 mod granted_set_tests;
-mod images;
+pub(crate) mod images;
 mod order;
 #[cfg(test)]
 mod order_tests;

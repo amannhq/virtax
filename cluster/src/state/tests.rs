@@ -1644,6 +1644,7 @@ mod access;
 mod bulk;
 mod bytes;
 mod derived;
+mod disks;
 pub(in crate::state) mod holdings;
 mod hosts_secrets_regions;
 mod images;
