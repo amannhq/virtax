@@ -499,3 +499,92 @@ fn a_disk_two_kept_machines_have_is_used_by_and_not_let_go_for_the_one_made_firs
         "the machine made first, not the lowest id"
     );
 }
+
+/// Makes machine `id` on w1 with its own root disk and a net at `address`.
+fn made_with(state: &mut State, id: &str, address: &str) -> Outcome {
+    let root = format!("{id}-root");
+    disk(state, &root);
+    applied(
+        state,
+        Change::CreateMachine(proto::CreateMachine {
+            id: String::from(id),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    disk: root,
+                    size: Some(model::Size {
+                        cpus: 1,
+                        memory: 1 << 20,
+                        most: None,
+                    }),
+                })),
+            }),
+            described: None,
+            devices: vec![net("eth0", String::from(address))],
+            on: String::from("w1"),
+        }),
+    )
+}
+
+fn one_worker_and_its_network() -> State {
+    let mut state = State::default();
+    worker(&mut state, "w1", "10.9.0.1");
+    applied(
+        &mut state,
+        Change::CreateNetwork(proto::CreateNetwork {
+            id: String::from("n"),
+            made: None,
+            described: None,
+            range: None,
+        }),
+    );
+    state
+}
+
+#[test]
+fn a_disk_a_machine_has_as_its_second_block_is_in_use_by_it() {
+    let mut state = one_worker_and_its_network();
+    assert!(matches!(
+        made_with(&mut state, "mch_a", "10.0.0.1"),
+        Outcome::Done(_)
+    ));
+    disk(&mut state, "extra");
+    let plugged = applied(
+        &mut state,
+        Change::PlugDevice(proto::PlugDevice {
+            machine: String::from("mch_a"),
+            device: Some(proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Block(model::BlockDevice {
+                    name: String::from("extra"),
+                    disk: String::from("extra"),
+                    ..Default::default()
+                })),
+            }),
+        }),
+    );
+    assert!(matches!(plugged, Outcome::Done(_)), "plugged: {plugged:?}");
+    let Outcome::Refused(refusal) = applied(
+        &mut state,
+        Change::RemoveDisk(proto::RemoveDisk {
+            disk: String::from("extra"),
+        }),
+    ) else {
+        panic!("a disk a machine has as its second block is removed");
+    };
+    let in_use: model::DiskInUse = refusal.decode().expect("in use");
+    assert_eq!(in_use.machine, "mch_a");
+}
+
+#[test]
+fn an_address_a_machine_s_net_has_is_taken_for_the_next_machine() {
+    let mut state = one_worker_and_its_network();
+    assert!(matches!(
+        made_with(&mut state, "mch_a", "10.0.0.5"),
+        Outcome::Done(_)
+    ));
+    let Outcome::Refused(refusal) = made_with(&mut state, "mch_b", "10.0.0.5") else {
+        panic!("a second machine is given an address a net already has");
+    };
+    let taken: model::AddressTaken = refusal.decode().expect("taken");
+    assert_eq!(taken.address, "10.0.0.5");
+}
