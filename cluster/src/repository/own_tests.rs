@@ -62,13 +62,8 @@ fn agreed() -> State {
     };
     machine.set_phase(model::Phase::Running);
     machine.set_wanted(model::Phase::Running);
-    let mut agreed = State::from(proto::State {
+    let mut state = State::from(proto::State {
         rules: 4,
-        reported: vec![proto::ReportsUpTo {
-            node: String::from("w1"),
-            incarnation: 5,
-            sequence: 9,
-        }],
         machines: vec![machine],
         volumes: vec![
             proto::Volume {
@@ -112,14 +107,19 @@ fn agreed() -> State {
         ..Default::default()
     });
     for id in ["d1", "c1"] {
-        let Ok(_) = agreed.put::<crate::state::Disks>(model::Disk {
+        let Ok(_) = state.put::<crate::state::Disks>(model::Disk {
             id: String::from(id),
             size: 1 << 30,
             ready: id == "d1",
             ..Default::default()
         });
     }
-    agreed
+    let Ok(_) = state.put::<crate::state::ReportedUpTo>(proto::ReportsUpTo {
+        node: String::from("w1"),
+        incarnation: 5,
+        sequence: 9,
+    });
+    state
 }
 
 /// The report naming the written place `at`: as w1 registers it, with no
@@ -170,7 +170,7 @@ fn a_pending_whole_or_kept_naming_its_places_is_in_both_views_as_the_agreed_chan
             matches!(applied, apply::Outcome::Done(_)),
             "{case}: {applied:?}"
         );
-        expected.reported = agreed().reported.clone();
+        crate::state::images::reported_as(&mut expected, &agreed());
         assert!(
             expected != agreed(),
             "{case}: the agreed change changes the state"

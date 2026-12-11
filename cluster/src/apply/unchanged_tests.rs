@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::{ReportedUpTo, State};
 
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
@@ -125,7 +126,7 @@ fn agrees(state: &State, reported: &proto::Reported) -> bool {
     let cheap = unchanged::by(state, reported);
     let mut after = state.clone();
     let full = apply(&mut after, change(Change::Reported(reported.clone())));
-    after.reported.clone_from(&state.reported);
+    crate::state::images::reported_as(&mut after, state);
     if let Some(cheap) = &cheap {
         assert_eq!(*cheap, full, "{reported:?} on {state:?}");
         assert!(after == *state, "{reported:?} changed {state:?}");
@@ -254,7 +255,7 @@ fn a_report_from_a_worker_the_machine_is_not_on_is_refused_without_the_log() {
 #[test]
 fn a_report_not_newer_than_the_last_applied_is_noted() {
     let mut state = base();
-    state.reported.push(proto::ReportsUpTo {
+    let Ok(_) = state.put::<ReportedUpTo>(proto::ReportsUpTo {
         node: String::from("w1"),
         incarnation: 1,
         sequence: 1,

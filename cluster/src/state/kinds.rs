@@ -7,6 +7,7 @@ use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 use super::State;
 use super::derived::Derived;
 use super::disks::Disks;
+use super::images::{Images, Makings, ReportedUpTo};
 use super::members::Members;
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
@@ -189,7 +190,10 @@ macro_rules! held {
 held!(
     members: Table<Members>,
     disks: Table<Disks>,
-    accounts: Table<Accounts>;
+    accounts: Table<Accounts>,
+    making: Table<Makings>,
+    images: Table<Images>,
+    reported: Table<ReportedUpTo>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,

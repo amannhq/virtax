@@ -116,6 +116,7 @@
 pub mod declare;
 pub mod derived;
 pub mod disks;
+pub mod images;
 pub mod kinds;
 mod layer;
 pub mod members;
@@ -124,6 +125,9 @@ pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef};
 pub use disks::Disks;
+pub use images::{
+    ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
+};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
