@@ -476,43 +476,15 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
     }
 }
 
-/// The fields of the agreed state held as tables, as the protocol's build
-/// takes them out of the generated state.
-const HELD: &[&str] = proto::HELD_FIELDS;
-
-/// The names of the fields of every message of the protocol but the agreed
-/// state. A held field of such a name (a machine's `called_off`, an answer's
-/// `machines`) cannot be told by its text from that other message's field;
-/// it is left to the compiler, which refuses it on the generated state,
-/// whose type has no field of it, and to
-/// [`only_the_protocol_crate_generates_the_agreed_state`], which keeps that
-/// type the only one.
-fn named_by_other_messages() -> std::collections::HashSet<String> {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = protox::compile(
-        ["virtax/cluster/cluster.proto"],
-        [here.join("proto"), here.join("../machine/proto")],
-    )
-    .expect("the protocol compiles");
-    let pool =
-        prost_reflect::DescriptorPool::from_file_descriptor_set(files).expect("its descriptors");
-    pool.all_messages()
-        .filter(|message| message.full_name() != "virtax.cluster.State")
-        .flat_map(|message| {
-            message
-                .fields()
-                .map(|field| field.name().to_owned())
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
 /// The generated agreed state has no field for a kind held as a table, so
-/// any read of one through it does not compile. That holds while it is the
-/// only type generated for the agreed state: every other build that
+/// any read of one through it does not compile, whatever the field's name
+/// and wherever the read is: the compiler is the check, and no search of
+/// the sources by a field's name is (those names are common words, fields
+/// of other messages and of the nodes' own types). That holds while it is
+/// the only type generated for the agreed state: every other build that
 /// generates the protocol's package drops the agreed state from what it
-/// generates (`without_the_agreed_state(files)` in its build script), or names the
-/// protocol crate's types instead.
+/// generates (`without_the_agreed_state(files)` in its build script), or
+/// names the protocol crate's types instead.
 #[test]
 fn only_the_protocol_crate_generates_the_agreed_state() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -547,62 +519,6 @@ fn only_the_protocol_crate_generates_the_agreed_state() {
     assert!(
         generating.is_empty(),
         "these generate the agreed state again, with the kinds held as tables in it: {generating:?}"
-    );
-}
-
-/// Every held field read by its text outside the state layer, where the
-/// generated state has none of it: in the files that name the generated
-/// state, for a name no other message's field has (see
-/// [`named_by_other_messages`]).
-#[test]
-fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("the workspace");
-    let mut files = Vec::new();
-    sources(workspace, &mut files);
-    let allowed = [
-        "cluster/src/state/kinds.rs",
-        "cluster/src/state/touched.rs",
-        "cluster/src/state/tests.rs",
-        "cluster/protocol/build.rs",
-    ];
-    let elsewhere = named_by_other_messages();
-    let checked: Vec<&str> = HELD
-        .iter()
-        .copied()
-        .filter(|field| !elsewhere.contains(*field))
-        .collect();
-    let mut named = Vec::new();
-    for file in files {
-        let relative = file.strip_prefix(workspace).expect("under it");
-        if allowed.iter().any(|allowed| relative == Path::new(allowed)) {
-            continue;
-        }
-        let text = std::fs::read_to_string(&file).expect("read");
-        let names_the_state = ["proto::State", "cluster::State", "virtax_cluster_proto"]
-            .iter()
-            .any(|name| text.contains(name));
-        if !names_the_state {
-            continue;
-        }
-        for (at, line) in text.lines().enumerate() {
-            for field in &checked {
-                let reads = line
-                    .match_indices(&format!(".{field}"))
-                    .any(|(start, found)| {
-                        let after = line[start + found.len()..].chars().next();
-                        !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '(')
-                    });
-                if reads {
-                    named.push(format!("{}:{}: {line}", relative.display(), at + 1));
-                }
-            }
-        }
-    }
-    assert!(
-        named.is_empty(),
-        "read outside its kind, where it is empty: {named:#?}"
     );
 }
 
