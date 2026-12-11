@@ -17,8 +17,11 @@ use tokio_stream::StreamExt;
 
 use super::{Applied, Log, Types, io};
 use crate::proto::Change;
-use crate::state::State;
+use crate::state::keeper::{KEY_ORDER, Keeper, KeptAt};
+use crate::state::{State, Touched};
 use crate::{Agreed, Position, apply};
+
+mod keeping;
 
 #[derive(Debug, Clone, Default)]
 pub struct Current {
@@ -221,6 +224,20 @@ pub struct Machine {
     brought_up: u64,
     /// How many times the state was copied whole.
     copied: u64,
+    /// The state's store of rows, until the state stands at the rules it
+    /// holds a state from ([`KEY_ORDER`]): then it moves to `keeping`.
+    store: Option<Keeper>,
+    /// The keeper of the state's store of rows, from those rules on: the
+    /// state is then kept there, off the apply step, and no longer whole.
+    keeping: Option<keeping::Keeping>,
+    /// What the changes applied since the last hand to the keeper touched.
+    touched: Touched,
+}
+
+/// Where the state's store of rows stands beside the state's whole copy at
+/// `at`.
+pub(crate) fn rows_beside(at: &Path) -> std::path::PathBuf {
+    at.with_extension("rows")
 }
 
 /// A state under this many bytes encoded has every copy brought up to date
@@ -288,33 +305,42 @@ fn unappliable(applies: crate::proto::Applies, entry: &EntryOf<Types>) -> Option
 
 /// Applies one entry to `kept`: what it came to and, for a change, how it
 /// is told as agreed.
+#[cfg(test)]
 fn applied_one(
     kept: &mut Kept,
     told: &crate::told::Told,
     entry: EntryOf<Types>,
 ) -> io::Result<(Option<apply::Outcome>, Option<Agreed>)> {
-    applied_one_noting(kept, told, entry).map(|(outcome, agreed, _)| (outcome, agreed))
+    applied_one_noting(kept, told, entry).map(|(outcome, agreed, _, _)| (outcome, agreed))
 }
 
 /// Applies one entry as [`applied_one`] does, and says whether the
-/// collection that ended its change changed anything.
+/// collection that ended its change changed anything, and what the change
+/// touched.
 fn applied_one_noting(
     kept: &mut Kept,
     told: &crate::told::Told,
     entry: EntryOf<Types>,
-) -> io::Result<(Option<apply::Outcome>, Option<Agreed>, apply::Collected)> {
+) -> io::Result<(
+    Option<apply::Outcome>,
+    Option<Agreed>,
+    apply::Collected,
+    Touched,
+)> {
     let at = entry.log_id.index;
     let applied = match entry.payload {
-        EntryPayload::Blank => (None, None, apply::Collected::Nothing),
+        EntryPayload::Blank => (None, None, apply::Collected::Nothing, Touched::default()),
         EntryPayload::Membership(membership) => {
             kept.membership = StoredMembershipOf::<Types>::new(Some(entry.log_id), membership);
-            (None, None, apply::Collected::Nothing)
+            (None, None, apply::Collected::Nothing, Touched::default())
         }
         EntryPayload::Normal(proposal) => {
             let change = Change::decode(proposal.change.as_slice()).map_err(io)?;
             let repeats = crate::told::repeats(&kept.state, &change);
             let apply::Noted {
-                outcome, collected, ..
+                outcome,
+                collected,
+                touched,
             } = apply::apply_noting(&mut kept.state, change.clone());
             (
                 Some(told.answered(&change, &repeats, outcome)),
@@ -324,6 +350,7 @@ fn applied_one_noting(
                     trace: proposal.trace.map(Into::into),
                 }),
                 collected,
+                touched,
             )
         }
     };
@@ -402,6 +429,16 @@ impl Machine {
                 state: State::default(),
             },
         };
+        let store = Keeper::open(&rows_beside(at))?;
+        let mut durable = None;
+        if let Some((position, state)) = store.read().map_err(io::Error::from)? {
+            kept = Kept {
+                applied: position.applied,
+                membership: position.membership.clone(),
+                state,
+            };
+            durable = Some(position);
+        }
         let aside = connection
             .query_row("SELECT meta, snapshot FROM set_aside", [], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
@@ -427,6 +464,8 @@ impl Machine {
             }
         }
         let on_disk = kept.applied;
+        drop(kept.state.take_touched());
+        let mut replay_touched = Touched::default();
         let purged = {
             use openraft::storage::RaftLogStorage;
             log.get_log_state()
@@ -473,7 +512,8 @@ impl Machine {
                     held = Some(why);
                     break;
                 }
-                applied_one(&mut kept, &told, entry)?;
+                let (_, _, _, touched) = applied_one_noting(&mut kept, &told, entry)?;
+                replay_touched.then(touched);
                 replayed += 1;
             }
             tracing::info!(
@@ -525,7 +565,16 @@ impl Machine {
             bringing_up: true,
             brought_up: 0,
             copied: 0,
+            store: Some(store),
+            keeping: None,
+            touched: replay_touched,
         };
+        if crate::rules_of(&machine.kept.state) >= KEY_ORDER && machine.held.is_none() {
+            if durable.is_none() {
+                machine.touched = Touched::every_kind();
+            }
+            machine.start_keeping(durable)?;
+        }
         if let Some(why) = &machine.held {
             tracing::error!(at = ?machine.kept.applied, "this node is held up: {why}");
         }
@@ -543,9 +592,75 @@ impl Machine {
         Arc::clone(&self.shared)
     }
 
-    /// Keeps the state on disk, as one statement: the row is the old state or
-    /// the new one, never a part of either.
+    /// Keeps the state on disk and waits until it is: in the store of rows
+    /// once the state stands at [`KEY_ORDER`], else whole.
     fn keep(&mut self) -> io::Result<()> {
+        if self.keeping.is_none() {
+            return self.keep_whole();
+        }
+        self.ready();
+        self.hand();
+        let at = self.position();
+        if let Some(keeping) = &mut self.keeping {
+            keeping.kept(&at)?;
+        }
+        self.on_disk = self.kept.applied;
+        self.since_kept = 0;
+        self.kept_when = Instant::now();
+        Ok(())
+    }
+
+    /// Where the state as applied stands.
+    fn position(&self) -> KeptAt {
+        KeptAt {
+            applied: self.kept.applied,
+            membership: self.kept.membership.clone(),
+        }
+    }
+
+    /// Starts keeping the state in its store of rows, which stands at
+    /// `durable`: from now on the state is kept there, off the apply step.
+    fn start_keeping(&mut self, durable: Option<KeptAt>) -> io::Result<()> {
+        let Some(store) = self.store.take() else {
+            return Ok(());
+        };
+        self.keeping = Some(keeping::Keeping::start(
+            store,
+            durable,
+            Arc::clone(&self.kept_at),
+        )?);
+        tracing::info!(at = ?self.kept.applied, "the state is kept by rows from here on, off the apply step");
+        Ok(())
+    }
+
+    /// Hands the keeper what the changes since the last hand touched, with
+    /// the version readers hold when it stands where the state as applied
+    /// does (always, right after a batch is handed over), else a copy of the
+    /// state as applied. Never waits.
+    fn hand(&mut self) {
+        let Some(keeping) = &mut self.keeping else {
+            self.touched = Touched::default();
+            return;
+        };
+        let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
+        let published = {
+            let current = self.shared.current.borrow();
+            (current.at.0 == at).then(|| Arc::clone(&current.state))
+        };
+        let state = published.unwrap_or_else(|| Arc::new(self.kept.state.clone()));
+        keeping.hand(keeping::Hand {
+            at: KeptAt {
+                applied: self.kept.applied,
+                membership: self.kept.membership.clone(),
+            },
+            touched: std::mem::take(&mut self.touched),
+            state,
+        });
+    }
+
+    /// Keeps the state on disk whole, as one statement: the row is the old
+    /// state or the new one, never a part of either.
+    fn keep_whole(&mut self) -> io::Result<()> {
         self.ready();
         let applied = serde_json::to_string(&self.kept.applied).map_err(io)?;
         let membership = serde_json::to_string(&self.kept.membership).map_err(io)?;
@@ -876,8 +991,11 @@ impl RaftStateMachine<Types> for Machine {
                 }
                 continue;
             }
-            let (outcome, told, collected) =
+            let (outcome, told, collected, touched) =
                 applied_one_noting(&mut self.kept, &self.shared.told, entry)?;
+            if self.keeping.is_some() {
+                self.touched.then(touched);
+            }
             if let Some(told) = &told {
                 self.unpublished.push((told.change.clone(), collected));
             }
@@ -888,6 +1006,20 @@ impl RaftStateMachine<Types> for Machine {
             }
         }
         self.hand_over();
+        if self.keeping.is_none()
+            && self.held.is_none()
+            && crate::rules_of(&self.shared.current.borrow().state) >= KEY_ORDER
+        {
+            let durable = match &self.store {
+                Some(store) => store.position().map_err(io::Error::from)?,
+                None => None,
+            };
+            if durable.is_none() {
+                self.touched = Touched::every_kind();
+            }
+            self.start_keeping(durable)?;
+        }
+        self.hand();
         for agreed in agreed {
             self.shared.agreed.send(agreed);
         }
@@ -896,7 +1028,10 @@ impl RaftStateMachine<Types> for Machine {
         }
         tokio::task::yield_now().await;
         self.ready();
-        if self.since_kept >= self.keep_after_entries || self.kept_when.elapsed() >= KEEP_AFTER {
+        if self.keeping.is_none()
+            && (self.since_kept >= self.keep_after_entries
+                || self.kept_when.elapsed() >= KEEP_AFTER)
+        {
             self.keep()?;
         }
         Ok(())
@@ -943,7 +1078,27 @@ impl RaftStateMachine<Types> for Machine {
         self.base = None;
         self.next = None;
         self.behind = false;
-        self.keep()?;
+        let by_rows = crate::rules_of(&self.kept.state) >= KEY_ORDER
+            && (self.keeping.is_some() || self.store.is_some());
+        if by_rows {
+            drop(self.kept.state.take_touched());
+            self.touched = Touched::every_kind();
+            self.publish();
+            if self.keeping.is_none() {
+                let durable = match &self.store {
+                    Some(store) => store.position().map_err(io::Error::from)?,
+                    None => None,
+                };
+                self.start_keeping(durable)?;
+            }
+            self.keep()?;
+            self.shared.installed.fetch_add(1, Ordering::AcqRel);
+            return Ok(());
+        }
+        if self.keeping.is_some() {
+            tracing::error!(at = ?meta.last_log_id, "a snapshot below the rules a store of rows holds a state from is installed over one kept by rows: it is kept whole, and the store's older position still wins when the node starts again");
+        }
+        self.keep_whole()?;
         self.shared.installed.fetch_add(1, Ordering::AcqRel);
         self.publish();
         Ok(())
@@ -1009,3 +1164,6 @@ mod compact_tests;
 
 #[cfg(test)]
 mod same_tests;
+
+#[cfg(test)]
+mod keeping_tests;

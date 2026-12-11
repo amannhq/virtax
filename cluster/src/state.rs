@@ -116,22 +116,14 @@
 pub mod declare;
 pub mod derived;
 pub mod images;
-#[cfg_attr(
-    not(any(test, feature = "keeper-rig")),
-    expect(dead_code, reason = "no node keeps its state here until rules 5")
+#[allow(
+    dead_code,
+    reason = "a node keeps its state here from rules 5 alone; tests and the power-cut rig use the rest"
 )]
-#[cfg_attr(
-    feature = "keeper-rig",
-    allow(dead_code, reason = "the power-cut rig uses a part of it")
-)]
-mod keeper;
-#[cfg_attr(
-    not(any(test, feature = "keeper-rig")),
-    expect(dead_code, reason = "the keeper, beside it, is its first user")
-)]
-#[cfg_attr(
-    feature = "keeper-rig",
-    allow(dead_code, reason = "the power-cut rig uses a part of it")
+pub(crate) mod keeper;
+#[allow(
+    dead_code,
+    reason = "the keeper, beside it, uses a part of it outside tests"
 )]
 mod keys;
 pub mod kinds;
