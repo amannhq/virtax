@@ -1830,13 +1830,17 @@ pub(super) fn forget_machine(state: &mut State, machine: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Outcome, apply};
+    use super::super::{Outcome, apply_to};
     use super::*;
-    use crate::state::{Certificates, Hosts, Zones};
+    use crate::state::{Certificates, Hosts, State, Zones};
     use proto::change::Change;
 
+    fn apply(state: &mut State, change: proto::Change) -> Outcome {
+        apply_to(state, change)
+    }
+
     fn run(state: &mut State, change: Change) -> Outcome {
-        super::super::apply_to(
+        apply(
             state,
             proto::Change {
                 change: Some(change),
@@ -2489,7 +2493,7 @@ mod tests {
     #[should_panic(expected = "the change writes a table")]
     fn an_account_is_never_applied_to_the_rest_of_a_state_alone() {
         let mut rest = proto::State::default();
-        let _ = apply(
+        let _ = super::super::apply(
             &mut rest,
             proto::Change {
                 change: Some(Change::AcmeAccount(proto::AcmeAccount {

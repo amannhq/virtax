@@ -1,7 +1,12 @@
 use super::super::{Outcome, apply_to};
 use super::*;
 use crate::state::Hosts;
+use crate::state::State;
 use proto::change::Change;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 
 fn host(id: &str, hostname: &str, machine: &str) -> proto::Host {
     proto::Host {
@@ -42,7 +47,7 @@ fn a_host_whose_machine_is_removed_points_at_nothing_and_keeps_its_name_and_cert
             .expect("the host stays")
     };
     let ready = of(&state, "h-1").ready;
-    let removed = apply_to(
+    let removed = apply(
         &mut state,
         proto::Change {
             change: Some(Change::RemoveMachine(proto::RemoveMachine {

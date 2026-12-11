@@ -3,8 +3,12 @@ use super::*;
 use crate::state::State;
 use proto::change::Change;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn run(state: &mut State, change: Change) -> proto::Host {
-    let outcome = apply_to(
+    let outcome = apply(
         state,
         proto::Change {
             change: Some(change),

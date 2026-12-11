@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -29,7 +33,7 @@ fn refused(outcome: Outcome) -> String {
 }
 
 fn store(state: &mut State, names: &[&str], made: i64) {
-    done(apply_to(
+    done(apply(
         state,
         change(Change::CreateStore(proto::CreateStore {
             id: String::from("sto_1"),
@@ -64,7 +68,7 @@ fn a_secret_says_when_its_value_was_last_set() {
         set_times(&state),
         [(String::from("a"), 100), (String::from("b"), 100)]
     );
-    done(apply_to(
+    done(apply(
         &mut state,
         change(Change::SetSecret(proto::SetSecret {
             secret: Some(secret("b")),
@@ -76,7 +80,7 @@ fn a_secret_says_when_its_value_was_last_set() {
         set_times(&state),
         [(String::from("a"), 100), (String::from("b"), 200)]
     );
-    done(apply_to(
+    done(apply(
         &mut state,
         change(Change::SetAllSecrets(proto::SetAllSecrets {
             store: String::from("sto_1"),
@@ -85,7 +89,7 @@ fn a_secret_says_when_its_value_was_last_set() {
         })),
     ));
     assert_eq!(set_times(&state), [(String::from("a"), 300)]);
-    done(apply_to(
+    done(apply(
         &mut state,
         change(Change::RemoveSecret(proto::RemoveSecret {
             secret: Some(secret("a")),
@@ -99,7 +103,7 @@ fn a_secret_a_certificate_names_cannot_be_removed() {
     for (certificate, key) in [("cert", "other"), ("other", "cert")] {
         let mut state = State::default();
         store(&mut state, &["cert", "other"], 100);
-        done(apply_to(
+        done(apply(
             &mut state,
             change(Change::GivenCertificate(proto::GivenCertificate {
                 id: String::from("crt_1"),
@@ -110,7 +114,7 @@ fn a_secret_a_certificate_names_cannot_be_removed() {
             })),
         ));
         assert_eq!(
-            refused(apply_to(
+            refused(apply(
                 &mut state,
                 change(Change::RemoveSecret(proto::RemoveSecret {
                     secret: Some(secret("cert")),
@@ -125,7 +129,7 @@ fn a_secret_a_certificate_names_cannot_be_removed() {
             }
         );
         assert_eq!(
-            refused(apply_to(
+            refused(apply(
                 &mut state,
                 change(Change::SetAllSecrets(proto::SetAllSecrets {
                     store: String::from("sto_1"),

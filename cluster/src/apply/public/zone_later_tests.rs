@@ -4,8 +4,12 @@ use crate::state::State;
 use proto::change::Change;
 use proto::own_name::Program;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn run(state: &mut State, change: Change) {
-    let outcome = apply_to(
+    let outcome = apply(
         state,
         proto::Change {
             change: Some(change),
