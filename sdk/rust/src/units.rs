@@ -28,26 +28,26 @@ impl Bytes {
 
     /// This many KiB (1024 bytes each).
     #[must_use]
-    pub const fn kib(count: u64) -> Self {
-        Self(count.saturating_mul(KIB))
+    pub const fn kib(count: u32) -> Self {
+        Self(count as u64 * KIB)
     }
 
     /// This many MiB (2²⁰ bytes each).
     #[must_use]
-    pub const fn mib(count: u64) -> Self {
-        Self(count.saturating_mul(MIB))
+    pub const fn mib(count: u32) -> Self {
+        Self(count as u64 * MIB)
     }
 
     /// This many GiB (2³⁰ bytes each).
     #[must_use]
-    pub const fn gib(count: u64) -> Self {
-        Self(count.saturating_mul(GIB))
+    pub const fn gib(count: u32) -> Self {
+        Self(count as u64 * GIB)
     }
 
     /// This many TiB (2⁴⁰ bytes each).
     #[must_use]
-    pub const fn tib(count: u64) -> Self {
-        Self(count.saturating_mul(TIB))
+    pub const fn tib(count: u16) -> Self {
+        Self(count as u64 * TIB)
     }
 
     /// The size in bytes.

@@ -7,7 +7,7 @@ use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use crate::certificates::{Certificate, CertificateSource, Issuer, IssuerFound, IssuerList};
 use crate::disk::{Disk, DiskState, ImageSays};
 use crate::error::{
-    AskedPort, Conflict, Error, Exhausted, Forbidden, Invalid, Missing, Unavailable, Unready,
+    AskedPort, Conflict, Error, Exhausted, Forbidden, Given, Invalid, Missing, Unavailable, Unready,
 };
 use crate::hosts::{Host, HostDns, HostTarget};
 use crate::machine::{
@@ -464,6 +464,13 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
             out.field("zone", zone)
         }
         Invalid::NoIssuer | Invalid::NotAKey => Ok(()),
+        Invalid::NotAsGiven { field, given } => {
+            out.field("field", field)?;
+            match given {
+                Given::Span(span) => out.field("given", &format!("{span:?}")),
+                Given::Total(total) => out.field("given", total),
+            }
+        }
         Invalid::OutsideZones { hostname } | Invalid::CannotProveWildcard { hostname } => {
             out.field("hostname", hostname)
         }

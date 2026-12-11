@@ -58,7 +58,7 @@ export function portOrRangeOut(wire: W): number | { from: number; to: number } {
 }
 
 export function portOrRangeIn(port: number | { from: number; to: number }): W {
-  return typeof port === "number" ? { port } : { ports: { from: port.from, to: port.to } };
+  return typeof port === "object" && port !== null ? { ports: { from: port.from, to: port.to } } : { port };
 }
 
 function ruleOut(wire: W): Rule {

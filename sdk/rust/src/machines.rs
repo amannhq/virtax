@@ -14,7 +14,7 @@ use crate::machine::{
 use crate::point::{Point, ReadyPoint};
 use crate::units::Bytes;
 use crate::wait::{Arriving, Until, Watch};
-use crate::wire::{Describing, Matching, describing, matching, sends};
+use crate::wire::{self, Carried, Describing, Matching, describing, matching, sends};
 
 impl Client {
     /// Making and finding machines.
@@ -410,8 +410,9 @@ impl MachineHandle {
     /// As [`get`](Self::get) and [`resize`](Self::resize).
     pub async fn add_cpus(&self, more: u32) -> Result<Machine, Error> {
         let now = self.get().await?;
+        let total = u128::from(now.shape.cpus) + u128::from(more);
         self.resize()
-            .cpus(now.shape.cpus.saturating_add(more))
+            .cpus(wire::as_given("cpus", Carried::Total(total))?)
             .await
     }
 
@@ -425,8 +426,9 @@ impl MachineHandle {
     /// As [`get`](Self::get) and [`resize`](Self::resize).
     pub async fn add_memory(&self, more: Bytes) -> Result<Machine, Error> {
         let now = self.get().await?;
+        let total = u128::from(now.shape.memory.get()) + u128::from(more.get());
         self.resize()
-            .memory(now.shape.memory.saturating_add(more))
+            .memory(Bytes::new(wire::as_given("memory", Carried::Total(total))?))
             .await
     }
 
@@ -520,14 +522,10 @@ impl MachineHandle {
     async fn next_name(&self, kind: &str) -> Result<String, Error> {
         let now = self.get().await?;
         let taken: Vec<&str> = now.shape.devices.iter().map(Device::name).collect();
-        let mut index = 0_usize;
-        loop {
-            let name = format!("{kind}{index}");
-            if !taken.contains(&name.as_str()) {
-                return Ok(name);
-            }
-            index = index.saturating_add(1);
-        }
+        Ok((0_usize..)
+            .map(|index| format!("{kind}{index}"))
+            .find(|name| !taken.contains(&name.as_str()))
+            .unwrap_or_default())
     }
 }
 
@@ -958,7 +956,7 @@ pub struct Stop {
     client: Client,
     id: MachineId,
     force: Option<bool>,
-    grace: Option<u64>,
+    grace: Option<Duration>,
 }
 
 impl Stop {
@@ -968,10 +966,11 @@ impl Stop {
         self
     }
 
-    /// Gives a running machine this long to shut down by itself before it is ended; ten seconds unless said.
-    /// Whole seconds count.
+    /// Gives a running machine this long to shut down by itself before it is ended; ten seconds unless said. In
+    /// whole seconds: a span with a part of a second is refused, [`Invalid::NotAsGiven`](crate::Invalid::NotAsGiven),
+    /// before anything is sent.
     pub fn grace(mut self, grace: Duration) -> Self {
-        self.grace = Some(grace.as_secs());
+        self.grace = Some(grace);
         self
     }
 
@@ -980,17 +979,23 @@ impl Stop {
         Ok(crate::Wanted::from_wire(wanted.into_inner()))
     }
 
-    fn request(&self) -> api::StopRequest {
-        api::StopRequest {
+    fn request(&self) -> Result<api::StopRequest, Error> {
+        Ok(api::StopRequest {
             machine: self.id.clone().into(),
             force: self.force,
-            grace: self.grace,
-        }
+            grace: self
+                .grace
+                .map(|grace| wire::as_given("grace", Carried::Seconds(grace)))
+                .transpose()?,
+        })
     }
 
     /// Asks, then waits until the machine has stopped: see [`Arriving`].
     pub fn wait(self) -> Arriving {
-        let request = self.request();
+        let request = match self.request() {
+            Ok(request) => request,
+            Err(refused) => return Arriving::refused(refused),
+        };
         let client = self.client.clone();
         let id = self.id.clone();
         Arriving::new(
@@ -1007,7 +1012,7 @@ impl Stop {
 }
 
 sends!(Stop => crate::Wanted, |this| {
-    let request = this.request();
+    let request = this.request()?;
     Stop::ask(&this.client, request).await
 });
 
@@ -1059,25 +1064,30 @@ impl Move {
 
     /// Holds the machine still for the switch for no longer than this, such as 50 ms, rather than what the cluster
     /// is set to. The rounds of the move aim at it, or at the cluster's aim when that is shorter, and a switch that
-    /// cannot be done within it is called off: the machine runs on where it was. Whole milliseconds count.
+    /// cannot be done within it is called off: the machine runs on where it was. In whole milliseconds: a span with a
+    /// part of a millisecond is refused, [`Invalid::NotAsGiven`](crate::Invalid::NotAsGiven), before anything is sent.
     pub fn held_still_at_most(mut self, span: Duration) -> Self {
         self.held_still_at_most = Some(span);
         self
     }
 
-    fn request(&self) -> api::MoveRequest {
-        api::MoveRequest {
+    fn request(&self) -> Result<api::MoveRequest, Error> {
+        Ok(api::MoveRequest {
             machine: self.id.clone().into(),
             to: self.to.clone().map(String::from),
             held_still_at_most: self
                 .held_still_at_most
-                .map(|span| i64::try_from(span.as_millis()).unwrap_or(i64::MAX)),
-        }
+                .map(|span| wire::as_given("held_still_at_most", Carried::Millis(span)))
+                .transpose()?,
+        })
     }
 
     /// Asks, then waits until the machine runs, or is paused, where it went: see [`Arriving`].
     pub fn wait(self) -> Arriving {
-        let request = self.request();
+        let request = match self.request() {
+            Ok(request) => request,
+            Err(refused) => return Arriving::refused(refused),
+        };
         let client = self.client.clone();
         let id = self.id.clone();
         Arriving::new(
@@ -1094,7 +1104,7 @@ impl Move {
 }
 
 sends!(Move => Machine, |this| {
-    let request = this.request();
+    let request = this.request()?;
     let placed = this.client.services.machine.clone().r#move(request).await?;
     Ok(Machine::from_wire(placed.into_inner()))
 });

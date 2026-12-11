@@ -1,6 +1,7 @@
 import * as grpc from "@grpc/grpc-js";
 import * as loader from "@grpc/proto-loader";
 import protobuf from "protobufjs";
+import { asGiven } from "./given.js";
 import { lookup } from "node:dns/promises";
 import { connect as handshake } from "node:tls";
 import { existsSync, readdirSync } from "node:fs";
@@ -481,6 +482,11 @@ export class Wire {
     const operation = `${service}.${name}`;
     const watching = quiet ? undefined : watcher;
     request = watching?.sending?.(operation, request) ?? request;
+    try {
+      asGiven(protos().root, found.path, request);
+    } catch (refusal) {
+      return Promise.reject(refusal);
+    }
     watching?.started(operation);
     const waiting = new Waiting();
     return new Promise((resolve, reject) => {
@@ -562,6 +568,7 @@ export class Wire {
       void (async () => {
         try {
           for await (const request of requests) {
+            asGiven(protos().root, found.path, request);
             if (!call.write(request)) await new Promise((drained) => call.once("drain", drained));
           }
           call.end();
@@ -575,6 +582,13 @@ export class Wire {
 
   stream(service: string, name: string, request: object, cancel?: Cancel): AsyncIterable<any> {
     const found = method(service, name);
+    try {
+      asGiven(protos().root, found.path, request);
+    } catch (refusal) {
+      return (async function* () {
+        throw refusal;
+      })();
+    }
     const { call: options, signal } = this.#options(cancel);
     const waiting = new Waiting();
     const open = async () => {
@@ -589,6 +603,7 @@ export class Wire {
   /** Opens a server stream and answers once the server has started it, so that what happens from then on is in it. */
   async follow(service: string, name: string, request: object, cancel?: Cancel): Promise<AsyncIterable<any>> {
     const found = method(service, name);
+    asGiven(protos().root, found.path, request);
     const { call: options, signal } = this.#options(cancel);
     const waiting = new Waiting();
     const client = await this.#ready(waiting, signal);
@@ -631,6 +646,7 @@ export class Wire {
       answers: this.#answers(`${service}.${name}`, async () => call, signal, new Waiting(), false),
       send: (request) =>
         new Promise<void>((resolve, reject) => {
+          asGiven(protos().root, found.path, request);
           call.write(request, (error: Error | null | undefined) => (error ? reject(error) : resolve()));
         }),
       end: async () => {
