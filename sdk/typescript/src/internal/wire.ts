@@ -66,6 +66,8 @@ export function outsideHost(endpoint: string): string | undefined {
 }
 
 export interface Watcher {
+  /** Called as any call begins, quiet ones too; it refuses the call by throwing, and may give options for it. */
+  opening?(): grpc.CallOptions | undefined;
   sending?(operation: string, request: object): object;
   started(operation: string): void;
   answered(operation: string, answer: unknown): void;
@@ -473,7 +475,7 @@ export class Wire {
 
   #options(cancel?: Cancel): { call: grpc.CallOptions; signal: AbortSignal | undefined } {
     if (this.#closed) throw new VirtaxError({ class: "unavailable", code: "closed", message: "the client is closed" });
-    return { call: {}, signal: cancel?.signal };
+    return { call: watcher?.opening?.() ?? {}, signal: cancel?.signal };
   }
 
   unary(service: string, name: string, request: object, cancel?: Cancel, quiet = false): Promise<any> {
