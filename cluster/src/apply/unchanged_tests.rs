@@ -320,11 +320,15 @@ fn a_memory_layer_here_or_gone_is_skipped_only_when_the_record_says_so_already()
     for kept in [None, Some(vec![]), Some(vec!["w1"]), Some(vec!["w1", "w2"])] {
         let mut state = base.clone();
         if let Some(here) = kept {
-            assert!(state.put::<crate::state::Layers>(proto::StoredLayer {
-                layer: Some(memory_layer("m1.mem")),
-                whole: false,
-                here: here.into_iter().map(String::from).collect(),
-            }).is_ok_and(|before| before.is_none()));
+            assert!(
+                state
+                    .put::<crate::state::Layers>(proto::StoredLayer {
+                        layer: Some(memory_layer("m1.mem")),
+                        whole: false,
+                        here: here.into_iter().map(String::from).collect(),
+                    })
+                    .is_ok_and(|before| before.is_none())
+            );
         }
         let state = settled(state);
         for name in ["m1.mem", "other"] {

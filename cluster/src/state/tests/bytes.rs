@@ -153,7 +153,10 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     ];
     let others = [
         ("volumes", vec![proto::Volume::default().encode_to_vec()]),
-        ("layers", vec![proto::StoredLayer::default().encode_to_vec()]),
+        (
+            "layers",
+            vec![proto::StoredLayer::default().encode_to_vec()],
+        ),
     ];
     let reference = prost_whole_with(&rest, &accounts, &others);
     let state = State::decode(&reference).expect("read");

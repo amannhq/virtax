@@ -184,7 +184,10 @@ fn a_switch_as_expected_places_the_machine_on_the_worker_it_moves_to_with_its_vo
  {
     let mut state = moving();
     assert_eq!(state.machines[0].on.as_deref(), Some("w1"));
-    let answer = done(apply_to(&mut state, change(Change::Switch(switch(&[7, 9])))));
+    let answer = done(apply_to(
+        &mut state,
+        change(Change::Switch(switch(&[7, 9]))),
+    ));
     let placed: proto::Placed = answer.decode().unwrap();
     assert_eq!(placed.on.as_deref(), Some("w2"));
     assert_eq!(placed.moving, None);
@@ -329,7 +332,10 @@ fn a_switch_that_arrives_after_its_move_was_called_off_is_refused_and_changes_no
 fn a_call_off_that_reaches_the_cluster_after_the_switch_was_agreed_is_refused_and_changes_nothing()
 {
     let mut state = moving();
-    done(apply_to(&mut state, change(Change::Switch(switch(&[7, 9])))));
+    done(apply_to(
+        &mut state,
+        change(Change::Switch(switch(&[7, 9]))),
+    ));
     let switched = state.clone();
     let outcome = apply_to(
         &mut state,
@@ -405,7 +411,10 @@ fn back() -> proto::Change {
 fn switched(rules: u32) -> State {
     let mut state = moving();
     state.rules = rules;
-    done(apply_to(&mut state, change(Change::Switch(switch(&[7, 9])))));
+    done(apply_to(
+        &mut state,
+        change(Change::Switch(switch(&[7, 9]))),
+    ));
     state
 }
 
@@ -560,7 +569,10 @@ fn a_stop_ends_arriving_and_a_start_afterwards_is_not_brought_back() {
 #[test]
 fn after_the_switch_the_worker_it_left_reports_of_the_machine_no_more() {
     let mut state = moving();
-    done(apply_to(&mut state, change(Change::Switch(switch(&[7, 9])))));
+    done(apply_to(
+        &mut state,
+        change(Change::Switch(switch(&[7, 9]))),
+    ));
     let outcome = apply_to(
         &mut state,
         report(
@@ -910,7 +922,10 @@ fn an_unplugged_disk_stays_held_by_its_worker_until_it_lets_it_go_and_no_other_w
             held_still_at_most: None,
         })),
     ));
-    done(apply_to(&mut state, change(Change::Switch(switch(&[7, 9])))));
+    done(apply_to(
+        &mut state,
+        change(Change::Switch(switch(&[7, 9]))),
+    ));
     assert_eq!(state.machines[0].on.as_deref(), Some("w2"));
     let before = state.clone();
     let outcome = apply_to(&mut state, plug_d2());
@@ -1107,10 +1122,7 @@ fn the_volumes_an_operator_looks_at_say_who_has_them_and_what_each_layer_is() {
     let mut state = plugged();
     transition(&mut state, 3, Phase::Stopped);
     use proto::volumes_request::Of;
-    let looked = volumes_looked(
-        &state,
-        Some(&Of::Layer(String::from(LIVE))),
-    );
+    let looked = volumes_looked(&state, Some(&Of::Layer(String::from(LIVE))));
     assert_eq!(looked.len(), 1);
     let d1 = &looked[0];
     assert_eq!(
@@ -1123,10 +1135,7 @@ fn the_volumes_an_operator_looks_at_say_who_has_them_and_what_each_layer_is() {
         (LIVE, true, false, 2),
         "the live layer with the two places w1 was granted"
     );
-    let by_disk = volumes_looked(
-        &state,
-        Some(&Of::Disk(String::from("d2"))),
-    );
+    let by_disk = volumes_looked(&state, Some(&Of::Disk(String::from("d2"))));
     assert_eq!(by_disk.len(), 1);
     assert_eq!(by_disk[0].chain.last().map(|layer| layer.segments), Some(0));
     assert_eq!(
@@ -1182,7 +1191,10 @@ fn switched_in(rules: u32, phase: Phase) -> State {
     state.rules = rules;
     state.machines[0].set_phase(phase);
     state.machines[0].set_wanted(phase);
-    done(apply_to(&mut state, change(Change::Switch(switch(&[7, 9])))));
+    done(apply_to(
+        &mut state,
+        change(Change::Switch(switch(&[7, 9]))),
+    ));
     assert_eq!(
         (state.machines[0].on.as_deref(), state.machines[0].phase()),
         (Some("w2"), phase)
@@ -1217,10 +1229,7 @@ fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_t
                 state == expected,
                 "the phase it has changes nothing but arriving (rules {rules}, {phase:?})"
             );
-            assert_eq!(
-                crate::apply::not_let_go(&state, "d1"),
-                None
-            );
+            assert_eq!(crate::apply::not_let_go(&state, "d1"), None);
             assert!(
                 crate::proposer::changes_nothing(&state, &told_phase(2, phase)).is_some(),
                 "told again once it arrived, the phase changes nothing and is not proposed"
@@ -1233,14 +1242,8 @@ fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_t
 fn a_machine_switched_while_it_runs_is_copied_and_captured_once_its_worker_tells_it_runs() {
     let mut state = switched_in(2, Phase::Running);
     done(apply_to(&mut state, told_phase(1, Phase::Running)));
-    assert_eq!(
-        crate::apply::not_let_go(&state, "d1"),
-        None
-    );
-    assert_eq!(
-        crate::apply::not_whole(&state, "d1"),
-        None
-    );
+    assert_eq!(crate::apply::not_let_go(&state, "d1"), None);
+    assert_eq!(crate::apply::not_whole(&state, "d1"), None);
     done(apply_to(
         &mut state,
         change(Change::CopyDisk(proto::CopyDisk {

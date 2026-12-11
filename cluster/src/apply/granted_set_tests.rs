@@ -46,17 +46,21 @@ fn state(taken: &[u64]) -> State {
         })),
     );
     assert!(matches!(joined, Outcome::Done(_)), "{joined:?}");
-    assert!(state.put::<crate::state::Volumes>(proto::Volume {
-        name: String::from("v"),
-        chain: ["other", "live"]
-            .into_iter()
-            .map(|name| proto::ChainLayer {
-                layer: String::from(name),
+    assert!(
+        state
+            .put::<crate::state::Volumes>(proto::Volume {
+                name: String::from("v"),
+                chain: ["other", "live"]
+                    .into_iter()
+                    .map(|name| proto::ChainLayer {
+                        layer: String::from(name),
+                        ..Default::default()
+                    })
+                    .collect(),
                 ..Default::default()
             })
-            .collect(),
-        ..Default::default()
-    }).is_ok_and(|before| before.is_none()));
+            .is_ok_and(|before| before.is_none())
+    );
     if !taken.is_empty() {
         let held = apply_to(&mut state, granted("other", taken));
         assert!(matches!(held, Outcome::Done(_)), "{held:?}");

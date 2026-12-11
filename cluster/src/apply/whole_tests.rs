@@ -45,20 +45,24 @@ fn free() -> Option<Use> {
 /// Disk d1 whose frozen layer l0 has the places `segments`, and its live
 /// layer l1, open on `open`.
 fn with(open: &str, segments: Vec<proto::Segment>) -> State {
-    crate::apply::state_of(proto::State {
-        segments,
-        ..Default::default()
-    }, vec![proto::Volume {
+    crate::apply::state_of(
+        proto::State {
+            segments,
+            ..Default::default()
+        },
+        vec![proto::Volume {
             name: String::from("d1"),
             size: 1 << 30,
             chain: vec![chain_layer(LAYER, Is::Frozen), chain_layer("l1", Is::Live)],
             open: Some(String::from(open)),
             held: Some(String::from(open)),
             left: None,
-        }], vec![proto::StoredLayer {
+        }],
+        vec![proto::StoredLayer {
             layer: Some(disk_layer(LAYER)),
             ..Default::default()
-        }])
+        }],
+    )
 }
 
 fn whole(by: &str, of: Option<&[u64]>) -> proto::Change {
@@ -98,12 +102,20 @@ fn is_whole(state: &State) -> bool {
 /// Applies `report` at the third rules and at the fourth, both done and the
 /// layer whole by both, and answers the two states.
 fn third_and_fourth(state: &State, report: &proto::Change) -> (State, State) {
-    let mut third = { let mut copy = state.clone(); copy.rules = 3; copy };
+    let mut third = {
+        let mut copy = state.clone();
+        copy.rules = 3;
+        copy
+    };
     assert!(matches!(
         apply_to(&mut third, report.clone()),
         Outcome::Done(_)
     ));
-    let mut fourth = { let mut copy = state.clone(); copy.rules = 4; copy };
+    let mut fourth = {
+        let mut copy = state.clone();
+        copy.rules = 4;
+        copy
+    };
     let outcome = apply_to(&mut fourth, report.clone());
     assert!(
         matches!(outcome, Outcome::Done(_)),
@@ -119,7 +131,11 @@ fn under_the_third_rules_the_places_change_nothing() {
         "w1",
         vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
     );
-    let mut named = { let mut copy = state.clone(); copy.rules = 3; copy };
+    let mut named = {
+        let mut copy = state.clone();
+        copy.rules = 3;
+        copy
+    };
     let mut plain = named.clone();
     apply_to(&mut named, whole("w1", Some(&[1])));
     apply_to(&mut plain, whole("w1", None));
@@ -212,21 +228,28 @@ fn a_named_place_of_another_layer_stays_that_layers_and_the_report_frees_nothing
         ],
     );
     let mut state = state;
-    assert!(state.put::<crate::state::Volumes>(proto::Volume {
-        name: String::from("d2"),
-        size: 1 << 30,
-        chain: vec![
-            chain_layer("other", Is::Frozen),
-            chain_layer("another", Is::Live),
-        ],
-        open: Some(String::from("w1")),
-        held: Some(String::from("w1")),
-        left: None,
-    }).is_ok_and(|before| before.is_none()));
+    assert!(
+        state
+            .put::<crate::state::Volumes>(proto::Volume {
+                name: String::from("d2"),
+                size: 1 << 30,
+                chain: vec![
+                    chain_layer("other", Is::Frozen),
+                    chain_layer("another", Is::Live),
+                ],
+                open: Some(String::from("w1")),
+                held: Some(String::from("w1")),
+                left: None,
+            })
+            .is_ok_and(|before| before.is_none())
+    );
     let (third, fourth) = third_and_fourth(&state, &whole("w1", Some(&[1, 2, 3])));
     assert!(
-        third
-            == { let mut copy = fourth.clone(); copy.rules = 3; copy }
+        third == {
+            let mut copy = fourth.clone();
+            copy.rules = 3;
+            copy
+        }
     );
     assert_eq!(
         uses(&fourth),
@@ -251,7 +274,13 @@ fn no_places_named_or_none_said_or_no_reporter_seal_as_before() {
         whole("", Some(&[1])),
     ] {
         let (third, fourth) = third_and_fourth(&state, &report);
-        assert!(third == { let mut copy = fourth; copy.rules = 3; copy });
+        assert!(
+            third == {
+                let mut copy = fourth;
+                copy.rules = 3;
+                copy
+            }
+        );
     }
 }
 
@@ -261,7 +290,11 @@ fn a_whole_told_twice_frees_only_what_was_granted_since_and_unnamed() {
         "w1",
         vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
     );
-    let mut fourth = { let mut copy = state; copy.rules = 4; copy };
+    let mut fourth = {
+        let mut copy = state;
+        copy.rules = 4;
+        copy
+    };
     apply_to(&mut fourth, whole("w1", Some(&[1, 2])));
     fourth.segments.push(place(3, held("w1", LAYER)));
     let again = change(Change::Reported(proto::Reported {
@@ -281,21 +314,25 @@ fn a_whole_told_twice_frees_only_what_was_granted_since_and_unnamed() {
 
 #[test]
 fn a_live_layer_written_by_two_workers_in_turn_is_sealed_whole_when_the_second_names_every_place() {
-    let mut state = crate::apply::state_of(proto::State {
-        rules: 4,
-        segments: vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
-        ..Default::default()
-    }, vec![proto::Volume {
+    let mut state = crate::apply::state_of(
+        proto::State {
+            rules: 4,
+            segments: vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
+            ..Default::default()
+        },
+        vec![proto::Volume {
             name: String::from("d1"),
             size: 1 << 30,
             chain: vec![chain_layer(LAYER, Is::Live)],
             open: Some(String::from("w1")),
             held: Some(String::from("w1")),
             left: None,
-        }], vec![proto::StoredLayer {
+        }],
+        vec![proto::StoredLayer {
             layer: Some(disk_layer(LAYER)),
             ..Default::default()
-        }]);
+        }],
+    );
     let mut moved = crate::apply::listed_volumes(&state)[0].clone();
     moved.open = Some(String::from("w2"));
     moved.held = Some(String::from("w2"));
@@ -332,38 +369,42 @@ fn done_whole(state: &mut State, by: &str, live: &str) {
 #[test]
 fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones() {
     let layer = memory_layer("m1.0");
-    let mut state = crate::apply::state_of(proto::State {
-        rules: 4,
-        regions: vec![proto::MachineRegion {
-            machine: String::from("m1"),
-            layers: vec![String::from("m1.0")],
+    let mut state = crate::apply::state_of(
+        proto::State {
+            rules: 4,
+            regions: vec![proto::MachineRegion {
+                machine: String::from("m1"),
+                layers: vec![String::from("m1.0")],
+                ..Default::default()
+            }],
+            segments: vec![
+                proto::Segment {
+                    on: String::from("pool"),
+                    at: 1,
+                    r#use: Some(Use::Held(proto::segment::Held {
+                        by: String::from("w1"),
+                        layer: Some(layer.clone()),
+                        ..Default::default()
+                    })),
+                },
+                proto::Segment {
+                    on: String::from("pool"),
+                    at: 2,
+                    r#use: Some(Use::Held(proto::segment::Held {
+                        by: String::from("w1"),
+                        layer: Some(layer.clone()),
+                        ..Default::default()
+                    })),
+                },
+            ],
             ..Default::default()
-        }],
-        segments: vec![
-            proto::Segment {
-                on: String::from("pool"),
-                at: 1,
-                r#use: Some(Use::Held(proto::segment::Held {
-                    by: String::from("w1"),
-                    layer: Some(layer.clone()),
-                    ..Default::default()
-                })),
-            },
-            proto::Segment {
-                on: String::from("pool"),
-                at: 2,
-                r#use: Some(Use::Held(proto::segment::Held {
-                    by: String::from("w1"),
-                    layer: Some(layer.clone()),
-                    ..Default::default()
-                })),
-            },
-        ],
-        ..Default::default()
-    }, Vec::new(), vec![proto::StoredLayer {
+        },
+        Vec::new(),
+        vec![proto::StoredLayer {
             layer: Some(layer.clone()),
             ..Default::default()
-        }]);
+        }],
+    );
     let report = change(Change::Reported(proto::Reported {
         reported: Some(Reported::Whole(layer.clone())),
         by: String::from("w1"),
@@ -432,30 +473,42 @@ fn sealed_state() -> Option<Use> {
 
 /// Point p1 whose state has the places `segments`.
 fn point_with(segments: Vec<proto::Segment>) -> State {
-    crate::apply::state_of(proto::State {
-        points: vec![model::Point {
-            id: String::from("p1"),
+    crate::apply::state_of(
+        proto::State {
+            points: vec![model::Point {
+                id: String::from("p1"),
+                ..Default::default()
+            }],
+            segments,
             ..Default::default()
-        }],
-        segments,
-        ..Default::default()
-    }, vec![proto::Volume {
+        },
+        vec![proto::Volume {
             name: String::from("d2"),
             size: 1 << 30,
             chain: vec![chain_layer("other", Is::Live)],
             open: Some(String::from("w1")),
             held: Some(String::from("w1")),
             left: None,
-        }], Vec::new())
+        }],
+        Vec::new(),
+    )
 }
 
 fn kept_both(state: &State, report: &proto::Change) -> (State, State) {
-    let mut third = { let mut copy = state.clone(); copy.rules = 3; copy };
+    let mut third = {
+        let mut copy = state.clone();
+        copy.rules = 3;
+        copy
+    };
     assert!(matches!(
         apply_to(&mut third, report.clone()),
         Outcome::Done(_)
     ));
-    let mut fourth = { let mut copy = state.clone(); copy.rules = 4; copy };
+    let mut fourth = {
+        let mut copy = state.clone();
+        copy.rules = 4;
+        copy
+    };
     let outcome = apply_to(&mut fourth, report.clone());
     assert!(
         matches!(outcome, Outcome::Done(_)),
@@ -473,8 +526,11 @@ fn a_points_kept_state_names_its_places_as_a_whole_layer_does() {
     let agree = point_with(vec![of_state("w1", held(), 1), of_state("w1", held(), 2)]);
     let (third, fourth) = kept_both(&agree, &kept_state(Some(&[1, 2])));
     assert!(
-        third
-            == { let mut copy = fourth.clone(); copy.rules = 3; copy },
+        third == {
+            let mut copy = fourth.clone();
+            copy.rules = 3;
+            copy
+        },
         "agreeing places: the same as before"
     );
     assert_eq!(uses(&fourth), [(1, sealed_state()), (2, sealed_state())]);
@@ -522,8 +578,11 @@ fn a_points_kept_state_names_its_places_as_a_whole_layer_does() {
     ]);
     let (third, fourth) = kept_both(&others, &kept_state(Some(&[1, 2])));
     assert!(
-        third
-            == { let mut copy = fourth.clone(); copy.rules = 3; copy }
+        third == {
+            let mut copy = fourth.clone();
+            copy.rules = 3;
+            copy
+        }
     );
     assert_eq!(
         uses(&fourth),
@@ -537,7 +596,11 @@ fn a_points_kept_state_names_its_places_as_a_whole_layer_does() {
 
     let (third, fourth) = kept_both(&unwritten, &kept_state(None));
     assert!(
-        third == { let mut copy = fourth; copy.rules = 3; copy },
+        third == {
+            let mut copy = fourth;
+            copy.rules = 3;
+            copy
+        },
         "none named, as after a restart: sealed as before"
     );
 }
@@ -560,14 +623,18 @@ fn a_whole_naming_hundreds_of_places_among_thousands_of_segments_seals_as_a_smal
             .collect();
     };
     let mut state = with("w1", Vec::new());
-    assert!(state.put::<crate::state::Volumes>(proto::Volume {
-        name: String::from("d2"),
-        size: 1 << 30,
-        chain: vec![chain_layer("other", Is::Live)],
-        open: Some(String::from("w2")),
-        held: Some(String::from("w2")),
-        left: None,
-    }).is_ok_and(|before| before.is_none()));
+    assert!(
+        state
+            .put::<crate::state::Volumes>(proto::Volume {
+                name: String::from("d2"),
+                size: 1 << 30,
+                chain: vec![chain_layer("other", Is::Live)],
+                open: Some(String::from("w2")),
+                held: Some(String::from("w2")),
+                left: None,
+            })
+            .is_ok_and(|before| before.is_none())
+    );
     segments(&mut state);
     let written: Vec<u64> = (0..WRITTEN).rev().collect();
     let (_, fits) = third_and_fourth(&state, &whole("w1", Some(&written)));

@@ -1172,7 +1172,11 @@ fn point_state(layer: &proto::StoredLayerName) -> Option<&str> {
 
 /// Finds the stored layer `layer`, or makes it last, and changes it with
 /// `change`, keeping its place.
-fn stored(state: &mut State, layer: proto::StoredLayerName, change: impl FnOnce(&mut proto::StoredLayer)) {
+fn stored(
+    state: &mut State,
+    layer: proto::StoredLayerName,
+    change: impl FnOnce(&mut proto::StoredLayer),
+) {
     let mut known = state
         .table::<Layers>()
         .get(&LayerKey::named(&layer))
@@ -1187,7 +1191,10 @@ fn stored(state: &mut State, layer: proto::StoredLayerName, change: impl FnOnce(
 }
 
 /// The stored layer `layer`, if the state has it.
-fn stored_layer<'a>(state: &'a State, layer: &proto::StoredLayerName) -> Option<&'a proto::StoredLayer> {
+fn stored_layer<'a>(
+    state: &'a State,
+    layer: &proto::StoredLayerName,
+) -> Option<&'a proto::StoredLayer> {
     state.table::<Layers>().get(&LayerKey::named(layer))
 }
 
@@ -3770,11 +3777,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 }
                 .into());
             };
-            if known
-                .chain
-                .iter()
-                .any(|known| known.layer == frozen.live)
-            {
+            if known.chain.iter().any(|known| known.layer == frozen.live) {
                 tracing::info!(
                     volume = frozen.frozen,
                     live = frozen.live,
@@ -5290,7 +5293,11 @@ mod tests {
         assert_eq!(held(&state), Vec::<String>::new());
         assert!(state.images.is_empty());
         assert!(state.taken.is_empty());
-        assert!(listed_layers(&state).iter().all(|layer| !layer.here.is_empty()));
+        assert!(
+            listed_layers(&state)
+                .iter()
+                .all(|layer| !layer.here.is_empty())
+        );
         from_image(&mut state, "d7");
         let made_again: model::Disk = done(resolve(&mut state, "d7", ALPINE));
         assert!(!made_again.ready);
@@ -5525,13 +5532,7 @@ mod tests {
         assert_eq!(moved.from.as_deref(), Some("m1.move.1"));
         assert_eq!(moved.phase(), Phase::Stopped);
         assert_eq!(moved.wanted(), Phase::Running);
-        assert_eq!(
-            volume(&state, "d1")
-                .unwrap()
-                .open
-                .as_deref(),
-            Some(other)
-        );
+        assert_eq!(volume(&state, "d1").unwrap().open.as_deref(), Some(other));
         assert!(
             state
                 .taken

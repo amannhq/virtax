@@ -66,8 +66,8 @@ fn expected(state: &State, switch: &proto::Switch) -> Result<(), &'static str> {
         return Err("the switch does not name each of the machine's volumes once");
     }
     for told in &switch.volumes {
-        let volume = super::volume(state, &told.volume)
-            .ok_or("a volume of the machine is not known")?;
+        let volume =
+            super::volume(state, &told.volume).ok_or("a volume of the machine is not known")?;
         if volume.open.as_deref() != Some(switch.from.as_str()) {
             return Err("a volume of the machine is not open on the worker it leaves");
         }

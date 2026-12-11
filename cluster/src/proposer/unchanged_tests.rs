@@ -1,7 +1,7 @@
 use super::*;
-use crate::state::State;
 use crate::apply::apply_to as apply;
 use crate::proto::{self, change, reported};
+use crate::state::State;
 
 fn waiting(sequence: u64, why: &str) -> Change {
     Change {

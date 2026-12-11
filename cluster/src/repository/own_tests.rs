@@ -62,42 +62,44 @@ fn agreed() -> State {
     };
     machine.set_phase(model::Phase::Running);
     machine.set_wanted(model::Phase::Running);
-    crate::apply::state_of(proto::State {
-        rules: 4,
-        reported: vec![proto::ReportsUpTo {
-            node: String::from("w1"),
-            incarnation: 5,
-            sequence: 9,
-        }],
-        machines: vec![machine],
-        disks: ["d1", "c1"]
-            .into_iter()
-            .map(|id| model::Disk {
-                id: String::from(id),
-                size: 1 << 30,
-                ready: id == "d1",
+    crate::apply::state_of(
+        proto::State {
+            rules: 4,
+            reported: vec![proto::ReportsUpTo {
+                node: String::from("w1"),
+                incarnation: 5,
+                sequence: 9,
+            }],
+            machines: vec![machine],
+            disks: ["d1", "c1"]
+                .into_iter()
+                .map(|id| model::Disk {
+                    id: String::from(id),
+                    size: 1 << 30,
+                    ready: id == "d1",
+                    ..Default::default()
+                })
+                .collect(),
+            points: vec![model::Point {
+                id: String::from("p1"),
+                of: String::from("m1"),
                 ..Default::default()
-            })
-            .collect(),
-        points: vec![model::Point {
-            id: String::from("p1"),
-            of: String::from("m1"),
+            }],
+            taken: vec![proto::PointTaken {
+                point: String::from("p1"),
+                taken: Some(proto::Taken::default()),
+                kept: false,
+                machine: String::from("m1"),
+            }],
+            segments: vec![
+                held(1, disk_layer("l0")),
+                held(2, disk_layer("l0")),
+                held(3, state_of("p1")),
+                held(4, state_of("p1")),
+            ],
             ..Default::default()
-        }],
-        taken: vec![proto::PointTaken {
-            point: String::from("p1"),
-            taken: Some(proto::Taken::default()),
-            kept: false,
-            machine: String::from("m1"),
-        }],
-        segments: vec![
-            held(1, disk_layer("l0")),
-            held(2, disk_layer("l0")),
-            held(3, state_of("p1")),
-            held(4, state_of("p1")),
-        ],
-        ..Default::default()
-    }, vec![
+        },
+        vec![
             proto::Volume {
                 name: String::from("d1"),
                 size: 1 << 30,
@@ -114,10 +116,12 @@ fn agreed() -> State {
                 held: None,
                 left: None,
             },
-        ], vec![proto::StoredLayer {
+        ],
+        vec![proto::StoredLayer {
             layer: Some(disk_layer("l0")),
             ..Default::default()
-        }])
+        }],
+    )
 }
 
 /// The report naming the written place `at`: as w1 registers it, with no

@@ -451,5 +451,9 @@ fn a_state_with_nothing_taken_and_every_layer_referenced_is_collected_as_before(
     }
     assert!(state.taken.is_empty() && state.point_on.is_empty());
     assert_eq!(seen.unreferenced_layer, 0, "every layer is referenced");
-    assert_eq!(state.table::<Layers>().len(), 40, "both layers of every disk are kept");
+    assert_eq!(
+        state.table::<Layers>().len(),
+        40,
+        "both layers of every disk are kept"
+    );
 }

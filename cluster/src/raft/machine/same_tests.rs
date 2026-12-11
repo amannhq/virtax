@@ -67,7 +67,9 @@ fn oracle(
     rules: u32,
     changes: &[proto::Change],
 ) -> Vec<([u8; 32], crate::state::State, [u8; 32])> {
-    let mut before = crate::state::State::decode(&generator::start(rules, seed)).expect("a start").encode();
+    let mut before = crate::state::State::decode(&generator::start(rules, seed))
+        .expect("a start")
+        .encode();
     changes
         .iter()
         .map(|change| {
@@ -140,7 +142,8 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
 
     let directory = tempfile::tempdir().expect("a directory");
     let (mut log, mut machine) = open(directory.path()).await;
-    machine.kept.state = crate::state::State::decode(&generator::start(rules, seed)).expect("a start");
+    machine.kept.state =
+        crate::state::State::decode(&generator::start(rules, seed)).expect("a start");
     machine.publish();
     machine.keep().expect("kept");
     let dice = std::cell::Cell::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);

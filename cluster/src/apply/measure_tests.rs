@@ -126,12 +126,16 @@ fn generated(history: usize, pool: usize) -> State {
                 chain.push(link(&layer, is));
                 disk_layers.push(layer);
             }
-            assert!(state.put::<crate::state::Volumes>(proto::Volume {
-                name: disk.clone(),
-                size: 10 << 30,
-                chain,
-                ..Default::default()
-            }).is_ok_and(|before| before.is_none()));
+            assert!(
+                state
+                    .put::<crate::state::Volumes>(proto::Volume {
+                        name: disk.clone(),
+                        size: 10 << 30,
+                        chain,
+                        ..Default::default()
+                    })
+                    .is_ok_and(|before| before.is_none())
+            );
             state.disks.push(model::Disk {
                 id: disk,
                 size: 10 << 30,
@@ -220,19 +224,27 @@ fn generated(history: usize, pool: usize) -> State {
     }
     let mut sealed: Vec<Option<proto::StoredLayerName>> = Vec::new();
     for layer in &disk_layers {
-        assert!(state.put::<crate::state::Layers>(proto::StoredLayer {
-            layer: named(Name::Disk(layer.clone())),
-            whole: true,
-            here: vec![String::from(WORKERS[0])],
-        }).is_ok_and(|before| before.is_none()));
+        assert!(
+            state
+                .put::<crate::state::Layers>(proto::StoredLayer {
+                    layer: named(Name::Disk(layer.clone())),
+                    whole: true,
+                    here: vec![String::from(WORKERS[0])],
+                })
+                .is_ok_and(|before| before.is_none())
+        );
         sealed.extend((0..SEALED_PER_DISK_LAYER).map(|_| named(Name::Disk(layer.clone()))));
     }
     for layer in &memory_layers {
-        assert!(state.put::<crate::state::Layers>(proto::StoredLayer {
-            layer: named(Name::Memory(layer.clone())),
-            whole: true,
-            here: vec![String::from(WORKERS[0])],
-        }).is_ok_and(|before| before.is_none()));
+        assert!(
+            state
+                .put::<crate::state::Layers>(proto::StoredLayer {
+                    layer: named(Name::Memory(layer.clone())),
+                    whole: true,
+                    here: vec![String::from(WORKERS[0])],
+                })
+                .is_ok_and(|before| before.is_none())
+        );
         sealed.extend((0..SEALED_PER_MEMORY_LAYER).map(|_| named(Name::Memory(layer.clone()))));
     }
     sealed.extend(
@@ -306,7 +318,10 @@ fn measure_apply_against_the_state_s_size() {
         let mut state = generated(history, pool);
         assert!(matches!(apply_to(&mut state, noop()), Outcome::Done(_)));
         let encoded = state.encode_to_vec();
-        let chains: usize = crate::apply::listed_volumes(&state).into_iter().map(|volume| volume.chain.len()).sum();
+        let chains: usize = crate::apply::listed_volumes(&state)
+            .into_iter()
+            .map(|volume| volume.chain.len())
+            .sum();
         println!(
             "\n{history}x{pool}: {} bytes, {} volumes, {chains} chain layers, {} layers, {} points, {} taken, {} segments",
             encoded.len(),

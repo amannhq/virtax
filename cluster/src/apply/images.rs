@@ -69,9 +69,8 @@ fn unsettled(state: &State) -> Vec<(usize, bool)> {
                 && !image.made
                 && old_name(&image.layer)
                 && !super::pool::has_segments(state, &super::disk_layer(&image.layer))
-                && volumes_with(state, &image.layer).all(|volume| {
-                    state.making.iter().any(|making| making.disk == volume.name)
-                });
+                && volumes_with(state, &image.layer)
+                    .all(|volume| state.making.iter().any(|making| making.disk == volume.name));
             (idle_reset || stuck).then_some((at, idle_reset))
         })
         .collect()
@@ -201,12 +200,7 @@ pub fn resolved(state: &mut State, resolved: proto::reported::Resolved) -> Appli
     Ok(Answer::of(&state.disks[at]))
 }
 
-fn ready(
-    state: &mut State,
-    disk: &str,
-    size: u64,
-    says: Option<model::ImageSays>,
-) -> Applied {
+fn ready(state: &mut State, disk: &str, size: u64, says: Option<model::ImageSays>) -> Applied {
     let at = disk_at(state, disk)?;
     state.making.retain(|making| making.disk != disk);
     if size != 0 {

@@ -67,14 +67,18 @@ fn state() -> State {
         );
         assert!(matches!(joined, Outcome::Done(_)), "{joined:?}");
     }
-    assert!(state.put::<crate::state::Volumes>(proto::Volume {
-        name: String::from("v"),
-        chain: vec![proto::ChainLayer {
-            layer: String::from("d-live"),
-            ..Default::default()
-        }],
-        ..Default::default()
-    }).is_ok_and(|before| before.is_none()));
+    assert!(
+        state
+            .put::<crate::state::Volumes>(proto::Volume {
+                name: String::from("v"),
+                chain: vec![proto::ChainLayer {
+                    layer: String::from("d-live"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .is_ok_and(|before| before.is_none())
+    );
     state.segments = vec![
         held(1, "w1", memory("m-half")),
         held(2, "w1", memory("m-half")),

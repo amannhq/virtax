@@ -221,14 +221,20 @@ fn template() -> State {
 fn a_machine_from_a_point_whose_machine_is_gone_is_told_what_the_point_kept() {
     let mut state = template();
     remove(&mut state, "m1");
-    let made: proto::Placed = done(apply_to(&mut state, from_point("m2", "p1", "d2", "10.1.0.3")));
+    let made: proto::Placed = done(apply_to(
+        &mut state,
+        from_point("m2", "p1", "d2", "10.1.0.3"),
+    ));
     assert_eq!(made.inside, Some(ran()));
 }
 
 #[test]
 fn a_machine_from_a_point_keeps_what_it_was_told_when_the_point_s_machine_goes_after() {
     let mut state = template();
-    let made: proto::Placed = done(apply_to(&mut state, from_point("m2", "p1", "d2", "10.1.0.3")));
+    let made: proto::Placed = done(apply_to(
+        &mut state,
+        from_point("m2", "p1", "d2", "10.1.0.3"),
+    ));
     assert_eq!(made.inside, Some(ran()));
     remove(&mut state, "m1");
     let kept = state

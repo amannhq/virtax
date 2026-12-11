@@ -115,7 +115,10 @@ fn removing_a_machine_whose_worker_is_dead_leaves_its_disks_open_nowhere() {
     disk(&mut state, "d1");
     done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
-    assert_eq!(crate::apply::listed_volumes(&state)[0].open.as_deref(), Some("w1"));
+    assert_eq!(
+        crate::apply::listed_volumes(&state)[0].open.as_deref(),
+        Some("w1")
+    );
     done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Health(proto::FoundHealth {

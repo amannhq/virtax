@@ -61,8 +61,9 @@ fn transition(state: &crate::state::State, transition: &proto::Transition) -> Op
         .map(|block| block.disk.as_str())
         .collect();
     let opened = disks.iter().all(|disk| {
-        super::volume(state, disk)
-            .is_none_or(|volume| volume.open.as_ref() == Some(on) && volume.held.as_ref() == Some(on))
+        super::volume(state, disk).is_none_or(|volume| {
+            volume.open.as_ref() == Some(on) && volume.held.as_ref() == Some(on)
+        })
     });
     (opened && !drains_settle(state)).then(|| Answer::of(machine))
 }

@@ -35,10 +35,12 @@ fn with(
     holder: Option<&str>,
     segments: Vec<proto::Segment>,
 ) -> State {
-    crate::apply::state_of(proto::State {
-        segments,
-        ..Default::default()
-    }, vec![proto::Volume {
+    crate::apply::state_of(
+        proto::State {
+            segments,
+            ..Default::default()
+        },
+        vec![proto::Volume {
             name: String::from("d"),
             size: 1 << 30,
             chain: chain
@@ -48,7 +50,9 @@ fn with(
             open: open.map(String::from),
             held: holder.map(String::from),
             left: None,
-        }], Vec::new())
+        }],
+        Vec::new(),
+    )
 }
 
 #[test]
@@ -139,10 +143,7 @@ fn healthy_disks_are_never_refused() {
         );
     }
     assert_eq!(
-        not_whole(
-            &crate::state::State::from((State::default()).clone()),
-            "d"
-        ),
+        not_whole(&crate::state::State::from((State::default()).clone()), "d"),
         None,
         "no such disk"
     );
@@ -208,14 +209,18 @@ fn a_frozen_layer_being_sealed_by_the_writer_of_a_volume_sharing_it_is_not_refus
         None,
         vec![held("w1", "l0")],
     );
-    assert!(state.put::<crate::state::Volumes>(proto::Volume {
-        name: String::from("source"),
-        size: 1 << 30,
-        chain: vec![chain_layer("l0", Is::Frozen), chain_layer("l1", Is::Live)],
-        open: Some(String::from("w1")),
-        held: Some(String::from("w1")),
-        left: None,
-    }).is_ok_and(|before| before.is_none()));
+    assert!(
+        state
+            .put::<crate::state::Volumes>(proto::Volume {
+                name: String::from("source"),
+                size: 1 << 30,
+                chain: vec![chain_layer("l0", Is::Frozen), chain_layer("l1", Is::Live)],
+                open: Some(String::from("w1")),
+                held: Some(String::from("w1")),
+                left: None,
+            })
+            .is_ok_and(|before| before.is_none())
+    );
     assert_eq!(
         not_whole(&crate::state::State::from(state.clone()), "d"),
         None,

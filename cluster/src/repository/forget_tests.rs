@@ -127,8 +127,8 @@ fn differs(view: &State, want: &State, what: &str) {
         println!("rv: {what}: differs in layers");
     }
     part!(
-        members, machines, networks, disks, points, segments, taken, regions,
-        reported, carried, point_on, pools, pool_sizes
+        members, machines, networks, disks, points, segments, taken, regions, reported, carried,
+        point_on, pools, pool_sizes
     );
     let mut have_sorted = have.segments.clone();
     let mut must_sorted = must.segments.clone();

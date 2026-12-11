@@ -497,9 +497,9 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
             let agreed = pool.agreed();
             !agreed.making.iter().any(|making| making.disk == "dsk-a")
                 && agreed
-                .table::<virtax_cluster::state::Volumes>()
-                .get(&String::from("dsk-a"))
-                .is_some()
+                    .table::<virtax_cluster::state::Volumes>()
+                    .get(&String::from("dsk-a"))
+                    .is_some()
         },
     )
     .await;

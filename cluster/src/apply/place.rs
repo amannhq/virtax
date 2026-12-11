@@ -1,5 +1,5 @@
-use crate::state::State;
 use super::{Answer, Applied, Phase, Refusal, given, member_name, model, proto, worker_at};
+use crate::state::State;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {

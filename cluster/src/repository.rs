@@ -515,15 +515,19 @@ mod merged_tests {
     #[test]
     fn a_report_agreed_and_forgotten_between_the_two_reads_is_still_held() {
         let mut before = State::default();
-        assert!(before.put::<crate::state::Volumes>(proto::Volume {
-            name: "dsk_a".into(),
-            size: 1 << 30,
-            chain: vec![proto::ChainLayer {
-                layer: "lyr_live".into(),
-                is: proto::chain_layer::Is::Live.into(),
-            }],
-            ..Default::default()
-        }).is_ok_and(|before| before.is_none()));
+        assert!(
+            before
+                .put::<crate::state::Volumes>(proto::Volume {
+                    name: "dsk_a".into(),
+                    size: 1 << 30,
+                    chain: vec![proto::ChainLayer {
+                        layer: "lyr_live".into(),
+                        is: proto::chain_layer::Is::Live.into(),
+                    }],
+                    ..Default::default()
+                })
+                .is_ok_and(|before| before.is_none())
+        );
         let mut after = before.clone();
         let before = Arc::new(before);
         let applied = apply::apply_to(&mut after, granted(7));

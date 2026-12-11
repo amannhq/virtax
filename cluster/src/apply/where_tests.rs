@@ -64,7 +64,11 @@ fn a_volume_written_in_place_keeps_its_place_and_says_only_what_it_touched() {
             })),
         },
     );
-    assert!(matches!(noted.outcome, Outcome::Done(_)), "{:?}", noted.outcome);
+    assert!(
+        matches!(noted.outcome, Outcome::Done(_)),
+        "{:?}",
+        noted.outcome
+    );
     assert_eq!(
         listed_volumes(&state)
             .into_iter()
@@ -83,4 +87,84 @@ fn a_volume_written_in_place_keeps_its_place_and_says_only_what_it_touched() {
         "written in place"
     );
     assert_eq!(noted.touched.of::<Layers>(), None);
+}
+
+#[test]
+fn the_volumes_are_looked_at_in_the_order_the_state_lists_them() {
+    let chained = |name: &str, layers: &[&str]| proto::Volume {
+        name: String::from(name),
+        chain: layers
+            .iter()
+            .map(|layer| chain_layer(layer, Is::Frozen))
+            .collect(),
+        ..Default::default()
+    };
+    let state = state_of(
+        proto::State::default(),
+        vec![
+            chained("d-c", &["l0", "l1"]),
+            chained("d-a", &["l2"]),
+            chained("d-b", &["l0"]),
+        ],
+        Vec::new(),
+    );
+    let names = |of: Option<proto::volumes_request::Of>| {
+        volumes_looked(&state, of.as_ref())
+            .into_iter()
+            .map(|look| look.name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(None), ["d-c", "d-a", "d-b"]);
+    assert_eq!(
+        names(Some(proto::volumes_request::Of::Layer(String::from("l0")))),
+        ["d-c", "d-b"]
+    );
+    assert_eq!(
+        names(Some(proto::volumes_request::Of::Disk(String::from("d-a")))),
+        ["d-a"]
+    );
+}
+
+#[test]
+fn a_stored_layer_written_in_place_keeps_its_place() {
+    let memory = |name: &str| proto::StoredLayer {
+        layer: Some(memory_layer(name)),
+        whole: true,
+        here: vec![String::from("w2")],
+    };
+    let mut state = state_of(
+        proto::State::default(),
+        Vec::new(),
+        vec![memory("m-b"), memory("m-a")],
+    );
+    let outcome = apply_to(
+        &mut state,
+        proto::Change {
+            change: Some(Change::Reported(proto::Reported {
+                by: String::from("w1"),
+                reported: Some(Reported::Here(proto::reported::Here {
+                    here: String::from("m-b"),
+                    on: String::from("w1"),
+                })),
+                ..Default::default()
+            })),
+        },
+    );
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert_eq!(
+        listed_layers(&state)
+            .into_iter()
+            .map(|known| (LayerKey::of(known.layer.as_ref()), known.here.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                LayerKey::Memory(String::from("m-b")),
+                vec![String::from("w2"), String::from("w1")]
+            ),
+            (
+                LayerKey::Memory(String::from("m-a")),
+                vec![String::from("w2")]
+            ),
+        ]
+    );
 }

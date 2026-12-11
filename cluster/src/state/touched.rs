@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use super::kinds::{Accounts, Held};
-use super::volumes::{Layers, Volumes};
 use super::table::Kind;
+use super::volumes::{Layers, Volumes};
 
 /// A row with the number of its place in blob order. Rows are written in
 /// the order of these numbers, so a row put again keeps its number and a row
@@ -93,8 +93,8 @@ impl Touched {
             self.layers.is_some().then_some(Layers::FIELD),
             self.accounts.is_some().then_some(Accounts::FIELD),
         ]
-            .into_iter()
-            .flatten()
+        .into_iter()
+        .flatten()
     }
 
     pub fn is_empty(&self) -> bool {

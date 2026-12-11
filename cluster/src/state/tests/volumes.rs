@@ -29,7 +29,10 @@ fn volume(dice: &mut Dice) -> proto::Volume {
 
 /// Each value an index of the volumes holds, with its keys, worked out by
 /// walking every row.
-fn scanned(state: &State, values: impl Fn(&proto::Volume) -> Vec<String>) -> Vec<(String, Vec<String>)> {
+fn scanned(
+    state: &State,
+    values: impl Fn(&proto::Volume) -> Vec<String>,
+) -> Vec<(String, Vec<String>)> {
     let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for row in state.table::<Volumes>().in_order() {
         for value in values(row) {
@@ -68,7 +71,9 @@ fn the_volumes_indexes_and_what_they_feed_are_what_their_rows_make_after_every_w
         let mut counted: BTreeMap<LayerRef, u64> = BTreeMap::new();
         for row in table.in_order() {
             for layer in &row.chain {
-                *counted.entry(LayerRef::Disk(layer.layer.clone())).or_default() += 1;
+                *counted
+                    .entry(LayerRef::Disk(layer.layer.clone()))
+                    .or_default() += 1;
             }
         }
         assert_eq!(
@@ -99,7 +104,10 @@ fn a_chain_that_names_a_layer_twice_counts_it_twice_and_is_found_once_under_it()
     };
     let Ok(_) = state.put::<Volumes>(twice);
     assert_eq!(
-        state.derived().layers().count(&LayerRef::Disk(String::from("l0"))),
+        state
+            .derived()
+            .layers()
+            .count(&LayerRef::Disk(String::from("l0"))),
         2
     );
     assert_eq!(
@@ -111,7 +119,12 @@ fn a_chain_that_names_a_layer_twice_counts_it_twice_and_is_found_once_under_it()
     );
     state.delete::<Volumes>(&String::from("d1"));
     assert!(state.derived().layers().is_empty());
-    assert!(state.table::<Volumes>().entries::<VolumeByLayer>().is_empty());
+    assert!(
+        state
+            .table::<Volumes>()
+            .entries::<VolumeByLayer>()
+            .is_empty()
+    );
 }
 
 fn layer(dice: &mut Dice) -> proto::StoredLayer {
@@ -246,4 +259,31 @@ fn the_collection_forgets_a_layer_of_no_name_and_keeps_one_of_no_kind_as_before(
             .get(&LayerKey::Unnamed)
             .is_some_and(|row| row.whole)
     );
+}
+
+#[test]
+fn volumes_and_stored_layers_taken_in_whole_or_written_are_said_touched() {
+    let mut state = State::decode(&odd_layers()).expect("read");
+    let touched = state.take_touched();
+    assert_eq!(touched.of::<Volumes>(), Some(&crate::state::Rows::Whole));
+    assert_eq!(touched.of::<Layers>(), Some(&crate::state::Rows::Whole));
+    let Ok(_) = state.put::<Volumes>(proto::Volume {
+        name: String::from("d1"),
+        ..Default::default()
+    });
+    state.delete::<Layers>(&LayerKey::Absent);
+    let touched = state.take_touched();
+    let kinds: Vec<&str> = touched.kinds().collect();
+    assert!(
+        kinds.contains(&"volumes") && kinds.contains(&"layers"),
+        "{kinds:?}"
+    );
+    let Some(crate::state::Rows::Changed(volumes)) = touched.of::<Volumes>() else {
+        panic!("the volume written: {touched:?}");
+    };
+    assert_eq!(volumes.keys().collect::<Vec<_>>(), [&String::from("d1")]);
+    let Some(crate::state::Rows::Changed(layers)) = touched.of::<Layers>() else {
+        panic!("the layer taken out: {touched:?}");
+    };
+    assert_eq!(layers.keys().collect::<Vec<_>>(), [&LayerKey::Absent]);
 }

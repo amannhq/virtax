@@ -1923,7 +1923,11 @@ impl Cluster for Real {
             .get(&virtax_cluster::state::LayerKey::Memory(layer.to_string()))
             .map(|stored| crate::cluster::MemoryFacts {
                 whole: stored.whole,
-                here: stored.here.iter().map(|node| node.as_str().into()).collect(),
+                here: stored
+                    .here
+                    .iter()
+                    .map(|node| node.as_str().into())
+                    .collect(),
             })
     }
 
@@ -3373,60 +3377,62 @@ mod tests {
 
     #[test]
     fn the_cluster_state_reads_as_the_worker_state() {
-        let agreed = Agreed::from(agreed_of(cluster::State {
-            segments: vec![cluster::Segment {
-                on: "storage-1".into(),
-                at: 0,
-                r#use: Some(segment::Use::Sealed(segment::Sealed {
-                    layer: disk_name("image"),
-                })),
-            }],
-            machines: vec![cluster::Placed {
-                id: "mch_a".into(),
-                on: Some("worker-0".into()),
-                phase: model::Phase::Stopped.into(),
-                wanted: model::Phase::Running.into(),
-                shape: Some(model::Shape {
-                    cpus: 2,
-                    memory: 256 << 20,
-                    kind: model::Kind::Oci.into(),
-                    devices: vec![
-                        model::Device {
-                            kind: Some(device::Kind::Block(model::BlockDevice {
-                                name: "root".into(),
-                                disk: "dsk_a".into(),
-                                mount_at: None,
-                            })),
-                        },
-                        model::Device {
-                            kind: Some(device::Kind::Net(model::NetDevice {
-                                name: "eth0".into(),
-                                network: "net_a".into(),
-                                address: Some("10.64.0.2".into()),
-                                egress: None,
-                                names: Vec::new(),
-                            })),
-                        },
-                    ],
-                    ..Default::default()
-                }),
-                inside: Some(model::Inside {
-                    run: Some(model::Run {
-                        command: vec!["/bin/true".into()],
+        let agreed = Agreed::from(agreed_of(
+            cluster::State {
+                segments: vec![cluster::Segment {
+                    on: "storage-1".into(),
+                    at: 0,
+                    r#use: Some(segment::Use::Sealed(segment::Sealed {
+                        layer: disk_name("image"),
+                    })),
+                }],
+                machines: vec![cluster::Placed {
+                    id: "mch_a".into(),
+                    on: Some("worker-0".into()),
+                    phase: model::Phase::Stopped.into(),
+                    wanted: model::Phase::Running.into(),
+                    shape: Some(model::Shape {
+                        cpus: 2,
+                        memory: 256 << 20,
+                        kind: model::Kind::Oci.into(),
+                        devices: vec![
+                            model::Device {
+                                kind: Some(device::Kind::Block(model::BlockDevice {
+                                    name: "root".into(),
+                                    disk: "dsk_a".into(),
+                                    mount_at: None,
+                                })),
+                            },
+                            model::Device {
+                                kind: Some(device::Kind::Net(model::NetDevice {
+                                    name: "eth0".into(),
+                                    network: "net_a".into(),
+                                    address: Some("10.64.0.2".into()),
+                                    egress: None,
+                                    names: Vec::new(),
+                                })),
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                    inside: Some(model::Inside {
+                        run: Some(model::Run {
+                            command: vec!["/bin/true".into()],
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
-                }),
+                }],
+                making: vec![cluster::Making {
+                    disk: "dsk_a".into(),
+                    from: Some(cluster::making::From::Image("alpine".into())),
+                    credentials: None,
+                    digest: String::new(),
+                }],
                 ..Default::default()
-            }],
-            making: vec![cluster::Making {
-                disk: "dsk_a".into(),
-                from: Some(cluster::making::From::Image("alpine".into())),
-                credentials: None,
-                digest: String::new(),
-            }],
-            ..Default::default()
-        }, vec![cluster::Volume {
+            },
+            vec![cluster::Volume {
                 name: "dsk_a".into(),
                 size: 64 << 20,
                 chain: vec![
@@ -3442,11 +3448,13 @@ mod tests {
                 open: None,
                 held: None,
                 left: None,
-            }], vec![cluster::StoredLayer {
+            }],
+            vec![cluster::StoredLayer {
                 layer: disk_name("image"),
                 whole: true,
                 here: Vec::new(),
-            }]));
+            }],
+        ));
         let fitted = Fitted {
             kernel: "/kernel".into(),
             command_line: "plain".into(),
@@ -3752,14 +3760,18 @@ mod tests {
 
     #[test]
     fn a_segment_listed_twice_is_answered_once() {
-        let agreed = Agreed::from(agreed_of(cluster::State {
-            segments: vec![sealed(0, "image"), sealed(64, "image"), sealed(0, "image")],
-            ..Default::default()
-        }, vec![image_volume("dsk_a", "image")], vec![cluster::StoredLayer {
+        let agreed = Agreed::from(agreed_of(
+            cluster::State {
+                segments: vec![sealed(0, "image"), sealed(64, "image"), sealed(0, "image")],
+                ..Default::default()
+            },
+            vec![image_volume("dsk_a", "image")],
+            vec![cluster::StoredLayer {
                 layer: disk_name("image"),
                 whole: true,
                 here: Vec::new(),
-            }]));
+            }],
+        ));
         let state = from_cluster(&agreed, &fitted());
         let (_, segments) = state.volume(&VolumeName::from("dsk_a")).unwrap();
         assert_eq!(segments.len(), 2);
@@ -3863,19 +3875,23 @@ mod tests {
 
     #[test]
     fn an_unresolved_disk_is_resolved_the_maker_makes_by_the_digest_and_the_others_wait() {
-        let agreed = Agreed::from(agreed_of(cluster::State {
-            images: vec![image_layer("image-a3ed-1", "dsk_maker")],
-            making: vec![
-                from_image("dsk_new", ""),
-                from_image("dsk_maker", DIGEST),
-                from_image("dsk_waiting", DIGEST),
-            ],
-            ..Default::default()
-        }, vec![
+        let agreed = Agreed::from(agreed_of(
+            cluster::State {
+                images: vec![image_layer("image-a3ed-1", "dsk_maker")],
+                making: vec![
+                    from_image("dsk_new", ""),
+                    from_image("dsk_maker", DIGEST),
+                    from_image("dsk_waiting", DIGEST),
+                ],
+                ..Default::default()
+            },
+            vec![
                 only_live("dsk_new"),
                 image_volume("dsk_maker", "image-a3ed-1"),
                 image_volume("dsk_waiting", "image-a3ed-1"),
-            ], Vec::new()));
+            ],
+            Vec::new(),
+        ));
 
         let state = from_cluster(&agreed, &fitted());
 
@@ -3898,17 +3914,21 @@ mod tests {
 
     #[test]
     fn a_resolved_disk_whose_image_layer_nobody_makes_fails_with_a_reason() {
-        let agreed = Agreed::from(agreed_of(cluster::State {
-            images: vec![image_layer("image-a3ed-1", "dsk_removed")],
-            making: vec![
-                from_image("dsk_orphan", DIGEST),
-                from_image("dsk_lost", "sha256:b4fe"),
-            ],
-            ..Default::default()
-        }, vec![
+        let agreed = Agreed::from(agreed_of(
+            cluster::State {
+                images: vec![image_layer("image-a3ed-1", "dsk_removed")],
+                making: vec![
+                    from_image("dsk_orphan", DIGEST),
+                    from_image("dsk_lost", "sha256:b4fe"),
+                ],
+                ..Default::default()
+            },
+            vec![
                 image_volume("dsk_orphan", "image-a3ed-1"),
                 image_volume("dsk_lost", "image-b4fe-1"),
-            ], Vec::new()));
+            ],
+            Vec::new(),
+        ));
 
         let state = from_cluster(&agreed, &fitted());
 
@@ -3944,34 +3964,38 @@ mod tests {
             whole: true,
             here: Vec::new(),
         };
-        let agreed = Agreed::from(agreed_of(cluster::State {
-            segments: vec![
-                sealed(0, "image-made-1"),
-                sealed(64, "image-unsized-1"),
-                held(128, "image-half-1"),
-            ],
-            images: vec![
-                made,
-                cluster::ImageLayer {
-                    digest: "sha256:unsized".into(),
-                    ..image_layer("image-unsized-1", "dsk_unsized")
-                },
-                cluster::ImageLayer {
-                    digest: "sha256:half".into(),
-                    ..image_layer("image-half-1", "dsk_half")
-                },
-            ],
-            making: vec![
-                from_image("dsk_made", DIGEST),
-                from_image("dsk_unsized", "sha256:unsized"),
-                from_image("dsk_half", "sha256:half"),
-            ],
-            ..Default::default()
-        }, vec![
+        let agreed = Agreed::from(agreed_of(
+            cluster::State {
+                segments: vec![
+                    sealed(0, "image-made-1"),
+                    sealed(64, "image-unsized-1"),
+                    held(128, "image-half-1"),
+                ],
+                images: vec![
+                    made,
+                    cluster::ImageLayer {
+                        digest: "sha256:unsized".into(),
+                        ..image_layer("image-unsized-1", "dsk_unsized")
+                    },
+                    cluster::ImageLayer {
+                        digest: "sha256:half".into(),
+                        ..image_layer("image-half-1", "dsk_half")
+                    },
+                ],
+                making: vec![
+                    from_image("dsk_made", DIGEST),
+                    from_image("dsk_unsized", "sha256:unsized"),
+                    from_image("dsk_half", "sha256:half"),
+                ],
+                ..Default::default()
+            },
+            vec![
                 image_volume("dsk_made", "image-made-1"),
                 image_volume("dsk_unsized", "image-unsized-1"),
                 image_volume("dsk_half", "image-half-1"),
-            ], vec![whole("image-made-1"), whole("image-unsized-1")]));
+            ],
+            vec![whole("image-made-1"), whole("image-unsized-1")],
+        ));
 
         let state = from_cluster(&agreed, &fitted());
 
