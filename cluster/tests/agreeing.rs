@@ -503,7 +503,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
                 .map(|disk| disk.id.clone())
                 .collect()
         };
-        assert_eq!(disks(&leader), ["dsk_b", "dsk_a"]);
+        assert_eq!(disks(&leader), ["dsk-a", "dsk-b", "dsk_b", "dsk_a"]);
         assert_eq!(
             disks(&learned),
             disks(&leader),

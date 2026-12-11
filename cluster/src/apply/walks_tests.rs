@@ -15,15 +15,21 @@ fn settle_drains_before(state: &mut State) {
         .iter()
         .filter_map(|machine| machine.on.clone())
         .collect();
-    let mut members: Vec<proto::Member> = state.table::<Members>().in_order().cloned().collect();
-    for member in &mut members {
-        if member.membership() == proto::Membership::Draining
-            && member_name(member).is_some_and(|name| !busy.contains(name))
-        {
+    let drained: Vec<usize> = state
+        .table::<Members>()
+        .in_order()
+        .enumerate()
+        .filter(|(_, member)| {
+            member.membership() == proto::Membership::Draining
+                && member_name(member).is_some_and(|name| !busy.contains(name))
+        })
+        .map(|(at, _)| at)
+        .collect();
+    for at in drained {
+        crate::state::members::edit_member(state, at, |member| {
             member.set_membership(proto::Membership::Drained);
-        }
+        });
     }
-    *state = crate::state::members::with_members(state.rest(), members);
 }
 
 /// Picks a free address of a network's range as the build before did.
