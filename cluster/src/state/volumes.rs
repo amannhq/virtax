@@ -1,6 +1,7 @@
 //! The volumes and the stored layers: what the pool keeps of each disk and
 //! of each layer it holds places for.
 
+use super::kinds::Feeds;
 use super::table::{Kind, NoIndexes};
 use crate::proto;
 use proto::stored_layer_name::Name;
@@ -30,6 +31,11 @@ impl Kind for Volumes {
         row.name.clone()
     }
 }
+
+impl Feeds for Volumes {}
+
+/// A stored layer is what is referred to, and refers to nothing.
+impl Feeds for Layers {}
 
 /// A stored layer's name as the layers table keys it: every name a row can
 /// hold, the absent one and the one that names no kind included, so that
