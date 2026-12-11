@@ -3,7 +3,7 @@ use prost::Message;
 use super::{Firsts, GRID, Places};
 use crate::proto;
 use crate::proto::segment::Use;
-use crate::state::{Placed, PoolPlaces, Rows, State, Wrote};
+use crate::state::{Placed, PoolPlaces, PoolSize, PoolSizes, Rows, State, Wrote};
 
 fn held(by: &str, layer: &str) -> Option<Use> {
     Some(Use::Held(proto::segment::Held {
@@ -159,8 +159,9 @@ fn a_position_no_slot_holds_is_kept_beside_the_grid() {
 }
 
 /// What prost writes for the agreed state with every field: written through
-/// the protocol's own descriptors, the places set as its segments.
-fn prost_whole(rest: &proto::State, places: &[proto::Segment]) -> Vec<u8> {
+/// the protocol's own descriptors, the places set as its segments and
+/// `size` as the one entry of its pool sizes.
+fn prost_whole(rest: &proto::State, places: &[proto::Segment], size: &PoolSize) -> Vec<u8> {
     use prost_reflect::{DescriptorPool, DynamicMessage, Value};
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let files = protox::compile(
@@ -175,8 +176,12 @@ fn prost_whole(rest: &proto::State, places: &[proto::Segment]) -> Vec<u8> {
     let segment = pool
         .get_message_by_name("virtax.cluster.Segment")
         .expect("a place");
-    let mut whole =
-        DynamicMessage::decode(state.clone(), rest.encode_to_vec().as_slice()).expect("read");
+    let mut bytes = rest.encode_to_vec();
+    let sizes = state
+        .get_field_by_name("pool_sizes")
+        .expect("the pool sizes field");
+    prost::encoding::message::encode(sizes.number(), size, &mut bytes);
+    let mut whole = DynamicMessage::decode(state.clone(), bytes.as_slice()).expect("read");
     let field = state
         .get_field_by_name("segments")
         .expect("the segments field");
@@ -241,9 +246,11 @@ fn a_state_with_places_is_written_byte_for_byte_as_prost_writes_it_and_reads_bac
         if count > 3 {
             rows.push(rows[1].clone());
         }
-        let state = State::from_ordered(around(), rows.clone());
+        let size = PoolSize::new(String::from("storage-1"), 1 << 40);
+        let mut state = State::from_ordered(around(), rows.clone());
+        let Ok(_) = state.put::<PoolSizes>(size.clone());
         let kept = state.encode();
-        assert_eq!(kept, prost_whole(&around(), &rows), "{count} places");
+        assert_eq!(kept, prost_whole(&around(), &rows, &size), "{count} places");
         assert_eq!(kept.len(), state.encoded_len());
         let again = State::decode(&kept).expect("read");
         assert!(again == state, "{count} places read back");
