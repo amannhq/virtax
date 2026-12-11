@@ -377,9 +377,14 @@ macro_rules! kept {
 
 kept!(
     super::Members,
+    super::Networks,
+    super::Ranges,
+    super::Ports,
+    super::Gateways,
     super::Accounts,
     super::Makings,
     super::Images,
+    super::Listeners,
     super::ReportedUpTo;
     #[cfg(test)] tests:
     super::tests::holdings::Clashing,

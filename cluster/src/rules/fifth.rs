@@ -39,6 +39,21 @@ pub const AT_THE_RAISE: &[Step] = &[
         run: crate::state::taken::numbered::<crate::state::Members>,
     },
     Step {
+        name: "the networks numbered in the order they stand in",
+        owner: "networks, gateways, listeners, ports, ranges",
+        run: crate::state::taken::numbered::<crate::state::Networks>,
+    },
+    Step {
+        name: "the public ports numbered in the order they stand in",
+        owner: "networks, gateways, listeners, ports, ranges",
+        run: crate::state::taken::numbered::<crate::state::Ports>,
+    },
+    Step {
+        name: "the gateways numbered in the order they stand in",
+        owner: "networks, gateways, listeners, ports, ranges",
+        run: crate::state::taken::numbered::<crate::state::Gateways>,
+    },
+    Step {
         name: "the hosts numbered in the order they stand in",
         owner: "hosts, zones, certificates, stores, keys, credentials, regions",
         run: crate::state::taken::numbered::<crate::state::Hosts>,
@@ -94,24 +109,9 @@ pub const WAITING: &[Waiting] = &[
         owner: "disks",
     },
     Waiting {
-        kind: "networks",
-        carrier: "a kind beside it: the number it was taken in under, for the networks list",
-        owner: "networks, gateways, listeners, ports, ranges",
-    },
-    Waiting {
         kind: "points",
         carrier: "a kind beside it: the number it was taken in under, for the points list",
         owner: "points and taken",
-    },
-    Waiting {
-        kind: "ports",
-        carrier: "a kind beside it: the number it was taken in under, for the ports list",
-        owner: "networks, gateways, listeners, ports, ranges",
-    },
-    Waiting {
-        kind: "gateways",
-        carrier: "a kind beside it: the number it was taken in under, for the gateways list",
-        owner: "networks, gateways, listeners, ports, ranges",
     },
     Waiting {
         kind: "images",
