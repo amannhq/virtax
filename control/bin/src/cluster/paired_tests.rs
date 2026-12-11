@@ -7,10 +7,13 @@ use virtax_cluster::proto::{
 };
 use virtax_cluster::state::{Points, State as Held};
 
-/// `rest` with `points` put in their order: the points' blob order is
-/// theirs, whatever the order of their ids.
-fn held(rest: State, points: Vec<virtax_machine::proto::Point>) -> Held {
-    let mut held = Held::from(rest);
+/// `held` with its points replaced by `points`, put in their order: the
+/// points' blob order is theirs, whatever the order of their ids.
+fn held(mut held: Held, points: Vec<virtax_machine::proto::Point>) -> Held {
+    let ids: Vec<String> = points_of(&held).into_iter().map(|point| point.id).collect();
+    for id in &ids {
+        held.delete::<Points>(id);
+    }
     for point in points {
         let Ok(_) = held.put::<Points>(point);
     }
@@ -399,7 +402,7 @@ fn member(dice: &mut Dice, name: String) -> Member {
 /// One of every kind of thing the events tell of, each list with its own
 /// ids, cast by `dice`.
 fn state(dice: &mut Dice) -> Held {
-    let mut state = State::default();
+    let mut state = Held::default();
     let mut points = Vec::new();
     let count = |dice: &mut Dice| dice.roll(8);
     let mut seen = std::collections::HashSet::new();
@@ -548,7 +551,7 @@ fn changed(dice: &mut Dice, before: &Held) -> Held {
             list.swap(a, b);
         }
     }
-    let mut after = before.rest();
+    let mut after = before.clone();
     let mut points = points_of(before);
     let fresh = |prefix: &'static str| {
         move |dice: &mut Dice| format!("{prefix}_new{}", dice.roll(1_000_000_000))
@@ -938,7 +941,7 @@ fn points_held_in_another_order_than_their_ids_give_the_events_paired_gave() {
         ..Default::default()
     };
     let before = held(
-        State::default(),
+        Held::default(),
         vec![
             point("pnt_c", false),
             point("pnt_a", false),
@@ -946,7 +949,7 @@ fn points_held_in_another_order_than_their_ids_give_the_events_paired_gave() {
         ],
     );
     let after = held(
-        State::default(),
+        Held::default(),
         vec![
             point("pnt_d", false),
             point("pnt_c", true),
@@ -979,7 +982,7 @@ fn two_points_changed_in_one_change_are_told_in_the_order_of_their_ids() {
         ..Default::default()
     };
     let before = held(
-        State::default(),
+        Held::default(),
         vec![
             point("pnt_c", false),
             point("pnt_b", false),
@@ -987,7 +990,7 @@ fn two_points_changed_in_one_change_are_told_in_the_order_of_their_ids() {
         ],
     );
     let after = held(
-        State::default(),
+        Held::default(),
         vec![
             point("pnt_c", true),
             point("pnt_b", false),

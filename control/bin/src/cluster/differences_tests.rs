@@ -7,11 +7,6 @@ use virtax_cluster::proto::{
 use virtax_cluster::state::{Points, State as Held};
 use virtax_control_api::cluster::changed::Of;
 
-/// What two states without points or what was taken of them come to.
-fn differences(before: &State, after: &State) -> Vec<What> {
-    super::differences(&Held::from(before.clone()), &Held::from(after.clone()))
-}
-
 fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
     events
         .iter()
@@ -24,7 +19,7 @@ fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
 
 #[test]
 fn ten_machines_removed_together_are_ten_events() {
-    let before = State {
+    let before = Held::from(State {
         machines: (0..10)
             .map(|at| Placed {
                 id: format!("mch_{at}"),
@@ -32,8 +27,8 @@ fn ten_machines_removed_together_are_ten_events() {
             })
             .collect(),
         ..Default::default()
-    };
-    let events = differences(&before, &State::default());
+    });
+    let events = differences(&before, &Held::default());
     let removed = events
         .iter()
         .filter(|what| matches!(what, What::MachineRemoved(_)))
@@ -51,7 +46,7 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
         }),
         ..Default::default()
     };
-    let before = State {
+    let before = Held::from(State {
         certificates: vec![certificate(0)],
         hosts: vec![Host {
             id: String::from("hst_1"),
@@ -73,7 +68,7 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
             ..Default::default()
         }],
         ..Default::default()
-    };
+    });
     let mut after = before.clone();
     after.certificates = vec![certificate(1)];
     after.hosts[0].resolves = true;
@@ -111,7 +106,7 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
 fn said(before: &Held, change: impl FnOnce(&mut Held)) -> Vec<What> {
     let mut after = before.clone();
     change(&mut after);
-    super::differences(before, &after)
+    differences(before, &after)
 }
 
 fn changed_of(events: &[What], of: Of, id: &str) -> bool {
@@ -328,7 +323,7 @@ fn a_node_s_membership_placement_and_leaving_and_a_machine_s_move_are_said() {
 #[test]
 fn everything_removed_says_gone() {
     let state = everything();
-    let events = changed(&super::differences(&state, &Held::default()));
+    let events = changed(&differences(&state, &Held::default()));
     for (of, id) in [
         (Of::Port, "prt_1"),
         (Of::Gateway, "gtw_1"),
@@ -355,19 +350,19 @@ fn a_credential_says_when_it_is_made_changed_or_gone_and_never_its_password() {
         }),
         sealed,
     };
-    let none = State::default();
-    let one = State {
+    let none = Held::default();
+    let one = Held::from(State {
         credentials: vec![kept("laur", vec![1, 2, 3])],
         ..Default::default()
-    };
-    let other = State {
+    });
+    let other = Held::from(State {
         credentials: vec![kept("laur", vec![4, 5, 6])],
         ..Default::default()
-    };
-    let renamed = State {
+    });
+    let renamed = Held::from(State {
         credentials: vec![kept("bot", vec![1, 2, 3])],
         ..Default::default()
-    };
+    });
     for (before, after, gone) in [
         (&none, &one, false),
         (&one, &other, false),
@@ -397,13 +392,13 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
         times,
         at: None,
     };
-    let before = State {
+    let before = Held::from(State {
         machines: vec![Placed {
             id: String::from("mch_1"),
             ..Default::default()
         }],
         ..Default::default()
-    };
+    });
     let mut after = before.clone();
     after.called_off.insert(
         String::from("mch_1"),
