@@ -1160,11 +1160,15 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       call.write({ ...going, step: "STEP_DONE", held_still: 40 });
     },
     "Machine.Console": (call) =>
-      new Promise<void>((resolve) => {
+      new Promise<void>((resolve, reject) => {
         call.sendMetadata(new grpc.Metadata());
         call.on("data", (request: W) => {
           if (request["machine"]) {
-            machine(request["machine"]);
+            try {
+              machine(request["machine"]);
+            } catch (error) {
+              return reject(error);
+            }
             call.write({ bytes: encoder.encode("login: ") });
           } else if (request["typed"]) call.write({ bytes: request["typed"]["bytes"] });
         });
