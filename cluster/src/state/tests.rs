@@ -480,6 +480,57 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// takes them out of the generated state.
 const HELD: &[&str] = proto::HELD_FIELDS;
 
+/// Files where a field named as a kind held as a table is another thing,
+/// which no state ever held: each file with that field.
+const OTHER_THINGS: &[(&str, &str)] = &[
+    // disks: a point's, a capture's or a machine's own disks, the pool's referenced names and the generators' counters
+    ("cluster/src/apply.rs", "disks"),
+    ("cluster/src/apply/pool.rs", "disks"),
+    ("cluster/src/apply/pool/collect_oracle_tests.rs", "disks"),
+    ("cluster/tests/same_state/generator.rs", "disks"),
+    ("cluster/tests/segments_same.rs", "disks"),
+    ("cluster/tests/telemetry.rs", "disks"),
+    ("control/bin/src/machine/capture_tests.rs", "disks"),
+    // disks: the telemetry name of the disks gauge
+    ("program/src/telemetry/metrics.rs", "disks"),
+    // disks: what the command line and the SDK are answered and show
+    ("cli/src/machine.rs", "disks"),
+    ("cli/src/storage.rs", "disks"),
+    ("sdk/rust/src/disk.rs", "disks"),
+    ("sdk/rust/src/json.rs", "disks"),
+    ("sdk/rust/src/machines.rs", "disks"),
+    ("sdk/rust/src/point.rs", "disks"),
+    ("sdk/rust/tests/fake/mod.rs", "disks"),
+    ("sdk/rust/tests/json.rs", "disks"),
+    ("sdk/rust/tests/remove_disks.rs", "disks"),
+    // disks: the worker's own machines, points, takings and storage
+    ("worker/bin/src/control.rs", "disks"),
+    ("worker/bin/src/link.rs", "disks"),
+    ("worker/bin/src/real.rs", "disks"),
+    ("worker/bin/src/reported.rs", "disks"),
+    ("worker/bin/src/state.rs", "disks"),
+    ("worker/bin/src/work.rs", "disks"),
+    ("worker/bin/src/work/alter.rs", "disks"),
+    ("worker/bin/src/work/disks.rs", "disks"),
+    ("worker/bin/src/work/switch.rs", "disks"),
+    ("worker/bin/src/work/tests.rs", "disks"),
+    ("worker/bin/src/work/tests/alter.rs", "disks"),
+    ("worker/bin/src/work/tests/back.rs", "disks"),
+    ("worker/bin/src/work/tests/handover.rs", "disks"),
+    ("worker/bin/src/work/tests/last.rs", "disks"),
+    ("worker/bin/src/work/tests/last/prepared.rs", "disks"),
+    ("worker/bin/src/work/tests/last/receiving.rs", "disks"),
+    ("worker/bin/src/work/tests/last/restarted.rs", "disks"),
+    ("worker/bin/src/work/tests/stopping.rs", "disks"),
+    ("worker/bin/src/work/tests/switch.rs", "disks"),
+    ("worker/bin/src/work/undo.rs", "disks"),
+    ("worker/storage/pool/src/fake.rs", "disks"),
+    ("worker/storage/tests/engine/priority.rs", "disks"),
+    ("worker/try/stand-in/src/record.rs", "disks"),
+    ("worker/try/stand-in/src/worker.rs", "disks"),
+    ("worker/vmm/tests/save_cost.rs", "disks"),
+];
+
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -489,6 +540,7 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     sources(workspace, &mut files);
     let allowed = [
         "cluster/src/state/kinds.rs",
+        "cluster/src/state/disks.rs",
         "cluster/src/state/touched.rs",
         "cluster/src/state/tests.rs",
         "cluster/protocol/build.rs",
@@ -502,6 +554,12 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         let text = std::fs::read_to_string(&file).expect("read");
         for (at, line) in text.lines().enumerate() {
             for field in HELD {
+                if OTHER_THINGS
+                    .iter()
+                    .any(|(other, named)| relative == Path::new(other) && named == field)
+                {
+                    continue;
+                }
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {
