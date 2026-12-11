@@ -12,6 +12,7 @@ use virtax_program::telemetry::metrics::{cluster as cluster_names, raft as metri
 use super::{Raft, id};
 use crate::apply::{Block, memory_given, pool_of};
 use crate::proto::{Health, Membership, Placement, RangeUse, certificate, learner};
+use crate::state::{PoolSizes, Pools};
 use crate::{Control, Repository};
 
 static PROPOSALS: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -82,6 +83,32 @@ pub struct MetricsGuard {
     _certificate_min_expiry: ObservableGauge<f64>,
     _range_addresses: ObservableGauge<u64>,
 }
+
+/// How many disks `state` holds in each state the disks gauge says: being
+/// made, ready, failed and frozen.
+fn disks_by_state(state: &crate::state::State) -> [(&'static str, u64); 4] {
+    let (mut making, mut ready, mut failed, mut frozen) = (0u64, 0u64, 0u64, 0u64);
+    for disk in state.table::<crate::state::Disks>().in_order() {
+        if disk.failed.is_some() {
+            failed += 1;
+        } else if disk.frozen {
+            frozen += 1;
+        } else if disk.ready {
+            ready += 1;
+        } else {
+            making += 1;
+        }
+    }
+    [
+        ("making", making),
+        ("ready", ready),
+        ("failed", failed),
+        ("frozen", frozen),
+    ]
+}
+
+#[cfg(test)]
+mod disks_by_state_tests;
 
 fn phase_name(phase: Phase) -> &'static str {
     match phase {
@@ -194,15 +221,19 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                         continue;
                     }
                     let peer_name = control_names.get(&peer_id).cloned().or_else(|| {
-                        state.members.iter().find_map(|member| {
-                            let name = match member.node.as_ref().and_then(|l| l.kind.as_ref()) {
-                                Some(learner::Kind::Worker(w)) => &w.name,
-                                Some(learner::Kind::Ingress(i)) => &i.name,
-                                None => return None,
-                            };
-                            let node_name = crate::NodeName::from(name.clone());
-                            (id(&node_name) == peer_id).then(|| name.clone())
-                        })
+                        state
+                            .table::<crate::state::Members>()
+                            .in_order()
+                            .find_map(|member| {
+                                let name = match member.node.as_ref().and_then(|l| l.kind.as_ref())
+                                {
+                                    Some(learner::Kind::Worker(w)) => &w.name,
+                                    Some(learner::Kind::Ingress(i)) => &i.name,
+                                    None => return None,
+                                };
+                                let node_name = crate::NodeName::from(name.clone());
+                                (id(&node_name) == peer_id).then(|| name.clone())
+                            })
                     });
                     let Some(peer_name) = peer_name else {
                         continue;
@@ -224,7 +255,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                for member in &state.members {
+                for member in state.table::<crate::state::Members>().in_order() {
                     let Some((role, name)) = member
                         .node
                         .as_ref()
@@ -274,7 +305,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                for member in &state.members {
+                for member in state.table::<crate::state::Members>().in_order() {
                     let Some(learner::Kind::Worker(worker)) =
                         member.node.as_ref().and_then(|l| l.kind.as_ref())
                     else {
@@ -301,7 +332,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                for member in &state.members {
+                for member in state.table::<crate::state::Members>().in_order() {
                     let Some(learner::Kind::Worker(worker)) =
                         member.node.as_ref().and_then(|l| l.kind.as_ref())
                     else {
@@ -329,7 +360,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                for member in &state.members {
+                for member in state.table::<crate::state::Members>().in_order() {
                     let Some(learner::Kind::Worker(worker)) =
                         member.node.as_ref().and_then(|l| l.kind.as_ref())
                     else {
@@ -364,7 +395,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     Phase::Hibernated,
                     Phase::Stopped,
                 ];
-                for machine in &state.machines {
+                for machine in state.table::<crate::state::Machines>().in_order() {
                     let idx = match machine.phase() {
                         Phase::Running => 0,
                         Phase::Paused => 1,
@@ -409,7 +440,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                 let mut active = HashSet::new();
                 let mut oldest = 0.0f64;
                 if let Ok(mut seen) = since.lock() {
-                    for machine in &state.machines {
+                    for machine in state.table::<crate::state::Machines>().in_order() {
                         if machine.phase != machine.wanted || machine.moving.is_some() {
                             active.insert(machine.id.clone());
                             let started = *seen.entry(machine.id.clone()).or_insert(now);
@@ -435,24 +466,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                let (mut making, mut ready, mut failed, mut frozen) = (0u64, 0u64, 0u64, 0u64);
-                for disk in &state.disks {
-                    if disk.failed.is_some() {
-                        failed += 1;
-                    } else if disk.frozen {
-                        frozen += 1;
-                    } else if disk.ready {
-                        ready += 1;
-                    } else {
-                        making += 1;
-                    }
-                }
-                for (label, count) in [
-                    ("making", making),
-                    ("ready", ready),
-                    ("failed", failed),
-                    ("frozen", frozen),
-                ] {
+                for (label, count) in disks_by_state(&state) {
                     observer.observe(count, &[KeyValue::new("virtax.disk.state", label)]);
                 }
             })
@@ -470,7 +484,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                observer.observe(state.points.len() as u64, &[]);
+                observer.observe(state.table::<crate::state::Points>().len() as u64, &[]);
             })
             .build()
     };
@@ -486,33 +500,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                let segment_size = state
-                    .pools
-                    .values()
-                    .map(|p| p.segment)
-                    .find(|&s| s > 0)
-                    .unwrap_or(0);
-                // Track (total, held, sealed) per volume name.
-                let mut volumes: BTreeMap<&str, (u64, u64, u64)> = state
-                    .pool_sizes
-                    .iter()
-                    .map(|(name, &size)| (name.as_str(), (size, 0, 0)))
-                    .collect();
-                for pool in state.pools.values() {
-                    for stretch in &pool.stretches {
-                        let entry = volumes.entry(stretch.pool.as_str()).or_insert((0, 0, 0));
-                        entry.0 = entry.0.max(stretch.to);
-                    }
-                }
-                for (on, counted) in state.segments().counts() {
-                    let entry = volumes.entry(on).or_insert((0, 0, 0));
-                    entry.1 = entry
-                        .1
-                        .saturating_add(counted.held.saturating_mul(segment_size));
-                    entry.2 = entry
-                        .2
-                        .saturating_add(counted.sealed.saturating_mul(segment_size));
-                }
+                let volumes = pool_volumes(&state);
                 for (name, (total, held, sealed)) in volumes {
                     let free = total.saturating_sub(held.saturating_add(sealed));
                     for (seg_state, bytes) in [("held", held), ("sealed", sealed), ("free", free)] {
@@ -541,7 +529,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                 }
                 let (_, state) = repository.agreed();
                 let (mut pending, mut issued, mut failed, mut expired) = (0u64, 0u64, 0u64, 0u64);
-                for kept in &state.certificates {
+                for kept in state.table::<crate::state::Certificates>().in_order() {
                     let Some(cert) = &kept.certificate else {
                         continue;
                     };
@@ -579,8 +567,8 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     .duration_since(UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f64());
                 let min_remaining = state
-                    .certificates
-                    .iter()
+                    .table::<crate::state::Certificates>()
+                    .in_order()
                     .filter_map(|kept| kept.certificate.as_ref())
                     .filter(|cert| cert.state() == certificate::State::Issued)
                     .filter_map(|cert| cert.expires.as_ref())
@@ -604,7 +592,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                for range in &state.ranges {
+                for range in state.table::<crate::state::Ranges>().in_order() {
                     let total: u64 = range
                         .blocks
                         .iter()
@@ -648,3 +636,40 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
         _range_addresses: range_addresses,
     }
 }
+
+/// Each pool volume's total, held and sealed bytes, by name, as the pool
+/// gauge tells them: the total is its size or the furthest stretch handed
+/// out in it, and its places are counted at one segment size, the first
+/// that a worker's pool names, the workers taken by name.
+fn pool_volumes(state: &crate::state::State) -> BTreeMap<&str, (u64, u64, u64)> {
+    let segment_size = state
+        .table::<Pools>()
+        .in_order()
+        .map(|row| row.pool().segment)
+        .find(|&s| s > 0)
+        .unwrap_or(0);
+    let mut volumes: BTreeMap<&str, (u64, u64, u64)> = state
+        .table::<PoolSizes>()
+        .in_order()
+        .map(|row| (row.volume.as_str(), (row.size, 0, 0)))
+        .collect();
+    for row in state.table::<Pools>().in_order() {
+        for stretch in &row.pool().stretches {
+            let entry = volumes.entry(stretch.pool.as_str()).or_insert((0, 0, 0));
+            entry.0 = entry.0.max(stretch.to);
+        }
+    }
+    for (on, counted) in state.segments().counts() {
+        let entry = volumes.entry(on).or_insert((0, 0, 0));
+        entry.1 = entry
+            .1
+            .saturating_add(counted.held.saturating_mul(segment_size));
+        entry.2 = entry
+            .2
+            .saturating_add(counted.sealed.saturating_mul(segment_size));
+    }
+    volumes
+}
+
+#[cfg(test)]
+mod pool_volume_tests;

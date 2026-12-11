@@ -38,12 +38,14 @@ fn machine(arriving: bool) -> Placed {
     }
 }
 
-fn under(rules: u32, machines: Vec<Placed>) -> proto::State {
-    proto::State {
-        rules,
+fn under(rules: u32, machines: Vec<Placed>) -> virtax_cluster::state::State {
+    crate::machines_held::with(
+        proto::State {
+            rules,
+            ..Default::default()
+        },
         machines,
-        ..Default::default()
-    }
+    )
 }
 
 fn move_m() -> MoveRequest {
@@ -90,7 +92,7 @@ async fn a_copy_asked_of_a_follower_that_still_sees_its_disk_held_is_decided_by_
     );
     let held = under(4, vec![machine(true)]);
     let before = failure::of_refusal(
-        virtax_cluster::apply::copy_refused(&held.clone().into(), "dsk_d").expect("refused"),
+        virtax_cluster::apply::copy_refused(&held.clone(), "dsk_d").expect("refused"),
     );
     let answered = crate::disk::copied(&Lagging::level(held), copy_d())
         .await

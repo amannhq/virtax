@@ -37,7 +37,29 @@ fn listed(rest: proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
 /// What prost writes for the agreed state with every field (the Rust type
 /// has no field for the accounts any more): written through the protocol's
 /// own descriptors, field by field.
-fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
+pub(crate) fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
+    prost_whole_with(rest, accounts, &[])
+}
+
+/// [`prost_whole`] with the rows of other kinds held as tables, each field
+/// by name with its rows written out.
+pub(crate) fn prost_whole_with(
+    rest: &proto::State,
+    accounts: &[proto::AcmeAccount],
+    others: &[(&str, Vec<Vec<u8>>)],
+) -> Vec<u8> {
+    prost_whole_of(rest, accounts, others, &[])
+}
+
+/// [`prost_whole_with`] with map entries too, each a field's name and its
+/// entry as the entry message's own bytes (one entry a map, so that the
+/// order prost writes a map's entries in is not in question).
+fn prost_whole_of(
+    rest: &proto::State,
+    accounts: &[proto::AcmeAccount],
+    others: &[(&str, Vec<Vec<u8>>)],
+    entries: &[(&str, Vec<u8>)],
+) -> Vec<u8> {
     use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value};
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let files = protox::compile(
@@ -52,8 +74,12 @@ fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> 
     let account = pool
         .get_message_by_name("virtax.cluster.AcmeAccount")
         .expect("an account");
-    let mut whole =
-        DynamicMessage::decode(state.clone(), rest.encode_to_vec().as_slice()).expect("read");
+    let mut given = rest.encode_to_vec();
+    for (name, entry) in entries {
+        let number = state.get_field_by_name(name).expect("a map field").number();
+        prost::encoding::bytes::encode(number, entry, &mut given);
+    }
+    let mut whole = DynamicMessage::decode(state.clone(), given.as_slice()).expect("read");
     let field = state
         .get_field_by_name("accounts")
         .expect("the accounts field");
@@ -71,6 +97,26 @@ fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> 
                 .collect(),
         ),
     );
+    for (name, rows) in others {
+        let field = state.get_field_by_name(name).expect("a field of the state");
+        let row = field
+            .kind()
+            .as_message()
+            .expect("a field of records")
+            .clone();
+        whole.set_field(
+            &field,
+            Value::List(
+                rows.iter()
+                    .map(|bytes| {
+                        Value::Message(
+                            DynamicMessage::decode(row.clone(), bytes.as_slice()).expect("read"),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+    }
     let _ = whole.descriptor();
     whole.encode_to_vec()
 }
@@ -399,28 +445,22 @@ fn the_cost_counts_reads_writes_and_walks() {
 }
 
 /// The agreed state's other fields around the accounts (24): prost writes
-/// fields by number, not as the descriptor lists them (own_names, 25, is
-/// declared before stores, 12). One map entry only, as the reference writes
-/// a map's entries in an order of its own.
+/// fields by number, not as the descriptor lists them. One map entry only,
+/// as the reference writes a map's entries in an order of its own.
 fn around() -> proto::State {
     let mut rest = proto::State {
         rules: 4,
+        image_names: 3,
         ..Default::default()
     };
-    rest.members.push(proto::Member::default());
-    rest.challenges.push(proto::Http01::default());
-    rest.volumes.push(proto::Volume::default());
-    rest.own_names.push(proto::OwnName::default());
-    rest.stores.push(proto::KeptStore::default());
-    rest.control_builds.insert("ctl-0".into(), "b".into());
+    rest.regions.push(proto::MachineRegion::default());
     rest
 }
 
 /// Fields below the accounts' number alone: nothing follows them.
 fn below() -> proto::State {
     let mut rest = proto::State::default();
-    rest.members.push(proto::Member::default());
-    rest.challenges.push(proto::Http01::default());
+    rest.regions.push(proto::MachineRegion::default());
     rest
 }
 
@@ -717,6 +757,16 @@ fn only_the_protocol_crate_generates_the_agreed_state() {
         "the build scripts were scanned: {}",
         generations.scanned
     );
+    for (script, _) in COMPILING_NO_CLUSTER_PROTOS {
+        let text = std::fs::read_to_string(workspace.join(script))
+            .unwrap_or_else(|_| panic!("{script} is listed and is no build script"));
+        assert!(
+            ["prost_build", "tonic_build", "tonic_prost_build"]
+                .iter()
+                .any(|name| text.contains(name)),
+            "{script} is listed and configures neither prost nor tonic: take it out of the list"
+        );
+    }
     assert!(
         generations.found.is_empty(),
         "the protocol's package would be generated again, its agreed state with the kinds held as tables in it: {:#?}",
@@ -1584,11 +1634,26 @@ pub(crate) mod allocations {
     }
 }
 
+/// What the state's test-only calls are given, which only this module and
+/// those beneath it can make, so no other module under `state` reaches the
+/// state's parts.
+pub(in crate::state) struct Only(());
+
+const ONLY: Only = Only(());
+
+mod access;
+mod bulk;
 mod bytes;
 mod derived;
 pub(in crate::state) mod holdings;
+mod hosts_secrets_regions;
+mod images;
 mod indexes;
+mod maps;
+mod members;
 mod paired;
+mod points;
+mod volumes;
 mod walk;
 mod writes;
 
@@ -1611,11 +1676,11 @@ fn a_kind_is_reached_by_its_field_for_its_length_its_order_and_how_two_states_di
         let Ok(_) = state.put::<Accounts>(account(issuer, "x", 1));
     }
     assert_eq!(state.rows_of("accounts"), Some(3));
-    assert_eq!(state.rows_of("machines"), None, "a field of the rest");
+    assert_eq!(state.rows_of("rules"), None, "a field of the rest");
     let before = state.clone();
     let _ = state.take_touched();
     assert_eq!(state.put_again("accounts", &[2, 0, 1]), Some(true));
-    assert_eq!(state.put_again("machines", &[0]), None);
+    assert_eq!(state.put_again("rules", &[0]), None);
     assert_eq!(
         issuers(state.table::<Accounts>()),
         ["c", "a", "b"],
@@ -1767,41 +1832,34 @@ fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
 /// default of a state written out where it is made, but in the files listed
 /// here, each for its reason; a state is otherwise copied whole
 /// (`State::clone`), so that no State is made from another's rest, its
-/// tables left empty.
+/// tables left empty. This holds tests and tools; programs cannot make a
+/// State from a rest at all: `From<proto::State>` and `State::from_ordered`
+/// exist only with the crate's `from-rest` feature, which only
+/// dev-dependencies turn on, and `./check`'s plain `cargo build --workspace`
+/// builds every program without it ([`the_from_rest_feature_is_turned_on_by_dev_dependencies_alone`]).
+/// In a test, enable `from-rest` through a dev-dependency on this crate.
+/// Two ways round it stay open to a program: decoding a rest's own bytes
+/// (`State::decode(&rest.encode_to_vec())`, which gives empty tables) and
+/// writing a rest over a state's through its dereference (`*state = rest`),
+/// which goes when the rest is reached by named calls instead.
 #[test]
 fn a_state_is_made_only_from_a_literal_but_where_listed() {
     let listed: &[(&str, &str)] = &[
         (
-            "cluster/src/apply/measure_tests.rs",
-            "a measurement's generated rest of a size",
-        ),
-        (
-            "cluster/src/apply/pool/collect_once_tests.rs",
-            "a pass of f18a98c6 that took the rest alone",
-        ),
-        (
-            "cluster/src/apply/pool/collect_oracle_tests.rs",
-            "generated rests and the passes of 0d586ddf that took the rest alone",
-        ),
-        (
-            "cluster/src/apply/pool_tests.rs",
-            "a rest built a field at a time",
+            "cluster/src/apply/held.rs",
+            "a test's rest, with its machines put after",
         ),
         (
             "cluster/src/raft/machine/versions_tests.rs",
             "a start rest, applied to two ways",
         ),
         (
-            "worker/bin/src/link/gone_tests.rs",
-            "a rest built a field at a time",
+            "control/bin/src/machines_held.rs",
+            "a test's rest, with its machines put after",
         ),
         (
-            "worker/bin/src/real_judged_tests.rs",
-            "rests built by helpers",
-        ),
-        (
-            "worker/bin/src/real_unnamed_tests.rs",
-            "a measurement's staged rest",
+            "worker/bin/src/machines_held.rs",
+            "a test's rest, with its machines put after",
         ),
     ];
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1832,4 +1890,127 @@ fn a_state_is_made_only_from_a_literal_but_where_listed() {
         gone.is_empty(),
         "these no longer do: take them out of the list: {gone:#?}"
     );
+}
+
+/// Where a manifest (`relative`, `text`) names the cluster crate's
+/// `from-rest` feature outside a dev-dependencies table and the feature's
+/// own declaration, the line `from-rest = []` in the cluster crate's
+/// `[features]`: each such line with its table. Comment lines are not read.
+fn from_rest_named_out_of_place(relative: &Path, text: &str) -> Vec<String> {
+    let mut named = Vec::new();
+    let mut table = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            table = line.trim_matches(['[', ']']).to_owned();
+            continue;
+        }
+        if !line.contains("from-rest") || line.starts_with('#') {
+            continue;
+        }
+        let squeezed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        let declared = relative == Path::new("cluster/Cargo.toml")
+            && table == "features"
+            && squeezed == "from-rest=[]";
+        let dev = table == "dev-dependencies"
+            || table.starts_with("dev-dependencies.")
+            || table.ends_with(".dev-dependencies");
+        if !declared && !dev {
+            named.push(format!("{}: [{table}] {line}", relative.display()));
+        }
+    }
+    named
+}
+
+/// The cluster crate's `from-rest` feature, which lets a State be made from
+/// a rest, is turned on by dev-dependencies alone: named under any other
+/// table of any manifest, the cluster crate's own `[features]` but its
+/// declaration included (a default, or a feature a program turns on such as
+/// `telemetry`), it would be unified into every program's plain build, and
+/// the gate would stand open without a word.
+#[test]
+fn the_from_rest_feature_is_turned_on_by_dev_dependencies_alone() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    let named: Vec<String> = walked(workspace, "Cargo.toml")
+        .iter()
+        .flat_map(|manifest| {
+            let relative = manifest.strip_prefix(workspace).expect("under it");
+            let text = std::fs::read_to_string(manifest).expect("read");
+            from_rest_named_out_of_place(relative, &text)
+        })
+        .collect();
+    assert!(
+        named.is_empty(),
+        "from-rest is named outside the cluster crate's declaration of it and the dev-dependencies: {named:#?}"
+    );
+}
+
+#[test]
+fn the_from_rest_feature_is_found_wherever_else_a_manifest_turns_it_on() {
+    let cluster = Path::new("cluster/Cargo.toml");
+    let control = Path::new("control/bin/Cargo.toml");
+    let leaks = [
+        (
+            cluster,
+            "[features]\nfrom-rest = []\ndefault = [\"from-rest\"]\n",
+        ),
+        (
+            cluster,
+            "[features]\ntelemetry = [\"dep:opentelemetry\", \"from-rest\"]\nfrom-rest = []\n",
+        ),
+        (
+            cluster,
+            "[features]\ntelemetry = [\n    \"dep:opentelemetry\",\n    \"from-rest\",\n]\nfrom-rest = []\n",
+        ),
+        (cluster, "[features]\nfrom-rest = [\"counted\"]\n"),
+        (
+            control,
+            "[dependencies]\nvirtax-cluster = { workspace = true, features = [\"from-rest\"] }\n",
+        ),
+        (
+            control,
+            "[target.'cfg(unix)'.dependencies]\nvirtax-cluster = { workspace = true, features = [\"from-rest\"] }\n",
+        ),
+        (
+            control,
+            "[features]\ntesting = [\"virtax-cluster/from-rest\"]\n",
+        ),
+        (
+            Path::new("Cargo.toml"),
+            "[workspace.dependencies]\nvirtax-cluster = { path = \"cluster\", features = [\"from-rest\"] }\n",
+        ),
+    ];
+    for (relative, text) in leaks {
+        assert_eq!(
+            from_rest_named_out_of_place(relative, text).len(),
+            1,
+            "not found: {}: {text}",
+            relative.display()
+        );
+    }
+    let fine = [
+        (
+            cluster,
+            "[features]\ntelemetry = [\"dep:opentelemetry\"]\nfrom-rest = []\n\n[dev-dependencies]\nvirtax-cluster = { path = \".\", features = [\"from-rest\"] }\n",
+        ),
+        (
+            control,
+            "[dev-dependencies]\nvirtax-cluster = { workspace = true, features = [\"from-rest\", \"telemetry\"] }\n",
+        ),
+        (
+            control,
+            "[target.'cfg(unix)'.dev-dependencies]\nvirtax-cluster = { workspace = true, features = [\"from-rest\"] }\n",
+        ),
+        (control, "[dependencies]\n# features = [\"from-rest\"]\n"),
+    ];
+    for (relative, text) in fine {
+        assert_eq!(
+            from_rest_named_out_of_place(relative, text),
+            Vec::<String>::new(),
+            "{}: {text}",
+            relative.display()
+        );
+    }
 }

@@ -1,13 +1,28 @@
 //! The kinds of the agreed state that are held as tables, and the one
 //! encoder that writes them back at their place in the agreed state.
 
+use super::machines::Machines;
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
+#[cfg(any(test, feature = "from-rest"))]
 use super::State;
-use super::derived::Derived;
+use super::access::{Attempts, Challenges, OwnNames, Pairings, Sessions};
+use super::derived::{Derived, LayerRef};
+use super::disks::Disks;
+use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
+use super::images::{Images, Makings, ReportedUpTo};
+use super::listed::Listed;
+use super::maps::{
+    AskedOn, CallsOff, Carried, ControlApplies, ControlBuilds, PointsOn, PoolSizes, Pools,
+};
+use super::members::Members;
+use super::networks::{Gateways, Listeners, Networks, Ports, Ranges};
+use super::places::PoolPlaces;
+use super::points::{Points, Taken};
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
+use super::volumes::{Layers, Volumes};
 use crate::proto;
 
 /// The one list of the kinds held in [`Tables`], one line a kind: its
@@ -122,11 +137,11 @@ macro_rules! held {
             /// counted as none of the change it is taken in for.
             pub(super) fn derived(&self) -> Derived {
                 untallied(|| {
-                    let mut derived = Derived::default();
+                    let mut derived = Derived::gathering();
                     $(fed_by(&self.$field, &mut derived);)+
                     $($(#[cfg(test)]
                     fed_by(&self.$test, &mut derived);)+)?
-                    derived
+                    derived.gathered()
                 })
             }
 
@@ -150,6 +165,7 @@ macro_rules! held {
             }
         }
 
+        #[cfg(any(test, feature = "from-rest"))]
         /// The rows of the kind held under `field` put again by its own
         /// writes, taken in the order `order` gives by their places in the
         /// blob: whether its holding did, or `None` when no kind is held
@@ -185,7 +201,42 @@ macro_rules! held {
 }
 
 held!(
-    accounts: Table<Accounts>;
+    members: Table<Members>,
+    machines: Table<Machines>,
+    networks: Table<Networks>,
+    disks: Table<Disks>,
+    points: Table<Points>,
+    ranges: Table<Ranges>,
+    ports: Table<Ports>,
+    gateways: Table<Gateways>,
+    hosts: Table<Hosts>,
+    zones: Table<Zones>,
+    certificates: Table<Certificates>,
+    own_names: Table<OwnNames>,
+    stores: Table<Stores>,
+    keys: Table<Keys>,
+    challenges: Table<Challenges>,
+    accounts: Table<Accounts>,
+    volumes: Table<Volumes>,
+    segments: Listed<PoolPlaces>,
+    layers: Table<Layers>,
+    taken: Table<Taken>,
+    sessions: Table<Sessions>,
+    attempts: Table<Attempts>,
+    pairings: Table<Pairings>,
+    making: Table<Makings>,
+    images: Table<Images>,
+    listeners: Table<Listeners>,
+    control_builds: Table<ControlBuilds>,
+    reported: Table<ReportedUpTo>,
+    carried: Table<Carried>,
+    point_on: Table<PointsOn>,
+    credentials: Table<Credentials>,
+    pools: Table<Pools>,
+    pool_sizes: Table<PoolSizes>,
+    called_off: Table<CallsOff>,
+    asked_on: Table<AskedOn>,
+    control_applies: Table<ControlApplies>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,
@@ -224,8 +275,10 @@ pub trait Registered: Feeds {
 /// What holds a kind's rows in [`Tables`]. A [`Table`] is one; any other
 /// holding that is made from the rows a whole agreed state lists and gives
 /// them back in the order they are written joins [`held!`]'s list the same
-/// way. A holding copies in O(1) (its parts shared, as a table's are):
-/// [`State::write`] writes a copy and keeps it only once the write is made.
+/// way. [`State::write`] writes a copy of the holding and keeps it only
+/// once the write is made, so the copy is the holding's to make O(1), its
+/// parts shared as a table's are: `Clone` alone does not promise it, and a
+/// holding shows its own figure (a table's is held by a test).
 /// A holding that is not a table has no [`Kind::taken_in`]: what it works
 /// out from the rows as a whole state lists them, it works out in
 /// [`Holding::of`]. The test holding (`Positions`) shows such a holding
@@ -251,10 +304,21 @@ pub trait Holding: Default + PartialEq + Clone {
     /// works out what that write feeds before it is made.
     fn held(&self, key: &<Self::Kind as Field>::Key) -> Option<&<Self::Kind as Field>::Row>;
 
+    /// Where the row of `key` stands, as [`Placed::at`](super::Placed)
+    /// names it; uncounted.
+    fn place(&self, key: &<Self::Kind as Field>::Key) -> Option<u64>;
+
+    /// Whether `self` holds what `other` holds under every key but `key`, at
+    /// the same places; what the two share is passed over unread. Uncounted:
+    /// [`State::write`]'s check, in a build with debug assertions, that a
+    /// write changed its holding at its key alone.
+    fn alike_but_at(&self, other: &Self, key: &<Self::Kind as Field>::Key) -> bool;
+
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     /// Its rows put again by their own writes, in the order `order` gives by
     /// their places in the blob, for the tools that show an order decides
     /// nothing; whether it did, as a holding whose writes do not decide its
@@ -284,6 +348,15 @@ impl<K: Kind + Feeds> Holding for Table<K> {
         Table::held(self, key)
     }
 
+    fn place(&self, key: &K::Key) -> Option<u64> {
+        Table::place(self, key)
+    }
+
+    fn alike_but_at(&self, other: &Self, key: &K::Key) -> bool {
+        Table::alike_but_at(self, other, key)
+    }
+
+    #[cfg(any(test, feature = "from-rest"))]
     fn put_again(state: &mut State, order: &[usize]) -> bool
     where
         K: Registered<Holding = Self>,
@@ -333,6 +406,31 @@ impl Kind for Accounts {
     }
 }
 
+impl Feeds for ControlBuilds {}
+
+/// What is carried refers to the state layer of the hidden point it carries
+/// (apply::pool's collection keeps a carried point's state).
+impl Feeds for Carried {
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        derived.layers.moved(
+            before.map(|row| LayerRef::State(row.hidden.clone())),
+            after.map(|row| LayerRef::State(row.hidden.clone())),
+        );
+    }
+}
+
+impl Feeds for PointsOn {}
+
+impl Feeds for Pools {}
+
+impl Feeds for PoolSizes {}
+
+impl Feeds for CallsOff {}
+
+impl Feeds for AskedOn {}
+
+impl Feeds for ControlApplies {}
+
 impl Feeds for Accounts {
     #[cfg(test)]
     fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
@@ -355,7 +453,7 @@ fn number(field: &str) -> u32 {
 
 /// A kind's rows as the agreed state writes them, each a record of its
 /// field number, with that number.
-fn written<H: Holding>(holding: &H) -> (u32, Vec<u8>) {
+pub(super) fn written<H: Holding>(holding: &H) -> (u32, Vec<u8>) {
     let number = number(H::Kind::FIELD);
     let mut bytes = Vec::new();
     for row in holding.rows() {

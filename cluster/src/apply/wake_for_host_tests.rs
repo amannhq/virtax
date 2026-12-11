@@ -132,10 +132,11 @@ fn host(state: &mut State, id: &str, machine: &str, wakes: Option<bool>) -> prot
 
 /// m1 hibernated: its phase and what is wanted of it, and no worker.
 fn hibernated(mut state: State) -> State {
-    let machine = &mut state.machines[0];
-    machine.set_phase(Phase::Hibernated);
-    machine.set_wanted(Phase::Hibernated);
-    machine.on = None;
+    held::change(&mut state, 0, |machine| {
+        machine.set_phase(Phase::Hibernated);
+        machine.set_wanted(Phase::Hibernated);
+        machine.on = None;
+    });
     state
 }
 
@@ -173,7 +174,7 @@ fn a_host_that_wakes_its_hibernated_machine_wakes_it_as_machine_wake_would() {
     );
     assert_eq!(woken, asked);
     assert!(by_host == by_caller, "the same state as a caller's wake");
-    assert_eq!(by_host.machines[0].wanted(), Phase::Running);
+    assert_eq!(held::machine(&by_host, 0).wanted(), Phase::Running);
 }
 
 #[test]
@@ -182,17 +183,18 @@ fn a_node_can_wake_nothing_a_host_that_wakes_does_not_point_at() {
     host(&mut state, "h-wakes", "m1", Some(true));
     host(&mut state, "h-sleeps", "m1", None);
     host(&mut state, "h-other", "m1", Some(true));
-    if let Some(to) = state
-        .hosts
-        .iter_mut()
-        .find(|host| host.id == "h-other")
-        .and_then(|host| host.to.as_mut())
+    if let Some(mut other) = state
+        .table::<crate::state::Hosts>()
+        .get(&String::from("h-other"))
+        .cloned()
+        && let Some(to) = other.to.as_mut()
     {
         to.machine = String::from("m-other");
+        state.put::<crate::state::Hosts>(other).unwrap();
     }
     let asleep = hibernated(state.clone());
     let mut waking = asleep.clone();
-    waking.machines[0].set_wanted(Phase::Running);
+    held::change(&mut waking, 0, |machine| machine.set_wanted(Phase::Running));
     for (case, start, asked, why) in [
         (
             "a host that does not wake",

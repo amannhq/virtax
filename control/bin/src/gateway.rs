@@ -116,11 +116,9 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         self.state()
-            .gateways
-            .iter()
-            .cloned()
-            .filter_map(|kept| kept.gateway)
-            .find(|gateway| gateway.id == request.gateway)
+            .table::<virtax_cluster::state::Gateways>()
+            .get(&request.gateway)
+            .and_then(|kept| kept.gateway.clone())
             .map(Response::new)
             .ok_or_else(|| {
                 refused(&NoSuchGateway {
@@ -133,26 +131,7 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         Ok(Response::new(ListAnswer {
-            gateways: self
-                .state()
-                .gateways
-                .iter()
-                .cloned()
-                .filter_map(|kept| kept.gateway)
-                .filter(|gateway| {
-                    request
-                        .range
-                        .as_ref()
-                        .is_none_or(|range| *range == gateway.range)
-                })
-                .filter(|gateway| {
-                    request
-                        .machine
-                        .as_ref()
-                        .is_none_or(|machine| gateway.to.as_ref() == Some(machine))
-                })
-                .filter(|gateway| matches(gateway, request.matching.as_ref()))
-                .collect(),
+            gateways: listed(&self.state(), &request),
         }))
     }
 
@@ -240,3 +219,28 @@ impl Service for Api {
         })
     }
 }
+
+/// The gateways a list answers, in the order they were made.
+fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Gateway> {
+    state
+        .table::<virtax_cluster::state::Gateways>()
+        .in_order()
+        .filter_map(|kept| kept.gateway.clone())
+        .filter(|gateway| {
+            request
+                .range
+                .as_ref()
+                .is_none_or(|range| *range == gateway.range)
+        })
+        .filter(|gateway| {
+            request
+                .machine
+                .as_ref()
+                .is_none_or(|machine| gateway.to.as_ref() == Some(machine))
+        })
+        .filter(|gateway| matches(gateway, request.matching.as_ref()))
+        .collect()
+}
+
+#[cfg(test)]
+mod listed_tests;

@@ -2502,3 +2502,196 @@ async fn ready_disk(
         .expect("the disk is made");
     made.id
 }
+
+/// What control answers of networks, ranges, ports and gateways comes from
+/// the tables of the state it holds: two of each made, each got by its id
+/// and listed in the order made, and a range's holder from the state.
+#[tokio::test]
+async fn networks_ranges_ports_and_gateways_are_answered_from_the_state_held() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-control"),
+            &["--config", config.to_str().unwrap()],
+        );
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+
+        let mut networks = NetworkClient::with_interceptor(api.clone(), proof.clone());
+        let mut made = Vec::new();
+        for name in ["first", "second", "third"] {
+            let network = networks
+                .create(network::CreateRequest {
+                    described: named(name),
+                    range: None,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            made.push(network.id);
+        }
+        let listed: Vec<String> = networks
+            .list(network::ListRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .networks
+            .into_iter()
+            .map(|network| network.id)
+            .collect();
+        assert_eq!(listed, made, "networks in the order made");
+        for id in &made {
+            let got = networks
+                .get(network::GetRequest {
+                    network: id.clone(),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(&got.id, id);
+        }
+
+        let mut ports = PortClient::with_interceptor(api.clone(), proof.clone());
+        let mut allocated = Vec::new();
+        for (address, number) in [("203.0.113.1", 443), ("203.0.113.0", 80)] {
+            let port = ports
+                .allocate(port::AllocateRequest {
+                    range: "edge".to_owned(),
+                    protocol: Protocol::Tcp as i32,
+                    address: Some(address.to_owned()),
+                    port: one(number),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            allocated.push(port.id);
+        }
+        let listed: Vec<String> = ports
+            .list(port::ListRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .ports
+            .into_iter()
+            .map(|port| port.id)
+            .collect();
+        assert_eq!(listed, allocated, "ports in the order allocated");
+        for id in &allocated {
+            let got = ports
+                .get(port::GetRequest { port: id.clone() })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(&got.id, id);
+        }
+
+        let mut gateways = GatewayClient::with_interceptor(api.clone(), proof.clone());
+        let mut opened = Vec::new();
+        for number in [2222, 2223] {
+            let gateway = gateways
+                .create(gateway::CreateRequest {
+                    range: "edge".to_owned(),
+                    port: one(number),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            opened.push(gateway.id);
+        }
+        let listed: Vec<String> = gateways
+            .list(gateway::ListRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .gateways
+            .into_iter()
+            .map(|gateway| gateway.id)
+            .collect();
+        assert_eq!(listed, opened, "gateways in the order made");
+        for id in &opened {
+            let got = gateways
+                .get(gateway::GetRequest {
+                    gateway: id.clone(),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(&got.id, id);
+        }
+
+        let key: NodeKey = toml::Value::String("node-key".to_owned())
+            .try_into()
+            .expect("the node key");
+        let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
+        let mut up = NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry());
+        up.propose(ProposeRequest {
+            from: "ctl-0".to_owned(),
+            trace: None,
+            change: Some(Change {
+                change: Some(change::Change::HoldAddresses(
+                    virtax_cluster::proto::HoldAddresses {
+                        node: "ingress-0".to_owned(),
+                        held: vec![virtax_cluster::proto::RangeHeld {
+                            range: "edge".to_owned(),
+                            address: "203.0.113.1".to_owned(),
+                            r#use: virtax_cluster::proto::RangeUse::Ports as i32,
+                            blocks: vec!["203.0.113.0/31".to_owned()],
+                            only: Vec::new(),
+                        }],
+                        dns: None,
+                    },
+                )),
+            }),
+        })
+        .await
+        .expect("the hold is agreed");
+        let mut ranges = RangeClient::with_interceptor(api.clone(), proof.clone());
+        let edge = tokio::time::timeout(PATIENCE, async {
+            loop {
+                let edge = ranges
+                    .get(range::GetRequest {
+                        range: "edge".to_owned(),
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                if !edge.held.is_empty() {
+                    return edge;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the range's holder is answered from the state");
+        let held: Vec<(String, String)> = edge
+            .held
+            .iter()
+            .map(|held| (held.address.clone(), held.by.clone()))
+            .collect();
+        assert_eq!(held, [("203.0.113.1".to_owned(), "ingress-0".to_owned())]);
+        let listed = ranges
+            .list(range::ListRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let listed_held: Vec<(String, String)> = listed
+            .ranges
+            .iter()
+            .filter(|range| range.name == "edge")
+            .flat_map(|range| &range.held)
+            .map(|held| (held.address.clone(), held.by.clone()))
+            .collect();
+        assert_eq!(
+            listed_held,
+            [("203.0.113.1".to_owned(), "ingress-0".to_owned())],
+            "the list holds the holder too"
+        );
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}

@@ -124,7 +124,7 @@ fn moved() -> State {
             from: String::from("m1.move.1"),
         }),
     ));
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(machine.on.as_deref(), Some("w2"));
     assert_eq!(machine.moving.as_deref(), Some("w2"));
     assert_eq!(machine.phase(), Phase::Stopped);
@@ -135,7 +135,7 @@ fn moved() -> State {
 fn a_machine_reported_running_where_it_moved_has_arrived() {
     let mut state = moved();
     transition(&mut state, "w2", Phase::Running);
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(machine.on.as_deref(), Some("w2"));
     assert_eq!(machine.moving, None);
     assert_eq!(machine.phase(), Phase::Running);
@@ -152,7 +152,7 @@ fn stopping_a_machine_whose_move_did_not_end_leaves_it_moving_nowhere() {
             ..Default::default()
         })),
     ));
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(machine.moving, None);
     assert_eq!(machine.on, None);
     assert_eq!(place::given_to(&state, "w2"), 0);
@@ -171,7 +171,7 @@ fn stopping_a_machine_on_its_way_to_another_worker_stops_its_memory_counting_the
         })),
     ));
     transition(&mut state, "w1", Phase::Stopped);
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(machine.moving, None);
     assert_eq!(place::given_to(&state, "w2"), 0);
 }
@@ -180,7 +180,7 @@ fn stopping_a_machine_on_its_way_to_another_worker_stops_its_memory_counting_the
 fn a_machine_reported_stopped_where_it_moved_is_no_longer_moving() {
     let mut state = moved();
     transition(&mut state, "w2", Phase::Stopped);
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(machine.moving, None);
     assert_eq!(machine.phase(), Phase::Stopped);
     assert_eq!(place::given_to(&state, "w2"), 0);
@@ -190,7 +190,7 @@ fn a_machine_reported_stopped_where_it_moved_is_no_longer_moving() {
 fn a_machine_reported_stopped_before_its_switch_is_no_longer_moving() {
     let mut state = moving();
     transition(&mut state, "w1", Phase::Stopped);
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(machine.moving, None);
     assert_eq!(place::given_to(&state, "w2"), 0);
 }

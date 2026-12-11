@@ -42,6 +42,12 @@ pub trait Kind: Field {
         true
     }
 
+    /// Whether the kind's rows stand in the order of their keys, in memory
+    /// and as they are written, rather than in the order they were first
+    /// put: a protobuf map's, whose entries come in no set order on the
+    /// wire, so that every node writes them alike.
+    const KEY_ORDERED: bool = false;
+
     /// The rows a whole agreed state lists, as the kind takes them in when
     /// a state is loaded or installed: as they are, unless the kind's rows
     /// are worked out from the list (a protobuf map's entries, the last of a
@@ -85,6 +91,29 @@ pub trait Indexes<K: Kind>: Default + Clone + PartialEq + Debug + Send + Sync {
     /// index: each index's values of both rows are worked out before any
     /// entry changes, so a declaration that panics changes nothing.
     fn write(&mut self, key: &K::Key, before: Option<&K::Row>, after: Option<&K::Row>);
+
+    /// The indexes of every row `rows` gives with its key, in blob order, as
+    /// a whole kind is taken in: the same entries as a put of each row in
+    /// that order makes, each index gathered whole and made once. Refused,
+    /// with the key of the row refused, where that put would be: at the
+    /// first row in blob order that holds a value of a unique index an
+    /// earlier row holds.
+    fn of<'r, I: Iterator<Item = (&'r K::Key, &'r K::Row)>>(
+        rows: impl Fn() -> I,
+    ) -> Result<Self, (K::Key, Self::Clash)>
+    where
+        K::Key: 'r,
+        K::Row: 'r,
+    {
+        let mut indexes = Self::default();
+        for (key, row) in rows() {
+            indexes
+                .clash(key, row)
+                .map_err(|clash| (key.clone(), clash))?;
+            indexes.write(key, None, Some(row));
+        }
+        Ok(indexes)
+    }
 }
 
 /// What a put of a row of kind `K` is refused with.
@@ -180,6 +209,66 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
         I::values(row)
             .into_iter()
             .find_map(|value| self.holding(&value).find(|held| *held != key))
+    }
+
+    /// The entries of every row `rows` gives with its key, gathered whole in
+    /// a plain map and made shared once: the same entries as a write of
+    /// each row.
+    pub fn of<'r>(rows: impl Iterator<Item = (&'r K::Key, &'r K::Row)>) -> Self
+    where
+        K::Key: 'r,
+        K::Row: 'r,
+    {
+        let mut gathered: std::collections::BTreeMap<I::Value, Vec<K::Key>> =
+            std::collections::BTreeMap::new();
+        for (key, row) in rows {
+            for value in I::values(row) {
+                gathered.entry(value).or_default().push(key.clone());
+            }
+        }
+        let mut by = RedBlackTreeMapSync::new_sync();
+        for (value, keys) in gathered {
+            let mut held = RedBlackTreeSetSync::new_sync();
+            for key in keys {
+                held.insert_mut(key);
+            }
+            by.insert_mut(value, held);
+        }
+        Self { by }
+    }
+
+    /// For a unique index: the first of `rows`, in their order, whose put
+    /// one after another would clash, with its place among them, its key and
+    /// the clash; none when no put would.
+    pub fn first_clash<'r>(
+        rows: impl Iterator<Item = (&'r K::Key, &'r K::Row)>,
+    ) -> Option<(usize, K::Key, Clash<K::Key>)>
+    where
+        K::Key: 'r,
+        K::Row: 'r,
+    {
+        if !I::UNIQUE {
+            return None;
+        }
+        let mut held: std::collections::BTreeMap<I::Value, &K::Key> =
+            std::collections::BTreeMap::new();
+        for (at, (key, row)) in rows.enumerate() {
+            let values: Values<I::Value> = I::values(row).into_iter().collect();
+            let holder = values
+                .iter()
+                .find_map(|value| held.get(value).filter(|holder| **holder != key));
+            if let Some(holder) = holder {
+                let clash = Clash {
+                    index: I::NAME,
+                    holder: (*holder).clone(),
+                };
+                return Some((at, key.clone(), clash));
+            }
+            for value in values {
+                held.entry(value).or_insert(key);
+            }
+        }
+        None
     }
 
     /// For a unique index: the clash `row` under `key` would make.
@@ -468,31 +557,57 @@ pub enum Untaken {
 }
 
 impl<K: Kind> Table<K> {
-    /// The table of `rows`, in their order.
+    /// The table of `rows`, in their order, refused at the first row whose
+    /// put one after another would be: one without its key, one of a key
+    /// listed before, or one that clashes under a unique index. The rows
+    /// are put first and every index is then made in one go, so that taking
+    /// a kind in costs no copy of what is shared, row by row.
     pub(crate) fn of(rows: Vec<K::Row>) -> Result<Self, Untaken> {
         let mut table = Self::default();
+        let mut stopped = None;
+        let mut keys = Vec::with_capacity(rows.len());
         for row in rows {
             if !K::keyed(&row) {
-                return Err(Untaken::NoKey { field: K::FIELD });
+                stopped = Some(Untaken::NoKey { field: K::FIELD });
+                break;
             }
             let key = K::key(&row);
             if table.rows.contains_key(&key) {
-                return Err(Untaken::SameKey {
+                stopped = Some(Untaken::SameKey {
                     field: K::FIELD,
                     key: format!("{key:?}"),
                 });
+                break;
             }
-            if let Err(clash) = table.put(row) {
+            let number = table.next;
+            table.next += 1;
+            let row = Arc::new(row);
+            table.order.insert_mut(number, Arc::clone(&row));
+            table.rows.insert_mut(key.clone(), (number, row));
+            keys.push(key);
+        }
+        let rows = || {
+            keys.iter()
+                .filter_map(|key| table.rows.get(key).map(|(_, row)| (key, &**row)))
+        };
+        match K::Indexes::of(rows) {
+            Err((key, clash)) => {
                 let Clash { index, holder } = clash.into();
-                return Err(Untaken::Clash {
+                Err(Untaken::Clash {
                     field: K::FIELD,
                     key: format!("{key:?}"),
                     index,
                     holder: format!("{holder:?}"),
-                });
+                })
             }
+            Ok(indexes) => match stopped {
+                Some(untaken) => Err(untaken),
+                None => {
+                    table.indexes = indexes;
+                    Ok(table)
+                }
+            },
         }
-        Ok(table)
     }
 
     /// The rows in blob order, given out whole.
@@ -508,9 +623,18 @@ impl<K: Kind> Table<K> {
     }
 
     /// The one walk of the rows in blob order, which every other walk of
-    /// the whole kind (in_order, the encoder, equality, Debug) goes through.
+    /// the whole kind (in_order, the encoder, equality, Debug) goes through:
+    /// the rows by place, or by key for a kind whose rows stand in key order.
     fn ordered(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
-        self.order.values().map(|row| &**row)
+        let (by_key, by_place) = match K::KEY_ORDERED {
+            true => (Some(self.rows.values()), None),
+            false => (None, Some(self.order.values())),
+        };
+        by_key
+            .into_iter()
+            .flatten()
+            .map(|(_, row)| &**row)
+            .chain(by_place.into_iter().flatten().map(|row| &**row))
     }
 
     fn tallied(&self, read: u64, written: u64, walks: u64) {
@@ -592,16 +716,21 @@ impl<K: Kind> Table<K> {
         &self,
         keys: impl IntoIterator<Item = &'k K::Key>,
     ) -> impl DoubleEndedIterator<Item = &K::Row> {
-        let mut found: Vec<(u64, &K::Row)> = keys
+        let mut found: Vec<(u64, &K::Key, &K::Row)> = keys
             .into_iter()
             .filter_map(|key| {
                 self.tallied(1, 0, 0);
-                self.rows.get(key).map(|(number, row)| (*number, &**row))
+                self.rows
+                    .get_key_value(key)
+                    .map(|(key, (number, row))| (*number, key, &**row))
             })
             .collect();
-        found.sort_by_key(|(number, _)| *number);
-        found.dedup_by_key(|(number, _)| *number);
-        found.into_iter().map(|(_, row)| row)
+        match K::KEY_ORDERED {
+            true => found.sort_by_key(|(_, key, _)| *key),
+            false => found.sort_by_key(|(number, _, _)| *number),
+        }
+        found.dedup_by_key(|(number, _, _)| *number);
+        found.into_iter().map(|(_, _, row)| row)
     }
 
     /// How many rows hold `value` of index `I`.
@@ -763,6 +892,46 @@ impl<K: Kind> Table<K> {
         self.rows.get(key).map(|(_, row)| &**row)
     }
 
+    /// The number of the place in blob order of `key`'s row, uncounted.
+    pub(super) fn place(&self, key: &K::Key) -> Option<u64> {
+        self.rows.get(key).map(|(number, _)| *number)
+    }
+
+    /// Whether `self` holds `other`'s rows under every key but `key`, at
+    /// the same places, both walked side by side and a row that is the very
+    /// row in both passed over unread; uncounted.
+    pub(super) fn alike_but_at(&self, other: &Self, key: &K::Key) -> bool {
+        let numbers = [self.place(key), other.place(key)];
+        let same = |one: &Arc<K::Row>, two: &Arc<K::Row>| Arc::ptr_eq(one, two) || one == two;
+        alike(self.keyed_but(key), other.keyed_but(key), |one, two| {
+            one.0 == two.0 && one.1 == two.1 && same(one.2, two.2)
+        }) && alike(
+            self.ordered_but(numbers),
+            other.ordered_but(numbers),
+            |one, two| one.0 == two.0 && same(one.1, two.1),
+        )
+    }
+
+    fn keyed_but<'t>(
+        &'t self,
+        key: &'t K::Key,
+    ) -> impl Iterator<Item = (&'t K::Key, u64, &'t Arc<K::Row>)> + 't {
+        self.rows
+            .iter()
+            .filter(move |(held, _)| *held != key)
+            .map(|(held, (number, row))| (held, *number, row))
+    }
+
+    fn ordered_but(
+        &self,
+        numbers: [Option<u64>; 2],
+    ) -> impl Iterator<Item = (u64, &Arc<K::Row>)> + '_ {
+        self.order
+            .iter()
+            .filter(move |(number, _)| !numbers.contains(&Some(**number)))
+            .map(|(number, row)| (*number, row))
+    }
+
     /// Takes the row of `key` out, with its place in blob order, and answers
     /// both.
     pub(crate) fn delete(&mut self, key: &K::Key) -> Option<(u64, K::Row)> {
@@ -800,5 +969,20 @@ impl<K: Kind> Table<K> {
     #[cfg(test)]
     pub(crate) fn placed(&self) -> impl Iterator<Item = (u64, &K::Row)> {
         self.order.iter().map(|(number, row)| (*number, &**row))
+    }
+}
+
+/// Whether two walks give items alike, one by one, and end together.
+fn alike<T>(
+    mut one: impl Iterator<Item = T>,
+    mut two: impl Iterator<Item = T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> bool {
+    loop {
+        match (one.next(), two.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if same(&a, &b) => {}
+            _ => return false,
+        }
     }
 }

@@ -119,6 +119,27 @@ fn what_the_accounts_feed_is_what_their_rows_make_after_every_write() {
 }
 
 #[test]
+fn what_the_carried_points_feed_is_what_their_rows_make_after_every_write() {
+    use crate::state::{Carried, CarriedPoint};
+    fed_is_built_again::<Carried>(
+        2_000,
+        |dice| {
+            CarriedPoint::new(
+                format!("pnt_{}", dice.roll(30)),
+                format!("pnt_hidden_{}", dice.roll(5)),
+            )
+        },
+        |state| {
+            let mut wanted = Derived::default();
+            for row in state.table::<Carried>().in_order() {
+                wanted.layers.add(LayerRef::State(row.hidden.clone()));
+            }
+            wanted
+        },
+    );
+}
+
+#[test]
 fn asking_a_count_reads_one_value_and_listing_it_walks_it() {
     let mut state = State::from(proto::State::default());
     for n in 0..20u8 {
@@ -185,7 +206,7 @@ fn a_write_whose_feeding_panics_leaves_the_state_as_it_was() {
     }
     let _ = state.take_touched();
     let before = state.clone();
-    state.test_derived_mut().directories = Counted::default();
+    state.test_derived_mut(&super::ONLY).directories = Counted::default();
     let emptied = state.derived().clone();
     for write in [
         (|state: &mut State| {

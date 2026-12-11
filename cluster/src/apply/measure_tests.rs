@@ -63,30 +63,29 @@ fn block(name: &str, disk: &str) -> model::Device {
 
 /// A state shaped like staging's during the walk, `history` times what
 /// history leaves and `pool` times the segments.
-fn generated(history: usize, pool: usize) -> proto::State {
-    let mut state = proto::State {
-        members: WORKERS
-            .iter()
-            .map(|name| {
-                member(proto::learner::Kind::Worker(proto::Worker {
-                    name: String::from(*name),
-                    ..Default::default()
-                }))
-            })
-            .chain(std::iter::once(member(proto::learner::Kind::Ingress(
-                proto::Ingress {
-                    name: String::from("virtax-ingress-0"),
-                    ..Default::default()
-                },
-            ))))
-            .collect(),
-        ..Default::default()
-    };
+fn generated(history: usize, pool: usize) -> State {
+    let members: Vec<proto::Member> = WORKERS
+        .iter()
+        .map(|name| {
+            member(proto::learner::Kind::Worker(proto::Worker {
+                name: String::from(*name),
+                ..Default::default()
+            }))
+        })
+        .chain(std::iter::once(member(proto::learner::Kind::Ingress(
+            proto::Ingress {
+                name: String::from("virtax-ingress-0"),
+                ..Default::default()
+            },
+        ))))
+        .collect();
+    let mut state = crate::state::members::with_members(proto::State::default(), members);
     let mut disk_layers: Vec<String> = Vec::new();
     let mut memory_layers: Vec<String> = Vec::new();
+    let mut images = Vec::new();
     for image in 0..IMAGES {
         let layer = format!("image-{image:024x}-n1");
-        state.images.push(proto::ImageLayer {
+        images.push(proto::ImageLayer {
             digest: format!("sha256:{image:064x}"),
             layer: layer.clone(),
             made: true,
@@ -126,19 +125,26 @@ fn generated(history: usize, pool: usize) -> proto::State {
                 chain.push(link(&layer, is));
                 disk_layers.push(layer);
             }
-            state.volumes.push(proto::Volume {
-                name: disk.clone(),
-                size: 10 << 30,
-                chain,
-                ..Default::default()
-            });
-            state.disks.push(model::Disk {
-                id: disk,
-                size: 10 << 30,
-                ready: true,
-                name: format!("disk-{at}"),
-                ..Default::default()
-            });
+            assert!(
+                state
+                    .put::<crate::state::Volumes>(proto::Volume {
+                        name: disk.clone(),
+                        size: 10 << 30,
+                        chain,
+                        ..Default::default()
+                    })
+                    .is_ok_and(|before| before.is_none())
+            );
+            put_disk(
+                &mut state,
+                model::Disk {
+                    id: disk,
+                    size: 10 << 30,
+                    ready: true,
+                    name: format!("disk-{at}"),
+                    ..Default::default()
+                },
+            );
         }
     }
     let machines = MACHINES * history;
@@ -152,8 +158,8 @@ fn generated(history: usize, pool: usize) -> proto::State {
                 cpus: 2,
                 memory: 4 << 30,
                 devices: vec![
-                    block("boot", &state.disks[2 * at].id),
-                    block("data", &state.disks[2 * at + 1].id),
+                    block("boot", &format!("dsk_{:020x}", 2 * at)),
+                    block("data", &format!("dsk_{:020x}", 2 * at + 1)),
                 ],
                 ..Default::default()
             }),
@@ -161,7 +167,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
         };
         machine.set_phase(Phase::Running);
         machine.set_wanted(Phase::Running);
-        state.machines.push(machine);
+        held::put(&mut state, machine);
         let layers: Vec<String> = (0..MACHINE_REGION_LAYERS)
             .map(|step| format!("mem_{at:012x}{step:08x}"))
             .collect();
@@ -173,16 +179,16 @@ fn generated(history: usize, pool: usize) -> proto::State {
             layers,
         });
     }
-    let points = POINTS * history;
-    for at in 0..points {
+    let (mut points, mut taken) = (Vec::new(), Vec::new());
+    for at in 0..POINTS * history {
         let id = format!("pnt_{at:020x}");
-        let of = &state.machines[at % machines];
+        let of = &held::machine(&state, at % machines);
         let disks: Vec<String> = blocks(of.shape.as_ref())
             .map(|block| block.disk.clone())
             .collect();
         let memory = format!("mem_p{at:011x}00000000");
         memory_layers.push(memory.clone());
-        state.taken.push(proto::PointTaken {
+        taken.push(proto::PointTaken {
             point: id.clone(),
             taken: Some(proto::Taken {
                 memory: vec![proto::MemoryRegion {
@@ -202,7 +208,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
             kept: true,
             machine: of.id.clone(),
         });
-        state.points.push(model::Point {
+        points.push(model::Point {
             id,
             of: of.id.clone(),
             ready: true,
@@ -220,27 +226,35 @@ fn generated(history: usize, pool: usize) -> proto::State {
     }
     let mut sealed: Vec<Option<proto::StoredLayerName>> = Vec::new();
     for layer in &disk_layers {
-        state.layers.push(proto::StoredLayer {
-            layer: named(Name::Disk(layer.clone())),
-            whole: true,
-            here: vec![String::from(WORKERS[0])],
-        });
+        assert!(
+            state
+                .put::<crate::state::Layers>(proto::StoredLayer {
+                    layer: named(Name::Disk(layer.clone())),
+                    whole: true,
+                    here: vec![String::from(WORKERS[0])],
+                })
+                .is_ok_and(|before| before.is_none())
+        );
         sealed.extend((0..SEALED_PER_DISK_LAYER).map(|_| named(Name::Disk(layer.clone()))));
     }
     for layer in &memory_layers {
-        state.layers.push(proto::StoredLayer {
-            layer: named(Name::Memory(layer.clone())),
-            whole: true,
-            here: vec![String::from(WORKERS[0])],
-        });
+        assert!(
+            state
+                .put::<crate::state::Layers>(proto::StoredLayer {
+                    layer: named(Name::Memory(layer.clone())),
+                    whole: true,
+                    here: vec![String::from(WORKERS[0])],
+                })
+                .is_ok_and(|before| before.is_none())
+        );
         sealed.extend((0..SEALED_PER_MEMORY_LAYER).map(|_| named(Name::Memory(layer.clone()))));
     }
     sealed.extend(
-        state
-            .points
+        points
             .iter()
-            .map(|point| named(Name::State(point.id.clone()))),
+            .map(|point: &model::Point| named(Name::State(point.id.clone()))),
     );
+    let mut places = Vec::new();
     let segments = (SEGMENTS * pool).max(sealed.len());
     let mut sealed = sealed.into_iter();
     for at in 0..segments {
@@ -249,11 +263,16 @@ fn generated(history: usize, pool: usize) -> proto::State {
             Some(layer) => Use::Sealed(proto::segment::Sealed { layer }),
             None => Use::Free(proto::segment::Free {}),
         };
-        state.segments.push(proto::Segment {
+        places.push(proto::Segment {
             on: String::from(on),
             at: (at / POOLS.len()) as u64 * SEGMENT,
             r#use: Some(r#use),
         });
+    }
+    let mut state = crate::state::points::holding_in(state, points, taken).with_places(places);
+    drop(state.take_touched());
+    for image in images {
+        let Ok(_) = state.put::<crate::state::Images>(image);
     }
     state
 }
@@ -303,18 +322,21 @@ fn measure_apply_against_the_state_s_size() {
         "shape (history x pool): encoded bytes, volumes, layers over all chains, layers, points, taken, segments; then microseconds, fastest and median"
     );
     for (history, pool) in shapes() {
-        let mut state = State::from(generated(history, pool));
+        let mut state = generated(history, pool);
         assert!(matches!(apply_to(&mut state, noop()), Outcome::Done(_)));
         let encoded = state.encode_to_vec();
-        let chains: usize = state.volumes.iter().map(|volume| volume.chain.len()).sum();
+        let chains: usize = crate::apply::listed_volumes(&state)
+            .into_iter()
+            .map(|volume| volume.chain.len())
+            .sum();
         println!(
             "\n{history}x{pool}: {} bytes, {} volumes, {chains} chain layers, {} layers, {} points, {} taken, {} segments",
             encoded.len(),
-            state.volumes.len(),
-            state.layers.len(),
-            state.points.len(),
-            state.taken.len(),
-            state.segments.len(),
+            state.table::<crate::state::Volumes>().len(),
+            state.table::<crate::state::Layers>().len(),
+            state.table::<Points>().len(),
+            state.table::<Taken>().len(),
+            state.segments().len(),
         );
         let mut rows: Vec<(String, (Duration, Duration))> = vec![(
             String::from("apply, a change that does nothing (all passes)"),
