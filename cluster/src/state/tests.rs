@@ -527,6 +527,7 @@ const OTHER_THINGS: &[(&str, &str)] = &[
     ("cluster/tests/segments_same.rs", "disks"),
     ("cluster/tests/telemetry.rs", "disks"),
     ("control/bin/src/machine/capture_tests.rs", "disks"),
+    ("control/bin/tests/control.rs", "disks"),
     // disks: the telemetry name of the disks gauge
     ("program/src/telemetry/metrics.rs", "disks"),
     // disks: what the command line and the SDK are answered and show
