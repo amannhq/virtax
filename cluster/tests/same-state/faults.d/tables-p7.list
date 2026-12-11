@@ -34,3 +34,10 @@ ready-disks-of-the-new-only-unit@apply::points_held|cluster/src/apply.rs|a settl
 points-of-keyed-by-id-unit@state::tests::points|cluster/src/state/points.rs|the points by their machine are entered under their own ids|s/\|point\| Some\(point\.of\.clone\(\)\)/|point| Some(point.id.clone())/
 points-of-keyed-by-id-control@virtax-control=point::tests|cluster/src/state/points.rs|the points by their machine are entered under their own ids|s/\|point\| Some\(point\.of\.clone\(\)\)/|point| Some(point.id.clone())/
 points-of-listed-whole@virtax-control=point::tests|control/bin/src/point.rs|control lists the points of a machine by a walk of every point|s/\.by_in_order::<ByOf>\(of\.clone\(\)\.\.=of\.clone\(\)\)/.in_order().filter(\|point\| \&point.of == of)/
+alone-kept-once-pointed@state::tests::points|cluster/src/state/derived.rs|what was taken of a point stays counted as alone once the point is put|s/(self\.points\.add\(point\.clone\(\)\);\n\s+if )/$1false \&\& /
+alone-not-when-unpointed@state::tests::points|cluster/src/state/derived.rs|what was taken of a point is not counted as alone once the point is taken out|s/(self\.points\.take\(point\);\n\s+if )/$1false \&\& /
+forget-taken-never|cluster/src/apply/pool.rs|what was taken of points no longer there is never forgotten|s/    if alone\.is_empty\(\) \{\n        return;/    if true {\n        return;/
+forget-taken-never-unit@apply::points_cost|cluster/src/apply/pool.rs|what was taken of points no longer there is never forgotten|s/    if alone\.is_empty\(\) \{\n        return;/    if true {\n        return;/
+taken-feed-same-length-same@state::tests::points|cluster/src/state/points.rs|a write of what was taken that keeps the number of layers feeds nothing|s/    if before == after \{/    if before.len() == after.len() {/
+taken-report-ties-nothing|cluster/src/apply.rs|a taken report of a hidden point leaves it tied to no machine|s/                            known\.machine\.clone_from\(owner\);\n//
+taken-report-ties-nothing-unit@apply::points_held|cluster/src/apply.rs|a taken report of a hidden point leaves it tied to no machine|s/                            known\.machine\.clone_from\(owner\);\n//
