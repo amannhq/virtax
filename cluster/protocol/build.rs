@@ -67,6 +67,7 @@ const HELD: &[&str] = &[
     "taken",
     "regions",
     "sessions",
+    "people",
     "attempts",
     "pairings",
     "making",
