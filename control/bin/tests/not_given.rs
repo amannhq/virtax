@@ -604,6 +604,16 @@ async fn inside_and_file_requests_name_what_they_leave_out() {
             exec: Some(command(vec![s("ls")], Some(""))),
         })))
     );
+    case!(
+        r#"start.exec.env[""]"#,
+        i.exec(exec(Some(inside::ExecStart {
+            machine: s("mch_x"),
+            exec: Some(inside::Exec {
+                env: [(s(""), s("1")), (s("A"), s("2"))].into(),
+                ..command(vec![s("ls")], None)
+            }),
+        })))
+    );
 
     let tunnel = |start: Option<inside::TunnelStart>| {
         tokio_stream::iter(vec![inside::TunnelRequest {
