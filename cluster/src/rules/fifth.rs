@@ -68,6 +68,11 @@ pub const AT_THE_RAISE: &[Step] = &[
         owner: "hosts, zones, certificates, stores, keys, credentials, regions",
         run: crate::state::taken::numbered::<crate::state::Credentials>,
     },
+    Step {
+        name: "each person kept as their newest session names them",
+        owner: "sessions",
+        run: crate::state::people_of_sessions,
+    },
 ];
 
 /// An order that decides an outcome below the fifth rules, by where a row
@@ -112,11 +117,6 @@ pub const WAITING: &[Waiting] = &[
         kind: "gateways",
         carrier: "a kind beside it: the number it was taken in under, for the gateways list",
         owner: "networks, gateways, listeners, ports, ranges",
-    },
-    Waiting {
-        kind: "sessions",
-        carrier: "a person's name and email kept for the person, written at each sign-in, not read off the newest session",
-        owner: "sessions",
     },
     Waiting {
         kind: "segments",
