@@ -2496,3 +2496,100 @@ fn every_dropped_packet_is_counted_under_its_reason_and_nothing_else_is() {
     assert_eq!(counted, expected);
     assert_eq!(counted.iter().sum::<u64>(), 10);
 }
+
+fn answered(kernel: &mut Kernel, flags: u8) -> Run {
+    kernel.sent_by_the_machine(&back_to(SENDER, THIS_HOST, protocol::TCP, flags, b""))
+}
+
+fn node_sends(kernel: &mut Kernel, flags: u8) {
+    delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
+        THIS_HOST,
+        SENDER,
+        protocol::TCP,
+        flags,
+    )));
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_connection_the_node_closes_first_ends_its_record_at_the_nodes_last_acknowledgement() {
+    let mut kernel = Kernel::new();
+    node_sends(&mut kernel, SYN);
+    into_the_host(&answered(&mut kernel, SYN | ACK));
+    node_sends(&mut kernel, FIN | ACK);
+    into_the_host(&answered(&mut kernel, ACK));
+    into_the_host(&answered(&mut kernel, FIN | ACK));
+    node_sends(&mut kernel, ACK);
+    dropped(&answered(&mut kernel, ACK), reason::NODE);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_connection_the_machine_closes_first_ends_its_record_once_the_machines_last_acknowledgement_passed()
+ {
+    let mut kernel = Kernel::new();
+    node_sends(&mut kernel, SYN);
+    into_the_host(&answered(&mut kernel, SYN | ACK));
+    into_the_host(&answered(&mut kernel, FIN | ACK));
+    node_sends(&mut kernel, ACK);
+    into_the_host(&answered(&mut kernel, ACK | PSH));
+    node_sends(&mut kernel, FIN | ACK);
+    into_the_host(&answered(&mut kernel, ACK));
+    dropped(&answered(&mut kernel, ACK), reason::NODE);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_reset_from_either_side_ends_the_record_at_once() {
+    let mut kernel = Kernel::new();
+    node_sends(&mut kernel, SYN);
+    into_the_host(&answered(&mut kernel, ACK));
+    node_sends(&mut kernel, RST);
+    dropped(&answered(&mut kernel, ACK), reason::NODE);
+
+    node_sends(&mut kernel, SYN);
+    into_the_host(&answered(&mut kernel, ACK));
+    into_the_host(&answered(&mut kernel, RST));
+    dropped(&answered(&mut kernel, ACK), reason::NODE);
+
+    wrapped_to(
+        &kernel.sent_by_this_host(&from_this_host(THIS_HOST, REMOTE, protocol::TCP, SYN)),
+        OTHER_WORKER,
+        wrapped::NORMAL,
+    );
+    into_the_host(&kernel.sent_by_another_host(
+        &wrapped_back_to(REMOTE, THIS_HOST, protocol::TCP, RST | ACK),
+        OTHER_WORKER,
+        wrapped::NORMAL,
+    ));
+    dropped(
+        &kernel.sent_by_another_host(
+            &wrapped_back_to(REMOTE, THIS_HOST, protocol::TCP, ACK),
+            OTHER_WORKER,
+            wrapped::NORMAL,
+        ),
+        reason::NODE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_flow_put_out_of_the_record_is_recorded_again_by_the_nodes_next_segment() {
+    let mut kernel = Kernel::new();
+    node_sends(&mut kernel, SYN);
+    into_the_host(&answered(&mut kernel, ACK));
+    kernel
+        .hash::<FlowKey, u64>(names::BY_NODES)
+        .remove(&FlowKey {
+            machine: SENDER,
+            caller: THIS_HOST,
+            machine_port: MACHINE_PORT.to_be_bytes(),
+            caller_port: NODE_PORT.to_be_bytes(),
+            protocol: protocol::TCP,
+            _pad: [0; 3],
+        })
+        .expect("the flow is put out, as a full record does");
+    dropped(&answered(&mut kernel, ACK), reason::NODE);
+    node_sends(&mut kernel, ACK | PSH);
+    into_the_host(&answered(&mut kernel, ACK));
+}
