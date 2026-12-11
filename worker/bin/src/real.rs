@@ -3602,6 +3602,39 @@ mod tests {
         }
     }
 
+    /// A memory layer that two rows of what was taken name with other sizes
+    /// has the size of the last row in the order the state holds them, as
+    /// the list gave it, whatever the order of their points.
+    #[test]
+    fn a_memory_layer_named_twice_has_the_size_the_last_row_held_gives() {
+        let row = |point: &str, size: u64| cluster::PointTaken {
+            point: point.into(),
+            taken: Some(cluster::Taken {
+                memory: vec![cluster::MemoryRegion {
+                    at: 0,
+                    size,
+                    layers: vec!["mem_x".into()],
+                }],
+                disks: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let agreed = taken_in(
+            cluster::State {
+                layers: vec![cluster::StoredLayer {
+                    layer: Some(cluster::StoredLayerName {
+                        name: Some(stored_layer_name::Name::Memory("mem_x".into())),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            vec![row("pnt_b", 10 << 20), row("pnt_a", 20 << 20)],
+        );
+        let state = from_cluster(&agreed, &fitted());
+        assert_eq!(state.memory[&MemoryLayerName::from("mem_x")].size, 20 << 20);
+    }
+
     #[test]
     fn a_point_s_state_keeps_its_segments_and_takes_more() {
         let state_of = |point: &str| {

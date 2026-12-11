@@ -926,3 +926,43 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
     }
     assert!(told > 1_000, "only {told} changes told anything");
 }
+
+/// Points held in an order other than their ids' give the events the
+/// pairing of two lists gave: what is new, ready, changed and gone.
+#[test]
+fn points_held_in_another_order_than_their_ids_give_the_events_paired_gave() {
+    let point = |id: &str, ready: bool| virtax_machine::proto::Point {
+        id: String::from(id),
+        of: String::from("mch_1"),
+        ready,
+        ..Default::default()
+    };
+    let before = held(
+        State::default(),
+        vec![
+            point("pnt_c", false),
+            point("pnt_a", false),
+            point("pnt_b", false),
+        ],
+    );
+    let after = held(
+        State::default(),
+        vec![
+            point("pnt_d", false),
+            point("pnt_c", true),
+            point("pnt_b", false),
+        ],
+    );
+    let now = differences(&before, &after);
+    assert_eq!(now, differences_at_d6666079(&before, &after));
+    let said: Vec<&str> = now
+        .iter()
+        .filter_map(|what| match what {
+            event::What::PointCaptured(captured) => Some(captured.point.as_str()),
+            event::What::PointReady(ready) => Some(ready.point.as_str()),
+            event::What::PointRemoved(removed) => Some(removed.point.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, ["pnt_c", "pnt_d", "pnt_a"]);
+}

@@ -22,6 +22,22 @@ fn no_such_point(point: &str) -> Status {
     )
 }
 
+/// The points `request` asks for, in the order the state holds them.
+fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> ListAnswer {
+    let points = state
+        .table::<Points>()
+        .in_order()
+        .filter(|&point| request.of.as_ref().is_none_or(|of| &point.of == of))
+        .filter(|&point| matches(point, request.matching.as_ref()))
+        .cloned()
+        .collect();
+    ListAnswer { points }
+}
+
+#[cfg(test)]
+#[path = "point_tests.rs"]
+mod tests;
+
 #[tonic::async_trait]
 impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Point>, Status> {
@@ -35,16 +51,7 @@ impl Service for Api {
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
-        let request = request.into_inner();
-        let points = self
-            .state()
-            .table::<Points>()
-            .in_order()
-            .filter(|&point| request.of.as_ref().is_none_or(|of| &point.of == of))
-            .filter(|&point| matches(point, request.matching.as_ref()))
-            .cloned()
-            .collect();
-        Ok(Response::new(ListAnswer { points }))
+        Ok(Response::new(listed(&self.state(), &request.into_inner())))
     }
 
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Point>, Status> {
