@@ -578,7 +578,7 @@ fn repository(root: &Path) -> Vec<PathBuf> {
 }
 
 /// The repository's Rust sources.
-fn sources(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn sources(root: &Path) -> Vec<PathBuf> {
     repository(root)
         .into_iter()
         .filter(|path| path.extension() == Some("rs".as_ref()))
