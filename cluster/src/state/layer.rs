@@ -6,7 +6,7 @@ use std::ops::{Deref, DerefMut};
 
 #[cfg(any(test, feature = "from-rest"))]
 use super::kinds;
-use super::table::{length_of, tally_bytes};
+use super::table::{length_of, tally_bytes, tally_handed};
 use super::{
     ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Touched,
     Unreadable,
@@ -234,6 +234,7 @@ impl State {
         change: impl FnOnce(&mut K::Row) -> T,
     ) -> Option<Result<T, ClashOf<K>>> {
         let held = self.table::<K>().get(key)?;
+        tally_handed(length_of(held));
         let mut row = held.clone();
         let made = change(&mut row);
         if row == *held {
@@ -292,6 +293,7 @@ impl State {
         write: impl FnOnce(&mut K::Holding, Option<K::Row>) -> Option<(u64, Option<K::Row>)>,
     ) -> Option<K::Row> {
         let held = K::holding(&self.tables);
+        tally_handed(row.as_ref().and_then(length_of));
         let derived = self.fed::<K>(held.held(&key), row.as_ref());
         let mut holding = held.clone();
         let (at, before) = write(&mut holding, row.clone())?;

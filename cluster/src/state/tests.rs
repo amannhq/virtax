@@ -434,6 +434,8 @@ fn the_cost_counts_reads_writes_and_walks() {
             walks: 0,
             bytes: 0,
             rewritten: 0,
+            handed: 0,
+            handed_bytes: 0,
         }
     );
     let walked = cost_of(|| {

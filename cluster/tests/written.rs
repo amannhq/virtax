@@ -26,6 +26,7 @@ const LONGER_BY: usize = 40;
 const FIRST_OF_EACH_KIND: usize = 1;
 const EVERY: usize = 60;
 const REWRITTEN_SLACK: u64 = 1_024;
+const HANDED_SLACK: u64 = 2;
 
 fn padded(value: &mut Value, mark: &str) {
     match value {
@@ -179,11 +180,13 @@ fn most(one: Cost, other: Cost) -> Cost {
         walks: one.walks.max(other.walks),
         bytes: one.bytes.max(other.bytes),
         rewritten: one.rewritten.max(other.rewritten),
+        handed: one.handed.max(other.handed),
+        handed_bytes: one.handed_bytes.max(other.handed_bytes),
     }
 }
 
 #[test]
-fn no_change_writes_a_row_again_by_more_as_the_state_grows() {
+fn no_change_writes_a_row_again_or_is_handed_more_rows_as_the_state_grows() {
     let pool = canonical::descriptors();
     let state_described = pool
         .get_message_by_name("virtax.cluster.State")
@@ -215,7 +218,9 @@ fn no_change_writes_a_row_again_by_more_as_the_state_grows() {
                     entry.samples += 1;
                     entry.small = most(entry.small, small);
                     entry.large = most(entry.large, larger);
-                    if larger.rewritten > small.rewritten + REWRITTEN_SLACK {
+                    if larger.rewritten > small.rewritten + REWRITTEN_SLACK
+                        || larger.handed > small.handed + HANDED_SLACK
+                    {
                         grew.push(format!(
                             "seed {seed}, change {at} ({kind}): small {small:?}, large {larger:?}"
                         ));
@@ -226,17 +231,29 @@ fn no_change_writes_a_row_again_by_more_as_the_state_grows() {
         }
     }
     eprintln!(
-        "{:<28} {:>7} {:>8} | {:>8} {:>8} | {:>9} {:>9} | {:>9} {:>9}",
-        "change", "samples", "differed", "written", "large", "bytes", "large", "rewritten", "large"
+        "{:<28} {:>7} {:>8} | {:>8} {:>8} | {:>7} {:>7} | {:>9} {:>9} | {:>9} {:>9}",
+        "change",
+        "samples",
+        "differed",
+        "written",
+        "large",
+        "handed",
+        "large",
+        "bytes",
+        "large",
+        "rewritten",
+        "large"
     );
     for (kind, seen) in &seen {
         eprintln!(
-            "{:<28} {:>7} {:>8} | {:>8} {:>8} | {:>9} {:>9} | {:>9} {:>9}",
+            "{:<28} {:>7} {:>8} | {:>8} {:>8} | {:>7} {:>7} | {:>9} {:>9} | {:>9} {:>9}",
             kind,
             seen.samples,
             seen.differed,
             seen.small.written,
             seen.large.written,
+            seen.small.handed,
+            seen.large.handed,
             seen.small.bytes,
             seen.large.bytes,
             seen.small.rewritten,
@@ -250,7 +267,7 @@ fn no_change_writes_a_row_again_by_more_as_the_state_grows() {
     );
     assert!(
         grew.is_empty(),
-        "changes that write a row again, by more as the rows grow ({} of them): {grew:#?}",
+        "changes that write a row again, or are handed more rows, by more as the state grows ({} of them): {grew:#?}",
         grew.len()
     );
 }

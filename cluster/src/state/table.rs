@@ -458,6 +458,20 @@ pub(super) fn tally_bytes(length: Option<usize>, again: bool) {
 #[cfg(not(any(test, feature = "counted")))]
 pub(super) fn tally_bytes(_: Option<usize>, _: bool) {}
 
+/// Counts a row handed to an update or a write, of `length` bytes, changed
+/// or not, for the call under [`cost_of`], if any.
+#[cfg(any(test, feature = "counted"))]
+pub(super) fn tally_handed(length: Option<usize>) {
+    counted(Cost {
+        handed: 1,
+        handed_bytes: length.map_or(0, |length| u64::try_from(length).unwrap_or(u64::MAX)),
+        ..Cost::default()
+    });
+}
+
+#[cfg(not(any(test, feature = "counted")))]
+pub(super) fn tally_handed(_: Option<usize>) {}
+
 #[cfg(any(test, feature = "counted"))]
 fn counted(more: Cost) {
     COUNTING.with(|counting| {
@@ -496,6 +510,10 @@ pub struct Cost {
     pub bytes: u64,
     /// The part of `bytes` put under a key the same change had written.
     pub rewritten: u64,
+    /// The rows handed to an update or a write, changed or not.
+    pub handed: u64,
+    /// The encoded length of the rows in `handed`.
+    pub handed_bytes: u64,
 }
 
 impl Cost {
@@ -507,6 +525,8 @@ impl Cost {
             walks: self.walks + other.walks,
             bytes: self.bytes.saturating_add(other.bytes),
             rewritten: self.rewritten.saturating_add(other.rewritten),
+            handed: self.handed + other.handed,
+            handed_bytes: self.handed_bytes.saturating_add(other.handed_bytes),
         }
     }
 
