@@ -682,9 +682,14 @@ fn reaches_the_rest_only_apply(relative: &Path, text: &str) -> bool {
         return true;
     }
     if relative == Path::new("cluster/src/apply.rs") {
-        return bare_calls(&text.replace("pub fn apply<", ""));
+        return false;
     }
-    relative.starts_with("cluster/src/apply") && bare_calls(text)
+    let in_the_tree = relative.starts_with("cluster/src/apply");
+    let from_above = ["super::apply(", "super::super::apply("]
+        .iter()
+        .any(|path| text.contains(path));
+    let its_own = text.contains("fn apply(") || text.contains("let apply =");
+    in_the_tree && (from_above || (!its_own && bare_calls(text)))
 }
 
 #[test]
@@ -705,6 +710,19 @@ fn a_reach_of_the_rest_only_apply_is_found_however_it_is_spelled() {
             "not found: {spelling}"
         );
     }
+    let in_the_apply_tree = Path::new("cluster/src/apply/some_tests.rs");
+    assert!(reaches_the_rest_only_apply(
+        in_the_apply_tree,
+        "use super::*;\napply(&mut state, change);"
+    ));
+    assert!(!reaches_the_rest_only_apply(
+        in_the_apply_tree,
+        "use super::*;\nfn apply(state: &mut State, c: proto::Change) -> Outcome {\n    apply_to(state, c)\n}\napply(&mut state, change);"
+    ));
+    assert!(reaches_the_rest_only_apply(
+        in_the_apply_tree,
+        "fn apply(x: u8) {}\nlet _ = super::super::apply(&mut rest, change);"
+    ));
     let fine = [
         "/// Applies `change` as [`crate::apply::apply`] does.",
         "let _ = virtax_cluster::apply::apply_to(&mut state, change);",
@@ -730,73 +748,7 @@ fn a_reach_of_the_rest_only_apply_is_found_however_it_is_spelled() {
 fn the_rest_only_apply_is_called_only_where_it_was() {
     let callers: &[&str] = &[
         "cluster/examples/raise_copy.rs",
-        "cluster/src/apply.rs",
-        "cluster/src/apply/address_tests.rs",
-        "cluster/src/apply/between_phases_tests.rs",
-        "cluster/src/apply/built_tests.rs",
-        "cluster/src/apply/collect_tests.rs",
-        "cluster/src/apply/copy_tests.rs",
-        "cluster/src/apply/disk_waiting_tests.rs",
-        "cluster/src/apply/fourth_tests.rs",
-        "cluster/src/apply/frozen_from_holder_tests.rs",
-        "cluster/src/apply/granted_set_tests.rs",
-        "cluster/src/apply/held_tests.rs",
-        "cluster/src/apply/hibernated_stop_tests.rs",
-        "cluster/src/apply/hibernation_called_off_tests.rs",
-        "cluster/src/apply/memory_given_back_tests.rs",
-        "cluster/src/apply/move_called_off_tests.rs",
-        "cluster/src/apply/move_held_tests.rs",
-        "cluster/src/apply/not_whole_tests.rs",
-        "cluster/src/apply/order_tests.rs",
-        "cluster/src/apply/overlap_tests.rs",
-        "cluster/src/apply/phase_table_tests.rs",
-        "cluster/src/apply/placement_tests.rs",
-        "cluster/src/apply/point_carried_tests.rs",
-        "cluster/src/apply/point_failed_tests.rs",
-        "cluster/src/apply/point_inside_tests.rs",
-        "cluster/src/apply/point_tests.rs",
-        "cluster/src/apply/pool/given_back_tests.rs",
-        "cluster/src/apply/pool/local_tests.rs",
         "cluster/src/apply/public.rs",
-        "cluster/src/apply/public/host_removed_tests.rs",
-        "cluster/src/apply/public/resolves_tests.rs",
-        "cluster/src/apply/public/zone_later_tests.rs",
-        "cluster/src/apply/raise_tests.rs",
-        "cluster/src/apply/range_tests.rs",
-        "cluster/src/apply/ranges_tests.rs",
-        "cluster/src/apply/registries_tests.rs",
-        "cluster/src/apply/remove_tests.rs",
-        "cluster/src/apply/reported_many_tests.rs",
-        "cluster/src/apply/room/segment_tests.rs",
-        "cluster/src/apply/room_tests.rs",
-        "cluster/src/apply/rules_tests.rs",
-        "cluster/src/apply/same_order_tests.rs",
-        "cluster/src/apply/second_tests.rs",
-        "cluster/src/apply/secret_set_tests.rs",
-        "cluster/src/apply/start_tests.rs",
-        "cluster/src/apply/steps_tests.rs",
-        "cluster/src/apply/stop_tests.rs",
-        "cluster/src/apply/stuck_move_tests.rs",
-        "cluster/src/apply/switch_tests.rs",
-        "cluster/src/apply/taken_tests.rs",
-        "cluster/src/apply/unchanged_tests.rs",
-        "cluster/src/apply/waiting.rs",
-        "cluster/src/apply/waiting_tests.rs",
-        "cluster/src/apply/wake_for_host_tests.rs",
-        "cluster/src/apply/walks_tests.rs",
-        "cluster/src/apply/whole_tests.rs",
-        "cluster/src/proposer/capacity_tests.rs",
-        "cluster/src/proposer/unchanged_tests.rs",
-        "cluster/src/repository/own_tests.rs",
-        "cluster/src/told_tests.rs",
-        "cluster/tests/quiet_trap.rs",
-        "cluster/tests/rules_four.rs",
-        "cluster/tests/segments_same.rs",
-        "control/bin/src/api/lagging.rs",
-        "control/bin/src/cluster/cannot_follow_tests.rs",
-        "control/bin/src/cluster/paired_tests.rs",
-        "control/bin/src/machine/not_arriving_tests.rs",
-        "worker/bin/src/real_judged_tests.rs",
     ];
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
