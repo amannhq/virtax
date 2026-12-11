@@ -346,6 +346,64 @@ fn account(issuer: &str, credential: u8) -> Change {
     }
 }
 
+/// A range held by an ingress node that answers DNS, and a port and a
+/// gateway taken from it.
+fn public() -> Vec<Change> {
+    use virtax_cluster::proto::{
+        Allocation, CreateGateway, Dns, HoldAddresses, Protocol, RangeConfig, RangeHeld, RangeUse,
+        gateway::HostKey,
+    };
+    let range = RangeConfig {
+        name: "edge".to_owned(),
+        r#use: RangeUse::Ports.into(),
+        blocks: vec!["203.0.113.0/30".to_owned()],
+        only: Vec::new(),
+    };
+    let ask = |seed| Allocation {
+        range: Some(range.clone()),
+        protocol: Protocol::Tcp.into(),
+        address: None,
+        port: None,
+        seed,
+    };
+    [
+        change::Change::HoldAddresses(HoldAddresses {
+            node: "ingress-0".to_owned(),
+            held: vec![RangeHeld {
+                range: "edge".to_owned(),
+                address: "203.0.113.1".to_owned(),
+                r#use: RangeUse::Ports.into(),
+                blocks: range.blocks.clone(),
+                only: Vec::new(),
+            }],
+            dns: Some(Dns {
+                name: "ns.example.com".to_owned(),
+                address: "203.0.113.1".to_owned(),
+            }),
+        }),
+        change::Change::AllocatePort(virtax_cluster::proto::AllocatePort {
+            id: "prt_1".to_owned(),
+            ask: Some(ask(1)),
+            ..Default::default()
+        }),
+        change::Change::CreateGateway(CreateGateway {
+            id: "gtw_1".to_owned(),
+            ask: Some(ask(2)),
+            host_key: Some(HostKey {
+                key: "ssh-ed25519 host".to_owned(),
+                fingerprint: "SHA256:host".to_owned(),
+            }),
+            sealed_host_key: vec![1, 2, 3],
+            ..Default::default()
+        }),
+    ]
+    .into_iter()
+    .map(|change| Change {
+        change: Some(change),
+    })
+    .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -357,6 +415,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let worker = learner(&common, at, keep.path()).await;
         propose(&control.cluster, account("le", 1)).await;
         propose(&control.cluster, account("zs", 2)).await;
+        for change in public() {
+            propose(&control.cluster, change).await;
+        }
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
