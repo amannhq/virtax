@@ -74,6 +74,21 @@ fn network(id: &str) -> Change {
     }
 }
 
+fn disk(id: &str) -> Change {
+    Change {
+        change: Some(change::Change::CreateDisk(
+            virtax_cluster::proto::CreateDisk {
+                id: id.to_owned(),
+                made: None,
+                size: 1 << 30,
+                described: None,
+                base: format!("{id}-base"),
+                live: format!("{id}-live"),
+            },
+        )),
+    }
+}
+
 async fn propose(cluster: &Cluster, change: Change) -> Position {
     tokio::time::timeout(PATIENCE, async {
         loop {
@@ -356,6 +371,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let worker = learner(&common, at, keep.path()).await;
         propose(&control.cluster, account("le", 1)).await;
         propose(&control.cluster, account("zs", 2)).await;
+        propose(&control.cluster, disk("dsk-0")).await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
@@ -405,6 +421,16 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
                 .collect()
         };
         assert_eq!(issuers(&leader), ["le", "zs"]);
+        assert_eq!(
+            learned.table::<virtax_cluster::state::Volumes>(),
+            leader.table::<virtax_cluster::state::Volumes>(),
+            "the snapshot carried every volume"
+        );
+        assert_eq!(
+            learned.table::<virtax_cluster::state::Layers>(),
+            leader.table::<virtax_cluster::state::Layers>(),
+            "the snapshot carried every stored layer"
+        );
         assert_eq!(
             issuers(&learned),
             issuers(&leader),
