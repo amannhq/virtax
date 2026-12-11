@@ -149,9 +149,8 @@ fn a_credential_signs_in_only_to_its_own_registry() {
         from_image("dsk_4", "docker.io/library/alpine", "crd_hub"),
     ));
     let making = state
-        .making
-        .iter()
-        .find(|making| making.disk == "dsk_2")
+        .table::<crate::state::Makings>()
+        .get(&String::from("dsk_2"))
         .unwrap();
     let credentials = making.credentials.as_ref().unwrap();
     assert_eq!(credentials.username, "laur");
@@ -205,7 +204,15 @@ fn the_secret_a_credential_reads_its_password_from_is_not_removed() {
     );
     done::<model::Disk>(run(&mut state, from_image("dsk_1", "ghcr.io/a/b", "crd_1")));
     assert_eq!(
-        state.making[0].credentials.as_ref().unwrap().password,
+        state
+            .table::<crate::state::Makings>()
+            .in_order()
+            .next()
+            .unwrap()
+            .credentials
+            .as_ref()
+            .unwrap()
+            .password,
         Some(proto::image_credentials::Password::Secret(secret.clone())),
         "read from the secret when the image is fetched"
     );

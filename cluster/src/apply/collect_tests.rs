@@ -96,21 +96,8 @@ fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
 
 #[test]
 fn an_image_that_is_not_made_and_that_no_disk_makes_or_names_is_forgotten() {
-    let state = collected(crate::apply::state_of(
-        State::from(proto::State {
-            images: vec![
-                image("sha256:aa", "image-aa-n9", false),
-                image("sha256:bb", "image-bb-n10", false),
-                image("sha256:cc", "image-cc-n11", true),
-                image("sha256:dd", "image-dd-n12", false),
-            ],
-            making: vec![proto::Making {
-                disk: String::from("dsk_2"),
-                digest: String::from("sha256:bb"),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }),
+    let mut state = crate::apply::state_of(
+        State::default(),
         vec![
             proto::Volume {
                 name: String::from("dsk_2"),
@@ -127,10 +114,24 @@ fn an_image_that_is_not_made_and_that_no_disk_makes_or_names_is_forgotten() {
             },
         ],
         Vec::new(),
-    ));
+    );
+    for image in [
+        image("sha256:aa", "image-aa-n9", false),
+        image("sha256:bb", "image-bb-n10", false),
+        image("sha256:cc", "image-cc-n11", true),
+        image("sha256:dd", "image-dd-n12", false),
+    ] {
+        let Ok(_) = state.put::<crate::state::Images>(image);
+    }
+    let Ok(_) = state.put::<crate::state::Makings>(proto::Making {
+        disk: String::from("dsk_2"),
+        digest: String::from("sha256:bb"),
+        ..Default::default()
+    });
+    let state = collected(state);
     let left: Vec<&str> = state
-        .images
-        .iter()
+        .table::<crate::state::Images>()
+        .in_order()
         .map(|image| image.digest.as_str())
         .collect();
     assert_eq!(left, ["sha256:bb", "sha256:cc", "sha256:dd"]);

@@ -51,10 +51,11 @@ fn collected_at_f18a98c6(state: &mut State, members: &HashSet<String>) -> Vec<La
     crate::apply::images::forget_unmade(state);
     let volumes = state.table::<Volumes>().clone();
     let layers = state.table::<Layers>().clone();
+    let images = state.table::<crate::state::Images>().clone();
     let state = state.agreed_mut();
     let referenced = Referenced::of(Referrers {
         volumes: &volumes,
-        images: &state.images,
+        images: &images,
         taken: &state.taken,
         regions: &state.regions,
         points: &state.points,
@@ -205,7 +206,7 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
     let volumes = start.table::<Volumes>().clone();
     let referenced = Referenced::of(Referrers {
         volumes: &volumes,
-        images: &start.images,
+        images: start.table::<crate::state::Images>(),
         taken: &start.taken,
         regions: &start.regions,
         points: &start.points,

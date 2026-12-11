@@ -1999,16 +1999,22 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
         rules,
         ..Default::default()
     };
-    let mut volumes = Vec::new();
+    let mut beside = Beside::default();
     if matches!(seed, 6..=8) || seed >= 10 {
-        volumes = seeded_beside(&mut state);
+        beside = seeded_beside(&mut state);
     }
     let mut whole = prost::Message::encode_to_vec(&state);
-    for volume in &volumes {
+    for volume in &beside.volumes {
         prost::encoding::message::encode(VOLUMES_FIELD, volume, &mut whole);
     }
     for segment in &segments {
         prost::encoding::message::encode(PLACES_FIELD, segment, &mut whole);
+    }
+    for making in &beside.making {
+        prost::encoding::message::encode(MAKING_FIELD, making, &mut whole);
+    }
+    for image in &beside.images {
+        prost::encoding::message::encode(IMAGES_FIELD, image, &mut whole);
     }
     whole
 }
@@ -2018,19 +2024,33 @@ const VOLUMES_FIELD: u32 = 15;
 
 /// The agreed state's field number of its places.
 const PLACES_FIELD: u32 = 16;
+/// The agreed state's field number of the disks being made.
+const MAKING_FIELD: u32 = 21;
+/// The agreed state's field number of the images' layers.
+const IMAGES_FIELD: u32 = 22;
+
+/// What a start lists beside the rest, in the kinds the agreed state's Rust
+/// type may have no field for.
+#[derive(Default)]
+struct Beside {
+    volumes: Vec<proto::Volume>,
+    making: Vec<proto::Making>,
+    images: Vec<proto::ImageLayer>,
+}
 
 /// What a state kept by builds before the refusals that keep them out may
 /// hold beside its places: two images made and named by no volume, so that
 /// both get a fresh name in one pass; two zones, one inside the other; and
 /// every address of a range for ports held by two nodes. The images'
-/// volumes are given back, to be written at their field.
-fn seeded_beside(state: &mut proto::State) -> Vec<proto::Volume> {
-    let mut volumes = Vec::new();
+/// volumes, makings and layers are given back, to be written at their
+/// fields.
+fn seeded_beside(state: &mut proto::State) -> Beside {
+    let mut beside = Beside::default();
     for name in ["a", "b", "c"] {
         let digest = format!("sha256:{}", name.repeat(64));
         let layer = format!("image{name}-1");
         let disk = format!("dimage-{name}");
-        state.images.push(proto::ImageLayer {
+        beside.images.push(proto::ImageLayer {
             digest: digest.clone(),
             generation: 1,
             layer: layer.clone(),
@@ -2044,7 +2064,7 @@ fn seeded_beside(state: &mut proto::State) -> Vec<proto::Volume> {
             size: 1 << 30,
             ..Default::default()
         });
-        volumes.push(proto::Volume {
+        beside.volumes.push(proto::Volume {
             name: disk.clone(),
             size: 1 << 30,
             chain: vec![
@@ -2059,7 +2079,7 @@ fn seeded_beside(state: &mut proto::State) -> Vec<proto::Volume> {
             ],
             ..Default::default()
         });
-        state.making.push(proto::Making {
+        beside.making.push(proto::Making {
             disk,
             from: Some(proto::making::From::Image(format!(
                 "registry.example/image{name}:1"
@@ -2093,7 +2113,7 @@ fn seeded_beside(state: &mut proto::State) -> Vec<proto::Volume> {
             ..Default::default()
         });
     }
-    volumes
+    beside
 }
 
 /// The kinds of change the generator cannot make, each with why: none

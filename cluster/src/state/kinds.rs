@@ -6,6 +6,7 @@ use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::State;
 use super::derived::Derived;
+use super::images::{Images, Makings, ReportedUpTo};
 use super::members::Members;
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
@@ -190,7 +191,10 @@ held!(
     members: Table<Members>,
     accounts: Table<Accounts>,
     volumes: Table<Volumes>,
-    layers: Table<Layers>;
+    layers: Table<Layers>,
+    making: Table<Makings>,
+    images: Table<Images>,
+    reported: Table<ReportedUpTo>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,

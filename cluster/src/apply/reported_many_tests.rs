@@ -213,7 +213,13 @@ fn a_worker_s_reports_in_one_change_are_applied_in_their_order_each_as_if_alone(
             .any(|taken| taken.point == "m1.h1" && taken.kept)
     );
     assert_eq!(
-        state.reported[0].sequence, 4,
+        state
+            .table::<crate::state::ReportedUpTo>()
+            .in_order()
+            .next()
+            .unwrap()
+            .sequence,
+        4,
         "the last report counts as told"
     );
 }

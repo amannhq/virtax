@@ -1634,6 +1634,7 @@ mod bulk;
 mod bytes;
 mod derived;
 pub(in crate::state) mod holdings;
+mod images;
 mod indexes;
 mod members;
 mod paired;

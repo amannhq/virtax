@@ -1,50 +1,80 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 
+/// A state as the oracle holds it: the volumes, the stored layers, the
+/// images and the disks being made in lists of their own beside the rest.
+#[derive(Debug, Clone, PartialEq)]
+struct Old {
+    rest: State,
+    volumes: Vec<proto::Volume>,
+    layers: Vec<proto::StoredLayer>,
+    images: Vec<proto::ImageLayer>,
+    making: Vec<proto::Making>,
+}
+
+impl Old {
+    /// The state a node holds with the same rows, in the same order.
+    fn held(&self) -> State {
+        let mut held = self.rest.clone();
+        for volume in &self.volumes {
+            let Ok(_) = held.put::<crate::state::Volumes>(volume.clone());
+        }
+        for layer in &self.layers {
+            let Ok(_) = held.put::<crate::state::Layers>(layer.clone());
+        }
+        for making in &self.making {
+            let Ok(_) = held.put::<crate::state::Makings>(making.clone());
+        }
+        for image in &self.images {
+            let Ok(_) = held.put::<crate::state::Images>(image.clone());
+        }
+        held
+    }
+}
+
 /// The collection as it was before it was made cheap, with the images'
 /// functions and the references of 0d586ddf: the oracle every state is
 /// compared against.
-fn before(state: &mut State) {
-    let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
-    {
-        let state = state.agreed_mut();
-        let points: HashSet<String> = state
-            .points
-            .iter()
-            .map(|point| point.id.clone())
-            .chain(state.carried.values().cloned())
-            .collect();
-        let machines: HashSet<String> = state
-            .machines
-            .iter()
-            .map(|machine| machine.id.clone())
-            .collect();
-        let moving = state
-            .machines
-            .iter()
-            .any(|machine| machine.moving.is_some());
-        state.taken.retain(|taken| {
-            points.contains(&taken.point)
-                || (moving && taken.machine.is_empty())
-                || (!taken.machine.is_empty() && machines.contains(&taken.machine))
-                || state
-                    .machines
-                    .iter()
-                    .any(|machine| machine.from.as_deref() == Some(taken.point.as_str()))
-        });
-        let unready: HashSet<String> = state
-            .points
-            .iter()
-            .filter(|point| !point.ready)
-            .map(|point| point.id.clone())
-            .collect();
-        state.point_on.retain(|point, _| unready.contains(point));
-    }
-    old_images::settle(state);
-    old_images::forget_unmade(state);
-
-    let referenced = OldReferenced::of(state);
-    for segment in &mut state.agreed_mut().segments {
+fn before(old: &mut Old) {
+    let members: HashSet<String> = members(&old.rest).into_iter().map(String::from).collect();
+    let state: &mut proto::State = &mut old.rest;
+    let volumes = &mut old.volumes;
+    let layers = &mut old.layers;
+    let points: HashSet<String> = state
+        .points
+        .iter()
+        .map(|point| point.id.clone())
+        .chain(state.carried.values().cloned())
+        .collect();
+    let machines: HashSet<String> = state
+        .machines
+        .iter()
+        .map(|machine| machine.id.clone())
+        .collect();
+    let moving = state
+        .machines
+        .iter()
+        .any(|machine| machine.moving.is_some());
+    state.taken.retain(|taken| {
+        points.contains(&taken.point)
+            || (moving && taken.machine.is_empty())
+            || (!taken.machine.is_empty() && machines.contains(&taken.machine))
+            || state
+                .machines
+                .iter()
+                .any(|machine| machine.from.as_deref() == Some(taken.point.as_str()))
+    });
+    let unready: HashSet<String> = state
+        .points
+        .iter()
+        .filter(|point| !point.ready)
+        .map(|point| point.id.clone())
+        .collect();
+    state.point_on.retain(|point, _| unready.contains(point));
+    old_images::settle(state, volumes, layers, &mut old.images, &old.making);
+    old_images::forget_unmade(volumes, &mut old.images, &old.making);
+    let referenced = OldReferenced::of(state, volumes, &old.images);
+    for segment in &mut state.segments {
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed
                 .layer
@@ -65,38 +95,16 @@ fn before(state: &mut State) {
         .filter_map(layer_of)
         .cloned()
         .collect();
-    let written: Vec<(LayerKey, Option<proto::StoredLayer>)> = crate::apply::listed_layers(state)
-        .into_iter()
-        .filter_map(|known| {
-            let Some(layer) = known.layer.as_ref() else {
-                return Some((LayerKey::of(None), None));
-            };
-            if referenced.holds(layer) || used.contains(layer) {
-                return None;
-            }
-            let key = LayerKey::named(layer);
-            match known.here.is_empty() {
-                true => Some((key, None)),
-                false => Some((
-                    key,
-                    Some(proto::StoredLayer {
-                        whole: false,
-                        ..known.clone()
-                    }),
-                )),
-            }
-        })
-        .collect();
-    for (key, kept) in written {
-        match kept {
-            Some(kept) => {
-                let Ok(_) = state.put::<Layers>(kept);
-            }
-            None => {
-                state.delete::<Layers>(&key);
-            }
+    layers.retain_mut(|known| {
+        let Some(layer) = known.layer.as_ref() else {
+            return false;
+        };
+        if referenced.holds(layer) || used.contains(layer) {
+            return true;
         }
-    }
+        known.whole = false;
+        !known.here.is_empty()
+    });
 }
 
 fn members(state: &State) -> HashSet<&str> {
@@ -110,7 +118,6 @@ fn members(state: &State) -> HashSet<&str> {
 /// The images' settling and forgetting as they were at 0d586ddf.
 mod old_images {
     use crate::proto;
-    use crate::state::State;
 
     struct Digest<'a> {
         hex: &'a str,
@@ -148,9 +155,15 @@ mod old_images {
         })
     }
 
-    pub fn settle(state: &mut State) {
-        let chains: Vec<(String, String)> = crate::apply::listed_volumes(state)
-            .into_iter()
+    pub fn settle(
+        state: &mut proto::State,
+        volumes: &mut [proto::Volume],
+        layers: &mut Vec<proto::StoredLayer>,
+        images: &mut [proto::ImageLayer],
+        making: &[proto::Making],
+    ) {
+        let chains: Vec<(String, String)> = volumes
+            .iter()
             .flat_map(|volume| {
                 volume
                     .chain
@@ -158,8 +171,7 @@ mod old_images {
                     .map(|layer| (volume.name.clone(), layer.layer.clone()))
             })
             .collect();
-        for at in 0..state.images.len() {
-            let image = &state.images[at];
+        for image in images.iter_mut() {
             let named = chains.iter().any(|(_, layer)| *layer == image.layer);
             let idle_reset = !named && (image.made || !image.maker.is_empty());
             let segments = {
@@ -174,8 +186,7 @@ mod old_images {
                 && old_name(&image.layer)
                 && !segments
                 && chains.iter().all(|(volume, layer)| {
-                    *layer != image.layer
-                        || state.making.iter().any(|making| making.disk == *volume)
+                    *layer != image.layer || making.iter().any(|making| making.disk == *volume)
                 });
             if !idle_reset && !stuck {
                 continue;
@@ -185,7 +196,6 @@ mod old_images {
             };
             let old = image.layer.clone();
             let fresh = mint(&mut state.image_names, &stem);
-            let image = &mut state.images[at];
             image.layer.clone_from(&fresh);
             image.generation += 1;
             if idle_reset {
@@ -195,37 +205,39 @@ mod old_images {
                 image.maker.clear();
                 continue;
             }
-            let renamed: Vec<proto::Volume> = crate::apply::listed_volumes(state)
-                .into_iter()
-                .map(|volume| {
-                    let mut volume = volume.clone();
-                    for layer in &mut volume.chain {
-                        if layer.layer == old {
-                            layer.layer.clone_from(&fresh);
-                        }
+            for volume in volumes.iter_mut() {
+                for layer in &mut volume.chain {
+                    if layer.layer == old {
+                        layer.layer.clone_from(&fresh);
                     }
-                    volume
-                })
-                .collect();
-            for volume in renamed {
-                let Ok(_) = state.put::<crate::state::Volumes>(volume);
+                }
             }
-            crate::apply::stored(state, crate::apply::disk_layer(&fresh), |_| {});
+            let name = crate::apply::disk_layer(&fresh);
+            if !layers
+                .iter()
+                .any(|known| known.layer.as_ref() == Some(&name))
+            {
+                layers.push(proto::StoredLayer {
+                    layer: Some(name),
+                    whole: false,
+                    here: Vec::new(),
+                });
+            }
         }
     }
 
-    pub fn forget_unmade(state: &mut State) {
-        let named: std::collections::HashSet<&str> = crate::apply::listed_volumes(state)
-            .into_iter()
+    pub fn forget_unmade(
+        volumes: &[proto::Volume],
+        images: &mut Vec<proto::ImageLayer>,
+        making: &[proto::Making],
+    ) {
+        let named: std::collections::HashSet<&str> = volumes
+            .iter()
             .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
             .collect();
-        let making: std::collections::HashSet<&str> = state
-            .making
-            .iter()
-            .map(|making| making.digest.as_str())
-            .collect();
-        let keep: Vec<bool> = state
-            .images
+        let making: std::collections::HashSet<&str> =
+            making.iter().map(|making| making.digest.as_str()).collect();
+        let keep: Vec<bool> = images
             .iter()
             .map(|image| {
                 image.made
@@ -234,7 +246,7 @@ mod old_images {
             })
             .collect();
         let mut keeps = keep.into_iter();
-        state.images.retain(|_| keeps.next().unwrap_or(true));
+        images.retain(|_| keeps.next().unwrap_or(true));
     }
 }
 
@@ -243,35 +255,38 @@ mod old_copies {
     use std::collections::HashSet;
 
     use crate::proto;
-    use crate::state::State;
 
-    pub(super) fn settle_copies(state: &mut State) {
-        let whole: HashSet<String> = crate::apply::listed_layers(state)
-            .into_iter()
+    pub(super) fn settle_copies(
+        state: &mut proto::State,
+        volumes: &[proto::Volume],
+        layers: &[proto::StoredLayer],
+        making: &[proto::Making],
+    ) {
+        let whole: HashSet<String> = layers
+            .iter()
             .filter(|known| known.whole)
             .filter_map(|known| match known.layer.as_ref()?.name.as_ref()? {
                 proto::stored_layer_name::Name::Disk(name) => Some(name.clone()),
                 _ => None,
             })
             .collect();
-        let making: HashSet<String> = state
-            .making
-            .iter()
-            .map(|making| making.disk.clone())
-            .collect();
+        let making: HashSet<String> = making.iter().map(|making| making.disk.clone()).collect();
         let ready: Vec<String> = state
             .disks
             .iter()
             .filter(|disk| !disk.ready && disk.failed.is_none() && !making.contains(&disk.id))
             .filter(|disk| {
-                crate::apply::volume(state, &disk.id).is_some_and(|volume| {
-                    volume
-                        .chain
-                        .iter()
-                        .rev()
-                        .find(|layer| layer.is() == proto::chain_layer::Is::Frozen)
-                        .is_none_or(|layer| whole.contains(&layer.layer))
-                })
+                volumes
+                    .iter()
+                    .find(|volume| volume.name == disk.id)
+                    .is_some_and(|volume| {
+                        volume
+                            .chain
+                            .iter()
+                            .rev()
+                            .find(|layer| layer.is() == proto::chain_layer::Is::Frozen)
+                            .is_none_or(|layer| whole.contains(&layer.layer))
+                    })
             })
             .map(|disk| disk.id.clone())
             .collect();
@@ -291,11 +306,11 @@ struct OldReferenced {
 }
 
 impl OldReferenced {
-    fn of(state: &State) -> Self {
-        let disks = crate::apply::listed_volumes(state)
-            .into_iter()
+    fn of(state: &proto::State, volumes: &[proto::Volume], images: &[proto::ImageLayer]) -> Self {
+        let disks = volumes
+            .iter()
             .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.clone()))
-            .chain(state.images.iter().map(|image| image.layer.clone()))
+            .chain(images.iter().map(|image| image.layer.clone()))
             .collect();
         let memory = state
             .taken
@@ -336,16 +351,17 @@ impl OldReferenced {
 
 /// What followed every applied change at 0d586ddf, pass by pass; the passes
 /// that have not changed since are called as they are.
-fn settled_before(state: &mut State) {
+fn settled_before(old: &mut Old) {
+    let state = &mut old.rest;
     crate::apply::public::settle_hosts(state);
-    old_copies::settle_copies(state);
+    old_copies::settle_copies(state, &old.volumes, &old.layers, &old.making);
     on_state(state, crate::apply::settle_unplaced);
     on_state(state, crate::apply::fail_points);
     crate::apply::stop_unstartable(state);
     crate::apply::forget_asked_on(state);
     crate::apply::forget_called_off(state);
     crate::apply::forget_disks_waiting(state);
-    before(state);
+    before(old);
 }
 
 /// Runs a pass that takes the node's [`State`] on a bare agreed state.
@@ -414,15 +430,14 @@ fn worker(name: &str) -> proto::Member {
     }
 }
 
-/// Puts `row` unless its key has a row already: a table holds one row a
-/// key, and the first drawn stays, as the first listed was the one found.
-fn held_once<K: crate::state::Held>(state: &mut State, row: K::Row) {
-    if state.table::<K>().get(&K::key(&row)).is_none() {
-        assert!(state.put::<K>(row).is_ok(), "no unique index");
-    }
-}
-
-fn state(dice: &mut Dice) -> State {
+/// A state the collection is tried on. Its images have distinct digests,
+/// their key; anything else of them is as the dice fall, two images of one
+/// layer and a layer the counter mints next included.
+fn state(dice: &mut Dice) -> Old {
+    let mut volumes: Vec<proto::Volume> = Vec::new();
+    let mut layers: Vec<proto::StoredLayer> = Vec::new();
+    let mut images: Vec<proto::ImageLayer> = Vec::new();
+    let mut making: Vec<proto::Making> = Vec::new();
     let mut state =
         crate::state::members::with_members(proto::State::default(), [worker("w1"), worker("w2")]);
     for at in 0..dice.roll(40) {
@@ -451,7 +466,9 @@ fn state(dice: &mut Dice) -> State {
                 false => Vec::new(),
             },
         };
-        held_once::<crate::state::Layers>(&mut state, drawn);
+        if layers.iter().all(|known| known.layer != drawn.layer) {
+            layers.push(drawn);
+        }
     }
     for _ in 0..dice.roll(3) {
         let drawn = proto::Volume {
@@ -464,7 +481,9 @@ fn state(dice: &mut Dice) -> State {
                 .collect(),
             ..Default::default()
         };
-        held_once::<crate::state::Volumes>(&mut state, drawn);
+        if volumes.iter().all(|known| known.name != drawn.name) {
+            volumes.push(drawn);
+        }
     }
     for disk in VOLUMES {
         if dice.chance(30) {
@@ -478,7 +497,7 @@ fn state(dice: &mut Dice) -> State {
             ..Default::default()
         });
         if phase == 2 || dice.chance(40) {
-            state.making.push(proto::Making {
+            making.push(proto::Making {
                 disk: String::from(disk),
                 digest: String::from(dice.of(&DIGESTS)),
                 ..Default::default()
@@ -486,7 +505,7 @@ fn state(dice: &mut Dice) -> State {
         }
     }
     for _ in 0..dice.roll(3) {
-        state.images.push(proto::ImageLayer {
+        let image = proto::ImageLayer {
             digest: String::from(dice.of(&DIGESTS)),
             layer: String::from(dice.of(&DISKS)),
             made: dice.chance(50),
@@ -495,7 +514,10 @@ fn state(dice: &mut Dice) -> State {
                 false => String::new(),
             },
             ..Default::default()
-        });
+        };
+        if images.iter().all(|other| other.digest != image.digest) {
+            images.push(image);
+        }
     }
     state.image_names = dice.roll(5);
     for _ in 0..dice.roll(3) {
@@ -539,7 +561,13 @@ fn state(dice: &mut Dice) -> State {
             ..Default::default()
         });
     }
-    state
+    Old {
+        rest: state,
+        volumes,
+        layers,
+        images,
+        making,
+    }
 }
 
 #[test]
@@ -550,9 +578,9 @@ fn the_cheap_collection_leaves_every_state_as_the_old_one_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         before(&mut old);
-        let mut new = start.clone();
+        let mut new = start.held();
         collect(&mut new);
-        assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
+        assert!(new == old.held(), "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
     }
     assert!(changed > 1_000, "only {changed} states were changed at all");
@@ -569,14 +597,13 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         settled_before(&mut old);
-        let mut new = start.clone();
+        let mut new = start.held();
         crate::apply::settle(&mut new);
-        assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
+        assert!(new == old.held(), "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
-        copies += usize::from(old.disks != start.disks);
-        let volumes = |state: &State| state.table::<crate::state::Volumes>().clone();
-        images += usize::from(old.images != start.images || volumes(&old) != volumes(&start));
-        renamed += usize::from(volumes(&old) != volumes(&start));
+        copies += usize::from(old.rest.disks != start.rest.disks);
+        images += usize::from(old.images != start.images || old.volumes != start.volumes);
+        renamed += usize::from(old.volumes != start.volumes);
     }
     assert!(changed > 1_000, "only {changed} states were changed at all");
     assert!(copies > 100, "only {copies} states had a copy made ready");
@@ -606,7 +633,7 @@ fn the_collection_says_it_changed_something_exactly_when_it_did() {
     let mut dice = Dice(13);
     let (mut changed, mut unchanged) = (0, 0);
     for _ in 0..40_000 {
-        let (differs, collected) = said_and_did(&state(&mut dice));
+        let (differs, collected) = said_and_did(&state(&mut dice).held());
         let (again, _) = said_and_did(&collected);
         for differs in [differs, again] {
             changed += usize::from(differs);
