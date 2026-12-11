@@ -375,3 +375,32 @@ fn a_move_ties_what_was_taken_to_its_machine_in_its_place() {
         ]
     );
 }
+
+/// A hibernation called off drops what was taken of the machine's hidden
+/// points, but never what was taken of a point that still exists: a capture
+/// may reuse the id of a hidden taken point, as a fresh id is checked
+/// against the points, not against what was taken.
+#[test]
+fn a_hibernation_dropped_keeps_what_was_taken_of_a_visible_point_of_its_machine() {
+    let mut machine = placed("mch_1", Phase::Running);
+    machine.from = Some(String::from("mch_1.hibernate.1"));
+    let mut state = holding(
+        proto::State {
+            machines: vec![machine],
+            carried: [(String::from("pnt_c"), String::from("mch_1.hibernate.2"))].into(),
+            ..Default::default()
+        },
+        [point("pnt_v")],
+        [
+            taken("pnt_v", "mch_1", true),
+            taken("mch_1.hibernate.1", "mch_1", false),
+            taken("mch_1.hibernate.2", "mch_1", true),
+        ],
+    );
+    drop_hibernation(&mut state, 0);
+    assert_eq!(taken_points(&state), ["pnt_v", "mch_1.hibernate.2"]);
+    assert_eq!(
+        state.machines[0].from, None,
+        "it carried on from a dropped one"
+    );
+}
