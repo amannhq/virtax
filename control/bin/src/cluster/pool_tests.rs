@@ -148,14 +148,12 @@ fn a_worker_whose_record_does_not_say_its_segment_size_is_counted_in_the_engine_
             segment::Use::Sealed(segment::Sealed { layer: None }),
         ),
     ];
-    let answer = seen(&virtax_cluster::state::State::from_ordered(
-        state.clone(),
-        places,
-    ));
+    let held = virtax_cluster::state::State::from_ordered(state, places);
+    let answer = seen(&held);
     assert_eq!(answer.volumes[0].used, 2 * SEGMENT, "not 0 B");
     assert_eq!(answer.volumes[0].by[0].used, 2 * SEGMENT);
     assert_eq!(
-        virtax_cluster::apply::pool_of(&state.clone().into(), "worker-0"),
+        virtax_cluster::apply::pool_of(&held, "worker-0"),
         Some((64 * GIB, 64 * GIB - 2 * SEGMENT)),
         "the node's pool free counts the same"
     );
