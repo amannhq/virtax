@@ -182,7 +182,8 @@ impl<'a> Segments<'a> {
             .map(|(_, segment)| segment)
     }
 
-    /// Whether `by` holds the place at `at` of `on` for `layer`.
+    /// Whether `by` holds the place at `at` of `on` for `layer`: some
+    /// listing of that place does. Its listings read, no other.
     pub fn holds(
         self,
         on: &str,
@@ -190,9 +191,15 @@ impl<'a> Segments<'a> {
         by: &str,
         layer: Option<&proto::StoredLayerName>,
     ) -> bool {
+        let layer = layer.map(LayerKey::of);
         self.places
-            .on::<ByHolder>(&(String::from(by), layer.map(LayerKey::of)))
-            .any(|(_, segment)| segment.on == on && segment.at == at)
+            .listed_at(on, at)
+            .any(|(_, segment)| match &segment.r#use {
+                Some(Use::Held(held)) => {
+                    held.by == by && held.layer.as_ref().map(LayerKey::of) == layer
+                }
+                _ => false,
+            })
     }
 
     /// How many of the places of pool volume `on` from `from` up to `to` are

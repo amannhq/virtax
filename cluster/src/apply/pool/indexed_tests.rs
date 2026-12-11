@@ -370,3 +370,35 @@ fn a_place_in_two_of_a_worker_s_stretches_is_counted_once() {
         0
     );
 }
+
+#[test]
+fn whether_a_worker_holds_a_place_reads_that_place_not_the_layer_s_places() {
+    for layers in [10, 1_000] {
+        let mut state = many(layers);
+        for n in 0..400_u64 {
+            state.hold("storage-2", n << 26, &held("w1", "d0"));
+        }
+        let mut answers = Vec::new();
+        let read = cost_of(|| {
+            answers = vec![
+                state
+                    .segments()
+                    .holds("storage-2", 7 << 26, "w1", Some(&disk("d0"))),
+                state
+                    .segments()
+                    .holds("storage-2", 7 << 26, "w2", Some(&disk("d0"))),
+                state
+                    .segments()
+                    .holds("storage-2", 7 << 26, "w1", Some(&disk("d1"))),
+                state
+                    .segments()
+                    .holds("storage-2", 401 << 26, "w1", Some(&disk("d0"))),
+            ];
+        });
+        assert_eq!(answers, [true, false, false, false]);
+        assert!(
+            read.fits(4, 0),
+            "{layers} layers: four answers read the one place each asks about: {read:?}"
+        );
+    }
+}
