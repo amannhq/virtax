@@ -26,15 +26,21 @@ pub fn asks_names(packet: &Packet) -> bool {
             .is_some_and(|ports| same(&ports.destination, &NAMES))
 }
 
-/// Whether the host would take what a machine sends to the packet's
-/// destination for itself rather than send it on: an address of the host's
-/// own, looked up as the host routes what the machines send, from the device
-/// their traffic enters it by. An address the host has no route for at all
-/// counts too: the host would not send it on either. A lookup that cannot be
-/// made says not.
-pub fn of_this_host(ctx: &TcContext, config: &Config, packet: &Packet) -> bool {
+/// Where the host would send what a machine sends to the packet's
+/// destination, looked up as the host routes what the machines send, from
+/// the device their traffic enters it by.
+pub enum Destination {
+    /// An address of the host's own, or one it has no route for at all: the
+    /// host would not send it on either way.
+    ThisHost,
+    Elsewhere,
+    /// The lookup could not be made.
+    Unknown,
+}
+
+pub fn destination(ctx: &TcContext, config: &Config, packet: &Packet) -> Destination {
     let Some(params) = maps::fib() else {
-        return true;
+        return Destination::Unknown;
     };
     // SAFETY: the pointer is this CPU's slot of the lookup map, valid for the program's run and used by nothing else meanwhile; bpf_fib_lookup is plain integers, for which zero is a valid value.
     let found = unsafe {
@@ -52,8 +58,9 @@ pub fn of_this_host(ctx: &TcContext, config: &Config, packet: &Packet) -> bool {
             0,
         )
     };
-    matches!(
-        u32::try_from(found),
-        Ok(BPF_FIB_LKUP_RET_NOT_FWDED | BPF_FIB_LKUP_RET_FWD_DISABLED)
-    )
+    match u32::try_from(found) {
+        Ok(BPF_FIB_LKUP_RET_NOT_FWDED | BPF_FIB_LKUP_RET_FWD_DISABLED) => Destination::ThisHost,
+        Ok(_) => Destination::Elsewhere,
+        Err(_) => Destination::Unknown,
+    }
 }

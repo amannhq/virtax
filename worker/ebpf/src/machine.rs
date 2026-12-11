@@ -5,6 +5,7 @@ use virtax_network_maps::{Address, Config, Hardware, Trace, hardware, protocol, 
 use crate::answer::{self, NotSent};
 use crate::decision::{Decision, Reason};
 use crate::egress::{self, Leaving};
+use crate::nodes::Destination;
 use crate::packet::{self, ARP, End, Frame, IPV4, Packet, same};
 use crate::{arp, deliver, dhcp, maps, nodes};
 
@@ -107,10 +108,15 @@ fn route(
     if maps::is_service(destination) {
         return deliver::to_the_host(frame, config);
     }
-    if nodes::opens(packet)
-        && (maps::is_node(destination) || nodes::of_this_host(ctx, config, packet))
-    {
-        return Decision::Drop(Reason::Node);
+    if nodes::opens(packet) {
+        if maps::is_node(destination) {
+            return Decision::Drop(Reason::Node);
+        }
+        match nodes::destination(ctx, config, packet) {
+            Destination::ThisHost => return Decision::Drop(Reason::Node),
+            Destination::Unknown => return Decision::Drop(Reason::Unlooked),
+            Destination::Elsewhere => {}
+        }
     }
     if maps::is_this_host(destination) {
         return deliver::to_the_host(frame, config);

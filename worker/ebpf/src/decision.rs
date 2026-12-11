@@ -22,6 +22,7 @@ pub enum Reason {
     NotLeftHere = reason::NOT_LEFT_HERE,
     Rewriting = reason::REWRITING,
     Node = reason::NODE,
+    Unlooked = reason::UNLOOKED,
 }
 
 pub enum Decision {
