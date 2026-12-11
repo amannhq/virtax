@@ -104,7 +104,7 @@ fn place(at: u64) -> proto::Segment {
 fn moving() -> State {
     let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
-        done(apply(
+        done(apply_to(
             &mut state,
             change(Change::Join(proto::JoinNode {
                 name: String::from(name),
@@ -113,7 +113,7 @@ fn moving() -> State {
                 applies: None,
             })),
         ));
-        done(apply(
+        done(apply_to(
             &mut state,
             change(Change::Health(proto::FoundHealth {
                 node: String::from(name),
@@ -121,7 +121,7 @@ fn moving() -> State {
             })),
         ));
     }
-    done(apply(
+    done(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -130,7 +130,7 @@ fn moving() -> State {
             range: None,
         })),
     ));
-    done(apply(
+    done(apply_to(
         &mut state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from("d1"),
@@ -141,7 +141,7 @@ fn moving() -> State {
             base: String::from("d1-base"),
         })),
     ));
-    done(apply(
+    done(apply_to(
         &mut state,
         reported(Reported::Ready(proto::ReadyDisk {
             disk: String::from("d1"),
@@ -149,7 +149,7 @@ fn moving() -> State {
             says: None,
         })),
     ));
-    done(apply(
+    done(apply_to(
         &mut state,
         change(Change::CreateMachine(proto::CreateMachine {
             id: String::from("m1"),
@@ -176,7 +176,7 @@ fn moving() -> State {
             on: String::from("w1"),
         })),
     ));
-    done(apply(
+    done(apply_to(
         &mut state,
         reported(Reported::Transition(proto::Transition {
             machine: String::from("m1"),
@@ -185,7 +185,7 @@ fn moving() -> State {
         })),
     ));
     for (sequence, at) in [(1, 7), (2, 9)] {
-        done(apply(
+        done(apply_to(
             &mut state,
             by(
                 "w1",
@@ -199,7 +199,7 @@ fn moving() -> State {
             ),
         ));
     }
-    done(apply(
+    done(apply_to(
         &mut state,
         change(Change::MoveMachine(proto::MoveMachine {
             machine: String::from("m1"),
@@ -559,7 +559,7 @@ fn kept_state(state: &mut State, point: &str) {
             also: Vec::new(),
         })),
     ));
-    done(apply(state, reported(Reported::Kept(String::from(point)))));
+    done(apply_to(state, reported(Reported::Kept(String::from(point)))));
 }
 
 /// m1's point p1, captured while it ran, failed as m1 stopped before its
@@ -594,7 +594,7 @@ fn a_taken_point_the_leader_let_through_is_refused_under_the_fourth_rules_when_i
 fn a_failed_point_becomes_ready_under_the_third_rules_and_never_under_the_fourth() {
     let mut third = failed_point();
     done(apply_to(&mut third, taken("p1")));
-    done(apply(
+    done(apply_to(
         &mut third,
         reported(Reported::Granted(proto::reported::Granted {
             granted: Some(place(50)),
@@ -604,7 +604,7 @@ fn a_failed_point_becomes_ready_under_the_third_rules_and_never_under_the_fourth
         })),
     ));
     for layer in ["d1-base", LIVE] {
-        done(apply(
+        done(apply_to(
             &mut third,
             reported(Reported::Whole(disk_layer(layer))),
         ));

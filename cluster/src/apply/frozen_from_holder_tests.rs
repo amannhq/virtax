@@ -37,7 +37,7 @@ fn chain(state: &State, volume: &str) -> Vec<(String, bool)> {
 fn cluster() -> State {
     let mut state = State::default();
     for (name, at) in [("w0", "10.0.0.1"), ("w1", "10.0.0.2")] {
-        done(apply(
+        done(apply_to(
             &mut state,
             change(Change::Join(proto::JoinNode {
                 name: String::from(name),
@@ -46,7 +46,7 @@ fn cluster() -> State {
                 applies: None,
             })),
         ));
-        done(apply(
+        done(apply_to(
             &mut state,
             change(Change::Health(proto::FoundHealth {
                 node: String::from(name),
@@ -55,7 +55,7 @@ fn cluster() -> State {
         ));
     }
     for disk in ["d1", "d2"] {
-        done(apply(
+        done(apply_to(
             &mut state,
             change(Change::CreateDisk(proto::CreateDisk {
                 id: String::from(disk),
@@ -65,7 +65,7 @@ fn cluster() -> State {
                 ..Default::default()
             })),
         ));
-        done(apply(
+        done(apply_to(
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
@@ -77,7 +77,7 @@ fn cluster() -> State {
             })),
         ));
     }
-    done(apply(
+    done(apply_to(
         &mut state,
         change(Change::CreateMachine(proto::CreateMachine {
             id: String::from("m1"),
@@ -95,7 +95,7 @@ fn cluster() -> State {
             ..Default::default()
         })),
     ));
-    done(apply(
+    done(apply_to(
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Transition(proto::Transition {
@@ -162,7 +162,7 @@ fn a_new_freeze_is_taken_from_the_volume_s_worker_from_the_worker_it_moves_to_an
         chain(&state, "d2").last(),
         Some(&(String::from("d2-2"), true))
     );
-    done(apply(
+    done(apply_to(
         &mut state,
         change(Change::MoveMachine(proto::MoveMachine {
             machine: String::from("m1"),

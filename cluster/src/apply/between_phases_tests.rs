@@ -14,8 +14,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -24,7 +24,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,9 +35,9 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -46,7 +46,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -87,8 +87,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
-    done::<model::Disk>(apply(
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -109,8 +109,8 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn ask(state: &mut proto::State, change_of: Change) -> Outcome {
-    apply(state, change(change_of))
+fn ask(state: &mut State, change_of: Change) -> Outcome {
+    apply_to(state, change(change_of))
 }
 
 fn wrong_phase(outcome: Outcome) {
@@ -143,10 +143,10 @@ fn moved() -> Change {
     })
 }
 
-fn made() -> proto::State {
+fn made() -> State {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     state
 }
 
@@ -217,7 +217,7 @@ fn a_machine_left_wanted_running_on_no_worker_and_moving_is_placed_and_no_longer
     machine.set_wanted(Phase::Running);
     machine.on = None;
     machine.moving = Some(String::from("w1"));
-    done::<proto::Noted>(apply(
+    done::<proto::Noted>(apply_to(
         &mut state,
         change(Change::LeaderElected(Default::default())),
     ));
@@ -254,7 +254,7 @@ fn a_machine_wanted_stopped_that_ends_up_hibernated_on_no_worker_is_stopped() {
 #[test]
 fn a_paused_machine_on_a_worker_is_moved_and_one_between_phases_is_not() {
     let mut state = made();
-    done::<proto::Member>(apply(
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w2"),
@@ -280,7 +280,7 @@ fn a_paused_machine_on_a_worker_is_moved_and_one_between_phases_is_not() {
     );
 }
 
-fn taken(state: &mut proto::State, point: &str, layer: &str) {
+fn taken(state: &mut State, point: &str, layer: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Taken(proto::TakenHere {
@@ -301,7 +301,7 @@ fn taken(state: &mut proto::State, point: &str, layer: &str) {
 #[test]
 fn a_paused_machine_that_is_moved_arrives_paused_and_is_at_rest_where_it_landed() {
     let mut state = made();
-    done::<proto::Member>(apply(
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w2"),

@@ -14,8 +14,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -24,7 +24,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,9 +35,9 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -46,7 +46,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -87,8 +87,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
-    done::<model::Disk>(apply(
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -159,9 +159,9 @@ const fn on_its_way_to(phase: Phase, wanted: Phase) -> Shape {
     }
 }
 
-fn machine_in(shape: Shape) -> proto::State {
+fn machine_in(shape: Shape) -> State {
     let mut state = cluster();
-    done::<proto::Member>(apply(
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w2"),
@@ -171,7 +171,7 @@ fn machine_in(shape: Shape) -> proto::State {
         })),
     ));
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     let machine = &mut state.machines[0];
     machine.set_phase(shape.phase);
@@ -184,7 +184,7 @@ fn machine_in(shape: Shape) -> proto::State {
     state
 }
 
-fn ask(state: &mut proto::State, op: Op) -> Outcome {
+fn ask(state: &mut State, op: Op) -> Outcome {
     let machine = String::from("m1");
     let asked = match op {
         Op::Start => Change::StartMachine(proto::StartMachine {
@@ -230,7 +230,7 @@ fn ask(state: &mut proto::State, op: Op) -> Outcome {
         }),
         Op::Remove => Change::RemoveMachine(proto::RemoveMachine { machine }),
     };
-    apply(state, change(asked))
+    apply_to(state, change(asked))
 }
 
 fn taken_at_rest(phase: Phase, op: Op) -> bool {

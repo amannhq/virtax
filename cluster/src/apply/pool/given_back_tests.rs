@@ -1,5 +1,5 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
-use super::super::{Outcome, apply};
+use super::super::{Outcome, apply_to};
 use super::*;
 use proto::change::Change;
 use proto::reported::Reported;
@@ -22,8 +22,8 @@ fn held(at: u64, by: &str, name: &str) -> proto::Segment {
     }
 }
 
-fn give_back(state: &mut proto::State, ats: &[u64]) {
-    let outcome = apply(
+fn give_back(state: &mut State, ats: &[u64]) {
+    let outcome = apply_to(
         state,
         proto::Change {
             change: Some(Change::Reported(proto::Reported {
@@ -45,7 +45,7 @@ fn give_back(state: &mut proto::State, ats: &[u64]) {
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
 }
 
-fn free(state: &proto::State, at: u64) -> bool {
+fn free(state: &State, at: u64) -> bool {
     state
         .segments
         .iter()

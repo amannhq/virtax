@@ -15,8 +15,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -25,7 +25,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -36,9 +36,9 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -47,7 +47,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -88,8 +88,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
-    done::<model::Disk>(apply(
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -110,7 +110,7 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn capture(state: &mut proto::State, machine: &str, point: &str) {
+fn capture(state: &mut State, machine: &str, point: &str) {
     let disks = blocks(state.machines[0].shape.as_ref())
         .map(|block| proto::CapturedDisk {
             name: block.name.clone(),
@@ -118,7 +118,7 @@ fn capture(state: &mut proto::State, machine: &str, point: &str) {
             live: format!("{point}-live"),
         })
         .collect();
-    done::<model::Point>(apply(
+    done::<model::Point>(apply_to(
         state,
         change(Change::CaptureMachine(proto::CaptureMachine {
             machine: String::from(machine),
@@ -129,7 +129,7 @@ fn capture(state: &mut proto::State, machine: &str, point: &str) {
     ));
 }
 
-fn taken(state: &mut proto::State, point: &str, kept: bool) {
+fn taken(state: &mut State, point: &str, kept: bool) {
     done::<proto::Noted>(report(
         state,
         Reported::Taken(proto::TakenHere {
@@ -158,8 +158,8 @@ fn taken(state: &mut proto::State, point: &str, kept: bool) {
     }
 }
 
-fn stop(state: &mut proto::State, machine: &str) {
-    done::<proto::Wanted>(apply(
+fn stop(state: &mut State, machine: &str) {
+    done::<proto::Wanted>(apply_to(
         state,
         change(Change::StopMachine(proto::StopMachine {
             machine: String::from(machine),
@@ -174,10 +174,10 @@ fn point<'a>(state: &'a proto::State, id: &str) -> &'a model::Point {
     state.points.iter().find(|point| point.id == id).unwrap()
 }
 
-fn running() -> proto::State {
+fn running() -> State {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     state
 }
@@ -201,7 +201,7 @@ fn a_point_whose_machine_stops_before_its_state_is_kept_fails_says_why_and_start
         "what was taken for it is given back"
     );
     disk(&mut state, "p1-copy");
-    let refused = match apply(
+    let refused = match apply_to(
         &mut state,
         change(Change::CreateMachine(proto::CreateMachine {
             id: String::from("m2"),
@@ -234,7 +234,7 @@ fn a_point_kept_before_its_machine_stops_does_not_fail() {
 #[test]
 fn a_point_whose_machine_is_being_moved_does_not_fail_at_the_handover() {
     let mut state = running();
-    done::<proto::Member>(apply(
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w2"),
@@ -246,7 +246,7 @@ fn a_point_whose_machine_is_being_moved_does_not_fail_at_the_handover() {
     capture(&mut state, "m1", "p1");
     state.machines[0].moving = Some(String::from("w2"));
     state.machines[0].set_phase(Phase::Stopped);
-    done::<proto::Noted>(apply(
+    done::<proto::Noted>(apply_to(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected::default())),
     ));
@@ -260,7 +260,7 @@ fn a_point_whose_worker_left_before_its_state_was_kept_fails() {
     state
         .point_on
         .insert(String::from("p1"), String::from("w-gone"));
-    done::<proto::Noted>(apply(
+    done::<proto::Noted>(apply_to(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected::default())),
     ));

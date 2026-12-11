@@ -8,8 +8,8 @@ fn change(change: Change) -> proto::Change {
     }
 }
 
-fn network(state: &mut proto::State, id: &str, range: Option<&str>) -> Outcome {
-    apply(
+fn network(state: &mut State, id: &str, range: Option<&str>) -> Outcome {
+    apply_to(
         state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from(id),
@@ -21,9 +21,9 @@ fn network(state: &mut proto::State, id: &str, range: Option<&str>) -> Outcome {
 }
 
 /// A machine with one net on `network`, at `address` or at one picked.
-fn machine(state: &mut proto::State, id: &str, network: &str, address: &str) -> Outcome {
+fn machine(state: &mut State, id: &str, network: &str, address: &str) -> Outcome {
     let disk = format!("{id}-disk");
-    let made = apply(
+    let made = apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: disk.clone(),
@@ -35,7 +35,7 @@ fn machine(state: &mut proto::State, id: &str, network: &str, address: &str) -> 
         })),
     );
     assert!(matches!(made, Outcome::Done(_)), "{made:?}");
-    let ready = apply(
+    let ready = apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Ready(proto::ReadyDisk {
@@ -47,7 +47,7 @@ fn machine(state: &mut proto::State, id: &str, network: &str, address: &str) -> 
         })),
     );
     assert!(matches!(ready, Outcome::Done(_)), "{ready:?}");
-    apply(
+    apply_to(
         state,
         change(Change::CreateMachine(proto::CreateMachine {
             id: String::from(id),
@@ -94,10 +94,10 @@ fn refused(outcome: &Outcome) -> String {
     }
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     for done in [
-        apply(
+        apply_to(
             &mut state,
             change(Change::Join(proto::JoinNode {
                 name: String::from("w1"),

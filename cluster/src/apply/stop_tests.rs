@@ -14,8 +14,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -24,7 +24,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,9 +35,9 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -46,7 +46,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -88,8 +88,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
-    done::<model::Disk>(apply(
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -114,7 +114,7 @@ fn disk(state: &mut proto::State, id: &str) {
 fn a_stop_that_is_not_forced_carries_how_long_the_machine_is_given() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     let stop = |machine: &str, force: bool, grace: u64| {
         change(Change::StopMachine(proto::StopMachine {
@@ -123,22 +123,22 @@ fn a_stop_that_is_not_forced_carries_how_long_the_machine_is_given() {
             grace,
         }))
     };
-    let gentle: proto::Wanted = done(apply(&mut state, stop("m1", false, 30)));
+    let gentle: proto::Wanted = done(apply_to(&mut state, stop("m1", false, 30)));
     assert_eq!(gentle.gently, Some(30));
     assert_eq!(state.machines[0].gently, Some(30));
     transition(&mut state, "m1", Phase::Stopped);
     assert_eq!(state.machines[0].gently, None);
-    done::<proto::Removed>(apply(
+    done::<proto::Removed>(apply_to(
         &mut state,
         change(Change::RemoveMachine(proto::RemoveMachine {
             machine: String::from("m1"),
         })),
     ));
-    done::<proto::Placed>(apply(&mut state, efi_machine("m2", "d1", "10.1.0.3")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m2", "d1", "10.1.0.3")));
     transition(&mut state, "m2", Phase::Running);
-    let forced: proto::Wanted = done(apply(&mut state, stop("m2", true, 30)));
+    let forced: proto::Wanted = done(apply_to(&mut state, stop("m2", true, 30)));
     assert_eq!(forced.gently, None);
-    done::<proto::Wanted>(apply(&mut state, stop("m2", false, 10)));
+    done::<proto::Wanted>(apply_to(&mut state, stop("m2", false, 10)));
     assert_eq!(
         state.machines[0].gently, None,
         "a gentle stop never slows a forced one under way"
@@ -149,7 +149,7 @@ fn a_stop_that_is_not_forced_carries_how_long_the_machine_is_given() {
 fn a_second_stop_is_taken_and_a_forced_one_ends_a_gentle_one_at_once() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     let stop = |force: bool, grace: u64| {
         change(Change::StopMachine(proto::StopMachine {
@@ -158,17 +158,17 @@ fn a_second_stop_is_taken_and_a_forced_one_ends_a_gentle_one_at_once() {
             grace,
         }))
     };
-    done::<proto::Wanted>(apply(&mut state, stop(false, 30)));
-    done::<proto::Wanted>(apply(&mut state, stop(false, 60)));
+    done::<proto::Wanted>(apply_to(&mut state, stop(false, 30)));
+    done::<proto::Wanted>(apply_to(&mut state, stop(false, 60)));
     assert_eq!(
         state.machines[0].gently,
         Some(30),
         "the shorter grace stands"
     );
-    done::<proto::Wanted>(apply(&mut state, stop(true, 0)));
+    done::<proto::Wanted>(apply_to(&mut state, stop(true, 0)));
     assert_eq!(state.machines[0].gently, None);
     transition(&mut state, "m1", Phase::Stopped);
-    done::<proto::Wanted>(apply(&mut state, stop(false, 10)));
+    done::<proto::Wanted>(apply_to(&mut state, stop(false, 10)));
     assert_eq!(
         state.machines[0].wanted(),
         Phase::Stopped,

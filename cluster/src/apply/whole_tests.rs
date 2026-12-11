@@ -326,7 +326,7 @@ fn done_whole(state: &mut State, by: &str, live: &str) {
         sequence: 0,
         made_of: None,
     }));
-    assert!(matches!(apply(state, frozen), Outcome::Done(_)));
+    assert!(matches!(apply_to(state, frozen), Outcome::Done(_)));
 }
 
 #[test]

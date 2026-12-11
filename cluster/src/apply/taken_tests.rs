@@ -14,8 +14,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -24,7 +24,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,9 +35,9 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -46,7 +46,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -88,9 +88,9 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn hibernating(state: &mut proto::State, machines: &[(&str, &str)]) {
+fn hibernating(state: &mut State, machines: &[(&str, &str)]) {
     for (machine, address) in machines {
-        done::<model::Disk>(apply(
+        done::<model::Disk>(apply_to(
             state,
             change(Change::CreateDisk(proto::CreateDisk {
                 id: format!("{machine}-disk"),
@@ -109,12 +109,12 @@ fn hibernating(state: &mut proto::State, machines: &[(&str, &str)]) {
                 says: None,
             }),
         ));
-        done::<proto::Placed>(apply(
+        done::<proto::Placed>(apply_to(
             state,
             efi_machine(machine, &format!("{machine}-disk"), address),
         ));
         transition(state, machine, Phase::Running);
-        done::<proto::Wanted>(apply(
+        done::<proto::Wanted>(apply_to(
             state,
             change(Change::HibernateMachine(proto::HibernateMachine {
                 machine: String::from(*machine),
@@ -123,7 +123,7 @@ fn hibernating(state: &mut proto::State, machines: &[(&str, &str)]) {
     }
 }
 
-fn taken_of(state: &mut proto::State, point: &str, machine: &str) {
+fn taken_of(state: &mut State, point: &str, machine: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Taken(proto::TakenHere {

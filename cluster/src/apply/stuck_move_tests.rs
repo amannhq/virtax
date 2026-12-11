@@ -14,8 +14,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -24,7 +24,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, on: &str, to: Phase) {
+fn transition(state: &mut State, on: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,8 +35,8 @@ fn transition(state: &mut proto::State, on: &str, to: Phase) {
     ));
 }
 
-fn join(state: &mut proto::State, name: &str, at: &str) {
-    done::<proto::Member>(apply(
+fn join(state: &mut State, name: &str, at: &str) {
+    done::<proto::Member>(apply_to(
         state,
         change(Change::Join(proto::JoinNode {
             name: String::from(name),
@@ -47,11 +47,11 @@ fn join(state: &mut proto::State, name: &str, at: &str) {
     ));
 }
 
-fn moving() -> proto::State {
-    let mut state = proto::State::default();
+fn moving() -> State {
+    let mut state = State::default();
     join(&mut state, "w1", "10.0.0.1");
     join(&mut state, "w2", "10.0.0.2");
-    done::<model::Disk>(apply(
+    done::<model::Disk>(apply_to(
         &mut state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from("d1"),
@@ -70,7 +70,7 @@ fn moving() -> proto::State {
             says: None,
         }),
     ));
-    done::<proto::Placed>(apply(
+    done::<proto::Placed>(apply_to(
         &mut state,
         change(Change::CreateMachine(proto::CreateMachine {
             id: String::from("m1"),
@@ -91,7 +91,7 @@ fn moving() -> proto::State {
         })),
     ));
     transition(&mut state, "w1", Phase::Running);
-    done::<proto::Placed>(apply(
+    done::<proto::Placed>(apply_to(
         &mut state,
         change(Change::MoveMachine(proto::MoveMachine {
             machine: String::from("m1"),
@@ -102,7 +102,7 @@ fn moving() -> proto::State {
     state
 }
 
-fn moved() -> proto::State {
+fn moved() -> State {
     let mut state = moving();
     done::<proto::Noted>(report(
         &mut state,
@@ -141,7 +141,7 @@ fn a_machine_reported_running_where_it_moved_has_arrived() {
 #[test]
 fn stopping_a_machine_whose_move_did_not_end_leaves_it_moving_nowhere() {
     let mut state = moved();
-    done::<proto::Wanted>(apply(
+    done::<proto::Wanted>(apply_to(
         &mut state,
         change(Change::StopMachine(proto::StopMachine {
             machine: String::from("m1"),
@@ -159,7 +159,7 @@ fn stopping_a_machine_whose_move_did_not_end_leaves_it_moving_nowhere() {
 fn stopping_a_machine_on_its_way_to_another_worker_stops_its_memory_counting_there() {
     let mut state = moving();
     assert_eq!(place::given_to(&state, "w2"), 1 << 30);
-    done::<proto::Wanted>(apply(
+    done::<proto::Wanted>(apply_to(
         &mut state,
         change(Change::StopMachine(proto::StopMachine {
             machine: String::from("m1"),

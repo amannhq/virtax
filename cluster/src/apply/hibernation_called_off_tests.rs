@@ -16,8 +16,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -26,7 +26,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -39,7 +39,7 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
 
 /// The worker lets the machine's disk go after its hibernation, as it does
 /// once it dropped the volume.
-fn lets_go(state: &mut proto::State, disk: &str) {
+fn lets_go(state: &mut State, disk: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Dropped(proto::reported::Dropped {
@@ -49,9 +49,9 @@ fn lets_go(state: &mut proto::State, disk: &str) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -60,7 +60,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -101,8 +101,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
-    done::<model::Disk>(apply(
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -123,7 +123,7 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn grant(state: &mut proto::State, at: u64, name: proto::stored_layer_name::Name) {
+fn grant(state: &mut State, at: u64, name: proto::stored_layer_name::Name) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
@@ -139,7 +139,7 @@ fn grant(state: &mut proto::State, at: u64, name: proto::stored_layer_name::Name
     ));
 }
 
-fn taken(state: &mut proto::State, point: &str, machine: &str, memory: &str) {
+fn taken(state: &mut State, point: &str, machine: &str, memory: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Taken(proto::TakenHere {
@@ -157,8 +157,8 @@ fn taken(state: &mut proto::State, point: &str, machine: &str, memory: &str) {
     ));
 }
 
-fn hibernate(state: &mut proto::State, machine: &str) {
-    done::<proto::Wanted>(apply(
+fn hibernate(state: &mut State, machine: &str) {
+    done::<proto::Wanted>(apply_to(
         state,
         change(Change::HibernateMachine(proto::HibernateMachine {
             machine: String::from(machine),
@@ -166,7 +166,7 @@ fn hibernate(state: &mut proto::State, machine: &str) {
     ));
 }
 
-fn segment_of(state: &proto::State, at: u64) -> Option<&proto::segment::Use> {
+fn segment_of(state: &State, at: u64) -> Option<&proto::segment::Use> {
     state
         .segments
         .iter()
@@ -174,7 +174,7 @@ fn segment_of(state: &proto::State, at: u64) -> Option<&proto::segment::Use> {
         .and_then(|segment| segment.r#use.as_ref())
 }
 
-fn stayed(state: &mut proto::State, machine: &str, point: &str, why: &str) {
+fn stayed(state: &mut State, machine: &str, point: &str, why: &str) {
     done::<proto::Placed>(report(
         state,
         Reported::Stayed(proto::reported::Stayed {
@@ -194,9 +194,9 @@ fn stayed(state: &mut proto::State, machine: &str, point: &str, why: &str) {
 fn a_hibernation_called_off_leaves_no_point_behind_and_the_next_one_goes_through() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
-    done::<proto::Wanted>(apply(
+    done::<proto::Wanted>(apply_to(
         &mut state,
         change(Change::HibernateMachine(proto::HibernateMachine {
             machine: String::from("m1"),
@@ -251,7 +251,7 @@ fn a_hibernation_called_off_after_its_point_was_kept_drops_the_point_and_its_roo
  {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     hibernate(&mut state, "m1");
     taken(&mut state, "m1.hibernate.1", "m1", "m1.a");
@@ -297,9 +297,9 @@ fn a_hibernation_called_off_after_its_point_was_kept_drops_the_point_and_its_roo
 fn a_paused_machine_whose_hibernation_is_called_off_stays_paused_and_is_wanted_paused() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
-    done::<proto::Wanted>(apply(
+    done::<proto::Wanted>(apply_to(
         &mut state,
         change(Change::PauseMachine(proto::PauseMachine {
             machine: String::from("m1"),
@@ -325,7 +325,7 @@ fn a_paused_machine_whose_hibernation_is_called_off_stays_paused_and_is_wanted_p
 fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_each_call_off_is_kept() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     hibernate(&mut state, "m1");
     taken(&mut state, "m1.hibernate.1", "m1", "m1.a");
@@ -390,7 +390,7 @@ fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_each_call_
     );
     assert_eq!(state.machines[0].from.as_deref(), Some("m1.hibernate.3"));
 
-    done::<proto::Removed>(apply(
+    done::<proto::Removed>(apply_to(
         &mut state,
         change(Change::RemoveMachine(proto::RemoveMachine {
             machine: String::from("m1"),
@@ -406,7 +406,7 @@ fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_each_call_
 fn a_machine_shows_its_last_call_off_with_why_and_when_until_it_is_stopped() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     hibernate(&mut state, "m1");
     taken(&mut state, "m1.hibernate.1", "m1", "m1.a");
@@ -442,7 +442,7 @@ fn a_machine_shows_its_last_call_off_with_why_and_when_until_it_is_stopped() {
             .map(|off| off.why.as_str()),
         Some("it ran on")
     );
-    done::<proto::Wanted>(apply(
+    done::<proto::Wanted>(apply_to(
         &mut state,
         change(Change::StopMachine(proto::StopMachine {
             machine: String::from("m1"),
@@ -458,7 +458,7 @@ fn a_machine_shows_its_last_call_off_with_why_and_when_until_it_is_stopped() {
 fn a_late_report_of_a_call_off_never_undoes_the_hibernation_asked_for_after_it() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     hibernate(&mut state, "m1");
     taken(&mut state, "m1.hibernate.1", "m1", "m1.a");
@@ -517,7 +517,7 @@ fn a_late_report_of_a_call_off_never_undoes_the_hibernation_asked_for_after_it()
     assert_eq!(machine.from.as_deref(), Some("m1.hibernate.2"));
 }
 
-fn hibernated(state: &mut proto::State, point: &str, layer: &str, at: u64) {
+fn hibernated(state: &mut State, point: &str, layer: &str, at: u64) {
     hibernate(state, "m1");
     taken(state, point, "m1", layer);
     grant(state, at, Name::State(String::from(point)));
@@ -526,8 +526,8 @@ fn hibernated(state: &mut proto::State, point: &str, layer: &str, at: u64) {
     lets_go(state, "d1");
 }
 
-fn wake(state: &mut proto::State) {
-    done::<proto::Wanted>(apply(
+fn wake(state: &mut State) {
+    done::<proto::Wanted>(apply_to(
         state,
         change(Change::WakeMachine(proto::WakeMachine {
             machine: String::from("m1"),
@@ -541,7 +541,7 @@ fn wake(state: &mut proto::State) {
 fn a_woken_machine_leaves_no_point_of_its_hibernation_behind_and_its_state_room_is_free() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     for (round, at) in [(1, 0), (2, 64 << 20)] {
         let point = format!("m1.hibernate.{round}");
@@ -568,7 +568,7 @@ fn a_woken_machine_leaves_no_point_of_its_hibernation_behind_and_its_state_room_
 fn a_point_captured_while_its_machine_was_hibernated_outlives_the_wake() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     hibernated(&mut state, "m1.hibernate.1", "m1.a", 0);
     let blocks: Vec<proto::CapturedDisk> = state.machines[0]
@@ -584,7 +584,7 @@ fn a_point_captured_while_its_machine_was_hibernated_outlives_the_wake() {
             _ => None,
         })
         .collect();
-    done::<model::Point>(apply(
+    done::<model::Point>(apply_to(
         &mut state,
         change(Change::CaptureMachine(proto::CaptureMachine {
             machine: String::from("m1"),
