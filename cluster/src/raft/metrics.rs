@@ -544,24 +544,15 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                let (mut pending, mut issued, mut failed, mut expired) = (0u64, 0u64, 0u64, 0u64);
-                for kept in state.table::<crate::state::Certificates>().in_order() {
-                    let Some(cert) = &kept.certificate else {
-                        continue;
-                    };
-                    match cert.state() {
-                        certificate::State::Pending => pending += 1,
-                        certificate::State::Issued => issued += 1,
-                        certificate::State::Failed => failed += 1,
-                        certificate::State::Expired => expired += 1,
-                    }
-                }
-                for (label, count) in [
-                    ("pending", pending),
-                    ("issued", issued),
-                    ("failed", failed),
-                    ("expired", expired),
+                let certificates = state.table::<crate::state::Certificates>();
+                for (label, of) in [
+                    ("pending", certificate::State::Pending),
+                    ("issued", certificate::State::Issued),
+                    ("failed", certificate::State::Failed),
+                    ("expired", certificate::State::Expired),
                 ] {
+                    let count =
+                        certificates.count::<crate::state::CertificateByState>(&(of as i32));
                     observer.observe(count, &[KeyValue::new("virtax.certificate.state", label)]);
                 }
             })
@@ -584,12 +575,11 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     .map_or(0.0, |d| d.as_secs_f64());
                 let min_remaining = state
                     .table::<crate::state::Certificates>()
-                    .in_order()
+                    .from::<crate::state::CertificateIssuedByExpiry>((i64::MIN, i32::MIN))
                     .filter_map(|kept| kept.certificate.as_ref())
-                    .filter(|cert| cert.state() == certificate::State::Issued)
                     .filter_map(|cert| cert.expires.as_ref())
                     .map(|ts| ((ts.seconds as f64 + f64::from(ts.nanos) * 1e-9) - now).max(0.0))
-                    .reduce(f64::min);
+                    .next();
                 if let Some(remaining) = min_remaining {
                     observer.observe(remaining, &[]);
                 }

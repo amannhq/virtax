@@ -150,7 +150,26 @@ crate::index!(
         .map(|secret| (secret.store.clone(), secret.name.clone()))
         .collect::<std::collections::BTreeSet<_>>()
 );
-crate::indexes!(pub CertificateIndexes for Certificates { CertificateByAlone, CertificateBySecret });
+crate::index!(
+    /// A certificate by its state, for counting each state's certificates.
+    pub CertificateByState on Certificates: i32 = |kept: &proto::KeptCertificate| kept
+        .certificate
+        .as_ref()
+        .map(|certificate| certificate.state)
+);
+crate::index!(
+    /// An issued certificate by when it expires, as (seconds, nanos): the
+    /// first is the soonest to expire.
+    pub CertificateIssuedByExpiry on Certificates: (i64, i32) = |kept: &proto::KeptCertificate| kept
+        .certificate
+        .as_ref()
+        .filter(|certificate| certificate.state() == proto::certificate::State::Issued)
+        .and_then(|certificate| certificate.expires.as_ref())
+        .map(|expires| (expires.seconds, expires.nanos))
+);
+crate::indexes!(pub CertificateIndexes for Certificates {
+    CertificateByAlone, CertificateBySecret, CertificateByState, CertificateIssuedByExpiry
+});
 
 impl Field for Certificates {
     const FIELD: &'static str = "certificates";

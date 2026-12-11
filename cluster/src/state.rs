@@ -125,10 +125,10 @@ pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef};
 pub use hosts_secrets_regions::{
-    CertificateByAlone, CertificateBySecret, CertificateIndexes, Certificates, CredentialBySecret,
-    CredentialIndexes, Credentials, HostByCertificate, HostByHostname, HostByMachine, HostByZone,
-    HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Stores, ZoneByDomain, ZoneIndexes,
-    Zones,
+    CertificateByAlone, CertificateBySecret, CertificateByState, CertificateIndexes,
+    CertificateIssuedByExpiry, Certificates, CredentialBySecret, CredentialIndexes, Credentials,
+    HostByCertificate, HostByHostname, HostByMachine, HostByZone, HostIndexes, Hosts, KeyByHash,
+    KeyByOf, KeyIndexes, Keys, Stores, ZoneByDomain, ZoneIndexes, Zones,
 };
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
