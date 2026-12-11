@@ -207,7 +207,6 @@ type Views = Mutex<Option<(Arc<Agreed>, Arc<State>)>>;
 struct Free {
     agreed: Arc<Agreed>,
     view: Arc<State>,
-    held: Places,
     taken: Places,
     free: u64,
 }
@@ -293,10 +292,17 @@ fn held_unnamed(
         .collect()
 }
 
-fn held_places(agreed: &Agreed) -> Places {
+/// The places of `pieces` that some listing of `agreed` holds or seals: the
+/// places listed in them read, no other of the pool.
+fn held_places(agreed: &Agreed, pieces: &[Stretch]) -> Places {
     let mut held = Places::default();
-    for (on, at) in agreed.segments().taken() {
-        held.insert(PoolVolumeName::from(on), at);
+    for piece in pieces {
+        for at in agreed
+            .segments()
+            .taken_in(&piece.on.0, piece.from, piece.to)
+        {
+            held.insert(piece.on.clone(), at);
+        }
     }
     held
 }
@@ -576,7 +582,7 @@ impl Real {
             return Arc::clone(made);
         }
         let view = self.view_of(&self.agreed_views, Arc::clone(&agreed));
-        let held = held_places(&agreed);
+        let held = held_places(&agreed, view.pieces_of(&self.node));
         let mut taken = view.places_used();
         for (on, ats) in &held.0 {
             for at in ats {
@@ -587,7 +593,6 @@ impl Real {
         let made = Arc::new(Free {
             agreed,
             view,
-            held,
             taken,
             free: free_count,
         });
@@ -1344,7 +1349,7 @@ fn checked_against(granted: &mut Granted, free: &Free) {
     {
         return;
     }
-    keep_until_agreed(&mut granted.places, &free.held);
+    keep_until_agreed(&mut granted.places, &free.agreed);
     let places = &granted.places;
     granted.to.retain(|_, layer| {
         layer.retain(|(on, at)| places.holds(on, *at));
@@ -1364,8 +1369,9 @@ fn checked_against(granted: &mut Granted, free: &Free) {
 /// Drops from `granted` every place the agreed state holds, and only those:
 /// a place this worker granted is no longer its own to watch once the cluster
 /// has agreed it, and never before.
-fn keep_until_agreed(granted: &mut Places, held: &Places) {
-    granted.retain(|on, at| !held.holds(on, at));
+fn keep_until_agreed(granted: &mut Places, agreed: &Agreed) {
+    let places = agreed.segments();
+    granted.retain(|on, at| !places.is_taken(&on.0, at));
 }
 
 /// A place in the pool this worker granted, and its storage server may have
@@ -3066,6 +3072,10 @@ mod judged_tests;
 mod unnamed_tests;
 
 #[cfg(test)]
+#[path = "real_held_tests.rs"]
+mod held_tests;
+
+#[cfg(test)]
 #[allow(deprecated, reason = "tests build and read agreed states whole")]
 mod tests {
 
@@ -3118,7 +3128,7 @@ mod tests {
         let mut granted = Places::default();
         granted.insert(place.0.clone(), place.1);
         let mut agreed = Agreed::default();
-        keep_until_agreed(&mut granted, &held_places(&agreed));
+        keep_until_agreed(&mut granted, &agreed);
         assert!(
             granted.holds(&place.0, place.1),
             "a report on its way, or one agreed and not yet seen, keeps it"
@@ -3133,14 +3143,14 @@ mod tests {
             })),
         };
         agreed = Agreed::from_ordered(agreed.rest(), [held.clone()]);
-        keep_until_agreed(&mut granted, &held_places(&agreed));
+        keep_until_agreed(&mut granted, &agreed);
         assert!(
             !granted.holds(&place.0, place.1),
             "the agreed state holds it from now on"
         );
         held.r#use = Some(segment::Use::Free(segment::Free {}));
         agreed = Agreed::from_ordered(agreed.rest(), [held]);
-        keep_until_agreed(&mut granted, &held_places(&agreed));
+        keep_until_agreed(&mut granted, &agreed);
         assert!(
             !granted.holds(&place.0, place.1),
             "given back and agreed: it may be granted again"

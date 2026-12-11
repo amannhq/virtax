@@ -229,12 +229,22 @@ impl<'a> Segments<'a> {
         self.counted.pool_taken_on(on)
     }
 
-    /// Every place held or sealed, as (pool volume, at), in position order.
-    pub fn taken(self) -> impl Iterator<Item = (&'a str, u64)> + 'a {
+    /// Every place of pool volume `on` from `from` up to `to` that some
+    /// listing holds or seals, by where it lies, in no set order: the places
+    /// listed there read, no other.
+    pub fn taken_in(self, on: &str, from: u64, to: u64) -> impl Iterator<Item = u64> + 'a {
         self.places
-            .rows()
-            .filter(|segment| matches!(segment.r#use, Some(Use::Held(_) | Use::Sealed(_))))
-            .map(|segment| (segment.on.as_str(), segment.at))
+            .listed_in(on, from, to)
+            .filter(|(_, place)| matches!(place.r#use, Some(Use::Held(_) | Use::Sealed(_))))
+            .map(|(_, place)| place.at)
+    }
+
+    /// Whether some listing of the place at `at` of `on` holds or seals it:
+    /// its listings read, no other.
+    pub fn is_taken(self, on: &str, at: u64) -> bool {
+        self.places
+            .listed_at(on, at)
+            .any(|(_, place)| matches!(place.r#use, Some(Use::Held(_) | Use::Sealed(_))))
     }
 
     /// The pool volumes some place is listed on, by name.

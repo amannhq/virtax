@@ -286,6 +286,19 @@ impl Firsts {
     /// each listing once, in no set order: the slots of the grid in that
     /// range read, so a range within a chunk or two reads at most their
     /// slots.
+    /// The positions of every listing of the place at `at` of `on`: where
+    /// it is first listed, then each later listing.
+    fn listed_at(&self, on: &str, at: u64) -> Vec<u64> {
+        self.first(on, at)
+            .into_iter()
+            .chain(
+                self.again
+                    .range((String::from(on), at, 0)..=(String::from(on), at, u64::MAX))
+                    .map(|(_, _, position)| *position),
+            )
+            .collect()
+    }
+
     fn listed_in(&self, on: &str, from: u64, to: u64) -> Vec<u64> {
         let mut positions = Vec::new();
         if from >= to {
@@ -513,14 +526,27 @@ impl Firsts {
 }
 
 impl Listed<PoolPlaces> {
+    /// Every listing of the place at `at` of `on`, with its position: the
+    /// first, then each later one.
+    pub fn listed_at<'s>(
+        &'s self,
+        on: &str,
+        at: u64,
+    ) -> impl Iterator<Item = (u64, &'s proto::Segment)> + use<'s> {
+        self.beside()
+            .listed_at(on, at)
+            .into_iter()
+            .filter_map(|position| self.get(position).map(|place| (position, place)))
+    }
+
     /// Every place listed on `on` from `from` up to `to`, each listing once,
     /// with its position, in no set order.
-    pub fn listed_in(
-        &self,
+    pub fn listed_in<'s>(
+        &'s self,
         on: &str,
         from: u64,
         to: u64,
-    ) -> impl Iterator<Item = (u64, &proto::Segment)> {
+    ) -> impl Iterator<Item = (u64, &'s proto::Segment)> + use<'s> {
         self.beside()
             .listed_in(on, from, to)
             .into_iter()
