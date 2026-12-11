@@ -41,7 +41,7 @@ function namesWithin(names: readonly string[] | undefined): string[] {
 function ruleBlock(to: string): boolean {
   const at = to.indexOf("/");
   const [address, prefix] = at < 0 ? [to, undefined] : [to.slice(0, at), to.slice(at + 1)];
-  const family = isIP(address);
+  const family = address.includes("%") ? 0 : isIP(address);
   if (family === 0) return false;
   if (prefix === undefined) return true;
   if (!/^\+?[0-9]+$/.test(prefix) || Number(prefix) > 255) return false;
@@ -75,8 +75,17 @@ function rulesWithin(egress: W | null | undefined): void {
   if (rules.reduce((counted, rule) => counted + Math.max(1, (rule["ports"] ?? []).length), 0) > limits.rules) throw overLimit("WHAT_RULES");
 }
 
-/** What control's door refuses of the nets a machine is given, net by net in order, as limits.rs's devices: the net's rules, then its names. */
-function devicesWithin(devices: readonly W[] | undefined): void {
+/** What given.rs refuses of a net's names before the limits are judged: a name left empty, as NotGiven with its place. */
+function namesGiven(names: readonly string[] | undefined, at: string): void {
+  const empty = (names ?? []).findIndex((name) => name === "" || name === undefined || name === null);
+  if (empty >= 0) throw new Failed("invalid", `the request leaves out ${at}[${empty}]`, { field: `${at}[${empty}]` }, "virtax.NotGiven");
+}
+
+/** What control's door refuses of the nets a machine is given: first an empty name anywhere, as given.rs does, then net by net in order, as limits.rs's devices: the net's rules, then its names. */
+function devicesWithin(devices: readonly W[] | undefined, at: (index: number) => string): void {
+  (devices ?? []).forEach((device, index) => {
+    if (device["net"]) namesGiven(device["net"]["names"], `${at(index)}.net.names`);
+  });
   for (const device of devices ?? []) {
     const net = device["net"];
     if (!net) continue;
@@ -516,7 +525,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       for (const other of state.machines.values()) {
         if (other["shape"]["devices"].some((d: W) => d["net"]?.["address"] === address)) throw new Failed("conflict", "another net in the cluster has the address", { address });
       }
-      m["shape"]["devices"].push({ net: { name: net["name"], network: net["network"], address, egress: net["egress"] ?? { everything: true }, names: [...(net["names"] ?? [])] } });
+      m["shape"]["devices"].push({ net: { name: net["name"], network: net["network"], address, egress: net["egress"] ?? { everything: true }, names: (net["names"] ?? []).map((name: string) => internalName(name) ?? name) } });
     }
   };
 
@@ -920,7 +929,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Machine.Create": ({ request }) => {
-      devicesWithin(request["devices"]);
+      devicesWithin(request["devices"], (index) => `devices[${index}]`);
       limited(request["described"]);
       const start: W = request["start"];
       const m: W = {
@@ -1057,7 +1066,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Plug": ({ request }) => {
-      devicesWithin([request["device"]]);
+      devicesWithin([request["device"]], () => "device");
       const m = machine(request["machine"]);
       plugDevice(m, request["device"]);
       return m;
@@ -1079,6 +1088,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Names": ({ request }) => {
+      namesGiven(request["names"], "names");
       const names = namesWithin(request["names"]);
       const m = machine(request["machine"]);
       const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
