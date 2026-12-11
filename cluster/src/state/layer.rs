@@ -149,8 +149,8 @@ impl State {
         prost::Message::encoded_len(&self.agreed) + self.tables.encoded_len()
     }
 
-    /// A kind held in a holding of its own, not a table.
-    pub(crate) fn holding<K: Registered>(&self) -> &K::Holding {
+    /// The holding of a kind of the list, whatever holds it.
+    pub(in crate::state) fn holding<K: Registered>(&self) -> &K::Holding {
         K::holding(&self.tables)
     }
 

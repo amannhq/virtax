@@ -405,3 +405,29 @@ fn one_write_of_a_place_allocates_the_same_however_many_places_are_listed() {
         "a write's allocations do not grow with the places listed (set, push at 1,000 / 20,000 / 400,000): {made:?}"
     );
 }
+
+#[test]
+fn the_places_are_put_in_another_order_only_by_a_permutation_of_them() {
+    let state = State::from_ordered(around(), some_places(5));
+    let mut turned = state.clone();
+    assert_eq!(turned.put_again("segments", &[4, 3, 2, 1, 0]), Some(true));
+    let ats: Vec<u64> = turned.segments().iter().map(|place| place.at).collect();
+    let mut back: Vec<u64> = state.segments().iter().map(|place| place.at).collect();
+    back.reverse();
+    assert_eq!(ats, back);
+    for order in [
+        &[0, 1, 2, 3][..],
+        &[0, 1, 2, 3, 5],
+        &[0, 1, 2, 3, 3],
+        &[0, 1, 2, 3, 4, 4],
+    ] {
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut state = state.clone();
+            state.put_again("segments", order);
+        }));
+        assert!(
+            refused.is_err(),
+            "{order:?} is not a permutation of the five places"
+        );
+    }
+}

@@ -157,7 +157,10 @@ impl<L: Listing> Listed<L> {
     }
 
     /// Writes `row` at `position` and answers the row it replaced; nothing
-    /// changes when no row stands there.
+    /// changes when no row stands there. What is kept beside the rows is
+    /// worked out from each row where it is listed and is not written here,
+    /// so the listing's own write changes only what that ignores (the pool's
+    /// places: a place's use, never its volume or where it lies).
     pub(crate) fn set(&mut self, position: u64, row: L::Row) -> Option<L::Row> {
         tally(0, 1, 0);
         let (chunk, within) = split(position)?;
@@ -238,11 +241,22 @@ impl<L: Listing> Holding for Listed<L> {
         L: Registered<Holding = Self>,
     {
         let rows: Vec<&L::Row> = state.holding::<L>().rows().collect();
-        let anew: Self = order
-            .iter()
-            .filter_map(|at| rows.get(*at))
-            .map(|row| (*row).clone())
-            .collect();
+        let mut seen = vec![false; rows.len()];
+        for at in order {
+            let first = seen.get_mut(*at).map(|seen| !std::mem::replace(seen, true));
+            assert!(
+                first == Some(true),
+                "the order names each of the {} rows once: {at} is past them or named again",
+                rows.len()
+            );
+        }
+        assert!(
+            order.len() == rows.len(),
+            "the order names each of the {} rows once, not {}",
+            rows.len(),
+            order.len()
+        );
+        let anew: Self = order.iter().map(|at| rows[*at].clone()).collect();
         state.hold_anew::<L>(anew);
         true
     }
