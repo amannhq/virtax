@@ -200,6 +200,15 @@ fn the_pool_s_figures_are_what_walking_every_place_finds() {
         );
         let state = State::from_ordered(rest, places);
         let (held_scanned, counts_scanned, pieces_scanned) = by_scan(&state, "w0");
+        assert_eq!(
+            Some(super::super::taken_in(
+                state.segments(),
+                &state.pools["w0"].stretches,
+                None
+            )),
+            held_scanned,
+            "seed {seed}: the places in a worker's stretches"
+        );
         let segment = super::super::segment_of(&state, &state.pools["w0"]);
         let total: u64 = state.pools["w0"]
             .stretches
