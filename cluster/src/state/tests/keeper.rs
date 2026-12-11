@@ -523,12 +523,7 @@ fn each_kinds_rows_are_kept_under_its_own_name() {
     append(&mut state, "x");
     let touched = state.take_touched();
     keeper.keep(&at(1), &touched, &state).expect("kept");
-    assert_eq!(
-        keeper.names(),
-        [
-            META, "accounts", "clashing", "images", "making", "members", "numbered", "reported",
-        ]
-    );
+    assert_eq!(keeper.names(), names_with(META));
     drop(keeper);
     let database = Database::builder(&place).open().expect("opens");
     let held = |name: &str| -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -584,16 +579,102 @@ fn the_stores_names_and_forms_are_the_format() {
     assert_eq!(REST_FORM, 1);
     assert_eq!(
         KEPT,
-        ["members", "accounts", "making", "images", "reported"]
+        [
+            "members",
+            "machines",
+            "networks",
+            "disks",
+            "points",
+            "ranges",
+            "ports",
+            "gateways",
+            "hosts",
+            "zones",
+            "certificates",
+            "own_names",
+            "stores",
+            "keys",
+            "challenges",
+            "accounts",
+            "volumes",
+            "segments",
+            "layers",
+            "taken",
+            "regions",
+            "sessions",
+            "attempts",
+            "pairings",
+            "making",
+            "images",
+            "listeners",
+            "control_builds",
+            "reported",
+            "carried",
+            "point_on",
+            "credentials",
+            "pools",
+            "pool_sizes",
+            "called_off",
+            "asked_on",
+            "control_applies",
+            "members_taken",
+            "counted"
+        ]
     );
     let dir = tempfile::tempdir().expect("a directory");
     let keeper = Keeper::open(&dir.path().join("state")).expect("a store");
-    assert_eq!(
-        keeper.names(),
-        [
-            "#meta", "accounts", "clashing", "images", "making", "members", "numbered", "reported",
-        ]
-    );
+    assert_eq!(keeper.names(), names_with("#meta"));
+}
+
+/// Every keyspace a store of this build has, `meta` first: the name of each
+/// kind kept row by row, test kinds too, in the order of their names.
+fn names_with(meta: &str) -> Vec<&str> {
+    let mut names = vec![
+        "accounts",
+        "asked_on",
+        "attempts",
+        "called_off",
+        "carried",
+        "certificates",
+        "challenges",
+        "clashing",
+        "control_applies",
+        "control_builds",
+        "counted",
+        "credentials",
+        "disks",
+        "gateways",
+        "hosts",
+        "images",
+        "keys",
+        "layers",
+        "listeners",
+        "machines",
+        "making",
+        "members",
+        "members_taken",
+        "networks",
+        "numbered",
+        "own_names",
+        "pairings",
+        "point_on",
+        "points",
+        "pool_sizes",
+        "pools",
+        "ports",
+        "ranges",
+        "regions",
+        "reported",
+        "segments",
+        "sessions",
+        "stores",
+        "taken",
+        "volumes",
+        "zones",
+    ];
+    names.sort_unstable();
+    names.insert(0, meta);
+    names
 }
 
 /// A store with something written in it that no keep writes.
