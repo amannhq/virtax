@@ -525,3 +525,82 @@ fn things_changed_together_are_told_in_the_order_of_their_ids() {
         ]
     );
 }
+
+/// Networks made, changed and removed by one change are told in the order
+/// of their ids, whatever order the state holds them in.
+#[test]
+fn networks_changed_together_are_told_in_the_order_of_their_ids() {
+    let mut before = Whole::default();
+    for id in ["net_d", "net_b", "net_c"] {
+        assert!(
+            before
+                .put::<Networks>(virtax_machine::proto::Network {
+                    id: String::from(id),
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+    }
+    let mut after = before.clone();
+    for id in ["net_d", "net_b"] {
+        edit::<Networks>(&mut after, id, |network| {
+            network.name = String::from("front")
+        });
+    }
+    after.delete::<Networks>(&String::from("net_c"));
+    assert!(
+        after
+            .put::<Networks>(virtax_machine::proto::Network {
+                id: String::from("net_a"),
+                ..Default::default()
+            })
+            .is_ok()
+    );
+    let told: Vec<String> = super::differences(&before, &after)
+        .into_iter()
+        .map(|what| match what {
+            What::NetworkCreated(made) => format!("made {}", made.network),
+            What::NetworkRemoved(gone) => format!("gone {}", gone.network),
+            What::Changed(changed) => format!("changed {}", changed.id),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        told,
+        ["made net_a", "changed net_b", "changed net_d", "gone net_c"]
+    );
+}
+
+/// Gateways changed and gone by one change are told in the order of their
+/// ids, whatever order the state holds them in.
+#[test]
+fn gateways_changed_together_are_told_in_the_order_of_their_ids() {
+    let gateway = |id: &str| KeptGateway {
+        gateway: Some(Gateway {
+            id: String::from(id),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut before = Whole::default();
+    for id in ["gtw_c", "gtw_a", "gtw_b"] {
+        assert!(before.put::<Gateways>(gateway(id)).is_ok());
+    }
+    let mut after = before.clone();
+    for id in ["gtw_c", "gtw_a"] {
+        edit::<Gateways>(&mut after, id, |kept| {
+            if let Some(gateway) = kept.gateway.as_mut() {
+                gateway.port += 1;
+            }
+        });
+    }
+    after.delete::<Gateways>(&String::from("gtw_b"));
+    assert_eq!(
+        changed(&super::differences(&before, &after)),
+        [
+            (Of::Gateway, String::from("gtw_a"), false),
+            (Of::Gateway, String::from("gtw_c"), false),
+            (Of::Gateway, String::from("gtw_b"), true),
+        ]
+    );
+}
