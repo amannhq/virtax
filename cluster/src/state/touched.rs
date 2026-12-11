@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::kinds::{Accounts, Held};
+use super::networks::{Gateways, Listeners, Networks, Ports, Ranges};
 use super::table::Kind;
 
 /// A row with the number of its place in blob order. Rows are written in
@@ -74,6 +75,11 @@ impl<K: Kind> std::fmt::Debug for Rows<K> {
 /// were is dropped.
 #[derive(Default)]
 pub struct Touched {
+    networks: Option<Rows<Networks>>,
+    ranges: Option<Rows<Ranges>>,
+    ports: Option<Rows<Ports>>,
+    gateways: Option<Rows<Gateways>>,
+    listeners: Option<Rows<Listeners>>,
     accounts: Option<Rows<Accounts>>,
 }
 
@@ -85,9 +91,16 @@ impl Touched {
 
     /// The kinds touched, by field, in order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        [self.accounts.is_some().then_some(Accounts::FIELD)]
-            .into_iter()
-            .flatten()
+        [
+            self.networks.is_some().then_some(Networks::FIELD),
+            self.ranges.is_some().then_some(Ranges::FIELD),
+            self.ports.is_some().then_some(Ports::FIELD),
+            self.gateways.is_some().then_some(Gateways::FIELD),
+            self.listeners.is_some().then_some(Listeners::FIELD),
+            self.accounts.is_some().then_some(Accounts::FIELD),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -119,6 +132,46 @@ impl Touched {
         if changed.is_empty() {
             *rows = None;
         }
+    }
+
+    pub(super) fn networks(&self) -> &Option<Rows<Networks>> {
+        &self.networks
+    }
+
+    pub(super) fn networks_mut(&mut self) -> &mut Option<Rows<Networks>> {
+        &mut self.networks
+    }
+
+    pub(super) fn ranges(&self) -> &Option<Rows<Ranges>> {
+        &self.ranges
+    }
+
+    pub(super) fn ranges_mut(&mut self) -> &mut Option<Rows<Ranges>> {
+        &mut self.ranges
+    }
+
+    pub(super) fn ports(&self) -> &Option<Rows<Ports>> {
+        &self.ports
+    }
+
+    pub(super) fn ports_mut(&mut self) -> &mut Option<Rows<Ports>> {
+        &mut self.ports
+    }
+
+    pub(super) fn gateways(&self) -> &Option<Rows<Gateways>> {
+        &self.gateways
+    }
+
+    pub(super) fn gateways_mut(&mut self) -> &mut Option<Rows<Gateways>> {
+        &mut self.gateways
+    }
+
+    pub(super) fn listeners(&self) -> &Option<Rows<Listeners>> {
+        &self.listeners
+    }
+
+    pub(super) fn listeners_mut(&mut self) -> &mut Option<Rows<Listeners>> {
+        &mut self.listeners
     }
 
     pub(super) fn accounts(&self) -> &Option<Rows<Accounts>> {

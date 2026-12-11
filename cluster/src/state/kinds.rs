@@ -5,12 +5,18 @@ use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::table::{Kind, NoIndexes, Table, Untaken};
+use super::networks::{Gateways, Listeners, Networks, Ports, Ranges};
 use super::touched::{Rows, Touched};
 use crate::proto;
 
 /// Every kind held as a table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tables {
+    networks: Table<Networks>,
+    ranges: Table<Ranges>,
+    ports: Table<Ports>,
+    gateways: Table<Gateways>,
+    listeners: Table<Listeners>,
     accounts: Table<Accounts>,
 }
 
@@ -52,6 +58,96 @@ impl Held for Accounts {
 
     fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
         touched.accounts_mut()
+    }
+}
+
+impl Held for Networks {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.networks
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.networks
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.networks()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.networks_mut()
+    }
+}
+
+impl Held for Ranges {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.ranges
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.ranges
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.ranges()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.ranges_mut()
+    }
+}
+
+impl Held for Ports {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.ports
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.ports
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.ports()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.ports_mut()
+    }
+}
+
+impl Held for Gateways {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.gateways
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.gateways
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.gateways()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.gateways_mut()
+    }
+}
+
+impl Held for Listeners {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.listeners
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.listeners
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.listeners()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.listeners_mut()
     }
 }
 
@@ -122,8 +218,18 @@ impl Tables {
     /// Every kind held as a table, read from a whole agreed state written
     /// out, in the order it lists them.
     pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
+        touched.whole::<Networks>();
+        touched.whole::<Ranges>();
+        touched.whole::<Ports>();
+        touched.whole::<Gateways>();
+        touched.whole::<Listeners>();
         touched.whole::<Accounts>();
         Ok(Self {
+            networks: Table::of(read::<Networks>(whole)?)?,
+            ranges: Table::of(read::<Ranges>(whole)?)?,
+            ports: Table::of(read::<Ports>(whole)?)?,
+            gateways: Table::of(read::<Gateways>(whole)?)?,
+            listeners: Table::of(read::<Listeners>(whole)?)?,
             accounts: Table::of(read::<Accounts>(whole)?)?,
         })
     }
@@ -131,6 +237,11 @@ impl Tables {
     /// Every kind taken in whole with none of its rows: the tables of an
     /// agreed state given without them.
     pub(super) fn none(touched: &mut Touched) -> Self {
+        touched.whole::<Networks>();
+        touched.whole::<Ranges>();
+        touched.whole::<Ports>();
+        touched.whole::<Gateways>();
+        touched.whole::<Listeners>();
         touched.whole::<Accounts>();
         Self::default()
     }
@@ -138,9 +249,26 @@ impl Tables {
     /// The fields held as tables, each with its rows as the agreed state
     /// writes them, by field number.
     fn fields(&self) -> Vec<(u32, Vec<u8>)> {
+        let mut networks = Vec::new();
+        written(&self.networks, &mut networks);
+        let mut ranges = Vec::new();
+        written(&self.ranges, &mut ranges);
+        let mut ports = Vec::new();
+        written(&self.ports, &mut ports);
+        let mut gateways = Vec::new();
+        written(&self.gateways, &mut gateways);
+        let mut listeners = Vec::new();
+        written(&self.listeners, &mut listeners);
         let mut accounts = Vec::new();
         written(&self.accounts, &mut accounts);
-        let mut fields = vec![(number(Accounts::FIELD), accounts)];
+        let mut fields = vec![
+            (number(Networks::FIELD), networks),
+            (number(Ranges::FIELD), ranges),
+            (number(Ports::FIELD), ports),
+            (number(Gateways::FIELD), gateways),
+            (number(Listeners::FIELD), listeners),
+            (number(Accounts::FIELD), accounts),
+        ];
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
         fields
@@ -148,7 +276,12 @@ impl Tables {
 
     /// How long the fields held as tables are, written.
     pub(super) fn encoded_len(&self) -> usize {
-        length(&self.accounts)
+        length(&self.networks)
+            + length(&self.ranges)
+            + length(&self.ports)
+            + length(&self.gateways)
+            + length(&self.listeners)
+            + length(&self.accounts)
     }
 
     /// The agreed state written whole: `rest` (the agreed state without the
