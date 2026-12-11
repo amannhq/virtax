@@ -2830,6 +2830,8 @@ fn dropped(state: &mut proto::State, report: &proto::reported::Dropped) -> Appli
 }
 
 #[cfg(test)]
+mod machines_tests;
+#[cfg(test)]
 mod start_tests;
 
 #[cfg(test)]

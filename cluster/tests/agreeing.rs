@@ -345,6 +345,55 @@ fn account(issuer: &str, credential: u8) -> Change {
     }
 }
 
+/// The changes that give the machines a row: a worker to place it on, a
+/// disk, ready, and a machine made from it.
+fn a_machine() -> Vec<Change> {
+    use virtax_cluster::proto as p;
+    use virtax_machine::proto as model;
+    [
+        change::Change::Join(p::JoinNode {
+            name: "worker-made".to_owned(),
+            at: "10.9.9.9".to_owned(),
+            kind: p::NodeKind::Worker as i32,
+            applies: Some(virtax_cluster::APPLIES),
+        }),
+        change::Change::CreateDisk(p::CreateDisk {
+            id: "dsk_1".to_owned(),
+            size: 1 << 30,
+            live: "dsk_1-live".to_owned(),
+            base: "dsk_1-base".to_owned(),
+            ..Default::default()
+        }),
+        change::Change::Reported(p::Reported {
+            reported: Some(p::reported::Reported::Ready(p::ReadyDisk {
+                disk: "dsk_1".to_owned(),
+                size: 0,
+                says: None,
+            })),
+            ..Default::default()
+        }),
+        change::Change::CreateMachine(p::CreateMachine {
+            id: "mch_1".to_owned(),
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    disk: "dsk_1".to_owned(),
+                    size: Some(model::Size {
+                        cpus: 1,
+                        memory: 1 << 28,
+                        most: None,
+                    }),
+                })),
+            }),
+            ..Default::default()
+        }),
+    ]
+    .into_iter()
+    .map(|change| Change {
+        change: Some(change),
+    })
+    .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -356,6 +405,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let worker = learner(&common, at, keep.path()).await;
         propose(&control.cluster, account("le", 1)).await;
         propose(&control.cluster, account("zs", 2)).await;
+        for made in a_machine() {
+            propose(&control.cluster, made).await;
+        }
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
