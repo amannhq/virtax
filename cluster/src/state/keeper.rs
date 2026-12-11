@@ -339,7 +339,6 @@ impl Keeper {
     }
 
     /// The position the store stands for, `None` when it holds nothing yet.
-    #[cfg(test)]
     pub(crate) fn position(&self) -> Result<Option<KeptAt>, StoreUnreadable> {
         let snapshot = self.database.snapshot();
         Self::position_in(&snapshot, &self.meta)

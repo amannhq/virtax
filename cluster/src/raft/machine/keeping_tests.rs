@@ -111,7 +111,7 @@ async fn a_keeper_that_falls_behind_never_holds_applying_up_and_the_log_waits_fo
     );
     let state = machine.kept.state.clone();
     drop(machine);
-    let store = Keeper::open(&rows_beside(&directory.path().join("state.sqlite")))
+    let store = Keeper::open(&store_place(&directory.path().join("state.sqlite")))
         .expect("the store opens");
     let (at, kept) = store.read().expect("read").expect("a position");
     assert_eq!(at.applied.map(|id| id.index), Some(changes.len() as u64));
@@ -137,7 +137,7 @@ async fn a_node_killed_between_applying_and_keeping_starts_from_the_keep_and_app
     drop(machine);
     drop(log);
 
-    let store = Keeper::open(&rows_beside(&directory.path().join("state.sqlite")))
+    let store = Keeper::open(&store_place(&directory.path().join("state.sqlite")))
         .expect("the store opens");
     let (at, _) = store.read().expect("read").expect("a position");
     assert_eq!(
@@ -182,7 +182,7 @@ async fn hands_laid_over_one_another_keep_what_the_last_left() {
     machine.keep().expect("kept");
     let state = machine.kept.state.clone();
     drop(machine);
-    let store = Keeper::open(&rows_beside(&directory.path().join("state.sqlite")))
+    let store = Keeper::open(&store_place(&directory.path().join("state.sqlite")))
         .expect("the store opens");
     let (_, kept) = store.read().expect("read").expect("a position");
     assert!(

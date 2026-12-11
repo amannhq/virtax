@@ -19,8 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::state::keeper::{Keeper, KeptAt};
-use crate::state::{State, Touched};
+use crate::state::{Keeper, KeptAt, State, Touched};
 
 /// How many hands wait for the keeper, at most.
 pub(super) const WAITING: usize = 4;
@@ -276,6 +275,9 @@ fn keep(mut keeper: Keeper, hands: &Receiver<Hand>, shared: &Shared, kept_at: &A
         let_go |= merged(&mut hand, hands);
         match keeper.keep(&hand.at, &hand.touched, &hand.state) {
             Ok(_) => {
+                if let Err(error) = keeper.check(&hand.at, &hand.state) {
+                    tracing::warn!(%error, at = ?hand.at.applied, "a part of the store could not be checked after its keep");
+                }
                 kept_at.store(purge_bound(Some(&hand.at)), Ordering::Release);
                 let mut kept = shared.kept();
                 kept.durable = Some(hand.at);
