@@ -17,22 +17,29 @@
 # stopped. A name the record keeps that the module no longer holds is said, and stays in the record until the
 # worker gives that entry up.
 #
-# The record's place is taken from exactly three sources. (1) The worker's unit while it is loaded: while the
-# worker runs, its own command line, read exactly (/proc/PID/cmdline, NUL by NUL); loaded and not running,
-# systemd's text of it, which does not show a space in a path, so a place followed by a word that is no flag is
-# refused. (2) LEFTOVER_HELD, the operator's word. (3) With the unit not loaded (its units are transient and gone
-# once stopped) and no LEFTOVER_HELD, it never decides alone: it lists each argv rollout kept when it stopped the
-# worker (LEFTOVER_STAGED/virtax-*/before-NODE/argv-worker, of any age a hint, never a certainty; an empty one is
-# no argv kept), with its age, its place and what is there, and the node's own place, then refuses and says the
-# line to run again with (LEFTOVER_HELD=PLACE). No rollout step runs this tool. In (1) and (2) a --held given
-# twice is refused, as the worker refuses to start so; with none, the worker's default
-# /var/lib/virtax/worker/held.json is the place. (4) A place counts only where it shows the worker ran there: its
-# held.json, which the worker writes whenever it holds a machine and never removes, or its record. No file the
-# worker writes at every start exists, so a directory with neither is refused, never read as nothing kept; no
-# record beside a held.json means nothing is kept. Anything at the record's place that is not a file that reads,
-# or a record of any shape other than the one the worker writes, is refused; so is one naming a machine, region
-# or layer outside printable ASCII (machine ids are mch_ and hex, made by control). A refusal offers nothing and
-# exits 1, saying why.
+# The record's place is taken from exactly three sources. (1) The worker's unit while it is loaded: while it
+# runs, its main process's own command line, read exactly (/proc/PID/cmdline, NUL by NUL), and only when that
+# process is shown to be the worker: /proc/PID/exe, links resolved, is the file the unit's ExecStart path names,
+# links resolved; loaded and not running, systemd's text of the command line, which does not show a space in a
+# path, so a place followed by a word that is no flag is refused. (2) LEFTOVER_HELD, the operator's word. (3) With
+# the unit not loaded (its units are transient and gone once stopped) and no LEFTOVER_HELD, it never decides
+# alone: it lists each argv rollout kept when it stopped the worker (LEFTOVER_STAGED/virtax-*/before-NODE/
+# argv-worker, of any age a hint, never a certainty; an empty one is no argv kept), with its age, its place and
+# what is there, and the node's own place, then refuses and says the line to run again with
+# (LEFTOVER_HELD=PLACE). No rollout step runs this tool. A command line (live, systemd's text or kept) counts as
+# the worker's only when it is not empty, its first word's name is virtax-worker and it carries --config, without
+# which the worker does not start; any other is "not a worker's argv" and is never read (a main process that has
+# exited and is not reaped reads empty; a wrapper's first word is its shell). A --held given twice is refused, as
+# the worker refuses to start so; with none, the worker's default /var/lib/virtax/worker/held.json is the place.
+# (4) A place counts only where it shows the worker ran there: its record, or its held.json, which the worker
+# writes whenever it holds a machine and never removes, and which counts only as a file, not a link, that reads,
+# is not empty and parses as what the worker writes there (machines, each with regions and taps, and perhaps
+# volumes and left, as lists). No file the worker writes at every start exists, so a directory with neither is
+# refused, never read as nothing kept. No record beside such a held.json means nothing is kept, and the line says
+# that held.json alone vouches for it and when it was last written. A record that is a link (the worker writes
+# its record as a file it renames into place), that is not a file that reads, of any shape other than the one the
+# worker writes, or naming a machine, region or layer outside printable ASCII (machine ids are mch_ and hex, made
+# by control), is refused. A refusal offers nothing and exits 1, saying why.
 #
 # usage: leftover-layers WORKER [NODE]
 #   WORKER: an ssh destination of a worker host; NODE: its node name in the unit names and run/ (WORKER).
@@ -122,6 +129,12 @@ else:
 def refused(why):
     print(why, file=sys.stderr)
     sys.exit(1)
+if not words:
+    refused("not a worker\x27s argv: it is empty")
+if words[0].rsplit("/", 1)[-1] != "virtax-worker":
+    refused("not a worker\x27s argv: its program is %r, not virtax-worker" % words[0])
+if not any(word == "--config" or word.startswith("--config=") for word in words[1:]):
+    refused("not a worker\x27s argv: it carries no --config, without which the worker does not start")
 places = []
 for at, word in enumerate(words[1:], start=1):
     if word == "--held":
@@ -142,6 +155,45 @@ if not place.startswith("/") or any(c in place for c in "\t\n"):
     refused("its place %r is not a whole path on one line" % place)
 print(place)
 '
+    held_proof='
+import json, os, stat, sys, time
+path = sys.argv[1]
+def refused(why):
+    print(why)
+    sys.exit(1)
+def pairs(items):
+    if len({key for key, _ in items}) != len(items):
+        raise ValueError("a field is named twice")
+    return dict(items)
+try:
+    found = os.lstat(path)
+except OSError:
+    refused("no held.json")
+if stat.S_ISLNK(found.st_mode):
+    refused("held.json is a symlink, which the worker never writes")
+if not stat.S_ISREG(found.st_mode):
+    refused("held.json is not a file")
+try:
+    data = open(path, "rb").read()
+except OSError as error:
+    refused("held.json does not read (%s)" % error.strerror)
+if not data:
+    refused("held.json is empty, which the worker never writes")
+try:
+    held = json.loads(data, object_pairs_hook=pairs)
+    if not isinstance(held, dict):
+        raise ValueError
+    for machine, kept in held.items():
+        if not isinstance(kept, dict) or not {"regions", "taps"} <= set(kept) or not set(kept) <= {"regions", "taps", "volumes", "left"} or not all(isinstance(value, list) for value in kept.values()):
+            raise ValueError
+except ValueError:
+    refused("held.json does not parse as what the worker writes there (machines, each with regions and taps, and perhaps volumes and left, as lists)")
+age = max(0, int(time.time() - found.st_mtime))
+for unit, seconds in (("days", 86400), ("hours", 3600), ("minutes", 60), ("seconds", 1)):
+    if age >= seconds or unit == "seconds":
+        print("held.json there was last written %d %s ago" % (age // seconds, unit))
+        break
+'
     if [ -n "$look" ]; then
         knows "$look" && look_ok=$look
     else
@@ -153,16 +205,22 @@ print(place)
     local held
     held=$("$look_ok" held) || { echo "the host module's held does not read" >&2; return 1; }
     echo "the host module holds: $held"
-    local held_from argv pid
+    local held_from argv pid program exe
     describe() {
         local directory=$1 record=$1/left-over.json said
         if ! [ -d "$directory" ]; then
             echo "no such directory"
             return
         fi
-        printf 'held.json there: %s; ' "$( [ -f "$directory/held.json" ] && echo yes || echo no)"
+        if said=$(python3 -c "$held_proof" "$directory/held.json"); then
+            printf 'held.json there: yes, %s; ' "${said#held.json there }"
+        else
+            printf 'held.json there: no (%s); ' "$said"
+        fi
         if ! [ -e "$record" ] && ! [ -L "$record" ]; then
             echo "no record there"
+        elif [ -L "$record" ]; then
+            echo "a record there that is a symlink"
         elif [ -f "$record" ] && said=$(python3 -c "$shape" <"$record" 2>/dev/null); then
             echo "a record there keeping layers for $(sed -n 's/^machines\t//p' <<<"$said") machines"
         else
@@ -177,10 +235,23 @@ print(place)
         esac
     else
         pid=$(systemctl show -p MainPID --value "virtax-worker-$node" 2>/dev/null) || pid=""
-        argv=$(systemctl show -p ExecStart --value "virtax-worker-$node" 2>/dev/null | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//') || argv=""
-        if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/cmdline" ]; then
+        argv=$(systemctl show -p ExecStart --value "virtax-worker-$node" 2>/dev/null) || argv=""
+        program=$(sed -n 's/^{ *path=\([^;]*[^; ]\) *; argv\[\]=.*/\1/p' <<<"$argv")
+        argv=$(sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//' <<<"$argv")
+        if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -e "/proc/$pid" ]; then
             held_from="the running worker's own command line (virtax-worker-$node, pid $pid)"
-            held_file=$(python3 -c "$held_in" nul <"/proc/$pid/cmdline" 2>&1) || { echo "REFUSED: $held_from: $held_file; nothing is offered" >&2; return 1; }
+            if ! held_file=$(python3 -c "$held_in" nul <"/proc/$pid/cmdline" 2>&1); then
+                case "$held_file" in
+                "not a worker's argv"*) echo "REFUSED: the unit's main process (pid $pid) is not the worker: $held_file; nothing is offered" >&2 ;;
+                *) echo "REFUSED: $held_from: $held_file; nothing is offered" >&2 ;;
+                esac
+                return 1
+            fi
+            exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null) || exe=""
+            if [ -z "$exe" ] || [ -z "$program" ] || [ "$exe" != "$(readlink -f "$program")" ]; then
+                echo "REFUSED: the unit's main process (pid $pid) is not the worker: it runs ${exe:-a program that cannot be told}, and the unit's ExecStart names ${program:-no program}; nothing is offered" >&2
+                return 1
+            fi
         elif [ -n "$argv" ]; then
             held_from="the unit virtax-worker-$node, loaded and not running, as systemd writes its command line"
             held_file=$(python3 -c "$held_in" text <<<"$argv" 2>&1) || { echo "REFUSED: $held_from: $held_file; nothing is offered" >&2; return 1; }
@@ -190,16 +261,21 @@ print(place)
                 echo "the unit virtax-worker-$node is not loaded (the worker is stopped), and LEFTOVER_HELD is not given. What is found here:"
                 for kept in "$staged"/virtax-*/before-"$node"/argv-worker; do
                     [ -e "$kept" ] || [ -L "$kept" ] || continue
+                    place=""
                     age=$(( ($(date +%s) - $(stat -L -c %Y "$kept" 2>/dev/null || date +%s)) / 60 ))
                     if ! argv=$(cat "$kept" 2>/dev/null); then
                         echo "  $kept: does not read"
                     elif [ -z "${argv//[[:space:]]/}" ]; then
                         echo "  $kept, kept $age minutes ago: empty, no argv kept"
                     elif place=$(python3 -c "$held_in" text <<<"$argv" 2>&1); then
-                        echo "  kept $age minutes ago under ${kept%/argv-worker}: --held $place; $(describe "${place%/*}")"
-                        places+=("$place")
+                        :
                     else
                         echo "  kept $age minutes ago under ${kept%/argv-worker}: $place"
+                        continue
+                    fi
+                    if [ -n "$place" ]; then
+                        echo "  kept $age minutes ago under ${kept%/argv-worker}: --held $place; $(describe "${place%/*}")"
+                        places+=("$place")
                     fi
                 done
                 [ ${#places[@]} -gt 0 ] || echo "  no argv kept under $staged/virtax-*/before-$node"
@@ -215,16 +291,20 @@ print(place)
     local directory=${held_file%/*}
     local record=$directory/left-over.json recorded="{}"
     [ -d "$directory" ] || { echo "REFUSED: $directory, the worker's directory from $held_from, is not a directory here: what the worker keeps cannot be told; nothing is offered" >&2; return 1; }
-    if [ -e "$record" ] || [ -L "$record" ]; then
+    local vouched
+    if [ -L "$record" ]; then
+        echo "REFUSED: $record (beside the held.json from $held_from) is a symlink, and the worker writes its record as a file it renames into place, never a link: what the worker keeps cannot be told; nothing is offered" >&2
+        return 1
+    elif [ -e "$record" ]; then
         if ! [ -f "$record" ] || ! recorded=$(cat "$record"); then
             echo "REFUSED: $record (beside the held.json from $held_from) is there but is not a file that reads: what the worker keeps cannot be told; nothing is offered" >&2
             return 1
         fi
         echo "the worker's record $record (beside the held.json from $held_from):"
-    elif [ -f "$directory/held.json" ] && ! [ -L "$directory/held.json" ]; then
-        echo "the worker's record $record (beside the held.json from $held_from): none (it keeps nothing and nothing is left over)"
+    elif vouched=$(python3 -c "$held_proof" "$directory/held.json"); then
+        echo "the worker's record $record (beside the held.json from $held_from): none (it keeps nothing and nothing is left over); only its held.json vouches for this place, and $vouched"
     else
-        echo "REFUSED: $directory (from $held_from) has neither the worker's held.json nor a record: nothing shows the worker ran there, so no record there cannot mean nothing kept; nothing is offered" >&2
+        echo "REFUSED: $directory (from $held_from) has neither the worker's held.json nor a record ($vouched): nothing shows the worker ran there, so no record there cannot mean nothing kept; nothing is offered" >&2
         return 1
     fi
     local parsed

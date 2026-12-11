@@ -105,17 +105,22 @@
 #   stays in the file until the worker gives that entry up, at its next
 #   decision on that machine; nothing is given up twice.
 # - leftover-layers takes the record's place from exactly three sources:
-#   the loaded unit (the running worker's own command line, read exactly;
-#   loaded and not running, systemd's text, refused where a space may cut the
-#   place); LEFTOVER_HELD; and, with the unit not loaded, nothing alone: it
-#   lists the argvs worker_down kept (/var/tmp/virtax-SHA/before-HOST/
-#   argv-worker, of any age only a hint) and what is at each place, refuses,
-#   and says to run again with LEFTOVER_HELD=PLACE. No step of this tool runs
-#   it. A place counts only with the worker's held.json (written whenever it
-#   holds a machine, never removed) or its record there: no file is written
-#   at every start, so a directory with neither is refused, never read as
-#   nothing kept. A --held given twice is refused, as the worker refuses it.
-#   It refuses too, offering nothing, a record it cannot read, of a shape the
+#   the loaded unit (the running main process's own command line, read
+#   exactly, only when its /proc/PID/exe is the program the unit's ExecStart
+#   names; loaded and not running, systemd's text, refused where a space may
+#   cut the place); LEFTOVER_HELD; and, with the unit not loaded, nothing
+#   alone: it lists the argvs worker_down kept (/var/tmp/virtax-SHA/
+#   before-HOST/argv-worker, of any age only a hint) and what is at each
+#   place, refuses, and says to run again with LEFTOVER_HELD=PLACE. No step
+#   of this tool runs it. A command line counts only when it is not empty,
+#   names virtax-worker first and carries --config; anything else is not the
+#   worker and is never read. A --held given twice is refused, as the worker
+#   refuses it. A place counts only with the worker's record or its held.json
+#   there, the latter a file, not a link, that reads, is not empty and parses
+#   as the worker's: no file is written at every start, so a directory with
+#   neither is refused, never read as nothing kept, and nothing kept on the
+#   word of held.json alone is said with its age. It refuses too, offering
+#   nothing, a record that is a link, that it cannot read, of a shape the
 #   worker does not write, or naming anything outside printable ASCII.
 #   drained and verify warn instead. worker_down keeps no empty argv: with a
 #   unit not loaded it says so and leaves before-HOST where it was.
@@ -1050,10 +1055,14 @@ print(numbers[4], numbers[3])' 2>/dev/null) || regions="? ?"
     python3 - "$held" "${argv:+known}" "${argv%% *}" <<'PYTHON'
 import json, os, re, subprocess, sys
 path, known, program = sys.argv[1], sys.argv[2] == "known", sys.argv[3]
-held = json.load(open(path)) if os.path.exists(path) else {}
-names = sorted(held)
-print("held\t%d\t%s" % (len(names), " ".join(names[:5])))
-print("held_taps\t%s" % " ".join(t for m in held.values() for t in m.get("taps", [])))
+try:
+    held = json.load(open(path)) if os.path.exists(path) else {}
+    names = sorted(held)
+    print("held\t%d\t%s" % (len(names), " ".join(names[:5])))
+    print("held_taps\t%s" % " ".join(t for m in held.values() for t in m.get("taps", [])))
+except Exception:
+    print("held\t?\t%s does not read" % path)
+    print("held_taps\t")
 FIELDS = {"region", "own", "under", "attempt", "kept", "refused_at"}
 NAME, TEXT = re.compile(r"[!-~]+\Z"), re.compile(r"[ -~]+\Z")
 def pairs(items):
@@ -1092,11 +1101,21 @@ def entries(record):
                 lines.append("left_over\t%s\t%s\t%d\t%s" % (machine, region, len(set(under + [own])), " ".join(under + [own])))
     return lines
 record = os.path.join(os.path.dirname(path), "left-over.json")
-if not known or not (os.path.lexists(record) or (os.path.isfile(path) and not os.path.islink(path))):
+def proved(path):
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        held = json.loads(open(path, "rb").read() or b"x", object_pairs_hook=pairs)
+        return isinstance(held, dict) and all(isinstance(kept, dict) and {"regions", "taps"} <= set(kept) <= {"regions", "taps", "volumes", "left"} and all(isinstance(value, list) for value in kept.values()) for kept in held.values())
+    except Exception:
+        return False
+if not known or not (os.path.lexists(record) or proved(path)):
     known = False
     print("left_over_unplaced\t%s" % os.path.dirname(record))
 else:
     try:
+        if os.path.islink(record):
+            raise ValueError("a symlink, which the worker never writes")
         lines = entries(json.loads(open(record).read(), object_pairs_hook=pairs)) if os.path.lexists(record) else []
     except Exception:
         lines = None

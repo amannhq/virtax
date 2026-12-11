@@ -159,10 +159,17 @@ mkdir -p "$here/var/virtax-s1/before-worker-9-old"
 echo "/b/virtax-worker --held /kept/before/held.json" > "$here/var/virtax-s1/before-worker-9-old/argv-worker"
 ln -s "$here/var/virtax-s1/before-worker-9-old" "$here/var/virtax-s1/before-worker-9"
 real_systemctl=$(declare -f systemctl)
-systemctl() { case "$1" in show) [ -z "$unit_argv" ] || echo "argv[]=$unit_argv ; ignore_errors=no" ;; esac; return 0; }
+# As the real systemctl: show of a unit not loaded says nothing; its stop fails with 5.
+systemctl() {
+    case "$1" in
+    show) [ -z "$unit_argv" ] || echo "argv[]=$unit_argv ; ignore_errors=no" ;;
+    stop) [ -n "$unit_argv" ] || { echo "Failed to stop $2.service: Unit $2.service not loaded." >&2; return 5; } ;;
+    esac
+    return 0
+}
 unit_argv=""
-(worker_down worker-9 /node s1) > "$here/out" 2>&1
-result "worker_down with the unit not loaded keeps no empty argv and leaves before-HOST as it was" '[ "$(readlink "$here/var/virtax-s1/before-worker-9")" = "$here/var/virtax-s1/before-worker-9-old" ] && ! ls "$here"/var/virtax-s1/before-worker-9-2*/argv-worker > /dev/null 2>&1 && grep -q "virtax-worker-worker-9 shows no command line (it is not loaded): no argv-worker is kept" "$here/out" && grep -q "before-worker-9 is left as it was" "$here/out"'
+(worker_down worker-9 /node s1) > "$here/out" 2>&1; status=$?
+result "worker_down with the unit not loaded keeps no empty argv, leaves before-HOST as it was, and fails at the stop" '[ $status = 5 ] && grep -q "Failed to stop virtax-worker-worker-9.service: Unit virtax-worker-worker-9.service not loaded." "$here/out" && ! grep -q "is down" "$here/out" && [ "$(readlink "$here/var/virtax-s1/before-worker-9")" = "$here/var/virtax-s1/before-worker-9-old" ] && ! ls "$here"/var/virtax-s1/before-worker-9-2*/argv-worker > /dev/null 2>&1 && grep -q "virtax-worker-worker-9 shows no command line (it is not loaded): no argv-worker is kept" "$here/out" && grep -q "before-worker-9 is left as it was" "$here/out"'
 unit_argv="/b/virtax-worker --held /now/held.json"
 sleep 1
 (worker_down worker-9 /node s1) > "$here/out" 2>&1
@@ -172,8 +179,27 @@ eval "$real_systemctl"
 
 rm "$here/worker/left-over.json" "$here/worker/held.json"
 record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
-result "a place with neither held.json nor a record is not read as nothing kept" 'grep -q "^WARN	node: where the worker.s record is cannot be told (its unit is not loaded, or $here/worker has neither" "$here/out" && grep -q "what the worker keeps cannot be told: name them" "$here/out" && ! grep -q "have no keeper" "$here/out"'
+unplaced() { grep -q "^WARN	node: where the worker.s record is cannot be told (its unit is not loaded, or $here/worker has neither" "$here/out" && grep -q "what the worker keeps cannot be told: name them" "$here/out" && ! grep -q "have no keeper" "$here/out"; }
+result "a place with neither held.json nor a record is not read as nothing kept" 'unplaced'
+echo '{}' > "$here/elsewhere.json" && ln -s "$here/elsewhere.json" "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a symlinked held.json is no proof" 'unplaced'
+rm "$here/worker/held.json" && touch "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "an empty held.json is no proof" 'unplaced'
+if [ "$(id -u)" = 0 ]; then
+    echo "SKIP a held.json that does not read is no proof (as root every file reads)"
+else
+    echo '{}' > "$here/worker/held.json" && chmod 000 "$here/worker/held.json"
+    record_lines worker-0 "$(holds_with 0 3 2>/dev/null)" > "$here/out"
+    result "a held.json that does not read is no proof" 'unplaced'
+    chmod 600 "$here/worker/held.json"
+fi
 echo '{}' > "$here/worker/held.json"
+echo '{}' > "$here/other-record.json" && ln -s "$here/other-record.json" "$here/worker/left-over.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a symlinked record is warned of, never read" 'grep -q "^WARN	node: the worker.s $here/worker/left-over.json does not parse: what it keeps cannot be told" "$here/out" && ! grep -q "have no keeper" "$here/out"'
+rm "$here/worker/left-over.json"
 record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
 result "with no record every layer with no region has no keeper" 'grep -q "names 0 distinct layers, 0 of them held, so 3 have no keeper" "$here/out"'
 
