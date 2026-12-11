@@ -206,3 +206,111 @@ fn the_order_kept_beside_is_a_list_in_arrival_order_whatever_the_writes() {
     }
     assert_eq!(wrong, 0);
 }
+
+/// Walks of an ordered kind whose order decides nothing, by file and the
+/// function they are in, each with why: every other walk of an ordered kind
+/// in control's handlers or in the apply goes through `State::taken_order`.
+const ORDER_FREE: &[(&str, &str, &str)] = &[
+    (
+        "control/bin/src/cluster.rs",
+        "totals",
+        "sums the workers' processors and memory",
+    ),
+    (
+        "control/bin/src/issue.rs",
+        "ingress_alive",
+        "a set of the live ingress nodes",
+    ),
+    (
+        "control/bin/src/health.rs",
+        "check",
+        "each member's health on its own",
+    ),
+    (
+        "control/bin/src/drain.rs",
+        "draining",
+        "the moves a drain proposes, each judged at its change",
+    ),
+];
+
+/// The type an ordered kind's field names: `members` is `Members`.
+fn kind_of(field: &str) -> String {
+    field
+        .split('_')
+        .map(|part| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .map(|first| first.to_ascii_uppercase().to_string() + chars.as_str())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// From rules 5 an ordered kind stands by key, so a list of control or a
+/// tie-break of the apply that walks its table in order would answer or
+/// choose by key: each walks `State::taken_order`, which is the order the
+/// cluster took the things in at every rules, but the walks of
+/// [`ORDER_FREE`].
+#[test]
+fn only_taken_order_walks_an_ordered_kind_for_an_answer_or_a_choice() {
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    let kinds: Vec<String> = crate::state::ORDERED
+        .iter()
+        .map(|field| kind_of(field))
+        .collect();
+    let mut walked = Vec::new();
+    let mut allowed = vec![false; ORDER_FREE.len()];
+    for file in super::sources(workspace) {
+        let relative = file.strip_prefix(workspace).expect("under it");
+        let shown = relative.display().to_string();
+        let read = shown.starts_with("control/bin/src/") || shown.starts_with("cluster/src/apply");
+        if !read || shown.ends_with("_tests.rs") || shown.contains("/tests/") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).expect("read");
+        let lines: Vec<&str> = text.lines().collect();
+        let mut function = String::new();
+        for (at, line) in lines.iter().enumerate() {
+            if let Some((_, after)) = line.split_once("fn ") {
+                function = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+            }
+            let names_kind = kinds
+                .iter()
+                .any(|kind| line.contains(&format!("{kind}>()")) && line.contains("table::<"));
+            if !names_kind {
+                continue;
+            }
+            let statement: String = lines[at..lines.len().min(at + 3)].concat();
+            if !(statement.contains(".in_order()") || statement.contains(".by_in_order")) {
+                continue;
+            }
+            match ORDER_FREE
+                .iter()
+                .position(|(free, named, _)| *free == shown && *named == function)
+            {
+                Some(free) => allowed[free] = true,
+                None => walked.push(format!("{shown}:{} in {function}", at + 1)),
+            }
+        }
+    }
+    assert!(
+        walked.is_empty(),
+        "walk these through State::taken_order, or say why their order decides nothing: {walked:#?}"
+    );
+    let gone: Vec<&str> = ORDER_FREE
+        .iter()
+        .zip(&allowed)
+        .filter(|(_, seen)| !**seen)
+        .map(|((_, function, _), _)| *function)
+        .collect();
+    assert!(
+        gone.is_empty(),
+        "these no longer walk an ordered kind: {gone:?}"
+    );
+}

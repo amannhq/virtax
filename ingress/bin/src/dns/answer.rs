@@ -360,6 +360,42 @@ mod tests {
             .collect()
     }
 
+    /// The records of one name, set out of the order of their keys: below
+    /// rules 5 answered in the order they were set, from rules 5 (a keyed
+    /// view) in the order of their keys.
+    #[test]
+    fn from_rules_5_the_records_of_one_name_are_answered_in_the_order_of_their_keys() {
+        let set = |keyed: bool| -> Vec<String> {
+            let view: View = toml::from_str(&format!(
+                r#"
+                keyed = {keyed}
+                [[zones]]
+                id = "z1"
+                domain = "example.test"
+                name-servers = ["ns1.example.test"]
+                records = [
+                    {{ name = "two.example.test", kind = "a", values = ["198.51.100.9"], ttl = 60 }},
+                    {{ name = "two.example.test", kind = "a", values = ["198.51.100.1"], ttl = 60 }},
+                ]
+                "#
+            ))
+            .unwrap();
+            let authority = Authority::new(&view, &"ns.cluster.test".parse::<DnsName>().unwrap());
+            let answered = found(answer(
+                &authority,
+                &LowerName::new(&Name::from_ascii("two.example.test.").unwrap()),
+                RecordType::A,
+            ));
+            answered
+                .answers
+                .iter()
+                .map(|record| record.data.to_string())
+                .collect()
+        };
+        assert_eq!(set(false), ["198.51.100.9", "198.51.100.1"]);
+        assert_eq!(set(true), ["198.51.100.1", "198.51.100.9"]);
+    }
+
     #[test]
     fn a_wildcard_answers_for_names_one_level_under_it_with_none_of_their_own() {
         let covered = found(ask("Any.preview.example.test.", RecordType::A));
