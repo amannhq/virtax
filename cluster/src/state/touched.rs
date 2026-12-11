@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::kinds::{Accounts, Held};
+use super::volumes::{Layers, Volumes};
 use super::table::Kind;
 
 /// A row with the number of its place in blob order. Rows are written in
@@ -74,6 +75,8 @@ impl<K: Kind> std::fmt::Debug for Rows<K> {
 /// were is dropped.
 #[derive(Default)]
 pub struct Touched {
+    volumes: Option<Rows<Volumes>>,
+    layers: Option<Rows<Layers>>,
     accounts: Option<Rows<Accounts>>,
 }
 
@@ -85,7 +88,11 @@ impl Touched {
 
     /// The kinds touched, by field, in order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        [self.accounts.is_some().then_some(Accounts::FIELD)]
+        [
+            self.volumes.is_some().then_some(Volumes::FIELD),
+            self.layers.is_some().then_some(Layers::FIELD),
+            self.accounts.is_some().then_some(Accounts::FIELD),
+        ]
             .into_iter()
             .flatten()
     }
@@ -119,6 +126,22 @@ impl Touched {
         if changed.is_empty() {
             *rows = None;
         }
+    }
+
+    pub(super) fn volumes(&self) -> &Option<Rows<Volumes>> {
+        &self.volumes
+    }
+
+    pub(super) fn volumes_mut(&mut self) -> &mut Option<Rows<Volumes>> {
+        &mut self.volumes
+    }
+
+    pub(super) fn layers(&self) -> &Option<Rows<Layers>> {
+        &self.layers
+    }
+
+    pub(super) fn layers_mut(&mut self) -> &mut Option<Rows<Layers>> {
+        &mut self.layers
     }
 
     pub(super) fn accounts(&self) -> &Option<Rows<Accounts>> {
