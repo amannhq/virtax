@@ -13,7 +13,7 @@ use crate::apply::Outcome;
 use crate::proto;
 use crate::proto::change::Change;
 use crate::state::kinds::Unreadable;
-use crate::state::table::{Index, Kind, Table};
+use crate::state::table::{Field, Index, Kind, Table};
 use crate::state::{MemberByMembership, Members, Rows, Touched, member_name};
 
 pub(super) fn worker(name: &str) -> proto::Member {

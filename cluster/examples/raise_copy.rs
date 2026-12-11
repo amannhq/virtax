@@ -12,7 +12,7 @@
 
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::{Change, RaiseRules, change};
-use virtax_cluster::state::{Members, State};
+use virtax_cluster::state::State;
 
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -91,9 +91,7 @@ fn main() -> std::io::Result<()> {
         called_off,
         asked_on
     );
-    if before.table::<Members>() != after.table::<Members>() {
-        differ.push("members");
-    }
+    differ.extend(before.differing_tables(&after));
     let mut rest = after.clone();
     rest.rules = before.rules;
     let only_rules = rest == before;

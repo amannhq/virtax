@@ -1,7 +1,7 @@
 //! The cluster's members (its workers and ingress nodes) as a table.
 
 use super::kinds::Feeds;
-use super::table::Kind;
+use super::table::{Field, Kind};
 use crate::proto;
 
 /// The cluster's workers and ingress nodes, by the node's name whatever its
@@ -38,10 +38,13 @@ crate::indexes!(pub MemberIndexes for Members { MemberByMembership });
 /// A member names no layer: it feeds nothing derived.
 impl Feeds for Members {}
 
-impl Kind for Members {
+impl Field for Members {
     const FIELD: &'static str = "members";
     type Key = String;
     type Row = proto::Member;
+}
+
+impl Kind for Members {
     type Indexes = MemberIndexes;
 
     fn key(row: &proto::Member) -> String {
