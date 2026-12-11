@@ -1,7 +1,10 @@
 use prost::Message;
 
-use super::{Accounts, State, account, around, issuers, prost_whole, prost_whole_with, written};
+use super::{Accounts, State, account, around, issuers, prost_whole, prost_whole_of, written};
 use crate::proto;
+use crate::state::{
+    AskOn, CallOff, CarriedPoint, ControlApplied, ControlBuild, PointOn, Pool, PoolSize,
+};
 
 fn read(rest: proto::State, accounts: Vec<proto::AcmeAccount>) -> State {
     State::decode(&written(rest, accounts)).expect("read")
@@ -95,7 +98,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     fn one<T: Default>() -> Vec<T> {
         vec![T::default()]
     }
-    let mut rest = proto::State {
+    let rest = proto::State {
         machines: one(),
         networks: one(),
         disks: one(),
@@ -122,28 +125,55 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         listeners: one(),
         credentials: one(),
         rules: 4,
-        ..Default::default()
     };
-    rest.control_builds.insert("c".into(), "b".into());
-    rest.carried.insert("k".into(), "v".into());
-    rest.point_on.insert("p".into(), "w".into());
-    rest.pools.insert(
-        "pool".into(),
-        proto::WorkerPool {
-            segment: 1,
-            ..Default::default()
-        },
-    );
-    rest.pool_sizes.insert("pool".into(), 1 << 30);
-    rest.called_off.insert(
-        "m".into(),
-        proto::CalledOff {
-            times: 1,
-            ..Default::default()
-        },
-    );
-    rest.asked_on.insert("m".into(), "w".into());
-    rest.control_applies.insert("c".into(), crate::APPLIES);
+    let entries = [
+        (
+            "control_builds",
+            ControlBuild::new("c".into(), "b".into()).encode_to_vec(),
+        ),
+        (
+            "carried",
+            CarriedPoint::new("k".into(), "v".into()).encode_to_vec(),
+        ),
+        (
+            "point_on",
+            PointOn::new("p".into(), "w".into()).encode_to_vec(),
+        ),
+        (
+            "pools",
+            Pool::new(
+                "pool".into(),
+                proto::WorkerPool {
+                    segment: 1,
+                    ..Default::default()
+                },
+            )
+            .encode_to_vec(),
+        ),
+        (
+            "pool_sizes",
+            PoolSize::new("pool".into(), 1 << 30).encode_to_vec(),
+        ),
+        (
+            "called_off",
+            CallOff::new(
+                "m".into(),
+                proto::CalledOff {
+                    times: 1,
+                    ..Default::default()
+                },
+            )
+            .encode_to_vec(),
+        ),
+        (
+            "asked_on",
+            AskOn::new("m".into(), "w".into()).encode_to_vec(),
+        ),
+        (
+            "control_applies",
+            ControlApplied::new("c".into(), crate::APPLIES).encode_to_vec(),
+        ),
+    ];
     let accounts = vec![
         account("b", "x", 1),
         account("a", "x", 2),
@@ -161,7 +191,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             vec![proto::ReportsUpTo::default().encode_to_vec()],
         ),
     ];
-    let reference = prost_whole_with(&rest, &accounts, &others);
+    let reference = prost_whole_of(&rest, &accounts, &others, &entries);
     let state = State::decode(&reference).expect("read");
     let bytes = state.encode();
     assert_eq!(bytes, reference, "exactly prost's bytes");
@@ -189,7 +219,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     assert_eq!(
         <proto::State as Message>::decode(bytes.as_slice()).expect("prost reads it"),
         rest,
-        "prost's own type reads the rest and skips the accounts"
+        "prost's own type reads the rest and skips the accounts and the maps"
     );
 }
 

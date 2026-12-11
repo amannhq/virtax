@@ -1,5 +1,6 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+use crate::state::{CarriedPoint, PointOn, PointsOn, State};
 
 /// A state as the oracle holds it: the images and the disks being made in
 /// lists of their own beside the rest.
@@ -28,13 +29,36 @@ impl Old {
 /// functions and the references of 0d586ddf: the oracle every state is
 /// compared against.
 fn before(old: &mut Old) {
+    let carried: Vec<String> = old
+        .rest
+        .table::<Carried>()
+        .in_order()
+        .map(|row| row.hidden.clone())
+        .collect();
+    let unready: HashSet<String> = old
+        .rest
+        .points
+        .iter()
+        .filter(|point| !point.ready)
+        .map(|point| point.id.clone())
+        .collect();
+    let gone: Vec<String> = old
+        .rest
+        .table::<PointsOn>()
+        .in_order()
+        .map(|row| row.point.clone())
+        .filter(|point| !unready.contains(point))
+        .collect();
+    for point in gone {
+        old.rest.delete::<PointsOn>(&point);
+    }
     let members: HashSet<String> = members(&old.rest).into_iter().map(String::from).collect();
-    let state: &mut proto::State = &mut old.rest;
+    let state = old.rest.agreed_mut();
     let points: HashSet<String> = state
         .points
         .iter()
         .map(|point| point.id.clone())
-        .chain(state.carried.values().cloned())
+        .chain(carried.iter().cloned())
         .collect();
     let machines: HashSet<String> = state
         .machines
@@ -54,16 +78,9 @@ fn before(old: &mut Old) {
                 .iter()
                 .any(|machine| machine.from.as_deref() == Some(taken.point.as_str()))
     });
-    let unready: HashSet<String> = state
-        .points
-        .iter()
-        .filter(|point| !point.ready)
-        .map(|point| point.id.clone())
-        .collect();
-    state.point_on.retain(|point, _| unready.contains(point));
     old_images::settle(state, &mut old.images, &old.making);
     old_images::forget_unmade(state, &mut old.images, &old.making);
-    let referenced = OldReferenced::of(state, &old.images);
+    let referenced = OldReferenced::of(state, &old.images, &carried);
     for segment in &mut state.segments {
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed
@@ -279,7 +296,7 @@ struct OldReferenced {
 }
 
 impl OldReferenced {
-    fn of(state: &proto::State, images: &[proto::ImageLayer]) -> Self {
+    fn of(state: &proto::State, images: &[proto::ImageLayer], carried: &[String]) -> Self {
         let disks = state
             .volumes
             .iter()
@@ -304,7 +321,7 @@ impl OldReferenced {
             .iter()
             .map(|point| point.id.clone())
             .chain(state.taken.iter().map(|taken| taken.point.clone()))
-            .chain(state.carried.values().cloned())
+            .chain(carried.iter().cloned())
             .collect();
         Self {
             disks,
@@ -329,18 +346,13 @@ fn settled_before(old: &mut Old) {
     let state = &mut old.rest;
     crate::apply::public::settle_hosts(state);
     old_copies::settle_copies(state, &old.making);
-    on_state(state, crate::apply::settle_unplaced);
-    on_state(state, crate::apply::fail_points);
+    crate::apply::settle_unplaced(state);
+    crate::apply::fail_points(state);
     crate::apply::stop_unstartable(state);
     crate::apply::forget_asked_on(state);
     crate::apply::forget_called_off(state);
     crate::apply::forget_disks_waiting(state);
     before(old);
-}
-
-/// Runs a pass that takes the node's [`State`] on a bare agreed state.
-fn on_state(state: &mut State, pass: impl FnOnce(&mut State)) {
-    pass(state);
 }
 
 struct Dice(u64);
@@ -515,9 +527,16 @@ fn state(dice: &mut Dice) -> Old {
         });
     }
     if dice.chance(30) {
-        state
-            .carried
-            .insert(String::from("x0"), String::from(dice.of(&POINTS)));
+        let _ = state.put::<Carried>(CarriedPoint::new(
+            String::from("x0"),
+            String::from(dice.of(&POINTS)),
+        ));
+    }
+    for _ in 0..dice.roll(3) {
+        let _ = state.put::<PointsOn>(PointOn::new(
+            String::from(dice.of(&POINTS)),
+            String::from("w1"),
+        ));
     }
     if dice.chance(50) {
         state.machines.push(proto::Placed {

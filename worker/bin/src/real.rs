@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use virtax_cluster::proto::{self as cluster, ChainLayer, chain_layer, segment, stored_layer_name};
-use virtax_cluster::state::{Images, Makings, ReportedUpTo};
+use virtax_cluster::state::{ByHidden, Carried, Images, Makings, PoolSizes, Pools, ReportedUpTo};
 use virtax_cluster::{Common, Usage};
 use virtax_machine::proto::{self as model, device};
 
@@ -1957,10 +1957,8 @@ impl Cluster for Real {
 
     fn point_facts(&self, point: &PointId) -> Option<crate::cluster::PointFacts> {
         let light = self.cluster.repository().merged_light();
-        let carrier = light
-            .carried
-            .get(point.0.as_str())
-            .map_or(point.0.as_str(), String::as_str);
+        let carried = light.table::<Carried>().get(&point.0.to_string());
+        let carrier = carried.map_or(point.0.as_str(), |row| row.hidden.as_str());
         let taken = light.taken.iter().find(|taken| taken.point == carrier);
         let known = taken.is_some() || light.points.iter().any(|found| found.id == point.0);
         known.then(|| crate::cluster::PointFacts {
@@ -2688,12 +2686,13 @@ fn started_with(stretches: &[Stretch], state: &State, node: &NodeName) -> Vec<St
 pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
     let mut state = State::new(virtax_storage::engine::SEGMENT, Vec::new());
     state.handed = agreed
-        .pools
-        .iter()
-        .map(|(node, pool)| {
+        .table::<Pools>()
+        .in_order()
+        .map(|row| {
             (
-                NodeName::from(node.as_str()),
-                pool.stretches
+                NodeName::from(row.node.as_str()),
+                row.pool()
+                    .stretches
                     .iter()
                     .map(|stretch| Stretch {
                         on: PoolVolumeName::from(stretch.pool.as_str()),
@@ -2705,9 +2704,9 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         })
         .collect();
     state.sizes = agreed
-        .pool_sizes
-        .iter()
-        .map(|(pool, size)| (PoolVolumeName::from(pool.as_str()), *size))
+        .table::<PoolSizes>()
+        .in_order()
+        .map(|row| (PoolVolumeName::from(row.volume.as_str()), row.size))
         .collect();
     let secrets = Stores {
         kek: fitted.kek.as_ref(),
@@ -2904,10 +2903,9 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
     };
     let carrier = |point: &str| -> String {
         agreed
-            .carried
-            .get(point)
-            .cloned()
-            .unwrap_or_else(|| point.to_owned())
+            .table::<Carried>()
+            .get(&point.to_owned())
+            .map_or_else(|| point.to_owned(), |row| row.hidden.clone())
     };
     for point in &agreed.points {
         let found = taken.get(carrier(&point.id).as_str());
@@ -2979,11 +2977,11 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
     }
     for (point, placed) in states {
         state.stated.insert(point.clone());
+        let hidden = point.to_string();
         let carrying = agreed
-            .carried
-            .iter()
-            .filter(|(_, hidden)| PointId::from(hidden.as_str()) == point)
-            .map(|(carried, _)| PointId::from(carried.as_str()));
+            .table::<Carried>()
+            .on::<ByHidden>(&hidden)
+            .map(|row| PointId::from(row.point.as_str()));
         for each in std::iter::once(point.clone()).chain(carrying) {
             if let Some(found) = state.points.get_mut(&each) {
                 found.segments.push(placed.clone());
@@ -3154,14 +3152,17 @@ mod tests {
             to,
         };
         let mut agreed = Agreed::default();
-        agreed.pools.insert(
+        let _ = agreed.put::<Pools>(virtax_cluster::state::Pool::new(
             "worker-b".into(),
             cluster::WorkerPool {
                 stretches: vec![stretch(0, piece)],
                 segment: virtax_storage::engine::SEGMENT,
             },
-        );
-        agreed.pool_sizes.insert("pool".into(), 4 * piece);
+        ));
+        let _ = agreed.put::<PoolSizes>(virtax_cluster::state::PoolSize::new(
+            "pool".into(),
+            4 * piece,
+        ));
         let state = from_cluster(&agreed, &fitted());
         assert_eq!(state.sizes[&PoolVolumeName::from("pool")], 4 * piece);
         assert_eq!(

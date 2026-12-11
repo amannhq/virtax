@@ -5,8 +5,11 @@ use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::State;
-use super::derived::Derived;
+use super::derived::{Derived, LayerRef};
 use super::images::{Images, Makings, ReportedUpTo};
+use super::maps::{
+    AskedOn, CallsOff, Carried, ControlApplies, ControlBuilds, PointsOn, PoolSizes, Pools,
+};
 use super::members::Members;
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
@@ -191,7 +194,15 @@ held!(
     accounts: Table<Accounts>,
     making: Table<Makings>,
     images: Table<Images>,
-    reported: Table<ReportedUpTo>;
+    control_builds: Table<ControlBuilds>,
+    reported: Table<ReportedUpTo>,
+    carried: Table<Carried>,
+    point_on: Table<PointsOn>,
+    pools: Table<Pools>,
+    pool_sizes: Table<PoolSizes>,
+    called_off: Table<CallsOff>,
+    asked_on: Table<AskedOn>,
+    control_applies: Table<ControlApplies>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,
@@ -358,6 +369,31 @@ impl Kind for Accounts {
         row.issuer.clone()
     }
 }
+
+impl Feeds for ControlBuilds {}
+
+/// What is carried refers to the state layer of the hidden point it carries
+/// (apply::pool's collection keeps a carried point's state).
+impl Feeds for Carried {
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        derived.layers.moved(
+            before.map(|row| LayerRef::State(row.hidden.clone())),
+            after.map(|row| LayerRef::State(row.hidden.clone())),
+        );
+    }
+}
+
+impl Feeds for PointsOn {}
+
+impl Feeds for Pools {}
+
+impl Feeds for PoolSizes {}
+
+impl Feeds for CallsOff {}
+
+impl Feeds for AskedOn {}
+
+impl Feeds for ControlApplies {}
 
 impl Feeds for Accounts {
     #[cfg(test)]

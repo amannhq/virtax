@@ -12,6 +12,7 @@ use virtax_program::telemetry::metrics::{cluster as cluster_names, raft as metri
 use super::{Raft, id};
 use crate::apply::{Block, memory_given, pool_of};
 use crate::proto::{Health, Membership, Placement, RangeUse, certificate, learner};
+use crate::state::{PoolSizes, Pools};
 use crate::{Control, Repository};
 
 static PROPOSALS: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -490,33 +491,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                let segment_size = state
-                    .pools
-                    .values()
-                    .map(|p| p.segment)
-                    .find(|&s| s > 0)
-                    .unwrap_or(0);
-                // Track (total, held, sealed) per volume name.
-                let mut volumes: BTreeMap<&str, (u64, u64, u64)> = state
-                    .pool_sizes
-                    .iter()
-                    .map(|(name, &size)| (name.as_str(), (size, 0, 0)))
-                    .collect();
-                for pool in state.pools.values() {
-                    for stretch in &pool.stretches {
-                        let entry = volumes.entry(stretch.pool.as_str()).or_insert((0, 0, 0));
-                        entry.0 = entry.0.max(stretch.to);
-                    }
-                }
-                for (on, counted) in state.segments().counts() {
-                    let entry = volumes.entry(on).or_insert((0, 0, 0));
-                    entry.1 = entry
-                        .1
-                        .saturating_add(counted.held.saturating_mul(segment_size));
-                    entry.2 = entry
-                        .2
-                        .saturating_add(counted.sealed.saturating_mul(segment_size));
-                }
+                let volumes = pool_volumes(&state);
                 for (name, (total, held, sealed)) in volumes {
                     let free = total.saturating_sub(held.saturating_add(sealed));
                     for (seg_state, bytes) in [("held", held), ("sealed", sealed), ("free", free)] {
@@ -652,3 +627,40 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
         _range_addresses: range_addresses,
     }
 }
+
+/// Each pool volume's total, held and sealed bytes, by name, as the pool
+/// gauge tells them: the total is its size or the furthest stretch handed
+/// out in it, and its places are counted at one segment size, the first
+/// that a worker's pool names, the workers taken by name.
+fn pool_volumes(state: &crate::state::State) -> BTreeMap<&str, (u64, u64, u64)> {
+    let segment_size = state
+        .table::<Pools>()
+        .in_order()
+        .map(|row| row.pool().segment)
+        .find(|&s| s > 0)
+        .unwrap_or(0);
+    let mut volumes: BTreeMap<&str, (u64, u64, u64)> = state
+        .table::<PoolSizes>()
+        .in_order()
+        .map(|row| (row.volume.as_str(), (row.size, 0, 0)))
+        .collect();
+    for row in state.table::<Pools>().in_order() {
+        for stretch in &row.pool().stretches {
+            let entry = volumes.entry(stretch.pool.as_str()).or_insert((0, 0, 0));
+            entry.0 = entry.0.max(stretch.to);
+        }
+    }
+    for (on, counted) in state.segments().counts() {
+        let entry = volumes.entry(on).or_insert((0, 0, 0));
+        entry.1 = entry
+            .1
+            .saturating_add(counted.held.saturating_mul(segment_size));
+        entry.2 = entry
+            .2
+            .saturating_add(counted.sealed.saturating_mul(segment_size));
+    }
+    volumes
+}
+
+#[cfg(test)]
+mod pool_volume_tests;

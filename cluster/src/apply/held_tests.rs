@@ -226,14 +226,20 @@ fn a_start_that_names_another_worker_waits_and_then_goes_to_the_worker_named() {
     join(&mut state, "w3", "10.0.0.3");
     start(&mut state, "m1", "w3");
     assert_eq!(state.machines[0].on, None);
-    assert_eq!(state.asked_on.get("m1").map(String::as_str), Some("w3"));
+    assert_eq!(
+        state
+            .table::<AskedOn>()
+            .get(&String::from("m1"))
+            .map(|row| row.worker.as_str()),
+        Some("w3")
+    );
     dropped(&mut state, "w1", "d1");
     assert_eq!(
         state.machines[0].on.as_deref(),
         Some("w3"),
         "the worker the caller named, not the one placement would pick"
     );
-    assert!(state.asked_on.is_empty());
+    assert!(state.table::<AskedOn>().is_empty());
 }
 
 #[test]

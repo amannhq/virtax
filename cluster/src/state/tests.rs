@@ -48,6 +48,18 @@ fn prost_whole_with(
     accounts: &[proto::AcmeAccount],
     others: &[(&str, Vec<Vec<u8>>)],
 ) -> Vec<u8> {
+    prost_whole_of(rest, accounts, others, &[])
+}
+
+/// [`prost_whole_with`] with map entries too, each a field's name and its
+/// entry as the entry message's own bytes (one entry a map, so that the
+/// order prost writes a map's entries in is not in question).
+fn prost_whole_of(
+    rest: &proto::State,
+    accounts: &[proto::AcmeAccount],
+    others: &[(&str, Vec<Vec<u8>>)],
+    entries: &[(&str, Vec<u8>)],
+) -> Vec<u8> {
     use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value};
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let files = protox::compile(
@@ -62,8 +74,12 @@ fn prost_whole_with(
     let account = pool
         .get_message_by_name("virtax.cluster.AcmeAccount")
         .expect("an account");
-    let mut whole =
-        DynamicMessage::decode(state.clone(), rest.encode_to_vec().as_slice()).expect("read");
+    let mut given = rest.encode_to_vec();
+    for (name, entry) in entries {
+        let number = state.get_field_by_name(name).expect("a map field").number();
+        prost::encoding::bytes::encode(number, entry, &mut given);
+    }
+    let mut whole = DynamicMessage::decode(state.clone(), given.as_slice()).expect("read");
     let field = state
         .get_field_by_name("accounts")
         .expect("the accounts field");
@@ -442,7 +458,6 @@ fn around() -> proto::State {
     rest.volumes.push(proto::Volume::default());
     rest.own_names.push(proto::OwnName::default());
     rest.stores.push(proto::KeptStore::default());
-    rest.control_builds.insert("ctl-0".into(), "b".into());
     rest
 }
 
@@ -1637,6 +1652,7 @@ mod derived;
 pub(in crate::state) mod holdings;
 mod images;
 mod indexes;
+mod maps;
 mod members;
 mod paired;
 mod walk;

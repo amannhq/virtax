@@ -433,16 +433,26 @@ fn every_kind_of_change_the_protocol_has_is_made_over_the_fixtures_seeds() {
     );
 }
 
+/// An entry of a map of strings to strings, as prost writes one.
+#[derive(Clone, PartialEq, prost::Message)]
+struct Entry {
+    #[prost(string, tag = "1")]
+    point: String,
+    #[prost(string, tag = "2")]
+    hidden: String,
+}
+
 #[test]
 fn the_canonical_form_is_the_same_however_the_maps_were_filled() {
-    let shape = canonical::Shape::of(&canonical::descriptors());
+    let descriptors = canonical::descriptors();
+    let shape = canonical::Shape::of(&descriptors);
+    let carried = descriptors
+        .get_message_by_name("virtax.cluster.State")
+        .and_then(|state| state.get_field_by_name("carried"))
+        .expect("the carried field")
+        .number();
     let mut one = proto::State::default();
     let mut two = proto::State::default();
-    for at in 0..50 {
-        one.carried.insert(format!("m{at}"), format!("p{at}"));
-        two.carried
-            .insert(format!("m{}", 49 - at), format!("p{}", 49 - at));
-    }
     one.machines.push(proto::Placed {
         labels: (0..20)
             .map(|at| (format!("k{at}"), format!("v{at}")))
@@ -456,15 +466,22 @@ fn the_canonical_form_is_the_same_however_the_maps_were_filled() {
             .collect(),
         ..Default::default()
     });
-    assert_eq!(
-        canonical::canonical(&shape, &one),
-        canonical::canonical(&shape, &two)
-    );
-    two.carried
-        .insert(String::from("m0"), String::from("other"));
+    let whole = |rest: &proto::State, entries: &mut dyn Iterator<Item = (String, String)>| {
+        let mut bytes = prost::Message::encode_to_vec(rest);
+        for (point, hidden) in entries {
+            prost::encoding::message::encode(carried, &Entry { point, hidden }, &mut bytes);
+        }
+        canonical::canonical_message(&shape, "virtax.cluster.State", &bytes)
+    };
+    let forwards = || (0..50).map(|at| (format!("m{at}"), format!("p{at}")));
+    let backwards = || forwards().collect::<Vec<_>>().into_iter().rev();
+    assert_eq!(whole(&one, &mut forwards()), whole(&two, &mut backwards()));
     assert_ne!(
-        canonical::canonical(&shape, &one),
-        canonical::canonical(&shape, &two)
+        whole(&one, &mut forwards()),
+        whole(
+            &two,
+            &mut backwards().chain([(String::from("m0"), String::from("other"))])
+        )
     );
 }
 

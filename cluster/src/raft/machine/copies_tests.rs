@@ -7,6 +7,7 @@ use openraft::vote::RaftLeaderId;
 use super::*;
 use crate::proto::{self, change::Change as Kind};
 use crate::raft::Proposal;
+use crate::state::Carried;
 
 fn id(index: u64) -> LogIdOf<Types> {
     LogIdOf::<Types>::new(CommittedLeaderIdOf::<Types>::new(1, 7), index)
@@ -422,7 +423,7 @@ async fn what_readers_have_is_the_state_as_applied_after_every_batch_of_a_long_r
             let state = &reference.0.state;
             for (seen, there) in reached.iter_mut().zip([
                 !state.points.is_empty(),
-                !state.carried.is_empty(),
+                !state.table::<Carried>().is_empty(),
                 !state.segments.is_empty(),
                 !state.volumes.is_empty(),
             ]) {

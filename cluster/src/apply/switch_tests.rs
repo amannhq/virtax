@@ -359,7 +359,7 @@ fn a_call_off_that_reaches_the_cluster_after_the_switch_was_agreed_is_refused_an
         "the machine that moved keeps its record: no call-off is written on it"
     );
     assert_eq!(state.machines[0].called_off, None);
-    assert!(!state.called_off.contains_key("m1"));
+    assert!(!state.table::<CallsOff>().get(&String::from("m1")).is_some());
 }
 
 #[test]
