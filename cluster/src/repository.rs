@@ -523,7 +523,7 @@ mod merged_tests {
                 is: proto::chain_layer::Is::Live.into(),
             }],
             ..Default::default()
-        }).is_ok());
+        }).is_ok_and(|before| before.is_none()));
         let mut after = before.clone();
         let before = Arc::new(before);
         let applied = apply::apply(&mut after, granted(7));

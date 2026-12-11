@@ -170,9 +170,10 @@ fn a_transition_is_skipped_only_when_applying_it_changes_nothing() {
                     placed.arriving = arriving.map(|from| proto::Arriving {
                         from: String::from(from),
                     });
-                    let at = volume_at(&state, "d1").unwrap();
-                    state.volumes[at].open = named(open);
-                    state.volumes[at].held = named(held);
+                    crate::apply::edit_volume(&mut state, "d1", |volume| {
+                        volume.open = named(open);
+                        volume.held = named(held);
+                    });
                     if draining {
                         let at = worker_at(&state, "w2").unwrap();
                         state.members[at].set_membership(proto::Membership::Draining);
@@ -323,7 +324,7 @@ fn a_memory_layer_here_or_gone_is_skipped_only_when_the_record_says_so_already()
                 layer: Some(memory_layer("m1.mem")),
                 whole: false,
                 here: here.into_iter().map(String::from).collect(),
-            }).is_ok());
+            }).is_ok_and(|before| before.is_none()));
         }
         let state = settled(state);
         for name in ["m1.mem", "other"] {

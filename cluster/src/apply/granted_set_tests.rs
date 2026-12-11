@@ -56,7 +56,7 @@ fn state(taken: &[u64]) -> State {
             })
             .collect(),
         ..Default::default()
-    }).is_ok());
+    }).is_ok_and(|before| before.is_none()));
     if !taken.is_empty() {
         let held = apply_to(&mut state, granted("other", taken));
         assert!(matches!(held, Outcome::Done(_)), "{held:?}");

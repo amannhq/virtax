@@ -35,9 +35,8 @@ fn a_layer_of_a_volume_a_worker_still_holds_is_recorded_empty_under_the_first_ru
     let mut first = held_volume(1);
     assert!(matches!(apply_to(&mut first, empty()), Outcome::Done(_)));
     assert!(
-        first
-            .layers
-            .iter()
+        crate::apply::listed_layers(&first)
+            .into_iter()
             .any(|known| known.whole && known.layer == Some(disk_layer("never-written")))
     );
     let mut second = held_volume(2);
@@ -51,7 +50,7 @@ fn a_layer_of_a_volume_a_worker_still_holds_is_recorded_empty_under_the_first_ru
 }
 
 fn host_pointing(rules: u32) -> State {
-    proto::State {
+    State::from(proto::State {
         rules,
         hosts: vec![proto::Host {
             id: String::from("hst_1"),
@@ -63,7 +62,7 @@ fn host_pointing(rules: u32) -> State {
             ..Default::default()
         }],
         ..Default::default()
-    }
+    })
 }
 
 #[test]
@@ -101,10 +100,10 @@ fn a_node_whose_build_cannot_apply_the_agreed_rules_is_let_in_under_the_first_ru
         apply_to(&mut first, join("w1", None)),
         Outcome::Done(_)
     ));
-    let mut second = proto::State {
+    let mut second = State::from(proto::State {
         rules: 2,
         ..Default::default()
-    };
+    });
     let before = second.clone();
     let outcome = apply_to(&mut second, join("w1", None));
     assert!(
@@ -121,10 +120,10 @@ fn a_node_whose_build_cannot_apply_the_agreed_rules_is_let_in_under_the_first_ru
 #[test]
 fn a_member_held_up_is_recorded_and_takes_no_machines_under_the_second_rules_only() {
     let joined = |rules: u32| {
-        let mut state = proto::State {
+        let mut state = State::from(proto::State {
             rules,
             ..Default::default()
-        };
+        });
         assert!(matches!(
             apply(
                 &mut state,

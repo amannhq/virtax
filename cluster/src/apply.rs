@@ -1232,6 +1232,15 @@ pub(crate) fn state_of(
     state
 }
 
+/// Changes the volume of disk `name` with `change` at its place, for the
+/// tests: the volume is there.
+#[cfg(test)]
+pub(crate) fn edit_volume(state: &mut State, name: &str, change: impl FnOnce(&mut proto::Volume)) {
+    let mut known = volume(state, name).expect("the volume").clone();
+    change(&mut known);
+    let Ok(_) = state.put::<Volumes>(known);
+}
+
 /// Every volume, in the order the state lists them, for the tests.
 #[cfg(test)]
 pub(crate) fn listed_volumes(state: &State) -> Vec<&proto::Volume> {

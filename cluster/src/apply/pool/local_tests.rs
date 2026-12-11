@@ -1,5 +1,5 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
-use super::super::{Outcome, apply};
+use super::super::{Outcome, apply_to};
 use super::*;
 use proto::change::Change;
 use proto::reported::Reported;
@@ -56,7 +56,7 @@ fn held(at: u64, by: &str, layer: proto::StoredLayerName) -> proto::Segment {
 fn state() -> State {
     let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
-        let joined = apply(
+        let joined = apply_to(
             &mut state,
             change(Change::Join(proto::JoinNode {
                 name: String::from(name),
@@ -74,7 +74,7 @@ fn state() -> State {
             ..Default::default()
         }],
         ..Default::default()
-    }).is_ok());
+    }).is_ok_and(|before| before.is_none()));
     state.segments = vec![
         held(1, "w1", memory("m-half")),
         held(2, "w1", memory("m-half")),
@@ -95,7 +95,7 @@ fn holders(state: &State) -> Vec<u64> {
 }
 
 fn local(state: &mut State, kept: &[proto::StoredLayerName]) -> Outcome {
-    apply(
+    apply_to(
         state,
         report(
             "w1",
@@ -202,7 +202,7 @@ fn a_layer_a_taken_entry_a_region_or_a_point_names_is_never_let_go() {
 #[test]
 fn a_local_report_names_its_worker() {
     let mut state = state();
-    let outcome = apply(
+    let outcome = apply_to(
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Local(proto::reported::Local {

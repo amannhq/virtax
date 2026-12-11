@@ -1,6 +1,6 @@
 use prost::Message;
 
-use super::{Accounts, State, account, around, issuers, prost_whole, written};
+use super::{Accounts, State, account, around, issuers, prost_whole, prost_whole_with, written};
 use crate::proto;
 
 fn read(rest: proto::State, accounts: Vec<proto::AcmeAccount>) -> State {
@@ -95,7 +95,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     fn one<T: Default>() -> Vec<T> {
         vec![T::default()]
     }
-    let mut rest = crate::apply::state_of(proto::State {
+    let mut rest = proto::State {
         members: one(),
         machines: one(),
         networks: one(),
@@ -125,7 +125,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         credentials: one(),
         rules: 4,
         ..Default::default()
-    }, one(), one());
+    };
     rest.control_builds.insert("c".into(), "b".into());
     rest.carried.insert("k".into(), "v".into());
     rest.point_on.insert("p".into(), "w".into());
@@ -151,7 +151,11 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         account("a", "x", 2),
         account("c", "x", 3),
     ];
-    let reference = prost_whole(&rest, &accounts);
+    let others = [
+        ("volumes", vec![proto::Volume::default().encode_to_vec()]),
+        ("layers", vec![proto::StoredLayer::default().encode_to_vec()]),
+    ];
+    let reference = prost_whole_with(&rest, &accounts, &others);
     let state = State::decode(&reference).expect("read");
     let bytes = state.encode();
     assert_eq!(bytes, reference, "exactly prost's bytes");

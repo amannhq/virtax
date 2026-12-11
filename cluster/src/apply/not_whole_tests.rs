@@ -215,7 +215,7 @@ fn a_frozen_layer_being_sealed_by_the_writer_of_a_volume_sharing_it_is_not_refus
         open: Some(String::from("w1")),
         held: Some(String::from("w1")),
         left: None,
-    }).is_ok());
+    }).is_ok_and(|before| before.is_none()));
     assert_eq!(
         not_whole(&crate::state::State::from(state.clone()), "d"),
         None,
