@@ -6,7 +6,7 @@ use crate::answer::{self, NotSent};
 use crate::decision::{Decision, Reason};
 use crate::egress::{self, Leaving};
 use crate::packet::{self, ARP, End, Frame, IPV4, Packet, same};
-use crate::{arp, deliver, dhcp, maps};
+use crate::{arp, deliver, dhcp, maps, nodes};
 
 const DHCP_CLIENT: [u8; 2] = 68u16.to_be_bytes();
 const DHCP_SERVER: [u8; 2] = 67u16.to_be_bytes();
@@ -96,6 +96,21 @@ fn route(
             return Decision::Drop(Reason::OtherNetwork);
         }
         return deliver::to_net(frame, config, &net, destination, wrapped::NORMAL);
+    }
+    if same(&destination, &config.gateway) {
+        return if nodes::asks_names(packet) {
+            deliver::to_the_host(frame, config)
+        } else {
+            Decision::Drop(Reason::Node)
+        };
+    }
+    if maps::is_service(destination) {
+        return deliver::to_the_host(frame, config);
+    }
+    if nodes::opens(packet)
+        && (maps::is_node(destination) || nodes::of_this_host(ctx, config, packet))
+    {
+        return Decision::Drop(Reason::Node);
     }
     if maps::is_this_host(destination) {
         return deliver::to_the_host(frame, config);

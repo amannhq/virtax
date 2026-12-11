@@ -2348,13 +2348,18 @@ impl Cluster for Real {
         let _ = agreed;
         let state = self.cluster.repository().state();
         let mut routes = crate::net::routes(&state, at.0, &self.node, tap);
-        routes.services = self
-            .cluster
-            .common()
+        let common = self.cluster.common();
+        routes.services = common
             .host_services
             .iter()
             .filter_map(|service| service.at.as_str().parse().ok())
             .collect();
+        routes.nodes.extend(
+            common
+                .controls
+                .iter()
+                .filter_map(|control| control.at.as_str().parse::<std::net::Ipv4Addr>().ok()),
+        );
         Some(routes)
     }
 

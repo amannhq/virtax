@@ -249,6 +249,7 @@ fn routes(host: &Host) -> anyhow::Result<Routes> {
             })
             .collect(),
         services: host.services.clone(),
+        nodes: Vec::new(),
         replies: host
             .replies
             .iter()

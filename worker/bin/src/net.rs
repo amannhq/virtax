@@ -151,6 +151,7 @@ pub fn routes(
             })
             .collect(),
         services: Vec::new(),
+        nodes: workers.iter().map(|(_, at, _)| *at).collect(),
         replies: replies(state, &workers),
         public: Vec::new(),
     }

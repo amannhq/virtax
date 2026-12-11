@@ -25,6 +25,7 @@ const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const THIS: Ipv4Addr = Ipv4Addr::new(10, 50, 0, 1);
 const OTHER: Ipv4Addr = Ipv4Addr::new(10, 50, 0, 2);
 const INGRESS: Ipv4Addr = Ipv4Addr::new(10, 50, 0, 9);
+const CONTROL: Ipv4Addr = Ipv4Addr::new(10, 50, 0, 20);
 
 struct Pins(PathBuf);
 
@@ -492,6 +493,7 @@ fn routes(first: &TapName) -> Routes {
             },
         ],
         services: vec![Ipv4Addr::new(10, 0, 0, 53)],
+        nodes: vec![CONTROL],
         replies: vec![ReplyRoute {
             address: Ipv4Addr::new(10, 1, 2, 3),
             protocol: Transport::Tcp,
@@ -567,6 +569,12 @@ fn apply_brings_every_map_the_routes_and_the_addresses_to_the_routes_given() {
         );
         let services: Vec<(Address, u8)> = ordered(&mut network, names::SERVICES);
         assert_eq!(services, [([10, 0, 0, 1], 1), ([10, 0, 0, 53], 1)]);
+        let nodes: Vec<(Address, u8)> = ordered(&mut network, names::NODES);
+        assert_eq!(
+            nodes,
+            [THIS, OTHER, INGRESS, CONTROL].map(|address| (address.octets(), 1)),
+            "every host's address and every other node's are the nodes'"
+        );
         let egress: Vec<(Address, maps::Egress)> = ordered(&mut network, names::EGRESS);
         let verdicts: Vec<_> = egress
             .iter()
@@ -1157,16 +1165,27 @@ fn the_host_and_a_machine_reach_each_other_through_its_tap() {
         assert_eq!(seen.from, THIS);
         assert_eq!(seen.payload, b"to the machine");
 
-        let service = std::net::UdpSocket::bind((GATEWAY, 9998)).expect("a service on the gateway");
-        service
-            .set_read_timeout(Some(Duration::from_secs(3)))
+        let elsewhere = std::net::UdpSocket::bind((GATEWAY, 9998)).expect("a port on the gateway");
+        elsewhere
+            .set_read_timeout(Some(Duration::from_millis(500)))
             .expect("a timeout");
-        let frame = udp_frame((address, 4444), (GATEWAY, 9998), b"from the machine");
+        let frame = udp_frame((address, 4444), (GATEWAY, 9998), b"not names");
         std::io::Write::write_all(&mut &machine, &frame).expect("the machine sends");
         let mut buffer = [0; 64];
-        let (read, from) = service
+        assert!(
+            elsewhere.recv_from(&mut buffer).is_err(),
+            "the gateway takes nothing from the machine but names"
+        );
+
+        let names = std::net::UdpSocket::bind((GATEWAY, 53)).expect("names on the gateway");
+        names
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("a timeout");
+        let frame = udp_frame((address, 4444), (GATEWAY, 53), b"from the machine");
+        std::io::Write::write_all(&mut &machine, &frame).expect("the machine sends");
+        let (read, from) = names
             .recv_from(&mut buffer)
-            .expect("the service hears the machine");
+            .expect("the names on the gateway hear the machine");
         assert_eq!(&buffer[..read], b"from the machine");
         assert_eq!(from, (address, 4444).into());
 
@@ -1176,9 +1195,65 @@ fn the_host_and_a_machine_reach_each_other_through_its_tap() {
     });
 }
 
+/// A raw socket that sees every TCP segment the host takes for itself.
+fn tcp_taken() -> std::os::fd::OwnedFd {
+    // SAFETY: socket has no memory preconditions; a descriptor it returns is owned by no one else.
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_TCP) };
+    assert!(
+        raw >= 0,
+        "a raw socket: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: raw is a descriptor just opened here and owned by nothing else.
+    let raw = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+    let wait = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 300_000,
+    };
+    // SAFETY: wait is a timeval that lives across the call, its size given.
+    let set = unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&raw),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const wait).cast(),
+            u32::try_from(size_of::<libc::timeval>()).expect("small"),
+        )
+    };
+    assert_eq!(set, 0, "a timeout: {}", std::io::Error::last_os_error());
+    raw
+}
+
+/// Whether the host took a TCP segment from `from` to its port `port` before
+/// the raw socket's timeout.
+fn took(raw: &std::os::fd::OwnedFd, from: Ipv4Addr, port: u16) -> bool {
+    let mut buffer = [0u8; 128];
+    loop {
+        // SAFETY: buffer lives across the call and its length is given.
+        let read = unsafe {
+            libc::recv(
+                std::os::fd::AsRawFd::as_raw_fd(raw),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                0,
+            )
+        };
+        let Ok(read) = usize::try_from(read) else {
+            return false;
+        };
+        let header = usize::from(buffer[0] & 0x0f) * 4;
+        if read >= header + 4
+            && buffer[12..16] == from.octets()
+            && buffer[header + 2..header + 4] == port.to_be_bytes()
+        {
+            return true;
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
-fn the_host_hears_a_machine_on_another_worker_through_the_tunnel_under_a_strict_check() {
+fn the_host_hears_a_machine_on_another_worker_answer_through_the_tunnel_under_a_strict_check() {
     isolated("tunnel-host", |settings| {
         let mut network = Network::open(settings).expect("the network opens");
         let name = tap("vx-tunhost");
@@ -1191,30 +1266,50 @@ fn the_host_hears_a_machine_on_another_worker_through_the_tunnel_under_a_strict_
             .netlink
             .add_address(lo, OTHER)
             .expect("the other worker's address, to wrap from");
+        let wrapped = |frame: Vec<u8>| {
+            let mut inner = frame[VIRTIO_NET_HEADER..].to_vec();
+            inner[..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x99]);
+            let vni = maps::wrapped::NORMAL.to_be_bytes();
+            let mut wrapped = vec![0, 0, 0x65, 0x58, vni[1], vni[2], vni[3], 0];
+            wrapped.extend(inner);
+            wrapped
+        };
+        let other = std::net::UdpSocket::bind((OTHER, 0)).expect("a socket on the other worker");
+        let remote = Ipv4Addr::new(10, 1, 2, 4);
 
-        let service = std::net::UdpSocket::bind((THIS, 9997)).expect("a service on the host");
+        let taken = tcp_taken();
+        let answer = wrapped(tcp_frame((remote, 4444), (THIS, 9997), 0x12));
+        let heard = (0..10).any(|_| {
+            other
+                .send_to(&answer, (THIS, maps::GENEVE_PORT))
+                .expect("sent wrapped");
+            took(&taken, remote, 9997)
+        });
+        assert!(
+            heard,
+            "the host hears the machine's answer on the other worker"
+        );
+
+        let service = std::net::UdpSocket::bind((THIS, 9996)).expect("a service on the host");
         service
             .set_read_timeout(Some(Duration::from_millis(300)))
             .expect("a timeout");
-        let remote = Ipv4Addr::new(10, 1, 2, 4);
-        let mut inner = udp_frame((remote, 4444), (THIS, 9997), b"through the tunnel")
-            [VIRTIO_NET_HEADER..]
-            .to_vec();
-        inner[..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x99]);
-        let vni = maps::wrapped::NORMAL.to_be_bytes();
-        let mut wrapped = vec![0, 0, 0x65, 0x58, vni[1], vni[2], vni[3], 0];
-        wrapped.extend(inner);
-        let other = std::net::UdpSocket::bind((OTHER, 0)).expect("a socket on the other worker");
+        let opening = wrapped(udp_frame(
+            (remote, 4444),
+            (THIS, 9996),
+            b"through the tunnel",
+        ));
         let mut buffer = [0; 64];
-        let heard = (0..10).find_map(|_| {
+        let heard = (0..5).any(|_| {
             other
-                .send_to(&wrapped, (THIS, maps::GENEVE_PORT))
+                .send_to(&opening, (THIS, maps::GENEVE_PORT))
                 .expect("sent wrapped");
-            service.recv_from(&mut buffer).ok()
+            service.recv_from(&mut buffer).is_ok()
         });
-        let (read, from) = heard.expect("the host hears the machine on the other worker");
-        assert_eq!(&buffer[..read], b"through the tunnel");
-        assert_eq!(from, (remote, 4444).into());
+        assert!(
+            !heard,
+            "a machine on another worker opens nothing to this host"
+        );
     });
 }
 
