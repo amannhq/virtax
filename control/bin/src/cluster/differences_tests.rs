@@ -469,3 +469,60 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
         )]
     );
 }
+
+fn worker_member(
+    name: &str,
+    membership: virtax_cluster::proto::Membership,
+) -> virtax_cluster::proto::Member {
+    let mut member = virtax_cluster::proto::Member {
+        node: Some(virtax_cluster::proto::Learner {
+            kind: Some(virtax_cluster::proto::learner::Kind::Worker(
+                virtax_cluster::proto::Worker {
+                    name: String::from(name),
+                    ..Default::default()
+                },
+            )),
+        }),
+        ..Default::default()
+    };
+    member.set_membership(membership);
+    member
+}
+
+fn joined(members: &[(&str, virtax_cluster::proto::Membership)]) -> State {
+    let mut state = State::default();
+    for (name, membership) in members {
+        let Ok(_) = state.put::<Members>(worker_member(name, *membership));
+    }
+    state
+}
+
+#[test]
+fn the_nodes_answer_lists_members_in_the_order_they_joined() {
+    use virtax_cluster::proto::Membership::Serving;
+    let state = joined(&[("wb", Serving), ("wa", Serving)]);
+    let names: Vec<String> = given(&state)
+        .iter()
+        .map(|member| member_name(member).to_owned())
+        .collect();
+    assert_eq!(names, ["wb", "wa"], "wb joined before wa");
+}
+
+#[test]
+fn members_drained_by_one_change_are_told_in_the_order_of_their_names() {
+    use virtax_cluster::proto::Membership::{Drained, Draining};
+    let before = joined(&[("wb", Draining), ("wa", Draining)]);
+    let after = joined(&[("wb", Drained), ("wa", Drained)]);
+    let told: Vec<String> = differences(&before, &after)
+        .into_iter()
+        .filter_map(|what| match what {
+            What::NodeMembership(membership) => Some(membership.node),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        told,
+        ["wa", "wb"],
+        "events come in the order of the members' names, as the pairing of the lists gave them"
+    );
+}

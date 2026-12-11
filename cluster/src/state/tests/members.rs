@@ -198,7 +198,7 @@ fn every_write_of_a_member_keeps_its_place_and_a_rejoin_goes_last() {
             applies: Some(proto::Applies { from: 1, to: 4 }),
         }),
         Change::Capacity(proto::Capacity {
-            node: node("w3"),
+            node: node("w2"),
             cpus: 8,
             memory_total: 1 << 34,
             ..Default::default()
@@ -374,4 +374,28 @@ fn a_state_taken_in_says_its_members_were_taken_in_whole() {
         state.take_touched().of::<Members>(),
         Some(Rows::Whole)
     ));
+}
+
+#[test]
+fn a_member_that_is_dead_drains_as_one_that_is_alive() {
+    let mut state = State::default();
+    for name in ["w1", "w2"] {
+        done(&applied(&mut state, join(name, proto::NodeKind::Worker)));
+    }
+    done(&applied(
+        &mut state,
+        Change::Health(proto::FoundHealth {
+            node: node("w1"),
+            found: proto::Found::Dead as i32,
+        }),
+    ));
+    done(&applied(
+        &mut state,
+        Change::Drain(proto::DrainNode { node: node("w1") }),
+    ));
+    assert_eq!(
+        membership(&state, "w1"),
+        proto::Membership::Drained,
+        "a dead worker with nothing on it drains at once"
+    );
 }
