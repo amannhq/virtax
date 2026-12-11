@@ -85,8 +85,9 @@ fn state_of(certificate: &Certificate) -> State {
 impl Service for Api {
     async fn given(&self, request: Request<GivenRequest>) -> Result<Response<Certificate>, Status> {
         let request = request.into_inner();
-        let certificate = crate::failure::given(request.certificate, "certificate")?;
-        let key = crate::failure::given(request.key, "key")?;
+        crate::given::Given::given(&request)?;
+        let certificate = request.certificate.unwrap_or_default();
+        let key = request.key.unwrap_or_default();
         let read = read(&self.secret(&certificate)?, &self.secret(&key)?).ok_or_else(|| {
             refused(&NotACertificate {
                 certificate: Some(certificate.clone()),
@@ -111,6 +112,7 @@ impl Service for Api {
 
     async fn issue(&self, request: Request<IssueRequest>) -> Result<Response<Certificate>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let issuer = self.chosen(&request.issuer)?;
         self.propose(Change::IssueCertificate(IssueCertificate {
             id: new_id(Kind::Certificate)?,
@@ -125,6 +127,7 @@ impl Service for Api {
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Certificate>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.state()
             .table::<virtax_cluster::state::Certificates>()
             .get(&request.certificate)
@@ -139,6 +142,7 @@ impl Service for Api {
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let covering = request
             .covering
             .as_deref()
@@ -172,6 +176,7 @@ impl Service for Api {
         request: Request<UpdateRequest>,
     ) -> Result<Response<Certificate>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::UpdateCertificate(UpdateCertificate {
             certificate: request.certificate,
             described: request.described,
@@ -182,6 +187,7 @@ impl Service for Api {
 
     async fn ready(&self, request: Request<ReadyRequest>) -> Result<Response<Certificate>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.until_found(|state| {
             match state
                 .table::<virtax_cluster::state::Certificates>()
@@ -203,6 +209,7 @@ impl Service for Api {
 
     async fn renew(&self, request: Request<RenewRequest>) -> Result<Response<Certificate>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::RenewCertificate(RenewCertificate {
             certificate: request.certificate,
         }))
@@ -215,6 +222,7 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose::<Removed>(Change::RemoveCertificate(RemoveCertificate {
             certificate: request.certificate,
         }))

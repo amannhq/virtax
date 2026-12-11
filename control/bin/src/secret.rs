@@ -118,6 +118,7 @@ impl Service for Api {
         request: Request<CreateStoreRequest>,
     ) -> Result<Response<SecretStore>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::CreateStore(CreateStore {
             id: new_id(Kind::Store)?,
             made: Some(now()),
@@ -129,6 +130,7 @@ impl Service for Api {
     }
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<SecretSeen>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let secret = request.into_inner().secret.unwrap_or_default();
         let state = self.state();
         let known = state
@@ -143,6 +145,7 @@ impl Service for Api {
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let store = request.into_inner().store;
         let state = self.state();
         let names = state
@@ -162,6 +165,7 @@ impl Service for Api {
         &self,
         request: Request<GetStoreRequest>,
     ) -> Result<Response<SecretStore>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let store = request.into_inner().store;
         self.state()
             .table::<virtax_cluster::state::Stores>()
@@ -191,6 +195,7 @@ impl Service for Api {
         request: Request<UpdateStoreRequest>,
     ) -> Result<Response<SecretStore>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::UpdateStore(UpdateStore {
             store: request.store,
             described: request.described,
@@ -201,6 +206,7 @@ impl Service for Api {
 
     async fn set(&self, request: Request<SetRequest>) -> Result<Response<SecretStore>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::SetSecret(SetSecret {
             secret: request.secret,
             sealed: self.seal(&request.value)?,
@@ -215,6 +221,7 @@ impl Service for Api {
         request: Request<SetAllRequest>,
     ) -> Result<Response<SecretStore>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::SetAllSecrets(SetAllSecrets {
             store: request.store,
             sealed: self.seal_all(request.secrets)?,
@@ -228,6 +235,7 @@ impl Service for Api {
         &self,
         request: Request<RemoveRequest>,
     ) -> Result<Response<SecretStore>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         self.propose(Change::RemoveSecret(RemoveSecret {
             secret: request.into_inner().secret,
         }))
@@ -239,6 +247,7 @@ impl Service for Api {
         &self,
         request: Request<RemoveStoreRequest>,
     ) -> Result<Response<RemoveStoreAnswer>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let removed: Removed = self
             .propose(Change::RemoveStore(RemoveStore {
                 store: request.into_inner().store,
