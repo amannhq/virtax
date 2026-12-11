@@ -317,7 +317,7 @@ pub fn cost_of(call: impl FnOnce()) -> Cost {
     inner
 }
 
-/// Counts reads, writes and walks of a whole kind for [`cost_of`].
+/// Counts reads, writes and walks for the call under [`cost_of`], if any.
 #[cfg(any(test, feature = "counted"))]
 pub(super) fn tally(read: u64, written: u64, walks: u64) {
     COUNTING.with(|counting| {
@@ -333,6 +333,22 @@ pub(super) fn tally(read: u64, written: u64, walks: u64) {
 
 #[cfg(not(any(test, feature = "counted")))]
 pub(super) fn tally(_: u64, _: u64, _: u64) {}
+
+/// `call`, counted as nothing under [`cost_of`]: taking a state in (its
+/// tables and what is derived from them) is not a read or a walk of the
+/// change it is taken in for.
+#[cfg(any(test, feature = "counted"))]
+pub(super) fn untallied<T>(call: impl FnOnce() -> T) -> T {
+    let outer = COUNTING.replace(None);
+    let made = call();
+    COUNTING.set(outer);
+    made
+}
+
+#[cfg(not(any(test, feature = "counted")))]
+pub(super) fn untallied<T>(call: impl FnOnce() -> T) -> T {
+    call()
+}
 
 /// What a table's reads and writes came to, as test builds and the
 /// `counted` feature count them.
@@ -633,6 +649,13 @@ impl<K: Kind> Table<K> {
         };
         self.rows.insert_mut(key, (number, row));
         Ok((number, held.map(|(_, before)| before)))
+    }
+
+    /// The row of `key`, uncounted: for the state's write of it, which
+    /// works out what that write feeds before it is made and is counted
+    /// itself.
+    pub(super) fn held(&self, key: &K::Key) -> Option<&K::Row> {
+        self.rows.get(key).map(|(_, row)| row)
     }
 
     /// Takes the row of `key` out, with its place in blob order, and answers

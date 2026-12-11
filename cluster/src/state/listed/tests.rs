@@ -1,13 +1,24 @@
 use super::{CHUNK, Listed, Listing};
 use crate::proto;
-use crate::state::kinds::written;
+use crate::state::kinds::{Listings, written_listed};
 use crate::state::tests::prost_whole;
+use crate::state::touched::Touched;
 
 struct Accounts;
 
 impl Listing for Accounts {
     const FIELD: &'static str = "accounts";
     type Row = proto::AcmeAccount;
+}
+
+impl Listings for Listed<Accounts> {
+    type Kind = Accounts;
+
+    fn rows(&self) -> impl Iterator<Item = &proto::AcmeAccount> {
+        Listed::rows(self)
+    }
+
+    fn whole(_: &mut Touched) {}
 }
 
 fn row(n: u64) -> proto::AcmeAccount {
@@ -178,8 +189,7 @@ fn a_list_is_written_as_prost_writes_its_rows_as_a_repeated_field() {
     for count in [0, 1, 63, 64, 65, 300] {
         let rows: Vec<_> = (0..count).map(row).collect();
         let listed: Listed<Accounts> = rows.iter().cloned().collect();
-        let mut ours = Vec::new();
-        written(Accounts::FIELD, listed.rows(), &mut ours);
+        let (_, ours) = written_listed(&listed);
         assert_eq!(
             ours,
             prost_whole(&proto::State::default(), &rows),
