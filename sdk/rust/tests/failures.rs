@@ -86,7 +86,28 @@ fn table() -> Vec<Sent> {
                 matches!(
                     e,
                     Error::Invalid(Invalid::OverLimit {
-                        what: Limited::Tags
+                        what: Limited::Tags,
+                        ..
+                    })
+                )
+            },
+        },
+        Sent {
+            code: Code::InvalidArgument,
+            sentence: "a name, a label or a tag is longer than it may be, or there are too many of something",
+            name: "virtax.machine.OverLimit",
+            detail: model::OverLimit {
+                what: model::over_limit::What::From.into(),
+            }
+            .encode_to_vec(),
+            shown: &["what from"],
+            class: Class::Invalid,
+            is: |e| {
+                matches!(
+                    e,
+                    Error::Invalid(Invalid::OverLimit {
+                        what: Limited::From,
+                        ..
                     })
                 )
             },
@@ -642,15 +663,15 @@ fn table() -> Vec<Sent> {
         },
         Sent {
             code: Code::ResourceExhausted,
-            sentence: "every address machines can be given is taken",
+            sentence: "no address of the machines' block is free",
             name: "virtax.cluster.NoAddressFree",
             detail: cluster::NoAddressFree {
                 block: "10.0.0.0/24".into(),
             }
             .encode_to_vec(),
-            shown: &[],
+            shown: &["block 10.0.0.0/24"],
             class: Class::Exhausted,
-            is: |e| matches!(e, Error::Exhausted(Exhausted::NoAddressFree)),
+            is: |e| matches!(e, Error::Exhausted(Exhausted::NoAddressFree { block }) if block == "10.0.0.0/24"),
         },
         Sent {
             code: Code::ResourceExhausted,
