@@ -3,8 +3,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use super::proto;
 use crate::state::{
-    ByHidden, Carried, Images, LayerKey, Layers, Machines, Points, PointsOn, State, Table, Taken,
-    Volumes,
+    ByHidden, Carried, Derived, Images, LayerKey, Layers, Machines, Points, PointsOn, State, Table,
+    Taken,
 };
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
@@ -116,16 +116,14 @@ impl Hasher for Quick {
 pub(super) type Quickly = BuildHasherDefault<Quick>;
 
 struct Referenced<'a> {
-    disks: HashSet<&'a str, Quickly>,
-    images: &'a Table<Images>,
+    derived: &'a Derived,
     memory: HashSet<&'a str, Quickly>,
     states: HashSet<&'a str, Quickly>,
 }
 
 /// The parts of the state that say which layers are referenced.
 struct Referrers<'a> {
-    volumes: &'a Table<Volumes>,
-    images: &'a Table<Images>,
+    derived: &'a Derived,
     taken: &'a Table<Taken>,
     regions: &'a [proto::MachineRegion],
     points: &'a Table<Points>,
@@ -135,8 +133,7 @@ struct Referrers<'a> {
 impl<'a> Referrers<'a> {
     fn of(state: &'a State, hidden: &'a [String]) -> Self {
         Self {
-            volumes: state.table::<Volumes>(),
-            images: state.table::<Images>(),
+            derived: state.derived(),
             taken: state.table::<Taken>(),
             regions: &state.regions,
             points: state.table::<Points>(),
@@ -147,11 +144,6 @@ impl<'a> Referrers<'a> {
 
 impl<'a> Referenced<'a> {
     fn of(by: Referrers<'a>) -> Self {
-        let disks = by
-            .volumes
-            .in_order()
-            .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
-            .collect();
         let memory = by
             .taken
             .in_order()
@@ -172,8 +164,7 @@ impl<'a> Referenced<'a> {
             .chain(by.hidden.iter().map(String::as_str))
             .collect();
         Self {
-            disks,
-            images: by.images,
+            derived: by.derived,
             memory,
             states,
         }
@@ -181,7 +172,7 @@ impl<'a> Referenced<'a> {
 
     fn holds(&self, layer: &proto::StoredLayerName) -> bool {
         match layer.name.as_ref() {
-            Some(Name::Disk(name)) => self.disks.contains(name.as_str()) || self.images.names(name),
+            Some(Name::Disk(name)) => self.derived.refers_to_disk(name),
             Some(Name::Memory(name)) => self.memory.contains(name.as_str()),
             Some(Name::State(point)) => self.states.contains(point.as_str()),
             None => true,
