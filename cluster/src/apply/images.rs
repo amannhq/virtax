@@ -1,6 +1,6 @@
 use super::{
-    Answer, Applied, Refusal, chain_layer, changed_disk, disk_at, disk_layer, malformed, model,
-    noted, proto, stored, update_disk, volume, volumes_with,
+    Answer, Applied, Refusal, chain_layer, changed_disk, disk_at, disk_layer, known_layer,
+    malformed, model, noted, proto, update_disk, volume, volumes_with,
 };
 use crate::state::{Images, Makings, State, UnmadeImage, Volumes};
 use proto::chain_layer::Is;
@@ -112,7 +112,7 @@ pub fn settle(state: &mut State) {
                 }
             });
         }
-        super::stored(state, super::disk_layer(&fresh), |_| {});
+        super::known_layer(state, super::disk_layer(&fresh));
     }
 }
 
@@ -189,7 +189,7 @@ pub fn resolved(state: &mut State, resolved: proto::reported::Resolved) -> Appli
     state.update::<Volumes, _>(&String::from(&resolved.disk), |volume| {
         volume.chain.insert(0, chain_layer(&layer, Is::Frozen));
     });
-    stored(state, disk_layer(&layer), |_| {});
+    known_layer(state, disk_layer(&layer));
     if image.made {
         let (size, says) = (image.size, image.says.clone());
         return ready(state, &resolved.disk, size, says);

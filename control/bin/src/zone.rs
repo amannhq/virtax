@@ -45,8 +45,7 @@ impl Service for Api {
         Ok(Response::new(ListAnswer {
             zones: self
                 .state()
-                .table::<virtax_cluster::state::Zones>()
-                .in_order()
+                .taken_order::<virtax_cluster::state::Zones>()
                 .filter(|zone| matches(*zone, request.matching.as_ref()))
                 .cloned()
                 .collect(),

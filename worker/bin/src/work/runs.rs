@@ -73,12 +73,28 @@ pub struct RunsHere {
     ended: BTreeMap<MachineId, Guest>,
     promised: BTreeMap<MachineId, Promise>,
     path: Option<PathBuf>,
+    steps: Steps,
     /// The position of this worker's view when it was last followed.
     seen: u64,
     /// The machines' guests this worker holds are known: its promises are
     /// read and every vmm found when it started has said what it holds.
     /// Nothing is answered false, nor promised, before.
     ready: bool,
+}
+
+/// What the promises' file is written with.
+struct Steps(Arc<dyn super::durable::Steps>);
+
+impl Default for Steps {
+    fn default() -> Self {
+        Self(Arc::new(super::durable::Disk))
+    }
+}
+
+impl std::fmt::Debug for Steps {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Steps")
+    }
 }
 
 /// Shared between the worker and whoever answers for it.
@@ -99,25 +115,15 @@ impl RunsHere {
         let Some(path) = &self.path else {
             return;
         };
-        let kept = if self.promised.is_empty() {
-            match std::fs::remove_file(path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            }
-        } else {
-            let fresh = path.with_extension("json.new");
-            serde_json::to_vec(&self.promised)
-                .map_err(std::io::Error::other)
+        let steps = &*self.steps.0;
+        let kept = match self.promised.is_empty() {
+            true => steps.remove(path).map_err(|error| error.to_string()),
+            false => serde_json::to_vec(&self.promised)
+                .map_err(|error| error.to_string())
                 .and_then(|bytes| {
-                    let mut file = std::fs::File::create(&fresh)?;
-                    std::io::Write::write_all(&mut file, &bytes)?;
-                    file.sync_all()
-                })
-                .and_then(|()| std::fs::rename(&fresh, path))
-                .and_then(|()| match path.parent() {
-                    Some(directory) => std::fs::File::open(directory)?.sync_all(),
-                    None => Ok(()),
-                })
+                    super::durable::replace(steps, path, &bytes, super::durable::Keeping::Synced)
+                        .map_err(|error| error.to_string())
+                }),
         };
         if let Err(error) = kept {
             tracing::error!(path = %path.display(), "the machines this worker said it does not run are not kept: {error}");
@@ -138,6 +144,11 @@ pub fn kept_at(runs: &Runs, path: PathBuf) {
         here.promised.entry(id).or_insert(promise);
     }
     here.path = Some(path);
+}
+
+/// Writes the promises' file with `steps` from now on.
+pub fn written_with(runs: &Runs, steps: Arc<dyn super::durable::Steps>) {
+    lock(runs).steps = Steps(steps);
 }
 
 /// What this worker answers of `id` now, to an asker whose view is at `at`

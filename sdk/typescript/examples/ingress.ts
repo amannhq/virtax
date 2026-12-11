@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { Certificate, Client, IssuerName, Machine, PublicPort, PublicRange } from "@virtax/sdk";
 
 export async function ranges(client: Client): Promise<{ hosts: PublicRange; ports: PublicRange }> {
@@ -42,10 +43,10 @@ export async function website(client: Client, machine: Machine, hostname: string
   console.log(ready.hostname, ready.certificate);
 }
 
-export async function certificates(client: Client): Promise<Certificate[]> {
+export async function certificates(client: Client, files: { certificate: string; key: string }): Promise<Certificate[]> {
   const tls = await client.secret.createStore({
     name: "tls",
-    secrets: { "example-com.crt": "-----BEGIN CERTIFICATE-----...", "example-com.key": "-----BEGIN PRIVATE KEY-----..." },
+    secrets: { "example-com.crt": readFileSync(files.certificate, "utf8"), "example-com.key": readFileSync(files.key, "utf8") },
   });
   const mine = await client.certificate.given({
     name: "example.com",

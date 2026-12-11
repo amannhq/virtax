@@ -83,6 +83,7 @@ impl Reference {
             applied: None,
             membership: StoredMembershipOf::<Types>::default(),
             state: State::default(),
+            touched: Default::default(),
         })
     }
 

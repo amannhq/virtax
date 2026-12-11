@@ -64,8 +64,15 @@ async fn a_move_to_a_worker_with_a_vmm_built_ahead_switches_as_one_change_with_n
         here,
         state,
         redirects,
+        steps,
+        held,
         ..
     } = hand_over_named("prepared-m", Some(built())).await;
+    let windows = steps.windows_hold(&held, &allowed_in_a_window(&held));
+    assert!(
+        wrote_in_a_window(&windows, &held),
+        "held.json is written in the window: {windows:?}"
+    );
     disk_orders_come_to(&here, "prepared-m", &["give up"]).await;
     let here = here.lock().unwrap();
     assert_eq!(
@@ -920,4 +927,23 @@ async fn a_place_the_storage_server_names_at_a_release_is_never_given_back() {
     );
     let held = held_for_live(&state, name);
     assert_eq!(held.len(), 2, "both places named stay held: {held:?}");
+}
+
+/// A switch whose connections went ahead of its hold syncs what it wrote
+/// in its window only once they are caught up where the machine runs.
+#[tokio::test]
+async fn a_switch_s_window_is_synced_after_its_connections_are_caught_up() {
+    let name = "prepared-carried-window";
+    let Handed { steps, held, .. } = hand_over_named(name, Some(built())).await;
+    steps.windows_hold(&held, &allowed_in_a_window(&held));
+    assert_eq!(
+        super::carried::of(name),
+        vec!["carried", "redirected", "carried"]
+    );
+    assert_eq!(
+        steps.first_sync_after_the_window().as_deref(),
+        Some("3"),
+        "{:?}",
+        steps.watched()
+    );
 }

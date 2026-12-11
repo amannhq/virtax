@@ -5477,6 +5477,7 @@ dependencies = [
  "virtax-cluster",
  "virtax-control-api",
  "virtax-program",
+ "x509-parser",
 ]
 
 [[package]]
@@ -5592,6 +5593,7 @@ dependencies = [
 name = "virtax-sdk"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "prost",
  "prost-types",
  "serde",
@@ -5766,6 +5768,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-opentelemetry",
+ "tracing-subscriber",
  "virtax-cluster",
  "virtax-host-module",
  "virtax-images",
