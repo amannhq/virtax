@@ -404,24 +404,7 @@ impl Service for Api {
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        let machines = self
-            .state()
-            .table::<virtax_cluster::state::Machines>()
-            .in_order().filter(|&machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on))).filter(|&machine| request.phase.is_none_or(|phase| machine.phase == phase))
-            .filter(|machine| {
-                request.kind.is_none_or(|kind| machine.shape.as_ref().is_some_and(|shape| shape.kind == kind))
-            })
-            .filter(|machine| {
-                let devices = machine.shape.iter().flat_map(|shape| &shape.devices);
-                let mut devices = devices.clone();
-                request.network.as_ref().is_none_or(|network| {
-                    devices.clone().any(|device| matches!(&device.kind, Some(device::Kind::Net(net)) if &net.network == network))
-                }) && request.disk.as_ref().is_none_or(|disk| {
-                    devices.any(|device| matches!(&device.kind, Some(device::Kind::Block(block)) if &block.disk == disk))
-                })
-            })
-            .filter(|machine| matches(*machine, request.matching.as_ref()))
-            .cloned().collect();
+        let machines = listed(&self.state(), &request);
         Ok(Response::new(ListAnswer { machines }))
     }
 
@@ -721,8 +704,31 @@ pub fn held_still(span: Option<i64>) -> Result<Option<u64>, Status> {
     }
 }
 
+/// The machines `request` asks for, in the order they were made.
+fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Placed> {
+    state
+        .table::<virtax_cluster::state::Machines>()
+            .in_order().filter(|&machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on))).filter(|&machine| request.phase.is_none_or(|phase| machine.phase == phase))
+            .filter(|machine| {
+                request.kind.is_none_or(|kind| machine.shape.as_ref().is_some_and(|shape| shape.kind == kind))
+            })
+            .filter(|machine| {
+                let devices = machine.shape.iter().flat_map(|shape| &shape.devices);
+                let mut devices = devices.clone();
+                request.network.as_ref().is_none_or(|network| {
+                    devices.clone().any(|device| matches!(&device.kind, Some(device::Kind::Net(net)) if &net.network == network))
+                }) && request.disk.as_ref().is_none_or(|disk| {
+                    devices.any(|device| matches!(&device.kind, Some(device::Kind::Block(block)) if &block.disk == disk))
+                })
+            })
+            .filter(|machine| matches(*machine, request.matching.as_ref()))
+            .cloned().collect()
+}
+
 #[cfg(test)]
 mod held_still_tests;
+#[cfg(test)]
+mod list_tests;
 
 /// What `back` does on what the worker the machine moved to said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

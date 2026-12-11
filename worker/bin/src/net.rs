@@ -315,6 +315,35 @@ mod tests {
     }
 
     #[test]
+    fn the_nets_are_routed_in_the_order_their_machines_were_made_not_by_id() {
+        let state = crate::machines_held::with(
+            cluster::State {
+                members: vec![
+                    worker("worker-0", "10.1.0.1"),
+                    worker("worker-1", "10.1.0.2"),
+                ],
+                ..Default::default()
+            },
+            vec![
+                machine("mch_z", "worker-1", "10.64.0.9"),
+                machine("mch_m", "worker-0", "10.64.0.7"),
+                machine("mch_a", "worker-1", "10.64.0.5"),
+            ],
+        );
+        let routes = routes(&state, 7, &"worker-0".into(), &|machine, net| {
+            format!("t-{machine}-{net}")
+        });
+        assert_eq!(
+            routes
+                .nets
+                .iter()
+                .map(|net| net.owner.as_str())
+                .collect::<Vec<_>>(),
+            ["mch_z", "mch_m", "mch_a"]
+        );
+    }
+
+    #[test]
     fn a_rule_an_older_build_let_in_that_cannot_be_read_shuts_its_net_and_no_other() {
         use model::port_or_range::PortOrRange::{Port, Ports as Span};
         use model::rule::Action::{Allow, Deny};

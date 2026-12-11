@@ -2360,20 +2360,7 @@ impl Cluster for Real {
     }
 
     fn placed_at(&self, address: &str) -> Option<cluster::Placed> {
-        let wanted: std::net::IpAddr = address.parse().ok()?;
-        self.cluster
-            .repository()
-            .merged()
-            .table::<virtax_cluster::state::Machines>()
-            .in_order()
-            .find(|placed| {
-                placed.on.as_deref() == Some(self.node.0.as_str())
-                    && placed.shape.iter().flat_map(|shape| &shape.devices).any(|device| {
-                        matches!(&device.kind, Some(device::Kind::Net(net))
-                            if net.address.as_deref().and_then(|at| at.parse().ok()) == Some(wanted))
-                    })
-            })
-            .cloned()
+        placed_at(&self.cluster.repository().merged(), &self.node, address)
     }
 
     fn secret(&self, store: &str, name: &str) -> Option<Vec<u8>> {
@@ -2668,6 +2655,26 @@ fn started_with(stretches: &[Stretch], state: &State, node: &NodeName) -> Vec<St
         })
         .cloned()
         .collect()
+}
+
+/// The first machine made, on `node`, with a net at `address`.
+fn placed_at(state: &Agreed, node: &NodeName, address: &str) -> Option<cluster::Placed> {
+    let wanted: std::net::IpAddr = address.parse().ok()?;
+    state
+        .table::<virtax_cluster::state::Machines>()
+        .in_order()
+        .find(|placed| {
+            placed.on.as_deref() == Some(node.0.as_str())
+                && placed
+                    .shape
+                    .iter()
+                    .flat_map(|shape| &shape.devices)
+                    .any(|device| {
+                        matches!(&device.kind, Some(device::Kind::Net(net))
+                        if net.address.as_deref().and_then(|at| at.parse().ok()) == Some(wanted))
+                    })
+        })
+        .cloned()
 }
 
 pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
@@ -3681,6 +3688,67 @@ mod tests {
             !state.points.contains_key(&PointId::from("mch_gone.18ed")),
             "a point of no machine the cluster has is not known here"
         );
+    }
+
+    #[test]
+    fn a_hidden_point_is_tied_to_the_first_machine_made_that_carries_on_from_it() {
+        let from = |id: &str| cluster::Placed {
+            id: id.into(),
+            from: Some("pnt_a".into()),
+            ..Default::default()
+        };
+        let agreed = crate::machines_held::with(
+            cluster::State {
+                taken: vec![cluster::PointTaken {
+                    point: "pnt_a".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            vec![from("mch_z"), from("mch_a")],
+        );
+        let state = from_cluster(&agreed, &fitted());
+        let tied = &state.points[&PointId::from("pnt_a")];
+        assert_eq!(
+            tied.of,
+            MachineId::from("mch_z"),
+            "made first, not the lowest id"
+        );
+        assert_eq!(tied.kept, Kept::ForTheMachineAlone);
+    }
+
+    #[test]
+    fn the_machine_at_an_address_here_is_the_first_made_with_a_net_at_it() {
+        let at = |id: &str, on: &str, address: &str| cluster::Placed {
+            id: id.into(),
+            on: Some(on.into()),
+            shape: Some(model::Shape {
+                devices: vec![model::Device {
+                    kind: Some(device::Kind::Net(model::NetDevice {
+                        name: "eth0".into(),
+                        address: Some(address.into()),
+                        ..Default::default()
+                    })),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let agreed = crate::machines_held::with(
+            cluster::State::default(),
+            vec![
+                at("mch_x", "worker-1", "10.64.0.9"),
+                at("mch_z", "worker-0", "10.64.0.9"),
+                at("mch_a", "worker-0", "10.64.0.9"),
+            ],
+        );
+        let here = NodeName::from("worker-0");
+        assert_eq!(
+            super::placed_at(&agreed, &here, "10.64.0.9").map(|placed| placed.id),
+            Some(String::from("mch_z")),
+            "on this worker, made first, not the lowest id"
+        );
+        assert_eq!(super::placed_at(&agreed, &here, "10.64.0.8"), None);
     }
 
     #[test]

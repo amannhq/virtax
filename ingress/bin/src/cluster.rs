@@ -587,6 +587,25 @@ mod tests {
     }
 
     #[test]
+    fn the_view_holds_the_machines_in_the_order_they_were_made_not_by_id() {
+        let mut state = virtax_cluster::state::State::from(rest());
+        for id in ["mch_z", "mch_m", "mch_a"] {
+            let Ok(_) = state.put::<virtax_cluster::state::Machines>(proto::Placed {
+                id: id.to_owned(),
+                ..Default::default()
+            });
+        }
+        let view = view(&state, None);
+        assert_eq!(
+            view.machines
+                .iter()
+                .map(|machine| machine.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mch_z", "mch_m", "mch_a"]
+        );
+    }
+
+    #[test]
     fn reads_what_the_ingress_serves_from_the_clusters_state() {
         let view = view(&state(), Some(&kek()));
         let node = NodeName::from("ingress-0".to_owned());

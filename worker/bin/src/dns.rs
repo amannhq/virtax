@@ -565,6 +565,26 @@ mod tests {
     }
 
     #[test]
+    fn a_name_held_by_several_answers_their_addresses_in_the_order_the_machines_were_made() {
+        use model::Phase::Running;
+        let directory = Directory::new(&crate::machines_held::with(
+            cluster::State::default(),
+            vec![
+                machine("mch_z", Running, "net_a", "10.64.0.9", &["web"]),
+                machine("mch_a", Running, "net_a", "10.64.0.5", &["web"]),
+            ],
+        ));
+        let network = directory
+            .network(Ipv4Addr::new(10, 64, 0, 9))
+            .expect("the asker's network");
+        assert_eq!(
+            directory.named(network, &name("web").expect("a name")),
+            Some(&[Ipv4Addr::new(10, 64, 0, 9), Ipv4Addr::new(10, 64, 0, 5)][..]),
+            "made first first, not by id nor by address"
+        );
+    }
+
+    #[test]
     fn a_name_matches_whatever_its_case_and_with_or_without_the_last_dot() {
         let a = |last| Ipv4Addr::new(10, 64, 0, last);
         for asked in [

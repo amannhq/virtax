@@ -123,3 +123,17 @@ async fn a_machine_still_starting_is_not_asked_to_move() {
     ]);
     assert_eq!(moving(&mut state, &[]).await, ["m2"]);
 }
+
+#[tokio::test]
+async fn a_draining_worker_s_machines_are_moved_in_the_order_they_were_made_not_by_id() {
+    let mut state = cluster(vec![
+        settled("mch_z", "w1", Phase::Running),
+        settled("mch_m", "w1", Phase::Running),
+        settled("mch_a", "w1", Phase::Running),
+    ]);
+    assert_eq!(
+        moving(&mut state, &[]).await,
+        ["mch_z", "mch_m"],
+        "the first two made, two at a time"
+    );
+}

@@ -131,15 +131,7 @@ impl Service for Api {
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
         let state = self.state();
-        let used = |disk: &Disk| {
-            state.table::<virtax_cluster::state::Machines>().in_order().any(|machine| {
-                machine.shape.as_ref().is_some_and(|shape| {
-                    shape.devices.iter().any(|device| {
-                        matches!(&device.kind, Some(virtax_machine::proto::device::Kind::Block(block)) if block.disk == disk.id)
-                    })
-                })
-            })
-        };
+        let used = |disk: &Disk| in_use(&state, &disk.id);
         let disks = state
             .disks
             .iter()
@@ -218,3 +210,20 @@ pub(crate) async fn copied(agrees: &impl Agrees, request: CopyRequest) -> Result
         }))
         .await
 }
+
+/// Whether a machine has `disk` as a block.
+fn in_use(state: &virtax_cluster::state::State, disk: &str) -> bool {
+    state
+        .table::<virtax_cluster::state::Machines>()
+        .in_order()
+        .any(|machine| {
+            machine.shape.as_ref().is_some_and(|shape| {
+                shape.devices.iter().any(|device| {
+                    matches!(&device.kind, Some(virtax_machine::proto::device::Kind::Block(block)) if block.disk == disk)
+                })
+            })
+        })
+}
+
+#[cfg(test)]
+mod in_use_tests;
