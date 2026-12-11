@@ -1676,7 +1676,6 @@ enum LeftInTheRest {
 }
 
 const REST: &[(&str, LeftInTheRest)] = &[
-    ("machines", LeftInTheRest::ListAwaitingItsTable),
     ("regions", LeftInTheRest::ListAwaitingItsTable),
     ("image_names", LeftInTheRest::OneValue),
     ("rules", LeftInTheRest::OneValue),
