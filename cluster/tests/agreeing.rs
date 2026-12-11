@@ -449,6 +449,73 @@ fn a_row_of_each_kind() -> Vec<Change> {
     .collect()
 }
 
+/// A machine on worker-9 with its disk, and the worker's report of the
+/// machine's memory regions, stamped after its report of an image.
+fn a_machine_with_its_regions() -> Vec<Change> {
+    use virtax_cluster::proto as cluster;
+    use virtax_machine::proto as model;
+    let report = |sequence: u64, reported: cluster::reported::Reported| {
+        change::Change::Reported(cluster::Reported {
+            reported: Some(reported),
+            by: String::from("worker-9"),
+            incarnation: 1,
+            sequence,
+            made_of: None,
+        })
+    };
+    [
+        change::Change::CreateDisk(cluster::CreateDisk {
+            id: String::from("dsk-r"),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: String::from("dsk-r-live"),
+            base: String::from("dsk-r-base"),
+        }),
+        report(
+            2,
+            cluster::reported::Reported::Ready(cluster::ReadyDisk {
+                disk: String::from("dsk-r"),
+                size: 0,
+                says: None,
+            }),
+        ),
+        change::Change::CreateMachine(cluster::CreateMachine {
+            id: String::from("mch-r"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    disk: String::from("dsk-r"),
+                    size: Some(model::Size {
+                        cpus: 1,
+                        memory: 1 << 30,
+                        most: None,
+                    }),
+                })),
+            }),
+            described: None,
+            devices: Vec::new(),
+            on: String::from("worker-9"),
+        }),
+        report(
+            3,
+            cluster::reported::Reported::Regions(cluster::Regions {
+                machine: String::from("mch-r"),
+                are: vec![cluster::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![String::from("mem-r")],
+                }],
+            }),
+        ),
+    ]
+    .into_iter()
+    .map(|change| Change {
+        change: Some(change),
+    })
+    .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -474,6 +541,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             propose(&control.cluster, from_image(disk)).await;
         }
         propose(&control.cluster, resolved("dsk-a")).await;
+        for change in a_machine_with_its_regions() {
+            propose(&control.cluster, change).await;
+        }
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
