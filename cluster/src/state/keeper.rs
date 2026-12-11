@@ -64,6 +64,13 @@ enum Taking {
     InKeyOrder,
 }
 
+/// `place` with `suffix` after its name, beside it.
+fn beside(place: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = place.file_name().unwrap_or_default().to_owned();
+    name.push(suffix);
+    place.with_file_name(name)
+}
+
 /// How many rows one write of the raise's first fill holds, at most.
 const FILL_ROWS: u64 = 10_000;
 
@@ -242,6 +249,50 @@ impl Keeper {
             last.commit().map_err(io)
         })?;
         Self::open(place)
+    }
+
+    /// A store holding `state` whole at `at` in place of this one, as a
+    /// snapshot installed asks: filled beside under the name `<place>.next`
+    /// in as many writes as it takes ([`Keeper::fill`]), then put at the
+    /// place while this one is moved to `<place>.old` and removed. A stop
+    /// between the two moves leaves no store at the place and the old one
+    /// beside it, which [`Keeper::recovered`] puts back.
+    pub(crate) fn replaced(self, place: &Path, at: &KeptAt, state: &State) -> io::Result<Self> {
+        drop(self);
+        let (next, old) = (beside(place, ".next"), beside(place, ".old"));
+        if next.try_exists()? {
+            std::fs::remove_dir_all(&next)?;
+        }
+        drop(Self::fill(&next, at, state)?);
+        std::fs::rename(place, &old)?;
+        std::fs::rename(&next, place)?;
+        if let Some(parent) = place.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        if let Err(error) = std::fs::remove_dir_all(&old) {
+            tracing::warn!(at = %old.display(), %error, "a store replaced could not be removed");
+        }
+        Self::open(place)
+    }
+
+    /// Puts back a store a replacement moved aside and was stopped before
+    /// it put the new one at its place, and removes a replacement filled
+    /// part way: what a stop in [`Keeper::replaced`] leaves.
+    pub(crate) fn recovered(place: &Path) -> io::Result<()> {
+        let (next, old) = (beside(place, ".next"), beside(place, ".old"));
+        if !crate::raft::made::finished(place)? && crate::raft::made::finished(&old)? {
+            std::fs::rename(&old, place)?;
+            if let Some(parent) = place.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+            tracing::warn!(at = %place.display(), "a store whose replacement was stopped is put back");
+        }
+        for leftover in [next, old] {
+            if leftover.try_exists()? {
+                std::fs::remove_dir_all(&leftover)?;
+            }
+        }
+        Ok(())
     }
 
     /// Refuses a store that holds rows in a keyspace this build does not

@@ -195,6 +195,9 @@ pub struct Machine {
     /// The store, once the first keep at those rules has filled it: from
     /// then on the state is kept there alone.
     store: Option<Keeper>,
+    /// Whether the next keep puts a store filled anew in place of the one
+    /// there, as after a snapshot installed: never one write of it all.
+    store_anew: bool,
     /// The state as applied, which is kept on disk only now and then.
     kept: Kept,
     shared: Arc<Shared>,
@@ -441,6 +444,7 @@ impl Machine {
         };
         let store_at = store_place(at);
         let mut store = None;
+        Keeper::recovered(&store_at)?;
         if crate::raft::made::finished(&store_at)? {
             let keeper = Keeper::open(&store_at)?;
             match keeper.read() {
@@ -560,6 +564,7 @@ impl Machine {
             connection: Arc::new(Mutex::new(connection)),
             store_at,
             store,
+            store_anew: false,
             kept,
             shared: Arc::new(Shared {
                 current,
@@ -619,6 +624,22 @@ impl Machine {
                 applied: self.kept.applied,
                 membership: self.kept.membership.clone(),
             };
+            if self.store_anew
+                && let Some(store) = self.store.take()
+            {
+                match store.replaced(&self.store_at, &at, &self.kept.state) {
+                    Ok(store) => self.store = Some(store),
+                    Err(error) => {
+                        Keeper::recovered(&self.store_at)?;
+                        self.store = Some(Keeper::open(&self.store_at)?);
+                        return Err(error);
+                    }
+                }
+                self.store_anew = false;
+                self.kept.touched = Touched::default();
+                self.kept_on_disk();
+                return Ok(());
+            }
             let touched = std::mem::take(&mut self.kept.touched);
             if let Some(store) = &mut self.store {
                 if let Err(error) = store.keep(&at, &touched, &self.kept.state) {
@@ -1044,6 +1065,7 @@ impl RaftStateMachine<Types> for Machine {
             self.forget_aside()?;
         }
         self.kept = Kept::whole(meta.last_log_id, meta.last_membership.clone(), state);
+        self.store_anew = self.store.is_some();
         self.base = None;
         self.next = None;
         self.behind = false;
