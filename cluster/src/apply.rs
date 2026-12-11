@@ -3397,6 +3397,15 @@ fn refers_to_secret(state: &State, secret: &model::SecretRef) -> bool {
             .table::<Certificates>()
             .count::<crate::state::CertificateBySecret>(&(secret.store.clone(), secret.name.clone()))
             > 0
+        || crate::rules::fifth(state)
+            && state
+                .table::<crate::state::Makings>()
+                .in_order()
+                .filter_map(|making| making.credentials.as_ref())
+                .any(|credentials| {
+                    matches!(&credentials.password,
+                        Some(proto::image_credentials::Password::Secret(named)) if named == secret)
+                })
 }
 
 fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {
