@@ -732,13 +732,50 @@ fn replace_records(
 }
 
 /// Changes the zone of `id` where it stands; `None` when there is none.
+/// From the fifth rules its records stand in the order of their keys after
+/// every change.
 fn change_zone<T>(
     state: &mut State,
     id: &str,
     change: impl FnOnce(&mut proto::Zone) -> T,
 ) -> Option<T> {
-    let Ok(made) = state.update::<Zones, _>(&id.to_owned(), change)?;
+    let fifth = crate::rules::fifth(state);
+    let Ok(made) = state.update::<Zones, _>(&id.to_owned(), |zone| {
+        let made = change(zone);
+        if fifth {
+            in_key_order(&mut zone.records);
+        }
+        made
+    })?;
     Some(made)
+}
+
+/// `records` in the order of their keys: name, kind, values, time to live
+/// and maker.
+fn in_key_order(records: &mut [proto::DnsRecord]) {
+    records.sort_by(|one, other| {
+        (&one.name, one.kind, &one.values, one.ttl, one.by).cmp(&(
+            &other.name,
+            other.kind,
+            &other.values,
+            other.ttl,
+            other.by,
+        ))
+    });
+}
+
+/// The raise's step: every zone's records in the order of their keys.
+pub(crate) fn zones_in_key_order(state: &mut State) {
+    let ids: Vec<String> = state
+        .table::<Zones>()
+        .in_order()
+        .map(|zone| zone.id.clone())
+        .collect();
+    for id in ids {
+        let Ok(()) = state
+            .update::<Zones, _>(&id, |zone| in_key_order(&mut zone.records))
+            .unwrap_or(Ok(()));
+    }
 }
 
 /// Changes the host of `id` where it stands; `None` when there is none.

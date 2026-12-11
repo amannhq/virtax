@@ -24,6 +24,11 @@ pub struct Step {
 /// [`State::delete`], so the raise is the same on every node.
 pub const AT_THE_RAISE: &[Step] = &[
     Step {
+        name: "every zone's records in the order of their keys, which from then on decides the order of one name's records in an answer",
+        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
+        run: crate::apply::public::zones_in_key_order,
+    },
+    Step {
         name: "every host settled, so that from the raise a change settles only the hosts it moved",
         owner: "hosts, zones, certificates, stores, keys, credentials, regions",
         run: crate::apply::public::settle_all_hosts,
