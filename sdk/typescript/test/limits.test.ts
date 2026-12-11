@@ -94,6 +94,8 @@ test("the limits are judged where control judges them: after what is not given a
   expect(await what(client.gateway.create({ range: "nowhere", from: blocks }))).toBe("from");
   expect(await what(client.gateway.create({ range: "public", name: long, to: "mch_none" }))).toBe("name");
   expect(await what(client.gateway.allow("gtw_none", blocks))).toBe("from");
+  expect(await what(client.host.allow("hst_none", blocks))).toBe("from");
+  expect(await what(client.port.allow("prt_none", blocks))).toBe("from");
   expect(await what(client.network.update("net_none", { name: long }))).toBe("no-such-network");
   await client.host.create({ hostname: "taken.limits.example", to: { machine, port: 80 } });
   expect(await what(client.host.create({ hostname: "taken.limits.example", to: { machine, port: 80 }, name: long }))).toBe("name");
@@ -120,4 +122,10 @@ test("a net's names and rules are judged at the door, as control judges them: on
   expect(set.devices.find((device) => device.kind === "net" && device.name === net)).toMatchObject({ names: names(16) });
   const plugged = await client.machine.addDevice(machine, client.machine.device.net({ network, name: "eth9", names: names(16), egress: rules(32) }));
   expect(plugged.devices.find((device) => device.kind === "net" && device.name === "eth9")).toMatchObject({ names: names(16) });
+});
+
+test("a name of exactly the most a name may be is taken, and one more is over the limit", async () => {
+  const most = "n".repeat(128);
+  expect((await client.network.create({ name: most })).name).toBe(most);
+  expect(await what(client.network.create({ name: `${most}n` }))).toBe("name");
 });
