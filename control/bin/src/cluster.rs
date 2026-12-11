@@ -469,9 +469,30 @@ fn paired<'a, T: PartialEq>(
     Paired { changed, gone }
 }
 
-/// A kind's rows in blob order, as the list of the agreed state held them.
-fn rows<K: virtax_cluster::state::Held>(state: &virtax_cluster::state::State) -> Vec<K::Row> {
-    state.table::<K>().in_order().cloned().collect()
+/// What `changes` tells of a kind held as a table, keyed by the thing's id:
+/// each row new or not the same, then each row gone, in key order.
+fn table_changes<K: virtax_cluster::state::Held<Key = String>>(
+    events: &mut Vec<event::What>,
+    of: virtax_control_api::cluster::changed::Of,
+    before: &virtax_cluster::state::State,
+    after: &virtax_cluster::state::State,
+) {
+    use virtax_control_api::cluster::Changed;
+    let pairs = virtax_cluster::state::Table::paired(before.table::<K>(), after.table::<K>());
+    for (id, _, _) in pairs.changed {
+        events.push(event::What::Changed(Changed {
+            of: of as i32,
+            id: id.clone(),
+            gone: false,
+        }));
+    }
+    for (id, _) in pairs.gone {
+        events.push(event::What::Changed(Changed {
+            of: of as i32,
+            id: id.clone(),
+            gone: true,
+        }));
+    }
 }
 
 fn changes<T: PartialEq>(
@@ -650,11 +671,10 @@ pub fn differences(
         }));
     }
 
-    let (networks_before, networks_after) = (
-        rows::<virtax_cluster::state::Networks>(before),
-        rows::<virtax_cluster::state::Networks>(after),
+    let networks = virtax_cluster::state::Table::paired(
+        before.table::<virtax_cluster::state::Networks>(),
+        after.table::<virtax_cluster::state::Networks>(),
     );
-    let networks = paired(&networks_before, &networks_after, |n| &n.id);
     for &(id, was, network) in &networks.changed {
         match was {
             None => events.push(What::NetworkCreated(NetworkCreated {
@@ -765,23 +785,12 @@ pub fn differences(
                 .map_or("", |credential| credential.id.as_str())
         },
     );
-    changes(
-        &mut events,
-        changed::Of::Port,
-        &rows::<virtax_cluster::state::Ports>(before),
-        &rows::<virtax_cluster::state::Ports>(after),
-        |port| &port.id,
-    );
-    changes(
+    table_changes::<virtax_cluster::state::Ports>(&mut events, changed::Of::Port, before, after);
+    table_changes::<virtax_cluster::state::Gateways>(
         &mut events,
         changed::Of::Gateway,
-        &rows::<virtax_cluster::state::Gateways>(before),
-        &rows::<virtax_cluster::state::Gateways>(after),
-        |kept| {
-            kept.gateway
-                .as_ref()
-                .map_or("", |gateway| gateway.id.as_str())
-        },
+        before,
+        after,
     );
     changes(
         &mut events,

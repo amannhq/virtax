@@ -7,6 +7,11 @@ use virtax_cluster::proto::{
 };
 use virtax_cluster::state::{Gateways, Held, Networks, Ports, State};
 
+/// A kind's rows in blob order, as the list of the agreed state held them.
+fn rows<K: Held>(state: &State) -> Vec<K::Row> {
+    state.table::<K>().in_order().cloned().collect()
+}
+
 /// Puts `rows` in place of every row of `K`, in their order.
 fn replace<K: Held<Key = String>>(state: &mut State, rows: Vec<K::Row>) {
     let keys: Vec<String> = state.table::<K>().in_order().map(K::key).collect();
