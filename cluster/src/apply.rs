@@ -1702,7 +1702,7 @@ pub fn volumes_looked(
         .iter()
         .filter(|layer| whole_layer(state, layer))
         .collect();
-    let segments = state.segments().count_each(&named);
+    let segments = places_of(state, &named);
     matched
         .into_iter()
         .map(|volume| proto::VolumeLook {
@@ -1724,6 +1724,14 @@ pub fn volumes_looked(
                 .collect(),
         })
         .collect()
+}
+
+/// How many of the pool's places name each of `layers`, held or sealed.
+fn places_of<'a>(
+    state: &'a State,
+    layers: &HashSet<proto::StoredLayerName>,
+) -> HashMap<&'a proto::StoredLayerName, u32> {
+    state.segments().count_each(layers)
 }
 
 fn frozen_layers(state: &mut State, disk: &str, live: &str) -> Vec<proto::ChainLayer> {
