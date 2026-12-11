@@ -3833,6 +3833,9 @@ fn start_session(state: &mut State, change: proto::StartSession) -> Applied {
         until: change.until,
     });
     state.delete::<crate::state::Sessions>(&change.hash);
+    if crate::rules::fifth(state) {
+        let Ok(_) = state.put::<crate::state::People>(person.clone());
+    }
     let Ok(_) = state.put::<crate::state::Sessions>(proto::KeptSession {
         person: Some(person),
         hash: change.hash,

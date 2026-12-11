@@ -4,7 +4,7 @@
 //! and the cluster's own names.
 
 use super::kinds::Feeds;
-use super::table::{Field, Kind, Table};
+use super::table::{Field, Kind, NoIndexes, Table};
 use crate::proto;
 
 /// The names the cluster's own programs are served under, by hostname: a
@@ -81,7 +81,7 @@ crate::index!(
         .as_ref()
         .map(|person| person.id.clone())
 );
-crate::indexes!(pub SessionIndexes for Sessions { SessionByPerson });
+crate::indexes!(pub SessionIndexes for Sessions { SessionByPerson, SessionByUntil });
 
 impl Field for Sessions {
     const FIELD: &'static str = "sessions";
@@ -109,6 +109,51 @@ impl Table<Sessions> {
 
 /// Refers to nothing derived from several kinds.
 impl Feeds for Sessions {}
+
+crate::index!(
+    /// A session by when it ends; one that names no end never ends, and is
+    /// in no entry.
+    pub SessionByUntil on Sessions: Until = |session: &proto::KeptSession| session
+        .until
+        .as_ref()
+        .map(|until| Until::of(Some(until)))
+);
+
+/// The people who signed in, by id, each with the name and email of their
+/// latest sign-in: written at each sign-in from the fifth rules, and filled
+/// at the raise from the newest session of each.
+pub struct People;
+
+impl Field for People {
+    const FIELD: &'static str = "people";
+    type Key = String;
+    type Row = proto::Person;
+}
+
+impl Kind for People {
+    type Indexes = NoIndexes;
+
+    fn key(row: &proto::Person) -> String {
+        row.id.clone()
+    }
+}
+
+/// Refers to nothing derived from several kinds.
+impl Feeds for People {}
+
+/// At the raise to the fifth rules: each person as their newest session
+/// names them, the sessions read in the order they stand in, so the last
+/// of a person's is the one kept.
+pub(crate) fn people_of_sessions(state: &mut super::State) {
+    let people: Vec<proto::Person> = state
+        .table::<Sessions>()
+        .in_order()
+        .filter_map(|session| session.person.clone())
+        .collect();
+    for person in people {
+        let Ok(_) = state.put::<People>(person);
+    }
+}
 
 /// The sign-ins under way, by id: a begin puts its attempt last, taking out
 /// any of its id; each waiting change first takes out those whose time is
