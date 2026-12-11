@@ -245,3 +245,39 @@ fn a_raise_waits_for_the_members_behind_it_in_the_order_they_joined() {
         "z joined before a"
     );
 }
+
+#[test]
+fn a_raise_waits_for_the_same_nodes_in_the_same_order_however_the_control_builds_were_written() {
+    let members = || {
+        vec![
+            member("w2", Some((1, 1)), true),
+            member("w0", Some((1, 4)), true),
+            member("w1", Some((1, 1)), true),
+        ]
+    };
+    let written = |order: [&str; 3]| {
+        let mut state = cluster((1, 1), members());
+        for node in order {
+            let _ = state
+                .put::<ControlBuilds>(ControlBuild::new(String::from(node), String::from("b")));
+            let _ = state.put::<ControlApplies>(ControlApplied::new(
+                String::from(node),
+                Applies { from: 1, to: 1 },
+            ));
+        }
+        state
+    };
+    let controls = ["ctl-0", "ctl-9", "ctl-3"].map(String::from);
+    let one = raise(&written(["ctl-2", "ctl-1", "ctl-5"]), &controls).expect("a raise waits");
+    let two = raise(&written(["ctl-5", "ctl-2", "ctl-1"]), &controls).expect("a raise waits");
+    assert_eq!(one, two, "the same nodes, in the same order");
+    assert_eq!(
+        one.waits_for
+            .iter()
+            .map(|waiting| waiting.node.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "ctl-0", "ctl-1", "ctl-2", "ctl-5", "w2", "w1", "ctl-9", "ctl-3"
+        ]
+    );
+}
