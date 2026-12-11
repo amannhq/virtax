@@ -49,7 +49,7 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
                 .iter()
                 .map(|stretch| stretch.pool.as_str())
         }))
-        .chain(state.segments().volumes())
+        .chain(state.place_volumes())
         .collect();
     let mut volumes = Vec::new();
     for name in names {
@@ -74,7 +74,7 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
             }
         }
         let mut used = 0;
-        for (_, at) in state.segments().taken().filter(|(on, _)| *on == name) {
+        for at in state.segments().taken_on(name) {
             let (node, size) = match holder(name, at) {
                 Some((node, size)) => (Some(node), size),
                 None => (None, common),
