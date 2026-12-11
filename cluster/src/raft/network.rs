@@ -371,3 +371,6 @@ mod bounded_tests;
 
 #[cfg(test)]
 mod compact_tests;
+
+#[cfg(test)]
+mod restore_tests;
