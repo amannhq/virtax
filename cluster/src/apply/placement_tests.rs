@@ -266,6 +266,7 @@ fn a_worker_a_caller_names_is_checked_and_a_move_goes_where_there_is_room() {
             machine: String::from("m10"),
             to: String::from(to),
             held_still_at_most: None,
+            draining: String::new(),
         }))
     };
     let here: proto::Placed = done(apply(&mut state, moving("big")));
@@ -604,4 +605,137 @@ fn of_workers_with_the_same_room_the_pick_is_the_one_that_joined_first_and_a_rej
         .filter_map(member_name)
         .collect();
     assert_eq!(order, ["wc", "wa", "wb"]);
+}
+
+/// What a worker's machines are given, as a walk of every machine counted
+/// it before the index.
+fn given_by_walk(state: &State, worker: &str) -> u64 {
+    state
+        .table::<Machines>()
+        .in_order()
+        .filter(|machine| {
+            let here = machine.on.as_deref() == Some(worker)
+                && matches!(machine.wanted(), Phase::Running | Phase::Paused);
+            here || machine.moving.as_deref() == Some(worker)
+        })
+        .filter_map(|machine| machine.shape.as_ref())
+        .map(|shape| shape.memory)
+        .fold(0, u64::saturating_add)
+}
+
+#[test]
+fn what_a_worker_is_given_is_counted_by_its_index_as_a_walk_of_every_machine_counted_it() {
+    let mut state = two_workers();
+    let agree = |state: &State, what: &str| {
+        for name in ["big", "small", "other"] {
+            assert_eq!(
+                place::given_to(state, name),
+                given_by_walk(state, name),
+                "{what}: {name}"
+            );
+        }
+    };
+    make(&mut state, 6);
+    agree(&state, "made");
+    done::<proto::Placed>(report(
+        &mut state,
+        Reported::Transition(proto::Transition {
+            machine: String::from("m0"),
+            to: Phase::Running as i32,
+            on: String::from("big"),
+        }),
+    ));
+    agree(&state, "one running");
+    worker(&mut state, "other", 16, 20 << 30);
+    strict(&mut state);
+    let _ = apply(
+        &mut state,
+        change(Change::MoveMachine(proto::MoveMachine {
+            machine: String::from("m0"),
+            to: String::from("other"),
+            held_still_at_most: None,
+            draining: String::new(),
+        })),
+    );
+    agree(&state, "one moving");
+    let _ = apply(
+        &mut state,
+        change(Change::StopMachine(proto::StopMachine {
+            machine: String::from("m1"),
+            force: true,
+            grace: 0,
+        })),
+    );
+    agree(&state, "one stopped");
+    let _ = apply(
+        &mut state,
+        change(Change::RemoveMachine(proto::RemoveMachine {
+            machine: String::from("m2"),
+        })),
+    );
+    agree(&state, "one removed");
+}
+
+fn asked_by_a_drain(machine: &str, draining: &str) -> proto::Change {
+    change(Change::MoveMachine(proto::MoveMachine {
+        machine: String::from(machine),
+        to: String::new(),
+        held_still_at_most: None,
+        draining: String::from(draining),
+    }))
+}
+
+fn running_on_small(state: &mut State, machine: &str, disk_id: &str) {
+    disk(state, disk_id);
+    done::<proto::Placed>(apply(state, bare_machine(machine, disk_id, "small")));
+    done::<proto::Placed>(report(
+        state,
+        Reported::Transition(proto::Transition {
+            machine: String::from(machine),
+            to: Phase::Running as i32,
+            on: String::from("small"),
+        }),
+    ));
+}
+
+/// A move a drain asked for names the draining worker: from the fifth
+/// rules it is refused when that worker does not drain, or when the machine
+/// is no longer on it; below them it is taken as any move is.
+#[test]
+fn a_move_a_drain_asked_for_is_refused_from_the_fifth_rules_unless_the_machine_is_still_on_the_draining_worker()
+ {
+    for rules in [4, 5] {
+        let mut state = State::from(proto::State {
+            rules,
+            ..Default::default()
+        });
+        worker(&mut state, "big", 16, 20 << 30);
+        worker(&mut state, "small", 8, 10 << 30);
+        strict(&mut state);
+        running_on_small(&mut state, "m0", "d0");
+        running_on_small(&mut state, "m1", "d1");
+        let not_draining = apply(&mut state, asked_by_a_drain("m0", "small"));
+        let _ = apply(
+            &mut state,
+            change(Change::Drain(proto::DrainNode {
+                node: String::from("small"),
+            })),
+        );
+        let not_on_it = apply(&mut state, asked_by_a_drain("m1", "big"));
+        let fifth = crate::rules::fifth(&state);
+        assert_eq!(
+            matches!(not_draining, Outcome::Refused(_)),
+            fifth,
+            "rules {rules}: a worker that does not drain"
+        );
+        assert_eq!(
+            matches!(not_on_it, Outcome::Refused(_)),
+            fifth,
+            "rules {rules}: a worker the machine is not on"
+        );
+        if fifth {
+            let placed: proto::Placed = done(apply(&mut state, asked_by_a_drain("m1", "small")));
+            assert_eq!(placed.moving.as_deref(), Some("big"));
+        }
+    }
 }

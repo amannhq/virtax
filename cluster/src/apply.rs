@@ -2239,13 +2239,22 @@ fn range_free(state: &State, range: &str) -> Result<(), Refusal> {
         }
         .into()
     };
-    for network in state.table::<Networks>().in_order() {
-        if let Some(other) = network.range.as_deref().and_then(block_of)
-            && block.0 < other.0.saturating_add(other.1)
-            && other.0 < block.0.saturating_add(block.1)
-        {
-            return Err(taken(Some(network.id.clone()), None));
-        }
+    let mut overlapping = state.table::<Networks>().in_order().filter(|network| {
+        network
+            .range
+            .as_deref()
+            .and_then(block_of)
+            .is_some_and(|other| {
+                block.0 < other.0.saturating_add(other.1)
+                    && other.0 < block.0.saturating_add(block.1)
+            })
+    });
+    let named = match crate::rules::fifth(state) {
+        true => overlapping.min_by(|one, other| one.id.cmp(&other.id)),
+        false => overlapping.next(),
+    };
+    if let Some(network) = named {
+        return Err(taken(Some(network.id.clone()), None));
     }
     if let Some(address) = machines(state)
         .flat_map(|machine| nets(machine.shape.as_ref()))
@@ -3078,6 +3087,16 @@ fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
     }
     settled(state, &change.machine)?;
     let machine = machine_at(state, &change.machine)?;
+    if crate::rules::fifth(state) && !change.draining.is_empty() {
+        let still_on = machine.on.as_deref() == Some(change.draining.as_str());
+        let still_drains = state
+            .table::<Members>()
+            .get(&change.draining)
+            .is_some_and(|member| member.membership() == proto::Membership::Draining);
+        if !still_on || !still_drains {
+            return Err(wrong_phase(machine.phase()));
+        }
+    }
     let wanted = machine.wanted();
     if !matches!(wanted, Phase::Running | Phase::Paused) {
         return Err(wrong_phase(wanted));
@@ -3799,6 +3818,9 @@ fn start_session(state: &mut State, change: proto::StartSession) -> Applied {
         until: change.until,
     });
     state.delete::<crate::state::Sessions>(&change.hash);
+    if crate::rules::fifth(state) {
+        let Ok(_) = state.put::<crate::state::People>(person.clone());
+    }
     let Ok(_) = state.put::<crate::state::Sessions>(proto::KeptSession {
         person: Some(person),
         hash: change.hash,
@@ -4350,7 +4372,9 @@ fn settle_points(state: &mut State) {
         .map(|disk| disk.id.clone())
         .collect();
     for id in ready_disks {
-        update_disk(state, &id, |disk| disk.ready = true);
+        if disk_at(state, &id).is_ok_and(|disk| !disk.ready) {
+            update_disk(state, &id, |disk| disk.ready = true);
+        }
     }
 }
 
@@ -5772,6 +5796,7 @@ mod tests {
                 machine: String::from("m1"),
                 to: String::from(to),
                 held_still_at_most: None,
+                draining: String::new(),
             }))
         };
         let here: proto::Placed = done(apply_to(&mut state, move_to(&on)));
