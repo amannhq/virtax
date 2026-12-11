@@ -406,3 +406,51 @@ fn every_write_of_a_disk_in_place_answers_the_disk_as_written() {
         );
     }
 }
+
+#[test]
+fn the_settle_after_a_change_reads_only_the_settling_and_waiting_disks_and_walks_none() {
+    let mut state = State::default();
+    for n in 0..1_000 {
+        put_disk(
+            &mut state,
+            model::Disk {
+                id: format!("dsk_ready_{n:04}"),
+                ready: true,
+                ..Default::default()
+            },
+        );
+    }
+    for id in ["dsk_s2", "dsk_s1", "dsk_s3"] {
+        put_disk(
+            &mut state,
+            model::Disk {
+                id: String::from(id),
+                ..Default::default()
+            },
+        );
+    }
+    put_disk(
+        &mut state,
+        model::Disk {
+            id: String::from("dsk_w"),
+            ready: true,
+            waiting: Some(String::from("fetching its image")),
+            ..Default::default()
+        },
+    );
+    let cost = crate::state::cost_of(|| {
+        settle_copies(&mut state);
+        forget_disks_waiting(&mut state);
+    });
+    assert!(cost.fits(12, 0), "{cost:?}");
+    assert_eq!(disk_at(&state, "dsk_w").expect("the disk").waiting, None);
+    assert_eq!(
+        state
+            .table::<Disks>()
+            .settling()
+            .map(|disk| disk.id.as_str())
+            .collect::<Vec<_>>(),
+        ["dsk_s2", "dsk_s1", "dsk_s3"],
+        "the settling disks in the order they were made"
+    );
+}

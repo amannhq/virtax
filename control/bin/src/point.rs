@@ -1,6 +1,6 @@
 use tonic::{Request, Response, Status};
 use virtax_cluster::proto::{RemovePoint, Removed, UpdatePoint, change::Change};
-use virtax_cluster::state::Points;
+use virtax_cluster::state::{ByOf, Points};
 use virtax_control_api::point::point_server::Point as Service;
 use virtax_control_api::point::{
     GetRequest, ListAnswer, ListRequest, ReadyRequest, RemoveAnswer, RemoveRequest, UpdateRequest,
@@ -43,13 +43,19 @@ fn readied(state: &virtax_cluster::state::State, id: &str) -> Option<Result<Poin
 
 /// The points `request` asks for, in the order the state holds them.
 fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> ListAnswer {
-    let points = state
-        .table::<Points>()
-        .in_order()
-        .filter(|&point| request.of.as_ref().is_none_or(|of| &point.of == of))
-        .filter(|&point| matches(point, request.matching.as_ref()))
-        .cloned()
-        .collect();
+    let table = state.table::<Points>();
+    let points = match &request.of {
+        Some(of) => table
+            .by_in_order::<ByOf>(of.clone()..=of.clone())
+            .filter(|&point| matches(point, request.matching.as_ref()))
+            .cloned()
+            .collect(),
+        None => table
+            .in_order()
+            .filter(|&point| matches(point, request.matching.as_ref()))
+            .cloned()
+            .collect(),
+    };
     ListAnswer { points }
 }
 

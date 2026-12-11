@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -23,12 +24,33 @@ use crate::Error;
 // iproute2's rt_protos gives it no name.
 const OURS: u8 = 157;
 const MAIN: u8 = 254;
+const LOCAL: u8 = 255;
 const HOST_PREFIX: u8 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Tunnel { port: u16 },
     Dummy,
+}
+
+/// What the host takes for its own: single addresses, and the ranges wider
+/// than one address its local table delivers here.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Here {
+    pub(crate) addresses: BTreeSet<Ipv4Addr>,
+    pub(crate) ranges: BTreeSet<Range>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Range {
+    pub(crate) first: Ipv4Addr,
+    pub(crate) length: u8,
+}
+
+impl std::fmt::Display for Range {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.first, self.length)
+    }
 }
 
 pub(crate) struct Netlink {
@@ -277,6 +299,81 @@ impl Netlink {
             .collect())
     }
 
+    /// Every IPv4 address of every device of the host: each one's own
+    /// address and its broadcast address.
+    /// Every IPv4 address the host takes for its own: each address of each
+    /// device with its broadcast address, and everything the kernel's local
+    /// table delivers here, as local or broadcast, but the blocks the
+    /// programs take for the host's own whatever the tables say (0/8, 127/8,
+    /// 224/4 and above).
+    pub(crate) fn every_address(&mut self) -> Result<Here, Error> {
+        let mut request = AddressMessage::default();
+        request.header.family = AddressFamily::Inet;
+        let answers = self.dump(
+            "reading the host's addresses",
+            RouteNetlinkMessage::GetAddress(request),
+        )?;
+        let mut here = Here {
+            addresses: answers
+                .into_iter()
+                .filter_map(|answer| match answer {
+                    RouteNetlinkMessage::NewAddress(address) => Some(address.attributes),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|attribute| match attribute {
+                    AddressAttribute::Local(IpAddr::V4(address))
+                    | AddressAttribute::Broadcast(address) => Some(address),
+                    _ => None,
+                })
+                .collect(),
+            ranges: BTreeSet::new(),
+        };
+        let mut request = RouteMessage::default();
+        request.header.address_family = AddressFamily::Inet;
+        let answers = self.dump(
+            "reading the host's local table",
+            RouteNetlinkMessage::GetRoute(request),
+        )?;
+        for route in answers.into_iter().filter_map(|answer| match answer {
+            RouteNetlinkMessage::NewRoute(route)
+                if route.header.table == LOCAL
+                    && matches!(route.header.kind, RouteType::Local | RouteType::Broadcast) =>
+            {
+                Some(route)
+            }
+            _ => None,
+        }) {
+            let Some(destination) = route
+                .attributes
+                .iter()
+                .find_map(|attribute| match attribute {
+                    RouteAttribute::Destination(RouteAddress::Inet(destination)) => {
+                        Some(*destination)
+                    }
+                    _ => None,
+                })
+            else {
+                continue;
+            };
+            if matches!(destination.octets()[0], 0 | 127 | 224..) {
+                continue;
+            }
+            match route.header.destination_prefix_length {
+                HOST_PREFIX.. => {
+                    here.addresses.insert(destination);
+                }
+                length => {
+                    here.ranges.insert(Range {
+                        first: destination,
+                        length,
+                    });
+                }
+            }
+        }
+        Ok(here)
+    }
+
     fn address(index: u32, address: Ipv4Addr) -> AddressMessage {
         let mut message = AddressMessage::default();
         message.header.family = AddressFamily::Inet;
@@ -383,4 +480,59 @@ pub(crate) enum Change {
     QueueLength(u32),
     Hardware(virtax_network_maps::Hardware),
     NoIpv6,
+}
+
+/// The host's address and route changes, as the kernel tells them: subscribed before
+/// the first look at the addresses, so that no change made after it is
+/// missed.
+pub(crate) struct AddressChanges {
+    socket: Socket,
+}
+
+// RTNLGRP_IPV4_IFADDR and RTNLGRP_IPV4_ROUTE in linux/rtnetlink.h.
+const IPV4_ADDRESSES: u32 = 5;
+const IPV4_ROUTES: u32 = 7;
+
+impl AddressChanges {
+    pub(crate) fn subscribe() -> Result<Self, Error> {
+        let failed = |source| Error::Netlink {
+            action: "listening for the host's address changes".to_owned(),
+            source,
+        };
+        let mut socket = Socket::new(NETLINK_ROUTE).map_err(failed)?;
+        socket.bind_auto().map_err(failed)?;
+        socket.add_membership(IPV4_ADDRESSES).map_err(failed)?;
+        socket.add_membership(IPV4_ROUTES).map_err(failed)?;
+        let wait = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 200_000,
+        };
+        // SAFETY: wait is a timeval that lives across the call, its size given.
+        let set = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&socket),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&raw const wait).cast(),
+                libc::socklen_t::try_from(size_of::<libc::timeval>()).unwrap_or(0),
+            )
+        };
+        if set != 0 {
+            return Err(failed(io::Error::last_os_error()));
+        }
+        Ok(Self { socket })
+    }
+
+    /// Waits a little for a change: whether one came (or some were lost, as
+    /// when the kernel had more than the socket held), so that the addresses
+    /// are to be read again.
+    pub(crate) fn changed(&mut self) -> bool {
+        match self.socket.recv_from_full() {
+            Ok((received, _)) => !received.is_empty(),
+            Err(error) => !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+        }
+    }
 }

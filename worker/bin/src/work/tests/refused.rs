@@ -34,6 +34,15 @@ async fn a_freeze_the_storage_server_refused_is_not_ordered_again_for_the_same_l
     let before = bench.here.lock().unwrap().freezes;
     state_freezes(&bench, "m.root.heard");
     until_freezes(&bench, before + 1).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !bench.shared.parts.link.heard.read(|heard| {
+            heard.frozen.get(&VolumeName::from("m.root")) == Some(&LayerName::from("m.root.heard"))
+        }) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the worker hears its storage server froze the volume, and says so to the cluster");
 
     bench.here.lock().unwrap().freezing_fails = true;
     state_freezes(&bench, "m.root.stale");

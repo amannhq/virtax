@@ -247,7 +247,21 @@ fn built(seen: &str) -> vmm::AsBuilt {
     }
 }
 
+/// Longer than any fetch of the tests' assets takes, however loaded the
+/// machine: for the tests about what follows a fetch, not about its bound.
+const AT_LEISURE: Duration = Duration::from_secs(600);
+
+/// The longest a test waits for what follows a whole fetch of its assets:
+/// copying and checking 66 MiB in a test build takes about 2 s on an idle
+/// machine and over 5 s under the suite's own load.
+const WHOLE_FETCH: Duration = Duration::from_secs(60);
+
 async fn arriving(seen: &str, source: Source) -> Arriving {
+    arriving_within(seen, source, AT_LEISURE).await
+}
+
+/// `arriving`, whose worker gives the machine's assets `within` to come.
+async fn arriving_within(seen: &str, source: Source, within: Duration) -> Arriving {
     let directory = tempfile::tempdir().unwrap();
     let local = Arc::new(
         Local::open(
@@ -387,7 +401,8 @@ async fn arriving(seen: &str, source: Source) -> Arriving {
         nets: nets(),
     })
     .unwrap()
-    .answering(asked);
+    .answering(asked)
+    .with_fetching_assets(within);
     let shared = worker.shared();
     let working = tokio::spawn(worker.work(stop.clone()));
     local
@@ -732,6 +747,29 @@ async fn assets_that_stall_on_the_way_hold_neither_the_switch_nor_the_carry_on_b
     arriving.end().await;
 }
 
+/// Assets whose sender stops in their middle and never goes on are given up
+/// once the bound of a fetch has passed: no vmm is built ahead, nothing is
+/// kept, and the machine moves the longer way, through a point.
+#[tokio::test]
+async fn assets_that_stop_coming_are_given_up_at_the_bound_of_a_fetch() {
+    let gained = gained(Gain::Library);
+    let mut arriving = arriving_within(
+        &gained.name,
+        Source::Stalls(gained.file.clone(), AT_LEISURE),
+        Duration::from_secs(1),
+    )
+    .await;
+    let (prepared, told) = arriving.prepared().await;
+    assert!(
+        matches!(&prepared, Prepared::Not(why) if why.contains("they did not come within 1 s")),
+        "{prepared:?}"
+    );
+    assert!(!told);
+    assert!(!arriving.built_ahead());
+    assert!(!arriving.kept(&gained.name).exists());
+    arriving.end().await;
+}
+
 /// Assets that come after the carry-on was decided are kept, but the vmm the
 /// carry-on uses as it was is not built ahead behind its back.
 #[tokio::test]
@@ -743,7 +781,7 @@ async fn assets_that_come_after_the_carry_on_is_decided_do_not_build_its_vmm_ahe
     let (prepared, _) = arriving.last_decided().await;
     assert!(matches!(prepared, Prepared::Not(_)), "{prepared:?}");
     let kept = arriving.kept(&gained.name);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(WHOLE_FETCH, async {
         while !kept.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -805,7 +843,7 @@ async fn a_build_ahead_after_the_fetch_that_never_answers_holds_nothing_back() {
     *arriving.processes.starts.gate.at.lock().unwrap() = Some(super::overtaken::Step::Prepare);
     arriving.first_said().await;
     tokio::time::timeout(
-        Duration::from_secs(10),
+        WHOLE_FETCH,
         arriving.processes.starts.gate.reached.cancelled(),
     )
     .await
@@ -849,7 +887,7 @@ async fn a_first_build_ahead_answered_after_the_decision_leaves_nothing_built_ah
         .await
         .expect("the pages are held");
     tokio::time::timeout(
-        Duration::from_secs(10),
+        WHOLE_FETCH,
         arriving.processes.starts.gate.reached.cancelled(),
     )
     .await

@@ -31,7 +31,7 @@ fn scanned<K: Kind, I: Index<K>>(table: &Table<K>) -> Vec<(I::Value, Vec<K::Key>
     by.into_iter().collect()
 }
 
-fn agrees<K: Kind, I: Index<K>>(table: &Table<K>, what: &str)
+pub(super) fn agrees<K: Kind, I: Index<K>>(table: &Table<K>, what: &str)
 where
     K::Indexes: Has<K, I>,
 {
@@ -51,7 +51,7 @@ fn placed<K: Held>(state: &State) -> BTreeMap<u64, K::Row> {
         .collect()
 }
 
-fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
+pub(super) fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
     assert_eq!(
         touched.kinds().any(|kind| kind == K::FIELD),
         placed::<K>(before) != placed::<K>(after),

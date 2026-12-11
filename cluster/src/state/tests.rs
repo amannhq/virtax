@@ -1641,9 +1641,11 @@ pub(in crate::state) struct Only(());
 const ONLY: Only = Only(());
 
 mod access;
+mod batch;
 mod bulk;
 mod bytes;
 mod derived;
+mod disks;
 pub(in crate::state) mod holdings;
 mod hosts_secrets_regions;
 mod images;
