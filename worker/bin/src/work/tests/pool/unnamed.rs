@@ -41,7 +41,10 @@ async fn up(place: u8) -> (Pool, Arc<crate::real::Real>) {
     pool.until("the disk is made", |pool| {
         let agreed = pool.agreed();
         !agreed.making.iter().any(|making| making.disk == "dsk-u")
-            && agreed.volumes.iter().any(|volume| volume.name == "dsk-u")
+            && agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from("dsk-u"))
+                .is_some()
     })
     .await;
     pool.until(

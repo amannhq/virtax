@@ -392,8 +392,8 @@ impl Pool {
         .expect("the change is agreed in time")
     }
 
-    fn agreed(&self) -> cluster::State {
-        cluster::State::clone(&self.control.repository().agreed().1)
+    fn agreed(&self) -> virtax_cluster::state::State {
+        virtax_cluster::state::State::clone(&self.control.repository().agreed().1)
     }
 
     /// The pieces each worker holds, as control has agreed them; checks that
@@ -414,6 +414,7 @@ impl Pool {
             }
         }
         agreed
+            .into_rest()
             .pools
             .into_iter()
             .map(|(node, pool)| (node, pool.stretches))
@@ -495,7 +496,10 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
         |pool| {
             let agreed = pool.agreed();
             !agreed.making.iter().any(|making| making.disk == "dsk-a")
-                && agreed.volumes.iter().any(|volume| volume.name == "dsk-a")
+                && agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from("dsk-a"))
+                .is_some()
         },
     )
     .await;
@@ -537,7 +541,10 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
     pool.until("the writer's disk is made", |pool| {
         let agreed = pool.agreed();
         !agreed.making.iter().any(|making| making.disk == "dsk-b")
-            && agreed.volumes.iter().any(|volume| volume.name == "dsk-b")
+            && agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from("dsk-b"))
+                .is_some()
     })
     .await;
     let writer = Arc::clone(&pool.workers[1]);
@@ -689,7 +696,10 @@ async fn a_worker_whose_segments_come_and_go_grants_again_where_they_were_given_
     pool.until("the disk is made", |pool| {
         let agreed = pool.agreed();
         !agreed.making.iter().any(|making| making.disk == "dsk-c")
-            && agreed.volumes.iter().any(|volume| volume.name == "dsk-c")
+            && agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from("dsk-c"))
+                .is_some()
     })
     .await;
     let writer = Arc::clone(&pool.workers[1]);

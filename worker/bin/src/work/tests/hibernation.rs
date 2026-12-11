@@ -1621,8 +1621,8 @@ async fn a_merge_cut_short_by_a_restart_is_finished_and_leaves_nothing_in_the_po
         .repository()
         .agreed()
         .1
-        .layers
-        .iter()
+        .table::<virtax_cluster::state::Layers>()
+        .in_order()
         .filter_map(|stored| match &stored.layer.as_ref()?.name {
             Some(cluster::stored_layer_name::Name::Memory(layer))
                 if layer.starts_with("mch-cut") && !named.contains(layer) =>
@@ -1739,9 +1739,8 @@ impl Staged {
         let (_, agreed) = self.control.repository().agreed();
         let chain = |volume: &str| -> Vec<String> {
             agreed
-                .volumes
-                .iter()
-                .find(|found| found.name == volume)
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from(volume))
                 .map(|found| {
                     found
                         .chain

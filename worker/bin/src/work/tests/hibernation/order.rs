@@ -180,9 +180,9 @@ async fn a_layer_saved_for_a_hibernation_called_off_stays_named_by_the_machine_a
         };
         assert!(
             state
-                .layers
-                .iter()
-                .any(|known| known.layer.as_ref() == Some(&name) && known.whole),
+                .table::<virtax_cluster::state::Layers>()
+                .get(&virtax_cluster::state::LayerKey::named(&name))
+                .is_some_and(|known| known.whole),
             "{layer} is still whole in the pool"
         );
         assert!(

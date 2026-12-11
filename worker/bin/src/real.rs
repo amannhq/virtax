@@ -1389,9 +1389,8 @@ fn refused_grant(agreed: &Agreed, granted: &cluster::reported::Granted, why: &st
     let machines: Vec<String> = match granted.to.as_ref().and_then(|layer| layer.name.as_ref()) {
         Some(stored_layer_name::Name::Disk(name)) => {
             let disks: Vec<&str> = agreed
-                .volumes
-                .iter()
-                .filter(|volume| volume.chain.iter().any(|held| held.layer == *name))
+                .table::<virtax_cluster::state::Volumes>()
+                .by::<virtax_cluster::state::VolumeByLayer>(name.clone()..=name.clone())
                 .map(|volume| volume.name.as_str())
                 .collect();
             agreed
@@ -1920,11 +1919,8 @@ impl Cluster for Real {
     fn memory_layer(&self, layer: &MemoryLayerName) -> Option<crate::cluster::MemoryFacts> {
         let light = self.cluster.repository().merged_light();
         light
-            .layers
-            .iter()
-            .find(|stored| {
-                matches!(layer_name(stored.layer.as_ref()), Some(AnyLayer::Memory(name)) if name == *layer)
-            })
+            .table::<virtax_cluster::state::Layers>()
+            .get(&virtax_cluster::state::LayerKey::Memory(layer.to_string()))
             .map(|stored| crate::cluster::MemoryFacts {
                 whole: stored.whole,
                 here: stored.here.iter().map(|node| node.as_str().into()).collect(),
@@ -2696,7 +2692,7 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         kek: fitted.kek.as_ref(),
         stores: &agreed.stores,
     };
-    for volume in &agreed.volumes {
+    for volume in agreed.table::<virtax_cluster::state::Volumes>().in_order() {
         let (frozen, live) = chain(&volume.chain);
         for layer in &frozen {
             state.layers.insert(
@@ -2753,7 +2749,7 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             region.layers.into_iter().map(move |layer| (layer, size))
         })
         .collect();
-    for stored in &agreed.layers {
+    for stored in agreed.table::<virtax_cluster::state::Layers>().in_order() {
         match layer_name(stored.layer.as_ref()) {
             Some(AnyLayer::Disk(name)) => {
                 let entry = state.layers.entry(name).or_insert_with(|| Layer {
@@ -3181,8 +3177,8 @@ mod tests {
 
     /// A cluster as large as a busy worker sees: `machines` machines with a
     /// disk of three layers each, and `segments` segments spread over them.
-    pub(crate) fn busy_cluster(machines: usize, segments: usize) -> cluster::State {
-        let mut state = cluster::State::default();
+    pub(crate) fn busy_cluster(machines: usize, segments: usize) -> Agreed {
+        let mut state = Agreed::default();
         for index in 0..machines {
             let disk = format!("dsk_{index:04}");
             let layers = [
@@ -3190,7 +3186,7 @@ mod tests {
                 format!("lyr_{index:04}_a"),
                 format!("lyr_{index:04}_b"),
             ];
-            state.volumes.push(cluster::Volume {
+            let Ok(_) = state.put::<virtax_cluster::state::Volumes>(cluster::Volume {
                 name: disk.clone(),
                 size: 10 << 30,
                 chain: vec![
@@ -3211,7 +3207,7 @@ mod tests {
                 ..Default::default()
             });
             for layer in &layers[..2] {
-                state.layers.push(cluster::StoredLayer {
+                let Ok(_) = state.put::<virtax_cluster::state::Layers>(cluster::StoredLayer {
                     layer: disk_name(layer),
                     whole: true,
                     here: Vec::new(),
@@ -3352,6 +3348,23 @@ mod tests {
         );
     }
 
+    /// The agreed state `rest` with `volumes` and `layers`, each in its
+    /// order.
+    fn agreed_of(
+        rest: cluster::State,
+        volumes: Vec<cluster::Volume>,
+        layers: Vec<cluster::StoredLayer>,
+    ) -> Agreed {
+        let mut agreed = Agreed::from(rest);
+        for volume in volumes {
+            let Ok(_) = agreed.put::<virtax_cluster::state::Volumes>(volume);
+        }
+        for layer in layers {
+            let Ok(_) = agreed.put::<virtax_cluster::state::Layers>(layer);
+        }
+        agreed
+    }
+
     fn disk_name(name: &str) -> Option<cluster::StoredLayerName> {
         Some(cluster::StoredLayerName {
             name: Some(stored_layer_name::Name::Disk(name.into())),
@@ -3360,35 +3373,13 @@ mod tests {
 
     #[test]
     fn the_cluster_state_reads_as_the_worker_state() {
-        let agreed = Agreed::from(cluster::State {
-            volumes: vec![cluster::Volume {
-                name: "dsk_a".into(),
-                size: 64 << 20,
-                chain: vec![
-                    ChainLayer {
-                        layer: "image".into(),
-                        is: chain_layer::Is::Frozen.into(),
-                    },
-                    ChainLayer {
-                        layer: "live".into(),
-                        is: chain_layer::Is::Live.into(),
-                    },
-                ],
-                open: None,
-                held: None,
-                left: None,
-            }],
+        let agreed = Agreed::from(agreed_of(cluster::State {
             segments: vec![cluster::Segment {
                 on: "storage-1".into(),
                 at: 0,
                 r#use: Some(segment::Use::Sealed(segment::Sealed {
                     layer: disk_name("image"),
                 })),
-            }],
-            layers: vec![cluster::StoredLayer {
-                layer: disk_name("image"),
-                whole: true,
-                here: Vec::new(),
             }],
             machines: vec![cluster::Placed {
                 id: "mch_a".into(),
@@ -3435,7 +3426,27 @@ mod tests {
                 digest: String::new(),
             }],
             ..Default::default()
-        });
+        }, vec![cluster::Volume {
+                name: "dsk_a".into(),
+                size: 64 << 20,
+                chain: vec![
+                    ChainLayer {
+                        layer: "image".into(),
+                        is: chain_layer::Is::Frozen.into(),
+                    },
+                    ChainLayer {
+                        layer: "live".into(),
+                        is: chain_layer::Is::Live.into(),
+                    },
+                ],
+                open: None,
+                held: None,
+                left: None,
+            }], vec![cluster::StoredLayer {
+                layer: disk_name("image"),
+                whole: true,
+                here: Vec::new(),
+            }]));
         let fitted = Fitted {
             kernel: "/kernel".into(),
             command_line: "plain".into(),
@@ -3741,16 +3752,14 @@ mod tests {
 
     #[test]
     fn a_segment_listed_twice_is_answered_once() {
-        let agreed = Agreed::from(cluster::State {
-            volumes: vec![image_volume("dsk_a", "image")],
+        let agreed = Agreed::from(agreed_of(cluster::State {
             segments: vec![sealed(0, "image"), sealed(64, "image"), sealed(0, "image")],
-            layers: vec![cluster::StoredLayer {
+            ..Default::default()
+        }, vec![image_volume("dsk_a", "image")], vec![cluster::StoredLayer {
                 layer: disk_name("image"),
                 whole: true,
                 here: Vec::new(),
-            }],
-            ..Default::default()
-        });
+            }]));
         let state = from_cluster(&agreed, &fitted());
         let (_, segments) = state.volume(&VolumeName::from("dsk_a")).unwrap();
         assert_eq!(segments.len(), 2);
@@ -3854,12 +3863,7 @@ mod tests {
 
     #[test]
     fn an_unresolved_disk_is_resolved_the_maker_makes_by_the_digest_and_the_others_wait() {
-        let agreed = Agreed::from(cluster::State {
-            volumes: vec![
-                only_live("dsk_new"),
-                image_volume("dsk_maker", "image-a3ed-1"),
-                image_volume("dsk_waiting", "image-a3ed-1"),
-            ],
+        let agreed = Agreed::from(agreed_of(cluster::State {
             images: vec![image_layer("image-a3ed-1", "dsk_maker")],
             making: vec![
                 from_image("dsk_new", ""),
@@ -3867,7 +3871,11 @@ mod tests {
                 from_image("dsk_waiting", DIGEST),
             ],
             ..Default::default()
-        });
+        }, vec![
+                only_live("dsk_new"),
+                image_volume("dsk_maker", "image-a3ed-1"),
+                image_volume("dsk_waiting", "image-a3ed-1"),
+            ], Vec::new()));
 
         let state = from_cluster(&agreed, &fitted());
 
@@ -3890,18 +3898,17 @@ mod tests {
 
     #[test]
     fn a_resolved_disk_whose_image_layer_nobody_makes_fails_with_a_reason() {
-        let agreed = Agreed::from(cluster::State {
-            volumes: vec![
-                image_volume("dsk_orphan", "image-a3ed-1"),
-                image_volume("dsk_lost", "image-b4fe-1"),
-            ],
+        let agreed = Agreed::from(agreed_of(cluster::State {
             images: vec![image_layer("image-a3ed-1", "dsk_removed")],
             making: vec![
                 from_image("dsk_orphan", DIGEST),
                 from_image("dsk_lost", "sha256:b4fe"),
             ],
             ..Default::default()
-        });
+        }, vec![
+                image_volume("dsk_orphan", "image-a3ed-1"),
+                image_volume("dsk_lost", "image-b4fe-1"),
+            ], Vec::new()));
 
         let state = from_cluster(&agreed, &fitted());
 
@@ -3937,18 +3944,12 @@ mod tests {
             whole: true,
             here: Vec::new(),
         };
-        let agreed = Agreed::from(cluster::State {
-            volumes: vec![
-                image_volume("dsk_made", "image-made-1"),
-                image_volume("dsk_unsized", "image-unsized-1"),
-                image_volume("dsk_half", "image-half-1"),
-            ],
+        let agreed = Agreed::from(agreed_of(cluster::State {
             segments: vec![
                 sealed(0, "image-made-1"),
                 sealed(64, "image-unsized-1"),
                 held(128, "image-half-1"),
             ],
-            layers: vec![whole("image-made-1"), whole("image-unsized-1")],
             images: vec![
                 made,
                 cluster::ImageLayer {
@@ -3966,7 +3967,11 @@ mod tests {
                 from_image("dsk_half", "sha256:half"),
             ],
             ..Default::default()
-        });
+        }, vec![
+                image_volume("dsk_made", "image-made-1"),
+                image_volume("dsk_unsized", "image-unsized-1"),
+                image_volume("dsk_half", "image-half-1"),
+            ], vec![whole("image-made-1"), whole("image-unsized-1")]));
 
         let state = from_cluster(&agreed, &fitted());
 
