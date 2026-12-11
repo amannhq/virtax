@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{layer_of, proto};
-use crate::state::places::{ByHolder, ByLayer, LayerKey};
+use crate::state::places::{ByHolder, ByLayer, CHUNK, LayerKey};
 use crate::state::{Derived, Places, State, Taken};
 use proto::segment::{Held, Use};
 
@@ -206,9 +206,31 @@ impl<'a> Segments<'a> {
     }
 
     /// How many of the places of pool volume `on` from `from` up to `to` are
-    /// held or sealed, each place listed counted: the places in it read.
+    /// held or sealed, each place listed counted: the counts of the grid's
+    /// chunks it covers whole read, and the places at its two edges.
     pub fn used_in(self, on: &str, from: u64, to: u64) -> usize {
-        usize::try_from(self.counted.pool_taken_in(on, from, to)).unwrap_or(usize::MAX)
+        let edge = |from: u64, to: u64| {
+            self.places
+                .listed_in(on, from, to)
+                .filter(|(_, place)| matches!(place.r#use, Some(Use::Held(_) | Use::Sealed(_))))
+                .count()
+        };
+        if from >= to {
+            return 0;
+        }
+        let (first, end) = (from.div_ceil(CHUNK), to / CHUNK);
+        let covered = first
+            .checked_mul(CHUNK)
+            .zip(end.checked_mul(CHUNK))
+            .filter(|_| first < end);
+        let Some((whole_from, whole_to)) = covered else {
+            return edge(from, to);
+        };
+        let whole =
+            usize::try_from(self.counted.pool_taken_chunks(on, first, end)).unwrap_or(usize::MAX);
+        whole
+            .saturating_add(edge(from, whole_from))
+            .saturating_add(edge(whole_to, to))
     }
 
     /// How many places of pool volume `on` are held or sealed, each place

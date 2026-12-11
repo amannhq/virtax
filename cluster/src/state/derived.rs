@@ -164,9 +164,9 @@ pub struct Derived {
     /// The pool's places held and sealed, by pool volume and use, each place
     /// listed counted: fed by the places.
     pub(super) pool_uses: Counted<(String, Taken)>,
-    /// The pool's places held and sealed, by pool volume and where they lie,
-    /// each place listed counted: fed by the places.
-    pub(super) pool_taken: Counted<(String, u64)>,
+    /// The pool's places held and sealed, by pool volume and the chunk of
+    /// the grid they lie in, each place listed counted: fed by the places.
+    pub(super) pool_chunks: Counted<(String, u64)>,
 }
 
 /// How a place of the pool that is not free is used.
@@ -191,13 +191,14 @@ impl Derived {
         self.pool_uses.count(&(String::from(on), taken))
     }
 
-    /// How many places of pool volume `on` from `from` up to `to` are held
-    /// or sealed, each place listed counted: the places in it read.
-    pub fn pool_taken_in(&self, on: &str, from: u64, to: u64) -> u64 {
+    /// How many places of pool volume `on` in the chunks `from` up to `to`
+    /// of its grid are held or sealed, each place listed counted: the
+    /// chunks' counts read.
+    pub fn pool_taken_chunks(&self, on: &str, from: u64, to: u64) -> u64 {
         if from >= to {
             return 0;
         }
-        self.pool_taken
+        self.pool_chunks
             .within((String::from(on), from)..(String::from(on), to))
             .map(|(_, count)| count)
             .sum()

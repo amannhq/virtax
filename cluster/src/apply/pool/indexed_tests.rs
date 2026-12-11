@@ -170,7 +170,7 @@ fn the_pool_s_figures_are_what_walking_every_place_finds() {
         let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let places = (0..dice.roll(400)).map(|_| proto::Segment {
             on: format!("storage-{}", dice.roll(2) + 1),
-            at: (dice.roll(160) << 26) + if dice.roll(10) == 0 { 4096 } else { 0 },
+            at: (dice.roll(5_000) << 26) + if dice.roll(10) == 0 { 4096 } else { 0 },
             r#use: Some(match dice.roll(3) {
                 0 => held(&format!("w{}", dice.roll(2)), "d0"),
                 1 => Use::Sealed(proto::segment::Sealed {
@@ -182,11 +182,11 @@ fn the_pool_s_figures_are_what_walking_every_place_finds() {
         let places: Vec<proto::Segment> = places.collect();
         let stretches = (0..dice.roll(4))
             .map(|_| {
-                let from = dice.roll(160) << 26;
+                let from = (dice.roll(5_000) << 26) + if dice.roll(6) == 0 { 4096 } else { 0 };
                 proto::PoolStretch {
                     pool: format!("storage-{}", dice.roll(2) + 1),
                     from,
-                    to: from + (dice.roll(60) << 26),
+                    to: from + (dice.roll(3_000) << 26),
                 }
             })
             .collect();
@@ -235,6 +235,25 @@ fn the_pool_s_figures_are_what_walking_every_place_finds() {
             })
             .collect();
         assert_eq!(pieces, pieces_scanned, "seed {seed}");
+        for _ in 0..40 {
+            let from = (dice.roll(6_000) << 26) + dice.roll(3) * 4096;
+            let to = from + (dice.roll(4_000) << 26) + dice.roll(3) * 4096;
+            let on = format!("storage-{}", dice.roll(2) + 1);
+            let scanned = state
+                .segments()
+                .iter()
+                .filter(|place| {
+                    place.on == on
+                        && (from..to).contains(&place.at)
+                        && matches!(place.r#use, Some(Use::Held(_) | Use::Sealed(_)))
+                })
+                .count();
+            assert_eq!(
+                state.segments().used_in(&on, from, to),
+                scanned,
+                "seed {seed}: {on} from {from} to {to}"
+            );
+        }
     }
 }
 
@@ -258,13 +277,24 @@ fn the_pool_s_figures_read_the_places_they_count_and_walk_none() {
         assert!(super::super::pool_of(&state, "w1").is_some());
     });
     assert!(
-        free.fits(4, 0),
-        "a worker's free room reads the used places of its stretches: {free:?}"
+        free.fits(8, 0),
+        "a worker's free room reads the places listed at its stretches' edges: {free:?}"
     );
-    let piece = cost_of(|| {
+    let edges = cost_of(|| {
         assert_eq!(state.segments().used_in("storage-1", 8 << 26, 16 << 26), 4);
     });
-    assert!(piece.fits(4, 0), "a piece's used places: {piece:?}");
+    assert!(
+        edges.fits(8, 0),
+        "a stretch within a chunk reads the places listed in it: {edges:?}"
+    );
+    let chunk = crate::state::places::CHUNK;
+    let piece = cost_of(|| {
+        assert_eq!(state.segments().used_in("storage-1", chunk, 2 * chunk), 512);
+    });
+    assert!(
+        piece.fits(1, 0),
+        "a whole piece of the pool reads one count, not its 1,024 places: {piece:?}"
+    );
     let counts = cost_of(|| {
         assert_eq!(state.segments().counts().len(), 1);
     });

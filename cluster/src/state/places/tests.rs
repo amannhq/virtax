@@ -478,7 +478,9 @@ fn what_the_places_feed_is_what_their_rows_make_after_every_write() {
                 };
                 if let Some(taken) = taken {
                     wanted.pool_uses.add((place.on.clone(), taken));
-                    wanted.pool_taken.add((place.on.clone(), place.at));
+                    wanted
+                        .pool_chunks
+                        .add((place.on.clone(), place.at / super::CHUNK));
                 }
             }
             wanted
