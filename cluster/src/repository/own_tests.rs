@@ -53,7 +53,7 @@ fn chain(layers: &[(&str, proto::chain_layer::Is)]) -> Vec<proto::ChainLayer> {
 /// (written) and 2 (granted, never written); disk c1, copied from d1, waits
 /// for l0 to be whole. Point p1 of m1 is taken and not kept yet; its state
 /// is at places 3 (written) and 4 (granted, never written).
-fn agreed() -> crate::state::State {
+fn agreed() -> State {
     use proto::chain_layer::Is;
     let mut machine = proto::Placed {
         id: String::from("m1"),
@@ -62,7 +62,7 @@ fn agreed() -> crate::state::State {
     };
     machine.set_phase(model::Phase::Running);
     machine.set_wanted(model::Phase::Running);
-    let mut agreed = crate::state::State::from(proto::State {
+    let mut agreed = State::from(proto::State {
         rules: 4,
         reported: vec![proto::ReportsUpTo {
             node: String::from("w1"),
@@ -170,7 +170,7 @@ fn a_pending_whole_or_kept_naming_its_places_is_in_both_views_as_the_agreed_chan
             matches!(applied, apply::Outcome::Done(_)),
             "{case}: {applied:?}"
         );
-        expected.reported.clone_from(&agreed().reported);
+        expected.reported = agreed().reported.clone();
         assert!(
             expected != agreed(),
             "{case}: the agreed change changes the state"

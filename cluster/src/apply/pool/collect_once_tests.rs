@@ -171,8 +171,8 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
     }
     let mut before = state.clone();
     collect_at_f18a98c6(&mut before);
-    let start = std::mem::take(state);
-    let mut now = start.clone();
+    let start = state.clone();
+    let mut now = state.clone();
     collect(&mut now);
     assert!(
         now == before,
@@ -312,7 +312,7 @@ fn joined(state: &mut State, seen: &mut Seen) {
 
 /// One change of the run, picked at random among making, granting, regions,
 /// points taken, hibernating and waking, stopping and removing.
-fn next(state: &proto::State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
+fn next(state: &State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
     let machine = (!state.machines.is_empty())
         .then(|| state.machines[dice.below(state.machines.len())].id.clone());
     let memory_name = format!("mem{}", dice.roll(12));

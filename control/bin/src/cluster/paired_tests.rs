@@ -512,13 +512,13 @@ fn state(dice: &mut Dice) -> State {
 fn shake_disks(dice: &mut Dice, state: &mut State, fresh: impl Fn(&mut Dice) -> String) {
     use virtax_machine::proto::Disk;
     let listed: Vec<Disk> = state.table::<Disks>().in_order().cloned().collect();
-    for mut disk in listed.iter().cloned() {
+    for disk in &listed {
         if dice.chance(15) {
-            match dice.roll(2) {
+            let edit = dice.roll(2);
+            state.update::<Disks, _>(&disk.id, |disk| match edit {
                 0 => disk.ready = !disk.ready,
                 _ => disk.size += 1,
-            }
-            let Ok(_) = state.put::<Disks>(disk);
+            });
         }
     }
     if !listed.is_empty() && dice.chance(25) {
@@ -812,7 +812,7 @@ fn pairing_finds_what_ordered_maps_found() {
 #[test]
 fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
     use virtax_cluster::proto::{change::Change as Kind, reported::Reported};
-    let apply = |state: &mut State, change: Kind| {
+    let apply = |state: &mut virtax_cluster::state::State, change: Kind| {
         virtax_cluster::apply::apply_to(
             state,
             virtax_cluster::proto::Change {
@@ -827,11 +827,11 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
         })
     };
     let mut dice = Dice(3);
-    let mut state = State::default();
+    let mut state = virtax_cluster::state::State::default();
     let mut told = 0;
     for step in 0..3_000u64 {
         let machines = state.machines.len() as u64;
-        let some_machine = |dice: &mut Dice, state: &State| {
+        let some_machine = |dice: &mut Dice, state: &virtax_cluster::state::State| {
             state
                 .machines
                 .get(usize::try_from(dice.roll(machines)).expect("small"))

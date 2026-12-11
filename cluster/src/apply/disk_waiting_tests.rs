@@ -24,9 +24,7 @@ fn first(state: &State) -> &model::Disk {
 }
 
 fn ready(state: &mut State, ready: bool) {
-    let mut disk = first(state).clone();
-    disk.ready = ready;
-    put_disk(state, disk);
+    update_disk(state, "dsk_1", |disk| disk.ready = ready);
 }
 
 #[test]
