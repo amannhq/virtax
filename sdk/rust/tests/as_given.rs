@@ -116,8 +116,78 @@ async fn a_number_its_field_carries_goes_out_as_it_was_given() {
         .try_into()
         .unwrap();
     assert_eq!(moved.held_still_at_most, Some(50));
-    assert_eq!(Bytes::tib(u16::MAX).get(), u64::from(u16::MAX) << 40);
-    assert_eq!(Bytes::gib(u32::MAX).get(), u64::from(u32::MAX) << 30);
+    assert_eq!(Bytes::tib(1 << 23).get(), 1 << 63);
+}
+
+#[tokio::test]
+async fn a_size_worked_out_past_what_a_field_holds_is_kept_whole_and_refused_at_send() {
+    let (fake, client) = Fake::start().await;
+    fake.state.put(placed("mch_1", model::Phase::Running));
+    let past = Bytes::tib(1 << 24);
+    let whole = 1_u128 << 64;
+    assert_eq!(past.whole(), whole);
+    assert_eq!(past.get(), u64::MAX);
+    assert_eq!(past.to_string(), "16777216 TiB");
+    assert_eq!(Bytes::gib(u64::MAX).whole(), u128::from(u64::MAX) << 30);
+    let given = || ("memory".to_owned(), Given::Total(whole));
+    assert_eq!(
+        refused(client.disks().create(past).await),
+        ("size".to_owned(), Given::Total(whole))
+    );
+    assert_eq!(
+        refused(client.disk("dsk_1").grow(past).await),
+        ("size".to_owned(), Given::Total(whole))
+    );
+    assert_eq!(
+        refused(
+            client
+                .machines()
+                .create_oci("dsk_boot", virtax::Size::new(1, past))
+                .await
+        ),
+        given()
+    );
+    assert_eq!(
+        refused(
+            client
+                .machines()
+                .create_oci("dsk_boot", virtax::Size::new(1, past))
+                .wait()
+                .await
+        ),
+        given()
+    );
+    assert_eq!(
+        refused(
+            client
+                .machines()
+                .create_efi(
+                    "dsk_boot",
+                    virtax::Size::new(1, Bytes::gib(1)).most(virtax::Most::default().memory(past))
+                )
+                .await
+        ),
+        given()
+    );
+    assert_eq!(
+        refused(client.machine("mch_1").resize().memory(past).await),
+        given()
+    );
+    assert_eq!(
+        refused(client.machine("mch_1").add_memory(past).await),
+        ("memory".to_owned(), Given::Total(whole + (1 << 30)))
+    );
+    assert!(
+        !fake.methods().iter().any(|method| [
+            "Disk.Create",
+            "Disk.Grow",
+            "Machine.Create",
+            "Machine.Resize"
+        ]
+        .contains(&method.as_str())),
+        "{:?}",
+        fake.methods()
+    );
 }
 
 #[test]

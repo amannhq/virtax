@@ -426,7 +426,7 @@ impl MachineHandle {
     /// As [`get`](Self::get) and [`resize`](Self::resize).
     pub async fn add_memory(&self, more: Bytes) -> Result<Machine, Error> {
         let now = self.get().await?;
-        let total = u128::from(now.shape.memory.get()) + u128::from(more.get());
+        let total = now.shape.memory.whole() + more.whole();
         self.resize()
             .memory(Bytes::new(wire::as_given("memory", Carried::Total(total))?))
             .await
@@ -648,7 +648,10 @@ macro_rules! creating {
 
         /// Makes the machine, then waits until it runs: see [`Arriving`].
         pub fn wait(self) -> Arriving {
-            let (client, request) = self.into_request();
+            let (client, request) = match self.into_request() {
+                Ok(asked) => asked,
+                Err(refused) => return Arriving::refused(refused),
+            };
             Arriving::new(
                 client.clone(),
                 None,
@@ -746,15 +749,17 @@ impl CreateOci {
         self
     }
 
-    fn into_request(self) -> (Client, api::CreateRequest) {
-        self.common
+    fn into_request(self) -> Result<(Client, api::CreateRequest), Error> {
+        let size = self.size.wire()?;
+        Ok(self
+            .common
             .request(virtax_machine::proto::start::From::Oci(Box::new(
                 virtax_machine::proto::FromOci {
                     disk: self.boot.into(),
-                    size: Some(self.size.wire()),
+                    size: Some(size),
                     inside: Some(self.inside.wire()),
                 },
-            )))
+            ))))
     }
 }
 
@@ -777,13 +782,14 @@ impl CreateEfi {
         self
     }
 
-    fn into_request(self) -> (Client, api::CreateRequest) {
-        self.common.request(virtax_machine::proto::start::From::Efi(
+    fn into_request(self) -> Result<(Client, api::CreateRequest), Error> {
+        let size = self.size.wire()?;
+        Ok(self.common.request(virtax_machine::proto::start::From::Efi(
             virtax_machine::proto::FromEfi {
                 disk: self.boot.into(),
-                size: Some(self.size.wire()),
+                size: Some(size),
             },
-        ))
+        )))
     }
 }
 
@@ -800,21 +806,22 @@ pub struct CreateFromPoint {
 impl CreateFromPoint {
     creating!();
 
-    fn into_request(self) -> (Client, api::CreateRequest) {
-        self.common
+    fn into_request(self) -> Result<(Client, api::CreateRequest), Error> {
+        Ok(self
+            .common
             .request(virtax_machine::proto::start::From::Point(
                 virtax_machine::proto::FromPoint {
                     point: self.point.into(),
                     disk: self.boot.into(),
                 },
-            ))
+            )))
     }
 }
 
 macro_rules! created {
     ($builder:ty) => {
         sends!($builder => Machine, |this| {
-            let (client, request) = this.into_request();
+            let (client, request) = this.into_request()?;
             let placed = client.services.machine.clone().create(request).await?;
             Ok(Machine::from_wire(placed.into_inner()))
         });
@@ -1163,7 +1170,7 @@ sends!(Resize => Machine, |this| {
     let request = api::ResizeRequest {
         machine: this.id.into(),
         cpus: this.cpus,
-        memory: this.memory.map(Bytes::get),
+        memory: this.memory.map(|memory| memory.sent("memory")).transpose()?,
     };
     let placed = this.client.services.machine.clone().resize(request).await?;
     Ok(Machine::from_wire(placed.into_inner()))

@@ -64,7 +64,7 @@ fn object<S: Serializer>(serializer: S) -> Result<Object<S::SerializeMap>, S::Er
 
 impl Serialize for Bytes {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u64(self.get())
+        serializer.serialize_u128(self.whole())
     }
 }
 
