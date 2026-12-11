@@ -115,10 +115,12 @@ fn provable(state: &State, hostnames: &[String], challenge: configuration::Chall
     let alive = ingress_alive(state);
     match challenge {
         configuration::Challenge::Dns01 => {
-            let answered = state
-                .table::<virtax_cluster::state::Listeners>()
-                .in_order()
-                .any(|listener| listener.dns.is_some() && alive.contains(listener.node.as_str()));
+            let listeners = state.table::<virtax_cluster::state::Listeners>();
+            let answered = alive.iter().any(|node| {
+                listeners
+                    .get(&String::from(*node))
+                    .is_some_and(|listener| listener.dns.is_some())
+            });
             answered
                 && hostnames.iter().all(|name| {
                     state
@@ -147,10 +149,12 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
     let alive = ingress_alive(state);
     match challenge {
         configuration::Challenge::Dns01 => {
-            let answered = state
-                .table::<virtax_cluster::state::Listeners>()
-                .in_order()
-                .any(|listener| listener.dns.is_some() && alive.contains(listener.node.as_str()));
+            let listeners = state.table::<virtax_cluster::state::Listeners>();
+            let answered = alive.iter().any(|node| {
+                listeners
+                    .get(&String::from(*node))
+                    .is_some_and(|listener| listener.dns.is_some())
+            });
             std::iter::once(answered)
                 .chain(hostnames.iter().map(|name| {
                     state

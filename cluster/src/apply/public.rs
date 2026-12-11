@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::state::{
-    GatewayByAddress, GatewayByKey, GatewayByMachine, Gateways, Listeners, PortByAddress,
-    PortByMachine, Ports, RangeByAddress, RangeByUse, Ranges, Table,
+    GatewayByAddress, GatewayByKey, GatewayByMachine, Gateways, ListenerByAddress, ListenerByName,
+    Listeners, PortByAddress, PortByMachine, Ports, RangeByAddress, RangeByUse, Ranges, Table,
 };
 
 use super::{
@@ -230,7 +230,7 @@ const HOST_PORTS: [u32; 2] = [80, 443];
 
 struct Shared<'s> {
     hosts: Vec<Block>,
-    dns: Vec<IpAddr>,
+    dns: &'s Table<Listeners>,
     gateways: Option<&'s Table<Gateways>>,
 }
 
@@ -243,19 +243,14 @@ impl<'s> Shared<'s> {
                 .flat_map(|range| range.blocks.iter())
                 .filter_map(|block| Block::parse(block))
                 .collect(),
-            dns: state
-                .table::<Listeners>()
-                .in_order()
-                .filter_map(|listener| listener.dns.as_ref())
-                .filter_map(|dns| dns.address.parse().ok())
-                .collect(),
+            dns: state.table::<Listeners>(),
             gateways: gateways(state, protocol),
         }
     }
 
     fn keeps(&self, address: IpAddr, port: u32) -> bool {
         let hosts = self.hosts.iter().any(|block| block.contains(address));
-        let dns = self.dns.contains(&address);
+        let dns = self.dns.count::<ListenerByAddress>(&address) > 0;
         (hosts && HOST_PORTS.contains(&port))
             || (dns && port == DNS_PORT)
             || ((hosts || dns) && gateway_on(self.gateways, address, port))
@@ -897,9 +892,8 @@ pub(super) fn refresh_name_servers(state: &mut State, before: &[proto::Listener]
     for name in &names {
         let addresses: Vec<IpAddr> = state
             .table::<Listeners>()
-            .in_order()
+            .by_in_order::<ListenerByName>(name..=name)
             .filter_map(|listener| listener.dns.as_ref())
-            .filter(|dns| dns_name(&dns.name) == *name)
             .filter_map(|dns| dns.address.parse().ok())
             .collect();
         let Some(zone) = zone_of(state, name).map(|zone| zone.id.clone()) else {

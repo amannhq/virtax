@@ -102,6 +102,8 @@ fn holds(before: &State, after: &State, touched: &Touched, what: &str) {
     agrees::<Ranges, RangeByUse>(after.table::<Ranges>(), what);
     agrees::<Ports, PortByRange>(after.table::<Ports>(), what);
     agrees::<Gateways, GatewayByRange>(after.table::<Gateways>(), what);
+    agrees::<Listeners, ListenerByName>(after.table::<Listeners>(), what);
+    agrees::<Listeners, ListenerByAddress>(after.table::<Listeners>(), what);
     follows::<Networks>(before, after, touched, what);
     follows::<Ranges>(before, after, touched, what);
     follows::<Ports>(before, after, touched, what);

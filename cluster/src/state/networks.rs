@@ -183,8 +183,25 @@ impl Field for Listeners {
     type Row = proto::Listener;
 }
 
+crate::index!(
+    /// A node that answers DNS by the name it answers as, as a name is
+    /// compared: without its last dot, in lower case.
+    pub ListenerByName on Listeners: String = |listener: &proto::Listener| listener
+        .dns
+        .as_ref()
+        .map(|dns| crate::apply::public::dns_name(&dns.name))
+);
+crate::index!(
+    /// A node that answers DNS by the address it answers on.
+    pub ListenerByAddress on Listeners: std::net::IpAddr = |listener: &proto::Listener| listener
+        .dns
+        .as_ref()
+        .and_then(|dns| dns.address.parse().ok())
+);
+crate::indexes!(pub ListenerIndexes for Listeners { ListenerByName, ListenerByAddress });
+
 impl Kind for Listeners {
-    type Indexes = NoIndexes;
+    type Indexes = ListenerIndexes;
 
     fn key(row: &proto::Listener) -> String {
         row.node.clone()
