@@ -198,6 +198,12 @@ fi
 echo '{"m": {"regions": "r", "taps": []}}' > "$here/worker/held.json"
 record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
 result "a held.json whose known field is of the wrong kind is no proof" 'unplaced'
+echo '{"m": {"regions": [], "taps": [], "volumes": "v"}}' > "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a held.json whose volumes are not a list is no proof" 'unplaced'
+echo '{"m": {"regions": [], "taps": [], "left": 5}}' > "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a held.json whose left is not a list is no proof" 'unplaced'
 echo '{"m": {"regions": [], "taps": [], "volumes": [], "left": [], "later": {"a": 1}}}' > "$here/worker/held.json"
 record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
 result "a held.json with a field the tool does not know is still proof" '! grep -q "the worker.s record:" "$here/out" && grep -q "names 0 distinct layers, 0 of them held, so 3 have no keeper" "$here/out"'
