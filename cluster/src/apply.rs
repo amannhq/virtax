@@ -3121,6 +3121,16 @@ fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
     }
     settled(state, &change.machine)?;
     let machine = machine_at(state, &change.machine)?;
+    if crate::rules::fifth(state) && !change.draining.is_empty() {
+        let still_on = machine.on.as_deref() == Some(change.draining.as_str());
+        let still_drains = state
+            .table::<Members>()
+            .get(&change.draining)
+            .is_some_and(|member| member.membership() == proto::Membership::Draining);
+        if !still_on || !still_drains {
+            return Err(wrong_phase(machine.phase()));
+        }
+    }
     let wanted = machine.wanted();
     if !matches!(wanted, Phase::Running | Phase::Paused) {
         return Err(wrong_phase(wanted));
@@ -5763,6 +5773,7 @@ mod tests {
                 machine: String::from("m1"),
                 to: String::from(to),
                 held_still_at_most: None,
+                draining: String::new(),
             }))
         };
         let here: proto::Placed = done(apply_to(&mut state, move_to(&on)));
