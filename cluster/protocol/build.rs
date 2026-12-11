@@ -42,6 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// one encoder and decoder write and read them there), but the Rust type of
 /// the agreed state has no field for them, so nothing outside the tables can
 /// read or write them in any build. A kind's pull request adds its field.
+#[rustfmt::skip]
 const HELD: &[&str] = &[
     "members",
     "accounts",
