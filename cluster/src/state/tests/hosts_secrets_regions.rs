@@ -1,0 +1,875 @@
+//! Hosts, zones, certificates, stores, keys and credentials held as tables,
+//! through the changes that write them: after every change each index
+//! agrees with a scan, what the change touched turns a copy of the rows
+//! before into the rows after, and a copy taken before is left as it was.
+//! No assertion here prints a row: stores, certificates and credentials
+//! hold sealed values.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::apply::Outcome;
+use crate::proto;
+use crate::proto::change::Change;
+use crate::proto::host_certificate::Choice;
+use crate::state::table::{Has, Index};
+use crate::state::{
+    CertificateByAlone, Certificates, Credentials, Held, HostByHostname, HostByMachine, Hosts,
+    KeyByHash, KeyByOf, Keys, Kind, Rows, State, Stores, Table, Touched, Unreadable, Untaken,
+    Zones,
+};
+use virtax_machine::proto as model;
+
+fn scanned<K: Kind, I: Index<K>>(table: &Table<K>) -> Vec<(I::Value, Vec<K::Key>)> {
+    let mut by: BTreeMap<I::Value, Vec<K::Key>> = BTreeMap::new();
+    for row in table.scan(..) {
+        for value in I::values(row) {
+            by.entry(value).or_default().push(K::key(row));
+        }
+    }
+    for keys in by.values_mut() {
+        keys.sort();
+        keys.dedup();
+    }
+    by.into_iter().collect()
+}
+
+fn agrees<K: Kind, I: Index<K>>(table: &Table<K>, what: &str)
+where
+    K::Indexes: Has<K, I>,
+{
+    assert!(
+        table.entries::<I>() == scanned::<K, I>(table),
+        "{what}: index {} against a scan",
+        I::NAME
+    );
+}
+
+fn placed<K: Held>(state: &State) -> BTreeMap<u64, K::Row> {
+    state
+        .table::<K>()
+        .placed()
+        .map(|(at, row)| (at, row.clone()))
+        .collect()
+}
+
+/// A copy of `before`'s rows of `K` by place, with what `touched` says of
+/// `K` applied to it, is `after`'s rows, and `K` is listed as touched
+/// exactly when its rows or places changed.
+fn follows<K: Held>(before: &State, after: &State, touched: &Touched, what: &str) {
+    assert_eq!(
+        touched.kinds().any(|kind| kind == K::FIELD),
+        placed::<K>(before) != placed::<K>(after),
+        "{what}: {} is listed as touched exactly when its rows or places changed",
+        K::FIELD
+    );
+    let mut kept = placed::<K>(before);
+    match touched.of::<K>() {
+        None => {}
+        Some(Rows::Whole) => panic!("{what}: a change never takes {} in whole", K::FIELD),
+        Some(Rows::Changed(changed)) => {
+            for wrote in changed.values() {
+                if let Some(gone) = &wrote.before {
+                    kept.remove(&gone.at);
+                }
+                if let Some(made) = &wrote.after {
+                    kept.insert(made.at, made.row.clone());
+                }
+            }
+        }
+    }
+    assert!(
+        kept == placed::<K>(after),
+        "{what}: {} followed by what it touched",
+        K::FIELD
+    );
+}
+
+fn hold(before: &State, after: &State, touched: &Touched, what: &str) {
+    agrees::<Hosts, HostByHostname>(after.table::<Hosts>(), what);
+    agrees::<Hosts, HostByMachine>(after.table::<Hosts>(), what);
+    agrees::<Certificates, CertificateByAlone>(after.table::<Certificates>(), what);
+    agrees::<Keys, KeyByHash>(after.table::<Keys>(), what);
+    agrees::<Keys, KeyByOf>(after.table::<Keys>(), what);
+    follows::<Hosts>(before, after, touched, what);
+    follows::<Zones>(before, after, touched, what);
+    follows::<Certificates>(before, after, touched, what);
+    follows::<Stores>(before, after, touched, what);
+    follows::<Keys>(before, after, touched, what);
+    follows::<Credentials>(before, after, touched, what);
+}
+
+/// `change` applied as a node applies it, held to [`hold`], with a copy
+/// taken before left as it was.
+fn applied(state: &mut State, change: Change) -> Outcome {
+    let what: String = format!("{change:?}")
+        .split('(')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let _ = state.take_touched();
+    let before = state.clone();
+    let kept = before.encode();
+    let noted = crate::apply::apply_noting(
+        state,
+        proto::Change {
+            change: Some(change),
+        },
+    );
+    hold(&before, state, &noted.touched, &what);
+    assert!(
+        before.encode() == kept,
+        "{what}: a copy taken before is left as it was"
+    );
+    noted.outcome
+}
+
+fn done(state: &mut State, change: Change) {
+    if let Outcome::Refused(refusal) = applied(state, change) {
+        panic!("refused: {} ({})", refusal.reason, refusal.detail_type);
+    }
+}
+
+fn refused(state: &mut State, change: Change) -> String {
+    match applied(state, change) {
+        Outcome::Refused(refusal) => refusal.detail_type,
+        Outcome::Done(answer) => panic!("done: {}", answer.type_name),
+    }
+}
+
+fn cluster() -> State {
+    State::from(proto::State {
+        machines: vec![proto::Placed {
+            id: String::from("m-1"),
+            shape: Some(model::Shape {
+                kind: model::Kind::Oci as i32,
+                devices: vec![model::Device {
+                    kind: Some(model::device::Kind::Net(model::NetDevice {
+                        name: String::from("eth0"),
+                        ..Default::default()
+                    })),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
+fn issuer(proof: proto::Proof) -> proto::IssuerChosen {
+    proto::IssuerChosen {
+        name: String::from("le"),
+        proof: proof as i32,
+    }
+}
+
+fn issued(id: &str) -> Option<proto::HostCertificate> {
+    Some(proto::HostCertificate {
+        choice: Some(Choice::Issued(proto::IssuedFor {
+            id: String::from(id),
+            made: None,
+            issuer: Some(issuer(proto::Proof::Dns01)),
+        })),
+    })
+}
+
+fn zone(id: &str, domain: &str) -> Change {
+    Change::CreateZone(proto::CreateZone {
+        id: String::from(id),
+        domain: String::from(domain),
+        ..Default::default()
+    })
+}
+
+fn host(id: &str, hostname: &str, certificate: Option<proto::HostCertificate>) -> Change {
+    Change::CreateHost(proto::CreateHost {
+        id: String::from(id),
+        hostname: String::from(hostname),
+        mode: if certificate.is_some() {
+            proto::Mode::Http
+        } else {
+            proto::Mode::Pass
+        } as i32,
+        to: Some(proto::HostTarget {
+            machine: String::from("m-1"),
+            port: 80,
+        }),
+        certificate,
+        ..Default::default()
+    })
+}
+
+fn hold_addresses(address: &str) -> Change {
+    Change::HoldAddresses(proto::HoldAddresses {
+        node: String::from("ingress-0"),
+        held: vec![proto::RangeHeld {
+            range: String::from("web"),
+            address: String::from(address),
+            r#use: proto::RangeUse::Hosts as i32,
+            blocks: vec![String::from("198.51.100.0/24")],
+            only: Vec::new(),
+        }],
+        dns: None,
+    })
+}
+
+fn named(name: &str) -> Option<model::Described> {
+    Some(model::Described {
+        name: Some(String::from(name)),
+        ..Default::default()
+    })
+}
+
+fn own_names(names: &[(&str, &str)]) -> Change {
+    Change::SetOwnNames(proto::SetOwnNames {
+        names: names
+            .iter()
+            .map(|(hostname, certificate)| proto::set_own_names::Named {
+                name: Some(proto::OwnName {
+                    program: proto::own_name::Program::Api as i32,
+                    hostname: String::from(*hostname),
+                    certificate: String::from(*certificate),
+                    from: Vec::new(),
+                }),
+                issuer: Some(issuer(proto::Proof::Dns01)),
+            })
+            .collect(),
+        made: None,
+    })
+}
+
+fn ids<K: Held<Key = String>>(state: &State) -> Vec<String> {
+    state.table::<K>().in_order().map(K::key).collect()
+}
+
+#[test]
+fn hosts_zones_and_certificates_through_every_change_keep_their_indexes_touched_and_copies() {
+    let mut state = cluster();
+    done(&mut state, zone("z-1", "example.com"));
+    done(&mut state, host("h-2", "app.example.com", issued("c-2")));
+    done(&mut state, host("h-1", "www.example.com", None));
+    done(&mut state, host("h-3", "other.org", None));
+    done(&mut state, hold_addresses("198.51.100.7"));
+    done(
+        &mut state,
+        Change::ZoneDelegated(proto::ZoneDelegated {
+            zone: String::from("z-1"),
+            delegated: true,
+        }),
+    );
+    done(
+        &mut state,
+        Change::HostResolved(proto::HostResolved {
+            host: String::from("h-3"),
+            resolves: true,
+        }),
+    );
+    done(
+        &mut state,
+        Change::CertificateOrdered(proto::CertificateOrdered {
+            certificate: String::from("c-2"),
+            url: String::from("https://acme.example/order/1"),
+            key: vec![7],
+            at: 1,
+        }),
+    );
+    done(
+        &mut state,
+        Change::CertificateIssued(proto::CertificateIssued {
+            certificate: String::from("c-2"),
+            chain: String::from("chain"),
+            key: vec![8],
+            expires: None,
+        }),
+    );
+    done(
+        &mut state,
+        Change::IssueCertificate(proto::IssueCertificate {
+            id: String::from("c-9"),
+            hostnames: vec![String::from("x.example.com")],
+            issuer: Some(issuer(proto::Proof::Dns01)),
+            ..Default::default()
+        }),
+    );
+    done(
+        &mut state,
+        Change::CertificateFailed(proto::CertificateFailed {
+            certificate: String::from("c-9"),
+            why: String::from("not yet"),
+        }),
+    );
+    done(
+        &mut state,
+        Change::RenewCertificate(proto::RenewCertificate {
+            certificate: String::from("c-2"),
+        }),
+    );
+    done(
+        &mut state,
+        Change::UpdateCertificate(proto::UpdateCertificate {
+            certificate: String::from("c-9"),
+            described: named("x"),
+        }),
+    );
+    done(
+        &mut state,
+        Change::CertifyHost(proto::CertifyHost {
+            host: String::from("h-2"),
+            certificate: issued("c-5"),
+        }),
+    );
+    assert_eq!(
+        ids::<Certificates>(&state),
+        ["c-9", "c-5"],
+        "c-2 was h-2's alone"
+    );
+    done(
+        &mut state,
+        Change::PointHost(proto::PointHost {
+            host: String::from("h-1"),
+            to: Some(proto::HostTarget {
+                machine: String::from("m-1"),
+                port: 81,
+            }),
+        }),
+    );
+    done(
+        &mut state,
+        Change::AllowHost(proto::AllowHost {
+            host: String::from("h-1"),
+            from: Some(model::AddressBlocks {
+                blocks: vec![String::from("10.0.0.0/8")],
+            }),
+        }),
+    );
+    done(
+        &mut state,
+        Change::ProxyHost(proto::ProxyHost {
+            host: String::from("h-1"),
+            on: true,
+        }),
+    );
+    done(
+        &mut state,
+        Change::UpdateHost(proto::UpdateHost {
+            host: String::from("h-1"),
+            described: named("www"),
+        }),
+    );
+    done(
+        &mut state,
+        Change::SetRecord(proto::SetRecord {
+            zone: String::from("z-1"),
+            name: String::from("txt.example.com"),
+            kind: proto::RecordKind::Txt as i32,
+            values: vec![String::from("v")],
+            ttl: 60,
+        }),
+    );
+    done(
+        &mut state,
+        Change::UnsetRecord(proto::UnsetRecord {
+            zone: String::from("z-1"),
+            name: String::from("txt.example.com"),
+            kind: proto::RecordKind::Txt as i32,
+        }),
+    );
+    done(
+        &mut state,
+        Change::UpdateZone(proto::UpdateZone {
+            zone: String::from("z-1"),
+            described: named("main"),
+        }),
+    );
+    done(
+        &mut state,
+        Change::Prove(proto::Prove {
+            certificate: String::from("c-9"),
+            dns: vec![proto::DnsProof {
+                name: String::from("_acme-challenge.x.example.com"),
+                value: String::from("proof"),
+            }],
+            http: Vec::new(),
+        }),
+    );
+    done(
+        &mut state,
+        Change::Proved(proto::Proved {
+            certificate: String::from("c-9"),
+        }),
+    );
+    done(&mut state, own_names(&[("api.example.com", "c-api")]));
+    done(&mut state, own_names(&[("api2.example.com", "c-api2")]));
+    assert_eq!(
+        refused(&mut state, host("h-4", "api2.example.com", None)),
+        "virtax.cluster.HostNameTaken"
+    );
+    assert_eq!(
+        refused(
+            &mut state,
+            Change::RemoveZone(proto::RemoveZone {
+                zone: String::from("z-1"),
+            })
+        ),
+        "virtax.cluster.ZoneInUse"
+    );
+    done(
+        &mut state,
+        Change::RemoveHost(proto::RemoveHost {
+            host: String::from("h-2"),
+        }),
+    );
+    assert_eq!(
+        ids::<Certificates>(&state),
+        ["c-9", "c-api2"],
+        "h-2's own certificate went with it, and c-api with its own name"
+    );
+    done(
+        &mut state,
+        Change::RemoveCertificate(proto::RemoveCertificate {
+            certificate: String::from("c-9"),
+        }),
+    );
+    done(
+        &mut state,
+        Change::RemoveMachine(proto::RemoveMachine {
+            machine: String::from("m-1"),
+        }),
+    );
+    assert!(
+        state
+            .table::<Hosts>()
+            .in_order()
+            .all(|host| host.to.is_none()),
+        "no host points at the machine removed"
+    );
+    assert_eq!(ids::<Hosts>(&state), ["h-1", "h-3"]);
+    assert_eq!(ids::<Zones>(&state), ["z-1"]);
+}
+
+#[test]
+fn stores_keys_and_credentials_through_every_change_keep_their_indexes_touched_and_copies() {
+    let mut state = State::default();
+    let sealed = |names: &[&str]| -> HashMap<String, Vec<u8>> {
+        names
+            .iter()
+            .map(|name| (String::from(*name), vec![1, 2, 3]))
+            .collect()
+    };
+    let secret = |name: &str| model::SecretRef {
+        store: String::from("s-1"),
+        name: String::from(name),
+    };
+    done(
+        &mut state,
+        Change::CreateStore(proto::CreateStore {
+            id: String::from("s-1"),
+            sealed: sealed(&["a", "b"]),
+            ..Default::default()
+        }),
+    );
+    done(
+        &mut state,
+        Change::SetSecret(proto::SetSecret {
+            secret: Some(secret("c")),
+            sealed: vec![4],
+            made: None,
+        }),
+    );
+    done(
+        &mut state,
+        Change::SetAllSecrets(proto::SetAllSecrets {
+            store: String::from("s-1"),
+            sealed: sealed(&["a", "c"]),
+            made: None,
+        }),
+    );
+    done(
+        &mut state,
+        Change::RemoveSecret(proto::RemoveSecret {
+            secret: Some(secret("c")),
+        }),
+    );
+    done(
+        &mut state,
+        Change::UpdateStore(proto::UpdateStore {
+            store: String::from("s-1"),
+            described: named("vault"),
+        }),
+    );
+    for (id, of, hash) in [("k-1", "ann", 1u8), ("k-2", "bob", 1), ("k-3", "ann", 2)] {
+        done(
+            &mut state,
+            Change::CreateKey(proto::CreateKey {
+                id: String::from(id),
+                of: String::from(of),
+                hash: vec![hash],
+                ..Default::default()
+            }),
+        );
+    }
+    done(
+        &mut state,
+        Change::UpdateKey(proto::UpdateKey {
+            key: String::from("k-1"),
+            of: String::from("ann"),
+            described: named("ci"),
+        }),
+    );
+    assert_eq!(
+        refused(
+            &mut state,
+            Change::RevokeKey(proto::RevokeKey {
+                key: String::from("k-2"),
+                of: String::from("ann"),
+            })
+        ),
+        "virtax.cluster.NoSuchKey",
+        "a key is revoked only by its person"
+    );
+    done(
+        &mut state,
+        Change::RevokeKey(proto::RevokeKey {
+            key: String::from("k-2"),
+            of: String::from("bob"),
+        }),
+    );
+    done(
+        &mut state,
+        Change::CreateCredential(proto::CreateCredential {
+            credential: Some(model::RegistryCredential {
+                id: String::from("crd-1"),
+                registry: String::from("ghcr.io"),
+                username: String::from("u"),
+                ..Default::default()
+            }),
+            sealed: vec![9],
+        }),
+    );
+    done(
+        &mut state,
+        Change::UpdateCredential(proto::UpdateCredential {
+            credential: String::from("crd-1"),
+            username: Some(String::from("v")),
+            ..Default::default()
+        }),
+    );
+    done(
+        &mut state,
+        Change::CreateCredential(proto::CreateCredential {
+            credential: Some(model::RegistryCredential {
+                id: String::from("crd-2"),
+                registry: String::from("ghcr.io"),
+                username: String::from("u"),
+                secret: Some(secret("a")),
+                ..Default::default()
+            }),
+            sealed: Vec::new(),
+        }),
+    );
+    done(
+        &mut state,
+        Change::RemoveCredential(proto::RemoveCredential {
+            credential: String::from("crd-1"),
+        }),
+    );
+    assert_eq!(
+        refused(
+            &mut state,
+            Change::RemoveStore(proto::RemoveStore {
+                store: String::from("s-1"),
+            })
+        ),
+        "virtax.machine.StoreInUse"
+    );
+    done(
+        &mut state,
+        Change::RemoveCredential(proto::RemoveCredential {
+            credential: String::from("crd-2"),
+        }),
+    );
+    done(
+        &mut state,
+        Change::RemoveStore(proto::RemoveStore {
+            store: String::from("s-1"),
+        }),
+    );
+    assert!(state.table::<Stores>().is_empty());
+    assert!(state.table::<Credentials>().is_empty());
+    assert_eq!(ids::<Keys>(&state), ["k-1", "k-3"]);
+}
+
+/// A whole state written out with `rows` as the records of `field` after
+/// everything else.
+fn whole_with(field: &str, rows: &[Vec<u8>]) -> Vec<u8> {
+    let number = proto::STATE_FIELDS
+        .iter()
+        .find(|(name, _)| *name == field)
+        .map(|(_, number)| *number)
+        .expect("a field of the state");
+    let mut whole = State::default().encode();
+    for row in rows {
+        prost::encoding::encode_key(
+            number,
+            prost::encoding::WireType::LengthDelimited,
+            &mut whole,
+        );
+        prost::encoding::encode_varint(row.len() as u64, &mut whole);
+        whole.extend_from_slice(row);
+    }
+    whole
+}
+
+fn untaken(whole: &[u8]) -> Untaken {
+    match State::decode(whole) {
+        Err(Unreadable::Rows(untaken)) => untaken,
+        Err(other) => panic!("not refused for its rows: {other}"),
+        Ok(_) => panic!("taken in"),
+    }
+}
+
+#[test]
+fn a_certificate_store_key_or_credential_without_its_key_holds_the_node_in_words() {
+    use prost::Message;
+    for (field, row) in [
+        (
+            "certificates",
+            proto::KeptCertificate {
+                key: vec![1],
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        ),
+        (
+            "stores",
+            proto::KeptStore {
+                sealed: HashMap::from([(String::from("a"), vec![1])]),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        ),
+        (
+            "keys",
+            proto::KeptKey {
+                hash: vec![1],
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        ),
+        (
+            "credentials",
+            proto::KeptCredential {
+                sealed: vec![1],
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        ),
+    ] {
+        let refusal = untaken(&whole_with(field, &[row]));
+        assert!(
+            matches!(&refusal, Untaken::NoKey { field: named } if *named == field),
+            "{field}: refused as a row without its key"
+        );
+        assert_eq!(refusal.to_string(), format!("{field}: a row without a key"));
+    }
+}
+
+#[test]
+fn two_certificates_of_one_id_hold_the_node_in_words() {
+    use prost::Message;
+    let row = |key: u8| {
+        proto::KeptCertificate {
+            certificate: Some(proto::Certificate {
+                id: String::from("c-1"),
+                ..Default::default()
+            }),
+            key: vec![key],
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    let refusal = untaken(&whole_with("certificates", &[row(1), row(2)]));
+    assert!(matches!(
+        &refusal,
+        Untaken::SameKey { field: "certificates", key } if key == "\"c-1\""
+    ));
+}
+
+#[test]
+fn two_hosts_of_one_hostname_hold_the_node_in_words() {
+    use prost::Message;
+    let row = |id: &str| {
+        proto::Host {
+            id: String::from(id),
+            hostname: String::from("app.example.com"),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    let refusal = untaken(&whole_with("hosts", &[row("h-1"), row("h-2")]));
+    assert!(matches!(
+        &refusal,
+        Untaken::Clash { field: "hosts", index: "HostByHostname", key, holder }
+            if key == "\"h-2\"" && holder == "\"h-1\""
+    ));
+}
+
+/// The one place where this build and the one before would differ, on a
+/// change no build sends: one SetOwnNames with two names whose new
+/// certificates share an id. The build before kept two rows of that id;
+/// this one puts the second over the first, at the first's place.
+#[test]
+fn a_second_certificate_of_one_id_in_one_set_own_names_replaces_the_first() {
+    let mut state = cluster();
+    done(&mut state, zone("z-1", "example.com"));
+    done(
+        &mut state,
+        own_names(&[("api.example.com", "c-own"), ("app.example.com", "c-own")]),
+    );
+    let certificates = state.table::<Certificates>();
+    assert_eq!(certificates.len(), 1);
+    assert_eq!(
+        certificates
+            .get(&String::from("c-own"))
+            .and_then(|kept| kept.certificate.as_ref())
+            .map(|certificate| certificate.hostnames.clone()),
+        Some(vec![String::from("app.example.com")]),
+        "the second name's certificate"
+    );
+}
+
+#[test]
+fn a_host_refused_for_a_hostname_already_there_leaves_everything_as_it_was() {
+    let mut state = cluster();
+    done(&mut state, zone("z-1", "example.com"));
+    done(&mut state, host("h-1", "app.example.com", issued("c-1")));
+    let _ = state.take_touched();
+    let before = state.clone();
+    let noted = crate::apply::apply_noting(
+        &mut state,
+        proto::Change {
+            change: Some(host("h-2", "app.example.com", issued("c-2"))),
+        },
+    );
+    assert!(matches!(
+        &noted.outcome,
+        Outcome::Refused(refusal) if refusal.detail_type == "virtax.cluster.HostNameTaken"
+    ));
+    assert!(noted.touched.is_empty(), "nothing touched");
+    assert!(state.table::<Hosts>() == before.table::<Hosts>());
+    assert!(state.table::<Zones>() == before.table::<Zones>());
+    assert!(state.table::<Certificates>() == before.table::<Certificates>());
+    assert!(state.encode() == before.encode(), "the same state");
+}
+
+#[test]
+fn a_settle_with_nothing_to_change_touches_nothing() {
+    let mut state = cluster();
+    done(&mut state, zone("z-1", "example.com"));
+    done(&mut state, host("h-1", "app.example.com", issued("c-1")));
+    done(&mut state, host("h-2", "www.example.com", None));
+    done(&mut state, hold_addresses("198.51.100.7"));
+    let _ = state.take_touched();
+    let before = state.encode();
+    let noted = crate::apply::apply_noting(
+        &mut state,
+        proto::Change {
+            change: Some(Change::CreateNetwork(proto::CreateNetwork {
+                id: String::from("n-1"),
+                ..Default::default()
+            })),
+        },
+    );
+    assert!(matches!(noted.outcome, Outcome::Done(_)));
+    assert!(
+        noted.touched.is_empty(),
+        "the settle that follows a change of no host touches no host, zone or certificate"
+    );
+    let after = State::decode(&state.encode()).expect("reads");
+    let expected = State::decode(&before).expect("reads");
+    assert!(
+        after.table::<Hosts>() == expected.table::<Hosts>()
+            && after.table::<Zones>() == expected.table::<Zones>()
+            && after.table::<Certificates>() == expected.table::<Certificates>(),
+        "and leaves them as they were"
+    );
+}
+
+/// The cluster's records of the hosts in a zone come in the hosts' order in
+/// the agreed bytes, which is not the order of their ids.
+#[test]
+fn hosts_records_are_refreshed_in_the_hosts_order_not_their_ids() {
+    let mut state = cluster();
+    done(&mut state, zone("z-1", "example.com"));
+    done(&mut state, host("h-b", "b.example.com", None));
+    done(&mut state, host("h-a", "a.example.com", None));
+    done(&mut state, hold_addresses("198.51.100.7"));
+    let names: Vec<&str> = state
+        .table::<Zones>()
+        .get(&String::from("z-1"))
+        .expect("the zone")
+        .records
+        .iter()
+        .map(|record| record.name.as_str())
+        .collect();
+    assert_eq!(names, ["b.example.com", "a.example.com"]);
+}
+
+/// A caller is signed in with the first unexpired key of its hash in the
+/// order the keys were made, and a person's keys are listed in that order,
+/// whatever their ids.
+#[test]
+fn keys_of_one_hash_or_one_person_come_in_the_order_they_were_made() {
+    let mut state = State::default();
+    for (id, of) in [("k-b", "ann"), ("k-a", "ann"), ("k-c", "bob")] {
+        done(
+            &mut state,
+            Change::CreateKey(proto::CreateKey {
+                id: String::from(id),
+                of: String::from(of),
+                hash: vec![7],
+                ..Default::default()
+            }),
+        );
+    }
+    let keys = state.table::<Keys>();
+    let hashed: Vec<String> = keys.hashed(&[7]).map(Keys::key).collect();
+    assert_eq!(hashed, ["k-b", "k-a", "k-c"]);
+    let of: Vec<String> = keys.of_person("ann").map(Keys::key).collect();
+    assert_eq!(of, ["k-b", "k-a"]);
+}
+
+#[test]
+fn a_copy_of_the_tables_reads_and_writes_nothing_and_stays_as_it_was() {
+    let mut state = cluster();
+    done(&mut state, zone("z-1", "example.com"));
+    done(&mut state, host("h-1", "app.example.com", issued("c-1")));
+    done(&mut state, hold_addresses("198.51.100.7"));
+    let mut copy = None;
+    let cost = crate::state::cost_of(|| {
+        copy = Some((
+            state.table::<Hosts>().clone(),
+            state.table::<Zones>().clone(),
+            state.table::<Certificates>().clone(),
+        ));
+    });
+    assert_eq!(cost, crate::state::Cost::default());
+    done(
+        &mut state,
+        Change::RemoveHost(proto::RemoveHost {
+            host: String::from("h-1"),
+        }),
+    );
+    let (hosts, zones, certificates) = copy.expect("copied");
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(certificates.len(), 1);
+    let records = |zones: &Table<Zones>| {
+        zones.get(&String::from("z-1")).is_some_and(|zone| {
+            zone.records
+                .iter()
+                .any(|record| record.name == "app.example.com")
+        })
+    };
+    assert!(records(&zones), "the copy keeps the host's records");
+    assert!(!records(state.table::<Zones>()), "the state lost them");
+}

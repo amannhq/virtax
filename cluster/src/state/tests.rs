@@ -510,6 +510,70 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// takes them out of the generated state.
 const HELD: &[&str] = proto::HELD_FIELDS;
 
+/// Files where a field named as a kind held as a table is another thing,
+/// which no state ever held: each file with that field.
+const OTHER_THINGS: &[(&str, &str)] = &[
+    // an API's answer listing keys, and a gateway's SSH keys
+    ("cli/src/account.rs", "keys"),
+    ("cli/src/completion.rs", "keys"),
+    ("cli/src/gateways.rs", "keys"),
+    ("cluster/src/apply/public.rs", "keys"),
+    ("control/bin/src/gateway.rs", "keys"),
+    ("control/bin/src/operator.rs", "keys"),
+    ("control/bin/tests/access.rs", "keys"),
+    ("control/bin/tests/public.rs", "keys"),
+    ("ingress/bin/src/cluster.rs", "keys"),
+    ("ingress/bin/src/gateway/server.rs", "keys"),
+    // a request's or a making's registry sign-in, an ACME account's sealed credentials, and test rows of that name
+    ("cli/src/storage.rs", "credentials"),
+    ("cli/tests/fake_control/mod.rs", "credentials"),
+    ("client/src/shape.rs", "credentials"),
+    ("client/tests/exceptions.rs", "credentials"),
+    ("cluster/src/apply.rs", "credentials"),
+    ("cluster/src/apply/public.rs", "credentials"),
+    ("cluster/src/apply/registries_tests.rs", "credentials"),
+    ("cluster/src/state/tests/indexes.rs", "credentials"),
+    ("cluster/src/state/tests/writes.rs", "credentials"),
+    ("control/bin/src/acme.rs", "credentials"),
+    ("control/bin/src/disk.rs", "credentials"),
+    ("control/bin/tests/registries.rs", "credentials"),
+    ("sdk/rust/src/registry.rs", "credentials"),
+    ("sdk/rust/tests/requests.rs", "credentials"),
+    ("worker/bin/src/maker.rs", "credentials"),
+    ("worker/bin/src/real.rs", "credentials"),
+    // the ingress's and worker's views and routes of hosts, and a range's blocks for hosts
+    ("cluster/src/apply/public.rs", "hosts"),
+    ("ingress/bin/src/cluster.rs", "hosts"),
+    ("ingress/bin/src/cluster/nothing_tests.rs", "hosts"),
+    ("ingress/bin/src/public.rs", "hosts"),
+    ("ingress/bin/src/state.rs", "hosts"),
+    ("sdk/rust/src/hosts.rs", "hosts"),
+    ("worker/bin/src/net.rs", "hosts"),
+    ("worker/network/src/network.rs", "hosts"),
+    ("worker/network/src/tests.rs", "hosts"),
+    ("worker/network/try/src/main.rs", "hosts"),
+    // the ingress's served zones and an API's answer listing zones
+    ("control/bin/tests/acme.rs", "zones"),
+    ("ingress/bin/src/cluster.rs", "zones"),
+    ("ingress/bin/src/dns/zones.rs", "zones"),
+    ("sdk/rust/src/zones.rs", "zones"),
+    // a metric's name, the ingress's view and an API's answer listing certificates
+    ("cluster/tests/telemetry.rs", "certificates"),
+    ("ingress/bin/src/cluster.rs", "certificates"),
+    ("ingress/bin/src/state.rs", "certificates"),
+    ("program/src/telemetry/metrics.rs", "certificates"),
+    ("sdk/rust/src/certificates.rs", "certificates"),
+    // an API's answer listing stores and the worker's table of stores
+    ("sdk/rust/src/secrets.rs", "stores"),
+    ("worker/bin/src/real.rs", "stores"),
+    // the events' reference, which lists each kind beside the rest
+    ("control/bin/src/cluster/paired_tests.rs", "certificates"),
+    ("control/bin/src/cluster/paired_tests.rs", "credentials"),
+    ("control/bin/src/cluster/paired_tests.rs", "hosts"),
+    ("control/bin/src/cluster/paired_tests.rs", "stores"),
+    ("control/bin/src/cluster/paired_tests.rs", "zones"),
+];
+
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -532,6 +596,12 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         let text = std::fs::read_to_string(&file).expect("read");
         for (at, line) in text.lines().enumerate() {
             for field in HELD {
+                if OTHER_THINGS
+                    .iter()
+                    .any(|(other, named)| relative == Path::new(other) && named == field)
+                {
+                    continue;
+                }
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {
@@ -1249,5 +1319,6 @@ pub(crate) mod allocations {
 
 mod bytes;
 mod derived;
+mod hosts_secrets_regions;
 mod indexes;
 mod writes;
