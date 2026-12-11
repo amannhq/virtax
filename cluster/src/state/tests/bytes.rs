@@ -297,6 +297,26 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
                 .encode_to_vec(),
             ],
         ),
+        (
+            "members_taken",
+            vec![
+                proto::TakenIn {
+                    number: 1,
+                    thing: String::from("w1"),
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "counted",
+            vec![
+                proto::Counter {
+                    kind: String::from("members"),
+                    given: 1,
+                }
+                .encode_to_vec(),
+            ],
+        ),
     ];
     let reference = with_places(prost_whole_of(&rest, &accounts, &others, &entries), &one());
     let state = State::decode(&reference).expect("read");

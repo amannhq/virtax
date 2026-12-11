@@ -92,11 +92,10 @@ fn a_grant_and_a_layer_s_reads_cost_by_the_places_they_touch_not_by_the_pool() {
 /// the images' own steps read the images and are held to their cost by
 /// their own tests.
 fn places_collected(state: &mut State) -> crate::state::Cost {
-    let carried = super::hidden_points(state);
     let cost = cost_of(|| {
         crate::apply::images::settle(state);
         crate::apply::images::forget_unmade(state);
-        super::collect_agreed(state, (0, 0, 0, 0, 0), &carried);
+        super::collect_agreed(state, (0, 0, 0, 0, 0));
     });
     let _ = state.take_touched();
     cost
