@@ -1834,10 +1834,6 @@ fn a_state_is_made_only_from_a_literal_but_where_listed() {
             "a pass of f18a98c6 that took the rest alone",
         ),
         (
-            "cluster/src/apply/pool_tests.rs",
-            "a rest built a field at a time",
-        ),
-        (
             "cluster/src/raft/machine/versions_tests.rs",
             "a start rest, applied to two ways",
         ),
