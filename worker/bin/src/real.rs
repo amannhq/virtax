@@ -908,11 +908,13 @@ fn judged(
             };
             granted.granted.iter().chain(&granted.also).all(held)
         }
-        Some(cluster::reported::Reported::Moved(moved)) => !agreed.machines.iter().any(|machine| {
-            machine.id == moved.machine
-                && machine.on.as_deref() == Some(me)
-                && machine.moving.as_deref() == Some(moved.to.as_str())
-        }),
+        Some(cluster::reported::Reported::Moved(moved)) => !agreed
+            .table::<virtax_cluster::state::Machines>()
+            .get(&moved.machine)
+            .is_some_and(|machine| {
+                machine.on.as_deref() == Some(me)
+                    && machine.moving.as_deref() == Some(moved.to.as_str())
+            }),
         Some(cluster::reported::Reported::Resolved(resolved)) => !agreed
             .making
             .iter()
@@ -1395,8 +1397,8 @@ fn refused_grant(agreed: &Agreed, granted: &cluster::reported::Granted, why: &st
                 .map(|volume| volume.name.as_str())
                 .collect();
             agreed
-                .machines
-                .iter()
+                .table::<virtax_cluster::state::Machines>()
+                .in_order()
                 .filter(|machine| {
                     machine
                         .shape
@@ -1948,9 +1950,8 @@ impl Cluster for Real {
     fn placed_where(&self, id: &MachineId) -> Option<(Option<NodeName>, Phase)> {
         let light = self.cluster.repository().merged_light();
         light
-            .machines
-            .iter()
-            .find(|placed| placed.id == id.0)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&id.0)
             .map(|placed| {
                 (
                     placed.on.as_deref().map(NodeName::from),
@@ -2346,7 +2347,7 @@ impl Cluster for Real {
     fn routes(&self, tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
         let (at, agreed) = self.cluster.repository().agreed();
         let _ = agreed;
-        let state = self.cluster.repository().state();
+        let state = self.cluster.repository().merged();
         let mut routes = crate::net::routes(&state, at.0, &self.node, tap);
         routes.services = self
             .cluster
@@ -2362,9 +2363,9 @@ impl Cluster for Real {
         let wanted: std::net::IpAddr = address.parse().ok()?;
         self.cluster
             .repository()
-            .state()
-            .machines
-            .into_iter()
+            .merged()
+            .table::<virtax_cluster::state::Machines>()
+            .in_order()
             .find(|placed| {
                 placed.on.as_deref() == Some(self.node.0.as_str())
                     && placed.shape.iter().flat_map(|shape| &shape.devices).any(|device| {
@@ -2372,6 +2373,7 @@ impl Cluster for Real {
                             if net.address.as_deref().and_then(|at| at.parse().ok()) == Some(wanted))
                     })
             })
+            .cloned()
     }
 
     fn secret(&self, store: &str, name: &str) -> Option<Vec<u8>> {
@@ -2390,7 +2392,7 @@ impl Cluster for Real {
     }
 
     fn directory(&self) -> crate::dns::Directory {
-        crate::dns::Directory::new(&self.cluster.repository().state())
+        crate::dns::Directory::new(&self.cluster.repository().merged())
     }
 
     async fn usage(&self, usage: Usage) {
@@ -2822,7 +2824,7 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             None => {}
         }
     }
-    for placed in &agreed.machines {
+    for placed in agreed.table::<virtax_cluster::state::Machines>().in_order() {
         let (shape, disks) = shape(placed.shape.as_ref());
         state.machines.insert(
             placed.id.as_str().into(),
@@ -2926,8 +2928,8 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             continue;
         }
         let tied = agreed
-            .machines
-            .iter()
+            .table::<virtax_cluster::state::Machines>()
+            .in_order()
             .find(|placed| placed.from.as_deref() == Some(found.point.as_str()));
         let taken_of = match found.machine.as_str() {
             "" => found
@@ -2938,7 +2940,10 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         };
         let (placed, kept) = match tied {
             Some(placed) => (placed, Kept::ForTheMachineAlone),
-            None => match agreed.machines.iter().find(|placed| placed.id == taken_of) {
+            None => match agreed
+                .table::<virtax_cluster::state::Machines>()
+                .get(&String::from(taken_of))
+            {
                 Some(placed) => (placed, Kept::WhileMoving),
                 None => continue,
             },

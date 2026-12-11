@@ -22,7 +22,7 @@ fn current(repository: &Repository, kek: Option<&SecretKey>, ranges: &[RangeConf
     configured(
         View {
             at: at.0,
-            ..view(&repository.state(), kek)
+            ..view(&repository.merged(), kek)
         },
         ranges,
     )
@@ -86,11 +86,15 @@ pub fn learn(
     learned
 }
 
-pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
+pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> View {
     View {
         ranges: state.ranges.iter().filter_map(range).collect(),
         workers: state.members.iter().filter_map(worker).collect(),
-        machines: state.machines.iter().map(machine).collect(),
+        machines: state
+            .table::<virtax_cluster::state::Machines>()
+            .in_order()
+            .map(machine)
+            .collect(),
         hosts: state.hosts.iter().filter_map(host).collect(),
         zones: state.zones.iter().filter_map(zone).collect(),
         certificates: state

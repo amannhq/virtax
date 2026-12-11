@@ -1,12 +1,15 @@
 use std::collections::HashSet;
 
-use super::{Answer, Outcome, Phase, blocks, member_name, memory_layer, proto};
+use super::{
+    Answer, Outcome, Phase, blocks, machine_of, machines, member_name, memory_layer, proto,
+};
+use crate::state::State;
 use proto::reported::Reported;
 
 /// What applying a report answers, when it is certain that applying it
 /// changes nothing but the reporter's last told sequence; `None` whenever it
 /// might change anything else.
-pub(crate) fn by(state: &proto::State, reported: &proto::Reported) -> Option<Outcome> {
+pub(crate) fn by(state: &State, reported: &proto::Reported) -> Option<Outcome> {
     if !reported.by.is_empty() {
         let told = (reported.incarnation, reported.sequence);
         if state
@@ -32,15 +35,12 @@ pub(crate) fn by(state: &proto::State, reported: &proto::Reported) -> Option<Out
     Some(Outcome::Done(answer))
 }
 
-fn transition(state: &proto::State, transition: &proto::Transition) -> Option<Answer> {
+fn transition(state: &State, transition: &proto::Transition) -> Option<Answer> {
     let to = transition.to();
     if !matches!(to, Phase::Running | Phase::Paused) || transition.to != to as i32 {
         return None;
     }
-    let machine = state
-        .machines
-        .iter()
-        .find(|machine| machine.id == transition.machine)?;
+    let machine = machine_of(state, &transition.machine)?;
     if machine.phase != transition.to || machine.wanted != transition.to {
         return None;
     }
@@ -67,7 +67,7 @@ fn transition(state: &proto::State, transition: &proto::Transition) -> Option<An
     (opened && !drains_settle(state)).then(|| Answer::of(machine))
 }
 
-fn drains_settle(state: &proto::State) -> bool {
+fn drains_settle(state: &State) -> bool {
     let draining: Vec<&str> = state
         .members
         .iter()
@@ -77,19 +77,14 @@ fn drains_settle(state: &proto::State) -> bool {
     if draining.is_empty() {
         return false;
     }
-    let busy: HashSet<&str> = state
-        .machines
-        .iter()
+    let busy: HashSet<&str> = machines(state)
         .filter_map(|machine| machine.on.as_deref())
         .collect();
     draining.iter().any(|name| !busy.contains(name))
 }
 
-fn waiting(state: &proto::State, waiting: &proto::reported::Waiting) -> Option<Answer> {
-    let machine = state
-        .machines
-        .iter()
-        .find(|machine| machine.id == waiting.machine)?;
+fn waiting(state: &State, waiting: &proto::reported::Waiting) -> Option<Answer> {
+    let machine = machine_of(state, &waiting.machine)?;
     let why = waiting.why.as_ref().filter(|why| !why.is_empty());
     (machine.waiting.as_ref() == why).then(|| Answer::of(machine))
 }
@@ -124,14 +119,8 @@ fn gone(state: &proto::State, gone: &proto::reported::Gone) -> Option<Answer> {
         .then(|| Answer::of(&proto::Noted {}))
 }
 
-fn regions(state: &proto::State, regions: &proto::Regions) -> Option<Answer> {
-    if !state
-        .machines
-        .iter()
-        .any(|machine| machine.id == regions.machine)
-    {
-        return None;
-    }
+fn regions(state: &State, regions: &proto::Regions) -> Option<Answer> {
+    machine_of(state, &regions.machine)?;
     let told = regions.are.len();
     let mine = state
         .regions

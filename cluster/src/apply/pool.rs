@@ -2,6 +2,7 @@
     deprecated,
     reason = "the pool module is the one place that reads and writes the state's segments"
 )]
+use crate::state::Machines;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -250,9 +251,9 @@ pub fn collect(state: &mut State) -> Collected {
         state.images.len(),
         state.layers.len(),
     );
+    forget_taken(state);
     {
         let state = state.agreed_mut();
-        forget_taken(state);
         if !state.point_on.is_empty() {
             let unready: HashSet<&str, Quickly> = state
                 .points
@@ -360,30 +361,25 @@ pub enum Collected {
 }
 
 /// Forgets the points taken that no point, machine or carry keeps.
-fn forget_taken(state: &mut proto::State) {
+fn forget_taken(state: &mut State) {
     if state.taken.is_empty() {
         return;
     }
+    let made = state.table::<Machines>().clone();
+    let state: &mut proto::State = state;
     let points: HashSet<&str, Quickly> = state
         .points
         .iter()
         .map(|point| point.id.as_str())
         .chain(state.carried.values().map(String::as_str))
         .collect();
-    let machines: HashSet<&str, Quickly> = state
-        .machines
-        .iter()
-        .map(|machine| machine.id.as_str())
-        .collect();
-    let carried_on: HashSet<&str, Quickly> = state
-        .machines
-        .iter()
+    let machines: HashSet<&str, Quickly> =
+        made.in_order().map(|machine| machine.id.as_str()).collect();
+    let carried_on: HashSet<&str, Quickly> = made
+        .in_order()
         .filter_map(|machine| machine.from.as_deref())
         .collect();
-    let moving = state
-        .machines
-        .iter()
-        .any(|machine| machine.moving.is_some());
+    let moving = made.in_order().any(|machine| machine.moving.is_some());
     state.taken.retain(|taken| {
         points.contains(taken.point.as_str())
             || (moving && taken.machine.is_empty())

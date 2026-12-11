@@ -1,4 +1,7 @@
-use super::{Answer, Applied, Phase, Refusal, given, member_name, model, proto, worker_at};
+use super::{
+    Answer, Applied, Phase, Refusal, given, machines, member_name, model, proto, worker_at,
+};
+use crate::state::State;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {
@@ -24,10 +27,8 @@ pub fn takes_machines(member: &proto::Member) -> bool {
             .is_none_or(|placement| placement == proto::Placement::Included as i32)
 }
 
-pub fn given_to(state: &proto::State, worker: &str) -> u64 {
-    state
-        .machines
-        .iter()
+pub fn given_to(state: &State, worker: &str) -> u64 {
+    machines(state)
         .filter(|machine| {
             let here = machine.on.as_deref() == Some(worker)
                 && matches!(machine.wanted(), Phase::Running | Phase::Paused);
@@ -57,7 +58,7 @@ enum Room {
     Given { given: u64, total: u64 },
 }
 
-fn takes(state: &proto::State, worker: &str, member: &proto::Member, cpus: u32, more: u64) -> bool {
+fn takes(state: &State, worker: &str, member: &proto::Member, cpus: u32, more: u64) -> bool {
     if member.cpus.is_some_and(|most| cpus > most) {
         return false;
     }
@@ -75,7 +76,7 @@ fn takes(state: &proto::State, worker: &str, member: &proto::Member, cpus: u32, 
     free && under
 }
 
-fn room(state: &proto::State, member: &proto::Member, need: Need) -> Option<Room> {
+fn room(state: &State, member: &proto::Member, need: Need) -> Option<Room> {
     let name = member_name(member)?;
     if !takes_machines(member) || !takes(state, name, member, need.cpus, need.memory) {
         return None;
@@ -101,7 +102,7 @@ fn before(one: Room, other: Room) -> std::cmp::Ordering {
     }
 }
 
-pub fn grows(state: &proto::State, worker: &str, cpus: u32, more: u64) -> Result<(), Refusal> {
+pub fn grows(state: &State, worker: &str, cpus: u32, more: u64) -> Result<(), Refusal> {
     let at = worker_at(state, worker)?;
     match takes(state, worker, &state.members[at], cpus, more) {
         true => Ok(()),
@@ -109,7 +110,7 @@ pub fn grows(state: &proto::State, worker: &str, cpus: u32, more: u64) -> Result
     }
 }
 
-pub fn pick(state: &proto::State, need: Need, not: Option<&str>) -> Result<String, Refusal> {
+pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refusal> {
     state
         .members
         .iter()
@@ -121,7 +122,7 @@ pub fn pick(state: &proto::State, need: Need, not: Option<&str>) -> Result<Strin
         .ok_or_else(|| model::NoRoom {}.into())
 }
 
-pub fn check(state: &proto::State, worker: &str, need: Need) -> Result<(), Refusal> {
+pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
     let at = worker_at(state, worker)?;
     match room(state, &state.members[at], need) {
         Some(_) => Ok(()),
@@ -160,7 +161,7 @@ pub enum Placing {
 }
 
 pub fn to_start(
-    state: &proto::State,
+    state: &State,
     given: &str,
     need: Need,
     disks: &[String],
@@ -181,7 +182,7 @@ pub fn to_start(
 }
 
 pub fn near(
-    state: &proto::State,
+    state: &State,
     given: &str,
     need: Need,
     open: Option<String>,
@@ -192,12 +193,7 @@ pub fn near(
     }
 }
 
-pub fn on(
-    state: &proto::State,
-    given: &str,
-    need: Need,
-    not: Option<&str>,
-) -> Result<String, Refusal> {
+pub fn on(state: &State, given: &str, need: Need, not: Option<&str>) -> Result<String, Refusal> {
     if given.is_empty() {
         return pick(state, need, not);
     }

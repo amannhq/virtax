@@ -132,7 +132,7 @@ impl Service for Api {
         let request = request.into_inner();
         let state = self.state();
         let used = |disk: &Disk| {
-            state.machines.iter().any(|machine| {
+            state.table::<virtax_cluster::state::Machines>().in_order().any(|machine| {
                 machine.shape.as_ref().is_some_and(|shape| {
                     shape.devices.iter().any(|device| {
                         matches!(&device.kind, Some(virtax_machine::proto::device::Kind::Block(block)) if block.disk == disk.id)

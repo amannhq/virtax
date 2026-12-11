@@ -257,9 +257,8 @@ impl Api {
     pub async fn progress(&self, machine: &str) -> Result<Progress, Status> {
         let state = self.state();
         let placed = state
-            .machines
-            .iter()
-            .find(|placed| placed.id == machine)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&String::from(machine))
             .ok_or_else(|| no_such_machine(machine))?;
         if placed.moving.is_none() {
             return Err(not_moving(machine));
@@ -318,9 +317,8 @@ impl Api {
     ) -> Result<(ReachClient<InterceptedService<Channel, Carry>>, String), Status> {
         let state = self.state();
         let placed = state
-            .machines
-            .iter()
-            .find(|placed| placed.id == machine)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&String::from(machine))
             .ok_or_else(|| no_such_machine(machine))?;
         let kind = placed
             .shape

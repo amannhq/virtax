@@ -1,3 +1,4 @@
+use crate::state::State;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -378,7 +379,7 @@ fn from_blocks(from: Option<model::AddressBlocks>) -> Result<Vec<String>, Refusa
     Ok(blocks)
 }
 
-fn fresh(state: &proto::State, id: &str) -> Result<(), Refusal> {
+fn fresh(state: &State, id: &str) -> Result<(), Refusal> {
     fresh_id(state, id)?;
     let gateways = state
         .gateways
@@ -397,10 +398,10 @@ fn fresh(state: &proto::State, id: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn target(state: &proto::State, to: Option<&proto::Target>) -> Result<(), Refusal> {
+fn target(state: &State, to: Option<&proto::Target>) -> Result<(), Refusal> {
     let Some(to) = to else { return Ok(()) };
-    let at = machine_at(state, &to.machine)?;
-    if !nets(state.machines[at].shape.as_ref()).any(|net| net.name == to.net) {
+    let machine = machine_at(state, &to.machine)?;
+    if !nets(machine.shape.as_ref()).any(|net| net.name == to.net) {
         return Err(model::NoSuchDevice {
             name: to.net.clone(),
         }
@@ -423,7 +424,7 @@ fn port_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
         })
 }
 
-pub(super) fn allocate_port(state: &mut proto::State, change: proto::AllocatePort) -> Applied {
+pub(super) fn allocate_port(state: &mut State, change: proto::AllocatePort) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -454,7 +455,7 @@ pub(super) fn update_port(state: &mut proto::State, change: proto::UpdatePort) -
     update(&mut state.ports[at], change.described)
 }
 
-pub(super) fn point_port(state: &mut proto::State, change: proto::PointPort) -> Applied {
+pub(super) fn point_port(state: &mut State, change: proto::PointPort) -> Applied {
     let at = port_at(state, &change.port)?;
     target(state, change.to.as_ref())?;
     state.ports[at].to = change.to;
@@ -503,10 +504,10 @@ fn gateway_answer(state: &proto::State, at: usize) -> Answer {
     )
 }
 
-fn landing(state: &proto::State, to: Option<&String>) -> Result<(), Refusal> {
+fn landing(state: &State, to: Option<&String>) -> Result<(), Refusal> {
     let Some(to) = to else { return Ok(()) };
-    let at = machine_at(state, to)?;
-    inside_of(state, at)
+    machine_at(state, to)?;
+    inside_of(state, to)
 }
 
 fn ssh_key(key: proto::NewSshKey) -> Result<proto::SshKey, Refusal> {
@@ -526,7 +527,7 @@ fn ssh_key(key: proto::NewSshKey) -> Result<proto::SshKey, Refusal> {
     Ok(kept)
 }
 
-pub(super) fn create_gateway(state: &mut proto::State, change: proto::CreateGateway) -> Applied {
+pub(super) fn create_gateway(state: &mut State, change: proto::CreateGateway) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -580,7 +581,7 @@ pub(super) fn update_gateway(state: &mut proto::State, change: proto::UpdateGate
     update(gateway_mut(state, at), change.described)
 }
 
-pub(super) fn point_gateway(state: &mut proto::State, change: proto::PointGateway) -> Applied {
+pub(super) fn point_gateway(state: &mut State, change: proto::PointGateway) -> Applied {
     let at = gateway_at(state, &change.gateway)?;
     landing(state, change.to.as_ref())?;
     gateway_mut(state, at).to = change.to;
@@ -593,7 +594,7 @@ pub(super) fn allow_gateway(state: &mut proto::State, change: proto::AllowGatewa
     Ok(gateway_answer(state, at))
 }
 
-pub(super) fn authorize(state: &mut proto::State, change: proto::AuthorizeSshKey) -> Applied {
+pub(super) fn authorize(state: &mut State, change: proto::AuthorizeSshKey) -> Applied {
     let at = gateway_at(state, &change.gateway)?;
     let key = change
         .key
@@ -685,7 +686,7 @@ fn zone_of<'a>(state: &'a proto::State, name: &str) -> Option<&'a proto::Zone> {
     state.zones.iter().find(|zone| under(name, &zone.domain))
 }
 
-pub(super) fn create_zone(state: &mut proto::State, change: proto::CreateZone) -> Applied {
+pub(super) fn create_zone(state: &mut State, change: proto::CreateZone) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -821,7 +822,7 @@ fn refresh_own_names(state: &mut proto::State, before: &[proto::OwnName]) {
     }
 }
 
-pub(super) fn set_own_names(state: &mut proto::State, change: proto::SetOwnNames) -> Applied {
+pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Applied {
     let mut names = Vec::with_capacity(change.names.len());
     let mut new: Vec<proto::KeptCertificate> = Vec::new();
     for named in change.names {
@@ -1158,7 +1159,7 @@ impl Shown {
 }
 
 fn shown(
-    state: &proto::State,
+    state: &State,
     host: &str,
     hostname: &str,
     mode: proto::Mode,
@@ -1263,7 +1264,7 @@ pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolve
 /// host wakes and points at that machine, and the machine is hibernated and
 /// not waking already. Anything else is refused, so that a node can wake
 /// nothing a host does not name.
-pub(super) fn wakes_for(state: &proto::State, change: &proto::WakeForHost) -> Result<(), Refusal> {
+pub(super) fn wakes_for(state: &State, change: &proto::WakeForHost) -> Result<(), Refusal> {
     let host = &state.hosts[host_at(state, &change.host)?];
     let points = host.wakes
         && host
@@ -1277,7 +1278,7 @@ pub(super) fn wakes_for(state: &proto::State, change: &proto::WakeForHost) -> Re
         }
         .into());
     }
-    let machine = &state.machines[super::machine_at(state, &change.machine)?];
+    let machine = super::machine_at(state, &change.machine)?;
     if machine.phase() != super::Phase::Hibernated || machine.wanted() != super::Phase::Hibernated {
         return Err(proto::NotHibernated {
             machine: change.machine.clone(),
@@ -1302,7 +1303,7 @@ fn host_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
 
 /// Where a host goes: a machine and a port; or, under the second rules,
 /// nowhere, and it answers as for a machine that does not answer.
-fn host_target(state: &proto::State, to: Option<&proto::HostTarget>) -> Result<(), Refusal> {
+fn host_target(state: &State, to: Option<&proto::HostTarget>) -> Result<(), Refusal> {
     if to.is_none() && crate::rules::second(state) {
         return Ok(());
     }
@@ -1368,7 +1369,7 @@ pub(super) fn refresh_hosts(state: &mut proto::State) {
     }
 }
 
-pub(super) fn create_host(state: &mut proto::State, change: proto::CreateHost) -> Applied {
+pub(super) fn create_host(state: &mut State, change: proto::CreateHost) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -1433,7 +1434,7 @@ pub(super) fn update_host(state: &mut proto::State, change: proto::UpdateHost) -
     update(&mut state.hosts[at], change.described)
 }
 
-pub(super) fn point_host(state: &mut proto::State, change: proto::PointHost) -> Applied {
+pub(super) fn point_host(state: &mut State, change: proto::PointHost) -> Applied {
     let at = host_at(state, &change.host)?;
     host_target(state, change.to.as_ref())?;
     state.hosts[at].to = change.to;
@@ -1450,7 +1451,7 @@ fn drop_alone(state: &mut proto::State, host: &str, keep: Option<&str>) {
     });
 }
 
-pub(super) fn certify_host(state: &mut proto::State, change: proto::CertifyHost) -> Applied {
+pub(super) fn certify_host(state: &mut State, change: proto::CertifyHost) -> Applied {
     let at = host_at(state, &change.host)?;
     let host = &state.hosts[at];
     let shown = shown(
@@ -1496,10 +1497,7 @@ pub(super) fn remove_host(state: &mut proto::State, change: proto::RemoveHost) -
     Ok(removed(change.host))
 }
 
-pub(super) fn given_certificate(
-    state: &mut proto::State,
-    change: proto::GivenCertificate,
-) -> Applied {
+pub(super) fn given_certificate(state: &mut State, change: proto::GivenCertificate) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -1543,10 +1541,7 @@ pub(super) fn given_certificate(
     Ok(Answer::of(&kept))
 }
 
-pub(super) fn issue_certificate(
-    state: &mut proto::State,
-    change: proto::IssueCertificate,
-) -> Applied {
+pub(super) fn issue_certificate(state: &mut State, change: proto::IssueCertificate) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;

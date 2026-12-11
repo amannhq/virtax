@@ -10,8 +10,9 @@
     reason = "a tool that compares two agreed states read from files, field by field"
 )]
 
-use virtax_cluster::apply::{Outcome, apply};
-use virtax_cluster::proto::{Change, RaiseRules, State, change};
+use virtax_cluster::apply::{Outcome, apply_to};
+use virtax_cluster::proto::{Change, RaiseRules, change};
+use virtax_cluster::state::{Machines, State};
 
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -31,11 +32,9 @@ fn main() -> std::io::Result<()> {
     let bytes: Vec<u8> = connection
         .query_row("SELECT state FROM kept", [], |row| row.get(0))
         .map_err(std::io::Error::other)?;
-    let before: State = virtax_cluster::state::State::decode(&bytes)
-        .map_err(std::io::Error::other)?
-        .into_rest();
+    let before = State::decode(&bytes).map_err(std::io::Error::other)?;
     let mut after = before.clone();
-    let outcome = apply(
+    let outcome = apply_to(
         &mut after,
         Change {
             change: Some(change::Change::RaiseRules(RaiseRules { to })),
@@ -53,10 +52,12 @@ fn main() -> std::io::Result<()> {
     macro_rules! part {
         ($($name:ident),*) => { $( if before.$name != after.$name { differ.push(stringify!($name)); } )* };
     }
+    if before.table::<Machines>() != after.table::<Machines>() {
+        differ.push("machines");
+    }
     part!(
         rules,
         members,
-        machines,
         networks,
         disks,
         points,

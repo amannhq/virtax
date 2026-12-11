@@ -24,8 +24,7 @@ fn held_by<'a>(
 
 /// Whether the state is as the switch expects it; why not, when it is not.
 fn expected(state: &State, switch: &proto::Switch) -> Result<(), &'static str> {
-    let machine =
-        &state.machines[machine_at(state, &switch.machine).map_err(|_| "no such machine")?];
+    let machine = machine_at(state, &switch.machine).map_err(|_| "no such machine")?;
     if machine.on.as_deref() != Some(switch.from.as_str()) {
         return Err("the machine is not on the worker it leaves");
     }
@@ -108,19 +107,19 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
     given(&switch.to, "the worker the machine moves to")?;
     machine_at(state, &switch.machine)?;
     expected(state, &switch).map_err(|why| refused(&switch.machine, why))?;
-    let at = machine_at(state, &switch.machine)?;
     let second = crate::rules::second(state);
-    let machine = &mut state.machines[at];
-    machine.on = Some(switch.to.clone());
-    machine.moving = None;
-    if second {
-        machine.arriving = Some(proto::Arriving {
-            from: switch.from.clone(),
-        });
-    }
-    machine.called_off = None;
-    let carried = machine.from.take();
-    let answer = Answer::of(&*machine);
+    let (carried, answer) = super::change_machine(state, &switch.machine, |machine| {
+        machine.on = Some(switch.to.clone());
+        machine.moving = None;
+        if second {
+            machine.arriving = Some(proto::Arriving {
+                from: switch.from.clone(),
+            });
+        }
+        machine.called_off = None;
+        let carried = machine.from.take();
+        (carried, Answer::of(&*machine))
+    })?;
     for told in &switch.volumes {
         if let Some(volume) = state
             .volumes

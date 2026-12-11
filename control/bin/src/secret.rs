@@ -42,23 +42,26 @@ fn no_such_secret(secret: SecretRef) -> Status {
 /// The ids of what refers to `secret` in `state`: machines, certificates and
 /// registry credentials. An issuer keeps its keys in the configuration and
 /// never refers to a secret.
-fn used_by(state: &virtax_cluster::proto::State, secret: &SecretRef) -> Vec<String> {
+fn used_by(state: &virtax_cluster::state::State, secret: &SecretRef) -> Vec<String> {
     use virtax_cluster::proto::certificate::Source;
     use virtax_machine::proto::env_value::EnvValue;
-    let machines = state.machines.iter().filter(|machine| {
-        machine
-            .inside
-            .as_ref()
-            .and_then(|inside| inside.environment.as_ref())
-            .is_some_and(|environment| {
-                environment.env.values().any(|value| {
+    let machines = state
+        .table::<virtax_cluster::state::Machines>()
+        .in_order()
+        .filter(|machine| {
+            machine
+                .inside
+                .as_ref()
+                .and_then(|inside| inside.environment.as_ref())
+                .is_some_and(|environment| {
+                    environment.env.values().any(|value| {
                     matches!(&value.env_value, Some(EnvValue::Secret(named)) if named == secret)
                 }) || environment
                     .files
                     .iter()
                     .any(|file| file.secret.as_ref() == Some(secret))
-            })
-    });
+                })
+        });
     let certificates = state
         .certificates
         .iter()
@@ -82,7 +85,7 @@ fn used_by(state: &virtax_cluster::proto::State, secret: &SecretRef) -> Vec<Stri
     ids
 }
 
-fn seen(state: &virtax_cluster::proto::State, store: &str, name: &str) -> SecretSeen {
+fn seen(state: &virtax_cluster::state::State, store: &str, name: &str) -> SecretSeen {
     let secret = SecretRef {
         store: store.to_owned(),
         name: name.to_owned(),

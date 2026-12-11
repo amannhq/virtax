@@ -90,9 +90,8 @@ impl Api {
 
     fn machine(&self, id: &str) -> Result<Placed, Status> {
         self.state()
-            .machines
-            .iter()
-            .find(|machine| machine.id == id)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&String::from(id))
             .cloned()
             .ok_or_else(|| no_such_machine(id))
     }
@@ -211,9 +210,8 @@ fn left_of(
 /// The disks a machine has as blocks in `state`, its boot disk first.
 fn disks_of(state: &virtax_cluster::state::State, machine: &str) -> Vec<String> {
     let mut blocks: Vec<(bool, String)> = state
-        .machines
-        .iter()
-        .find(|placed| placed.id == machine)
+        .table::<virtax_cluster::state::Machines>()
+        .get(&String::from(machine))
         .into_iter()
         .flat_map(|placed| placed.shape.iter().flat_map(|shape| &shape.devices))
         .filter_map(|device| match &device.kind {
@@ -280,9 +278,8 @@ pub(crate) async fn captured(
     loop {
         let state = agrees.state();
         let disks = state
-            .machines
-            .iter()
-            .find(|machine| machine.id == request.machine)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&request.machine)
             .map(block_names)
             .unwrap_or_default()
             .into_iter()
@@ -409,8 +406,8 @@ impl Service for Api {
         crate::given::Given::given(&request)?;
         let machines = self
             .state()
-            .machines
-            .iter().filter(|&machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on))).filter(|&machine| request.phase.is_none_or(|phase| machine.phase == phase))
+            .table::<virtax_cluster::state::Machines>()
+            .in_order().filter(|&machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on))).filter(|&machine| request.phase.is_none_or(|phase| machine.phase == phase))
             .filter(|machine| {
                 request.kind.is_none_or(|kind| machine.shape.as_ref().is_some_and(|shape| shape.kind == kind))
             })

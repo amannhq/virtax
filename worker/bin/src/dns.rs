@@ -72,9 +72,9 @@ fn name(text: &str) -> Option<LowerName> {
 }
 
 impl Directory {
-    pub fn new(state: &cluster::State) -> Self {
+    pub fn new(state: &virtax_cluster::state::State) -> Self {
         let mut directory = Self::default();
-        for machine in &state.machines {
+        for machine in state.table::<virtax_cluster::state::Machines>().in_order() {
             let answering = answers(machine);
             for net in nets(machine) {
                 let Some(address) = net

@@ -364,7 +364,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     Phase::Hibernated,
                     Phase::Stopped,
                 ];
-                for machine in &state.machines {
+                for machine in state.table::<crate::state::Machines>().in_order() {
                     let idx = match machine.phase() {
                         Phase::Running => 0,
                         Phase::Paused => 1,
@@ -409,7 +409,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                 let mut active = HashSet::new();
                 let mut oldest = 0.0f64;
                 if let Ok(mut seen) = since.lock() {
-                    for machine in &state.machines {
+                    for machine in state.table::<crate::state::Machines>().in_order() {
                         if machine.phase != machine.wanted || machine.moving.is_some() {
                             active.insert(machine.id.clone());
                             let started = *seen.entry(machine.id.clone()).or_insert(now);

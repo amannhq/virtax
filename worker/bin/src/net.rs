@@ -135,15 +135,15 @@ fn members(state: &cluster::State) -> impl Iterator<Item = (&str, Ipv4Addr, Host
 }
 
 pub fn routes(
-    state: &cluster::State,
+    state: &virtax_cluster::state::State,
     at: u64,
     this: &NodeName,
     tap: &dyn Fn(&str, &str) -> String,
 ) -> Routes {
     let workers: Vec<(&str, Ipv4Addr, HostKind)> = members(state).collect();
     let nets = state
-        .machines
-        .iter()
+        .table::<virtax_cluster::state::Machines>()
+        .in_order()
         .filter_map(|machine| Some((machine, machine.on.as_deref()?)))
         .flat_map(|(machine, on)| {
             let devices = machine
@@ -197,11 +197,10 @@ pub fn routes(
     }
 }
 
-fn net_address(state: &cluster::State, machine: &str, net: &str) -> Option<Ipv4Addr> {
+fn net_address(state: &virtax_cluster::state::State, machine: &str, net: &str) -> Option<Ipv4Addr> {
     state
-        .machines
-        .iter()
-        .find(|placed| placed.id == machine)?
+        .table::<virtax_cluster::state::Machines>()
+        .get(&String::from(machine))?
         .shape
         .as_ref()?
         .devices
@@ -214,7 +213,10 @@ fn net_address(state: &cluster::State, machine: &str, net: &str) -> Option<Ipv4A
         })
 }
 
-fn replies(state: &cluster::State, hosts: &[(&str, Ipv4Addr, HostKind)]) -> Vec<ReplyRoute> {
+fn replies(
+    state: &virtax_cluster::state::State,
+    hosts: &[(&str, Ipv4Addr, HostKind)],
+) -> Vec<ReplyRoute> {
     state
         .ports
         .iter()
