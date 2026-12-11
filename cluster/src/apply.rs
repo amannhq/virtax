@@ -3914,6 +3914,9 @@ mod taken_tests;
 #[cfg(test)]
 mod point_tests;
 
+#[cfg(test)]
+mod points_held_tests;
+
 /// Fails every point that is not ready yet and that nothing can finish any
 /// more, and gives back what was already kept of it.
 fn fail_points(state: &mut State) {
