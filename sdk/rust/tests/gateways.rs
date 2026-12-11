@@ -152,6 +152,8 @@ async fn gateways_send_what_their_builders_were_given() {
     let gateway = client.gateway("gtw_1");
     gateway.get().await.unwrap();
     gateway.update().name("other").await.unwrap();
+    gateway.update().label("team", "edge").await.unwrap();
+    gateway.update().tag("ssh").await.unwrap();
     gateway.point(Some(MachineId::from("mch_2"))).await.unwrap();
     gateway.point(None).await.unwrap();
     gateway.allow(["198.51.100.0/24"]).await.unwrap();
@@ -170,11 +172,29 @@ async fn gateways_send_what_their_builders_were_given() {
         .try_into()
         .unwrap();
     assert_eq!(get.gateway, "gtw_1");
-    let [update] = fake
-        .asked::<api::UpdateRequest>("Gateway.Update")
-        .try_into()
-        .unwrap();
-    assert_eq!(update.described.unwrap().name.as_deref(), Some("other"));
+    let updates = fake.asked::<api::UpdateRequest>("Gateway.Update");
+    let described =
+        |name: Option<&str>, labels: Option<(&str, &str)>, tags: Option<&str>| api::UpdateRequest {
+            gateway: "gtw_1".into(),
+            described: Some(model::Described {
+                name: name.map(str::to_owned),
+                labels: labels.map(|(key, value)| model::Labels {
+                    labels: [(key.to_owned(), value.to_owned())].into(),
+                }),
+                tags: tags.map(|tag| model::Tags {
+                    tags: vec![tag.to_owned()],
+                }),
+            }),
+        };
+    assert_eq!(
+        updates,
+        [
+            described(Some("other"), None, None),
+            described(None, Some(("team", "edge")), None),
+            described(None, None, Some("ssh")),
+        ],
+        "an update sends only what it changes: labels and tags left out are kept, not cleared"
+    );
     let [to, nowhere] = fake
         .asked::<api::PointRequest>("Gateway.Point")
         .try_into()
