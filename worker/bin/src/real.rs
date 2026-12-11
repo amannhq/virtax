@@ -3739,10 +3739,14 @@ mod tests {
             }],
         );
         let segment = from_cluster(&agreed, &fitted()).segment;
-        let agreed = Agreed::from(cluster::State {
-            segments: vec![held(0, "pnt_gone"), held(segment, "pnt_a")],
-            ..agreed.into_rest()
-        });
+        let taken = agreed.table::<PointsTaken>().in_order().cloned().collect();
+        let agreed = taken_in(
+            cluster::State {
+                segments: vec![held(0, "pnt_gone"), held(segment, "pnt_a")],
+                ..agreed.into_rest()
+            },
+            taken,
+        );
         let mut state = from_cluster(&agreed, &fitted());
         state.pools = vec![Stretch {
             on: "storage-1".into(),
