@@ -63,7 +63,7 @@ fn agreed() -> State {
     machine.set_phase(model::Phase::Running);
     machine.set_wanted(model::Phase::Running);
     crate::apply::state_of(
-        proto::State {
+        State::from(proto::State {
             rules: 4,
             reported: vec![proto::ReportsUpTo {
                 node: String::from("w1"),
@@ -98,7 +98,7 @@ fn agreed() -> State {
                 held(4, state_of("p1")),
             ],
             ..Default::default()
-        },
+        }),
         vec![
             proto::Volume {
                 name: String::from("d1"),

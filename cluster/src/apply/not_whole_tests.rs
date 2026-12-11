@@ -40,10 +40,10 @@ fn with(
     segments: Vec<proto::Segment>,
 ) -> State {
     crate::apply::state_of(
-        proto::State {
+        State::from(proto::State {
             segments,
             ..Default::default()
-        },
+        }),
         vec![proto::Volume {
             name: String::from("d"),
             size: 1 << 30,

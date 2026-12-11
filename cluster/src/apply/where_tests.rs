@@ -10,7 +10,7 @@ fn two_holders() -> State {
         ..Default::default()
     };
     state_of(
-        proto::State::default(),
+        State::default(),
         vec![volume("d-b", None, "w2"), volume("d-a", Some("w1"), "w1")],
         Vec::new(),
     )
@@ -100,7 +100,7 @@ fn the_volumes_are_looked_at_in_the_order_the_state_lists_them() {
         ..Default::default()
     };
     let state = state_of(
-        proto::State::default(),
+        State::default(),
         vec![
             chained("d-c", &["l0", "l1"]),
             chained("d-a", &["l2"]),
@@ -133,7 +133,7 @@ fn a_stored_layer_written_in_place_keeps_its_place() {
         here: vec![String::from("w2")],
     };
     let mut state = state_of(
-        proto::State::default(),
+        State::default(),
         Vec::new(),
         vec![memory("m-b"), memory("m-a")],
     );
@@ -172,7 +172,7 @@ fn a_stored_layer_written_in_place_keeps_its_place() {
 #[test]
 fn a_disk_made_puts_its_volume_and_its_new_layers_last_whatever_their_names() {
     let mut state = state_of(
-        proto::State::default(),
+        State::default(),
         vec![proto::Volume {
             name: String::from("d-z"),
             chain: vec![chain_layer("z-base", Is::Frozen)],
@@ -228,10 +228,10 @@ fn sharing(first: &str, then: &str) -> State {
         ..Default::default()
     };
     state_of(
-        proto::State {
+        State::from(proto::State {
             rules: 4,
             ..Default::default()
-        },
+        }),
         vec![volume(first), volume(then)],
         Vec::new(),
     )

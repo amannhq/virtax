@@ -1191,15 +1191,14 @@ fn volume<'a>(state: &'a State, name: &str) -> Option<&'a proto::Volume> {
     state.table::<Volumes>().get(&String::from(name))
 }
 
-/// The state `rest` with `volumes` and `layers`, each in its order, for
-/// the tests.
+/// `state` with `volumes` and `layers` put, each in its order, for the
+/// tests.
 #[cfg(test)]
 pub(crate) fn state_of(
-    rest: proto::State,
+    mut state: State,
     volumes: Vec<proto::Volume>,
     layers: Vec<proto::StoredLayer>,
 ) -> State {
-    let mut state = State::from(rest);
     for volume in volumes {
         let Ok(_) = state.put::<Volumes>(volume);
     }

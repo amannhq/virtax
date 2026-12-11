@@ -63,7 +63,7 @@ fn is_free(state: &State, at: u64) -> bool {
 #[test]
 fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
     let state = collected(crate::apply::state_of(
-        proto::State {
+        State::from(proto::State {
             members: vec![worker("w1")],
             segments: vec![
                 held(0, "w1", Name::Disk(String::from("lyr_gone"))),
@@ -72,7 +72,7 @@ fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
                 held(3, "w1", Name::Disk(String::from("lyr_kept"))),
             ],
             ..Default::default()
-        },
+        }),
         vec![proto::Volume {
             name: String::from("dsk_1"),
             chain: vec![chain_layer("lyr_kept", proto::chain_layer::Is::Live)],
@@ -95,7 +95,7 @@ fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
 #[test]
 fn an_image_that_is_not_made_and_that_no_disk_makes_or_names_is_forgotten() {
     let state = collected(crate::apply::state_of(
-        proto::State {
+        State::from(proto::State {
             images: vec![
                 image("sha256:aa", "image-aa-n9", false),
                 image("sha256:bb", "image-bb-n10", false),
@@ -108,7 +108,7 @@ fn an_image_that_is_not_made_and_that_no_disk_makes_or_names_is_forgotten() {
                 ..Default::default()
             }],
             ..Default::default()
-        },
+        }),
         vec![
             proto::Volume {
                 name: String::from("dsk_2"),

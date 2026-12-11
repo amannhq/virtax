@@ -19,10 +19,10 @@ fn reported(reported: Reported) -> proto::Change {
 
 fn held_volume(rules: u32) -> State {
     crate::apply::state_of(
-        proto::State {
+        State::from(proto::State {
             rules,
             ..Default::default()
-        },
+        }),
         vec![proto::Volume {
             name: String::from("d1"),
             chain: vec![

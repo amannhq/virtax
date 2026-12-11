@@ -55,10 +55,10 @@ fn free() -> Option<Use> {
 /// layer l1, open on `open`.
 fn with(open: &str, segments: Vec<proto::Segment>) -> State {
     crate::apply::state_of(
-        proto::State {
+        State::from(proto::State {
             segments,
             ..Default::default()
-        },
+        }),
         vec![proto::Volume {
             name: String::from("d1"),
             size: 1 << 30,
@@ -296,11 +296,11 @@ fn a_whole_told_twice_frees_only_what_was_granted_since_and_unnamed() {
 #[test]
 fn a_live_layer_written_by_two_workers_in_turn_is_sealed_whole_when_the_second_names_every_place() {
     let mut state = crate::apply::state_of(
-        proto::State {
+        State::from(proto::State {
             rules: 4,
             segments: vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
             ..Default::default()
-        },
+        }),
         vec![proto::Volume {
             name: String::from("d1"),
             size: 1 << 30,
@@ -351,7 +351,7 @@ fn done_whole(state: &mut State, by: &str, live: &str) {
 fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones() {
     let layer = memory_layer("m1.0");
     let mut state = crate::apply::state_of(
-        proto::State {
+        State::from(proto::State {
             rules: 4,
             regions: vec![proto::MachineRegion {
                 machine: String::from("m1"),
@@ -379,7 +379,7 @@ fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones(
                 },
             ],
             ..Default::default()
-        },
+        }),
         Vec::new(),
         vec![proto::StoredLayer {
             layer: Some(layer.clone()),
@@ -455,14 +455,14 @@ fn sealed_state() -> Option<Use> {
 /// Point p1 whose state has the places `segments`.
 fn point_with(segments: Vec<proto::Segment>) -> State {
     crate::apply::state_of(
-        proto::State {
+        State::from(proto::State {
             points: vec![model::Point {
                 id: String::from("p1"),
                 ..Default::default()
             }],
             segments,
             ..Default::default()
-        },
+        }),
         vec![proto::Volume {
             name: String::from("d2"),
             size: 1 << 30,

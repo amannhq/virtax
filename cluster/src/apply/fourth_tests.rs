@@ -373,7 +373,7 @@ fn frozen_unfinished(machine: bool) -> State {
     placed.set_phase(Phase::Hibernated);
     placed.set_wanted(Phase::Hibernated);
     crate::apply::state_of(
-        proto::State {
+        State::from(proto::State {
             rules: 3,
             disks: vec![model::Disk {
                 id: String::from("d1"),
@@ -384,7 +384,7 @@ fn frozen_unfinished(machine: bool) -> State {
             segments: vec![held("w1", "l0", 0), held("w1", "l0", 1)],
             machines: if machine { vec![placed] } else { Vec::new() },
             ..Default::default()
-        },
+        }),
         vec![proto::Volume {
             name: String::from("d1"),
             size: 1 << 30,
