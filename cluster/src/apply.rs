@@ -8,9 +8,9 @@ use crate::proto;
 use crate::state::{
     AskOn, AskedOn, ByDisk, ByHidden, ByMachine, CallOff, CallsOff, Carried, CarriedPoint,
     Certificates, ControlApplied, ControlApplies, ControlBuild, ControlBuilds, Credentials, Disks,
-    Keys, LayerKey, Layers, Listeners, Machines, Members, Networks, PointOn, Points, PointsOn,
-    Pools, Ranges, Region, Regions, State, Stores, Taken, Unready, VolumeByHolder, VolumeByLayer,
-    Volumes, is_worker, member_name,
+    KeyByHash, Keys, LayerKey, Layers, Listeners, Machines, Members, Networks, PointOn, Points,
+    PointsOn, Pools, RangeByHolder, Ranges, Region, Regions, State, Stores, Taken, Unready,
+    VolumeByHolder, VolumeByLayer, Volumes, is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -1782,9 +1782,13 @@ mod disks_tests;
 fn empty(state: &mut State, layer: &str) -> Applied {
     given(layer, "the empty layer")?;
     let name = disk_layer(layer);
-    let named = state
+    let mut named: Vec<&proto::Volume> = state
         .table::<Volumes>()
-        .by_in_order::<VolumeByLayer>(String::from(layer)..=String::from(layer));
+        .by_in_order::<VolumeByLayer>(String::from(layer)..=String::from(layer))
+        .collect();
+    if crate::rules::fifth(state) {
+        named.sort_by(|one, other| one.name.cmp(&other.name));
+    }
     let mut frozen = false;
     for volume in named {
         if volume.open.is_some() {
@@ -1855,7 +1859,7 @@ fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
             "rules every control node and every member can apply, as the state says",
         ));
     }
-    state.rules = raise.to;
+    crate::rules::fifth::raised_to(state, raise.to);
     noted()
 }
 
@@ -1953,37 +1957,43 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
         });
     }
     public::refresh_name_servers(state, &before);
-    let letting_go: Vec<String> = state
+    let mut rows: Vec<proto::Range> = state
         .table::<Ranges>()
-        .in_order()
-        .filter(|range| range.held.iter().any(|held| held.by == hold.node))
-        .map(|range| range.name.clone())
-        .collect();
-    for name in &letting_go {
-        let _ = state.update::<Ranges, ()>(name, |range| {
+        .by_in_order::<RangeByHolder>(&hold.node..=&hold.node)
+        .map(|range| {
+            let mut range = range.clone();
             range.held.retain(|held| held.by != hold.node);
-        });
-    }
+            range
+        })
+        .collect();
     for held in hold.held {
         let entry = proto::range::Held {
             address: held.address,
             by: hold.node.clone(),
         };
-        if state.table::<Ranges>().get(&held.range).is_some() {
-            let _ = state.update::<Ranges, ()>(&held.range, |range| {
-                range.r#use = held.r#use;
-                range.blocks = held.blocks;
-                range.only = held.only;
-                range.held.push(entry);
-            });
-        } else {
-            let Ok(_) = state.put::<Ranges>(proto::Range {
-                name: held.range,
-                r#use: held.r#use,
-                blocks: held.blocks,
-                held: vec![entry],
-                only: held.only,
-            });
+        let at = match rows.iter().position(|row| row.name == held.range) {
+            Some(at) => at,
+            None => {
+                let row = match state.table::<Ranges>().get(&held.range) {
+                    Some(row) => row.clone(),
+                    None => proto::Range {
+                        name: held.range.clone(),
+                        ..Default::default()
+                    },
+                };
+                rows.push(row);
+                rows.len() - 1
+            }
+        };
+        let row = &mut rows[at];
+        row.r#use = held.r#use;
+        row.blocks = held.blocks;
+        row.only = held.only;
+        row.held.push(entry);
+    }
+    for row in rows {
+        if state.table::<Ranges>().get(&row.name) != Some(&row) {
+            let Ok(_) = state.put::<Ranges>(row);
         }
     }
     public::refresh_hosts(state);
@@ -2678,6 +2688,9 @@ fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Re
 
 #[cfg(test)]
 mod placement_tests;
+
+#[cfg(test)]
+mod fifth_tests;
 
 fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();
@@ -3572,12 +3585,17 @@ fn refers_to_secret(state: &State, secret: &model::SecretRef) -> bool {
     }) || registries::refers_to(state, secret)
         || state
             .table::<Certificates>()
-            .in_order()
-            .filter_map(|kept| kept.certificate.as_ref())
-            .any(|certificate| {
-                matches!(&certificate.source, Some(proto::certificate::Source::Secrets(from))
-                    if from.certificate.as_ref() == Some(secret) || from.key.as_ref() == Some(secret))
-            })
+            .count::<crate::state::CertificateBySecret>(&(secret.store.clone(), secret.name.clone()))
+            > 0
+        || crate::rules::fifth(state)
+            && state
+                .table::<crate::state::Makings>()
+                .in_order()
+                .filter_map(|making| making.credentials.as_ref())
+                .any(|credentials| {
+                    matches!(&credentials.password,
+                        Some(proto::image_credentials::Password::Secret(named)) if named == secret)
+                })
 }
 
 fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {
@@ -3748,6 +3766,9 @@ fn create_key(state: &mut State, change: proto::CreateKey) -> Applied {
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
     given(&change.of, "the person the key is of")?;
+    if crate::rules::fifth(state) && state.table::<Keys>().count::<KeyByHash>(&change.hash) > 0 {
+        return Err(malformed("a key whose hash no other key has"));
+    }
     let mut key = proto::ApiKey {
         id: change.id,
         of: change.of,
@@ -3998,6 +4019,9 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         }
         Some(Reported::Regions(regions)) => {
             machine_at(state, &regions.machine)?;
+            if unchanged::regions(state, &regions).is_some() {
+                return noted();
+            }
             forget_regions(state, &regions.machine);
             let Ok(()) =
                 state.put_many::<Regions>((0u64..).zip(regions.are).map(|(ordinal, region)| {

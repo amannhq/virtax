@@ -4,11 +4,9 @@
 
 use std::ops::{Deref, DerefMut, RangeBounds};
 
-#[cfg(any(test, feature = "from-rest"))]
-use super::kinds;
 use super::{
-    ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Touched,
-    Unreadable,
+    ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Taking,
+    Touched, Unreadable, kinds,
 };
 use crate::proto;
 
@@ -65,7 +63,10 @@ impl State {
     pub fn decode(whole: &[u8]) -> Result<Self, Unreadable> {
         let agreed = <proto::State as prost::Message>::decode(whole)?;
         let mut touched = Touched::default();
-        let tables = Tables::read(whole, &mut touched)?;
+        let mut tables = Tables::read(whole, &mut touched)?;
+        if crate::rules::fifth(&agreed) {
+            tables.stand_by_key(crate::rules::fifth::waits);
+        }
         Ok(Self {
             agreed,
             derived: tables.derived(),
@@ -165,12 +166,6 @@ impl State {
         prost::Message::encoded_len(&self.agreed) + self.tables.encoded_len()
     }
 
-    /// The holding of a kind of the list, whatever holds it.
-    #[cfg(any(test, feature = "from-rest"))]
-    pub(in crate::state) fn holding<K: Registered>(&self) -> &K::Holding {
-        K::holding(&self.tables)
-    }
-
     /// A kind held as a table.
     pub fn table<K: Held>(&self) -> &Table<K> {
         K::table(&self.tables)
@@ -223,10 +218,13 @@ impl State {
         let (at, before) = K::table_mut(&mut self.tables).put(row.clone())?;
         self.derived = derived;
         self.touched.wrote::<K>(
-            key,
+            key.clone(),
             before.clone().map(|row| Placed { at, row }),
             Some(Placed { at, row }),
         );
+        if before.is_none() && crate::rules::fifth(self) {
+            K::taken(self, &key, Taking::In);
+        }
         Ok(before)
     }
 
@@ -273,6 +271,9 @@ impl State {
             }),
             None,
         );
+        if crate::rules::fifth(self) {
+            K::taken(self, key, Taking::Out);
+        }
         Some(before)
     }
 
@@ -396,8 +397,37 @@ impl State {
         before
     }
 
+    /// [`State::encode`] without the rows of the kinds held under the
+    /// fields in `but`.
+    pub(super) fn encode_but(&self, but: &[&str]) -> Vec<u8> {
+        self.tables.encoded_but(&self.agreed, but)
+    }
+
+    /// The holding of kind `K`.
+    pub(super) fn holding<K: Registered>(&self) -> &K::Holding {
+        K::holding(&self.tables)
+    }
+
+    /// This state with holdings that `fill` puts in place of its own, and
+    /// what is derived worked out again from every holding: for a store
+    /// that keeps some kinds apart from the rest. What is touched is left
+    /// as the state was taken in.
+    pub(super) fn with_holdings<E>(
+        mut self,
+        fill: impl FnOnce(&mut Tables) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        fill(&mut self.tables)?;
+        self.derived = self.tables.derived();
+        Ok(self)
+    }
+
     /// What the writes touched since the last take, or since the state was
     /// taken in whole.
+    pub fn touched(&self) -> &Touched {
+        &self.touched
+    }
+
+    /// What the writes touched since the last take, taken out.
     pub fn take_touched(&mut self) -> Touched {
         std::mem::take(&mut self.touched)
     }
@@ -405,6 +435,13 @@ impl State {
     /// The pool's places as the state lists them, in the state's order.
     pub fn segments(&self) -> crate::apply::Segments<'_> {
         crate::apply::Segments::of(PoolPlaces::holding(&self.tables))
+    }
+
+    /// Every table in the order of its keys from now on, but the kinds
+    /// whose order still waits for a carrier ([`crate::rules::fifth::WAITING`]):
+    /// the raise to the fifth rules.
+    pub(crate) fn stand_by_key(&mut self) {
+        self.tables.stand_by_key(crate::rules::fifth::waits);
     }
 
     /// Lists `segment` last and answers its position.
@@ -531,7 +568,10 @@ impl State {
 impl From<proto::State> for State {
     fn from(agreed: proto::State) -> Self {
         let mut touched = Touched::default();
-        let tables = Tables::none(&mut touched);
+        let mut tables = Tables::none(&mut touched);
+        if crate::rules::fifth(&agreed) {
+            tables.stand_by_key(crate::rules::fifth::waits);
+        }
         Self {
             agreed,
             derived: tables.derived(),
