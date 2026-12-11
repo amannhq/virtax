@@ -116,11 +116,8 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         sessions: one(),
         attempts: one(),
         pairings: one(),
-        making: one(),
-        images: one(),
         image_names: 3,
         listeners: one(),
-        reported: one(),
         credentials: one(),
         rules: 4,
         ..Default::default()
@@ -160,6 +157,12 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             vec![virtax_machine::proto::Point::default().encode_to_vec()],
         ),
         ("taken", vec![proto::PointTaken::default().encode_to_vec()]),
+        ("making", vec![proto::Making::default().encode_to_vec()]),
+        ("images", vec![proto::ImageLayer::default().encode_to_vec()]),
+        (
+            "reported",
+            vec![proto::ReportsUpTo::default().encode_to_vec()],
+        ),
     ];
     let reference = prost_whole_with(&rest, &accounts, &others);
     let state = State::decode(&reference).expect("read");

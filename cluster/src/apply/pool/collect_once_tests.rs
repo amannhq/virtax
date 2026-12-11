@@ -57,10 +57,11 @@ fn collect_at_f18a98c6(state: &mut State, members: &HashSet<String>) {
         state.table::<Points>().clone(),
         state.table::<Taken>().clone(),
     );
+    let images = state.table::<crate::state::Images>().clone();
     let state = state.agreed_mut();
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
-        images: &state.images,
+        images: &images,
         taken: &taken,
         regions: &state.regions,
         points: &points,
@@ -189,7 +190,7 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
     seen.taken_kept += u64::from(!now.table::<Taken>().is_empty());
     let referenced = Referenced::of(Referrers {
         volumes: &start.volumes,
-        images: &start.images,
+        images: start.table::<crate::state::Images>(),
         taken: start.table::<Taken>(),
         regions: &start.regions,
         points: start.table::<Points>(),
