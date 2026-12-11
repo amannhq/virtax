@@ -121,7 +121,10 @@ mod keys;
 pub mod kinds;
 mod layer;
 pub mod members;
+#[cfg(feature = "keeper-rig")]
+pub mod rig;
 pub mod table;
+pub mod taken;
 pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef};
@@ -137,6 +140,9 @@ pub use table::cost_of;
 pub use table::{
     Changed, Clash, ClashOf, Cost, Cursor, Entries, Field, Has, Index, Indexes, Kind, NoIndexes,
     Order, Paged, Pairs, Table, Untaken, Values,
+};
+pub use taken::{
+    Beside, Counters, KEPT_BESIDE, ORDERED, Ordered, Taken, TakenIndexes, TakenThing, Taking,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
 
