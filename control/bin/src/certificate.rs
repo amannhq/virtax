@@ -276,6 +276,70 @@ mod tests {
     }
 
     #[test]
+    fn the_certificate_secret_is_read_as_the_ingress_reads_it() {
+        let taken = [
+            (
+                "a key block before the certificate",
+                given!("rsa.key-first"),
+                given!("rsa.key"),
+            ),
+            (
+                "EC parameters before the certificate",
+                given!("p256.parameters-first"),
+                given!("p256.key"),
+            ),
+        ];
+        for (what, certificate, key) in taken {
+            assert!(read(certificate, key).is_some(), "{what}");
+        }
+        let refused = [
+            (
+                "a certificate labelled X509 CERTIFICATE",
+                given!("rsa.x509-label"),
+                given!("rsa.key"),
+            ),
+            (
+                "a certificate labelled TRUSTED CERTIFICATE",
+                given!("rsa.trusted"),
+                given!("rsa.key"),
+            ),
+            (
+                "RSA of 8192 bits, PKCS#8",
+                given!("rsa8192"),
+                given!("rsa8192.key"),
+            ),
+            (
+                "RSA of 8192 bits, PKCS#1",
+                given!("rsa8192"),
+                given!("rsa8192.pkcs1.key"),
+            ),
+            (
+                "P-256 without its public key, SEC1",
+                given!("p256"),
+                given!("p256.no-public.sec1.key"),
+            ),
+            (
+                "P-256 without its public key, PKCS#8",
+                given!("p256"),
+                given!("p256.no-public.key"),
+            ),
+            (
+                "P-256 with explicit curve parameters, SEC1",
+                given!("p256"),
+                given!("p256.explicit.sec1.key"),
+            ),
+            (
+                "P-256 with explicit curve parameters, PKCS#8",
+                given!("p256"),
+                given!("p256.explicit.key"),
+            ),
+        ];
+        for (what, certificate, key) in refused {
+            assert_eq!(read(certificate, key), None, "{what}");
+        }
+    }
+
+    #[test]
     fn a_certificate_is_given_only_with_its_own_key_of_a_kind_the_ingress_serves() {
         let served = [
             ("rsa", given!("rsa"), given!("rsa.key")),

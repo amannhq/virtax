@@ -760,3 +760,25 @@ test("the fake takes a given certificate only with its own key, of a kind the in
     expect([certificate, key, ((await failure(pair(certificate!, key!))) as { code: string }).code]).toEqual([certificate, key, "not-a-certificate"]);
   }
 });
+
+test("the fake reads a given certificate secret as the ingress does, as control's certificate.rs test has it", async () => {
+  const given = (name: string) => readFileSync(join(import.meta.dir, `../../../control/bin/tests/fixtures/given/${name}.pem`), "utf8");
+  const names = ["rsa.key", "rsa.key-first", "p256", "p256.key", "p256.parameters-first", "rsa.x509-label", "rsa.trusted", "rsa8192", "rsa8192.key", "rsa8192.pkcs1.key", "p256.no-public.sec1.key", "p256.no-public.key", "p256.explicit.sec1.key", "p256.explicit.key"];
+  const store = await client.secret.createStore({ secrets: Object.fromEntries(names.map((name) => [name, given(name)])) });
+  const pair = (certificate: string, key: string) => client.certificate.given({ certificate: { store: store.id, name: certificate } as never, key: { store: store.id, name: key } as never });
+  for (const [certificate, key] of [["rsa.key-first", "rsa.key"], ["p256.parameters-first", "p256.key"]]) {
+    expect([certificate, key, (await pair(certificate!, key!)).hostnames.length]).toEqual([certificate, key, 1]);
+  }
+  for (const [certificate, key] of [
+    ["rsa.x509-label", "rsa.key"],
+    ["rsa.trusted", "rsa.key"],
+    ["rsa8192", "rsa8192.key"],
+    ["rsa8192", "rsa8192.pkcs1.key"],
+    ["p256", "p256.no-public.sec1.key"],
+    ["p256", "p256.no-public.key"],
+    ["p256", "p256.explicit.sec1.key"],
+    ["p256", "p256.explicit.key"],
+  ]) {
+    expect([certificate, key, ((await failure(pair(certificate!, key!))) as { code: string }).code]).toEqual([certificate, key, "not-a-certificate"]);
+  }
+});
