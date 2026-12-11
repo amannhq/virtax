@@ -145,7 +145,7 @@ pub use access::{
     Pairings, SessionByPerson, SessionIndexes, Sessions, Until,
 };
 pub use derived::{Counted, Derived, LayerRef, Unpointed};
-pub use disks::{DiskSettling, DiskWaiting, Disks};
+pub use disks::{DiskByState, DiskSettling, DiskState, DiskWaiting, Disks};
 pub use hosts_secrets_regions::{
     CertificateByAlone, CertificateBySecret, CertificateByState, CertificateIndexes,
     CertificateIssuedByExpiry, Certificates, CredentialBySecret, CredentialIndexes, Credentials,
