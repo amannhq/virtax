@@ -73,6 +73,11 @@ pub const AT_THE_RAISE: &[Step] = &[
         owner: "sessions",
         run: crate::state::people_of_sessions,
     },
+    Step {
+        name: "the disks numbered in the order they were made in",
+        owner: "disks",
+        run: crate::state::taken::numbered::<crate::state::Disks>,
+    },
 ];
 
 /// An order that decides an outcome below the fifth rules, by where a row
@@ -94,11 +99,6 @@ pub const WAITING: &[Waiting] = &[
         kind: "machines",
         carrier: "a kind beside it: the number of its making, counted the same way; of the machines waiting for a place the one made first is placed first, and the machines list",
         owner: "machines",
-    },
-    Waiting {
-        kind: "disks",
-        carrier: "a kind beside it: the number it was taken in under, for the disks list",
-        owner: "disks",
     },
     Waiting {
         kind: "networks",
