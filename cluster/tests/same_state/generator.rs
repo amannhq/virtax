@@ -72,6 +72,9 @@ struct Log {
     made: [u64; 10],
     /// The time the next change is made at, in seconds.
     now: i64,
+    /// Whether a machine hibernated is now and then kept and captured as
+    /// well ([`generated_holding_every_kind`]).
+    every_kind: bool,
     /// Every disk asked to be made from an image, with the image.
     from_image: Vec<(String, u64)>,
     /// Every point a capture was asked for, with the worker it was taken on.
@@ -616,6 +619,9 @@ impl Log {
                             machine: machine.clone(),
                         }));
                         self.transition(&machine, model::Phase::Hibernated, on);
+                        if self.every_kind && self.dice.roll(3) == 0 {
+                            self.kept_then_captured();
+                        }
                     }
                     _ => {
                         self.push(C::StopMachine(proto::StopMachine {
@@ -743,6 +749,21 @@ impl Log {
 
 /// The log of `seed`: workers joined, a network, then `steps` things done.
 pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
+    logged(seed, steps, false)
+}
+
+/// [`generated`] with, before its coverage at the end, a control node's
+/// build with what it applies and a machine hibernated, its hibernation kept
+/// and the machine captured: a log whose last state also holds rows that the
+/// coverage takes out again where it writes them itself (what is carried, a
+/// control node's applies), for a test that needs rows of every kind in one
+/// state. The same_state logs never use it.
+#[allow(dead_code, reason = "only the snapshot test in agreeing.rs uses it")]
+pub fn generated_holding_every_kind(seed: u64, steps: usize) -> Vec<Change> {
+    logged(seed, steps, true)
+}
+
+fn logged(seed: u64, steps: usize, every_kind: bool) -> Vec<Change> {
     let mut log = Log {
         changes: Vec::new(),
         sequence: 0,
@@ -755,6 +776,7 @@ pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
         now: 1_765_000_000,
         from_image: Vec::new(),
         captured: Vec::new(),
+        every_kind,
     };
     for (at, worker) in WORKERS.iter().enumerate() {
         log.join(worker);
@@ -1155,6 +1177,60 @@ impl Log {
             }
             _ => self.running(),
         }
+    }
+
+    /// A new machine hibernated where it runs, its hibernation taken and
+    /// kept in the pool under its hidden point, then the machine captured
+    /// while hibernated: the point captured carries the hidden one.
+    fn kept_then_captured(&mut self) {
+        self.running();
+        let (machine, disk, on) = self.running.last().cloned().expect("the machine just made");
+        let (machine, on) = (machine.as_str(), on.as_str());
+        self.push(C::HibernateMachine(proto::HibernateMachine {
+            machine: String::from(machine),
+        }));
+        self.transition(machine, model::Phase::Hibernated, on);
+        let live = disk_layer(&format!("{disk}-live"));
+        let written: Vec<proto::Segment> = self
+            .granted
+            .iter()
+            .filter(|(by, layer, _)| by == on && *layer == live)
+            .flat_map(|(_, _, places)| places.iter().cloned())
+            .collect();
+        let named = proto::Places {
+            places: written.iter().map(Log::at).collect(),
+        };
+        self.stamped(on, Reported::Whole(live), Some(named));
+        let hidden = format!("{machine}.hibernate.{}", self.dice.roll(3));
+        let memory = format!("{machine}-mem{}", self.dice.roll(3));
+        self.report(Reported::Taken(proto::TakenHere {
+            point: hidden.clone(),
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![memory],
+                }],
+                disks: Vec::new(),
+            }),
+            machine: String::new(),
+        }));
+        let written = self.grant(state_layer(&hidden), on);
+        let named = proto::Places {
+            places: written.iter().map(Log::at).collect(),
+        };
+        self.stamped(on, Reported::Kept(hidden), Some(named));
+        let point = format!("{}-{}", machine.replacen('m', "p", 1), self.dice.roll(3));
+        self.push(C::CaptureMachine(proto::CaptureMachine {
+            machine: String::from(machine),
+            point: point.clone(),
+            disks: vec![proto::CapturedDisk {
+                name: String::from("boot"),
+                disk: format!("{point}-boot"),
+                live: format!("{point}-live"),
+            }],
+            ..Default::default()
+        }));
     }
 
     /// A point a capture was asked for, now and then one never asked for.

@@ -363,7 +363,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let control = up(&common, 0, keep.path()).await;
         let at = all[16];
         let worker = learner(&common, at, keep.path()).await;
-        for change in generator::generated(7, 300) {
+        for change in generator::generated_holding_every_kind(7, 300) {
             propose(&control.cluster, change).await;
         }
         let (_, made) = control.cluster.repository().agreed();
@@ -402,6 +402,17 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         .await;
         propose(&control.cluster, account("le", 1)).await;
         propose(&control.cluster, account("zs", 2)).await;
+        propose(
+            &control.cluster,
+            Change {
+                change: Some(change::Change::Built(proto::Built {
+                    node: String::from("ctl-9"),
+                    build: String::from("b"),
+                    applies: Some(proto::Applies { from: 1, to: 4 }),
+                })),
+            },
+        )
+        .await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {

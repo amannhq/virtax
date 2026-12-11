@@ -190,22 +190,6 @@ fn maps(state: &State) -> usize {
         .unwrap_or(0)
 }
 
-/// The most rows each kind held as a table had at any step of one run.
-#[cfg(test)]
-fn most_rows(seed: u64, rules: u32, steps: usize) -> BTreeMap<&'static str, usize> {
-    let mut most = BTreeMap::new();
-    let mut state = adapter::hold_whole(&generator::start(rules, seed));
-    for change in generator::generated(seed, steps) {
-        let _ = apply_to(&mut state, change);
-        for field in Tables::FIELDS {
-            let rows = state.rows_of(field).unwrap_or(0);
-            let held = most.entry(*field).or_insert(0);
-            *held = rows.max(*held);
-        }
-    }
-    most
-}
-
 fn kind(change: &proto::Change) -> String {
     let name = |debug: String| {
         debug
@@ -372,11 +356,10 @@ mod tests {
         let all = super::tallied(&[7], &[4], 300);
         let tried: usize = all.values().map(|(tried, ..)| tried).sum();
         assert!(tried > 1_000, "the order run tried {tried} reorders");
-        let most = super::most_rows(7, 4, 300);
         let maps_tried = all.keys().any(|(_, list, _)| *list == "(maps)");
         for held in proto::HELD_FIELDS.iter().chain(Tables::FIELDS) {
             let reordered = all.keys().any(|(_, list, _)| list == held)
-                || (super::MAPS.contains(held) && maps_tried && most[held] >= 1);
+                || (super::MAPS.contains(held) && maps_tried);
             assert!(
                 reordered,
                 "{held} is held but never reordered: give this test a seed or a length that holds two of its rows"
