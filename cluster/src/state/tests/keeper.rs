@@ -523,14 +523,7 @@ fn each_kinds_rows_are_kept_under_its_own_name() {
     assert_eq!(
         keeper.names(),
         [
-            META,
-            "accounts",
-            "clashing",
-            "images",
-            "making",
-            "members",
-            "numbered",
-            "reported",
+            META, "accounts", "clashing", "images", "making", "members", "numbered", "reported",
         ]
     );
     drop(keeper);
@@ -586,20 +579,16 @@ fn the_stores_names_and_forms_are_the_format() {
     assert_eq!(META, "#meta");
     assert_eq!(POSITION_FORM, 1);
     assert_eq!(REST_FORM, 1);
-    assert_eq!(KEPT, ["members", "accounts", "making", "images", "reported"]);
+    assert_eq!(
+        KEPT,
+        ["members", "accounts", "making", "images", "reported"]
+    );
     let dir = tempfile::tempdir().expect("a directory");
     let keeper = Keeper::open(&dir.path().join("state")).expect("a store");
     assert_eq!(
         keeper.names(),
         [
-            "#meta",
-            "accounts",
-            "clashing",
-            "images",
-            "making",
-            "members",
-            "numbered",
-            "reported",
+            "#meta", "accounts", "clashing", "images", "making", "members", "numbered", "reported",
         ]
     );
 }
