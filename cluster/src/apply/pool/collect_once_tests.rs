@@ -153,7 +153,7 @@ struct Seen {
     changed: u64,
 }
 
-/// Applies `change` as [`crate::apply::apply`] does, but runs both
+/// Applies `change` as [`crate::apply::apply_to`] does, but runs both
 /// collections on the state the passes before the collection leave, and
 /// fails when they differ.
 fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
