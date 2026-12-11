@@ -26,7 +26,8 @@
 
 use prost::Message;
 use sha2::{Digest, Sha256};
-use virtax_cluster::apply::{Outcome, apply};
+use virtax_cluster::apply::{Outcome, apply_to};
+use virtax_cluster::state::State;
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
 use virtax_machine::proto as model;
 
@@ -679,15 +680,15 @@ fn generated(seed: u64, steps: usize) -> Vec<Change> {
 /// The chain of digests over what each change of `changes` came to at
 /// `rules`, and the state it left, encoded, as `apply_log` makes it.
 fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
-    let mut state = proto::State {
+    let mut state = State::from(proto::State {
         rules,
         ..Default::default()
-    };
+    });
     let mut chain = [0u8; 32];
     let mut done = 0;
     let mut places: Vec<(String, u64)> = Vec::new();
     for change in changes {
-        let line = match apply(&mut state, change.clone()) {
+        let line = match apply_to(&mut state, change.clone()) {
             Outcome::Done(_) => {
                 done += 1;
                 String::from("done")
@@ -811,13 +812,13 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
 }
 
 /// The state a log leaves at `rules` after all of it, by this build.
-fn left(rules: u32, changes: &[Change]) -> proto::State {
-    let mut state = proto::State {
+fn left(rules: u32, changes: &[Change]) -> State {
+    let mut state = State::from(proto::State {
         rules,
         ..Default::default()
-    };
+    });
     for change in changes {
-        apply(&mut state, change.clone());
+        apply_to(&mut state, change.clone());
     }
     state
 }

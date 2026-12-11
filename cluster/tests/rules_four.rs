@@ -18,7 +18,8 @@
 use std::path::PathBuf;
 
 use prost::Message;
-use virtax_cluster::apply::{Outcome, apply};
+use virtax_cluster::apply::{Outcome, apply_to};
+use virtax_cluster::state::State;
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
 use virtax_machine::proto as model;
 
@@ -369,14 +370,14 @@ fn encoded(changes: &[Change]) -> Vec<u8> {
         .collect()
 }
 
-fn applied(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>) {
-    let mut state = proto::State {
+fn applied(rules: u32, changes: &[Change]) -> (State, Vec<String>) {
+    let mut state = State::from(proto::State {
         rules,
         ..Default::default()
-    };
+    });
     let outcomes = changes
         .iter()
-        .map(|change| match apply(&mut state, change.clone()) {
+        .map(|change| match apply_to(&mut state, change.clone()) {
             Outcome::Done(_) => String::from("done"),
             Outcome::Refused(refusal) => refusal.detail_type,
         })
