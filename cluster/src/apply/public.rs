@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::state::{GatewayByKey, GatewayByMachine, Gateways, Listeners, PortByMachine, Ports, Ranges};
+use crate::state::{
+    GatewayByKey, GatewayByMachine, Gateways, Listeners, PortByMachine, Ports, Ranges,
+};
 
 use super::{
     Answer, Applied, Refusal, described, fresh_id, given, inside_of, machine_at, malformed, model,
@@ -279,7 +281,10 @@ fn taken(state: &crate::state::State, protocol: proto::Protocol) -> HashSet<(IpA
     ports.chain(gateways(state, protocol)).collect()
 }
 
-fn allocated(state: &crate::state::State, ask: &proto::Allocation) -> Result<(String, u32), Refusal> {
+fn allocated(
+    state: &crate::state::State,
+    ask: &proto::Allocation,
+) -> Result<(String, u32), Refusal> {
     let range = ask
         .range
         .as_ref()
@@ -421,7 +426,10 @@ fn port_of(state: &crate::state::State, id: &str) -> Result<proto::PublicPort, R
         })
 }
 
-pub(super) fn allocate_port(state: &mut crate::state::State, change: proto::AllocatePort) -> Applied {
+pub(super) fn allocate_port(
+    state: &mut crate::state::State,
+    change: proto::AllocatePort,
+) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -532,7 +540,10 @@ fn ssh_key(key: proto::NewSshKey) -> Result<proto::SshKey, Refusal> {
     Ok(kept)
 }
 
-pub(super) fn create_gateway(state: &mut crate::state::State, change: proto::CreateGateway) -> Applied {
+pub(super) fn create_gateway(
+    state: &mut crate::state::State,
+    change: proto::CreateGateway,
+) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -581,26 +592,38 @@ pub(super) fn create_gateway(state: &mut crate::state::State, change: proto::Cre
     Ok(Answer::of(&gateway))
 }
 
-pub(super) fn update_gateway(state: &mut crate::state::State, change: proto::UpdateGateway) -> Applied {
+pub(super) fn update_gateway(
+    state: &mut crate::state::State,
+    change: proto::UpdateGateway,
+) -> Applied {
     let mut kept = gateway_of(state, &change.gateway)?;
     let answer = update(gateway_mut(&mut kept), change.described)?;
     gateway_written(state, kept, |_| answer)
 }
 
-pub(super) fn point_gateway(state: &mut crate::state::State, change: proto::PointGateway) -> Applied {
+pub(super) fn point_gateway(
+    state: &mut crate::state::State,
+    change: proto::PointGateway,
+) -> Applied {
     let mut kept = gateway_of(state, &change.gateway)?;
     landing(state, change.to.as_ref())?;
     gateway_mut(&mut kept).to = change.to;
     gateway_written(state, kept, gateway_answer)
 }
 
-pub(super) fn allow_gateway(state: &mut crate::state::State, change: proto::AllowGateway) -> Applied {
+pub(super) fn allow_gateway(
+    state: &mut crate::state::State,
+    change: proto::AllowGateway,
+) -> Applied {
     let mut kept = gateway_of(state, &change.gateway)?;
     gateway_mut(&mut kept).from = from_blocks(change.from)?;
     gateway_written(state, kept, gateway_answer)
 }
 
-pub(super) fn authorize(state: &mut crate::state::State, change: proto::AuthorizeSshKey) -> Applied {
+pub(super) fn authorize(
+    state: &mut crate::state::State,
+    change: proto::AuthorizeSshKey,
+) -> Applied {
     let mut kept = gateway_of(state, &change.gateway)?;
     let key = change
         .key
@@ -640,7 +663,10 @@ pub(super) fn revoke(state: &mut crate::state::State, change: proto::RevokeSshKe
     })
 }
 
-pub(super) fn remove_gateway(state: &mut crate::state::State, change: proto::RemoveGateway) -> Applied {
+pub(super) fn remove_gateway(
+    state: &mut crate::state::State,
+    change: proto::RemoveGateway,
+) -> Applied {
     gateway_of(state, &change.gateway)?;
     state.delete::<Gateways>(&change.gateway);
     Ok(removed(change.gateway))
@@ -788,7 +814,10 @@ pub(super) fn refresh_name_servers(state: &mut crate::state::State, before: &[pr
     }
 }
 
-pub(super) fn zone_delegated(state: &mut crate::state::State, change: proto::ZoneDelegated) -> Applied {
+pub(super) fn zone_delegated(
+    state: &mut crate::state::State,
+    change: proto::ZoneDelegated,
+) -> Applied {
     let at = zone_at(state, &change.zone)?;
     state.zones[at].delegated = change.delegated;
     refresh_hosts(state);
@@ -830,7 +859,10 @@ fn refresh_own_names(state: &mut crate::state::State, before: &[proto::OwnName])
     }
 }
 
-pub(super) fn set_own_names(state: &mut crate::state::State, change: proto::SetOwnNames) -> Applied {
+pub(super) fn set_own_names(
+    state: &mut crate::state::State,
+    change: proto::SetOwnNames,
+) -> Applied {
     let mut names = Vec::with_capacity(change.names.len());
     let mut new: Vec<proto::KeptCertificate> = Vec::new();
     for named in change.names {

@@ -14,8 +14,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -24,7 +24,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,9 +35,9 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -46,7 +46,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -87,8 +87,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
-    done::<model::Disk>(apply(
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -109,8 +109,8 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn join(state: &mut proto::State, name: &str, at: &str) {
-    done::<proto::Member>(apply(
+fn join(state: &mut State, name: &str, at: &str) {
+    done::<proto::Member>(apply_to(
         state,
         change(Change::Join(proto::JoinNode {
             name: String::from(name),
@@ -121,7 +121,7 @@ fn join(state: &mut proto::State, name: &str, at: &str) {
     ));
 }
 
-fn dropped(state: &mut proto::State, node: &str, volume: &str) {
+fn dropped(state: &mut State, node: &str, volume: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Dropped(proto::reported::Dropped {
@@ -131,8 +131,8 @@ fn dropped(state: &mut proto::State, node: &str, volume: &str) {
     ));
 }
 
-fn start(state: &mut proto::State, machine: &str, on: &str) {
-    done::<proto::Wanted>(apply(
+fn start(state: &mut State, machine: &str, on: &str) {
+    done::<proto::Wanted>(apply_to(
         state,
         change(Change::StartMachine(proto::StartMachine {
             machine: String::from(machine),
@@ -141,8 +141,8 @@ fn start(state: &mut proto::State, machine: &str, on: &str) {
     ));
 }
 
-fn stop(state: &mut proto::State, machine: &str) {
-    done::<proto::Wanted>(apply(
+fn stop(state: &mut State, machine: &str) {
+    done::<proto::Wanted>(apply_to(
         state,
         change(Change::StopMachine(proto::StopMachine {
             machine: String::from(machine),
@@ -151,7 +151,7 @@ fn stop(state: &mut proto::State, machine: &str) {
     ));
 }
 
-fn held(state: &proto::State, volume: &str) -> Option<String> {
+fn held(state: &State, volume: &str) -> Option<String> {
     state
         .volumes
         .iter()
@@ -159,11 +159,11 @@ fn held(state: &proto::State, volume: &str) -> Option<String> {
         .and_then(|known| known.held.clone())
 }
 
-fn stopped_on_w1_with_w2_idle() -> proto::State {
+fn stopped_on_w1_with_w2_idle() -> State {
     let mut state = cluster();
     join(&mut state, "w2", "10.0.0.2");
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     assert_eq!(held(&state, "d1").as_deref(), Some("w1"));
     stop(&mut state, "m1");
@@ -188,7 +188,7 @@ fn a_machine_started_before_its_disk_is_let_go_starts_on_the_worker_that_has_it(
 #[test]
 fn when_that_worker_cannot_take_it_the_start_waits_and_goes_on_elsewhere_once_the_disk_is_let_go() {
     let mut state = stopped_on_w1_with_w2_idle();
-    done::<proto::Member>(apply(
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Exclude(proto::ExcludeNode {
             node: String::from("w1"),
@@ -237,7 +237,7 @@ fn a_disk_let_go_before_its_machine_says_it_stopped_leaves_the_next_start_free()
     let mut state = cluster();
     join(&mut state, "w2", "10.0.0.2");
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     stop(&mut state, "m1");
     dropped(&mut state, "w1", "d1");
@@ -247,7 +247,7 @@ fn a_disk_let_go_before_its_machine_says_it_stopped_leaves_the_next_start_free()
         None,
         "the order of the two reports does not matter"
     );
-    done::<proto::Member>(apply(
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Exclude(proto::ExcludeNode {
             node: String::from("w1"),
@@ -260,7 +260,7 @@ fn a_disk_let_go_before_its_machine_says_it_stopped_leaves_the_next_start_free()
 #[test]
 fn a_dead_worker_keeps_the_disks_it_has_and_a_worker_that_leaves_lets_them_go() {
     let mut state = stopped_on_w1_with_w2_idle();
-    done::<proto::Member>(apply(
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Health(proto::FoundHealth {
             node: String::from("w1"),
@@ -280,7 +280,7 @@ fn a_dead_worker_keeps_the_disks_it_has_and_a_worker_that_leaves_lets_them_go() 
             node: String::from("w1"),
         }),
     ] {
-        let outcome = apply(&mut state, change(change_of));
+        let outcome = apply_to(&mut state, change(change_of));
         assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     }
     assert_eq!(held(&state, "d1"), None);
@@ -293,9 +293,9 @@ fn a_move_hands_the_disk_to_the_worker_it_moves_to_and_a_late_drop_by_the_old_on
     let mut state = cluster();
     join(&mut state, "w2", "10.0.0.2");
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
-    done::<proto::Placed>(apply(
+    done::<proto::Placed>(apply_to(
         &mut state,
         change(Change::MoveMachine(proto::MoveMachine {
             machine: String::from("m1"),

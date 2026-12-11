@@ -14,8 +14,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -24,7 +24,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,9 +35,9 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -46,7 +46,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -88,8 +88,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
-    done::<model::Disk>(apply(
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -114,7 +114,7 @@ fn disk(state: &mut proto::State, id: &str) {
 fn a_worker_says_why_a_machine_is_not_where_it_is_wanted_until_it_is() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     let why = |why: Option<&str>| {
         Reported::Waiting(proto::reported::Waiting {
             machine: String::from("m1"),

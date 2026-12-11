@@ -212,7 +212,12 @@ async fn a_proposal_over_the_largest_size_is_refused_and_the_next_change_still_r
         reached(&leader.cluster, next).await;
         reached(&learner.cluster, next).await;
         let (_, state) = learner.cluster.repository().agreed();
-        assert!(state.table::<Networks>().get(&String::from("after")).is_some());
+        assert!(
+            state
+                .table::<Networks>()
+                .get(&String::from("after"))
+                .is_some()
+        );
         assert!(
             state
                 .table::<Networks>()

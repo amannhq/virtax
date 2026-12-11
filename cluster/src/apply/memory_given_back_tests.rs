@@ -15,8 +15,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -25,7 +25,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -36,9 +36,9 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -47,7 +47,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -88,8 +88,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
-    done::<model::Disk>(apply(
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -110,7 +110,7 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn grant(state: &mut proto::State, at: u64, layer: &str) {
+fn grant(state: &mut State, at: u64, layer: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
@@ -126,11 +126,11 @@ fn grant(state: &mut proto::State, at: u64, layer: &str) {
     ));
 }
 
-fn whole(state: &mut proto::State, layer: &str) {
+fn whole(state: &mut State, layer: &str) {
     done::<proto::Noted>(report(state, Reported::Whole(memory_layer(layer))));
 }
 
-fn regions(state: &mut proto::State, machine: &str, layers: &[&str]) {
+fn regions(state: &mut State, machine: &str, layers: &[&str]) {
     done::<proto::Noted>(report(
         state,
         Reported::Regions(proto::Regions {
@@ -144,7 +144,7 @@ fn regions(state: &mut proto::State, machine: &str, layers: &[&str]) {
     ));
 }
 
-fn use_at(state: &proto::State, at: u64) -> &'static str {
+fn use_at(state: &State, at: u64) -> &'static str {
     match state
         .segments
         .iter()
@@ -160,14 +160,14 @@ fn use_at(state: &proto::State, at: u64) -> &'static str {
 const SEGMENT: u64 = 1 << 26;
 
 fn running_with_layers(
-    state: &mut proto::State,
+    state: &mut State,
     machine: &str,
     disk_id: &str,
     address: &str,
     layers: &[(&str, u64)],
 ) {
     disk(state, disk_id);
-    done::<proto::Placed>(apply(state, efi_machine(machine, disk_id, address)));
+    done::<proto::Placed>(apply_to(state, efi_machine(machine, disk_id, address)));
     transition(state, machine, Phase::Running);
     let names: Vec<&str> = layers.iter().map(|(layer, _)| *layer).collect();
     regions(state, machine, &names);
@@ -235,7 +235,7 @@ fn a_replaced_layer_a_point_or_another_machine_has_under_it_stays() {
             live: String::from("p1-live"),
         })
         .collect();
-    let _ = apply(
+    let _ = apply_to(
         &mut state,
         change(Change::CaptureMachine(proto::CaptureMachine {
             machine: String::from("m1"),
@@ -264,7 +264,7 @@ fn a_replaced_layer_a_point_or_another_machine_has_under_it_stays() {
         }),
     ));
     disk(&mut state, "d2");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m2", "d2", "10.1.0.3")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m2", "d2", "10.1.0.3")));
     transition(&mut state, "m2", Phase::Running);
     regions(&mut state, "m2", &["m1.b"]);
     grant(&mut state, 2 * SEGMENT, "m1.merged");

@@ -9,9 +9,7 @@
     reason = "a tool that compares two agreed states read from files, field by field"
 )]
 
-use virtax_cluster::state::{
-    Accounts, Gateways, Listeners, Networks, Ports, Ranges, State,
-};
+use virtax_cluster::state::{Accounts, Gateways, Listeners, Networks, Ports, Ranges, State};
 
 fn read(path: &str) -> std::io::Result<State> {
     State::decode(&std::fs::read(path)?).map_err(std::io::Error::other)

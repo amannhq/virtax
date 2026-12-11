@@ -510,6 +510,65 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// takes them out of the generated state.
 const HELD: &[&str] = proto::HELD_FIELDS;
 
+/// Files where a field named as a kind held as a table is another thing,
+/// which no state ever held: each file with that field.
+const OTHER_THINGS: &[(&str, &str)] = &[
+    // the rules of an egress or a host service's ports
+    ("cli/src/shown.rs", "ports"),
+    ("cli/src/making.rs", "ports"),
+    ("cli/src/machine.rs", "ports"),
+    ("client/src/shape.rs", "ports"),
+    ("machine/src/lib.rs", "ports"),
+    ("worker/bin/src/net.rs", "ports"),
+    ("worker/network/try/src/main.rs", "ports"),
+    ("worker/network/src/entries.rs", "ports"),
+    ("control/bin/src/limits.rs", "ports"),
+    ("sdk/rust/tests/requests.rs", "ports"),
+    ("sdk/rust/src/machine.rs", "ports"),
+    // what the API answers of networks, ranges, ports and gateways, and the SDK's fake of it
+    ("cli/src/completion.rs", "gateways"),
+    ("cli/src/gateways.rs", "gateways"),
+    ("control/bin/tests/control.rs", "networks"),
+    ("control/bin/tests/public.rs", "ranges"),
+    ("control/bin/tests/public.rs", "ports"),
+    ("sdk/rust/tests/fake/mod.rs", "networks"),
+    ("sdk/rust/tests/json.rs", "networks"),
+    ("sdk/rust/tests/spans_and_ranges.rs", "networks"),
+    ("sdk/rust/src/network.rs", "networks"),
+    ("sdk/rust/src/json.rs", "ports"),
+    ("sdk/rust/src/ports.rs", "ranges"),
+    ("sdk/rust/src/ports.rs", "ports"),
+    // the ranges and the DNS listeners as configured
+    ("ingress/bin/src/configuration/only_tests.rs", "ranges"),
+    ("ingress/bin/src/configuration.rs", "ranges"),
+    ("cluster/src/configuration/answers_tests.rs", "ranges"),
+    ("cluster/src/configuration/only_tests.rs", "ranges"),
+    ("cluster/src/configuration/segment_tests.rs", "ranges"),
+    ("cluster/src/configuration.rs", "ranges"),
+    ("cluster/src/proposer.rs", "ranges"),
+    ("cluster/src/proposer/held_tests.rs", "ranges"),
+    ("control/bin/src/range.rs", "ranges"),
+    ("installer/src/up.rs", "ranges"),
+    ("installer/src/answers_tests.rs", "ranges"),
+    ("installer/src/render.rs", "ranges"),
+    // the ingress's view of what it serves, made from the state
+    ("ingress/bin/src/cluster.rs", "ranges"),
+    ("ingress/bin/src/cluster.rs", "gateways"),
+    ("ingress/bin/src/state.rs", "ranges"),
+    ("ingress/bin/src/gateway/server.rs", "gateways"),
+    ("ingress/bin/src/gateway/mod.rs", "gateways"),
+    ("ingress/bin/src/public.rs", "gateways"),
+    ("ingress/bin/src/public.rs", "ranges"),
+    ("ingress/bin/src/public.rs", "ports"),
+    // the gateways a port must not take, worked out while one is allocated
+    ("cluster/src/apply/public.rs", "gateways"),
+    // the worker's DNS directory, by the network of each address
+    ("worker/bin/src/dns.rs", "networks"),
+    // the vmm's buses, by port and address range
+    ("worker/vmm/src/vm/vcpu.rs", "ports"),
+    ("worker/vmm/src/vm/bus.rs", "ranges"),
+];
+
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -532,6 +591,12 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         let text = std::fs::read_to_string(&file).expect("read");
         for (at, line) in text.lines().enumerate() {
             for field in HELD {
+                if OTHER_THINGS
+                    .iter()
+                    .any(|(other, named)| relative == Path::new(other) && named == field)
+                {
+                    continue;
+                }
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {

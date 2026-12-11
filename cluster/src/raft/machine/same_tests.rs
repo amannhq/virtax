@@ -162,7 +162,7 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
         let batch = &changes[next..last];
         let agreed_before = match next {
             0 => crate::state::State::decode(&generator::start(rules, seed))
-        .expect("a start the harness wrote reads"),
+                .expect("a start the harness wrote reads"),
             _ => afresh[next - 1].1.clone(),
         };
         let repository = crate::repository::Repository::new(Some(machine.shared()), OWN);

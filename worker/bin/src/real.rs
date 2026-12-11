@@ -2346,7 +2346,7 @@ impl Cluster for Real {
     fn routes(&self, tap: &dyn Fn(&str, &str) -> String) -> Option<virtax_network::Routes> {
         let (at, agreed) = self.cluster.repository().agreed();
         let _ = agreed;
-        let state = self.cluster.repository().state();
+        let state = self.cluster.repository().merged();
         let mut routes = crate::net::routes(&state, at.0, &self.node, tap);
         routes.services = self
             .cluster

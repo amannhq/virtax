@@ -15,8 +15,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -25,7 +25,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -36,9 +36,9 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -47,7 +47,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -88,8 +88,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
-    done::<model::Disk>(apply(
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -110,7 +110,7 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn grant(state: &mut proto::State, at: u64, layer: &str, by: &str) {
+fn grant(state: &mut State, at: u64, layer: &str, by: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
@@ -126,7 +126,7 @@ fn grant(state: &mut proto::State, at: u64, layer: &str, by: &str) {
     ));
 }
 
-fn holder(state: &proto::State, at: u64) -> Option<String> {
+fn holder(state: &State, at: u64) -> Option<String> {
     state
         .segments
         .iter()
@@ -140,7 +140,7 @@ fn holder(state: &proto::State, at: u64) -> Option<String> {
 #[test]
 fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker_it_moved_to() {
     let mut state = cluster();
-    done::<proto::Member>(apply(
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w2"),
@@ -151,11 +151,11 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
     ));
     disk(&mut state, "d1");
     disk(&mut state, "d2");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     grant(&mut state, 0, "d1-live", "w1");
     grant(&mut state, 1 << 26, "d2-live", "w1");
-    done::<proto::Placed>(apply(
+    done::<proto::Placed>(apply_to(
         &mut state,
         change(Change::MoveMachine(proto::MoveMachine {
             machine: String::from("m1"),

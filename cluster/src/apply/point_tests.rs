@@ -14,8 +14,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -24,7 +24,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -37,7 +37,7 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
 
 /// The worker lets the machine's disk go after its hibernation, as it does
 /// once it dropped the volume.
-fn lets_go(state: &mut proto::State, disk: &str) {
+fn lets_go(state: &mut State, disk: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Dropped(proto::reported::Dropped {
@@ -47,9 +47,9 @@ fn lets_go(state: &mut proto::State, disk: &str) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -58,7 +58,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -99,8 +99,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
-    done::<model::Disk>(apply(
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -121,7 +121,7 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn grant(state: &mut proto::State, at: u64, name: proto::stored_layer_name::Name) {
+fn grant(state: &mut State, at: u64, name: proto::stored_layer_name::Name) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
@@ -137,14 +137,14 @@ fn grant(state: &mut proto::State, at: u64, name: proto::stored_layer_name::Name
     ));
 }
 
-fn whole(state: &mut proto::State, name: proto::stored_layer_name::Name) {
+fn whole(state: &mut State, name: proto::stored_layer_name::Name) {
     done::<proto::Noted>(report(
         state,
         Reported::Whole(proto::StoredLayerName { name: Some(name) }),
     ));
 }
 
-fn taken(state: &mut proto::State, point: &str, machine: &str, memory: &str) {
+fn taken(state: &mut State, point: &str, machine: &str, memory: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Taken(proto::TakenHere {
@@ -162,8 +162,8 @@ fn taken(state: &mut proto::State, point: &str, machine: &str, memory: &str) {
     ));
 }
 
-fn capture(state: &mut proto::State, point: &str) -> model::Point {
-    done(apply(
+fn capture(state: &mut State, point: &str) -> model::Point {
+    done(apply_to(
         state,
         change(Change::CaptureMachine(proto::CaptureMachine {
             machine: String::from("m1"),
@@ -201,7 +201,7 @@ fn point_machine(id: &str, point: &str, disk: &str) -> proto::Change {
     }))
 }
 
-fn disk_of(state: &proto::State, id: &str) -> model::Disk {
+fn disk_of(state: &State, id: &str) -> model::Disk {
     state
         .disks
         .iter()
@@ -216,7 +216,7 @@ use proto::stored_layer_name::Name;
 fn a_point_and_its_disks_are_ready_once_all_of_it_is_in_the_pool() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     grant(&mut state, 9, Name::Disk(String::from("d1-base")));
     whole(&mut state, Name::Disk(String::from("d1-base")));
@@ -246,9 +246,9 @@ fn a_point_of_a_hibernated_machine_has_its_own_id_carries_what_the_hibernation_k
  {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
-    done::<proto::Wanted>(apply(
+    done::<proto::Wanted>(apply_to(
         &mut state,
         change(Change::HibernateMachine(proto::HibernateMachine {
             machine: String::from("m1"),
@@ -286,13 +286,13 @@ fn a_point_of_a_hibernated_machine_has_its_own_id_carries_what_the_hibernation_k
 
     disk(&mut state, "d2");
     let carried = point_machine("m2", "p9", "d2");
-    let placed: proto::Placed = done(apply(&mut state, carried));
+    let placed: proto::Placed = done(apply_to(&mut state, carried));
     assert_eq!(
         placed.from.as_deref(),
         Some("m1.hibernate.1"),
         "a machine made from the point starts from what the hibernation kept"
     );
-    done::<proto::Removed>(apply(
+    done::<proto::Removed>(apply_to(
         &mut state,
         change(Change::RemovePoint(proto::RemovePoint {
             point: String::from("p10"),

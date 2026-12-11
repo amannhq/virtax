@@ -14,8 +14,8 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-    apply(
+fn report(state: &mut State, reported: Reported) -> Outcome {
+    apply_to(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -24,7 +24,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,9 +35,9 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+fn cluster() -> State {
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -46,7 +46,7 @@ fn cluster() -> proto::State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply(
+    done::<model::Network>(apply_to(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -87,8 +87,8 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
-    done::<model::Disk>(apply(
+fn disk(state: &mut State, id: &str) {
+    done::<model::Disk>(apply_to(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -114,22 +114,22 @@ fn a_machine_is_made_only_on_a_worker_that_takes_machines() {
     let mut state = cluster();
     disk(&mut state, "d1");
     disk(&mut state, "d2");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
-    done::<proto::Member>(apply(
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Drain(proto::DrainNode {
             node: String::from("w1"),
         })),
     ));
-    match apply(&mut state, efi_machine("m2", "d2", "10.1.0.3")) {
+    match apply_to(&mut state, efi_machine("m2", "d2", "10.1.0.3")) {
         Outcome::Refused(refusal) => assert_eq!(refusal.detail_type, "virtax.machine.NoRoom"),
         Outcome::Done(answer) => panic!("a draining worker took a machine: {answer:?}"),
     }
 }
 
-fn worker(state: &mut proto::State, name: &str, cpus: u32, memory_total: u64) {
-    done::<proto::Member>(apply(
+fn worker(state: &mut State, name: &str, cpus: u32, memory_total: u64) {
+    done::<proto::Member>(apply_to(
         state,
         change(Change::Join(proto::JoinNode {
             name: String::from(name),
@@ -138,7 +138,7 @@ fn worker(state: &mut proto::State, name: &str, cpus: u32, memory_total: u64) {
             applies: None,
         })),
     ));
-    done::<proto::Member>(apply(
+    done::<proto::Member>(apply_to(
         state,
         change(Change::Capacity(proto::Capacity {
             node: String::from(name),
@@ -176,14 +176,14 @@ fn no_room(outcome: Outcome) {
     }
 }
 
-fn overcommit(state: &mut proto::State, name: &str, most: proto::overcommit::Most) {
+fn overcommit(state: &mut State, name: &str, most: proto::overcommit::Most) {
     let member = state
         .members
         .iter()
         .find(|member| member_name(member) == Some(name))
         .cloned()
         .unwrap_or_default();
-    done::<proto::Member>(apply(
+    done::<proto::Member>(apply_to(
         state,
         change(Change::Capacity(proto::Capacity {
             node: String::from(name),
@@ -195,7 +195,7 @@ fn overcommit(state: &mut proto::State, name: &str, most: proto::overcommit::Mos
     ));
 }
 
-fn strict(state: &mut proto::State) {
+fn strict(state: &mut State) {
     let sized: Vec<String> = state
         .members
         .iter()
@@ -207,8 +207,8 @@ fn strict(state: &mut proto::State) {
     }
 }
 
-fn two_workers() -> proto::State {
-    let mut state = proto::State::default();
+fn two_workers() -> State {
+    let mut state = State::default();
     worker(&mut state, "big", 16, 20 << 30);
     worker(&mut state, "small", 8, 10 << 30);
     strict(&mut state);
@@ -226,13 +226,13 @@ fn creates_made_at_the_same_moment_spread_over_the_workers_by_room_until_none_is
         .collect();
     let mut on = Vec::new();
     for create in creates.iter().take(30).cloned() {
-        let placed: proto::Placed = done(apply(&mut state, create));
+        let placed: proto::Placed = done(apply_to(&mut state, create));
         on.push(placed.on.unwrap());
     }
     let count = |name: &str| on.iter().filter(|on| *on == name).count();
     assert_eq!((count("big"), count("small")), (20, 10));
     assert_eq!(on[..3], ["big", "small", "big"], "spread from the first");
-    no_room(apply(&mut state, creates[30].clone()));
+    no_room(apply_to(&mut state, creates[30].clone()));
 }
 
 #[test]
@@ -242,13 +242,13 @@ fn a_worker_a_caller_names_is_checked_and_a_move_goes_where_there_is_room() {
         disk(&mut state, &format!("d{at}"));
     }
     for at in 0..10 {
-        done::<proto::Placed>(apply(
+        done::<proto::Placed>(apply_to(
             &mut state,
             bare_machine(&format!("m{at}"), &format!("d{at}"), "small"),
         ));
     }
-    no_room(apply(&mut state, bare_machine("m10", "d10", "small")));
-    let placed: proto::Placed = done(apply(&mut state, bare_machine("m10", "d10", "big")));
+    no_room(apply_to(&mut state, bare_machine("m10", "d10", "small")));
+    let placed: proto::Placed = done(apply_to(&mut state, bare_machine("m10", "d10", "big")));
     assert_eq!(placed.on.as_deref(), Some("big"));
     done::<proto::Placed>(report(
         &mut state,
@@ -265,19 +265,19 @@ fn a_worker_a_caller_names_is_checked_and_a_move_goes_where_there_is_room() {
             held_still_at_most: None,
         }))
     };
-    let here: proto::Placed = done(apply(&mut state, moving("big")));
+    let here: proto::Placed = done(apply_to(&mut state, moving("big")));
     assert_eq!(here.on.as_deref(), Some("big"));
     assert_eq!(
         here.moving, None,
         "a move to where the machine is changes nothing"
     );
-    no_room(apply(&mut state, moving("small")));
-    no_room(apply(&mut state, moving("")));
+    no_room(apply_to(&mut state, moving("small")));
+    no_room(apply_to(&mut state, moving("")));
     worker(&mut state, "other", 4, 1 << 30);
     strict(&mut state);
-    let moved: proto::Placed = done(apply(&mut state, moving("")));
+    let moved: proto::Placed = done(apply_to(&mut state, moving("")));
     assert_eq!(moved.moving.as_deref(), Some("other"));
-    no_room(apply(&mut state, bare_machine("m11", "d11", "other")));
+    no_room(apply_to(&mut state, bare_machine("m11", "d11", "other")));
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn a_running_machine_grows_only_into_the_room_its_worker_has_left() {
         disk(&mut state, &format!("d{at}"));
     }
     for at in 0..10 {
-        done::<proto::Placed>(apply(
+        done::<proto::Placed>(apply_to(
             &mut state,
             bare_machine(&format!("m{at}"), &format!("d{at}"), "small"),
         ));
@@ -311,15 +311,15 @@ fn a_running_machine_grows_only_into_the_room_its_worker_has_left() {
             memory: Some(memory),
         }))
     };
-    no_room(apply(&mut state, resize(2, 2 << 30)));
-    no_room(apply(&mut state, resize(16, 1 << 30)));
-    done::<proto::Placed>(apply(&mut state, resize(8, 1 << 30)));
+    no_room(apply_to(&mut state, resize(2, 2 << 30)));
+    no_room(apply_to(&mut state, resize(16, 1 << 30)));
+    done::<proto::Placed>(apply_to(&mut state, resize(8, 1 << 30)));
 }
 
 #[test]
 fn a_worker_that_has_not_said_its_size_is_picked_only_when_no_other_has_room() {
-    let mut state = proto::State::default();
-    done::<proto::Member>(apply(
+    let mut state = State::default();
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("unsaid"),
@@ -334,14 +334,14 @@ fn a_worker_that_has_not_said_its_size_is_picked_only_when_no_other_has_room() {
     assert_eq!(state.members[0].memory_total, None);
     disk(&mut state, "d0");
     disk(&mut state, "d1");
-    let first: proto::Placed = done(apply(&mut state, bare_machine("m0", "d0", "")));
+    let first: proto::Placed = done(apply_to(&mut state, bare_machine("m0", "d0", "")));
     assert_eq!(first.on.as_deref(), Some("said"));
-    let second: proto::Placed = done(apply(&mut state, bare_machine("m1", "d1", "")));
+    let second: proto::Placed = done(apply_to(&mut state, bare_machine("m1", "d1", "")));
     assert_eq!(second.on.as_deref(), Some("unsaid"));
 }
 
-fn in_use(state: &mut proto::State, name: &str, cpus: u32, memory_total: u64, in_use: u64) {
-    done::<proto::Member>(apply(
+fn in_use(state: &mut State, name: &str, cpus: u32, memory_total: u64, in_use: u64) {
+    done::<proto::Member>(apply_to(
         state,
         change(Change::Capacity(proto::Capacity {
             node: String::from(name),
@@ -353,12 +353,12 @@ fn in_use(state: &mut proto::State, name: &str, cpus: u32, memory_total: u64, in
     ));
 }
 
-fn make(state: &mut proto::State, count: usize) -> Vec<Outcome> {
+fn make(state: &mut State, count: usize) -> Vec<Outcome> {
     let start = state.machines.len();
     (start..start + count)
         .map(|at| {
             disk(state, &format!("d{at}"));
-            apply(
+            apply_to(
                 state,
                 bare_machine(&format!("m{at}"), &format!("d{at}"), ""),
             )
@@ -366,8 +366,8 @@ fn make(state: &mut proto::State, count: usize) -> Vec<Outcome> {
         .collect()
 }
 
-fn one_worker(most: Option<proto::overcommit::Most>) -> proto::State {
-    let mut state = proto::State::default();
+fn one_worker(most: Option<proto::overcommit::Most>) -> State {
+    let mut state = State::default();
     worker(&mut state, "w", 64, 10 << 30);
     if let Some(most) = most {
         overcommit(&mut state, "w", most);
@@ -414,7 +414,7 @@ fn memory_in_use_that_leaves_no_room_refuses_though_little_is_given() {
 
 #[test]
 fn creates_at_once_spread_by_what_each_worker_was_given_for_its_size() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     worker(&mut state, "big", 64, 40 << 30);
     worker(&mut state, "small", 64, 20 << 30);
     let mut on = Vec::new();
@@ -444,7 +444,7 @@ fn a_changed_ratio_moves_and_stops_nothing() {
 
 #[test]
 fn each_worker_takes_what_its_own_ratio_allows() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     worker(&mut state, "four", 64, 10 << 30);
     worker(&mut state, "one", 64, 10 << 30);
     overcommit(&mut state, "four", proto::overcommit::Most::Times(4.0));
@@ -463,7 +463,7 @@ fn each_worker_takes_what_its_own_ratio_allows() {
 
 #[test]
 fn a_worker_with_the_ratio_disabled_beside_one_held_to_its_size() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     worker(&mut state, "free", 64, 10 << 30);
     worker(&mut state, "held", 64, 10 << 30);
     overcommit(&mut state, "free", proto::overcommit::Most::Disabled(true));
@@ -491,11 +491,11 @@ fn a_worker_that_has_not_said_a_ratio_counts_as_two() {
 
 #[test]
 fn a_start_goes_to_the_worker_that_still_has_a_disk_of_the_machine_open() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     worker(&mut state, "roomy", 64, 100 << 30);
     worker(&mut state, "near", 64, 10 << 30);
     disk(&mut state, "d0");
-    let placed: proto::Placed = done(apply(&mut state, bare_machine("m0", "d0", "roomy")));
+    let placed: proto::Placed = done(apply_to(&mut state, bare_machine("m0", "d0", "roomy")));
     assert_eq!(placed.on.as_deref(), Some("roomy"));
     state.machines[0].set_wanted(Phase::Stopped);
     state.machines[0].set_phase(Phase::Stopped);
@@ -506,7 +506,7 @@ fn a_start_goes_to_the_worker_that_still_has_a_disk_of_the_machine_open() {
         .find(|volume| volume.name == "d0")
         .unwrap()
         .open = Some(String::from("near"));
-    let started: proto::Wanted = done(apply(
+    let started: proto::Wanted = done(apply_to(
         &mut state,
         change(Change::StartMachine(proto::StartMachine {
             machine: String::from("m0"),
@@ -522,7 +522,7 @@ fn a_start_goes_to_the_worker_that_still_has_a_disk_of_the_machine_open() {
     state.machines[0].set_wanted(Phase::Stopped);
     state.machines[0].on = None;
     in_use(&mut state, "near", 64, 10 << 30, 10 << 30);
-    done::<proto::Wanted>(apply(
+    done::<proto::Wanted>(apply_to(
         &mut state,
         change(Change::StartMachine(proto::StartMachine {
             machine: String::from("m0"),
@@ -538,9 +538,9 @@ fn a_start_goes_to_the_worker_that_still_has_a_disk_of_the_machine_open() {
 
 #[test]
 fn a_member_keeps_its_memory_put_away_and_the_room_for_more() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     worker(&mut state, "w", 64, 10 << 30);
-    done::<proto::Member>(apply(
+    done::<proto::Member>(apply_to(
         &mut state,
         change(Change::Capacity(proto::Capacity {
             node: String::from("w"),

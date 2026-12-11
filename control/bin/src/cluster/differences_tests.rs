@@ -1,9 +1,26 @@
 use super::*;
 use event::What;
+use virtax_cluster::proto::State;
 use virtax_cluster::proto::{
     Certificate, Gateway, Host, KeptCertificate, KeptGateway, KeptStore, Placed, PublicPort, Zone,
 };
+use virtax_cluster::state::{Gateways, Held, Networks, Ports};
 use virtax_control_api::cluster::changed::Of;
+
+type Whole = virtax_cluster::state::State;
+
+/// [`super::differences`] between two states that hold none of the kinds
+/// held as tables.
+fn differences(before: &State, after: &State) -> Vec<What> {
+    super::differences(&Whole::from(before.clone()), &Whole::from(after.clone()))
+}
+
+/// Writes the row of `key` again as `change` leaves it.
+fn edit<K: Held<Key = String>>(state: &mut Whole, key: &str, change: impl FnOnce(&mut K::Row)) {
+    let mut row = state.table::<K>().get(&String::from(key)).cloned().unwrap();
+    change(&mut row);
+    assert!(state.put::<K>(row).is_ok());
+}
 
 fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
     events
@@ -54,10 +71,6 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
             id: String::from("zon_1"),
             ..Default::default()
         }],
-        ports: vec![PublicPort {
-            id: String::from("prt_1"),
-            ..Default::default()
-        }],
         stores: vec![KeptStore {
             store: Some(virtax_machine::proto::SecretStore {
                 id: String::from("sto_1"),
@@ -67,25 +80,38 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
         }],
         ..Default::default()
     };
+    let mut before = Whole::from(before);
+    assert!(
+        before
+            .put::<Ports>(PublicPort {
+                id: String::from("prt_1"),
+                ..Default::default()
+            })
+            .is_ok()
+    );
     let mut after = before.clone();
     after.certificates = vec![certificate(1)];
     after.hosts[0].resolves = true;
     after.zones[0].delegated = true;
-    after.ports.clear();
+    after.delete::<Ports>(&String::from("prt_1"));
     after.stores[0]
         .sealed
         .insert(String::from("token"), vec![1, 2, 3]);
-    after.gateways.push(KeptGateway {
-        gateway: Some(Gateway {
-            id: String::from("gtw_1"),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
+    assert!(
+        after
+            .put::<Gateways>(KeptGateway {
+                gateway: Some(Gateway {
+                    id: String::from("gtw_1"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_ok()
+    );
     after
         .control_builds
         .insert(String::from("ctl-0"), String::from("b-2"));
-    let mut seen = changed(&differences(&before, &after));
+    let mut seen = changed(&super::differences(&before, &after));
     seen.sort_by_key(|(of, id, _)| (*of as i32, id.clone()));
     assert_eq!(
         seen,
@@ -101,10 +127,10 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
     );
 }
 
-fn said(before: &State, change: impl FnOnce(&mut State)) -> Vec<What> {
+fn said(before: &Whole, change: impl FnOnce(&mut Whole)) -> Vec<What> {
     let mut after = before.clone();
     change(&mut after);
-    differences(before, &after)
+    super::differences(before, &after)
 }
 
 fn changed_of(events: &[What], of: Of, id: &str) -> bool {
@@ -113,7 +139,7 @@ fn changed_of(events: &[What], of: Of, id: &str) -> bool {
         .any(|(kind, said, gone)| *kind == of && said == id && !gone)
 }
 
-fn everything() -> State {
+fn everything() -> Whole {
     let mut member = virtax_cluster::proto::Member {
         node: Some(virtax_cluster::proto::Learner {
             kind: Some(virtax_cluster::proto::learner::Kind::Worker(
@@ -126,7 +152,7 @@ fn everything() -> State {
         ..Default::default()
     };
     member.set_membership(virtax_cluster::proto::Membership::Serving);
-    State {
+    let mut state = Whole::from(State {
         members: vec![member],
         machines: vec![Placed {
             id: String::from("mch_1"),
@@ -137,23 +163,8 @@ fn everything() -> State {
             id: String::from("dsk_1"),
             ..Default::default()
         }],
-        networks: vec![virtax_machine::proto::Network {
-            id: String::from("net_1"),
-            ..Default::default()
-        }],
         points: vec![virtax_machine::proto::Point {
             id: String::from("pnt_1"),
-            ..Default::default()
-        }],
-        ports: vec![PublicPort {
-            id: String::from("prt_1"),
-            ..Default::default()
-        }],
-        gateways: vec![KeptGateway {
-            gateway: Some(Gateway {
-                id: String::from("gtw_1"),
-                ..Default::default()
-            }),
             ..Default::default()
         }],
         hosts: vec![Host {
@@ -172,10 +183,38 @@ fn everything() -> State {
             ..Default::default()
         }],
         ..Default::default()
-    }
+    });
+    assert!(
+        state
+            .put::<Networks>(virtax_machine::proto::Network {
+                id: String::from("net_1"),
+                ..Default::default()
+            })
+            .is_ok()
+    );
+    assert!(
+        state
+            .put::<Ports>(PublicPort {
+                id: String::from("prt_1"),
+                ..Default::default()
+            })
+            .is_ok()
+    );
+    assert!(
+        state
+            .put::<Gateways>(KeptGateway {
+                gateway: Some(Gateway {
+                    id: String::from("gtw_1"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_ok()
+    );
+    state
 }
 
-type Case = (Of, &'static str, Box<dyn FnOnce(&mut State)>);
+type Case = (Of, &'static str, Box<dyn FnOnce(&mut Whole)>);
 
 #[test]
 fn a_change_of_any_part_of_a_thing_is_said() {
@@ -184,23 +223,28 @@ fn a_change_of_any_part_of_a_thing_is_said() {
         (
             Of::Port,
             "prt_1",
-            Box::new(|s| s.ports[0].from.push(String::from("10.0.0.0/8"))),
+            Box::new(|s| {
+                edit::<Ports>(s, "prt_1", |port| {
+                    port.from.push(String::from("10.0.0.0/8"))
+                })
+            }),
         ),
         (
             Of::Port,
             "prt_1",
-            Box::new(|s| s.ports[0].to = Some(Default::default())),
+            Box::new(|s| edit::<Ports>(s, "prt_1", |port| port.to = Some(Default::default()))),
         ),
         (
             Of::Gateway,
             "gtw_1",
             Box::new(|s| {
-                s.gateways[0]
-                    .gateway
-                    .as_mut()
-                    .unwrap()
-                    .from
-                    .push(String::from("10.0.0.0/8"))
+                edit::<Gateways>(s, "gtw_1", |kept| {
+                    kept.gateway
+                        .as_mut()
+                        .unwrap()
+                        .from
+                        .push(String::from("10.0.0.0/8"))
+                })
             }),
         ),
         (Of::Host, "hst_1", Box::new(|s| s.hosts[0].resolves = true)),
@@ -250,7 +294,9 @@ fn a_change_of_any_part_of_a_thing_is_said() {
         (
             Of::Network,
             "net_1",
-            Box::new(|s| s.networks[0].name = String::from("front")),
+            Box::new(|s| {
+                edit::<Networks>(s, "net_1", |network| network.name = String::from("front"))
+            }),
         ),
         (
             Of::Point,
@@ -316,7 +362,7 @@ fn a_node_s_membership_placement_and_leaving_and_a_machine_s_move_are_said() {
 #[test]
 fn everything_removed_says_gone() {
     let state = everything();
-    let events = changed(&differences(&state, &State::default()));
+    let events = changed(&super::differences(&state, &Whole::default()));
     for (of, id) in [
         (Of::Port, "prt_1"),
         (Of::Gateway, "gtw_1"),

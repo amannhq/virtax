@@ -1017,11 +1017,7 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
         }
     }
     state.reported.retain(|known| known.node != change.node);
-    if state
-        .table::<Listeners>()
-        .get(&change.node)
-        .is_some()
-    {
+    if state.table::<Listeners>().get(&change.node).is_some() {
         let before = listeners(state);
         state.delete::<Listeners>(&change.node);
         public::refresh_name_servers(state, &before);
@@ -4401,9 +4397,9 @@ mod tests {
         })
     }
 
-    fn cluster() -> proto::State {
-        let mut state = proto::State::default();
-        done::<proto::Member>(apply(
+    fn cluster() -> State {
+        let mut state = State::default();
+        done::<proto::Member>(apply_to(
             &mut state,
             change(Change::Join(proto::JoinNode {
                 name: String::from("w1"),
@@ -4412,7 +4408,7 @@ mod tests {
                 applies: None,
             })),
         ));
-        done::<model::Network>(apply(
+        done::<model::Network>(apply_to(
             &mut state,
             change(Change::CreateNetwork(proto::CreateNetwork {
                 id: String::from("n1"),
@@ -4421,7 +4417,7 @@ mod tests {
                 range: None,
             })),
         ));
-        done::<model::Disk>(apply(
+        done::<model::Disk>(apply_to(
             &mut state,
             change(Change::CreateDisk(proto::CreateDisk {
                 id: String::from("d1"),
@@ -4432,7 +4428,7 @@ mod tests {
                 base: String::from("base"),
             })),
         ));
-        done::<model::Disk>(apply(
+        done::<model::Disk>(apply_to(
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
@@ -4476,8 +4472,8 @@ mod tests {
         }))
     }
 
-    fn transition(state: &mut proto::State, machine: &str, to: Phase) {
-        done::<proto::Placed>(apply(
+    fn transition(state: &mut State, machine: &str, to: Phase) {
+        done::<proto::Placed>(apply_to(
             state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Transition(proto::Transition {
@@ -4493,7 +4489,7 @@ mod tests {
     #[test]
     fn a_created_machine_is_stopped_wanted_running_on_its_worker() {
         let mut state = cluster();
-        let placed: proto::Placed = done(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        let placed: proto::Placed = done(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
         assert_eq!(placed.phase(), Phase::Stopped);
         assert_eq!(placed.wanted(), Phase::Running);
         assert_eq!(placed.on.as_deref(), Some("w1"));
@@ -4505,9 +4501,9 @@ mod tests {
     #[test]
     fn a_refused_change_leaves_the_state_as_it_was() {
         let mut state = cluster();
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
         let before = state.clone();
-        let refusal = refused(apply(
+        let refusal = refused(apply_to(
             &mut state,
             change(Change::RemoveDisk(proto::RemoveDisk {
                 disk: String::from("d1"),
@@ -4523,7 +4519,7 @@ mod tests {
     #[test]
     fn an_address_is_held_by_one_net() {
         let mut state = cluster();
-        done::<model::Disk>(apply(
+        done::<model::Disk>(apply_to(
             &mut state,
             change(Change::CreateDisk(proto::CreateDisk {
                 id: String::from("d2"),
@@ -4534,7 +4530,7 @@ mod tests {
                 base: String::from("base"),
             })),
         ));
-        apply(
+        apply_to(
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
@@ -4545,9 +4541,9 @@ mod tests {
                 ..Default::default()
             })),
         );
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
         let before = state.clone();
-        let refusal = refused(apply(&mut state, efi_machine("m2", "d2", "10.1.0.2")));
+        let refusal = refused(apply_to(&mut state, efi_machine("m2", "d2", "10.1.0.2")));
         assert_eq!(refusal.detail_type, "virtax.machine.AddressTaken");
         assert_eq!(state, before);
     }
@@ -4555,7 +4551,7 @@ mod tests {
     #[test]
     fn a_disk_not_ready_cannot_be_a_block() {
         let mut state = cluster();
-        apply(
+        apply_to(
             &mut state,
             change(Change::CreateDisk(proto::CreateDisk {
                 id: String::from("d2"),
@@ -4566,18 +4562,18 @@ mod tests {
                 base: String::from("base"),
             })),
         );
-        let refusal = refused(apply(&mut state, efi_machine("m1", "d2", "10.1.0.2")));
+        let refusal = refused(apply_to(&mut state, efi_machine("m1", "d2", "10.1.0.2")));
         assert_eq!(refusal.detail_type, "virtax.machine.NotReady");
     }
 
     #[test]
     fn wanted_phases_follow_the_operations() {
         let mut state = cluster();
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
         transition(&mut state, "m1", Phase::Running);
         let machine = || String::from("m1");
-        let pause = |state: &mut proto::State| {
-            apply(
+        let pause = |state: &mut State| {
+            apply_to(
                 state,
                 change(Change::PauseMachine(proto::PauseMachine {
                     machine: machine(),
@@ -4589,7 +4585,7 @@ mod tests {
         let refusal = refused(pause(&mut state));
         assert_eq!(refusal.detail_type, "virtax.machine.WrongPhase");
         transition(&mut state, "m1", Phase::Paused);
-        let wanted: proto::Wanted = done(apply(
+        let wanted: proto::Wanted = done(apply_to(
             &mut state,
             change(Change::ResumeMachine(proto::ResumeMachine {
                 machine: machine(),
@@ -4597,7 +4593,7 @@ mod tests {
         ));
         assert_eq!(wanted.wanted(), Phase::Running);
         transition(&mut state, "m1", Phase::Running);
-        let wanted: proto::Wanted = done(apply(
+        let wanted: proto::Wanted = done(apply_to(
             &mut state,
             change(Change::HibernateMachine(proto::HibernateMachine {
                 machine: machine(),
@@ -4606,7 +4602,7 @@ mod tests {
         assert_eq!(wanted.wanted(), Phase::Hibernated);
         transition(&mut state, "m1", Phase::Hibernated);
         assert_eq!(state.machines[0].on, None);
-        let wanted: proto::Wanted = done(apply(
+        let wanted: proto::Wanted = done(apply_to(
             &mut state,
             change(Change::WakeMachine(proto::WakeMachine {
                 machine: machine(),
@@ -4620,7 +4616,7 @@ mod tests {
     #[test]
     fn a_machine_that_stops_by_itself_is_wanted_stopped() {
         let mut state = cluster();
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
         transition(&mut state, "m1", Phase::Running);
         assert_eq!(state.volumes[0].open.as_deref(), Some("w1"));
         transition(&mut state, "m1", Phase::Stopped);
@@ -4631,9 +4627,9 @@ mod tests {
     #[test]
     fn a_machine_is_removed_once_stopped_and_its_disk_stays() {
         let mut state = cluster();
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
-        let remove = |state: &mut proto::State| {
-            apply(
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        let remove = |state: &mut State| {
+            apply_to(
                 state,
                 change(Change::RemoveMachine(proto::RemoveMachine {
                     machine: String::from("m1"),
@@ -4645,7 +4641,7 @@ mod tests {
             "virtax.machine.WrongPhase"
         );
         transition(&mut state, "m1", Phase::Running);
-        apply(
+        apply_to(
             &mut state,
             change(Change::StopMachine(proto::StopMachine {
                 machine: String::from("m1"),
@@ -4658,7 +4654,7 @@ mod tests {
         assert_eq!(gone.removed, "m1");
         assert!(state.machines.is_empty());
         assert_eq!(state.disks.len(), 1);
-        let gone: proto::Removed = done(apply(
+        let gone: proto::Removed = done(apply_to(
             &mut state,
             change(Change::RemoveNetwork(proto::RemoveNetwork {
                 network: String::from("n1"),
@@ -4670,8 +4666,8 @@ mod tests {
     #[test]
     fn a_network_with_nets_on_it_stays() {
         let mut state = cluster();
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
-        let refusal = refused(apply(
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        let refusal = refused(apply_to(
             &mut state,
             change(Change::RemoveNetwork(proto::RemoveNetwork {
                 network: String::from("n1"),
@@ -4683,7 +4679,7 @@ mod tests {
     #[test]
     fn a_copy_shares_the_frozen_layers_and_takes_the_labels() {
         let mut state = cluster();
-        apply(
+        apply_to(
             &mut state,
             change(Change::UpdateDisk(proto::UpdateDisk {
                 disk: String::from("d1"),
@@ -4696,7 +4692,7 @@ mod tests {
             })),
         );
         grant(&mut state, 0, &disk_layer("l1"));
-        let copy: model::Disk = done(apply(
+        let copy: model::Disk = done(apply_to(
             &mut state,
             change(Change::CopyDisk(proto::CopyDisk {
                 id: String::from("d2"),
@@ -4737,9 +4733,9 @@ mod tests {
     #[test]
     fn a_capture_freezes_the_disks_and_the_point_holds_them() {
         let mut state = cluster();
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
         transition(&mut state, "m1", Phase::Running);
-        let point: model::Point = done(apply(
+        let point: model::Point = done(apply_to(
             &mut state,
             change(Change::CaptureMachine(proto::CaptureMachine {
                 machine: String::from("m1"),
@@ -4757,7 +4753,7 @@ mod tests {
         assert_eq!(point.disks[0].disk, "d9");
         let frozen = &state.disks[disk_at(&state, "d9").unwrap()];
         assert!(frozen.frozen);
-        let refusal = refused(apply(
+        let refusal = refused(apply_to(
             &mut state,
             change(Change::RemoveDisk(proto::RemoveDisk {
                 disk: String::from("d9"),
@@ -4771,7 +4767,7 @@ mod tests {
             Reported::Kept(String::from("p1")),
             Reported::Whole(p1.clone()),
         ] {
-            let refusal = refused(apply(
+            let refusal = refused(apply_to(
                 &mut state,
                 change(Change::Reported(proto::Reported {
                     reported: Some(unbacked),
@@ -4781,7 +4777,7 @@ mod tests {
             assert_eq!(refusal.detail_type, "virtax.cluster.Malformed");
             assert!(!state.points[0].ready);
         }
-        done::<proto::Noted>(apply(
+        done::<proto::Noted>(apply_to(
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Granted(proto::reported::Granted {
@@ -4797,7 +4793,7 @@ mod tests {
                 ..Default::default()
             })),
         ));
-        done::<proto::Noted>(apply(
+        done::<proto::Noted>(apply_to(
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Whole(p1.clone())),
@@ -4817,7 +4813,7 @@ mod tests {
                 .iter()
                 .all(|layer| layer.layer.as_ref() != Some(&p1))
         );
-        done::<proto::Removed>(apply(
+        done::<proto::Removed>(apply_to(
             &mut state,
             change(Change::RemovePoint(proto::RemovePoint {
                 point: String::from("p1"),
@@ -4828,7 +4824,7 @@ mod tests {
             state.segments[0].r#use,
             Some(proto::segment::Use::Free(proto::segment::Free {}))
         );
-        let refusal = refused(apply(
+        let refusal = refused(apply_to(
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Granted(proto::reported::Granted {
@@ -4855,7 +4851,7 @@ mod tests {
         }
     }
 
-    fn grant(state: &mut proto::State, at: u64, to: &proto::StoredLayerName) {
+    fn grant(state: &mut State, at: u64, to: &proto::StoredLayerName) {
         done::<proto::Noted>(report(
             state,
             Reported::Granted(proto::reported::Granted {
@@ -4867,7 +4863,7 @@ mod tests {
         ));
     }
 
-    fn use_of(state: &proto::State, at: u64) -> Option<proto::segment::Use> {
+    fn use_of(state: &State, at: u64) -> Option<proto::segment::Use> {
         state
             .segments
             .iter()
@@ -4875,7 +4871,7 @@ mod tests {
             .and_then(|known| known.r#use.clone())
     }
 
-    fn is_free(state: &proto::State, at: u64) -> bool {
+    fn is_free(state: &State, at: u64) -> bool {
         matches!(use_of(state, at), Some(proto::segment::Use::Free(_)))
     }
 
@@ -4904,7 +4900,7 @@ mod tests {
         grant(&mut state, 0, &disk_layer("base"));
         done::<proto::Noted>(report(&mut state, Reported::Whole(disk_layer("base"))));
         grant(&mut state, 1, &disk_layer("l1"));
-        done::<model::Disk>(apply(
+        done::<model::Disk>(apply_to(
             &mut state,
             change(Change::CopyDisk(proto::CopyDisk {
                 id: String::from("d2"),
@@ -4917,7 +4913,7 @@ mod tests {
         ));
         grant(&mut state, 2, &disk_layer("l2"));
         for disk in ["d1", "d2"] {
-            done::<proto::Removed>(apply(
+            done::<proto::Removed>(apply_to(
                 &mut state,
                 change(Change::RemoveDisk(proto::RemoveDisk {
                     disk: String::from(disk),
@@ -4940,9 +4936,9 @@ mod tests {
     #[test]
     fn a_point_removed_while_its_state_is_kept_frees_it_once_it_is_whole() {
         let mut state = cluster();
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
         transition(&mut state, "m1", Phase::Running);
-        done::<model::Point>(apply(
+        done::<model::Point>(apply_to(
             &mut state,
             change(Change::CaptureMachine(proto::CaptureMachine {
                 machine: String::from("m1"),
@@ -4960,7 +4956,7 @@ mod tests {
             name: Some(proto::stored_layer_name::Name::State(String::from("p1"))),
         };
         grant(&mut state, 5, &p1);
-        done::<proto::Removed>(apply(
+        done::<proto::Removed>(apply_to(
             &mut state,
             change(Change::RemovePoint(proto::RemovePoint {
                 point: String::from("p1"),
@@ -4976,8 +4972,8 @@ mod tests {
         assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
     }
 
-    fn hold(state: &mut proto::State, node: &str, dns: Option<(&str, &str)>) {
-        done::<proto::Noted>(apply(
+    fn hold(state: &mut State, node: &str, dns: Option<(&str, &str)>) {
+        done::<proto::Noted>(apply_to(
             state,
             change(Change::HoldAddresses(proto::HoldAddresses {
                 node: String::from(node),
@@ -4999,13 +4995,13 @@ mod tests {
 
     #[test]
     fn a_zones_name_servers_are_the_ingress_nodes_listeners() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         hold(
             &mut state,
             "ingress-0",
             Some(("109.94.97.83", "NS1.staging.virtax.dev.")),
         );
-        let zone: proto::Zone = done(apply(
+        let zone: proto::Zone = done(apply_to(
             &mut state,
             change(Change::CreateZone(proto::CreateZone {
                 id: String::from("z1"),
@@ -5042,7 +5038,7 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].values, ["109.94.97.84"]);
 
-        done::<proto::Member>(apply(
+        done::<proto::Member>(apply_to(
             &mut state,
             change(Change::Join(proto::JoinNode {
                 name: String::from("ingress-0"),
@@ -5051,7 +5047,7 @@ mod tests {
                 applies: None,
             })),
         ));
-        done::<proto::Left>(apply(
+        done::<proto::Left>(apply_to(
             &mut state,
             change(Change::Leave(proto::LeaveNode {
                 node: String::from("ingress-0"),
@@ -5064,13 +5060,13 @@ mod tests {
         assert!(state.zones[0].name_servers.is_empty());
     }
 
-    fn written(state: &mut proto::State, at: &mut u64, layer: &proto::StoredLayerName) {
+    fn written(state: &mut State, at: &mut u64, layer: &proto::StoredLayerName) {
         grant(state, *at, layer);
         *at += 1;
         done::<proto::Noted>(report(state, Reported::Whole(layer.clone())));
     }
 
-    fn taken(state: &mut proto::State, point: &str, memory: &str) {
+    fn taken(state: &mut State, point: &str, memory: &str) {
         done::<proto::Noted>(report(
             state,
             Reported::Taken(proto::TakenHere {
@@ -5094,8 +5090,8 @@ mod tests {
         }
     }
 
-    fn captured(state: &mut proto::State, machine: &str, point: &str, disk: &str, live: &str) {
-        done::<model::Point>(apply(
+    fn captured(state: &mut State, machine: &str, point: &str, disk: &str, live: &str) {
+        done::<model::Point>(apply_to(
             state,
             change(Change::CaptureMachine(proto::CaptureMachine {
                 machine: String::from(machine),
@@ -5111,7 +5107,7 @@ mod tests {
         ));
     }
 
-    fn held(state: &proto::State) -> Vec<String> {
+    fn held(state: &State) -> Vec<String> {
         state
             .segments
             .iter()
@@ -5127,7 +5123,7 @@ mod tests {
         written(&mut state, &mut at, &disk_layer("base"));
         grant(&mut state, at, &disk_layer("l1"));
         at += 1;
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
         transition(&mut state, "m1", Phase::Running);
 
         captured(&mut state, "m1", "p1", "d9", "l2");
@@ -5143,7 +5139,7 @@ mod tests {
         grant(&mut state, at, &state_of("p2"));
         grant(&mut state, at + 1, &memory_layer("m1.b"));
         at += 2;
-        done::<proto::Removed>(apply(
+        done::<proto::Removed>(apply_to(
             &mut state,
             change(Change::RemovePoint(proto::RemovePoint {
                 point: String::from("p2"),
@@ -5166,7 +5162,7 @@ mod tests {
         grant(&mut state, at, &disk_layer("d6-live"));
         at += 1;
 
-        done::<model::Disk>(apply(
+        done::<model::Disk>(apply_to(
             &mut state,
             change(Change::CreateDisk(proto::CreateDisk {
                 id: String::from("d2"),
@@ -5186,9 +5182,9 @@ mod tests {
             }),
         ));
         written(&mut state, &mut at, &disk_layer("base2"));
-        done::<proto::Placed>(apply(&mut state, efi_machine("m2", "d2", "10.1.0.3")));
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m2", "d2", "10.1.0.3")));
         transition(&mut state, "m2", Phase::Running);
-        done::<proto::Wanted>(apply(
+        done::<proto::Wanted>(apply_to(
             &mut state,
             change(Change::HibernateMachine(proto::HibernateMachine {
                 machine: String::from("m2"),
@@ -5212,10 +5208,10 @@ mod tests {
             force: false,
             grace: 0,
         });
-        done::<proto::Wanted>(apply(&mut state, change(stop)));
+        done::<proto::Wanted>(apply_to(&mut state, change(stop)));
         transition(&mut state, "m1", Phase::Stopped);
         for machine in ["m1", "m2"] {
-            done::<proto::Removed>(apply(
+            done::<proto::Removed>(apply_to(
                 &mut state,
                 change(Change::RemoveMachine(proto::RemoveMachine {
                     machine: String::from(machine),
@@ -5228,14 +5224,14 @@ mod tests {
             "the point p1 still holds what it was taken with"
         );
 
-        done::<proto::Removed>(apply(
+        done::<proto::Removed>(apply_to(
             &mut state,
             change(Change::RemovePoint(proto::RemovePoint {
                 point: String::from("p1"),
             })),
         ));
         for disk in ["d5", "d1", "d6", "d2"] {
-            done::<proto::Removed>(apply(
+            done::<proto::Removed>(apply_to(
                 &mut state,
                 change(Change::RemoveDisk(proto::RemoveDisk {
                     disk: String::from(disk),
@@ -5260,7 +5256,7 @@ mod tests {
     #[test]
     fn a_kept_state_is_sealed_and_freed_with_its_point_also_when_kept_after_the_point_is_gone() {
         let mut state = cluster();
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
         transition(&mut state, "m1", Phase::Running);
         captured(&mut state, "m1", "p1", "d9", "l2");
         taken(&mut state, "p1", "m1.a");
@@ -5270,7 +5266,7 @@ mod tests {
             use_of(&state, 0),
             Some(proto::segment::Use::Sealed(_))
         ));
-        done::<proto::Removed>(apply(
+        done::<proto::Removed>(apply_to(
             &mut state,
             change(Change::RemovePoint(proto::RemovePoint {
                 point: String::from("p1"),
@@ -5281,7 +5277,7 @@ mod tests {
         captured(&mut state, "m1", "p2", "d10", "l3");
         taken(&mut state, "p2", "m1.b");
         grant(&mut state, 1, &state_of("p2"));
-        done::<proto::Removed>(apply(
+        done::<proto::Removed>(apply_to(
             &mut state,
             change(Change::RemovePoint(proto::RemovePoint {
                 point: String::from("p2"),
@@ -5297,7 +5293,7 @@ mod tests {
         assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
     }
 
-    fn whole(state: &proto::State, layer: &str) -> bool {
+    fn whole(state: &State, layer: &str) -> bool {
         state
             .layers
             .iter()
@@ -5312,7 +5308,7 @@ mod tests {
         done::<model::Disk>(resolve(&mut state, "d5", ALPINE));
         written(&mut state, &mut at, &disk_layer(ALPINE_LAYER));
         made(&mut state, "d5", &alpine_says());
-        done::<model::Disk>(apply(
+        done::<model::Disk>(apply_to(
             &mut state,
             change(Change::CopyDisk(proto::CopyDisk {
                 id: String::from("d6"),
@@ -5342,7 +5338,7 @@ mod tests {
                 assert!(whole(&state, &layer), "{layer} is whole");
             }
         }
-        let placed: proto::Placed = done(apply(&mut state, efi_machine("m9", "d6", "10.1.0.9")));
+        let placed: proto::Placed = done(apply_to(&mut state, efi_machine("m9", "d6", "10.1.0.9")));
         assert_eq!(placed.id, "m9");
     }
 
@@ -5379,7 +5375,7 @@ mod tests {
     #[test]
     fn a_machine_moves_only_when_its_worker_says_so() {
         let mut state = cluster();
-        done::<proto::Member>(apply(
+        done::<proto::Member>(apply_to(
             &mut state,
             change(Change::Join(proto::JoinNode {
                 name: String::from("w2"),
@@ -5389,7 +5385,7 @@ mod tests {
             })),
         ));
         for worker in ["w1", "w2"] {
-            done::<proto::Member>(apply(
+            done::<proto::Member>(apply_to(
                 &mut state,
                 change(Change::Health(proto::FoundHealth {
                     node: String::from(worker),
@@ -5397,7 +5393,7 @@ mod tests {
                 })),
             ));
         }
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
         transition(&mut state, "m1", Phase::Running);
         let on = state.machines[0].on.clone().unwrap();
         let other = if on == "w1" { "w2" } else { "w1" };
@@ -5408,16 +5404,16 @@ mod tests {
                 held_still_at_most: None,
             }))
         };
-        let here: proto::Placed = done(apply(&mut state, move_to(&on)));
+        let here: proto::Placed = done(apply_to(&mut state, move_to(&on)));
         assert_eq!(here.moving, None, "a move to where it is changes nothing");
-        done::<proto::Wanted>(apply(
+        done::<proto::Wanted>(apply_to(
             &mut state,
             change(Change::PauseMachine(proto::PauseMachine {
                 machine: String::from("m1"),
             })),
         ));
         transition(&mut state, "m1", Phase::Paused);
-        let paused: proto::Placed = done(apply(&mut state, move_to(other)));
+        let paused: proto::Placed = done(apply_to(&mut state, move_to(other)));
         assert_eq!(
             paused.moving.as_deref(),
             Some(other),
@@ -5433,14 +5429,14 @@ mod tests {
                 point: String::new(),
             }),
         ));
-        done::<proto::Wanted>(apply(
+        done::<proto::Wanted>(apply_to(
             &mut state,
             change(Change::ResumeMachine(proto::ResumeMachine {
                 machine: String::from("m1"),
             })),
         ));
         transition(&mut state, "m1", Phase::Running);
-        let asked: proto::Placed = done(apply(&mut state, move_to(other)));
+        let asked: proto::Placed = done(apply_to(&mut state, move_to(other)));
         assert_eq!(asked.moving.as_deref(), Some(other));
         assert_eq!(
             asked.on.as_deref(),
@@ -5468,7 +5464,7 @@ mod tests {
             Some((proto::Doing::Move, "the other worker is full"))
         );
 
-        let asked_again: proto::Placed = done(apply(&mut state, move_to(other)));
+        let asked_again: proto::Placed = done(apply_to(&mut state, move_to(other)));
         assert_eq!(
             asked_again.called_off, None,
             "a new move asked for is never shown beside the old call-off"
@@ -5522,8 +5518,8 @@ mod tests {
     #[test]
     fn a_nets_names_are_kept_in_its_shape_and_replaced_whole() {
         let mut state = cluster();
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
-        let names_of = |state: &proto::State| -> Vec<String> {
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        let names_of = |state: &State| -> Vec<String> {
             nets(state.machines[0].shape.as_ref())
                 .flat_map(|net| net.names.clone())
                 .collect()
@@ -5536,13 +5532,13 @@ mod tests {
                 names: names.iter().map(|name| String::from(*name)).collect(),
             }))
         };
-        done::<proto::Placed>(apply(&mut state, set("eth0", &["db", "primary.db"])));
+        done::<proto::Placed>(apply_to(&mut state, set("eth0", &["db", "primary.db"])));
         assert_eq!(names_of(&state), ["db", "primary.db"]);
         assert_eq!(
-            refused(apply(&mut state, set("eth9", &["db"]))).detail_type,
+            refused(apply_to(&mut state, set("eth9", &["db"]))).detail_type,
             "virtax.machine.NoSuchDevice"
         );
-        done::<proto::Placed>(apply(&mut state, set("eth0", &[])));
+        done::<proto::Placed>(apply_to(&mut state, set("eth0", &[])));
         assert!(names_of(&state).is_empty());
     }
 
@@ -5554,7 +5550,7 @@ mod tests {
         done::<model::Disk>(resolve(&mut state, "d5", ALPINE));
         written(&mut state, &mut at, &disk_layer(ALPINE_LAYER));
         made(&mut state, "d5", &alpine_says());
-        done::<proto::Removed>(apply(
+        done::<proto::Removed>(apply_to(
             &mut state,
             change(Change::RemoveDisk(proto::RemoveDisk {
                 disk: String::from("d5"),
@@ -5620,16 +5616,16 @@ mod tests {
     #[test]
     fn a_worker_drains_once_its_machines_are_gone_and_then_leaves() {
         let mut state = cluster();
-        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
-        let member: proto::Member = done(apply(
+        done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+        let member: proto::Member = done(apply_to(
             &mut state,
             change(Change::Drain(proto::DrainNode {
                 node: String::from("w1"),
             })),
         ));
         assert_eq!(member.membership(), proto::Membership::Draining);
-        let leave = |state: &mut proto::State| {
-            apply(
+        let leave = |state: &mut State| {
+            apply_to(
                 state,
                 change(Change::Leave(proto::LeaveNode {
                     node: String::from("w1"),
@@ -5641,7 +5637,7 @@ mod tests {
             "virtax.cluster.NotDrained"
         );
         transition(&mut state, "m1", Phase::Running);
-        apply(
+        apply_to(
             &mut state,
             change(Change::HibernateMachine(proto::HibernateMachine {
                 machine: String::from("m1"),
@@ -5655,8 +5651,8 @@ mod tests {
 
     #[test]
     fn a_secret_in_use_stays() {
-        let mut state = proto::State::default();
-        done::<model::SecretStore>(apply(
+        let mut state = State::default();
+        done::<model::SecretStore>(apply_to(
             &mut state,
             change(Change::CreateStore(proto::CreateStore {
                 id: String::from("s1"),
@@ -5685,14 +5681,14 @@ mod tests {
             }),
             ..Default::default()
         });
-        let refusal = refused(apply(
+        let refusal = refused(apply_to(
             &mut state,
             change(Change::RemoveSecret(proto::RemoveSecret {
                 secret: Some(secret.clone()),
             })),
         ));
         assert_eq!(refusal.detail_type, "virtax.machine.SecretInUse");
-        let refusal = refused(apply(
+        let refusal = refused(apply_to(
             &mut state,
             change(Change::RemoveStore(proto::RemoveStore {
                 store: String::from("s1"),
@@ -5711,8 +5707,8 @@ mod tests {
 
     #[test]
     fn a_key_is_seen_only_by_its_person() {
-        let mut state = proto::State::default();
-        done::<proto::ApiKey>(apply(
+        let mut state = State::default();
+        done::<proto::ApiKey>(apply_to(
             &mut state,
             change(Change::CreateKey(proto::CreateKey {
                 id: String::from("k1"),
@@ -5723,8 +5719,8 @@ mod tests {
                 hash: vec![9],
             })),
         ));
-        let revoke = |state: &mut proto::State, of: &str| {
-            apply(
+        let revoke = |state: &mut State, of: &str| {
+            apply_to(
                 state,
                 change(Change::RevokeKey(proto::RevokeKey {
                     key: String::from("k1"),
@@ -5744,8 +5740,8 @@ mod tests {
 
     #[test]
     fn a_disk_from_an_image_is_made_then_ready_and_its_copies_keep_what_it_says() {
-        let mut state = proto::State::default();
-        let disk: model::Disk = done(apply(
+        let mut state = State::default();
+        let disk: model::Disk = done(apply_to(
             &mut state,
             change(Change::DiskFromImage(proto::DiskFromImage {
                 id: String::from("d1"),
@@ -5764,7 +5760,7 @@ mod tests {
             command: vec![String::from("/bin/sh")],
             ..Default::default()
         };
-        let ready: model::Disk = done(apply(
+        let ready: model::Disk = done(apply_to(
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
@@ -5779,7 +5775,7 @@ mod tests {
         assert_eq!(ready.size, 4096);
         assert_eq!(state.volumes[0].size, 4096);
         assert!(state.making.is_empty());
-        let copy: model::Disk = done(apply(
+        let copy: model::Disk = done(apply_to(
             &mut state,
             change(Change::CopyDisk(proto::CopyDisk {
                 id: String::from("d2"),
@@ -5796,8 +5792,8 @@ mod tests {
     const ALPINE: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const ALPINE_LAYER: &str = "image-0123456789abcdef01234567-n1";
 
-    fn from_image(state: &mut proto::State, id: &str) -> model::Disk {
-        done(apply(
+    fn from_image(state: &mut State, id: &str) -> model::Disk {
+        done(apply_to(
             state,
             change(Change::DiskFromImage(proto::DiskFromImage {
                 id: String::from(id),
@@ -5811,7 +5807,7 @@ mod tests {
         ))
     }
 
-    fn resolve(state: &mut proto::State, disk: &str, digest: &str) -> Outcome {
+    fn resolve(state: &mut State, disk: &str, digest: &str) -> Outcome {
         report(
             state,
             Reported::Resolved(proto::reported::Resolved {
@@ -5821,7 +5817,7 @@ mod tests {
         )
     }
 
-    fn made(state: &mut proto::State, disk: &str, says: &model::ImageSays) -> model::Disk {
+    fn made(state: &mut State, disk: &str, says: &model::ImageSays) -> model::Disk {
         done(report(
             state,
             Reported::Ready(proto::ReadyDisk {
@@ -5832,7 +5828,7 @@ mod tests {
         ))
     }
 
-    fn failed_to_make(state: &mut proto::State, disk: &str) -> model::Disk {
+    fn failed_to_make(state: &mut State, disk: &str) -> model::Disk {
         done(report(
             state,
             Reported::Failed(proto::reported::Failed {
@@ -5842,11 +5838,11 @@ mod tests {
         ))
     }
 
-    fn disk<'a>(state: &'a proto::State, id: &str) -> &'a model::Disk {
+    fn disk<'a>(state: &'a State, id: &str) -> &'a model::Disk {
         &state.disks[disk_at(state, id).unwrap()]
     }
 
-    fn chain(state: &proto::State, id: &str) -> Vec<(String, Is)> {
+    fn chain(state: &State, id: &str) -> Vec<(String, Is)> {
         state.volumes[volume_at(state, id).unwrap()]
             .chain
             .iter()
@@ -5864,7 +5860,7 @@ mod tests {
 
     #[test]
     fn an_image_layer_is_named_by_the_digest_and_made_once_for_every_disk_of_it() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let first = from_image(&mut state, "d1");
         assert!(!first.ready);
         assert_eq!(chain(&state, "d1"), [(String::from("d1-live"), Is::Live)]);
@@ -5904,7 +5900,7 @@ mod tests {
 
     #[test]
     fn a_resolved_report_is_taken_once_and_a_bad_or_other_digest_is_refused() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         from_image(&mut state, "d1");
         let refusal = refused(resolve(&mut state, "d1", "sha256:abc"));
         assert_eq!(refusal.detail_type, "virtax.cluster.Malformed");
@@ -5926,7 +5922,7 @@ mod tests {
 
     #[test]
     fn a_maker_that_fails_gives_the_layer_up_and_the_next_disk_makes_a_new_one() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         from_image(&mut state, "d1");
         from_image(&mut state, "d2");
         done::<model::Disk>(resolve(&mut state, "d1", ALPINE));
@@ -5959,7 +5955,7 @@ mod tests {
         from_image(&mut state, "d2");
         done::<model::Disk>(resolve(&mut state, "d2", ALPINE));
         made(&mut state, "d2", &alpine_says());
-        done::<model::Disk>(apply(
+        done::<model::Disk>(apply_to(
             &mut state,
             change(Change::CopyDisk(proto::CopyDisk {
                 id: String::from("d3"),
@@ -5987,7 +5983,7 @@ mod tests {
             );
         }
         assert_eq!(disk(&state, "d1").failed, None);
-        let refusal = refused(apply(&mut state, efi_machine("m1", "d2", "10.1.0.2")));
+        let refusal = refused(apply_to(&mut state, efi_machine("m1", "d2", "10.1.0.2")));
         assert_eq!(refusal.detail_type, "virtax.machine.NeverReady");
         assert!(state.images.is_empty());
 
@@ -6013,12 +6009,12 @@ mod tests {
 
     #[test]
     fn removing_the_disk_that_makes_a_layer_hands_the_making_to_one_that_waits() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         from_image(&mut state, "d1");
         from_image(&mut state, "d2");
         done::<model::Disk>(resolve(&mut state, "d1", ALPINE));
         done::<model::Disk>(resolve(&mut state, "d2", ALPINE));
-        done::<proto::Removed>(apply(
+        done::<proto::Removed>(apply_to(
             &mut state,
             change(Change::RemoveDisk(proto::RemoveDisk {
                 disk: String::from("d1"),
@@ -6032,8 +6028,8 @@ mod tests {
 
     #[test]
     fn a_session_is_kept_until_it_signs_out() {
-        let mut state = proto::State::default();
-        done::<proto::Started>(apply(
+        let mut state = State::default();
+        done::<proto::Started>(apply_to(
             &mut state,
             change(Change::StartSession(proto::StartSession {
                 person: Some(proto::Person {
@@ -6046,7 +6042,7 @@ mod tests {
             })),
         ));
         assert_eq!(state.sessions.len(), 1);
-        let out: proto::SignedOut = done(apply(
+        let out: proto::SignedOut = done(apply_to(
             &mut state,
             change(Change::SignOut(proto::SignOut {
                 person: String::from("ann"),
@@ -6057,8 +6053,8 @@ mod tests {
         assert!(state.sessions.is_empty());
     }
 
-    fn report(state: &mut proto::State, reported: Reported) -> Outcome {
-        apply(
+    fn report(state: &mut State, reported: Reported) -> Outcome {
+        apply_to(
             state,
             change(Change::Reported(proto::Reported {
                 reported: Some(reported),
@@ -6091,7 +6087,7 @@ mod tests {
     #[test]
     fn a_command_that_ended_leaves_its_machine_wanted_stopped_and_regions_are_kept() {
         let mut state = cluster();
-        done::<proto::Placed>(apply(
+        done::<proto::Placed>(apply_to(
             &mut state,
             change(Change::CreateMachine(proto::CreateMachine {
                 id: String::from("m1"),
@@ -6143,7 +6139,7 @@ mod tests {
     #[test]
     fn a_machine_whose_worker_is_dead_is_removed_without_waiting_for_it() {
         let mut state = cluster();
-        done::<proto::Placed>(apply(
+        done::<proto::Placed>(apply_to(
             &mut state,
             change(Change::CreateMachine(proto::CreateMachine {
                 id: String::from("m1"),
@@ -6178,7 +6174,7 @@ mod tests {
                 on: String::new(),
             }),
         ));
-        done::<proto::Wanted>(apply(
+        done::<proto::Wanted>(apply_to(
             &mut state,
             change(Change::StopMachine(proto::StopMachine {
                 machine: String::from("m1"),
@@ -6186,21 +6182,21 @@ mod tests {
                 grace: 0,
             })),
         ));
-        let waiting = refused(apply(
+        let waiting = refused(apply_to(
             &mut state,
             change(Change::RemoveMachine(proto::RemoveMachine {
                 machine: String::from("m1"),
             })),
         ));
         assert_eq!(waiting.detail_type, "virtax.machine.WrongPhase");
-        done::<proto::Member>(apply(
+        done::<proto::Member>(apply_to(
             &mut state,
             change(Change::Health(proto::FoundHealth {
                 node: String::from("w1"),
                 found: proto::Found::Dead as i32,
             })),
         ));
-        done::<proto::Removed>(apply(
+        done::<proto::Removed>(apply_to(
             &mut state,
             change(Change::RemoveMachine(proto::RemoveMachine {
                 machine: String::from("m1"),

@@ -11,9 +11,10 @@ use openraft::type_config::alias::CommittedLeaderIdOf;
 use openraft::vote::RaftLeaderId;
 
 use super::*;
-use crate::apply::apply;
+use crate::apply::apply_to;
 use crate::proto::{self, change::Change as Kind};
 use crate::raft::Proposal;
+use crate::state::State;
 
 const THIRD: proto::Applies = proto::Applies { from: 1, to: 3 };
 
@@ -84,7 +85,7 @@ fn entries(changes: &[proto::Change]) -> Vec<EntryOf<Types>> {
 fn applied(changes: &[proto::Change]) -> State {
     let mut state = State::default();
     for change in changes {
-        apply(&mut state, change.clone());
+        apply_to(&mut state, change.clone());
     }
     state
 }
@@ -137,7 +138,7 @@ async fn a_build_of_the_third_rules_and_one_of_the_fourth_agree_up_to_the_raise_
     );
     let mut third = before.clone();
     for change in &changes[raised + 1..] {
-        apply(&mut third, change.clone());
+        apply_to(&mut third, change.clone());
     }
     assert!(
         newer != third,

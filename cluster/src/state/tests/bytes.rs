@@ -165,7 +165,10 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
                 .encode_to_vec(),
             ],
         ),
-        ("listeners", vec![proto::Listener::default().encode_to_vec()]),
+        (
+            "listeners",
+            vec![proto::Listener::default().encode_to_vec()],
+        ),
     ];
     let reference = prost_whole_with(&rest, &accounts, &others);
     let state = State::decode(&reference).expect("read");
