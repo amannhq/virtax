@@ -18,6 +18,13 @@ pub fn opens(packet: &Packet) -> bool {
     packet.ip.protocol != protocol::TCP || packet.tcp_flags() & ACK == 0
 }
 
+/// Whether `address` is every address at once (the limited broadcast) or a
+/// group of addresses (multicast): what a machine sends there reaches
+/// nobody, its question for its settings aside.
+pub fn reaches_many(address: [u8; 4]) -> bool {
+    address == [255; 4] || matches!(address[0], 224..=239)
+}
+
 /// Whether `packet` asks the names the worker answers at the gateway.
 pub fn asks_names(packet: &Packet) -> bool {
     matches!(packet.ip.protocol, protocol::UDP | protocol::TCP)

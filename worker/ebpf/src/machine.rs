@@ -71,6 +71,9 @@ fn route(
     if !same(&source, &own) || !same(&sender_hardware, &hardware(own)) {
         return Decision::Drop(Reason::Spoofed);
     }
+    if nodes::reaches_many(packet.ip.destination) {
+        return Decision::Drop(Reason::Node);
+    }
     maps::seen(source);
     let flow = packet.flow(End::Source);
     if let Some(ingress) = flow.as_ref().and_then(maps::through) {

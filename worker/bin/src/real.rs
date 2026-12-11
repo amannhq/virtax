@@ -472,6 +472,7 @@ impl Real {
             tokio::spawn(Arc::clone(&real.resolved).keep(
                 crate::resolved::resolve,
                 crate::resolved::EVERY,
+                crate::resolved::AT_MOST,
                 move || changed.send_modify(|generation| *generation += 1),
             ));
         }

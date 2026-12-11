@@ -1,6 +1,8 @@
 //! A machine opens nothing to an address of the host it is on, whichever of
 //! the host's cards holds it and whenever it came, while the outside beyond
-//! that card stays reached and answers to what the host opened still pass.
+//! that card stays reached and answers to what the host opened still pass;
+//! behind a default route too, where every address at once and a group of
+//! addresses reach nobody.
 
 mod bench;
 
@@ -102,4 +104,15 @@ fn a_machine_opens_nothing_to_an_address_of_the_host_it_is_on() {
         "edge0",
     ]);
     dropped_as_node(&bench.sent_by_the_machine(&opening(LATER_ADDRESS, 22)));
+
+    ip(&["route", "add", "default", "via", "198.51.100.9"]);
+    dropped_as_node(&bench.sent_by_the_machine(&opening(CARD_ADDRESS, 22)));
+    dropped_as_node(&bench.sent_by_the_machine(&datagram(CARD_ADDRESS, 53)));
+    for many in [[255, 255, 255, 255], [224, 0, 0, 251], [239, 1, 2, 3]] {
+        dropped_as_node(&bench.sent_by_the_machine(&datagram(many, 9997)));
+        dropped_as_node(&bench.sent_by_the_machine(&opening(many, 22)));
+        dropped_as_node(&bench.sent_by_the_machine(&echo(many)));
+    }
+    into_the_host(&bench.sent_by_the_machine(&opening([203, 0, 113, 7], 443)));
+    into_the_host(&bench.sent_by_the_machine(&datagram([203, 0, 113, 7], 443)));
 }

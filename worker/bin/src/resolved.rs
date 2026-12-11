@@ -6,7 +6,7 @@ use std::time::Duration;
 /// How often every name is resolved again.
 pub const EVERY: Duration = Duration::from_secs(30);
 /// How long one name's resolving may take before it counts as failed.
-const AT_MOST: Duration = Duration::from_secs(5);
+pub const AT_MOST: Duration = Duration::from_secs(5);
 
 /// The IPv4 addresses of the nodes whose address is a host name, as last
 /// resolved: resolving happens aside, never while the routes are made, and a
@@ -67,48 +67,91 @@ impl Resolved {
         resolved
     }
 
-    /// Resolves every name asked for with `resolve`, at once when one is
-    /// new and every `every` besides, and calls `changed` whenever a name's
-    /// addresses change. A failed or empty answer changes nothing.
-    pub async fn keep<R, F>(self: Arc<Self>, resolve: R, every: Duration, changed: impl Fn())
-    where
+    /// Resolves every name asked for with `resolve`, each on its own and
+    /// side by side, each given at most `at_most`: a name at once when it is
+    /// new, and every name again every `every`. Calls `changed` whenever a
+    /// name's addresses change. A failed, empty or late answer changes
+    /// nothing.
+    pub async fn keep<R, F>(
+        self: Arc<Self>,
+        resolve: R,
+        every: Duration,
+        at_most: Duration,
+        changed: impl Fn(),
+    ) where
         R: Fn(String) -> F,
-        F: Future<Output = std::io::Result<Vec<Ipv4Addr>>>,
+        F: Future<Output = std::io::Result<Vec<Ipv4Addr>>> + Send + 'static,
     {
+        let mut asking = tokio::task::JoinSet::new();
+        let mut in_flight: BTreeSet<String> = BTreeSet::new();
+        let mut failing: BTreeSet<String> = BTreeSet::new();
+        let mut next = tokio::time::Instant::now();
         loop {
-            let names: Vec<String> = lock(&self.wanted).iter().cloned().collect();
-            let mut moved = false;
+            let everyone = tokio::time::Instant::now() >= next;
+            if everyone {
+                next = tokio::time::Instant::now() + every;
+            }
+            let names: Vec<String> = {
+                let wanted = lock(&self.wanted);
+                let known = lock(&self.known);
+                wanted
+                    .iter()
+                    .filter(|name| !in_flight.contains(*name))
+                    .filter(|name| everyone || !known.contains_key(*name))
+                    .cloned()
+                    .collect()
+            };
             for name in names {
-                let answer = tokio::time::timeout(AT_MOST, resolve(name.clone())).await;
-                let mut found = match answer {
-                    Ok(Ok(found)) if !found.is_empty() => found,
-                    Ok(Ok(_)) => {
-                        tracing::warn!(%name, "a node's name resolves to no IPv4 address: its last addresses are kept");
-                        continue;
+                in_flight.insert(name.clone());
+                let answer = tokio::time::timeout(at_most, resolve(name.clone()));
+                asking.spawn(async move { (name, answer.await) });
+            }
+            let answered = tokio::select! {
+                Some(Ok(answered)) = asking.join_next() => Some(answered),
+                () = self.asked.notified() => None,
+                () = tokio::time::sleep_until(next) => None,
+            };
+            let Some((name, answer)) = answered else {
+                continue;
+            };
+            in_flight.remove(&name);
+            let why = match answer {
+                Ok(Ok(found)) if !found.is_empty() => {
+                    failing.remove(&name);
+                    if self.found(&name, found) {
+                        changed();
                     }
-                    Ok(Err(error)) => {
-                        tracing::warn!(%name, %error, "a node's name does not resolve: its last addresses are kept");
-                        continue;
-                    }
-                    Err(_) => {
-                        tracing::warn!(%name, "a node's name took too long to resolve: its last addresses are kept");
-                        continue;
-                    }
-                };
-                found.sort_unstable();
-                found.dedup();
-                let still_wanted = lock(&self.wanted).contains(&name);
-                if still_wanted {
-                    let before = lock(&self.known).insert(name, found.clone());
-                    moved |= before.as_ref() != Some(&found);
+                    continue;
                 }
+                Ok(Ok(_)) => String::from("it resolves to no IPv4 address"),
+                Ok(Err(error)) => format!("it does not resolve: {error}"),
+                Err(_) => format!("it took longer than {at_most:?} to resolve"),
+            };
+            if failing.insert(name.clone()) {
+                tracing::warn!(%name, why, "a node's name gives no addresses: its last addresses are kept");
             }
-            if moved {
-                changed();
+        }
+    }
+
+    /// Takes `found` as `name`'s addresses, while it is still asked for, and
+    /// says whether they changed.
+    fn found(&self, name: &str, mut found: Vec<Ipv4Addr>) -> bool {
+        found.sort_unstable();
+        found.dedup();
+        if !lock(&self.wanted).contains(name) {
+            return false;
+        }
+        let count = found.len();
+        let before = lock(&self.known).insert(name.to_owned(), found.clone());
+        match before {
+            Some(before) if before == found => false,
+            Some(_) => {
+                tracing::info!(%name, addresses = count, "a node's name now gives other addresses; they are kept from the machines");
+                true
             }
-            tokio::select! {
-                () = self.asked.notified() => {}
-                () = tokio::time::sleep(every) => {}
+            None => {
+                tracing::info!(%name, addresses = count, "a node's name resolved; its addresses are kept from the machines");
+                true
             }
         }
     }
@@ -133,87 +176,159 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 
     const CONTROL: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 30);
     const MOVED: Ipv4Addr = Ipv4Addr::new(192, 168, 0, 31);
+    const QUICK: Duration = Duration::from_millis(20);
 
-    async fn settled(resolved: &Resolved, name: &str, wanted: &[Ipv4Addr]) {
+    async fn settled(resolved: &Resolved, names: &[&str], name: &str, wanted: &[Ipv4Addr]) {
         for _ in 0..200 {
-            if resolved.addresses([name]) == wanted {
+            resolved.addresses(names.iter().copied());
+            if lock(&resolved.known).get(name).map(Vec::as_slice) == Some(wanted) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!(
-            "{name} never came to {wanted:?}: {:?}",
-            resolved.addresses([name])
-        );
+        panic!("{name} never came to {wanted:?}");
+    }
+
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Addresses(&'static [Ipv4Addr]),
+        Fails,
+        Hangs,
+    }
+
+    fn resolver(
+        answers: Arc<Mutex<BTreeMap<String, Answer>>>,
+        asked: Arc<AtomicUsize>,
+    ) -> impl Fn(String) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<Vec<Ipv4Addr>>> + Send>>
+    {
+        move |name| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            let answer = lock(&answers).get(&name).copied().unwrap_or(Answer::Fails);
+            Box::pin(async move {
+                match answer {
+                    Answer::Addresses(found) => Ok(found.to_vec()),
+                    Answer::Fails => Err(std::io::Error::other("no name server answers")),
+                    Answer::Hangs => std::future::pending().await,
+                }
+            })
+        }
+    }
+
+    fn answering(pairs: &[(&str, Answer)]) -> Arc<Mutex<BTreeMap<String, Answer>>> {
+        Arc::new(Mutex::new(
+            pairs
+                .iter()
+                .map(|(name, answer)| ((*name).to_owned(), *answer))
+                .collect(),
+        ))
     }
 
     #[tokio::test]
     async fn a_name_is_resolved_aside_and_its_addresses_follow_the_answer() {
         let resolved = Arc::new(Resolved::default());
-        let answer = Arc::new(Mutex::new(vec![CONTROL]));
+        let answers = answering(&[("ctl.example", Answer::Addresses(&[CONTROL]))]);
         let changes = Arc::new(AtomicUsize::new(0));
         assert!(resolved.addresses(["ctl.example"]).is_empty());
         let kept = {
-            let answer = Arc::clone(&answer);
             let changes = Arc::clone(&changes);
             tokio::spawn(Arc::clone(&resolved).keep(
-                move |_| {
-                    let found = lock(&answer).clone();
-                    async move { Ok(found) }
-                },
-                Duration::from_millis(20),
+                resolver(Arc::clone(&answers), Arc::default()),
+                QUICK,
+                QUICK,
                 move || {
                     changes.fetch_add(1, Ordering::SeqCst);
                 },
             ))
         };
-        settled(&resolved, "ctl.example", &[CONTROL]).await;
+        settled(&resolved, &["ctl.example"], "ctl.example", &[CONTROL]).await;
         assert_eq!(changes.load(Ordering::SeqCst), 1);
-        *lock(&answer) = vec![MOVED, CONTROL, MOVED];
-        settled(&resolved, "ctl.example", &[CONTROL, MOVED]).await;
+        lock(&answers).insert(
+            "ctl.example".to_owned(),
+            Answer::Addresses(&[MOVED, CONTROL, MOVED]),
+        );
+        settled(
+            &resolved,
+            &["ctl.example"],
+            "ctl.example",
+            &[CONTROL, MOVED],
+        )
+        .await;
         assert_eq!(changes.load(Ordering::SeqCst), 2);
         assert!(resolved.addresses([]).is_empty());
         kept.abort();
     }
 
-    #[tokio::test]
-    async fn a_resolver_that_fails_keeps_the_last_addresses() {
+    async fn keeps_the_last_addresses_when(then: Answer) {
         let resolved = Arc::new(Resolved::default());
-        let failing = Arc::new(AtomicBool::new(false));
-        let tried = Arc::new(AtomicUsize::new(0));
+        let answers = answering(&[("ctl.example", Answer::Addresses(&[CONTROL]))]);
+        let asked = Arc::new(AtomicUsize::new(0));
         resolved.addresses(["ctl.example"]);
-        let kept = {
-            let failing = Arc::clone(&failing);
-            let tried = Arc::clone(&tried);
-            tokio::spawn(Arc::clone(&resolved).keep(
-                move |_| {
-                    tried.fetch_add(1, Ordering::SeqCst);
-                    let fails = failing.load(Ordering::SeqCst);
-                    async move {
-                        if fails {
-                            Err(std::io::Error::other("no name server answers"))
-                        } else {
-                            Ok(vec![CONTROL])
-                        }
-                    }
-                },
-                Duration::from_millis(20),
-                || {},
-            ))
-        };
-        settled(&resolved, "ctl.example", &[CONTROL]).await;
-        failing.store(true, Ordering::SeqCst);
-        let before = tried.load(Ordering::SeqCst);
-        while tried.load(Ordering::SeqCst) < before + 3 {
+        let kept = tokio::spawn(Arc::clone(&resolved).keep(
+            resolver(Arc::clone(&answers), Arc::clone(&asked)),
+            QUICK,
+            QUICK,
+            || {},
+        ));
+        settled(&resolved, &["ctl.example"], "ctl.example", &[CONTROL]).await;
+        lock(&answers).insert("ctl.example".to_owned(), then);
+        let before = asked.load(Ordering::SeqCst);
+        while asked.load(Ordering::SeqCst) < before + 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        tokio::time::sleep(QUICK * 2).await;
         assert_eq!(resolved.addresses(["ctl.example"]), [CONTROL]);
+        kept.abort();
+    }
+
+    #[tokio::test]
+    async fn a_resolver_that_fails_keeps_the_last_addresses() {
+        keeps_the_last_addresses_when(Answer::Fails).await;
+    }
+
+    #[tokio::test]
+    async fn a_name_that_gives_no_ipv4_address_keeps_the_last_addresses() {
+        keeps_the_last_addresses_when(Answer::Addresses(&[])).await;
+    }
+
+    #[tokio::test]
+    async fn a_name_that_takes_too_long_keeps_the_last_addresses() {
+        keeps_the_last_addresses_when(Answer::Hangs).await;
+    }
+
+    #[tokio::test]
+    async fn a_name_that_hangs_holds_up_no_other() {
+        let resolved = Arc::new(Resolved::default());
+        let answers = answering(&[
+            ("hangs.example", Answer::Hangs),
+            ("ctl.example", Answer::Addresses(&[CONTROL])),
+        ]);
+        resolved.addresses(["hangs.example"]);
+        let kept = tokio::spawn(Arc::clone(&resolved).keep(
+            resolver(answers, Arc::default()),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            || {},
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let asked = tokio::time::Instant::now();
+        settled(
+            &resolved,
+            &["hangs.example", "ctl.example"],
+            "ctl.example",
+            &[CONTROL],
+        )
+        .await;
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            asked.elapsed()
+        );
         kept.abort();
     }
 }

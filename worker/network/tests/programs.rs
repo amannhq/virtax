@@ -1670,3 +1670,146 @@ fn a_public_packet_counts_only_from_an_ingress_node() {
     redirected(&run, LOOPBACK);
     into_the_host(&kernel.sent_by_the_machine(&answer(OUTSIDE, 51000, protocol::TCP)));
 }
+
+fn ip(arguments: &[&str]) {
+    let status = Command::new("ip")
+        .args(arguments)
+        .status()
+        .expect("ip runs");
+    assert!(status.success(), "ip {arguments:?}");
+}
+
+const MANY: [Address; 3] = [[255, 255, 255, 255], [224, 0, 0, 251], [239, 1, 2, 3]];
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn what_a_machine_sends_to_every_address_or_to_a_group_reaches_nobody() {
+    let mut kernel = Kernel::new();
+    for destination in MANY {
+        for (what, packet) in [
+            (
+                "udp",
+                from_machine(
+                    SENDER,
+                    destination,
+                    protocol::UDP,
+                    &udp(40000, 9997, &[0; 8]),
+                ),
+            ),
+            (
+                "udp mdns",
+                from_machine(
+                    SENDER,
+                    destination,
+                    protocol::UDP,
+                    &udp(5353, 5353, &[0; 8]),
+                ),
+            ),
+            ("tcp syn", tcp_from_sender(destination, 22)),
+            (
+                "tcp ack",
+                from_machine(
+                    SENDER,
+                    destination,
+                    protocol::TCP,
+                    &tcp_flagged(22, 40000, ACK),
+                ),
+            ),
+            (
+                "icmp",
+                from_machine(SENDER, destination, protocol::ICMP, &echo()),
+            ),
+        ] {
+            let run = kernel.sent_by_the_machine(&packet);
+            assert_eq!(
+                (run.action, run.trace.reason),
+                (DROPPED, reason::NODE),
+                "{what} to {destination:?}"
+            );
+        }
+        let wrapped = frame(
+            [0x02, 0, 0, 0, 0, 0x99],
+            [0x02, 0, 0, 0, 0, 0x98],
+            ETHERNET_IPV4,
+            &ipv4(
+                REMOTE,
+                destination,
+                protocol::UDP,
+                &udp(40000, 9997, &[0; 8]),
+            ),
+        );
+        dropped(
+            &kernel.sent_by_another_host(&wrapped, OTHER_WORKER, wrapped::NORMAL),
+            reason::NODE,
+        );
+    }
+    let settings = frame(
+        [0xff; 6],
+        hardware(SENDER),
+        ETHERNET_IPV4,
+        &ipv4(
+            UNSPECIFIED,
+            [255; 4],
+            protocol::UDP,
+            &udp(68, 67, &[1; 240]),
+        ),
+    );
+    assert_eq!(
+        kernel.sent_by_the_machine(&settings).trace.reason,
+        reason::DHCP
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn the_first_packets_to_an_address_never_spoken_to_pass() {
+    let mut kernel = Kernel::new();
+    let [a, b, c, _] = CARD_ADDRESS;
+    ip(&[
+        "neighbour",
+        "del",
+        &format!("{a}.{b}.{c}.254"),
+        "dev",
+        "card0",
+    ]);
+    for destination in [[a, b, c, 50], OUTSIDE] {
+        into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(destination, 443)));
+        into_the_host(&kernel.sent_by_the_machine(&from_machine(
+            SENDER,
+            destination,
+            protocol::UDP,
+            &udp(40000, 443, &[0; 8]),
+        )));
+        into_the_host(&kernel.sent_by_the_machine(&from_machine(
+            SENDER,
+            destination,
+            protocol::ICMP,
+            &echo(),
+        )));
+    }
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn what_a_machine_opens_to_where_the_host_has_no_route_is_dropped() {
+    let mut kernel = Kernel::new();
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
+    ip(&["route", "del", "default"]);
+    dropped(
+        &kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)),
+        reason::NODE,
+    );
+    dropped(
+        &kernel.sent_by_the_machine(&from_machine(
+            SENDER,
+            OUTSIDE,
+            protocol::UDP,
+            &udp(40000, 443, &[0; 8]),
+        )),
+        reason::NODE,
+    );
+    dropped(
+        &kernel.sent_by_the_machine(&from_machine(SENDER, OUTSIDE, protocol::ICMP, &echo())),
+        reason::NODE,
+    );
+}

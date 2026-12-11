@@ -1300,6 +1300,133 @@ fn the_host_and_a_machine_reach_each_other_through_its_tap() {
     });
 }
 
+/// A machine's question for its settings (DHCPDISCOVER), as it leaves the
+/// machine at `address` through its tap.
+fn question_for_settings(address: Ipv4Addr) -> Vec<u8> {
+    const BOOTP: usize = 42;
+    const OPTIONS: usize = BOOTP + 240;
+    let size = 590;
+    let client = maps::hardware(address.octets());
+    let mut packet = vec![0u8; size];
+    packet[..6].copy_from_slice(&[0xff; 6]);
+    packet[6..12].copy_from_slice(&client);
+    packet[12..14].copy_from_slice(&[0x08, 0x00]);
+    packet[14] = 0x45;
+    packet[16..18].copy_from_slice(&u16::try_from(size - 14).expect("small").to_be_bytes());
+    packet[22] = 64;
+    packet[23] = 17;
+    packet[30..34].copy_from_slice(&[255; 4]);
+    packet[34..36].copy_from_slice(&68u16.to_be_bytes());
+    packet[36..38].copy_from_slice(&67u16.to_be_bytes());
+    packet[38..40].copy_from_slice(&u16::try_from(size - 34).expect("small").to_be_bytes());
+    packet[BOOTP..BOOTP + 3].copy_from_slice(&[1, 1, 6]);
+    packet[BOOTP + 4..BOOTP + 8].copy_from_slice(&[1, 2, 3, 4]);
+    packet[BOOTP + 28..BOOTP + 34].copy_from_slice(&client);
+    packet[BOOTP + 236..OPTIONS].copy_from_slice(&[99, 130, 83, 99]);
+    let options = [53, 1, 1, 255];
+    packet[OPTIONS..OPTIONS + options.len()].copy_from_slice(&options);
+    let mut frame = vec![0; VIRTIO_NET_HEADER];
+    frame.extend(packet);
+    frame
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_machine_reaches_nobody_at_every_address_or_a_group_behind_a_default_route() {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    isolated("many", |settings| {
+        std::fs::write("/proc/sys/net/ipv4/conf/all/forwarding", "1")
+            .expect("the host forwards what machines send, as a worker does");
+        let script = "set -e
+            ip link add vx-card0 type veth peer name vx-card1
+            ip link set vx-card0 up
+            ip link set vx-card1 up
+            ip address add 198.51.100.1/24 dev vx-card0
+            ip neighbour replace 198.51.100.9 lladdr 02:00:00:00:00:09 dev vx-card0 nud permanent
+            ip route add default via 198.51.100.9";
+        let status = std::process::Command::new("sh")
+            .args(["-c", script])
+            .status()
+            .expect("sh runs");
+        assert!(status.success(), "a card with a default route");
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-many");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network.tap(&name, address).expect("the tap");
+        network.apply(&routes(&name)).expect("apply");
+        let machine = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
+        let host = std::net::UdpSocket::bind((THIS, 0)).expect("a socket on the host");
+        (0..15)
+            .find_map(|_| {
+                host.send_to(b"to the machine", (address, 9999))
+                    .expect("sent");
+                receive(&machine, Duration::from_millis(200), |seen| {
+                    seen.to == (address, 9999)
+                })
+            })
+            .expect("the machine hears the host once its tap has a queue");
+
+        let any = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 9997))
+            .expect("a socket on every address");
+        any.set_broadcast(true).expect("broadcasts taken");
+        any.set_read_timeout(Some(Duration::from_millis(300)))
+            .expect("a timeout");
+        let group = Ipv4Addr::new(224, 0, 0, 251);
+        let joined = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 5353))
+            .expect("a socket for the group");
+        joined
+            .join_multicast_v4(&group, &GATEWAY)
+            .expect("the group joined on the machines' device");
+        joined
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .expect("a timeout");
+        let mut buffer = [0; 64];
+        for (to, socket, what) in [
+            ((Ipv4Addr::BROADCAST, 9997), &any, "every address at once"),
+            ((THIS, 9997), &any, "the host's own address"),
+            (
+                (group, 5353),
+                &joined,
+                "a group joined on the machines' device",
+            ),
+        ] {
+            let frame = udp_frame((address, 4444), to, b"to many");
+            let heard = (0..3).any(|_| {
+                std::io::Write::write_all(&mut &machine, &frame).expect("the machine sends");
+                socket.recv_from(&mut buffer).is_ok()
+            });
+            assert!(!heard, "the host hears nothing the machine sends to {what}");
+        }
+
+        let mut answered = false;
+        for _ in 0..10 {
+            std::io::Write::write_all(&mut &machine, &question_for_settings(address))
+                .expect("the machine asks for its settings");
+            let mut wait = libc::pollfd {
+                fd: machine.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll reads and writes one pollfd, which lives across the call.
+            if unsafe { libc::poll(&raw mut wait, 1, 200) } <= 0 {
+                continue;
+            }
+            let mut frame = vec![0; 65_536];
+            let read = (&machine).read(&mut frame).expect("a frame from the tap");
+            let ip = &frame[VIRTIO_NET_HEADER + 14..read];
+            if ip.len() > 24 && ip[9] == 17 && ip[20..24] == [0, 67, 0, 68] {
+                answered = true;
+                break;
+            }
+        }
+        assert!(
+            answered,
+            "the machine's question for its settings is still answered"
+        );
+    });
+}
+
 /// A raw socket that sees every TCP segment the host takes for itself.
 fn tcp_taken() -> std::os::fd::OwnedFd {
     // SAFETY: socket has no memory preconditions; a descriptor it returns is owned by no one else.
