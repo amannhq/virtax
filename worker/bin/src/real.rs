@@ -934,11 +934,13 @@ fn judged(
             };
             granted.granted.iter().chain(&granted.also).all(held)
         }
-        Some(cluster::reported::Reported::Moved(moved)) => !agreed.machines.iter().any(|machine| {
-            machine.id == moved.machine
-                && machine.on.as_deref() == Some(me)
-                && machine.moving.as_deref() == Some(moved.to.as_str())
-        }),
+        Some(cluster::reported::Reported::Moved(moved)) => !agreed
+            .table::<virtax_cluster::state::Machines>()
+            .get(&moved.machine)
+            .is_some_and(|machine| {
+                machine.on.as_deref() == Some(me)
+                    && machine.moving.as_deref() == Some(moved.to.as_str())
+            }),
         Some(cluster::reported::Reported::Resolved(resolved)) => agreed
             .table::<Makings>()
             .get(&resolved.disk)
@@ -1419,8 +1421,8 @@ fn refused_grant(agreed: &Agreed, granted: &cluster::reported::Granted, why: &st
                 .map(|volume| volume.name.as_str())
                 .collect();
             agreed
-                .machines
-                .iter()
+                .table::<virtax_cluster::state::Machines>()
+                .in_order()
                 .filter(|machine| {
                     machine
                         .shape
@@ -1963,9 +1965,8 @@ impl Cluster for Real {
     fn placed_where(&self, id: &MachineId) -> Option<(Option<NodeName>, Phase)> {
         let light = self.cluster.repository().merged_light();
         light
-            .machines
-            .iter()
-            .find(|placed| placed.id == id.0)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&id.0)
             .map(|placed| {
                 (
                     placed.on.as_deref().map(NodeName::from),
@@ -2371,19 +2372,7 @@ impl Cluster for Real {
     }
 
     fn placed_at(&self, address: &str) -> Option<cluster::Placed> {
-        let wanted: std::net::IpAddr = address.parse().ok()?;
-        self.cluster
-            .repository()
-            .state()
-            .machines
-            .into_iter()
-            .find(|placed| {
-                placed.on.as_deref() == Some(self.node.0.as_str())
-                    && placed.shape.iter().flat_map(|shape| &shape.devices).any(|device| {
-                        matches!(&device.kind, Some(device::Kind::Net(net))
-                            if net.address.as_deref().and_then(|at| at.parse().ok()) == Some(wanted))
-                    })
-            })
+        placed_at(&self.cluster.repository().merged(), &self.node, address)
     }
 
     fn secret(&self, store: &str, name: &str) -> Option<Vec<u8>> {
@@ -2402,7 +2391,7 @@ impl Cluster for Real {
     }
 
     fn directory(&self) -> crate::dns::Directory {
-        crate::dns::Directory::new(&self.cluster.repository().state())
+        crate::dns::Directory::new(&self.cluster.repository().merged())
     }
 
     async fn usage(&self, usage: Usage) {
@@ -2689,6 +2678,26 @@ fn facts_of(light: &Agreed, point: &PointId) -> Option<crate::cluster::PointFact
     })
 }
 
+/// The first machine made, on `node`, with a net at `address`.
+fn placed_at(state: &Agreed, node: &NodeName, address: &str) -> Option<cluster::Placed> {
+    let wanted: std::net::IpAddr = address.parse().ok()?;
+    state
+        .table::<virtax_cluster::state::Machines>()
+        .in_order()
+        .find(|placed| {
+            placed.on.as_deref() == Some(node.0.as_str())
+                && placed
+                    .shape
+                    .iter()
+                    .flat_map(|shape| &shape.devices)
+                    .any(|device| {
+                        matches!(&device.kind, Some(device::Kind::Net(net))
+                        if net.address.as_deref().and_then(|at| at.parse().ok()) == Some(wanted))
+                    })
+        })
+        .cloned()
+}
+
 pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
     let mut state = State::new(virtax_storage::engine::SEGMENT, Vec::new());
     state.handed = agreed
@@ -2844,7 +2853,7 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             None => {}
         }
     }
-    for placed in &agreed.machines {
+    for placed in agreed.table::<virtax_cluster::state::Machines>().in_order() {
         let (shape, disks) = shape(placed.shape.as_ref());
         state.machines.insert(
             placed.id.as_str().into(),
@@ -2942,8 +2951,8 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             continue;
         }
         let tied = agreed
-            .machines
-            .iter()
+            .table::<virtax_cluster::state::Machines>()
+            .in_order()
             .find(|placed| placed.from.as_deref() == Some(found.point.as_str()));
         let taken_of = match found.machine.as_str() {
             "" => found
@@ -2954,7 +2963,10 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         };
         let (placed, kept) = match tied {
             Some(placed) => (placed, Kept::ForTheMachineAlone),
-            None => match agreed.machines.iter().find(|placed| placed.id == taken_of) {
+            None => match agreed
+                .table::<virtax_cluster::state::Machines>()
+                .get(&String::from(taken_of))
+            {
                 Some(placed) => (placed, Kept::WhileMoving),
                 None => continue,
             },
@@ -3251,33 +3263,36 @@ mod tests {
                     here: Vec::new(),
                 });
             }
-            state.machines.push(cluster::Placed {
-                id: format!("mch_{index:04}"),
-                on: Some(format!("worker-{}", index % 2)),
-                phase: model::Phase::Running.into(),
-                wanted: model::Phase::Running.into(),
-                shape: Some(model::Shape {
-                    cpus: 2,
-                    memory: 2 << 30,
-                    kind: model::Kind::Oci.into(),
-                    devices: vec![model::Device {
-                        kind: Some(device::Kind::Block(model::BlockDevice {
-                            name: "root".into(),
-                            disk: disk.clone(),
-                            mount_at: None,
-                        })),
-                    }],
-                    ..Default::default()
-                }),
-                inside: Some(model::Inside {
-                    run: Some(model::Run {
-                        command: vec!["/bin/true".into()],
+            crate::machines_held::put(
+                &mut state,
+                cluster::Placed {
+                    id: format!("mch_{index:04}"),
+                    on: Some(format!("worker-{}", index % 2)),
+                    phase: model::Phase::Running.into(),
+                    wanted: model::Phase::Running.into(),
+                    shape: Some(model::Shape {
+                        cpus: 2,
+                        memory: 2 << 30,
+                        kind: model::Kind::Oci.into(),
+                        devices: vec![model::Device {
+                            kind: Some(device::Kind::Block(model::BlockDevice {
+                                name: "root".into(),
+                                disk: disk.clone(),
+                                mount_at: None,
+                            })),
+                        }],
+                        ..Default::default()
+                    }),
+                    inside: Some(model::Inside {
+                        run: Some(model::Run {
+                            command: vec!["/bin/true".into()],
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            });
+                },
+            );
         }
         let places = (0..segments).map(|index| {
             let machine = index % machines.max(1);
@@ -3415,44 +3430,6 @@ mod tests {
         let agreed = agreed_of(
             with_rows(
                 cluster::State {
-                    machines: vec![cluster::Placed {
-                        id: "mch_a".into(),
-                        on: Some("worker-0".into()),
-                        phase: model::Phase::Stopped.into(),
-                        wanted: model::Phase::Running.into(),
-                        shape: Some(model::Shape {
-                            cpus: 2,
-                            memory: 256 << 20,
-                            kind: model::Kind::Oci.into(),
-                            devices: vec![
-                                model::Device {
-                                    kind: Some(device::Kind::Block(model::BlockDevice {
-                                        name: "root".into(),
-                                        disk: "dsk_a".into(),
-                                        mount_at: None,
-                                    })),
-                                },
-                                model::Device {
-                                    kind: Some(device::Kind::Net(model::NetDevice {
-                                        name: "eth0".into(),
-                                        network: "net_a".into(),
-                                        address: Some("10.64.0.2".into()),
-                                        egress: None,
-                                        names: Vec::new(),
-                                    })),
-                                },
-                            ],
-                            ..Default::default()
-                        }),
-                        inside: Some(model::Inside {
-                            run: Some(model::Run {
-                                command: vec!["/bin/true".into()],
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }],
                     ..Default::default()
                 },
                 Vec::new(),
@@ -3465,12 +3442,12 @@ mod tests {
                 Vec::new(),
             )
             .with_places(vec![cluster::Segment {
-                        on: "storage-1".into(),
-                        at: 0,
-                        r#use: Some(segment::Use::Sealed(segment::Sealed {
-                            layer: disk_name("image"),
-                        })),
-                    }]),
+                on: "storage-1".into(),
+                at: 0,
+                r#use: Some(segment::Use::Sealed(segment::Sealed {
+                    layer: disk_name("image"),
+                })),
+            }]),
             vec![cluster::Volume {
                 name: "dsk_a".into(),
                 size: 64 << 20,
@@ -3502,6 +3479,47 @@ mod tests {
                 ..Default::default()
             });
         }
+        crate::machines_held::put(
+            &mut agreed,
+            cluster::Placed {
+                id: "mch_a".into(),
+                on: Some("worker-0".into()),
+                phase: model::Phase::Stopped.into(),
+                wanted: model::Phase::Running.into(),
+                shape: Some(model::Shape {
+                    cpus: 2,
+                    memory: 256 << 20,
+                    kind: model::Kind::Oci.into(),
+                    devices: vec![
+                        model::Device {
+                            kind: Some(device::Kind::Block(model::BlockDevice {
+                                name: "root".into(),
+                                disk: "dsk_a".into(),
+                                mount_at: None,
+                            })),
+                        },
+                        model::Device {
+                            kind: Some(device::Kind::Net(model::NetDevice {
+                                name: "eth0".into(),
+                                network: "net_a".into(),
+                                address: Some("10.64.0.2".into()),
+                                egress: None,
+                                names: Vec::new(),
+                            })),
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                inside: Some(model::Inside {
+                    run: Some(model::Run {
+                        command: vec!["/bin/true".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
         let fitted = Fitted {
             kernel: "/kernel".into(),
             command_line: "plain".into(),
@@ -3831,14 +3849,9 @@ mod tests {
                 name: Some(stored_layer_name::Name::State(point.into())),
             })
         };
-        let agreed = taken_in(
+        let mut agreed = taken_in(
             Agreed::from_ordered(
                 cluster::State {
-                    machines: vec![cluster::Placed {
-                        id: "mch_a".into(),
-                        from: Some("pnt_a".into()),
-                        ..Default::default()
-                    }],
                     ..Default::default()
                 },
                 vec![cluster::Segment {
@@ -3854,6 +3867,14 @@ mod tests {
                 kept: true,
                 ..Default::default()
             }],
+        );
+        crate::machines_held::put(
+            &mut agreed,
+            cluster::Placed {
+                id: "mch_a".into(),
+                from: Some("pnt_a".into()),
+                ..Default::default()
+            },
         );
         let mut state = from_cluster(&agreed, &fitted());
         let point = PointId::from("pnt_a");
@@ -3872,12 +3893,8 @@ mod tests {
 
     #[test]
     fn a_point_a_move_took_is_known_here_so_that_its_state_can_be_kept() {
-        let agreed = taken_in(
+        let mut agreed = taken_in(
             Agreed::from(cluster::State {
-                machines: vec![cluster::Placed {
-                    id: "mch_a".into(),
-                    ..Default::default()
-                }],
                 ..Default::default()
             }),
             vec![
@@ -3891,6 +3908,13 @@ mod tests {
                 },
             ],
         );
+        crate::machines_held::put(
+            &mut agreed,
+            cluster::Placed {
+                id: "mch_a".into(),
+                ..Default::default()
+            },
+        );
         let state = from_cluster(&agreed, &fitted());
         let moving = &state.points[&PointId::from("mch_a.18ed")];
         assert_eq!(moving.of, MachineId::from("mch_a"));
@@ -3900,6 +3924,69 @@ mod tests {
             !state.points.contains_key(&PointId::from("mch_gone.18ed")),
             "a point of no machine the cluster has is not known here"
         );
+    }
+
+    #[test]
+    fn a_hidden_point_is_tied_to_the_first_machine_made_that_carries_on_from_it() {
+        let from = |id: &str| cluster::Placed {
+            id: id.into(),
+            from: Some("pnt_a".into()),
+            ..Default::default()
+        };
+        let agreed = taken_in(
+            crate::machines_held::with(
+                cluster::State {
+                    ..Default::default()
+                },
+                vec![from("mch_z"), from("mch_a")],
+            ),
+            vec![cluster::PointTaken {
+                point: "pnt_a".into(),
+                ..Default::default()
+            }],
+        );
+        let state = from_cluster(&agreed, &fitted());
+        let tied = &state.points[&PointId::from("pnt_a")];
+        assert_eq!(
+            tied.of,
+            MachineId::from("mch_z"),
+            "made first, not the lowest id"
+        );
+        assert_eq!(tied.kept, Kept::ForTheMachineAlone);
+    }
+
+    #[test]
+    fn the_machine_at_an_address_here_is_the_first_made_with_a_net_at_it() {
+        let at = |id: &str, on: &str, address: &str| cluster::Placed {
+            id: id.into(),
+            on: Some(on.into()),
+            shape: Some(model::Shape {
+                devices: vec![model::Device {
+                    kind: Some(device::Kind::Net(model::NetDevice {
+                        name: "eth0".into(),
+                        address: Some(address.into()),
+                        ..Default::default()
+                    })),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let agreed = crate::machines_held::with(
+            cluster::State::default(),
+            vec![
+                at("mch_x", "worker-1", "10.64.0.9"),
+                at("mch_z", "worker-0", "10.64.0.9"),
+                at("mch_a", "worker-0", "10.64.0.9"),
+            ],
+        );
+        let here = NodeName::from("worker-0");
+        assert_eq!(
+            super::placed_at(&agreed, &here, "10.64.0.9").map(|placed| placed.id),
+            Some(String::from("mch_z")),
+            "on this worker, made first, not the lowest id"
+        );
+        assert_eq!(super::placed_at(&agreed, &here, "10.64.0.8"), None);
     }
 
     #[test]
@@ -3915,13 +4002,13 @@ mod tests {
                 ..Default::default()
             })),
         };
-        let agreed = taken_in(
+        let machine = cluster::Placed {
+            id: "mch_a".into(),
+            from: Some("pnt_a".into()),
+            ..Default::default()
+        };
+        let mut agreed = taken_in(
             Agreed::from(cluster::State {
-                machines: vec![cluster::Placed {
-                    id: "mch_a".into(),
-                    from: Some("pnt_a".into()),
-                    ..Default::default()
-                }],
                 ..Default::default()
             }),
             vec![cluster::PointTaken {
@@ -3929,9 +4016,10 @@ mod tests {
                 ..Default::default()
             }],
         );
+        crate::machines_held::put(&mut agreed, machine.clone());
         let segment = from_cluster(&agreed, &fitted()).segment;
         let taken = agreed.table::<PointsTaken>().in_order().cloned().collect();
-        let agreed = taken_in(
+        let mut agreed = taken_in(
             Agreed::from_ordered(
                 cluster::State {
                     ..agreed.into_rest()
@@ -3940,6 +4028,7 @@ mod tests {
             ),
             taken,
         );
+        crate::machines_held::put(&mut agreed, machine);
         let mut state = from_cluster(&agreed, &fitted());
         state.pools = vec![Stretch {
             on: "storage-1".into(),
@@ -3983,9 +4072,12 @@ mod tests {
     #[test]
     fn a_segment_listed_twice_is_answered_once() {
         let agreed = agreed_of(
-            Agreed::from_ordered(cluster::State {
-                ..Default::default()
-            }, vec![sealed(0, "image"), sealed(64, "image"), sealed(0, "image")]),
+            Agreed::from_ordered(
+                cluster::State {
+                    ..Default::default()
+                },
+                vec![sealed(0, "image"), sealed(64, "image"), sealed(0, "image")],
+            ),
             vec![image_volume("dsk_a", "image")],
             vec![cluster::StoredLayer {
                 layer: disk_name("image"),
@@ -4215,10 +4307,10 @@ mod tests {
                 Vec::new(),
             )
             .with_places(vec![
-                        sealed(0, "image-made-1"),
-                        sealed(64, "image-unsized-1"),
-                        held(128, "image-half-1"),
-                    ]),
+                sealed(0, "image-made-1"),
+                sealed(64, "image-unsized-1"),
+                held(128, "image-half-1"),
+            ]),
             vec![
                 image_volume("dsk_made", "image-made-1"),
                 image_volume("dsk_unsized", "image-unsized-1"),

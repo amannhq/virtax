@@ -294,7 +294,7 @@ fn members_are_written_byte_for_byte_as_prost_writes_them_and_read_in_their_orde
         rules: 4,
         ..Default::default()
     };
-    rest.machines.push(proto::Placed::default());
+    rest.image_names = 3;
     let reference = prost_whole_with(
         &rest,
         &[],

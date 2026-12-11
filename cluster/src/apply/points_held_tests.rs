@@ -79,12 +79,14 @@ fn a_taken_report_keeps_a_known_point_in_its_place_and_puts_a_new_one_last() {
     };
     machine.set_phase(Phase::Running);
     machine.set_wanted(Phase::Running);
-    let mut state = holding(
-        proto::State {
-            rules: 4,
-            machines: vec![machine],
-            ..Default::default()
-        },
+    let mut state = holding_in(
+        crate::apply::held::with(
+            proto::State {
+                rules: 4,
+                ..Default::default()
+            },
+            vec![machine],
+        ),
         [point("pnt_a"), point("pnt_b"), point("pnt_c")],
         [taken("pnt_b", "", false), taken("pnt_a", "", false)],
     );
@@ -269,13 +271,16 @@ fn placed(id: &str, phase: Phase) -> proto::Placed {
 #[test]
 fn a_captured_point_goes_last_whatever_its_id() {
     let mut state = holding_in(
-        crate::state::members::with_members(
-            proto::State {
-                machines: vec![placed("mch_1", Phase::Running)],
-                ..Default::default()
-            },
-            vec![worker("w1")],
-        ),
+        {
+            let mut state = crate::state::members::with_members(
+                proto::State {
+                    ..Default::default()
+                },
+                vec![worker("w1")],
+            );
+            crate::apply::held::put(&mut state, placed("mch_1", Phase::Running));
+            state
+        },
         [point("pnt_z"), point("pnt_y")],
         [],
     );
@@ -298,14 +303,19 @@ fn a_hidden_point_tied_to_its_hibernating_machine_keeps_its_place() {
     let mut owner = placed("mch_1", Phase::Hibernated);
     owner.from = None;
     let mut state = holding_in(
-        crate::state::members::with_members(
-            proto::State {
-                rules: 4,
-                machines: vec![owner, placed("mch_2", Phase::Running)],
-                ..Default::default()
-            },
-            vec![worker("w1")],
-        ),
+        {
+            let mut state = crate::state::members::with_members(
+                proto::State {
+                    rules: 4,
+                    ..Default::default()
+                },
+                vec![worker("w1")],
+            );
+            for machine in [owner, placed("mch_2", Phase::Running)] {
+                crate::apply::held::put(&mut state, machine);
+            }
+            state
+        },
         [],
         [
             taken("mch_1.hibernate.1", "", false),
@@ -343,13 +353,18 @@ fn a_move_ties_what_was_taken_to_its_machine_in_its_place() {
     let mut moving = placed("mch_1", Phase::Running);
     moving.moving = Some(String::from("w2"));
     let mut state = holding_in(
-        crate::state::members::with_members(
-            proto::State {
-                machines: vec![moving, placed("mch_2", Phase::Running)],
-                ..Default::default()
-            },
-            vec![worker("w1"), worker("w2")],
-        ),
+        {
+            let mut state = crate::state::members::with_members(
+                proto::State {
+                    ..Default::default()
+                },
+                vec![worker("w1"), worker("w2")],
+            );
+            for machine in [moving, placed("mch_2", Phase::Running)] {
+                crate::apply::held::put(&mut state, machine);
+            }
+            state
+        },
         [],
         [
             taken("mch_1.move.1", "", false),
@@ -390,11 +405,13 @@ fn a_move_ties_what_was_taken_to_its_machine_in_its_place() {
 fn a_hibernation_dropped_keeps_what_was_taken_of_a_visible_point_of_its_machine() {
     let mut machine = placed("mch_1", Phase::Running);
     machine.from = Some(String::from("mch_1.hibernate.1"));
-    let mut state = holding(
-        proto::State {
-            machines: vec![machine],
-            ..Default::default()
-        },
+    let mut state = holding_in(
+        crate::apply::held::with(
+            proto::State {
+                ..Default::default()
+            },
+            vec![machine],
+        ),
         [point("pnt_v")],
         [
             taken("pnt_v", "mch_1", true),
@@ -406,10 +423,11 @@ fn a_hibernation_dropped_keeps_what_was_taken_of_a_visible_point_of_its_machine(
         String::from("pnt_c"),
         String::from("mch_1.hibernate.2"),
     ));
-    drop_hibernation(&mut state, 0);
+    drop_hibernation(&mut state, "mch_1");
     assert_eq!(taken_points(&state), ["pnt_v", "mch_1.hibernate.2"]);
     assert_eq!(
-        state.machines[0].from, None,
+        crate::apply::held::machine(&state, 0).from,
+        None,
         "it carried on from a dropped one"
     );
 }
@@ -419,18 +437,20 @@ fn a_hibernation_dropped_keeps_what_was_taken_of_a_visible_point_of_its_machine(
 /// machine's move would be refused once it reports where it moved to.
 #[test]
 fn a_hibernation_dropped_keeps_what_was_taken_of_a_move_tied_to_no_machine() {
-    let mut state = holding(
-        proto::State {
-            machines: vec![placed("mch_1", Phase::Running)],
-            ..Default::default()
-        },
+    let mut state = holding_in(
+        crate::apply::held::with(
+            proto::State {
+                ..Default::default()
+            },
+            vec![placed("mch_1", Phase::Running)],
+        ),
         [],
         [
             taken("mch_1.hibernate.1", "mch_1", false),
             taken("mz.1", "", false),
         ],
     );
-    drop_hibernation(&mut state, 0);
+    drop_hibernation(&mut state, "mch_1");
     assert_eq!(taken_points(&state), ["mz.1"]);
 }
 
@@ -458,13 +478,16 @@ fn an_updated_point_is_answered_as_written() {
     ];
     for described in cases {
         let mut state = holding_in(
-            crate::state::members::with_members(
-                proto::State {
-                    machines: vec![placed("mch_1", Phase::Running)],
-                    ..Default::default()
-                },
-                vec![worker("w1")],
-            ),
+            {
+                let mut state = crate::state::members::with_members(
+                    proto::State {
+                        ..Default::default()
+                    },
+                    vec![worker("w1")],
+                );
+                crate::apply::held::put(&mut state, placed("mch_1", Phase::Running));
+                state
+            },
             [point("pnt_b"), point("pnt_a")],
             [],
         );
@@ -497,20 +520,22 @@ fn an_updated_point_is_answered_as_written() {
 /// another machine's hibernation, tied to that machine, stays.
 #[test]
 fn a_hibernation_dropped_keeps_what_another_machine_s_hibernation_took() {
-    let mut state = holding(
-        proto::State {
-            machines: vec![
+    let mut state = holding_in(
+        crate::apply::held::with(
+            proto::State {
+                ..Default::default()
+            },
+            vec![
                 placed("mch_1", Phase::Running),
                 placed("mch_2", Phase::Running),
             ],
-            ..Default::default()
-        },
+        ),
         [],
         [
             taken("mch_1.hibernate.1", "mch_1", false),
             taken("mch_2.hibernate.1", "mch_2", false),
         ],
     );
-    drop_hibernation(&mut state, 0);
+    drop_hibernation(&mut state, "mch_1");
     assert_eq!(taken_points(&state), ["mch_2.hibernate.1"]);
 }

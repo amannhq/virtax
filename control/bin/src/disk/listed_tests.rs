@@ -6,8 +6,9 @@ use virtax_machine::proto::{BlockDevice, Device, Disk, Shape, device};
 use super::{got, listed, settled};
 
 fn made(ids: &[&str]) -> State {
-    let mut state = State::from(proto::State {
-        machines: vec![proto::Placed {
+    let mut state = crate::machines_held::with(
+        proto::State::default(),
+        vec![proto::Placed {
             id: String::from("mch_1"),
             shape: Some(Shape {
                 devices: vec![Device {
@@ -21,8 +22,7 @@ fn made(ids: &[&str]) -> State {
             }),
             ..Default::default()
         }],
-        ..Default::default()
-    });
+    );
     for id in ids {
         let Ok(_) = state.put::<Disks>(Disk {
             id: (*id).to_owned(),

@@ -1,6 +1,8 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+use crate::apply::held;
 use crate::apply::{SETTLE, applied};
+use crate::state::Machines;
 use proto::change::Change;
 use proto::reported::Reported;
 use virtax_machine::proto as model;
@@ -37,17 +39,14 @@ fn collected_at_f18a98c6(held: &mut State, members: &HashSet<String>) -> Vec<Lay
         .map(|point| point.id.as_str())
         .chain(carried.iter().map(String::as_str))
         .collect();
-    let machines: HashSet<&str, Quickly> = held
-        .machines
-        .iter()
-        .map(|machine| machine.id.as_str())
-        .collect();
-    let carried_on: HashSet<&str, Quickly> = held
-        .machines
-        .iter()
+    let made = held.table::<Machines>().clone();
+    let machines: HashSet<&str, Quickly> =
+        made.in_order().map(|machine| machine.id.as_str()).collect();
+    let carried_on: HashSet<&str, Quickly> = made
+        .in_order()
         .filter_map(|machine| machine.from.as_deref())
         .collect();
-    let moving = held.machines.iter().any(|machine| machine.moving.is_some());
+    let moving = made.in_order().any(|machine| machine.moving.is_some());
     let gone: Vec<String> = held
         .table::<Taken>()
         .in_order()
@@ -359,9 +358,9 @@ fn joined(state: &mut State, seen: &mut Seen) {
 
 /// One change of the run, picked at random among making, granting, regions,
 /// points taken, hibernating and waking, stopping and removing.
-fn next(state: &proto::State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
-    let machine = (!state.machines.is_empty())
-        .then(|| state.machines[dice.below(state.machines.len())].id.clone());
+fn next(state: &State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
+    let machine = (!state.table::<Machines>().is_empty())
+        .then(|| held::machine(state, dice.below(state.table::<Machines>().len())).id);
     let memory_name = format!("mem{}", dice.roll(12));
     let at = dice.roll(4_096) << 26;
     match (dice.roll(12), machine) {

@@ -242,7 +242,7 @@ fn copy(disk: &str) -> proto::Change {
 }
 
 fn capture(state: &State, machine: &str, point: &str) -> proto::Change {
-    let placed = &state.machines[machine_at(state, machine).expect("the machine")];
+    let placed = machine_at(state, machine).expect("the machine");
     change(Change::CaptureMachine(proto::CaptureMachine {
         machine: String::from(machine),
         point: String::from(point),
@@ -312,7 +312,7 @@ fn under_the_fourth_rules_a_switched_machine_is_copied_and_captured_once_the_wor
         "the leader proposes the phase the machine has while it is arriving"
     );
     done(apply(&mut state, runs));
-    assert_eq!(state.machines[0].arriving, None);
+    assert_eq!(held::machine(&state, 0).arriving, None);
     assert_eq!(copy_refused(&state, "d1"), None);
     assert_eq!(capture_refused(&state, "m1"), None);
     done(apply(&mut state, copy("d1")));
@@ -379,7 +379,6 @@ fn frozen_unfinished(machine: bool) -> State {
         State::from_ordered(
             proto::State {
                 rules: 3,
-                machines: if machine { vec![placed] } else { Vec::new() },
                 ..Default::default()
             },
             vec![held("w1", "l0", 0), held("w1", "l0", 1)],
@@ -412,6 +411,9 @@ fn frozen_unfinished(machine: bool) -> State {
             ..Default::default()
         },
     );
+    if machine {
+        held::put(&mut state, placed);
+    }
     state
 }
 
@@ -511,7 +513,7 @@ fn the_door_and_the_change_answer_a_capture_of_an_arriving_machine_alike() {
 
 fn running() -> State {
     let mut state = moving();
-    state.machines[0].moving = None;
+    held::change(&mut state, 0, |machine| machine.moving = None);
     state
 }
 

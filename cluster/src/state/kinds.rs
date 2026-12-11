@@ -1,6 +1,7 @@
 //! The kinds of the agreed state that are held as tables, and the one
 //! encoder that writes them back at their place in the agreed state.
 
+use super::machines::Machines;
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
@@ -11,10 +12,10 @@ use super::derived::{Derived, LayerRef};
 use super::disks::Disks;
 use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
 use super::images::{Images, Makings, ReportedUpTo};
+use super::listed::Listed;
 use super::maps::{
     AskedOn, CallsOff, Carried, ControlApplies, ControlBuilds, PointsOn, PoolSizes, Pools,
 };
-use super::listed::Listed;
 use super::members::Members;
 use super::networks::{Gateways, Listeners, Networks, Ports, Ranges};
 use super::places::PoolPlaces;
@@ -201,6 +202,7 @@ macro_rules! held {
 
 held!(
     members: Table<Members>,
+    machines: Table<Machines>,
     networks: Table<Networks>,
     disks: Table<Disks>,
     points: Table<Points>,

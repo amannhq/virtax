@@ -327,11 +327,6 @@ impl State {
         crate::apply::Segments::of(PoolPlaces::holding(&self.tables))
     }
 
-    /// The agreed state but its kinds held as tables, to write.
-    pub(crate) fn agreed_mut(&mut self) -> &mut proto::State {
-        &mut self.agreed
-    }
-
     /// Lists `segment` last and answers its position.
     pub(crate) fn list_place(&mut self, segment: proto::Segment) -> u64 {
         let position = PoolPlaces::holding(&self.tables).listed();

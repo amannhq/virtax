@@ -453,7 +453,6 @@ fn around() -> proto::State {
         image_names: 3,
         ..Default::default()
     };
-    rest.machines.push(proto::Placed::default());
     rest.regions.push(proto::MachineRegion::default());
     rest
 }
@@ -461,7 +460,6 @@ fn around() -> proto::State {
 /// Fields below the accounts' number alone: nothing follows them.
 fn below() -> proto::State {
     let mut rest = proto::State::default();
-    rest.machines.push(proto::Placed::default());
     rest.regions.push(proto::MachineRegion::default());
     rest
 }
@@ -1714,11 +1712,11 @@ fn a_kind_is_reached_by_its_field_for_its_length_its_order_and_how_two_states_di
         let Ok(_) = state.put::<Accounts>(account(issuer, "x", 1));
     }
     assert_eq!(state.rows_of("accounts"), Some(3));
-    assert_eq!(state.rows_of("machines"), None, "a field of the rest");
+    assert_eq!(state.rows_of("rules"), None, "a field of the rest");
     let before = state.clone();
     let _ = state.take_touched();
     assert_eq!(state.put_again("accounts", &[2, 0, 1]), Some(true));
-    assert_eq!(state.put_again("machines", &[0]), None);
+    assert_eq!(state.put_again("rules", &[0]), None);
     assert_eq!(
         issuers(state.table::<Accounts>()),
         ["c", "a", "b"],
@@ -1884,16 +1882,20 @@ fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
 fn a_state_is_made_only_from_a_literal_but_where_listed() {
     let listed: &[(&str, &str)] = &[
         (
-            "cluster/src/apply/pool/collect_once_tests.rs",
-            "a pass of f18a98c6 that took the rest alone",
+            "cluster/src/apply/held.rs",
+            "a test's rest, with its machines put after",
         ),
         (
             "cluster/src/raft/machine/versions_tests.rs",
             "a start rest, applied to two ways",
         ),
         (
-            "worker/bin/src/real_judged_tests.rs",
-            "rests built by helpers",
+            "control/bin/src/machines_held.rs",
+            "a test's rest, with its machines put after",
+        ),
+        (
+            "worker/bin/src/machines_held.rs",
+            "a test's rest, with its machines put after",
         ),
     ];
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))

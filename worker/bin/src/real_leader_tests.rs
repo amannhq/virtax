@@ -877,3 +877,108 @@ async fn a_public_port_of_the_state_held_gives_the_worker_its_reply_route() {
     );
     bench.stop().await;
 }
+
+/// Machines the cluster agreed with their ids out of the order they were
+/// made in, read by the worker's own calls from its view's tables.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_worker_reads_its_machines_through_its_calls_in_the_order_they_were_made() {
+    use crate::cluster::Cluster as _;
+    use virtax_machine::proto as model;
+    let bench = Bench::up(100, 1).await;
+    bench
+        .propose(Change::CreateNetwork(cluster::CreateNetwork {
+            id: "net_a".to_owned(),
+            ..Default::default()
+        }))
+        .await;
+    for (id, address) in [("mch_z", "10.64.0.9"), ("mch_a", "10.64.0.5")] {
+        let disk = format!("dsk_{id}");
+        bench
+            .propose(Change::CreateDisk(cluster::CreateDisk {
+                id: disk.clone(),
+                size: 1 << 30,
+                live: format!("{disk}-live"),
+                base: format!("{disk}-base"),
+                ..Default::default()
+            }))
+            .await;
+        bench
+            .propose(Change::Reported(cluster::Reported {
+                reported: Some(cluster::reported::Reported::Ready(cluster::ReadyDisk {
+                    disk: disk.clone(),
+                    size: 0,
+                    says: None,
+                })),
+                ..Default::default()
+            }))
+            .await;
+        bench
+            .propose(Change::CreateMachine(cluster::CreateMachine {
+                id: id.to_owned(),
+                start: Some(model::Start {
+                    from: Some(model::start::From::Efi(model::FromEfi {
+                        disk,
+                        size: Some(model::Size {
+                            cpus: 1,
+                            memory: 1 << 28,
+                            most: None,
+                        }),
+                    })),
+                }),
+                devices: vec![cluster::NewDevice {
+                    kind: Some(cluster::new_device::Kind::Net(cluster::NewNet {
+                        name: "eth0".to_owned(),
+                        network: "net_a".to_owned(),
+                        address: address.to_owned(),
+                        names: vec!["web".to_owned()],
+                        ..Default::default()
+                    })),
+                }],
+                on: "worker-0".to_owned(),
+                ..Default::default()
+            }))
+            .await;
+        bench
+            .propose(Change::Reported(cluster::Reported {
+                reported: Some(cluster::reported::Reported::Transition(
+                    cluster::Transition {
+                        machine: id.to_owned(),
+                        to: model::Phase::Running as i32,
+                        on: "worker-0".to_owned(),
+                    },
+                )),
+                ..Default::default()
+            }))
+            .await;
+    }
+    assert_eq!(
+        bench.real.placed_at("10.64.0.5").map(|placed| placed.id),
+        Some("mch_a".to_owned()),
+        "the machine at an address here"
+    );
+    let routes = bench
+        .real
+        .routes(&|_, _| "tap0".to_owned())
+        .expect("routes");
+    assert_eq!(
+        routes
+            .nets
+            .iter()
+            .map(|net| net.owner.as_str())
+            .collect::<Vec<_>>(),
+        ["mch_z", "mch_a"],
+        "the nets, as their machines were made"
+    );
+    assert_eq!(
+        bench
+            .real
+            .directory()
+            .addresses_of(Ipv4Addr::new(10, 64, 0, 9), "web"),
+        Some(vec![
+            Ipv4Addr::new(10, 64, 0, 9),
+            Ipv4Addr::new(10, 64, 0, 5)
+        ]),
+        "a name's addresses, as their machines were made"
+    );
+    bench.stop.cancel();
+}

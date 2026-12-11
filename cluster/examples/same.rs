@@ -95,12 +95,7 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
     macro_rules! part {
         ($($name:ident),*) => { $( if a.$name != b.$name { differ.push(stringify!($name)); } )* };
     }
-    part!(
-        rules,
-        machines,
-        regions,
-        image_names
-    );
+    part!(rules, regions, image_names);
     differ.extend(a.differing_tables(b));
     differ
 }

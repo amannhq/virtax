@@ -137,8 +137,9 @@ fn refused(state: &mut State, change: Change) -> String {
 }
 
 fn cluster() -> State {
-    State::from(proto::State {
-        machines: vec![proto::Placed {
+    crate::apply::held::with(
+        proto::State::default(),
+        vec![proto::Placed {
             id: String::from("m-1"),
             shape: Some(model::Shape {
                 kind: model::Kind::Oci as i32,
@@ -152,8 +153,7 @@ fn cluster() -> State {
             }),
             ..Default::default()
         }],
-        ..Default::default()
-    })
+    )
 }
 
 fn issuer(proof: proto::Proof) -> proto::IssuerChosen {

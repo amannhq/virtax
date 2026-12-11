@@ -82,7 +82,13 @@ fn record(name: &str, kind: proto::RecordKind, values: &[&str]) -> proto::DnsRec
 fn start() -> Vec<u8> {
     let rest = proto::State {
         rules: 4,
-        machines: vec![proto::Placed {
+        ..Default::default()
+    };
+    let mut whole = rest.encode_to_vec();
+    records(
+        &mut whole,
+        "machines",
+        &[proto::Placed {
             id: String::from("m-1"),
             shape: Some(model::Shape {
                 kind: model::Kind::Oci as i32,
@@ -96,9 +102,7 @@ fn start() -> Vec<u8> {
             }),
             ..Default::default()
         }],
-        ..Default::default()
-    };
-    let mut whole = rest.encode_to_vec();
+    );
     records(
         &mut whole,
         "ranges",

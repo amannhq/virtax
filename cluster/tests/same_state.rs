@@ -446,41 +446,40 @@ struct Entry {
 fn the_canonical_form_is_the_same_however_the_maps_were_filled() {
     let descriptors = canonical::descriptors();
     let shape = canonical::Shape::of(&descriptors);
-    let carried = descriptors
-        .get_message_by_name("virtax.cluster.State")
-        .and_then(|state| state.get_field_by_name("carried"))
-        .expect("the carried field")
-        .number();
-    let mut one = proto::State::default();
-    let mut two = proto::State::default();
-    one.machines.push(proto::Placed {
-        labels: (0..20)
-            .map(|at| (format!("k{at}"), format!("v{at}")))
-            .collect(),
-        ..Default::default()
-    });
-    two.machines.push(proto::Placed {
-        labels: (0..20)
-            .rev()
-            .map(|at| (format!("k{at}"), format!("v{at}")))
-            .collect(),
-        ..Default::default()
-    });
-    let whole = |rest: &proto::State, entries: &mut dyn Iterator<Item = (String, String)>| {
-        let mut bytes = prost::Message::encode_to_vec(rest);
+    let number = |name: &str| {
+        descriptors
+            .get_message_by_name("virtax.cluster.State")
+            .and_then(|state| state.get_field_by_name(name))
+            .expect("a field of the state")
+            .number()
+    };
+    let (carried, machines) = (number("carried"), number("machines"));
+    let whole = |entries: &mut dyn Iterator<Item = (String, String)>, labels: Vec<usize>| {
+        let mut bytes = prost::Message::encode_to_vec(&proto::State::default());
         for (point, hidden) in entries {
             prost::encoding::message::encode(carried, &Entry { point, hidden }, &mut bytes);
         }
+        let machine = proto::Placed {
+            labels: labels
+                .into_iter()
+                .map(|at| (format!("k{at}"), format!("v{at}")))
+                .collect(),
+            ..Default::default()
+        };
+        prost::encoding::message::encode(machines, &machine, &mut bytes);
         canonical::canonical_message(&shape, "virtax.cluster.State", &bytes)
     };
     let forwards = || (0..50).map(|at| (format!("m{at}"), format!("p{at}")));
     let backwards = || forwards().collect::<Vec<_>>().into_iter().rev();
-    assert_eq!(whole(&one, &mut forwards()), whole(&two, &mut backwards()));
+    assert_eq!(
+        whole(&mut forwards(), (0..20).collect()),
+        whole(&mut backwards(), (0..20).rev().collect())
+    );
     assert_ne!(
-        whole(&one, &mut forwards()),
+        whole(&mut forwards(), (0..20).collect()),
         whole(
-            &two,
-            &mut backwards().chain([(String::from("m0"), String::from("other"))])
+            &mut backwards().chain([(String::from("m0"), String::from("other"))]),
+            (0..20).rev().collect()
         )
     );
 }

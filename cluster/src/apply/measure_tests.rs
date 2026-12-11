@@ -167,7 +167,7 @@ fn generated(history: usize, pool: usize) -> State {
         };
         machine.set_phase(Phase::Running);
         machine.set_wanted(Phase::Running);
-        state.machines.push(machine);
+        held::put(&mut state, machine);
         let layers: Vec<String> = (0..MACHINE_REGION_LAYERS)
             .map(|step| format!("mem_{at:012x}{step:08x}"))
             .collect();
@@ -182,7 +182,7 @@ fn generated(history: usize, pool: usize) -> State {
     let (mut points, mut taken) = (Vec::new(), Vec::new());
     for at in 0..POINTS * history {
         let id = format!("pnt_{at:020x}");
-        let of = state.machines[at % machines].clone();
+        let of = &held::machine(&state, at % machines);
         let disks: Vec<String> = blocks(of.shape.as_ref())
             .map(|block| block.disk.clone())
             .collect();
