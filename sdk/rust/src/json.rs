@@ -493,6 +493,7 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
             out.field("range", range)?;
             out.field("addresses", addresses)
         }
+        Invalid::NotABlock { block } => out.field("block", block),
         Invalid::NotOfTheNetwork { address, range } => {
             out.field("address", address)?;
             out.field("range", range)

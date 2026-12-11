@@ -430,7 +430,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   };
   const blocksOf = (request: W): string[] => {
     const blocks: string[] = request["from"]?.["blocks"] ?? [];
-    if (!blocks.every(aBlock)) throw new Failed("invalid", "the change does not carry what applying it needs", { what: "address blocks such as 203.0.113.0/28" }, "virtax.cluster.Malformed");
+    const wrong = blocks.find((block) => !aBlock(block));
+    if (wrong !== undefined) throw new Failed("invalid", "this is not a block of addresses", { block: wrong }, "virtax.cluster.NotABlock");
     return blocks;
   };
   const notAKey = () => new Failed("invalid", "this is not a public key in OpenSSH's form", {}, "virtax.cluster.NotAKey");
@@ -1164,10 +1165,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       askedAPort(request);
       pointedAPort(request["to"]);
       fromWithin(request);
+      const from = blocksOf(request);
       const protocol = request["protocol"];
       const range = rangeOf(request);
       const to = target(request["to"]);
-      const from = blocksOf(request);
       const { address, port } = allocate(range, request, protocol);
       const made = { id: newId("prt"), range: request["range"], address, port, protocol, to, from, ...describedOf(request), made: now() };
       state.ports.set(made.id, made);
@@ -1186,8 +1187,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return p;
     },
     "Port.Allow": ({ request }) => {
+      const from = blocksOf(request);
       const p = get("port", state.ports, request["port"]);
-      p["from"] = request["from"]?.["blocks"] ?? [];
+      p["from"] = from;
       return p;
     },
     "Port.Release": ({ request }) => {
@@ -1199,10 +1201,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Gateway.Create": ({ request }) => {
       allGiven("Gateway.Create", request);
       askedAPort(request);
+      blocksOf(request);
       const range = rangeOf(request);
       if ((request["keys"] ?? []).some((key: W) => !aKey(key["key"]))) throw notAKey();
       if (request["to"]) oci(machine(request["to"]));
-      blocksOf(request);
       const { address, port } = allocate(range, request, "PROTOCOL_TCP");
       const made = {
         id: newId("gtw"),
@@ -1248,8 +1250,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Gateway.Update": ({ request }) => redescribe(get("gateway", state.gateways, request["gateway"]), request),
     "Gateway.Allow": ({ request }) => {
+      const from = blocksOf(request);
       const g = get("gateway", state.gateways, request["gateway"]);
-      g["from"] = request["from"]?.["blocks"] ?? [];
+      g["from"] = from;
       return g;
     },
     "Gateway.Remove": ({ request }) => {
@@ -1262,6 +1265,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       allGiven("Host.Create", request);
       pointedAPort(request["to"]);
       fromWithin(request);
+      const from = blocksOf(request);
       const mode = request["mode"] ?? "MODE_HTTP";
       const choice: W | null = request["certificate"];
       if (mode === "MODE_PASS" && choice) throw new Failed("invalid", "a host that passes TLS through has no certificate", {});
@@ -1272,7 +1276,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         machine(request["to"]["machine"]);
         portNumber(request["to"]["port"]);
       }
-      const from = blocksOf(request);
       let certificate: string | undefined;
       if (issuer === undefined && choice?.["choice"] === "certificate") {
         const found = get("certificate", state.certificates, choice["certificate"]);
@@ -1318,8 +1321,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return h;
     },
     "Host.Allow": ({ request }) => {
+      const from = blocksOf(request);
       const h = get("host", state.hosts, request["host"]);
-      h["from"] = request["from"]?.["blocks"] ?? [];
+      h["from"] = from;
       return h;
     },
     "Host.ProxyProtocol": ({ request }) => {

@@ -397,6 +397,11 @@ pub enum Invalid {
         /// The addresses the cluster gives machines.
         addresses: String,
     },
+    /// A block of addresses given is not one.
+    NotABlock {
+        /// The block as given.
+        block: String,
+    },
     /// The address asked for a net is not one of its network's range.
     NotOfTheNetwork {
         /// The address given.
@@ -478,6 +483,7 @@ impl Invalid {
             Self::NotInAddresses { .. } => {
                 "the range is not within the addresses the cluster gives machines, or holds the gateway's address"
             }
+            Self::NotABlock { .. } => "this is not a block of addresses",
             Self::NotOfTheNetwork { .. } => "the address is not one of the network's range",
             Self::NoApi { .. } => "no API was given, and the variable that names it is not set",
             Self::NotReadable { .. } => "the variable does not hold what it stands for",
@@ -581,6 +587,7 @@ impl fmt::Display for Invalid {
             Self::NotInAddresses { range, addresses } => Said::new(self.reason())
                 .field("range", range)
                 .field("addresses", addresses),
+            Self::NotABlock { block } => Said::new(self.reason()).field("block", block),
             Self::NotOfTheNetwork { address, range } => Said::new(self.reason())
                 .field("address", address)
                 .field("range", range),
@@ -1865,6 +1872,10 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
                 range: it.range,
                 addresses: it.addresses,
             })
+        }
+        "virtax.cluster.NotABlock" => {
+            let it: cluster::NotABlock = decoded(bytes)?;
+            Error::Invalid(Invalid::NotABlock { block: it.block })
         }
         "virtax.machine.NotOfTheNetwork" => {
             let it: model::NotOfTheNetwork = decoded(bytes)?;

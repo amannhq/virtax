@@ -54,6 +54,7 @@ export type Failure = { readonly message: string } & (
   | { class: "invalid"; code: "port-not-given"; range: string; port: number }
   | { class: "invalid"; code: "not-a-port"; port?: number; ports?: { from: number; to: number } }
   | { class: "invalid"; code: "not-a-key" }
+  | { class: "invalid"; code: "not-a-block"; block: string }
   | { class: "unavailable"; code: "rules-not-agreed"; needs: number; agreed: number; waitsFor: NodeName[] }
   | { class: "invalid"; code: "not-in-zone"; name: string; zone: ZoneId }
   | { class: "invalid"; code: "no-issuer" }
