@@ -838,6 +838,17 @@ impl i::inside_server::Inside for Fake {
         Ok(Response::new(self.streamed("Inside.Exec")))
     }
 
+    async fn join(
+        &self,
+        request: Request<tonic::Streaming<i::JoinRequest>>,
+    ) -> Result<Response<BoxStream<i::Written>>, Status> {
+        let mut incoming = request.into_inner();
+        while let Some(message) = incoming.message().await? {
+            self.state.asked("Inside.Join", &message)?;
+        }
+        Ok(Response::new(self.streamed("Inside.Join")))
+    }
+
     async fn tunnel(
         &self,
         request: Request<tonic::Streaming<i::TunnelRequest>>,

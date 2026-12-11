@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use tonic::{Code, Status};
-use virtax_cluster::proto::{Malformed, RecordKind};
+use virtax_cluster::proto::{Malformed, NotABlock, RecordKind};
 use virtax_control_api::port::NotAPort;
 use virtax_machine::proto::{
     AddressBlocks, Device, Egress, NotAName, OverLimit, PortOrRange, PortRange, Rule, RuleNotRead,
@@ -196,6 +196,21 @@ pub fn names(names: &[String]) -> Result<Vec<String>, Status> {
             })
         })
         .collect()
+}
+
+/// The refusal of the first of `from`'s blocks that the apply would not read
+/// as a block of addresses, named as given.
+pub fn blocks(from: Option<&AddressBlocks>) -> Result<(), Status> {
+    match from
+        .into_iter()
+        .flat_map(|from| &from.blocks)
+        .find(|block| virtax_cluster::apply::Block::parse(block).is_none())
+    {
+        Some(block) => Err(failure::refused(&NotABlock {
+            block: block.clone(),
+        })),
+        None => Ok(()),
+    }
 }
 
 pub fn from(from: Option<&AddressBlocks>) -> Result<(), Status> {
