@@ -518,10 +518,14 @@ const OTHER_THINGS: &[(&str, &str)] = &[
     ("cluster/src/apply/pool.rs", "points"),
     ("cluster/src/apply/pool.rs", "taken"),
     ("cluster/src/apply/pool/collect_oracle_tests.rs", "taken"),
+    ("cluster/src/apply/points_held_tests.rs", "taken"),
+    ("cluster/src/state/points.rs", "taken"),
+    ("cluster/src/state/tests/points.rs", "taken"),
     // the cluster's gauge of points, as the telemetry names it
     ("cluster/tests/telemetry.rs", "points"),
     ("program/src/telemetry/metrics.rs", "points"),
     // the control API's points, as the SDK and its fake hold them
+    ("control/bin/src/point_tests.rs", "points"),
     ("sdk/rust/src/point.rs", "points"),
     ("sdk/rust/tests/boot_disk.rs", "points"),
     ("sdk/rust/tests/capture_wait.rs", "points"),
