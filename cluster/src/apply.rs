@@ -1670,6 +1670,9 @@ fn waiting(state: &mut proto::State, report: proto::reported::Waiting) -> Applie
 #[cfg(test)]
 mod waiting_tests;
 
+#[cfg(test)]
+mod where_tests;
+
 fn disk_waiting(state: &mut proto::State, report: proto::reported::DiskWaiting) -> Applied {
     let at = disk_at(state, &report.disk)?;
     let disk = &mut state.disks[at];

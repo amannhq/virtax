@@ -1,0 +1,249 @@
+use std::collections::BTreeMap;
+
+use prost::Message;
+
+use super::State;
+use super::derived::{Dice, fed_is_built_again};
+use crate::proto;
+use crate::state::{LayerKey, LayerRef, Layers, VolumeByHolder, VolumeByLayer, Volumes};
+
+const NAMES: [&str; 6] = ["d-f", "d-a", "d-e", "d-b", "d-d", "d-c"];
+const LAYERS: [&str; 5] = ["l-4", "l-0", "l-3", "l-1", "l-2"];
+const WORKERS: [&str; 3] = ["w2", "w0", "w1"];
+
+fn volume(dice: &mut Dice) -> proto::Volume {
+    proto::Volume {
+        name: String::from(NAMES[dice.roll(6) as usize]),
+        size: dice.roll(4) << 30,
+        chain: (0..dice.roll(5))
+            .map(|_| proto::ChainLayer {
+                layer: String::from(LAYERS[dice.roll(5) as usize]),
+                is: i32::from(dice.roll(3) == 0),
+            })
+            .collect(),
+        open: (dice.roll(3) == 0).then(|| String::from(WORKERS[dice.roll(3) as usize])),
+        held: (dice.roll(2) == 0).then(|| String::from(WORKERS[dice.roll(3) as usize])),
+        left: None,
+    }
+}
+
+/// Each value an index of the volumes holds, with its keys, worked out by
+/// walking every row.
+fn scanned(state: &State, values: impl Fn(&proto::Volume) -> Vec<String>) -> Vec<(String, Vec<String>)> {
+    let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in state.table::<Volumes>().in_order() {
+        for value in values(row) {
+            let keys = by.entry(value).or_default();
+            if !keys.contains(&row.name) {
+                keys.push(row.name.clone());
+            }
+        }
+    }
+    by.into_iter()
+        .map(|(value, mut keys)| {
+            keys.sort();
+            (value, keys)
+        })
+        .collect()
+}
+
+#[test]
+fn the_volumes_indexes_and_what_they_feed_are_what_their_rows_make_after_every_write() {
+    fed_is_built_again::<Volumes>(3_000, volume, |state, step| {
+        let table = state.table::<Volumes>();
+        assert_eq!(
+            table.entries::<VolumeByLayer>(),
+            scanned(state, |row| row
+                .chain
+                .iter()
+                .map(|layer| layer.layer.clone())
+                .collect()),
+            "step {step}: the volumes by layer"
+        );
+        assert_eq!(
+            table.entries::<VolumeByHolder>(),
+            scanned(state, |row| row.held.iter().cloned().collect()),
+            "step {step}: the volumes by holder"
+        );
+        let mut counted: BTreeMap<LayerRef, u64> = BTreeMap::new();
+        for row in table.in_order() {
+            for layer in &row.chain {
+                *counted.entry(LayerRef::Disk(layer.layer.clone())).or_default() += 1;
+            }
+        }
+        assert_eq!(
+            state
+                .derived()
+                .layers()
+                .values()
+                .map(|(layer, count)| (layer.clone(), count))
+                .collect::<BTreeMap<_, _>>(),
+            counted,
+            "step {step}: each chain's layers counted once for each time it names them"
+        );
+    });
+}
+
+#[test]
+fn a_chain_that_names_a_layer_twice_counts_it_twice_and_is_found_once_under_it() {
+    let mut state = State::default();
+    let twice = proto::Volume {
+        name: String::from("d1"),
+        chain: ["l0", "l0", "l1"]
+            .map(|layer| proto::ChainLayer {
+                layer: String::from(layer),
+                is: 0,
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    let Ok(_) = state.put::<Volumes>(twice);
+    assert_eq!(
+        state.derived().layers().count(&LayerRef::Disk(String::from("l0"))),
+        2
+    );
+    assert_eq!(
+        state.table::<Volumes>().entries::<VolumeByLayer>(),
+        [
+            (String::from("l0"), vec![String::from("d1")]),
+            (String::from("l1"), vec![String::from("d1")]),
+        ]
+    );
+    state.delete::<Volumes>(&String::from("d1"));
+    assert!(state.derived().layers().is_empty());
+    assert!(state.table::<Volumes>().entries::<VolumeByLayer>().is_empty());
+}
+
+fn layer(dice: &mut Dice) -> proto::StoredLayer {
+    use proto::stored_layer_name::Name;
+    let named = |name: Name| Some(proto::StoredLayerName { name: Some(name) });
+    let picked = String::from(LAYERS[dice.roll(5) as usize]);
+    proto::StoredLayer {
+        layer: match dice.roll(5) {
+            0 => None,
+            1 => Some(proto::StoredLayerName { name: None }),
+            2 => named(Name::Disk(picked)),
+            3 => named(Name::Memory(picked)),
+            _ => named(Name::State(picked)),
+        },
+        whole: dice.roll(2) == 0,
+        here: (0..dice.roll(3))
+            .map(|_| String::from(WORKERS[dice.roll(3) as usize]))
+            .collect(),
+    }
+}
+
+#[test]
+fn the_stored_layers_feed_nothing_and_are_read_back_as_written_after_every_write() {
+    fed_is_built_again::<Layers>(3_000, layer, |state, step| {
+        assert!(state.derived().layers().is_empty(), "step {step}");
+        let taken_in = State::decode(&state.encode()).expect("read");
+        assert!(taken_in == *state, "step {step}: read back as written");
+    });
+}
+
+#[test]
+fn a_layer_key_tells_every_name_apart_the_absent_one_and_the_one_of_no_kind_included() {
+    use proto::stored_layer_name::Name;
+    let named = |name: Name| proto::StoredLayerName { name: Some(name) };
+    let keys = [
+        LayerKey::of(None),
+        LayerKey::named(&proto::StoredLayerName { name: None }),
+        LayerKey::named(&named(Name::Disk(String::from("x")))),
+        LayerKey::named(&named(Name::Memory(String::from("x")))),
+        LayerKey::named(&named(Name::State(String::from("x")))),
+    ];
+    for (at, key) in keys.iter().enumerate() {
+        for other in &keys[at + 1..] {
+            assert_ne!(key, other);
+        }
+    }
+}
+
+/// A state as builds before may have kept it: a stored layer with no name at
+/// all, one whose name is of no kind (a grant to such a layer was never
+/// refused), and a disk's, in that order.
+fn odd_layers() -> Vec<u8> {
+    let mut whole = Vec::new();
+    let number = proto::STATE_FIELDS
+        .iter()
+        .find(|(name, _)| *name == "layers")
+        .map(|(_, number)| *number)
+        .expect("the layers' field");
+    for row in [
+        proto::StoredLayer {
+            layer: None,
+            whole: true,
+            here: Vec::new(),
+        },
+        proto::StoredLayer {
+            layer: Some(proto::StoredLayerName { name: None }),
+            whole: true,
+            here: Vec::new(),
+        },
+        proto::StoredLayer {
+            layer: Some(proto::StoredLayerName {
+                name: Some(proto::stored_layer_name::Name::Disk(String::from("l0"))),
+            }),
+            whole: false,
+            here: vec![String::from("w1")],
+        },
+    ] {
+        prost::encoding::message::encode(number, &row, &mut whole);
+    }
+    let rest = proto::State {
+        rules: 4,
+        ..Default::default()
+    };
+    assert!(
+        proto::STATE_FIELDS
+            .iter()
+            .find(|(name, _)| *name == "rules")
+            .is_some_and(|(_, rules)| *rules > number),
+        "written in field order, as prost writes the state"
+    );
+    whole.extend(rest.encode_to_vec());
+    whole
+}
+
+#[test]
+fn a_state_with_a_layer_of_no_name_and_one_of_no_kind_is_taken_in_and_written_back_byte_for_byte() {
+    let whole = odd_layers();
+    let state = State::decode(&whole).expect("taken in, as every build before took it");
+    assert_eq!(state.table::<Layers>().len(), 3);
+    assert!(state.table::<Layers>().get(&LayerKey::Absent).is_some());
+    assert!(state.table::<Layers>().get(&LayerKey::Unnamed).is_some());
+    assert_eq!(state.encode(), whole);
+}
+
+#[test]
+fn the_collection_forgets_a_layer_of_no_name_and_keeps_one_of_no_kind_as_before() {
+    let mut state = State::decode(&odd_layers()).expect("read");
+    let noop = proto::Change {
+        change: Some(proto::change::Change::LeaderElected(Default::default())),
+    };
+    let noted = crate::apply::apply_noting(&mut state, noop);
+    assert!(matches!(noted.outcome, crate::apply::Outcome::Done(_)));
+    assert_eq!(noted.collected, crate::apply::Collected::Something);
+    let left: Vec<LayerKey> = state
+        .table::<Layers>()
+        .in_order()
+        .map(|row| LayerKey::of(row.layer.as_ref()))
+        .collect();
+    assert_eq!(
+        left,
+        [LayerKey::Unnamed, LayerKey::Disk(String::from("l0"))],
+        "a layer of no name is forgotten; one of no kind is referred to, as it always was; a disk layer here stays"
+    );
+    let disk = state
+        .table::<Layers>()
+        .get(&LayerKey::Disk(String::from("l0")))
+        .expect("kept");
+    assert!(!disk.whole, "nothing refers to it: it is no longer whole");
+    assert!(
+        state
+            .table::<Layers>()
+            .get(&LayerKey::Unnamed)
+            .is_some_and(|row| row.whole)
+    );
+}
