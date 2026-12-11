@@ -107,6 +107,26 @@ impl Feeds for Sessions {}
 /// up (`apply::waiting`).
 pub struct Attempts;
 
+/// When a waiting row is forgotten, as seconds and nanoseconds, ordered so
+/// that a row with no time comes before every time: any waiting change
+/// forgets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Until(Option<(i64, i32)>);
+
+impl Until {
+    pub fn of(time: Option<&prost_types::Timestamp>) -> Self {
+        Self(time.map(|time| (time.seconds, time.nanos)))
+    }
+}
+
+crate::index!(
+    /// A sign-in by when it is forgotten.
+    pub AttemptByUntil on Attempts: Until = |attempt: &proto::SignInAttempt| Some(
+        Until::of(attempt.until.as_ref())
+    )
+);
+crate::indexes!(pub AttemptIndexes for Attempts { AttemptByUntil });
+
 impl Field for Attempts {
     const FIELD: &'static str = "attempts";
     type Key = String;
@@ -114,7 +134,7 @@ impl Field for Attempts {
 }
 
 impl Kind for Attempts {
-    type Indexes = NoIndexes;
+    type Indexes = AttemptIndexes;
 
     fn key(row: &proto::SignInAttempt) -> String {
         row.id.clone()
@@ -136,7 +156,13 @@ crate::index!(
         pairing.code.clone()
     )
 );
-crate::indexes!(pub PairingIndexes for Pairings { ; unique PairingByCode });
+crate::index!(
+    /// A pairing by when it is forgotten.
+    pub PairingByUntil on Pairings: Until = |pairing: &proto::WaitingPairing| Some(
+        Until::of(pairing.until.as_ref())
+    )
+);
+crate::indexes!(pub PairingIndexes for Pairings { PairingByUntil; unique PairingByCode });
 
 impl Field for Pairings {
     const FIELD: &'static str = "pairings";
