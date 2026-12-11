@@ -4102,7 +4102,9 @@ fn settle_points(state: &mut State) {
         }
     }
     for id in ready_disks {
-        update_disk(state, &id, |disk| disk.ready = true);
+        if disk_at(state, &id).is_ok_and(|disk| !disk.ready) {
+            update_disk(state, &id, |disk| disk.ready = true);
+        }
     }
 }
 
