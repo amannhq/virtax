@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use virtax_machine::proto as model;
 
 use crate::proto;
-use crate::state::State;
+use crate::state::{Members, State, is_worker, member_name};
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
 use proto::change::Change;
@@ -908,25 +908,10 @@ fn key_at(state: &proto::State, id: &str, of: &str) -> Result<usize, Refusal> {
         })
 }
 
-fn member_name(member: &proto::Member) -> Option<&str> {
-    match member.node.as_ref()?.kind.as_ref()? {
-        proto::learner::Kind::Ingress(ingress) => Some(&ingress.name),
-        proto::learner::Kind::Worker(worker) => Some(&worker.name),
-    }
-}
-
-fn is_worker(member: &proto::Member) -> bool {
-    matches!(
-        member.node.as_ref().and_then(|node| node.kind.as_ref()),
-        Some(proto::learner::Kind::Worker(_))
-    )
-}
-
-fn member_at(state: &proto::State, node: &str) -> Result<usize, Refusal> {
+fn member_at<'a>(state: &'a State, node: &str) -> Result<&'a proto::Member, Refusal> {
     state
-        .members
-        .iter()
-        .position(|member| member_name(member) == Some(node))
+        .table::<Members>()
+        .get(&String::from(node))
         .ok_or_else(|| {
             proto::NoSuchNode {
                 node: String::from(node),
@@ -935,21 +920,26 @@ fn member_at(state: &proto::State, node: &str) -> Result<usize, Refusal> {
         })
 }
 
-fn worker_at(state: &proto::State, node: &str) -> Result<usize, Refusal> {
-    let at = member_at(state, node)?;
-    if !is_worker(&state.members[at]) {
+fn worker_at<'a>(state: &'a State, node: &str) -> Result<&'a proto::Member, Refusal> {
+    let member = member_at(state, node)?;
+    if !is_worker(member) {
         return Err(proto::NotWorker {
             node: String::from(node),
         }
         .into());
     }
-    Ok(at)
+    Ok(member)
 }
 
-fn join(state: &mut proto::State, change: proto::JoinNode) -> Applied {
+/// Writes `member` back in place: every write but a join and a leave.
+fn rewrite(state: &mut State, member: proto::Member) {
+    let Ok(_) = state.put::<Members>(member);
+}
+
+fn join(state: &mut State, change: proto::JoinNode) -> Applied {
     given(&change.name, "the node's name")?;
-    if let Ok(at) = member_at(state, &change.name) {
-        return Ok(Answer::of(&state.members[at]));
+    if let Ok(member) = member_at(state, &change.name) {
+        return Ok(Answer::of(member));
     }
     if crate::rules::second(state) {
         let applies = change.applies.unwrap_or(proto::Applies { from: 1, to: 1 });
@@ -985,30 +975,31 @@ fn join(state: &mut proto::State, change: proto::JoinNode) -> Applied {
         health: proto::Health::Alive as i32,
         ..Default::default()
     };
-    state.members.push(member.clone());
+    let Ok(_) = state.put::<Members>(member.clone());
     Ok(Answer::of(&member))
 }
 
-fn membership(state: &mut proto::State, node: &str, to: proto::Membership) -> Applied {
-    let at = worker_at(state, node)?;
-    state.members[at].set_membership(to);
+fn membership(state: &mut State, node: &str, to: proto::Membership) -> Applied {
+    let mut member = worker_at(state, node)?.clone();
+    member.set_membership(to);
+    rewrite(state, member);
     settle_drains(state);
-    Ok(Answer::of(&state.members[at]))
+    Ok(Answer::of(worker_at(state, node)?))
 }
 
-fn placement(state: &mut proto::State, node: &str, to: proto::Placement) -> Applied {
-    let at = worker_at(state, node)?;
-    state.members[at].placement = Some(to as i32);
-    Ok(Answer::of(&state.members[at]))
+fn placement(state: &mut State, node: &str, to: proto::Placement) -> Applied {
+    let mut member = worker_at(state, node)?.clone();
+    member.placement = Some(to as i32);
+    rewrite(state, member.clone());
+    Ok(Answer::of(&member))
 }
 
-fn leave(state: &mut proto::State, change: proto::LeaveNode) -> Applied {
-    let at = member_at(state, &change.node)?;
-    let member = &state.members[at];
+fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
+    let member = member_at(state, &change.node)?;
     if is_worker(member) && member.membership() != proto::Membership::Drained {
         return Err(proto::NotDrained { node: change.node }.into());
     }
-    state.members.remove(at);
+    state.delete::<Members>(&change.node);
     state.pools.remove(&change.node);
     for volume in &mut state.volumes {
         if volume.held.as_deref() == Some(change.node.as_str()) {
@@ -1030,21 +1021,23 @@ fn leave(state: &mut proto::State, change: proto::LeaveNode) -> Applied {
     Ok(Answer::of(&proto::Left { left: change.node }))
 }
 
-fn health(state: &mut proto::State, change: proto::FoundHealth) -> Applied {
-    let at = member_at(state, &change.node)?;
+fn health(state: &mut State, change: proto::FoundHealth) -> Applied {
+    let mut member = member_at(state, &change.node)?.clone();
     let health = match change.found() {
         proto::Found::Alive => proto::Health::Alive,
         proto::Found::Dead => proto::Health::Dead,
     };
-    state.members[at].set_health(health);
-    Ok(Answer::of(&state.members[at]))
+    member.set_health(health);
+    rewrite(state, member.clone());
+    Ok(Answer::of(&member))
 }
 
-fn settle_drains(state: &mut proto::State) {
-    if !state
-        .members
-        .iter()
-        .any(|member| member.membership() == proto::Membership::Draining)
+fn settle_drains(state: &mut State) {
+    let draining = proto::Membership::Draining;
+    if state
+        .table::<Members>()
+        .count::<crate::state::MemberByMembership>(&draining)
+        == 0
     {
         return;
     }
@@ -1053,12 +1046,18 @@ fn settle_drains(state: &mut proto::State) {
         .iter()
         .filter_map(|machine| machine.on.as_deref())
         .collect();
-    for member in &mut state.members {
-        if member.membership() == proto::Membership::Draining
-            && member_name(member).is_some_and(|name| !busy.contains(name))
-        {
+    let drained: Vec<proto::Member> = state
+        .table::<Members>()
+        .on::<crate::state::MemberByMembership>(&draining)
+        .filter(|member| member_name(member).is_some_and(|name| !busy.contains(name)))
+        .map(|member| {
+            let mut member = member.clone();
             member.set_membership(proto::Membership::Drained);
-        }
+            member
+        })
+        .collect();
+    for member in drained {
+        rewrite(state, member);
     }
 }
 
@@ -1636,15 +1635,15 @@ fn empty(state: &mut State, layer: &str) -> Applied {
     noted()
 }
 
-fn built(state: &mut proto::State, built: proto::Built) -> Applied {
+fn built(state: &mut State, built: proto::Built) -> Applied {
     given(&built.node, "the node whose build is told")?;
-    match member_at(state, &built.node) {
-        Ok(at) => {
-            let member = &mut state.members[at];
+    match member_at(state, &built.node).cloned() {
+        Ok(mut member) => {
             if member.build.as_deref() != Some(built.build.as_str()) || built.applies.is_some() {
                 member.applies = built.applies;
             }
             member.build = Some(built.build);
+            rewrite(state, member);
         }
         Err(_) => {
             let changed = state.control_builds.get(&built.node) != Some(&built.build);
@@ -1666,7 +1665,7 @@ fn built(state: &mut proto::State, built: proto::Built) -> Applied {
 /// The cluster's rules are raised: from this change on every node applies
 /// changes by them. They are never lowered, and raising them to what is
 /// agreed already changes nothing.
-fn raise_rules(state: &mut proto::State, raise: &proto::RaiseRules) -> Applied {
+fn raise_rules(state: &mut State, raise: &proto::RaiseRules) -> Applied {
     let agreed = crate::rules_of(state);
     if raise.to <= agreed {
         return Err(malformed("rules newer than the agreed ones"));
@@ -1743,14 +1742,14 @@ fn control_runs_there(machine: &str, on: &str) -> Refusal {
 /// What holds a member up, as it said, under the second rules: nothing is
 /// placed on a member that is held up. Every build before them refused the
 /// change, and the first rules still do.
-fn node_held(state: &mut proto::State, change: proto::NodeHeld) -> Applied {
+fn node_held(state: &mut State, change: proto::NodeHeld) -> Applied {
     if !crate::rules::second(state) {
         return Err(malformed("a change this build does not apply yet"));
     }
-    let at = member_at(state, &change.node)?;
-    let member = &mut state.members[at];
+    let mut member = member_at(state, &change.node)?.clone();
     member.held = change.held.filter(|held| !held.is_empty());
-    Ok(Answer::of(&*member))
+    rewrite(state, member.clone());
+    Ok(Answer::of(&member))
 }
 
 #[cfg(test)]
@@ -2517,7 +2516,7 @@ fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Re
 #[cfg(test)]
 mod placement_tests;
 
-fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> Applied {
+fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -2623,7 +2622,7 @@ fn on_its_way(machine: &proto::Placed) -> Refusal {
     .into()
 }
 
-fn remove_machine(state: &mut proto::State, change: proto::RemoveMachine) -> Applied {
+fn remove_machine(state: &mut State, change: proto::RemoveMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
     let machine = &state.machines[at];
     if !worker_gone(state, machine.on.as_deref()) {
@@ -2657,14 +2656,12 @@ fn remove_machine(state: &mut proto::State, change: proto::RemoveMachine) -> App
 #[cfg(test)]
 mod remove_tests;
 
-fn worker_gone(state: &proto::State, on: Option<&str>) -> bool {
+fn worker_gone(state: &State, on: Option<&str>) -> bool {
     let Some(on) = on else { return false };
-    !state.members.iter().any(|member| {
-        matches!(
-            member.node.as_ref().and_then(|node| node.kind.as_ref()),
-            Some(proto::learner::Kind::Worker(worker)) if worker.name == on
-        ) && member.health() == proto::Health::Alive
-    })
+    !state
+        .table::<Members>()
+        .get(&String::from(on))
+        .is_some_and(|member| is_worker(member) && member.health() == proto::Health::Alive)
 }
 
 fn wanted(machine: &proto::Placed) -> Answer {
@@ -2755,7 +2752,7 @@ fn want(state: &mut proto::State, id: &str, from: &[Phase], to: Phase) -> Applie
     Ok(wanted(machine))
 }
 
-fn start(state: &mut proto::State, change: proto::StartMachine) -> Applied {
+fn start(state: &mut State, change: proto::StartMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
     settled(state, &change.machine)?;
     if state.machines[at].wanted() != Phase::Stopped {
@@ -2861,7 +2858,7 @@ mod frozen_from_holder_tests;
 #[cfg(test)]
 mod stuck_move_tests;
 
-fn wake(state: &mut proto::State, change: proto::WakeMachine) -> Applied {
+fn wake(state: &mut State, change: proto::WakeMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
     settled(state, &change.machine)?;
     if state.machines[at].wanted() != Phase::Hibernated {
@@ -2887,7 +2884,7 @@ fn running(machine: &proto::Placed) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn move_machine(state: &mut proto::State, change: proto::MoveMachine) -> Applied {
+fn move_machine(state: &mut State, change: proto::MoveMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
     if !change.to.is_empty() && state.machines[at].moving.as_deref() == Some(change.to.as_str()) {
         return Ok(Answer::of(&state.machines[at]));
@@ -3029,7 +3026,7 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed) -> Applied {
     Ok(Answer::of(&state.machines[at]))
 }
 
-fn resize(state: &mut proto::State, change: proto::ResizeMachine) -> Applied {
+fn resize(state: &mut State, change: proto::ResizeMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
     settled(state, &change.machine)?;
     let machine = &state.machines[at];
@@ -3922,12 +3919,7 @@ mod point_tests;
 /// Fails every point that is not ready yet and that nothing can finish any
 /// more, and gives back what was already kept of it.
 fn fail_points(state: &mut State) {
-    let workers: HashSet<String> = state
-        .members
-        .iter()
-        .filter_map(member_name)
-        .map(String::from)
-        .collect();
+    let workers = state.table::<Members>();
     let mut failed = Vec::new();
     for point in state
         .points
@@ -3959,7 +3951,7 @@ fn fail_points(state: &mut State) {
             state
                 .point_on
                 .get(&point.id)
-                .filter(|worker| !workers.contains(*worker))
+                .filter(|worker| workers.get(*worker).is_none())
                 .map(
                     |_| "the worker that had it left the cluster before the point's state was kept",
                 )
@@ -4367,6 +4359,10 @@ pub use public::{Block, covers, dns_name, under};
 mod tests {
     use super::*;
 
+    fn apply(state: &mut State, change: proto::Change) -> Outcome {
+        apply_to(state, change)
+    }
+
     fn change(change: Change) -> proto::Change {
         proto::Change {
             change: Some(change),
@@ -4394,8 +4390,8 @@ mod tests {
         })
     }
 
-    fn cluster() -> proto::State {
-        let mut state = proto::State::default();
+    fn cluster() -> State {
+        let mut state = State::default();
         done::<proto::Member>(apply(
             &mut state,
             change(Change::Join(proto::JoinNode {
@@ -4469,7 +4465,7 @@ mod tests {
         }))
     }
 
-    fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+    fn transition(state: &mut State, machine: &str, to: Phase) {
         done::<proto::Placed>(apply(
             state,
             change(Change::Reported(proto::Reported {
@@ -4569,7 +4565,7 @@ mod tests {
         done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
         transition(&mut state, "m1", Phase::Running);
         let machine = || String::from("m1");
-        let pause = |state: &mut proto::State| {
+        let pause = |state: &mut State| {
             apply(
                 state,
                 change(Change::PauseMachine(proto::PauseMachine {
@@ -4625,7 +4621,7 @@ mod tests {
     fn a_machine_is_removed_once_stopped_and_its_disk_stays() {
         let mut state = cluster();
         done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
-        let remove = |state: &mut proto::State| {
+        let remove = |state: &mut State| {
             apply(
                 state,
                 change(Change::RemoveMachine(proto::RemoveMachine {
@@ -4848,7 +4844,7 @@ mod tests {
         }
     }
 
-    fn grant(state: &mut proto::State, at: u64, to: &proto::StoredLayerName) {
+    fn grant(state: &mut State, at: u64, to: &proto::StoredLayerName) {
         done::<proto::Noted>(report(
             state,
             Reported::Granted(proto::reported::Granted {
@@ -4860,7 +4856,7 @@ mod tests {
         ));
     }
 
-    fn use_of(state: &proto::State, at: u64) -> Option<proto::segment::Use> {
+    fn use_of(state: &State, at: u64) -> Option<proto::segment::Use> {
         state
             .segments
             .iter()
@@ -4868,7 +4864,7 @@ mod tests {
             .and_then(|known| known.r#use.clone())
     }
 
-    fn is_free(state: &proto::State, at: u64) -> bool {
+    fn is_free(state: &State, at: u64) -> bool {
         matches!(use_of(state, at), Some(proto::segment::Use::Free(_)))
     }
 
@@ -4969,7 +4965,7 @@ mod tests {
         assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
     }
 
-    fn hold(state: &mut proto::State, node: &str, dns: Option<(&str, &str)>) {
+    fn hold(state: &mut State, node: &str, dns: Option<(&str, &str)>) {
         done::<proto::Noted>(apply(
             state,
             change(Change::HoldAddresses(proto::HoldAddresses {
@@ -4992,7 +4988,7 @@ mod tests {
 
     #[test]
     fn a_zones_name_servers_are_the_ingress_nodes_listeners() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         hold(
             &mut state,
             "ingress-0",
@@ -5057,13 +5053,13 @@ mod tests {
         assert!(state.zones[0].name_servers.is_empty());
     }
 
-    fn written(state: &mut proto::State, at: &mut u64, layer: &proto::StoredLayerName) {
+    fn written(state: &mut State, at: &mut u64, layer: &proto::StoredLayerName) {
         grant(state, *at, layer);
         *at += 1;
         done::<proto::Noted>(report(state, Reported::Whole(layer.clone())));
     }
 
-    fn taken(state: &mut proto::State, point: &str, memory: &str) {
+    fn taken(state: &mut State, point: &str, memory: &str) {
         done::<proto::Noted>(report(
             state,
             Reported::Taken(proto::TakenHere {
@@ -5087,7 +5083,7 @@ mod tests {
         }
     }
 
-    fn captured(state: &mut proto::State, machine: &str, point: &str, disk: &str, live: &str) {
+    fn captured(state: &mut State, machine: &str, point: &str, disk: &str, live: &str) {
         done::<model::Point>(apply(
             state,
             change(Change::CaptureMachine(proto::CaptureMachine {
@@ -5104,7 +5100,7 @@ mod tests {
         ));
     }
 
-    fn held(state: &proto::State) -> Vec<String> {
+    fn held(state: &State) -> Vec<String> {
         state
             .segments
             .iter()
@@ -5290,7 +5286,7 @@ mod tests {
         assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
     }
 
-    fn whole(state: &proto::State, layer: &str) -> bool {
+    fn whole(state: &State, layer: &str) -> bool {
         state
             .layers
             .iter()
@@ -5516,7 +5512,7 @@ mod tests {
     fn a_nets_names_are_kept_in_its_shape_and_replaced_whole() {
         let mut state = cluster();
         done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
-        let names_of = |state: &proto::State| -> Vec<String> {
+        let names_of = |state: &State| -> Vec<String> {
             nets(state.machines[0].shape.as_ref())
                 .flat_map(|net| net.names.clone())
                 .collect()
@@ -5594,7 +5590,7 @@ mod tests {
 
     #[test]
     fn too_long_a_name_is_over_the_limit() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let refusal = refused(apply(
             &mut state,
             change(Change::CreateNetwork(proto::CreateNetwork {
@@ -5621,7 +5617,7 @@ mod tests {
             })),
         ));
         assert_eq!(member.membership(), proto::Membership::Draining);
-        let leave = |state: &mut proto::State| {
+        let leave = |state: &mut State| {
             apply(
                 state,
                 change(Change::Leave(proto::LeaveNode {
@@ -5641,14 +5637,14 @@ mod tests {
             })),
         );
         transition(&mut state, "m1", Phase::Hibernated);
-        assert_eq!(state.members[0].membership(), proto::Membership::Drained);
+        assert_eq!(crate::state::members::member_at(&state, 0).membership(), proto::Membership::Drained);
         let left: proto::Left = done(leave(&mut state));
         assert_eq!(left.left, "w1");
     }
 
     #[test]
     fn a_secret_in_use_stays() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         done::<model::SecretStore>(apply(
             &mut state,
             change(Change::CreateStore(proto::CreateStore {
@@ -5704,7 +5700,7 @@ mod tests {
 
     #[test]
     fn a_key_is_seen_only_by_its_person() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         done::<proto::ApiKey>(apply(
             &mut state,
             change(Change::CreateKey(proto::CreateKey {
@@ -5716,7 +5712,7 @@ mod tests {
                 hash: vec![9],
             })),
         ));
-        let revoke = |state: &mut proto::State, of: &str| {
+        let revoke = |state: &mut State, of: &str| {
             apply(
                 state,
                 change(Change::RevokeKey(proto::RevokeKey {
@@ -5737,7 +5733,7 @@ mod tests {
 
     #[test]
     fn a_disk_from_an_image_is_made_then_ready_and_its_copies_keep_what_it_says() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let disk: model::Disk = done(apply(
             &mut state,
             change(Change::DiskFromImage(proto::DiskFromImage {
@@ -5789,7 +5785,7 @@ mod tests {
     const ALPINE: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const ALPINE_LAYER: &str = "image-0123456789abcdef01234567-n1";
 
-    fn from_image(state: &mut proto::State, id: &str) -> model::Disk {
+    fn from_image(state: &mut State, id: &str) -> model::Disk {
         done(apply(
             state,
             change(Change::DiskFromImage(proto::DiskFromImage {
@@ -5804,7 +5800,7 @@ mod tests {
         ))
     }
 
-    fn resolve(state: &mut proto::State, disk: &str, digest: &str) -> Outcome {
+    fn resolve(state: &mut State, disk: &str, digest: &str) -> Outcome {
         report(
             state,
             Reported::Resolved(proto::reported::Resolved {
@@ -5814,7 +5810,7 @@ mod tests {
         )
     }
 
-    fn made(state: &mut proto::State, disk: &str, says: &model::ImageSays) -> model::Disk {
+    fn made(state: &mut State, disk: &str, says: &model::ImageSays) -> model::Disk {
         done(report(
             state,
             Reported::Ready(proto::ReadyDisk {
@@ -5825,7 +5821,7 @@ mod tests {
         ))
     }
 
-    fn failed_to_make(state: &mut proto::State, disk: &str) -> model::Disk {
+    fn failed_to_make(state: &mut State, disk: &str) -> model::Disk {
         done(report(
             state,
             Reported::Failed(proto::reported::Failed {
@@ -5839,7 +5835,7 @@ mod tests {
         &state.disks[disk_at(state, id).unwrap()]
     }
 
-    fn chain(state: &proto::State, id: &str) -> Vec<(String, Is)> {
+    fn chain(state: &State, id: &str) -> Vec<(String, Is)> {
         state.volumes[volume_at(state, id).unwrap()]
             .chain
             .iter()
@@ -5857,7 +5853,7 @@ mod tests {
 
     #[test]
     fn an_image_layer_is_named_by_the_digest_and_made_once_for_every_disk_of_it() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let first = from_image(&mut state, "d1");
         assert!(!first.ready);
         assert_eq!(chain(&state, "d1"), [(String::from("d1-live"), Is::Live)]);
@@ -5897,7 +5893,7 @@ mod tests {
 
     #[test]
     fn a_resolved_report_is_taken_once_and_a_bad_or_other_digest_is_refused() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         from_image(&mut state, "d1");
         let refusal = refused(resolve(&mut state, "d1", "sha256:abc"));
         assert_eq!(refusal.detail_type, "virtax.cluster.Malformed");
@@ -5919,7 +5915,7 @@ mod tests {
 
     #[test]
     fn a_maker_that_fails_gives_the_layer_up_and_the_next_disk_makes_a_new_one() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         from_image(&mut state, "d1");
         from_image(&mut state, "d2");
         done::<model::Disk>(resolve(&mut state, "d1", ALPINE));
@@ -6006,7 +6002,7 @@ mod tests {
 
     #[test]
     fn removing_the_disk_that_makes_a_layer_hands_the_making_to_one_that_waits() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         from_image(&mut state, "d1");
         from_image(&mut state, "d2");
         done::<model::Disk>(resolve(&mut state, "d1", ALPINE));
@@ -6025,7 +6021,7 @@ mod tests {
 
     #[test]
     fn a_session_is_kept_until_it_signs_out() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         done::<proto::Started>(apply(
             &mut state,
             change(Change::StartSession(proto::StartSession {
@@ -6050,7 +6046,7 @@ mod tests {
         assert!(state.sessions.is_empty());
     }
 
-    fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+    fn report(state: &mut State, reported: Reported) -> Outcome {
         apply(
             state,
             change(Change::Reported(proto::Reported {

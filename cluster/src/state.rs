@@ -85,10 +85,12 @@ use crate::proto;
 
 pub mod declare;
 pub mod kinds;
+pub mod members;
 pub mod table;
 pub mod touched;
 
 pub use kinds::{Accounts, Held, Tables, Unreadable};
+pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{

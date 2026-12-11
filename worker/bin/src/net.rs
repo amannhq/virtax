@@ -118,10 +118,12 @@ fn egress(egress: Option<&model::Egress>) -> Egress {
     }
 }
 
-fn members(state: &cluster::State) -> impl Iterator<Item = (&str, Ipv4Addr, HostKind)> {
+fn members(
+    state: &virtax_cluster::state::State,
+) -> impl Iterator<Item = (&str, Ipv4Addr, HostKind)> {
     state
-        .members
-        .iter()
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
         .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
             cluster::learner::Kind::Worker(worker) => {
                 Some((worker.name.as_str(), address(&worker.at)?, HostKind::Worker))
@@ -135,7 +137,7 @@ fn members(state: &cluster::State) -> impl Iterator<Item = (&str, Ipv4Addr, Host
 }
 
 pub fn routes(
-    state: &cluster::State,
+    state: &virtax_cluster::state::State,
     at: u64,
     this: &NodeName,
     tap: &dyn Fn(&str, &str) -> String,

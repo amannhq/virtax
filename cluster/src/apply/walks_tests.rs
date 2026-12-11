@@ -5,19 +5,21 @@
 use super::*;
 
 /// Settles drains as the build before did.
-fn settle_drains_before(state: &mut proto::State) {
+fn settle_drains_before(state: &mut State) {
     let busy: HashSet<String> = state
         .machines
         .iter()
         .filter_map(|machine| machine.on.clone())
         .collect();
-    for member in &mut state.members {
+    let mut members: Vec<proto::Member> = state.table::<Members>().in_order().cloned().collect();
+    for member in &mut members {
         if member.membership() == proto::Membership::Draining
             && member_name(member).is_some_and(|name| !busy.contains(name))
         {
             member.set_membership(proto::Membership::Drained);
         }
     }
+    *state = crate::state::members::with_members(state.rest(), members);
 }
 
 /// Picks a free address of a network's range as the build before did.
@@ -147,8 +149,9 @@ fn member(name: &str, membership: proto::Membership) -> proto::Member {
 
 /// A random state: networks with ranges or none, machines on workers or none
 /// with nets in and out of those blocks, members serving, draining or drained.
-fn state(dice: &mut Dice) -> proto::State {
+fn state(dice: &mut Dice) -> State {
     let mut state = proto::State::default();
+    let mut members = Vec::new();
     for (n, range) in ["10.0.1.0/28", "10.0.2.0/29", "10.0.3.0/30"]
         .iter()
         .enumerate()
@@ -178,9 +181,9 @@ fn state(dice: &mut Dice) -> proto::State {
             1 => proto::Membership::Draining,
             _ => proto::Membership::Drained,
         };
-        state.members.push(member(&format!("w{n}"), membership));
+        members.push(member(&format!("w{n}"), membership));
     }
-    state
+    crate::state::members::with_members(state, members)
 }
 
 #[test]
@@ -190,8 +193,8 @@ fn drains_settle_as_they_did_before_over_random_states() {
     for _ in 0..20_000 {
         let mut before = state(&mut dice);
         if before
-            .members
-            .iter()
+            .table::<Members>()
+            .in_order()
             .any(|member| member.membership() == proto::Membership::Draining)
         {
             draining += 1;
@@ -255,8 +258,8 @@ fn a_free_address_is_the_one_picked_before_over_random_states() {
     );
 }
 
-fn applied(state: &mut proto::State, change: Change) -> Outcome {
-    apply(
+fn applied(state: &mut State, change: Change) -> Outcome {
+    apply_to(
         state,
         proto::Change {
             change: Some(change),
@@ -264,7 +267,7 @@ fn applied(state: &mut proto::State, change: Change) -> Outcome {
     )
 }
 
-fn reported(state: &mut proto::State, reported: Reported) -> Outcome {
+fn reported(state: &mut State, reported: Reported) -> Outcome {
     applied(
         state,
         Change::Reported(proto::Reported {
@@ -276,7 +279,7 @@ fn reported(state: &mut proto::State, reported: Reported) -> Outcome {
 
 /// Makes machine `n` with a disk of its own and a net on `network`; what the
 /// cluster answers, a refusal for an exhausted range among them.
-fn made(state: &mut proto::State, n: u64, network: &str) -> Outcome {
+fn made(state: &mut State, n: u64, network: &str) -> Outcome {
     let disk = format!("d{n}");
     applied(
         state,
@@ -328,7 +331,7 @@ fn made(state: &mut proto::State, n: u64, network: &str) -> Outcome {
 
 /// After every change of the run, drains settle and free addresses are picked
 /// as the build before did.
-fn as_before(state: &proto::State, dice: &mut Dice, case: &str) {
+fn as_before(state: &State, dice: &mut Dice, case: &str) {
     let mut before = state.clone();
     let mut now = state.clone();
     settle_drains_before(&mut before);
@@ -352,7 +355,7 @@ fn as_before(state: &proto::State, dice: &mut Dice, case: &str) {
 fn over_a_random_run_of_changes_drains_and_free_addresses_are_as_before_after_every_change() {
     for seed in 1..=2 {
         let mut dice = Dice(seed);
-        let mut state = proto::State::default();
+        let mut state = State::default();
         for name in ["w1", "w2"] {
             applied(
                 &mut state,

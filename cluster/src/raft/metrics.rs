@@ -194,7 +194,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                         continue;
                     }
                     let peer_name = control_names.get(&peer_id).cloned().or_else(|| {
-                        state.members.iter().find_map(|member| {
+                        state.table::<crate::state::Members>().in_order().find_map(|member| {
                             let name = match member.node.as_ref().and_then(|l| l.kind.as_ref()) {
                                 Some(learner::Kind::Worker(w)) => &w.name,
                                 Some(learner::Kind::Ingress(i)) => &i.name,
@@ -224,7 +224,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                for member in &state.members {
+                for member in state.table::<crate::state::Members>().in_order() {
                     let Some((role, name)) = member
                         .node
                         .as_ref()
@@ -274,7 +274,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                for member in &state.members {
+                for member in state.table::<crate::state::Members>().in_order() {
                     let Some(learner::Kind::Worker(worker)) =
                         member.node.as_ref().and_then(|l| l.kind.as_ref())
                     else {
@@ -301,7 +301,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                for member in &state.members {
+                for member in state.table::<crate::state::Members>().in_order() {
                     let Some(learner::Kind::Worker(worker)) =
                         member.node.as_ref().and_then(|l| l.kind.as_ref())
                     else {
@@ -329,7 +329,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                for member in &state.members {
+                for member in state.table::<crate::state::Members>().in_order() {
                     let Some(learner::Kind::Worker(worker)) =
                         member.node.as_ref().and_then(|l| l.kind.as_ref())
                     else {

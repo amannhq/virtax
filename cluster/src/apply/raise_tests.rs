@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::members::edit_member;
 
 fn raise(to: u32) -> proto::Change {
     proto::Change {
@@ -8,7 +9,7 @@ fn raise(to: u32) -> proto::Change {
 
 #[test]
 fn the_rules_are_raised_from_the_change_on_and_never_lowered_or_raised_to_what_is_agreed() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     state
         .control_builds
         .insert(String::from("ctl-0"), String::from("b"));
@@ -27,24 +28,24 @@ fn the_rules_are_raised_from_the_change_on_and_never_lowered_or_raised_to_what_i
     };
     refused(&mut state, 1);
     refused(&mut state, 0);
-    assert!(matches!(apply(&mut state, raise(3)), Outcome::Done(_)));
+    assert!(matches!(apply_to(&mut state, raise(3)), Outcome::Done(_)));
     assert_eq!(crate::rules_of(&state), 3);
     refused(&mut state, 3);
     refused(&mut state, 2);
-    assert!(matches!(apply(&mut state, raise(4)), Outcome::Done(_)));
+    assert!(matches!(apply_to(&mut state, raise(4)), Outcome::Done(_)));
     assert_eq!(state.rules, 4);
 }
 
 #[test]
 fn a_raise_past_a_node_the_state_knows_cannot_follow_is_refused_as_it_is_applied() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     state
         .control_builds
         .insert(String::from("ctl-0"), String::from("b"));
     state
         .control_applies
         .insert(String::from("ctl-0"), proto::Applies { from: 1, to: 2 });
-    apply(
+    apply_to(
         &mut state,
         proto::Change {
             change: Some(Change::Join(proto::JoinNode {
@@ -56,13 +57,13 @@ fn a_raise_past_a_node_the_state_knows_cannot_follow_is_refused_as_it_is_applied
         },
     );
     let before = state.clone();
-    let outcome = apply(&mut state, raise(2));
+    let outcome = apply_to(&mut state, raise(2));
     assert!(
         matches!(outcome, Outcome::Refused(_)),
         "a member that joined in the instant before, and has not said what it applies, is not passed: {outcome:?}"
     );
     assert!(state == before);
-    state.members[0].applies = Some(proto::Applies { from: 1, to: 2 });
-    assert!(matches!(apply(&mut state, raise(2)), Outcome::Done(_)));
+    edit_member(&mut state, 0, |member| member.applies = Some(proto::Applies { from: 1, to: 2 }));
+    assert!(matches!(apply_to(&mut state, raise(2)), Outcome::Done(_)));
     assert_eq!(crate::rules_of(&state), 2);
 }
