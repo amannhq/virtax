@@ -24,7 +24,20 @@ crate::index!(
         .as_ref()
         .map(|to| to.machine.clone())
 );
-crate::indexes!(pub HostIndexes for Hosts { HostByMachine; unique HostByHostname });
+crate::index!(
+    /// A host by the certificate it shows.
+    pub HostByCertificate on Hosts: String = |host: &proto::Host| host.certificate.clone()
+);
+crate::index!(
+    /// A host by the zone the cluster answers its name in.
+    pub HostByZone on Hosts: String = |host: &proto::Host| match &host.dns {
+        Some(proto::host::Dns::Cluster(by)) => Some(by.zone.clone()),
+        _ => None,
+    }
+);
+crate::indexes!(pub HostIndexes for Hosts {
+    HostByMachine, HostByCertificate, HostByZone; unique HostByHostname
+});
 
 impl Field for Hosts {
     const FIELD: &'static str = "hosts";

@@ -10,7 +10,9 @@ use proto::dns_record::By;
 use proto::host::Dns;
 use proto::host_certificate::Choice;
 
-use crate::state::{CertificateByAlone, Certificates, HostByMachine, Hosts, Zones};
+use crate::state::{
+    CertificateByAlone, Certificates, HostByCertificate, HostByMachine, HostByZone, Hosts, Zones,
+};
 
 const HOST_RECORD_TTL: u64 = 60;
 const LAST_PORT: u32 = 65_535;
@@ -977,10 +979,10 @@ pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Ap
         .map(|own| own.certificate.clone())
         .filter(|certificate| !kept.contains(certificate))
         .filter(|certificate| {
-            !state
+            state
                 .table::<Hosts>()
-                .in_order()
-                .any(|host| host.certificate.as_deref() == Some(certificate.as_str()))
+                .count::<HostByCertificate>(certificate)
+                == 0
         })
         .collect();
     for certificate in &dropped {
@@ -1077,10 +1079,7 @@ pub(super) fn unset_record(state: &mut State, change: proto::UnsetRecord) -> App
 
 pub(super) fn remove_zone(state: &mut State, change: proto::RemoveZone) -> Applied {
     let domain = zone_at(state, &change.zone)?.domain.clone();
-    let hosts = state
-        .table::<Hosts>()
-        .in_order()
-        .any(|host| matches!(&host.dns, Some(Dns::Cluster(by)) if by.zone == change.zone));
+    let hosts = state.table::<Hosts>().count::<HostByZone>(&change.zone) > 0;
     let issued = certificates(state)
         .filter(|certificate| matches!(certificate.source, Some(Source::Issuer(_))))
         .any(|certificate| {
@@ -1730,8 +1729,8 @@ pub(super) fn remove_certificate(state: &mut State, change: proto::RemoveCertifi
     certificate_at(state, &change.certificate)?;
     if state
         .table::<Hosts>()
-        .in_order()
-        .any(|host| host.certificate.as_deref() == Some(change.certificate.as_str()))
+        .count::<HostByCertificate>(&change.certificate)
+        > 0
         || state
             .own_names
             .iter()
