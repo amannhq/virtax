@@ -20,7 +20,7 @@ use super::kinds::Registered;
 use super::table::Field;
 
 /// A key that is written as bytes which sort as the key does.
-pub trait KeyBytes: Ord + Sized {
+pub(crate) trait KeyBytes: Ord + Sized {
     /// Appends this key's bytes to `into`.
     fn write_key(&self, into: &mut Vec<u8>);
 
@@ -30,7 +30,7 @@ pub trait KeyBytes: Ord + Sized {
 
 /// Why bytes are not a key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum KeyUnread {
+pub(crate) enum KeyUnread {
     #[error("a key's number needs 8 bytes and {left} are left")]
     Short { left: usize },
     #[error("a key's string or bytes are not ended by 0x00 0x00")]
@@ -46,14 +46,14 @@ pub enum KeyUnread {
 }
 
 /// The bytes `key` is kept under.
-pub fn key_bytes<K: KeyBytes>(key: &K) -> Vec<u8> {
+pub(crate) fn key_bytes<K: KeyBytes>(key: &K) -> Vec<u8> {
     let mut bytes = Vec::new();
     key.write_key(&mut bytes);
     bytes
 }
 
 /// The key kept under `bytes`, which must hold that key and nothing else.
-pub fn from_key_bytes<K: KeyBytes>(bytes: &[u8]) -> Result<K, KeyUnread> {
+pub(crate) fn from_key_bytes<K: KeyBytes>(bytes: &[u8]) -> Result<K, KeyUnread> {
     let mut left = bytes;
     let key = K::read_key(&mut left)?;
     match left.len() {
@@ -152,20 +152,24 @@ impl<A: KeyBytes, B: KeyBytes, C: KeyBytes> KeyBytes for (A, B, C) {
     }
 }
 
-/// The record `row` is kept as.
-pub fn record<R: Message>(row: &R) -> Vec<u8> {
+/// The record `row` is kept as. A row with a protobuf map in it, at any
+/// depth (a machine's labels, a store's sealed secrets), is written with the
+/// map's entries in the order of a hash map, which is not the same on every
+/// node nor at every write: two records of one row can differ as bytes, so
+/// records are compared as the rows they decode to, never as bytes.
+pub(crate) fn record<R: Message>(row: &R) -> Vec<u8> {
     row.encode_to_vec()
 }
 
 /// The row kept as `record`.
-pub fn from_record<R: Message + Default>(record: &[u8]) -> Result<R, prost::DecodeError> {
+pub(crate) fn from_record<R: Message + Default>(record: &[u8]) -> Result<R, prost::DecodeError> {
     R::decode(record)
 }
 
 /// A kind held in [`super::Tables`] that a store keeps row by row: its key
 /// is written as [`KeyBytes`]. Only [`kept!`]'s list implements it; a kind
 /// held and not listed there is kept whole with the rest.
-pub trait Kept: Registered + Field<Key: KeyBytes> {}
+pub(crate) trait Kept: Registered + Field<Key: KeyBytes> {}
 
 /// The one list of the kinds held that are kept row by row, one line a
 /// kind, in the order the agreed state declares their fields. It asks
@@ -180,7 +184,7 @@ macro_rules! kept {
         $($(#[cfg(test)] impl Kept for $test {})+)?
 
         /// The fields of the kinds kept row by row, in the order of the list.
-        pub const KEPT: &[&str] = &[$(<$kind as Field>::FIELD,)+];
+        pub(crate) const KEPT: &[&str] = &[$(<$kind as Field>::FIELD,)+];
 
         /// Each kind kept row by row, test kinds too: its field, the type of
         /// its key and that type's name, for the tests that hold every kind's

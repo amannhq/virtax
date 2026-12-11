@@ -4,10 +4,11 @@ use std::fmt::Debug;
 use prost::Message;
 
 use super::super::keys::{
-    KEPT, KEPT_KEYS, KeyBytes, KeyUnread, from_key_bytes, from_record, key_bytes, record,
+    KEPT, KEPT_KEYS, Kept, KeyBytes, KeyUnread, from_key_bytes, from_record, key_bytes, record,
 };
 use super::super::{Accounts, State, Tables};
 use super::account;
+use super::holdings::Numbered;
 use crate::proto;
 
 struct Seeded(u64);
@@ -202,8 +203,18 @@ fn every_covered_key_type_sorts_as_its_bytes_and_reads_back() {
     }
 }
 
+/// The bytes a kind kept row by row keeps a key under.
+fn kept_under<K: Kept>(key: &K::Key) -> Vec<u8> {
+    key_bytes(key)
+}
+
 #[test]
 fn the_keys_bytes_are_the_format() {
+    assert_eq!(
+        kept_under::<Accounts>(&String::from("a\0")),
+        [0x61, 0x00, 0xFF, 0x00, 0x00]
+    );
+    assert_eq!(kept_under::<Numbered>(&7), [0, 0, 0, 0, 0, 0, 0, 7]);
     assert_eq!(key_bytes(&0u64), [0; 8]);
     assert_eq!(key_bytes(&1u64), [0, 0, 0, 0, 0, 0, 0, 1]);
     assert_eq!(
