@@ -662,7 +662,11 @@ fn own_names_set_again_and_again_are_the_change_s_list_and_give_records_in_its_o
             None => {
                 done += 1;
                 assert_eq!(now, wanted, "the change's names, in its order");
-                let recorded: Vec<String> = state.zones[0]
+                let recorded: Vec<String> = state
+                    .table::<crate::state::Zones>()
+                    .in_order()
+                    .next()
+                    .expect("a zone")
                     .records
                     .iter()
                     .filter(|record| record.kind() == proto::RecordKind::A)

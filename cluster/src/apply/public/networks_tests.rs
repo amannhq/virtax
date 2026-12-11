@@ -320,7 +320,11 @@ fn name_servers_answer_in_the_order_the_nodes_last_held_and_a_hold_without_dns_l
     }
     assert_eq!(ids::<Listeners>(&state), ["node-z", "node-a"]);
     let values = |state: &State| -> Vec<String> {
-        state.zones[0]
+        state
+            .table::<crate::state::Zones>()
+            .in_order()
+            .next()
+            .expect("a zone")
             .records
             .iter()
             .filter(|record| record.name == "ns.example.com")

@@ -120,8 +120,8 @@ fn delegated(state: &mut State) {
 
 fn records<'a>(state: &'a State, name: &str) -> Vec<&'a proto::DnsRecord> {
     state
-        .zones
-        .iter()
+        .table::<crate::state::Zones>()
+        .in_order()
         .flat_map(|zone| &zone.records)
         .filter(|record| record.name == name)
         .collect()
@@ -133,6 +133,22 @@ fn pointed(state: &State, name: &str) {
     assert_eq!(records[0].kind(), proto::RecordKind::A);
     assert_eq!(records[0].by(), By::Cluster);
     assert_eq!(records[0].values, ["198.51.100.10"]);
+}
+
+fn first_host(state: &State) -> &proto::Host {
+    state
+        .table::<crate::state::Hosts>()
+        .in_order()
+        .next()
+        .expect("a host")
+}
+
+fn first_zone(state: &State) -> &proto::Zone {
+    state
+        .table::<crate::state::Zones>()
+        .in_order()
+        .next()
+        .expect("a zone")
 }
 
 #[test]
@@ -161,19 +177,22 @@ fn own_names_set_before_their_zone_get_their_records_when_it_is_made() {
 fn a_host_made_before_its_zone_is_taken_into_it_when_it_is_made() {
     let mut state = cluster();
     host(&mut state, "h-1", "www.staging.virtax.dev");
-    assert!(matches!(state.hosts[0].dns, Some(Dns::Owner(_))));
+    assert!(matches!(first_host(&state).dns, Some(Dns::Owner(_))));
     zone(&mut state);
     assert_eq!(
-        state.hosts[0].dns,
+        first_host(&state).dns,
         Some(Dns::Cluster(proto::host::ByCluster {
             zone: String::from("z-1")
         }))
     );
     pointed(&state, "www.staging.virtax.dev");
-    assert!(!state.hosts[0].resolves, "the zone is not handed over yet");
+    assert!(
+        !first_host(&state).resolves,
+        "the zone is not handed over yet"
+    );
     delegated(&mut state);
     pointed(&state, "www.staging.virtax.dev");
-    assert!(state.hosts[0].resolves);
+    assert!(first_host(&state).resolves);
 }
 
 #[test]
@@ -181,12 +200,12 @@ fn names_outside_a_zone_made_later_are_left_as_they_were() {
     let mut state = cluster();
     own_names(&mut state, "api.other.dev", "app.staging.virtax.dev");
     host(&mut state, "h-1", "www.other.dev");
-    let before = state.hosts[0].dns.clone();
+    let before = first_host(&state).dns.clone();
     zone(&mut state);
     delegated(&mut state);
     assert!(records(&state, "api.other.dev").is_empty());
     assert!(records(&state, "www.other.dev").is_empty());
-    assert_eq!(state.hosts[0].dns, before);
+    assert_eq!(first_host(&state).dns, before);
     pointed(&state, "app.staging.virtax.dev");
-    assert_eq!(state.zones[0].records.len(), 1);
+    assert_eq!(first_zone(&state).records.len(), 1);
 }

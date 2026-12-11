@@ -178,15 +178,16 @@ pub async fn watch(api: Api, stop: CancellationToken) {
             continue;
         }
         let state = api.state();
-        let known: BTreeSet<&str> = state
-            .hosts
-            .iter()
+        let hosts = state.table::<virtax_cluster::state::Hosts>();
+        let zones = state.table::<virtax_cluster::state::Zones>();
+        let known: BTreeSet<&str> = hosts
+            .in_order()
             .map(|host| host.id.as_str())
-            .chain(state.zones.iter().map(|zone| zone.id.as_str()))
+            .chain(zones.in_order().map(|zone| zone.id.as_str()))
             .collect();
         looks.keep(&known);
         let held = held_for_hosts(&state);
-        for host in state.hosts.iter().filter(|host| looked_up(host)) {
+        for host in hosts.in_order().filter(|host| looked_up(host)) {
             if !looks.due(&host.id, Instant::now()) {
                 continue;
             }
@@ -214,7 +215,7 @@ pub async fn watch(api: Api, stop: CancellationToken) {
                 tracing::warn!(%status, host = host.hostname, "whether the host resolves is not recorded");
             }
         }
-        for zone in &state.zones {
+        for zone in zones.in_order() {
             if !looks.due(&zone.id, Instant::now()) {
                 continue;
             }

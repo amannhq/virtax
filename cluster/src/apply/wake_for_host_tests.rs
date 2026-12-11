@@ -182,13 +182,14 @@ fn a_node_can_wake_nothing_a_host_that_wakes_does_not_point_at() {
     host(&mut state, "h-wakes", "m1", Some(true));
     host(&mut state, "h-sleeps", "m1", None);
     host(&mut state, "h-other", "m1", Some(true));
-    if let Some(to) = state
-        .hosts
-        .iter_mut()
-        .find(|host| host.id == "h-other")
-        .and_then(|host| host.to.as_mut())
+    if let Some(mut other) = state
+        .table::<crate::state::Hosts>()
+        .get(&String::from("h-other"))
+        .cloned()
+        && let Some(to) = other.to.as_mut()
     {
         to.machine = String::from("m-other");
+        state.put::<crate::state::Hosts>(other).unwrap();
     }
     let asleep = hibernated(state.clone());
     let mut waking = asleep.clone();

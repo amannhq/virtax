@@ -42,7 +42,7 @@ fn no_such_secret(secret: SecretRef) -> Status {
 /// The ids of what refers to `secret` in `state`: machines, certificates and
 /// registry credentials. An issuer keeps its keys in the configuration and
 /// never refers to a secret.
-fn used_by(state: &virtax_cluster::proto::State, secret: &SecretRef) -> Vec<String> {
+fn used_by(state: &virtax_cluster::state::State, secret: &SecretRef) -> Vec<String> {
     use virtax_cluster::proto::certificate::Source;
     use virtax_machine::proto::env_value::EnvValue;
     let machines = state.machines.iter().filter(|machine| {
@@ -60,16 +60,16 @@ fn used_by(state: &virtax_cluster::proto::State, secret: &SecretRef) -> Vec<Stri
             })
     });
     let certificates = state
-        .certificates
-        .iter()
+        .table::<virtax_cluster::state::Certificates>()
+        .in_order()
         .filter_map(|kept| kept.certificate.as_ref())
         .filter(|certificate| {
             matches!(&certificate.source, Some(Source::Secrets(from))
                 if from.certificate.as_ref() == Some(secret) || from.key.as_ref() == Some(secret))
         });
     let credentials = state
-        .credentials
-        .iter()
+        .table::<virtax_cluster::state::Credentials>()
+        .in_order()
         .filter_map(|kept| kept.credential.as_ref())
         .filter(|credential| credential.secret.as_ref() == Some(secret));
     let mut ids: Vec<String> = machines
@@ -82,15 +82,14 @@ fn used_by(state: &virtax_cluster::proto::State, secret: &SecretRef) -> Vec<Stri
     ids
 }
 
-fn seen(state: &virtax_cluster::proto::State, store: &str, name: &str) -> SecretSeen {
+fn seen(state: &virtax_cluster::state::State, store: &str, name: &str) -> SecretSeen {
     let secret = SecretRef {
         store: store.to_owned(),
         name: name.to_owned(),
     };
     let set = state
-        .stores
-        .iter()
-        .find(|kept| kept.store.as_ref().is_some_and(|known| known.id == store))
+        .table::<virtax_cluster::state::Stores>()
+        .get(&store.to_owned())
         .and_then(|kept| kept.set.get(name).copied());
     SecretSeen {
         store: secret.store.clone(),
@@ -135,10 +134,10 @@ impl Service for Api {
         let secret = request.into_inner().secret.unwrap_or_default();
         let state = self.state();
         let known = state
-            .stores
-            .iter()
-            .filter_map(|kept| kept.store.as_ref())
-            .any(|store| store.id == secret.store && store.secrets.contains(&secret.name));
+            .table::<virtax_cluster::state::Stores>()
+            .get(&secret.store)
+            .and_then(|kept| kept.store.as_ref())
+            .is_some_and(|store| store.secrets.contains(&secret.name));
         if !known {
             return Err(no_such_secret(secret));
         }
@@ -150,10 +149,9 @@ impl Service for Api {
         let store = request.into_inner().store;
         let state = self.state();
         let names = state
-            .stores
-            .iter()
-            .filter_map(|kept| kept.store.as_ref())
-            .find(|kept| kept.id == store)
+            .table::<virtax_cluster::state::Stores>()
+            .get(&store)
+            .and_then(|kept| kept.store.as_ref())
             .map(|kept| kept.secrets.clone())
             .ok_or_else(|| no_such_store(&store))?;
         let secrets = names
@@ -170,11 +168,9 @@ impl Service for Api {
         crate::given::Given::given(request.get_ref())?;
         let store = request.into_inner().store;
         self.state()
-            .stores
-            .iter()
-            .cloned()
-            .filter_map(|kept| kept.store)
-            .find(|kept| kept.id == store)
+            .table::<virtax_cluster::state::Stores>()
+            .get(&store)
+            .and_then(|kept| kept.store.clone())
             .map(Response::new)
             .ok_or_else(|| no_such_store(&store))
     }
@@ -186,10 +182,9 @@ impl Service for Api {
         let matching = request.into_inner().matching;
         let stores = self
             .state()
-            .stores
-            .iter()
-            .cloned()
-            .filter_map(|kept| kept.store)
+            .table::<virtax_cluster::state::Stores>()
+            .in_order()
+            .filter_map(|kept| kept.store.clone())
             .filter(|store| matches(store, matching.as_ref()))
             .collect();
         Ok(Response::new(ListStoresAnswer { stores }))

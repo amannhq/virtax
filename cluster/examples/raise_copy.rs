@@ -57,17 +57,11 @@ fn main() -> std::io::Result<()> {
         machines,
         disks,
         points,
-        hosts,
-        zones,
-        certificates,
-        stores,
-        keys,
         volumes,
         layers,
         taken,
         regions,
-        image_names,
-        credentials
+        image_names
     );
     differ.extend(before.differing_tables(&after));
     let mut rest = after.clone();

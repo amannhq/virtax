@@ -6,7 +6,8 @@ use virtax_cluster::proto::{
     PublicPort, Zone,
 };
 use virtax_cluster::state::{
-    CallOff, CallsOff, ControlBuild, ControlBuilds, Gateways, Held, Members, Networks, Ports, State,
+    CallOff, CallsOff, Certificates, ControlBuild, ControlBuilds, Credentials, Gateways, Held,
+    Hosts, Members, Networks, Ports, State, Stores, Zones,
 };
 
 /// A kind's rows in blob order, as the list of the agreed state held them.
@@ -321,15 +322,15 @@ fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
     changes_at_d6666079(
         &mut events,
         changed::Of::Store,
-        &before.stores,
-        &after.stores,
+        &rows::<Stores>(before),
+        &rows::<Stores>(after),
         |kept| kept.store.as_ref().map_or("", |store| store.id.as_str()),
     );
     changes_at_d6666079(
         &mut events,
         changed::Of::Credential,
-        &before.credentials,
-        &after.credentials,
+        &rows::<Credentials>(before),
+        &rows::<Credentials>(after),
         |kept| {
             kept.credential
                 .as_ref()
@@ -357,22 +358,22 @@ fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
     changes_at_d6666079(
         &mut events,
         changed::Of::Host,
-        &before.hosts,
-        &after.hosts,
+        &rows::<Hosts>(before),
+        &rows::<Hosts>(after),
         |host| &host.id,
     );
     changes_at_d6666079(
         &mut events,
         changed::Of::Zone,
-        &before.zones,
-        &after.zones,
+        &rows::<Zones>(before),
+        &rows::<Zones>(after),
         |zone| &zone.id,
     );
     changes_at_d6666079(
         &mut events,
         changed::Of::Certificate,
-        &before.certificates,
-        &after.certificates,
+        &rows::<Certificates>(before),
+        &rows::<Certificates>(after),
         |kept| {
             kept.certificate
                 .as_ref()
@@ -505,15 +506,20 @@ fn state(dice: &mut Dice) -> State {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "hst");
-        state.hosts.push(Host {
-            id,
-            hostname: format!("h{}", dice.roll(3)),
-            ..Default::default()
-        });
+        let hostname = format!("{id}.h{}", dice.roll(3));
+        assert!(
+            state
+                .put::<Hosts>(Host {
+                    id,
+                    hostname,
+                    ..Default::default()
+                })
+                .is_ok()
+        );
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "zon");
-        state.zones.push(Zone {
+        let _ = state.put::<Zones>(Zone {
             id,
             delegated: dice.chance(50),
             ..Default::default()
@@ -521,7 +527,7 @@ fn state(dice: &mut Dice) -> State {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "crt");
-        state.certificates.push(KeptCertificate {
+        let _ = state.put::<Certificates>(KeptCertificate {
             certificate: Some(Certificate {
                 id,
                 state: i32::try_from(dice.roll(3)).expect("small"),
@@ -675,27 +681,32 @@ fn changed(dice: &mut Dice, before: &State) -> State {
         },
     );
     replace::<Gateways>(&mut after, gateways);
+    let mut hosts = rows::<Hosts>(&after);
     shake(
         dice,
-        &mut after.hosts,
+        &mut hosts,
         |dice| Host {
             id: fresh("hst")(dice),
             ..Default::default()
         },
         |_, host| host.hostname.push('x'),
     );
+    replace::<Hosts>(&mut after, hosts);
+    let mut zones = rows::<Zones>(&after);
     shake(
         dice,
-        &mut after.zones,
+        &mut zones,
         |dice| Zone {
             id: fresh("zon")(dice),
             ..Default::default()
         },
         |_, zone| zone.delegated = !zone.delegated,
     );
+    replace::<Zones>(&mut after, zones);
+    let mut certificates = rows::<Certificates>(&after);
     shake(
         dice,
-        &mut after.certificates,
+        &mut certificates,
         |dice| KeptCertificate {
             certificate: Some(Certificate {
                 id: fresh("crt")(dice),
@@ -709,6 +720,7 @@ fn changed(dice: &mut Dice, before: &State) -> State {
             }
         },
     );
+    replace::<Certificates>(&mut after, certificates);
     if dice.chance(30) {
         let _ = after.put::<CallsOff>(CallOff::new(
             format!("mch_{}", dice.roll(4)),

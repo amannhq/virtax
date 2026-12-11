@@ -479,7 +479,7 @@ fn paired<'a, T: PartialEq>(
 
 /// What `changes` tells of a kind held as a table, keyed by the thing's id:
 /// each row new or not the same, then each row gone, in key order.
-fn table_changes<K: virtax_cluster::state::Held<Key = String>>(
+fn kind_changes<K: virtax_cluster::state::Held<Key = String>>(
     events: &mut Vec<event::What>,
     of: virtax_control_api::cluster::changed::Of,
     before: &virtax_cluster::state::State,
@@ -503,29 +503,25 @@ fn table_changes<K: virtax_cluster::state::Held<Key = String>>(
     }
 }
 
-fn changes<T: PartialEq>(
+/// What changed of a kind held as a table: each row whose key is
+/// new or whose row differs, then each key gone, both in key order.
+fn table_changes<K: virtax_cluster::state::Held<Key = String>>(
     events: &mut Vec<event::What>,
     of: virtax_control_api::cluster::changed::Of,
-    before: &[T],
-    after: &[T],
-    id: impl Fn(&T) -> &str,
+    before: &virtax_cluster::state::Table<K>,
+    after: &virtax_cluster::state::Table<K>,
 ) {
     use virtax_control_api::cluster::Changed;
-    let paired = paired(before, after, id);
-    for (id, _, _) in paired.changed {
-        events.push(event::What::Changed(Changed {
+    let pairs = virtax_cluster::state::Table::paired(before, after);
+    let changed = pairs.changed.into_iter().map(|(id, _, _)| (id, false));
+    let gone = pairs.gone.into_iter().map(|(id, _)| (id, true));
+    events.extend(changed.chain(gone).map(|(id, gone)| {
+        event::What::Changed(Changed {
             of: of as i32,
-            id: id.to_string(),
-            gone: false,
-        }));
-    }
-    for (id, _) in paired.gone {
-        events.push(event::What::Changed(Changed {
-            of: of as i32,
-            id: id.to_string(),
-            gone: true,
-        }));
-    }
+            id: id.clone(),
+            gone,
+        })
+    }));
 }
 
 /// The refusal of a node that asks to join with a build that cannot apply
@@ -785,55 +781,42 @@ pub fn differences(
             }));
         }
     }
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Store,
-        &before.stores,
-        &after.stores,
-        |kept| kept.store.as_ref().map_or("", |store| store.id.as_str()),
+        before.table::<virtax_cluster::state::Stores>(),
+        after.table::<virtax_cluster::state::Stores>(),
     );
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Credential,
-        &before.credentials,
-        &after.credentials,
-        |kept| {
-            kept.credential
-                .as_ref()
-                .map_or("", |credential| credential.id.as_str())
-        },
+        before.table::<virtax_cluster::state::Credentials>(),
+        after.table::<virtax_cluster::state::Credentials>(),
     );
-    table_changes::<virtax_cluster::state::Ports>(&mut events, changed::Of::Port, before, after);
-    table_changes::<virtax_cluster::state::Gateways>(
+    kind_changes::<virtax_cluster::state::Ports>(&mut events, changed::Of::Port, before, after);
+    kind_changes::<virtax_cluster::state::Gateways>(
         &mut events,
         changed::Of::Gateway,
         before,
         after,
     );
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Host,
-        &before.hosts,
-        &after.hosts,
-        |host| &host.id,
+        before.table::<virtax_cluster::state::Hosts>(),
+        after.table::<virtax_cluster::state::Hosts>(),
     );
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Zone,
-        &before.zones,
-        &after.zones,
-        |zone| &zone.id,
+        before.table::<virtax_cluster::state::Zones>(),
+        after.table::<virtax_cluster::state::Zones>(),
     );
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Certificate,
-        &before.certificates,
-        &after.certificates,
-        |kept| {
-            kept.certificate
-                .as_ref()
-                .map_or("", |certificate| certificate.id.as_str())
-        },
+        before.table::<virtax_cluster::state::Certificates>(),
+        after.table::<virtax_cluster::state::Certificates>(),
     );
     events
 }

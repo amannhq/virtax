@@ -2146,16 +2146,23 @@ struct Beside {
     ranges: Vec<proto::Range>,
     making: Vec<proto::Making>,
     images: Vec<proto::ImageLayer>,
+    zones: Vec<proto::Zone>,
 }
 
 /// The agreed state's field number of its ranges.
 const RANGES_FIELD: u32 = 6;
+
+/// The agreed state's field number of its zones.
+const ZONES_FIELD: u32 = 10;
 
 impl Beside {
     /// `whole` with these listed after it, at their fields' numbers.
     fn written_after(&self, mut whole: Vec<u8>) -> Vec<u8> {
         for range in &self.ranges {
             prost::encoding::message::encode(RANGES_FIELD, range, &mut whole);
+        }
+        for zone in &self.zones {
+            prost::encoding::message::encode(ZONES_FIELD, zone, &mut whole);
         }
         for making in &self.making {
             prost::encoding::message::encode(MAKING_FIELD, making, &mut whole);
@@ -2228,7 +2235,7 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
         ("zone-outer", "zone2.example"),
         ("zone-inner", "h3.zone2.example"),
     ] {
-        state.zones.push(proto::Zone {
+        beside.zones.push(proto::Zone {
             id: String::from(id),
             domain: String::from(domain),
             ..Default::default()

@@ -45,14 +45,12 @@ pub struct Fitted {
 
 struct Stores<'a> {
     kek: Option<&'a virtax_cluster::configuration::SecretKey>,
-    stores: &'a [cluster::KeptStore],
+    stores: &'a virtax_cluster::state::Table<virtax_cluster::state::Stores>,
 }
 
 impl Stores<'_> {
     fn sealed(&self, store: &str) -> Option<&cluster::KeptStore> {
-        self.stores
-            .iter()
-            .find(|kept| kept.store.as_ref().is_some_and(|found| found.id == store))
+        self.stores.get(&store.to_owned())
     }
 }
 
@@ -2394,10 +2392,10 @@ impl Cluster for Real {
     }
 
     fn secret(&self, store: &str, name: &str) -> Option<Vec<u8>> {
-        let state = self.cluster.repository().state();
+        let state = self.cluster.repository().merged();
         let stores = Stores {
             kek: self.fitted.kek.as_ref(),
-            stores: &state.stores,
+            stores: state.table::<virtax_cluster::state::Stores>(),
         };
         crate::inside::Secrets::secret(
             &stores,
@@ -2710,7 +2708,7 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         .collect();
     let secrets = Stores {
         kek: fitted.kek.as_ref(),
-        stores: &agreed.stores,
+        stores: agreed.table::<virtax_cluster::state::Stores>(),
     };
     for volume in &agreed.volumes {
         let (frozen, live) = chain(&volume.chain);
@@ -3054,6 +3052,10 @@ mod usage_tests;
 #[cfg(test)]
 #[path = "real_leader_tests.rs"]
 mod leader_tests;
+
+#[cfg(test)]
+#[path = "real_secret_tests.rs"]
+mod secret_tests;
 
 #[cfg(test)]
 #[path = "real_judged_tests.rs"]

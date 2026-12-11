@@ -2,6 +2,7 @@ use super::{
     Answer, Applied, Refusal, State, described, fresh_id, given, malformed, model, proto, removed,
     secret_exists, update, within_limits,
 };
+use crate::state::Credentials;
 
 const HUB: &str = "docker.io";
 
@@ -22,15 +23,10 @@ pub fn registry_of(image: &str) -> String {
     }
 }
 
-fn at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
+fn at<'a>(state: &'a State, id: &str) -> Result<&'a proto::KeptCredential, Refusal> {
     state
-        .credentials
-        .iter()
-        .position(|kept| {
-            kept.credential
-                .as_ref()
-                .is_some_and(|credential| credential.id == id)
-        })
+        .table::<Credentials>()
+        .get(&id.to_owned())
         .ok_or_else(|| {
             model::NoSuchCredential {
                 credential: String::from(id),
@@ -68,7 +64,7 @@ pub fn create(state: &mut State, change: proto::CreateCredential) -> Applied {
     within_limits(&by)?;
     described(&mut credential, by);
     let answer = Answer::of(&credential);
-    state.credentials.push(proto::KeptCredential {
+    let Ok(_) = state.put::<Credentials>(proto::KeptCredential {
         sealed: if credential.secret.is_some() {
             Vec::new()
         } else {
@@ -79,8 +75,8 @@ pub fn create(state: &mut State, change: proto::CreateCredential) -> Applied {
     Ok(answer)
 }
 
-pub fn change(state: &mut proto::State, change: proto::UpdateCredential) -> Applied {
-    let at = at(state, &change.credential)?;
+pub fn change(state: &mut State, change: proto::UpdateCredential) -> Applied {
+    at(state, &change.credential)?;
     if let Some(proto::update_credential::Password::Secret(secret)) = &change.password {
         secret_exists(state, secret)?;
     }
@@ -90,45 +86,53 @@ pub fn change(state: &mut proto::State, change: proto::UpdateCredential) -> Appl
     if let Some(by) = &change.described {
         within_limits(by)?;
     }
-    let kept = &mut state.credentials[at];
-    match change.password {
-        Some(proto::update_credential::Password::Sealed(sealed)) => {
-            kept.sealed = sealed;
-            credential_mut(kept).secret = None;
+    let updated = state.update::<Credentials, _>(&change.credential, |kept| {
+        match change.password {
+            Some(proto::update_credential::Password::Sealed(sealed)) => {
+                kept.sealed = sealed;
+                credential_mut(kept).secret = None;
+            }
+            Some(proto::update_credential::Password::Secret(secret)) => {
+                kept.sealed.clear();
+                credential_mut(kept).secret = Some(secret);
+            }
+            None => {}
         }
-        Some(proto::update_credential::Password::Secret(secret)) => {
-            kept.sealed.clear();
-            credential_mut(kept).secret = Some(secret);
+        let credential = credential_mut(kept);
+        if let Some(username) = change.username {
+            credential.username = username;
         }
-        None => {}
+        update(credential, change.described)
+    });
+    match updated {
+        Some(Ok(answer)) => answer,
+        None => Err(model::NoSuchCredential {
+            credential: change.credential,
+        }
+        .into()),
     }
-    let credential = credential_mut(kept);
-    if let Some(username) = change.username {
-        credential.username = username;
-    }
-    update(credential, change.described)
 }
 
-pub fn remove(state: &mut proto::State, change: proto::RemoveCredential) -> Applied {
-    let at = at(state, &change.credential)?;
-    state.credentials.remove(at);
+pub fn remove(state: &mut State, change: proto::RemoveCredential) -> Applied {
+    at(state, &change.credential)?;
+    state.delete::<Credentials>(&change.credential);
     Ok(removed(change.credential))
 }
 
-pub fn refers_to(state: &proto::State, secret: &model::SecretRef) -> bool {
+pub fn refers_to(state: &State, secret: &model::SecretRef) -> bool {
     state
-        .credentials
-        .iter()
+        .table::<Credentials>()
+        .in_order()
         .filter_map(|kept| kept.credential.as_ref())
         .any(|credential| credential.secret.as_ref() == Some(secret))
 }
 
 pub fn signs_in(
-    state: &proto::State,
+    state: &State,
     credential: &str,
     image: &str,
 ) -> Result<proto::ImageCredentials, Refusal> {
-    let kept = &state.credentials[at(state, credential)?];
+    let kept = at(state, credential)?;
     let known = kept.credential.clone().unwrap_or_default();
     let wanted = registry_of(image);
     if known.registry != wanted {

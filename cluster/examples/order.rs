@@ -127,16 +127,10 @@ lists!(
     machines,
     disks,
     points,
-    hosts,
-    zones,
-    certificates,
-    stores,
-    keys,
     volumes,
     layers,
     taken,
     regions,
-    credentials,
 );
 
 fn reordered<T>(items: &mut [T], how: How, dice: &mut u64) {
@@ -342,7 +336,7 @@ mod tests {
 
     #[test]
     fn the_order_run_runs_and_reorders_every_held_kind() {
-        let all = super::tallied(&[7, 29, 141, 172, 333, 364], &[4], 300);
+        let all = super::tallied(&[7, 29, 74, 141, 172, 333, 364], &[4], 300);
         let tried: usize = all.values().map(|(tried, ..)| tried).sum();
         assert!(tried > 1_000, "the order run tried {tried} reorders");
         let maps_tried = all.keys().any(|(_, list, _)| *list == "(maps)");

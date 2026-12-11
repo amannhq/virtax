@@ -8,6 +8,7 @@ use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 use super::State;
 use super::access::{Attempts, Challenges, OwnNames, Pairings, Sessions};
 use super::derived::{Derived, LayerRef};
+use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
 use super::images::{Images, Makings, ReportedUpTo};
 use super::maps::{
     AskedOn, CallsOff, Carried, ControlApplies, ControlBuilds, PointsOn, PoolSizes, Pools,
@@ -201,7 +202,12 @@ held!(
     ranges: Table<Ranges>,
     ports: Table<Ports>,
     gateways: Table<Gateways>,
+    hosts: Table<Hosts>,
+    zones: Table<Zones>,
+    certificates: Table<Certificates>,
     own_names: Table<OwnNames>,
+    stores: Table<Stores>,
+    keys: Table<Keys>,
     challenges: Table<Challenges>,
     accounts: Table<Accounts>,
     segments: Listed<PoolPlaces>,
@@ -215,6 +221,7 @@ held!(
     reported: Table<ReportedUpTo>,
     carried: Table<Carried>,
     point_on: Table<PointsOn>,
+    credentials: Table<Credentials>,
     pools: Table<Pools>,
     pool_sizes: Table<PoolSizes>,
     called_off: Table<CallsOff>,

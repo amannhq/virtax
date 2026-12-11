@@ -100,17 +100,11 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
         machines,
         disks,
         points,
-        hosts,
-        zones,
-        certificates,
-        stores,
-        keys,
         volumes,
         layers,
         taken,
         regions,
-        image_names,
-        credentials
+        image_names
     );
     differ.extend(a.differing_tables(b));
     differ

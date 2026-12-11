@@ -9,7 +9,7 @@ use virtax_cluster::proto::{
     Certificate, CertificateFailed, CertificateIssued, Health, KeptCertificate, RangeUse,
     certificate, change::Change, learner,
 };
-use virtax_cluster::state::State;
+use virtax_cluster::state::{Certificates, Hosts, State, Zones};
 use x509_parser::pem::parse_x509_pem;
 
 use crate::acme;
@@ -120,9 +120,12 @@ fn provable(state: &State, hostnames: &[String], challenge: configuration::Chall
                 .in_order()
                 .any(|listener| listener.dns.is_some() && alive.contains(listener.node.as_str()));
             answered
-                && hostnames
-                    .iter()
-                    .all(|name| state.zones.iter().any(|zone| under(name, &zone.domain)))
+                && hostnames.iter().all(|name| {
+                    state
+                        .table::<Zones>()
+                        .in_order()
+                        .any(|zone| under(name, &zone.domain))
+                })
         }
         configuration::Challenge::Http01 => {
             let held = state
@@ -133,9 +136,9 @@ fn provable(state: &State, hostnames: &[String], challenge: configuration::Chall
                 .any(|held| alive.contains(held.by.as_str()));
             held && hostnames.iter().all(|name| {
                 state
-                    .hosts
-                    .iter()
-                    .any(|host| host.hostname == *name && host.resolves)
+                    .table::<Hosts>()
+                    .named(name)
+                    .is_some_and(|host| host.resolves)
             })
         }
     }
@@ -152,8 +155,8 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
             std::iter::once(answered)
                 .chain(hostnames.iter().map(|name| {
                     state
-                        .zones
-                        .iter()
+                        .table::<Zones>()
+                        .in_order()
                         .any(|zone| zone.delegated && under(name, &zone.domain))
                 }))
                 .collect()
@@ -168,9 +171,9 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
             std::iter::once(held)
                 .chain(hostnames.iter().map(|name| {
                     state
-                        .hosts
-                        .iter()
-                        .any(|host| host.hostname == *name && host.resolves)
+                        .table::<Hosts>()
+                        .named(name)
+                        .is_some_and(|host| host.resolves)
                 }))
                 .collect()
         }
@@ -191,8 +194,8 @@ fn way(
     }
     let handed = hostnames.iter().all(|name| {
         state
-            .zones
-            .iter()
+            .table::<Zones>()
+            .in_order()
             .any(|zone| zone.delegated && under(name, &zone.domain))
     });
     let wildcard = hostnames.iter().any(|name| name.starts_with("*."));
@@ -225,7 +228,8 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
         }
         let now = SystemTime::now();
         let whole = api.state();
-        for kept in whole.certificates.clone() {
+        let certificates = whole.table::<Certificates>().clone();
+        for kept in certificates.in_order().cloned() {
             let running_out = running_out(&kept, now);
             let Some(Certificate {
                 id,

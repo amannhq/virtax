@@ -139,17 +139,11 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         machines: one(),
         disks: one(),
         points: one(),
-        hosts: one(),
-        zones: one(),
-        certificates: one(),
-        stores: one(),
-        keys: one(),
         volumes: one(),
         layers: one(),
         taken: one(),
         regions: one(),
         image_names: 3,
-        credentials: one(),
         rules: 4,
     };
     let entries = [
@@ -240,6 +234,38 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         ),
         ("challenges", vec![proto::Http01::default().encode_to_vec()]),
         ("own_names", vec![proto::OwnName::default().encode_to_vec()]),
+        ("hosts", vec![proto::Host::default().encode_to_vec()]),
+        ("zones", vec![proto::Zone::default().encode_to_vec()]),
+        (
+            "certificates",
+            vec![
+                proto::KeptCertificate {
+                    certificate: Some(proto::Certificate::default()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "stores",
+            vec![
+                proto::KeptStore {
+                    store: Some(virtax_machine::proto::SecretStore::default()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "keys",
+            vec![
+                proto::KeptKey {
+                    key: Some(proto::ApiKey::default()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ],
+        ),
         ("making", vec![proto::Making::default().encode_to_vec()]),
         ("images", vec![proto::ImageLayer::default().encode_to_vec()]),
         (
@@ -249,6 +275,16 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         (
             "reported",
             vec![proto::ReportsUpTo::default().encode_to_vec()],
+        ),
+        (
+            "credentials",
+            vec![
+                proto::KeptCredential {
+                    credential: Some(virtax_machine::proto::RegistryCredential::default()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ],
         ),
     ];
     let reference = with_places(prost_whole_of(&rest, &accounts, &others, &entries), &one());

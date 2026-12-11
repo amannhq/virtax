@@ -1058,10 +1058,9 @@ impl nodes_server::Nodes for Nodes {
             .repository
             .agreed()
             .1
-            .keys
-            .iter()
+            .table::<crate::state::Keys>()
+            .of_person(&of)
             .filter_map(|kept| kept.key.clone())
-            .filter(|key| key.of == of)
             .collect();
         Ok(Response::new(crate::proto::KeysAnswer { keys }))
     }
