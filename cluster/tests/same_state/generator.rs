@@ -1944,20 +1944,20 @@ impl Log {
     }
 }
 
-/// The state a run of `seed` begins from, at `rules`: an empty one for
+/// The state a run of `seed` begins from, at `rules`, whole as a keep
+/// writes it (the places beside the rest, at their field's number, since
+/// the agreed state's Rust type may have no field for them): an empty one for
 /// seeds 1 to 4 (and every seed below 10 but those), and for seeds 5 to 8 a
 /// state as builds before the cluster held each place once may have left:
 /// places listed twice (some with the same holder and use, some free),
 /// places held by a worker that is no member, and for seeds 7 and 8 a place
 /// off the grid of every worker's segments and one beyond a pebibyte.
 pub fn start(rules: u32, seed: u64) -> Vec<u8> {
-    use prost::Message;
     if !(5..=8).contains(&seed) && seed < 10 {
-        return proto::State {
+        return prost::Message::encode_to_vec(&proto::State {
             rules,
             ..Default::default()
-        }
-        .encode_to_vec();
+        });
     }
     let place = |on: &str, at: u64, r#use: proto::segment::Use| proto::Segment {
         on: String::from(on),
@@ -1996,31 +1996,33 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
     }
     let mut state = proto::State {
         rules,
-        segments,
         ..Default::default()
     };
     let mut volumes = Vec::new();
     if matches!(seed, 6..=8) || seed >= 10 {
         volumes = seeded_beside(&mut state);
     }
-    let mut whole = state.encode_to_vec();
-    let number = proto::STATE_FIELDS
-        .iter()
-        .find(|(name, _)| *name == "volumes")
-        .map(|(_, number)| *number)
-        .expect("the agreed state has volumes");
+    let mut whole = prost::Message::encode_to_vec(&state);
     for volume in &volumes {
-        prost::encoding::message::encode(number, volume, &mut whole);
+        prost::encoding::message::encode(VOLUMES_FIELD, volume, &mut whole);
+    }
+    for segment in &segments {
+        prost::encoding::message::encode(PLACES_FIELD, segment, &mut whole);
     }
     whole
 }
+
+/// The agreed state's field number of its volumes.
+const VOLUMES_FIELD: u32 = 15;
+
+/// The agreed state's field number of its places.
+const PLACES_FIELD: u32 = 16;
 
 /// What a state kept by builds before the refusals that keep them out may
 /// hold beside its places: two images made and named by no volume, so that
 /// both get a fresh name in one pass; two zones, one inside the other; and
 /// every address of a range for ports held by two nodes. The images'
-/// volumes, which the agreed state's Rust type has no field for, are given
-/// back.
+/// volumes are given back, to be written at their field.
 fn seeded_beside(state: &mut proto::State) -> Vec<proto::Volume> {
     let mut volumes = Vec::new();
     for name in ["a", "b", "c"] {
