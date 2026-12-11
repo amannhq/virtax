@@ -481,3 +481,25 @@ fn an_updated_point_is_answered_as_written() {
         );
     }
 }
+
+/// A hibernation called off drops only what is tied to its own machine:
+/// another machine's hibernation, tied to that machine, stays.
+#[test]
+fn a_hibernation_dropped_keeps_what_another_machine_s_hibernation_took() {
+    let mut state = holding(
+        proto::State {
+            machines: vec![
+                placed("mch_1", Phase::Running),
+                placed("mch_2", Phase::Running),
+            ],
+            ..Default::default()
+        },
+        [],
+        [
+            taken("mch_1.hibernate.1", "mch_1", false),
+            taken("mch_2.hibernate.1", "mch_2", false),
+        ],
+    );
+    drop_hibernation(&mut state, 0);
+    assert_eq!(taken_points(&state), ["mch_2.hibernate.1"]);
+}
