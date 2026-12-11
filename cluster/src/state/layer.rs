@@ -266,7 +266,9 @@ impl State {
     /// answers it wrote takes the holding's place, with what it fed and its
     /// note in what is touched, as [`State::put`] notes a table's: a `write`
     /// that answers `None`, or panics, leaves the state as it was, whatever
-    /// it did to its copy.
+    /// it did to its copy. Nothing checks that `write` wrote at `key`: a
+    /// row written elsewhere would be fed and noted under `key`, so a
+    /// holding's writes give `write` the key they write at.
     pub(crate) fn write<K: Registered>(
         &mut self,
         key: K::Key,
