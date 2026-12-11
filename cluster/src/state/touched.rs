@@ -101,6 +101,14 @@ impl Touched {
         self.slots.then(later.slots);
     }
 
+    /// Every kind taken in whole: what a store must write to hold a state
+    /// it holds nothing of, or one put in place of what it held.
+    pub fn every_kind() -> Self {
+        let mut touched = Self::default();
+        drop(super::Tables::none(&mut touched));
+        touched
+    }
+
     pub(super) fn whole<K: Registered>(&mut self) {
         *K::touched_mut(self) = Some(Rows::Whole);
     }
