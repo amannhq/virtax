@@ -143,7 +143,11 @@ async fn a_left_over_kept_while_others_are_swept_does_not_wait_for_their_removal
         RegionName::from("left-1"),
         (Vec::new(), MemoryLayerName::from("left-1.own")),
     );
-    shared.leave_over(&MachineId::from("m-1"), &region("left-1"));
+    shared.leave_over(
+        &MachineId::from("m-1"),
+        &region("left-1"),
+        durable::Keeping::Synced,
+    );
     memory.0.lock().unwrap().gives_up_takes = Some(Duration::from_millis(400));
     let sweeping = {
         let shared = Arc::clone(&shared);
@@ -151,7 +155,11 @@ async fn a_left_over_kept_while_others_are_swept_does_not_wait_for_their_removal
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
     let started = Instant::now();
-    shared.leave_over(&MachineId::from("m-2"), &region("left-2"));
+    shared.leave_over(
+        &MachineId::from("m-2"),
+        &region("left-2"),
+        durable::Keeping::Synced,
+    );
     let took = started.elapsed();
     sweeping.join().unwrap();
     assert!(
@@ -464,7 +472,11 @@ async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_m
     );
     let receiving = {
         let (shared, id) = (Arc::clone(&shared), id.clone());
-        tokio::spawn(async move { shared.receive(&id, &BTreeSet::new()).await })
+        tokio::spawn(async move {
+            shared
+                .receive(&id, &BTreeSet::new(), durable::Keeping::Synced)
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(

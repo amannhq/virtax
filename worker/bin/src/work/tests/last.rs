@@ -21,6 +21,7 @@ struct Coming {
     stop: CancellationToken,
     working: tokio::task::JoinHandle<anyhow::Result<()>>,
     shared: Arc<crate::work::Shared<Local, FakeProcesses>>,
+    steps: Arc<durable::recording::Recording>,
 }
 
 async fn coming() -> Coming {
@@ -150,6 +151,8 @@ async fn coming_shaped(built: Option<vmm::AsBuilt>, shape: impl FnOnce(&mut Stat
     })
     .unwrap()
     .answering(asked);
+    let steps = Arc::new(durable::recording::Recording::default());
+    let worker = worker.with_steps(steps.clone());
     let shared = worker.shared();
     let working = tokio::spawn(worker.work(stop.clone()));
     let tap = crate::vmm::tap_name("vx", "m", "eth0");
@@ -199,6 +202,7 @@ async fn coming_shaped(built: Option<vmm::AsBuilt>, shape: impl FnOnce(&mut Stat
         stop,
         working,
         shared,
+        steps,
     }
 }
 
@@ -392,6 +396,9 @@ async fn a_machine_whose_last_came_runs_on_being_told_with_the_memory_and_state_
         coming.local.state().machines[&MachineId::from("m")].phase,
         Phase::Running
     );
+    coming
+        .steps
+        .held_still_window_holds(&coming._directory.path().join("held.json"));
     coming.ran_from_its_last();
     coming.end().await;
 }

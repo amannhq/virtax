@@ -164,6 +164,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         };
         let still = Instant::now();
+        self.steps.held_still(durable::Edge::Starts);
         self.progress(id, to, crate::progress::Step::SwitchingOver);
         tracing::info!(%id, %to, "moving the machine: it is held still for the switch, with no point");
         match self
@@ -290,6 +291,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.keep_held(durable::Keeping::InHeldStill);
         let ran = self.tell_run(id, to, at).await;
         let held = still.elapsed();
+        self.held_still_ends();
         if ran.is_some() && carrying == redirect::Carrying::Ahead {
             self.shared.catch_up(id, wanted, to).await;
         }

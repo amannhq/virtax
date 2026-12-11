@@ -251,6 +251,10 @@ pub(super) struct Handed {
     /// it once its move's own asking was over, the reason it gave, and
     /// whether it let it go once worker-1 ran it.
     pub(super) kept: Option<Kept>,
+    /// The steps worker-0 took on the files it reads again when it starts.
+    pub(super) steps: Arc<durable::recording::Recording>,
+    /// Where worker-0 keeps what it holds.
+    pub(super) held: PathBuf,
 }
 
 /// What worker-0 kept of a machine that moved and was not run.
@@ -497,6 +501,8 @@ pub(super) async fn hand_over_shaped(
         nets: nets(),
     })
     .unwrap();
+    let steps = Arc::new(durable::recording::Recording::default());
+    let worker = worker.with_steps(steps.clone());
     let working_stop = CancellationToken::new();
     let worker = match name.starts_with("prepared-each") {
         true => worker.with_move_connections(virtax_cluster::configuration::MoveConnections::Each),
@@ -763,6 +769,8 @@ pub(super) async fn hand_over_shaped(
         redirects,
         stayed,
         took,
+        steps,
+        held: directory.path().join("held.json"),
     }
 }
 

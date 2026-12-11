@@ -64,8 +64,11 @@ async fn a_move_to_a_worker_with_a_vmm_built_ahead_switches_as_one_change_with_n
         here,
         state,
         redirects,
+        steps,
+        held,
         ..
     } = hand_over_named("prepared-m", Some(built())).await;
+    steps.held_still_window_holds(&held);
     disk_orders_come_to(&here, "prepared-m", &["give up"]).await;
     let here = here.lock().unwrap();
     assert_eq!(

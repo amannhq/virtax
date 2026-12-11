@@ -455,16 +455,16 @@ impl Held {
         }
     }
 
-    fn store(&self, path: &Path, keeping: durable::Keeping) -> anyhow::Result<()> {
+    fn store(
+        &self,
+        path: &Path,
+        steps: &dyn durable::Steps,
+        keeping: durable::Keeping,
+    ) -> anyhow::Result<()> {
         if let Some(directory) = path.parent() {
             std::fs::create_dir_all(directory)?;
         }
-        durable::replace(
-            &durable::Disk,
-            path,
-            &serde_json::to_vec_pretty(self)?,
-            keeping,
-        )?;
+        durable::replace(steps, path, &serde_json::to_vec_pretty(self)?, keeping)?;
         Ok(())
     }
 }
@@ -829,6 +829,7 @@ struct Shared<C, P> {
     forgets: Mutex<left_over::Forgets>,
     /// When each machine's refused forgets were last tried.
     refused_tried: Mutex<BTreeMap<MachineId, Instant>>,
+    steps: Arc<dyn durable::Steps>,
     /// One lock for each machine whose pages are being received: making its
     /// regions here, which may wait for an earlier attempt's write or for
     /// layers brought from the pool, holds that machine's lock alone, never
@@ -1125,7 +1126,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     }
 
     /// Counts one more switch's rest, and keeps the rests beside the held
-    /// record, for the first move after this worker starts again.
+    /// record, for the first move after this worker starts again. The file is
+    /// written in place and not synced: one lost or cut by a power loss is
+    /// ignored, the next move counts on the constant rest, and no switch owes
+    /// anything to it.
     fn switched(&self, rest: Duration) {
         if rest.is_zero() || rest >= self.still_at_most {
             tracing::warn!(
@@ -1808,6 +1812,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                 regions_removed: std::sync::atomic::AtomicU64::new(0),
                 forgets: Mutex::new(left_over::Forgets::default()),
                 refused_tried: Mutex::new(BTreeMap::new()),
+                steps: Arc::new(durable::Disk),
                 receives: Mutex::new(BTreeMap::new()),
                 silences: Silences::default(),
                 #[cfg(test)]
@@ -1861,6 +1866,12 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
     /// given.
     /// Shares with whoever else asks this worker of its machines which ones
     /// are landing here.
+    #[cfg(test)]
+    pub fn with_steps(mut self, steps: Arc<dyn durable::Steps>) -> Self {
+        self.shared_mut().steps = steps;
+        self
+    }
+
     pub fn with_landing(mut self, landing: Landing) -> Self {
         self.shared_mut().landing = landing;
         self
@@ -4048,11 +4059,26 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
     fn keep_held(&self, keeping: durable::Keeping) {
         let (kept, left) = {
             let held = lock(&self.held);
-            (held.store(&self.parts.paths.held, keeping), held.left())
+            (
+                held.store(&self.parts.paths.held, &*self.steps, keeping),
+                held.left(),
+            )
         };
         self.parts.link.heard.keep_left(left);
         if let Err(error) = kept {
             tracing::error!("cannot keep what the worker holds: {error:#}");
+        }
+    }
+
+    /// Where a move's held-still window ends: what was written in it unsynced
+    /// is synced before anything else, so that a power loss keeps it.
+    fn held_still_ends(&self) {
+        self.steps.held_still(durable::Edge::Ends);
+        let held = &self.parts.paths.held;
+        if let Err(error) = durable::settle(&*self.steps, &[held, &left_over::path(held)]) {
+            tracing::error!(
+                "what the worker holds is not synced as a held-still window ends: {error:#}"
+            );
         }
     }
 
@@ -4541,7 +4567,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         } else {
             BTreeSet::new()
         };
-        self.receive(&id, &over).await?;
+        self.receive(&id, &over, durable::Keeping::Synced).await?;
         if !over.is_empty()
             && let Some(receiving) = self.receiving.lock().await.get_mut(&id)
         {
@@ -4704,6 +4730,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         self: &Arc<Self>,
         id: &MachineId,
         over: &BTreeSet<MemoryLayerName>,
+        keeping: durable::Keeping,
     ) -> anyhow::Result<()> {
         let machine = self.receive_lock(id);
         let _receiving = machine.lock().await;
@@ -4717,7 +4744,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             // A removal frees the region's pages: not on a thread of the
             // runtime every machine's work shares.
             let (shared, id) = (Arc::clone(self), id.clone());
-            blocking(move || shared.remove_left_over(&id)).await?;
+            blocking(move || shared.remove_left_over(&id, keeping)).await?;
         }
         laying::drained(&self.attempt_of(id)).await?;
         let started = Instant::now();
@@ -4788,7 +4815,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             );
         }
         for region in &made {
-            self.leave_over(id, region);
+            self.leave_over(id, region, keeping);
         }
         #[cfg(test)]
         if lock(&self.expecting)
@@ -5081,7 +5108,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             {
                 Ok(Outcome::InUse) => {
                     tracing::warn!(%id, region = %region.name, "a region made for a coming machine's pages is still in use and is left over: it is removed once nothing maps it");
-                    self.leave_over(id, region);
+                    self.leave_over(id, region, durable::Keeping::Synced);
                 }
                 Ok(Outcome::Done | Outcome::Missing) => {
                     removed.push(left_over::LeftOver {
@@ -5132,6 +5159,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         mut rest: tonic::Streaming<crate::proto::LastChunk>,
     ) -> anyhow::Result<u64> {
         let started = Instant::now();
+        self.steps.held_still(durable::Edge::Starts);
         let id = MachineId::from(first.machine.as_str());
         let (part, parts) = (first.part, first.parts.max(1));
         if part >= parts {
@@ -5140,7 +5168,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if part == 0 && first.state.is_empty() {
             bail!("the last of machine {id} carries no state");
         }
-        self.receive(&id, &BTreeSet::new()).await?;
+        self.receive(&id, &BTreeSet::new(), durable::Keeping::InHeldStill)
+            .await?;
         let made = started.elapsed();
         let memory = memory_name(&id);
         let state = Saved(first.state.clone());
@@ -6962,6 +6991,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                     regions: held.regions.iter().map(HeldRegion::region).collect(),
                 });
                 tracing::info!(%id, "the machine runs");
+                self.held_still_ends();
                 self.arriving(id, false);
                 let held = lock(&self.held).0.get(id).cloned();
                 if let Some(held) = held {
@@ -7995,6 +8025,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         }
         tracing::info!(%id, %to, why = %through.says(), "the move switches through a point");
         let still = Instant::now();
+        self.steps.held_still(durable::Edge::Starts);
         self.progress(id, to, crate::progress::Step::SwitchingOver);
         tracing::info!(%id, %to, "moving the machine: it is held still");
         let handed = match self
@@ -8006,6 +8037,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 tracing::warn!(%id, %to, "the move is called off: {why:#}");
                 self.stay(id, wanted, to, &format!("{why:#}"), Some(&point))
                     .await;
+                self.held_still_ends();
                 return Ok(());
             }
         };
@@ -8265,6 +8297,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         }
         let told = still.elapsed();
+        self.held_still_ends();
         let still_us = ran_ago_us.map(|ago| still_for(told, ago));
         if let Some((collected, sent, ready_us, lasted)) = last {
             tracing::info!(
