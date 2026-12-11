@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use virtax_cluster::proto::{self, Change, CreateNetwork, change};
+use virtax_cluster::state::Networks;
 use virtax_machine::proto as model;
 
 #[allow(
@@ -213,7 +214,7 @@ async fn a_learner_whose_copy_was_lost_learns_everything_again() {
         let second = propose(&control.cluster, network("net-2")).await;
         reached(&again.cluster, second).await;
         let (_, state) = again.cluster.repository().agreed();
-        assert_eq!(state.networks.len(), 3);
+        assert_eq!(state.table::<Networks>().len(), 3);
         again.stop.cancel();
         control.stop.cancel();
     })
@@ -282,7 +283,7 @@ async fn a_learner_on_an_empty_copy_is_told_of_the_state_a_snapshot_gives_it_wit
         );
         assert!(told >= last);
         let (_, state) = again.cluster.repository().agreed();
-        assert_eq!(state.networks.len(), 2);
+        assert_eq!(state.table::<Networks>().len(), 2);
         again.stop.cancel();
         control.stop.cancel();
     })
@@ -507,6 +508,64 @@ fn access_and_names() -> Vec<Change> {
     .collect()
 }
 
+/// A range held by an ingress node that answers DNS, and a port and a
+/// gateway taken from it.
+fn public() -> Vec<Change> {
+    use virtax_cluster::proto::{
+        Allocation, CreateGateway, Dns, HoldAddresses, Protocol, RangeConfig, RangeHeld, RangeUse,
+        gateway::HostKey,
+    };
+    let range = RangeConfig {
+        name: "edge".to_owned(),
+        r#use: RangeUse::Ports.into(),
+        blocks: vec!["203.0.113.0/30".to_owned()],
+        only: Vec::new(),
+    };
+    let ask = |seed| Allocation {
+        range: Some(range.clone()),
+        protocol: Protocol::Tcp.into(),
+        address: None,
+        port: None,
+        seed,
+    };
+    [
+        change::Change::HoldAddresses(HoldAddresses {
+            node: "ingress-0".to_owned(),
+            held: vec![RangeHeld {
+                range: "edge".to_owned(),
+                address: "203.0.113.1".to_owned(),
+                r#use: RangeUse::Ports.into(),
+                blocks: range.blocks.clone(),
+                only: Vec::new(),
+            }],
+            dns: Some(Dns {
+                name: "ns.example.com".to_owned(),
+                address: "203.0.113.1".to_owned(),
+            }),
+        }),
+        change::Change::AllocatePort(virtax_cluster::proto::AllocatePort {
+            id: "prt_1".to_owned(),
+            ask: Some(ask(1)),
+            ..Default::default()
+        }),
+        change::Change::CreateGateway(CreateGateway {
+            id: "gtw_1".to_owned(),
+            ask: Some(ask(2)),
+            host_key: Some(HostKey {
+                key: "ssh-ed25519 host".to_owned(),
+                fingerprint: "SHA256:host".to_owned(),
+            }),
+            sealed_host_key: vec![1, 2, 3],
+            ..Default::default()
+        }),
+    ]
+    .into_iter()
+    .map(|change| Change {
+        change: Some(change),
+    })
+    .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -573,6 +632,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         }
         for name in ["worker-9", "ingress-9"] {
             propose(&control.cluster, joined(name)).await;
+        }
+        for change in public() {
+            propose(&control.cluster, change).await;
         }
         for disk in ["dsk-a", "dsk-b"] {
             propose(&control.cluster, from_image(disk)).await;

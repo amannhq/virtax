@@ -457,7 +457,6 @@ fn around() -> proto::State {
     rest.machines.push(proto::Placed::default());
     rest.keys.push(proto::KeptKey::default());
     rest.volumes.push(proto::Volume::default());
-    rest.listeners.push(proto::Listener::default());
     rest.stores.push(proto::KeptStore::default());
     rest
 }

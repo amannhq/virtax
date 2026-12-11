@@ -123,6 +123,7 @@ mod layer;
 pub mod maps;
 pub mod listed;
 pub mod members;
+pub mod networks;
 pub mod places;
 pub mod table;
 pub mod touched;
@@ -144,6 +145,10 @@ pub use maps::{
 };
 pub use listed::{Beside, Listed, Listing};
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
+pub use networks::{
+    GatewayByKey, GatewayByMachine, GatewayIndexes, Gateways, Listeners, Networks, PortByMachine,
+    PortIndexes, Ports, Ranges,
+};
 pub use places::{Places, PoolPlaces, first_places_missed};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;

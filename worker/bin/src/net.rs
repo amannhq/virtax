@@ -216,15 +216,18 @@ fn net_address(state: &cluster::State, machine: &str, net: &str) -> Option<Ipv4A
         })
 }
 
-fn replies(state: &cluster::State, hosts: &[(&str, Ipv4Addr, HostKind)]) -> Vec<ReplyRoute> {
+fn replies(
+    state: &virtax_cluster::state::State,
+    hosts: &[(&str, Ipv4Addr, HostKind)],
+) -> Vec<ReplyRoute> {
     state
-        .ports
-        .iter()
+        .table::<virtax_cluster::state::Ports>()
+        .in_order()
         .filter_map(|public| {
             let to = public.to.as_ref()?;
             let holder = state
-                .ranges
-                .iter()
+                .table::<virtax_cluster::state::Ranges>()
+                .in_order()
                 .flat_map(|range| &range.held)
                 .find(|held| held.address == public.address)?;
             let ingress = hosts
@@ -573,27 +576,9 @@ mod tests {
 
     #[test]
     fn what_a_public_port_points_at_answers_back_through_its_ingress_node() {
-        let state = with_members(
+        let mut state = with_members(
             virtax_cluster::state::State::from(cluster::State {
                 machines: vec![machine("mch_a", "worker-0", "10.64.0.2")],
-                ranges: vec![cluster::Range {
-                    held: vec![cluster::range::Held {
-                        address: "203.0.113.7".into(),
-                        by: "ingress-0".into(),
-                    }],
-                    ..Default::default()
-                }],
-                ports: vec![cluster::PublicPort {
-                    address: "203.0.113.7".into(),
-                    port: 443,
-                    protocol: cluster::Protocol::Tcp.into(),
-                    to: Some(cluster::Target {
-                        machine: "mch_a".into(),
-                        net: "eth0".into(),
-                        port: 8443,
-                    }),
-                    ..Default::default()
-                }],
                 ..Default::default()
             }),
             vec![
@@ -609,6 +594,24 @@ mod tests {
                 },
             ],
         );
+        let Ok(_) = state.put::<virtax_cluster::state::Ranges>(cluster::Range {
+            held: vec![cluster::range::Held {
+                address: "203.0.113.7".into(),
+                by: "ingress-0".into(),
+            }],
+            ..Default::default()
+        });
+        let Ok(_) = state.put::<virtax_cluster::state::Ports>(cluster::PublicPort {
+            address: "203.0.113.7".into(),
+            port: 443,
+            protocol: cluster::Protocol::Tcp.into(),
+            to: Some(cluster::Target {
+                machine: "mch_a".into(),
+                net: "eth0".into(),
+                port: 8443,
+            }),
+            ..Default::default()
+        });
         let routes = routes(&state, 1, &"worker-0".into(), &|_, _| "tap".into());
         assert_eq!(
             routes.replies,

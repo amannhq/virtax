@@ -2058,7 +2058,7 @@ impl Log {
 }
 
 /// The state a run of `seed` begins from, at `rules`, whole as a keep
-/// writes it (the places beside the rest, at their field's number, since
+/// writes it (the places and ranges beside the rest, at their fields' numbers, since
 /// the agreed state's Rust type may have no field for them): an empty one for
 /// seeds 1 to 4 (and every seed below 10 but those), and for seeds 5 to 8 a
 /// state as builds before the cluster held each place once may have left:
@@ -2143,13 +2143,20 @@ const IMAGES_FIELD: u32 = 22;
 /// type may have no field for.
 #[derive(Default)]
 struct Beside {
+    ranges: Vec<proto::Range>,
     making: Vec<proto::Making>,
     images: Vec<proto::ImageLayer>,
 }
 
+/// The agreed state's field number of its ranges.
+const RANGES_FIELD: u32 = 6;
+
 impl Beside {
     /// `whole` with these listed after it, at their fields' numbers.
     fn written_after(&self, mut whole: Vec<u8>) -> Vec<u8> {
+        for range in &self.ranges {
+            prost::encoding::message::encode(RANGES_FIELD, range, &mut whole);
+        }
         for making in &self.making {
             prost::encoding::message::encode(MAKING_FIELD, making, &mut whole);
         }
@@ -2228,7 +2235,7 @@ fn seeded_beside(state: &mut proto::State) -> Beside {
         });
     }
     for (name, by) in [("ports", "i1"), ("ports-b", "w1")] {
-        state.ranges.push(proto::Range {
+        beside.ranges.push(proto::Range {
             name: String::from(name),
             r#use: proto::RangeUse::Ports as i32,
             blocks: vec![String::from("203.0.113.0/28")],

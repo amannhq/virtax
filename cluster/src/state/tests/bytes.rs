@@ -137,12 +137,8 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     }
     let rest = proto::State {
         machines: one(),
-        networks: one(),
         disks: one(),
         points: one(),
-        ranges: one(),
-        ports: one(),
-        gateways: one(),
         hosts: one(),
         zones: one(),
         certificates: one(),
@@ -153,7 +149,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         taken: one(),
         regions: one(),
         image_names: 3,
-        listeners: one(),
         credentials: one(),
         rules: 4,
     };
@@ -216,6 +211,22 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             vec![super::members::worker("w1").encode_to_vec()],
         ),
         (
+            "networks",
+            vec![virtax_machine::proto::Network::default().encode_to_vec()],
+        ),
+        ("ranges", vec![proto::Range::default().encode_to_vec()]),
+        ("ports", vec![proto::PublicPort::default().encode_to_vec()]),
+        (
+            "gateways",
+            vec![
+                proto::KeptGateway {
+                    gateway: Some(proto::Gateway::default()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
             "sessions",
             vec![proto::KeptSession::default().encode_to_vec()],
         ),
@@ -231,6 +242,10 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         ("own_names", vec![proto::OwnName::default().encode_to_vec()]),
         ("making", vec![proto::Making::default().encode_to_vec()]),
         ("images", vec![proto::ImageLayer::default().encode_to_vec()]),
+        (
+            "listeners",
+            vec![proto::Listener::default().encode_to_vec()],
+        ),
         (
             "reported",
             vec![proto::ReportsUpTo::default().encode_to_vec()],

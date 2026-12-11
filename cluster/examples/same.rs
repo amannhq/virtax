@@ -98,12 +98,8 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
     part!(
         rules,
         machines,
-        networks,
         disks,
         points,
-        ranges,
-        ports,
-        gateways,
         hosts,
         zones,
         certificates,
@@ -114,7 +110,6 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
         taken,
         regions,
         image_names,
-        listeners,
         credentials
     );
     differ.extend(a.differing_tables(b));

@@ -123,8 +123,11 @@ fn differs(view: &State, want: &State, what: &str) {
     if view.table::<crate::state::Members>() != want.table::<crate::state::Members>() {
         println!("rv: {what}: differs in members");
     }
+    if view.table::<crate::state::Networks>() != want.table::<crate::state::Networks>() {
+        println!("rv: {what}: differs in networks");
+    }
     part!(
-        machines, networks, disks, points, volumes, layers, taken, regions
+        machines, disks, points, volumes, layers, taken, regions
     );
     macro_rules! table {
         ($($kind:ident),*) => { $( if view.table::<$kind>() != want.table::<$kind>() { println!("rv: {what}: differs in {}", stringify!($kind)); } )* };

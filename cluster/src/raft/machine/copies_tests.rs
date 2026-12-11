@@ -707,9 +707,9 @@ async fn a_change_applied_before_an_error_is_in_what_readers_get_after_the_next_
             .shared()
             .current()
             .state
-            .networks
-            .iter()
-            .any(|network| network.id == "n-four"),
+            .table::<crate::state::Networks>()
+            .get(&String::from("n-four"))
+            .is_some(),
         "readers have the change applied before the error"
     );
     let next = vec![entry(6, change(6, &mut dice))];

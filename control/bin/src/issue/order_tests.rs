@@ -1,5 +1,12 @@
 use super::*;
 use virtax_cluster::proto::{Dns, Ingress, Learner, Listener, Member, Range, Zone, range::Held};
+use virtax_cluster::state::{Listeners, Ranges};
+
+/// `state` with the one listener of [`listener`].
+fn listening(mut state: State) -> State {
+    let Ok(_) = state.put::<Listeners>(listener());
+    state
+}
 
 /// A state of `rest` with `members` put in their order.
 fn with_members(
@@ -51,13 +58,12 @@ const DNS: configuration::Challenge = configuration::Challenge::Dns01;
 
 #[test]
 fn a_name_in_no_zone_is_not_ordered() {
-    let state = with_members(
+    let state = listening(with_members(
         virtax_cluster::state::State::from(virtax_cluster::proto::State {
-            listeners: vec![listener()],
             ..Default::default()
         }),
         vec![ingress(Health::Alive)],
-    );
+    ));
     assert!(!provable(&state, &names(), DNS));
 }
 
@@ -71,21 +77,20 @@ fn a_zone_with_no_live_dns_listener_is_not_ordered() {
         vec![ingress(Health::Alive)],
     );
     assert!(!provable(&state, &names(), DNS));
-    state.listeners.push(listener());
+    let Ok(_) = state.put::<Listeners>(listener());
     let Ok(_) = state.put::<virtax_cluster::state::Members>(ingress(Health::Dead));
     assert!(!provable(&state, &names(), DNS));
 }
 
 #[test]
 fn a_zone_and_a_live_dns_listener_are_ordered_once() {
-    let state = with_members(
+    let state = listening(with_members(
         virtax_cluster::state::State::from(virtax_cluster::proto::State {
             zones: vec![zone()],
-            listeners: vec![listener()],
             ..Default::default()
         }),
         vec![ingress(Health::Alive)],
-    );
+    ));
     assert!(provable(&state, &names(), DNS));
     assert!(due(true, false, None, false));
     assert!(due(true, false, Some(Duration::from_secs(1)), false));
@@ -103,17 +108,17 @@ fn http_is_proven_only_with_a_live_ingress_node_that_holds_a_hosts_address() {
     let http = configuration::Challenge::Http01;
     let mut state = with_members(
         virtax_cluster::state::State::from(virtax_cluster::proto::State {
-            ranges: vec![range.clone()],
             ..Default::default()
         }),
         vec![ingress(Health::Alive)],
     );
+    let Ok(_) = state.put::<Ranges>(range.clone());
     assert!(
         !provable(&state, &names(), http),
         "a ports range proves nothing"
     );
     range.set_use(RangeUse::Hosts);
-    state.ranges = vec![range];
+    let Ok(_) = state.put::<Ranges>(range);
     state.hosts = names()
         .into_iter()
         .map(|hostname| virtax_cluster::proto::Host {
@@ -169,14 +174,13 @@ fn a_failed_order_is_tried_again_at_once_when_what_it_failed_for_changed() {
         "the name resolves now"
     );
     let dns = configuration::Challenge::Dns01;
-    let mut state = with_members(
+    let mut state = listening(with_members(
         virtax_cluster::state::State::from(virtax_cluster::proto::State {
             zones: vec![zone()],
-            listeners: vec![listener()],
             ..Default::default()
         }),
         vec![ingress(Health::Alive)],
-    );
+    ));
     let failed_with = grounds(&state, &names(), dns);
     assert_eq!(
         grounds(&state, &names(), dns),

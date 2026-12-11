@@ -14,6 +14,7 @@ use super::maps::{
 };
 use super::listed::Listed;
 use super::members::Members;
+use super::networks::{Gateways, Listeners, Networks, Ports, Ranges};
 use super::places::PoolPlaces;
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
@@ -196,6 +197,10 @@ macro_rules! held {
 
 held!(
     members: Table<Members>,
+    networks: Table<Networks>,
+    ranges: Table<Ranges>,
+    ports: Table<Ports>,
+    gateways: Table<Gateways>,
     own_names: Table<OwnNames>,
     challenges: Table<Challenges>,
     accounts: Table<Accounts>,
@@ -205,6 +210,7 @@ held!(
     pairings: Table<Pairings>,
     making: Table<Makings>,
     images: Table<Images>,
+    listeners: Table<Listeners>,
     control_builds: Table<ControlBuilds>,
     reported: Table<ReportedUpTo>,
     carried: Table<Carried>,

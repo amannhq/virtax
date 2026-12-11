@@ -7,8 +7,8 @@ use virtax_machine::proto as model;
 use crate::proto;
 use crate::state::{
     AskOn, AskedOn, ByHidden, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,
-    ControlApplies, ControlBuild, ControlBuilds, Members, PointOn, PointsOn, Pools, State,
-    is_worker, member_name,
+    ControlApplies, ControlBuild, ControlBuilds, Listeners, Members, Networks, PointOn, PointsOn,
+    Pools, Ranges, State, is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -623,8 +623,13 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::LeaderElected(_) => Ok(Answer::of(&proto::Noted {})),
         Change::CreateNetwork(change) => create_network(state, change),
         Change::UpdateNetwork(change) => {
-            let at = network_at(state, &change.network)?;
-            update(&mut state.networks[at], change.described)
+            match state.update::<Networks, Applied>(&change.network, |network| {
+                update(network, change.described)
+            }) {
+                Some(Ok(applied)) => applied,
+                Some(Err(never)) => match never {},
+                None => Err(no_such_network(&change.network)),
+            }
         }
         Change::RemoveNetwork(change) => remove_network(state, change),
         Change::CreateDisk(change) => create_disk(state, change),
@@ -824,17 +829,18 @@ fn removed(id: String) -> Answer {
     Answer::of(&proto::Removed { removed: id })
 }
 
-fn network_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
+fn no_such_network(id: &str) -> Refusal {
+    model::NoSuchNetwork {
+        network: String::from(id),
+    }
+    .into()
+}
+
+fn network_of<'a>(state: &'a State, id: &str) -> Result<&'a model::Network, Refusal> {
     state
-        .networks
-        .iter()
-        .position(|network| network.id == id)
-        .ok_or_else(|| {
-            model::NoSuchNetwork {
-                network: String::from(id),
-            }
-            .into()
-        })
+        .table::<Networks>()
+        .get(&String::from(id))
+        .ok_or_else(|| no_such_network(id))
 }
 
 fn disk_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
@@ -1004,15 +1010,9 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
         }
     }
     state.delete::<crate::state::ReportedUpTo>(&change.node);
-    if state
-        .listeners
-        .iter()
-        .any(|listener| listener.node == change.node)
-    {
-        let before = state.listeners.clone();
-        state
-            .listeners
-            .retain(|listener| listener.node != change.node);
+    if state.table::<Listeners>().get(&change.node).is_some() {
+        let before = listeners(state);
+        state.delete::<Listeners>(&change.node);
         public::refresh_name_servers(state, &before);
     }
     Ok(Answer::of(&proto::Left { left: change.node }))
@@ -1056,9 +1056,15 @@ fn settle_drains(state: &mut State) {
     }
 }
 
+/// Every node that answers DNS, in blob order: what refreshing the name
+/// servers takes out before it writes them again.
+fn listeners(state: &State) -> Vec<proto::Listener> {
+    state.table::<Listeners>().in_order().cloned().collect()
+}
+
 fn fresh_id(state: &State, id: &str) -> Result<(), Refusal> {
     given(id, "a new id")?;
-    let taken = state.networks.iter().any(|thing| thing.id == id)
+    let taken = state.table::<Networks>().get(&String::from(id)).is_some()
         || state
             .credentials
             .iter()
@@ -1094,7 +1100,7 @@ fn create_network(state: &mut State, change: proto::CreateNetwork) -> Applied {
         ..Default::default()
     };
     described(&mut network, by);
-    state.networks.push(network.clone());
+    let Ok(_) = state.put::<Networks>(network.clone());
     Ok(Answer::of(&network))
 }
 
@@ -1126,8 +1132,8 @@ fn device_name(kind: &model::device::Kind) -> &str {
     }
 }
 
-fn remove_network(state: &mut proto::State, change: proto::RemoveNetwork) -> Applied {
-    let at = network_at(state, &change.network)?;
+fn remove_network(state: &mut State, change: proto::RemoveNetwork) -> Applied {
+    network_of(state, &change.network)?;
     if state
         .machines
         .iter()
@@ -1138,7 +1144,7 @@ fn remove_network(state: &mut proto::State, change: proto::RemoveNetwork) -> App
         }
         .into());
     }
-    state.networks.remove(at);
+    state.delete::<Networks>(&change.network);
     Ok(removed(change.network))
 }
 
@@ -1765,43 +1771,46 @@ mod built_tests;
 
 fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
     given(&hold.node, "the node that holds the addresses")?;
-    let before = state.listeners.clone();
-    state
-        .listeners
-        .retain(|listener| listener.node != hold.node);
+    let before = listeners(state);
+    state.delete::<Listeners>(&hold.node);
     if let Some(dns) = hold.dns {
-        state.listeners.push(proto::Listener {
+        let Ok(_) = state.put::<Listeners>(proto::Listener {
             node: hold.node.clone(),
             dns: Some(dns),
         });
     }
     public::refresh_name_servers(state, &before);
-    for range in &mut state.ranges {
-        range.held.retain(|held| held.by != hold.node);
+    let letting_go: Vec<String> = state
+        .table::<Ranges>()
+        .in_order()
+        .filter(|range| range.held.iter().any(|held| held.by == hold.node))
+        .map(|range| range.name.clone())
+        .collect();
+    for name in &letting_go {
+        let _ = state.update::<Ranges, ()>(name, |range| {
+            range.held.retain(|held| held.by != hold.node);
+        });
     }
     for held in hold.held {
         let entry = proto::range::Held {
             address: held.address,
             by: hold.node.clone(),
         };
-        match state
-            .ranges
-            .iter_mut()
-            .find(|range| range.name == held.range)
-        {
-            Some(range) => {
+        if state.table::<Ranges>().get(&held.range).is_some() {
+            let _ = state.update::<Ranges, ()>(&held.range, |range| {
                 range.r#use = held.r#use;
                 range.blocks = held.blocks;
                 range.only = held.only;
                 range.held.push(entry);
-            }
-            None => state.ranges.push(proto::Range {
+            });
+        } else {
+            let Ok(_) = state.put::<Ranges>(proto::Range {
                 name: held.range,
                 r#use: held.r#use,
                 blocks: held.blocks,
                 held: vec![entry],
                 only: held.only,
-            }),
+            });
         }
     }
     public::refresh_hosts(state);
@@ -2038,17 +2047,17 @@ fn holds(block: (u32, u32), address: &str) -> bool {
 }
 
 /// The ranges of the networks that have one.
-fn ranges(state: &proto::State) -> Vec<(u32, u32)> {
+fn ranges(state: &State) -> Vec<(u32, u32)> {
     state
-        .networks
-        .iter()
+        .table::<Networks>()
+        .in_order()
         .filter_map(|network| block_of(network.range.as_deref()?))
         .collect()
 }
 
 /// A network may take `range`: it shares no address with another network's
 /// range and holds no address a net already has.
-fn range_free(state: &proto::State, range: &str) -> Result<(), Refusal> {
+fn range_free(state: &State, range: &str) -> Result<(), Refusal> {
     let block =
         block_of(range).ok_or_else(|| malformed("an IPv4 block for the network's range"))?;
     let taken = |network: Option<String>, address: Option<String>| -> Refusal {
@@ -2059,7 +2068,7 @@ fn range_free(state: &proto::State, range: &str) -> Result<(), Refusal> {
         }
         .into()
     };
-    for network in &state.networks {
+    for network in state.table::<Networks>().in_order() {
         if let Some(other) = network.range.as_deref().and_then(block_of)
             && block.0 < other.0.saturating_add(other.1)
             && other.0 < block.0.saturating_add(block.1)
@@ -2106,7 +2115,7 @@ fn unavailable(state: &proto::State, claimed: &HashSet<String>, kept: &[String])
 /// A free address of a network's own range: the first that no net has and
 /// that is not claimed or kept.
 fn free_in_range(
-    state: &proto::State,
+    state: &State,
     range: &str,
     claimed: &HashSet<String>,
     kept: &[String],
@@ -2130,7 +2139,7 @@ fn free_in_range(
 /// own: the first past the block's first two that no net has, that is not
 /// claimed or kept, and that no network's range holds.
 fn free_address(
-    state: &proto::State,
+    state: &State,
     block: &str,
     claimed: &HashSet<String>,
     kept: &[String],
@@ -2187,7 +2196,7 @@ fn usable_address(
 }
 
 fn placed_device(
-    state: &proto::State,
+    state: &State,
     device: proto::NewDevice,
     machine: &str,
     disks: &mut HashSet<String>,
@@ -2199,9 +2208,7 @@ fn placed_device(
             Ok(model::device::Kind::Block(block))
         }
         Some(proto::new_device::Kind::Net(net)) => {
-            let range = state.networks[network_at(state, &net.network)?]
-                .range
-                .clone();
+            let range = network_of(state, &net.network)?.range.clone();
             let address = match (net.address.as_str(), range) {
                 ("", Some(range)) => free_in_range(state, &range, addresses, &net.kept)?,
                 ("", None) => free_address(state, &net.pick_from, addresses, &net.kept)?,
@@ -3078,7 +3085,7 @@ fn pluggable(machine: &proto::Placed) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn plug(state: &mut proto::State, change: proto::PlugDevice) -> Applied {
+fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
     let at = machine_at(state, &change.machine)?;
     let machine = &state.machines[at];
     pluggable(machine)?;
@@ -5668,7 +5675,7 @@ mod tests {
         assert_eq!(refusal.code(), tonic::Code::InvalidArgument);
         let detail: model::OverLimit = refusal.decode().unwrap();
         assert_eq!(detail.what(), model::over_limit::What::Name);
-        assert!(state.networks.is_empty());
+        assert!(state.table::<Networks>().is_empty());
     }
 
     #[test]

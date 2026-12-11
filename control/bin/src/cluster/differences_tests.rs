@@ -3,7 +3,9 @@ use event::What;
 use virtax_cluster::proto::{
     Certificate, Gateway, Host, KeptCertificate, KeptGateway, KeptStore, Placed, PublicPort, Zone,
 };
-use virtax_cluster::state::{CallOff, CallsOff, ControlBuild, ControlBuilds, Members, State};
+use virtax_cluster::state::{
+    CallOff, CallsOff, ControlBuild, ControlBuilds, Gateways, Held, Members, Networks, Ports, State,
+};
 use virtax_control_api::cluster::changed::Of;
 
 /// Writes the first member with `edit`, in place.
@@ -27,6 +29,13 @@ fn with_members(
         let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
     }
     state
+}
+
+/// Writes the row of `key` again as `change` leaves it.
+fn edit<K: Held<Key = String>>(state: &mut State, key: &str, change: impl FnOnce(&mut K::Row)) {
+    let mut row = state.table::<K>().get(&String::from(key)).cloned().unwrap();
+    change(&mut row);
+    assert!(state.put::<K>(row).is_ok());
 }
 
 fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
@@ -78,10 +87,6 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
             id: String::from("zon_1"),
             ..Default::default()
         }],
-        ports: vec![PublicPort {
-            id: String::from("prt_1"),
-            ..Default::default()
-        }],
         stores: vec![KeptStore {
             store: Some(virtax_machine::proto::SecretStore {
                 id: String::from("sto_1"),
@@ -91,21 +96,34 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
         }],
         ..Default::default()
     });
+    let mut before = before;
+    assert!(
+        before
+            .put::<Ports>(PublicPort {
+                id: String::from("prt_1"),
+                ..Default::default()
+            })
+            .is_ok()
+    );
     let mut after = before.clone();
     after.certificates = vec![certificate(1)];
     after.hosts[0].resolves = true;
     after.zones[0].delegated = true;
-    after.ports.clear();
+    after.delete::<Ports>(&String::from("prt_1"));
     after.stores[0]
         .sealed
         .insert(String::from("token"), vec![1, 2, 3]);
-    after.gateways.push(KeptGateway {
-        gateway: Some(Gateway {
-            id: String::from("gtw_1"),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
+    assert!(
+        after
+            .put::<Gateways>(KeptGateway {
+                gateway: Some(Gateway {
+                    id: String::from("gtw_1"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_ok()
+    );
     let _ = after.put::<ControlBuilds>(ControlBuild::new(
         String::from("ctl-0"),
         String::from("b-2"),
@@ -151,7 +169,7 @@ fn everything() -> State {
         ..Default::default()
     };
     member.set_membership(virtax_cluster::proto::Membership::Serving);
-    with_members(
+    let mut state = with_members(
         virtax_cluster::state::State::from(virtax_cluster::proto::State {
             machines: vec![Placed {
                 id: String::from("mch_1"),
@@ -162,23 +180,8 @@ fn everything() -> State {
                 id: String::from("dsk_1"),
                 ..Default::default()
             }],
-            networks: vec![virtax_machine::proto::Network {
-                id: String::from("net_1"),
-                ..Default::default()
-            }],
             points: vec![virtax_machine::proto::Point {
                 id: String::from("pnt_1"),
-                ..Default::default()
-            }],
-            ports: vec![PublicPort {
-                id: String::from("prt_1"),
-                ..Default::default()
-            }],
-            gateways: vec![KeptGateway {
-                gateway: Some(Gateway {
-                    id: String::from("gtw_1"),
-                    ..Default::default()
-                }),
                 ..Default::default()
             }],
             hosts: vec![Host {
@@ -199,7 +202,35 @@ fn everything() -> State {
             ..Default::default()
         }),
         vec![member],
-    )
+    );
+    assert!(
+        state
+            .put::<Networks>(virtax_machine::proto::Network {
+                id: String::from("net_1"),
+                ..Default::default()
+            })
+            .is_ok()
+    );
+    assert!(
+        state
+            .put::<Ports>(PublicPort {
+                id: String::from("prt_1"),
+                ..Default::default()
+            })
+            .is_ok()
+    );
+    assert!(
+        state
+            .put::<Gateways>(KeptGateway {
+                gateway: Some(Gateway {
+                    id: String::from("gtw_1"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .is_ok()
+    );
+    state
 }
 
 type Case = (Of, &'static str, Box<dyn FnOnce(&mut State)>);
@@ -211,23 +242,28 @@ fn a_change_of_any_part_of_a_thing_is_said() {
         (
             Of::Port,
             "prt_1",
-            Box::new(|s| s.ports[0].from.push(String::from("10.0.0.0/8"))),
+            Box::new(|s| {
+                edit::<Ports>(s, "prt_1", |port| {
+                    port.from.push(String::from("10.0.0.0/8"))
+                })
+            }),
         ),
         (
             Of::Port,
             "prt_1",
-            Box::new(|s| s.ports[0].to = Some(Default::default())),
+            Box::new(|s| edit::<Ports>(s, "prt_1", |port| port.to = Some(Default::default()))),
         ),
         (
             Of::Gateway,
             "gtw_1",
             Box::new(|s| {
-                s.gateways[0]
-                    .gateway
-                    .as_mut()
-                    .unwrap()
-                    .from
-                    .push(String::from("10.0.0.0/8"))
+                edit::<Gateways>(s, "gtw_1", |kept| {
+                    kept.gateway
+                        .as_mut()
+                        .unwrap()
+                        .from
+                        .push(String::from("10.0.0.0/8"))
+                })
             }),
         ),
         (Of::Host, "hst_1", Box::new(|s| s.hosts[0].resolves = true)),
@@ -277,7 +313,9 @@ fn a_change_of_any_part_of_a_thing_is_said() {
         (
             Of::Network,
             "net_1",
-            Box::new(|s| s.networks[0].name = String::from("front")),
+            Box::new(|s| {
+                edit::<Networks>(s, "net_1", |network| network.name = String::from("front"))
+            }),
         ),
         (
             Of::Point,
@@ -569,5 +607,125 @@ fn members_drained_by_one_change_are_told_in_the_order_of_their_names() {
         told,
         ["wa", "wb"],
         "events come in the order of the members' names, as the pairing of the lists gave them"
+    );
+}
+
+/// Two things of one kind written by one change are told in the order of
+/// their ids, whatever order the state holds them in, as when they were
+/// lists: changed ones first, then gone ones.
+#[test]
+fn things_changed_together_are_told_in_the_order_of_their_ids() {
+    let mut before = State::default();
+    for (id, port) in [("prt_b", 1), ("prt_a", 2)] {
+        assert!(
+            before
+                .put::<Ports>(PublicPort {
+                    id: String::from(id),
+                    port,
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+    }
+    let mut after = before.clone();
+    for id in ["prt_b", "prt_a"] {
+        edit::<Ports>(&mut after, id, |port| port.port += 10);
+    }
+    assert_eq!(
+        changed(&differences(&before, &after)),
+        [
+            (Of::Port, String::from("prt_a"), false),
+            (Of::Port, String::from("prt_b"), false),
+        ]
+    );
+    let mut emptied = before.clone();
+    for id in ["prt_b", "prt_a"] {
+        emptied.delete::<Ports>(&String::from(id));
+    }
+    assert_eq!(
+        changed(&differences(&before, &emptied)),
+        [
+            (Of::Port, String::from("prt_a"), true),
+            (Of::Port, String::from("prt_b"), true),
+        ]
+    );
+}
+
+/// Networks made, changed and removed by one change are told in the order
+/// of their ids, whatever order the state holds them in.
+#[test]
+fn networks_changed_together_are_told_in_the_order_of_their_ids() {
+    let mut before = State::default();
+    for id in ["net_d", "net_b", "net_c"] {
+        assert!(
+            before
+                .put::<Networks>(virtax_machine::proto::Network {
+                    id: String::from(id),
+                    ..Default::default()
+                })
+                .is_ok()
+        );
+    }
+    let mut after = before.clone();
+    for id in ["net_d", "net_b"] {
+        edit::<Networks>(&mut after, id, |network| {
+            network.name = String::from("front")
+        });
+    }
+    after.delete::<Networks>(&String::from("net_c"));
+    assert!(
+        after
+            .put::<Networks>(virtax_machine::proto::Network {
+                id: String::from("net_a"),
+                ..Default::default()
+            })
+            .is_ok()
+    );
+    let told: Vec<String> = differences(&before, &after)
+        .into_iter()
+        .map(|what| match what {
+            What::NetworkCreated(made) => format!("made {}", made.network),
+            What::NetworkRemoved(gone) => format!("gone {}", gone.network),
+            What::Changed(changed) => format!("changed {}", changed.id),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        told,
+        ["made net_a", "changed net_b", "changed net_d", "gone net_c"]
+    );
+}
+
+/// Gateways changed and gone by one change are told in the order of their
+/// ids, whatever order the state holds them in.
+#[test]
+fn gateways_changed_together_are_told_in_the_order_of_their_ids() {
+    let gateway = |id: &str| KeptGateway {
+        gateway: Some(Gateway {
+            id: String::from(id),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut before = State::default();
+    for id in ["gtw_c", "gtw_a", "gtw_b"] {
+        assert!(before.put::<Gateways>(gateway(id)).is_ok());
+    }
+    let mut after = before.clone();
+    for id in ["gtw_c", "gtw_a"] {
+        edit::<Gateways>(&mut after, id, |kept| {
+            if let Some(gateway) = kept.gateway.as_mut() {
+                gateway.port += 1;
+            }
+        });
+    }
+    after.delete::<Gateways>(&String::from("gtw_b"));
+    assert_eq!(
+        changed(&differences(&before, &after)),
+        [
+            (Of::Gateway, String::from("gtw_a"), false),
+            (Of::Gateway, String::from("gtw_c"), false),
+            (Of::Gateway, String::from("gtw_b"), true),
+        ]
     );
 }

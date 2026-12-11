@@ -1,6 +1,10 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::state::{
+    GatewayByKey, GatewayByMachine, Gateways, Listeners, PortByMachine, Ports, Ranges,
+};
+
 use super::{
     Answer, Applied, Refusal, State, described, fresh_id, given, inside_of, machine_at, malformed,
     model, nets, proto, removed, secret_exists, update, within_limits,
@@ -228,18 +232,18 @@ struct Shared {
 }
 
 impl Shared {
-    fn of(state: &proto::State, protocol: proto::Protocol) -> Self {
+    fn of(state: &State, protocol: proto::Protocol) -> Self {
         Self {
             hosts: state
-                .ranges
-                .iter()
+                .table::<Ranges>()
+                .in_order()
                 .filter(|range| range.r#use() == proto::RangeUse::Hosts)
                 .flat_map(|range| range.blocks.iter())
                 .filter_map(|block| Block::parse(block))
                 .collect(),
             dns: state
-                .listeners
-                .iter()
+                .table::<Listeners>()
+                .in_order()
                 .filter_map(|listener| listener.dns.as_ref())
                 .filter_map(|dns| dns.address.parse().ok())
                 .collect(),
@@ -256,28 +260,25 @@ impl Shared {
     }
 }
 
-fn gateways(
-    state: &proto::State,
-    protocol: proto::Protocol,
-) -> impl Iterator<Item = (IpAddr, u32)> + '_ {
+fn gateways(state: &State, protocol: proto::Protocol) -> impl Iterator<Item = (IpAddr, u32)> + '_ {
     state
-        .gateways
-        .iter()
+        .table::<Gateways>()
+        .in_order()
         .filter(move |_| protocol == proto::Protocol::Tcp)
         .filter_map(|kept| kept.gateway.as_ref())
         .filter_map(|gateway| Some((gateway.address.parse().ok()?, gateway.port)))
 }
 
-fn taken(state: &proto::State, protocol: proto::Protocol) -> HashSet<(IpAddr, u32)> {
+fn taken(state: &State, protocol: proto::Protocol) -> HashSet<(IpAddr, u32)> {
     let ports = state
-        .ports
-        .iter()
+        .table::<Ports>()
+        .in_order()
         .filter(|port| port.protocol() == protocol)
         .filter_map(|port| Some((port.address.parse().ok()?, port.port)));
     ports.chain(gateways(state, protocol)).collect()
 }
 
-fn allocated(state: &proto::State, ask: &proto::Allocation) -> Result<(String, u32), Refusal> {
+fn allocated(state: &State, ask: &proto::Allocation) -> Result<(String, u32), Refusal> {
     let range = ask
         .range
         .as_ref()
@@ -350,20 +351,20 @@ fn nth(blocks: &[Block], mut index: u128) -> IpAddr {
     IpAddr::V4(Ipv4Addr::UNSPECIFIED)
 }
 
-fn holder(state: &proto::State, address: &str) -> String {
+fn holder(state: &State, address: &str) -> String {
     state
-        .ranges
-        .iter()
+        .table::<Ranges>()
+        .in_order()
         .flat_map(|range| range.held.iter())
         .find(|held| held.address == address)
         .map(|held| held.by.clone())
         .unwrap_or_default()
 }
 
-fn host_addresses(state: &proto::State) -> Vec<IpAddr> {
+fn host_addresses(state: &State) -> Vec<IpAddr> {
     state
-        .ranges
-        .iter()
+        .table::<Ranges>()
+        .in_order()
         .filter(|range| range.r#use() == proto::RangeUse::Hosts)
         .flat_map(|range| range.held.iter())
         .filter_map(|held| held.address.parse().ok())
@@ -380,14 +381,10 @@ fn from_blocks(from: Option<model::AddressBlocks>) -> Result<Vec<String>, Refusa
 
 fn fresh(state: &State, id: &str) -> Result<(), Refusal> {
     fresh_id(state, id)?;
-    let gateways = state
-        .gateways
-        .iter()
-        .filter_map(|kept| kept.gateway.as_ref());
-    let taken = state.ports.iter().any(|port| port.id == id)
-        || gateways
-            .clone()
-            .any(|gateway| gateway.id == id || gateway.keys.iter().any(|key| key.id == id))
+    let id_owned = String::from(id);
+    let taken = state.table::<Ports>().get(&id_owned).is_some()
+        || state.table::<Gateways>().get(&id_owned).is_some()
+        || state.table::<Gateways>().count::<GatewayByKey>(&id_owned) > 0
         || state.hosts.iter().any(|host| host.id == id)
         || state.zones.iter().any(|zone| zone.id == id)
         || certificates(state).any(|certificate| certificate.id == id);
@@ -410,17 +407,31 @@ fn target(state: &proto::State, to: Option<&proto::Target>) -> Result<(), Refusa
     Ok(())
 }
 
-fn port_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
+fn no_such_port(id: &str) -> Refusal {
+    proto::NoSuchPort {
+        port: String::from(id),
+    }
+    .into()
+}
+
+fn port_of<'a>(state: &'a State, id: &str) -> Result<&'a proto::PublicPort, Refusal> {
     state
-        .ports
-        .iter()
-        .position(|port| port.id == id)
-        .ok_or_else(|| {
-            proto::NoSuchPort {
-                port: String::from(id),
-            }
-            .into()
-        })
+        .table::<Ports>()
+        .get(&String::from(id))
+        .ok_or_else(|| no_such_port(id))
+}
+
+/// Changes the port `id` where it stands, giving what `change` gives.
+fn port_changed<T>(
+    state: &mut State,
+    id: &str,
+    change: impl FnOnce(&mut proto::PublicPort) -> T,
+) -> Result<T, Refusal> {
+    match state.update::<Ports, T>(&String::from(id), change) {
+        Some(Ok(made)) => Ok(made),
+        Some(Err(never)) => match never {},
+        None => Err(no_such_port(id)),
+    }
 }
 
 pub(super) fn allocate_port(state: &mut State, change: proto::AllocatePort) -> Applied {
@@ -445,62 +456,71 @@ pub(super) fn allocate_port(state: &mut State, change: proto::AllocatePort) -> A
         ..Default::default()
     };
     described(&mut public, by);
-    state.ports.push(public.clone());
+    let Ok(_) = state.put::<Ports>(public.clone());
     Ok(Answer::of(&public))
 }
 
-pub(super) fn update_port(state: &mut proto::State, change: proto::UpdatePort) -> Applied {
-    let at = port_at(state, &change.port)?;
-    update(&mut state.ports[at], change.described)
+pub(super) fn update_port(state: &mut State, change: proto::UpdatePort) -> Applied {
+    port_changed(state, &change.port, |port| update(port, change.described))?
 }
 
-pub(super) fn point_port(state: &mut proto::State, change: proto::PointPort) -> Applied {
-    let at = port_at(state, &change.port)?;
+pub(super) fn point_port(state: &mut State, change: proto::PointPort) -> Applied {
+    port_of(state, &change.port)?;
     target(state, change.to.as_ref())?;
-    state.ports[at].to = change.to;
-    Ok(Answer::of(&state.ports[at]))
+    port_changed(state, &change.port, |port| {
+        port.to = change.to;
+        Answer::of(port)
+    })
 }
 
-pub(super) fn allow_port(state: &mut proto::State, change: proto::AllowPort) -> Applied {
-    let at = port_at(state, &change.port)?;
-    state.ports[at].from = from_blocks(change.from)?;
-    Ok(Answer::of(&state.ports[at]))
+pub(super) fn allow_port(state: &mut State, change: proto::AllowPort) -> Applied {
+    port_of(state, &change.port)?;
+    let from = from_blocks(change.from)?;
+    port_changed(state, &change.port, |port| {
+        port.from = from;
+        Answer::of(port)
+    })
 }
 
-pub(super) fn release_port(state: &mut proto::State, change: proto::ReleasePort) -> Applied {
-    let at = port_at(state, &change.port)?;
-    state.ports.remove(at);
+pub(super) fn release_port(state: &mut State, change: proto::ReleasePort) -> Applied {
+    port_of(state, &change.port)?;
+    state.delete::<Ports>(&change.port);
     Ok(removed(change.port))
 }
 
-fn gateway_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
+fn no_such_gateway(id: &str) -> Refusal {
+    proto::NoSuchGateway {
+        gateway: String::from(id),
+    }
+    .into()
+}
+
+fn gateway_of<'a>(state: &'a State, id: &str) -> Result<&'a proto::KeptGateway, Refusal> {
     state
-        .gateways
-        .iter()
-        .position(|kept| {
-            kept.gateway
-                .as_ref()
-                .is_some_and(|gateway| gateway.id == id)
-        })
-        .ok_or_else(|| {
-            proto::NoSuchGateway {
-                gateway: String::from(id),
-            }
-            .into()
-        })
+        .table::<Gateways>()
+        .get(&String::from(id))
+        .ok_or_else(|| no_such_gateway(id))
 }
 
-fn gateway_mut(state: &mut proto::State, at: usize) -> &mut proto::Gateway {
-    state.gateways[at].gateway.get_or_insert_default()
+fn gateway_mut(kept: &mut proto::KeptGateway) -> &mut proto::Gateway {
+    kept.gateway.get_or_insert_default()
 }
 
-fn gateway_answer(state: &proto::State, at: usize) -> Answer {
-    Answer::of(
-        state.gateways[at]
-            .gateway
-            .as_ref()
-            .unwrap_or(&proto::Gateway::default()),
-    )
+fn gateway_answer(kept: &proto::KeptGateway) -> Answer {
+    Answer::of(kept.gateway.as_ref().unwrap_or(&proto::Gateway::default()))
+}
+
+/// Changes the gateway `id` where it stands, giving what `change` gives.
+fn gateway_changed<T>(
+    state: &mut State,
+    id: &str,
+    change: impl FnOnce(&mut proto::KeptGateway) -> T,
+) -> Result<T, Refusal> {
+    match state.update::<Gateways, T>(&String::from(id), change) {
+        Some(Ok(made)) => Ok(made),
+        Some(Err(never)) => match never {},
+        None => Err(no_such_gateway(id)),
+    }
 }
 
 fn landing(state: &proto::State, to: Option<&String>) -> Result<(), Refusal> {
@@ -568,72 +588,81 @@ pub(super) fn create_gateway(state: &mut State, change: proto::CreateGateway) ->
         ..Default::default()
     };
     described(&mut gateway, by);
-    state.gateways.push(proto::KeptGateway {
+    let Ok(_) = state.put::<Gateways>(proto::KeptGateway {
         gateway: Some(gateway.clone()),
         host_key: change.sealed_host_key,
     });
     Ok(Answer::of(&gateway))
 }
 
-pub(super) fn update_gateway(state: &mut proto::State, change: proto::UpdateGateway) -> Applied {
-    let at = gateway_at(state, &change.gateway)?;
-    update(gateway_mut(state, at), change.described)
+pub(super) fn update_gateway(state: &mut State, change: proto::UpdateGateway) -> Applied {
+    gateway_changed(state, &change.gateway, |kept| {
+        update(gateway_mut(kept), change.described)
+    })?
 }
 
-pub(super) fn point_gateway(state: &mut proto::State, change: proto::PointGateway) -> Applied {
-    let at = gateway_at(state, &change.gateway)?;
+pub(super) fn point_gateway(state: &mut State, change: proto::PointGateway) -> Applied {
+    gateway_of(state, &change.gateway)?;
     landing(state, change.to.as_ref())?;
-    gateway_mut(state, at).to = change.to;
-    Ok(gateway_answer(state, at))
+    gateway_changed(state, &change.gateway, |kept| {
+        gateway_mut(kept).to = change.to;
+        gateway_answer(kept)
+    })
 }
 
-pub(super) fn allow_gateway(state: &mut proto::State, change: proto::AllowGateway) -> Applied {
-    let at = gateway_at(state, &change.gateway)?;
-    gateway_mut(state, at).from = from_blocks(change.from)?;
-    Ok(gateway_answer(state, at))
+pub(super) fn allow_gateway(state: &mut State, change: proto::AllowGateway) -> Applied {
+    gateway_of(state, &change.gateway)?;
+    let from = from_blocks(change.from)?;
+    gateway_changed(state, &change.gateway, |kept| {
+        gateway_mut(kept).from = from;
+        gateway_answer(kept)
+    })
 }
 
 pub(super) fn authorize(state: &mut State, change: proto::AuthorizeSshKey) -> Applied {
-    let at = gateway_at(state, &change.gateway)?;
+    gateway_of(state, &change.gateway)?;
     let key = change
         .key
         .ok_or_else(|| malformed("the key to authorize"))?;
     fresh(state, &key.id)?;
     let key = ssh_key(key)?;
-    let gateway = gateway_mut(state, at);
-    if let Some(twice) = gateway
-        .keys
-        .iter()
-        .find(|kept| kept.fingerprint == key.fingerprint)
-    {
-        return Err(proto::KeyTwice {
-            key: twice.id.clone(),
+    gateway_changed(state, &change.gateway, |kept| {
+        let gateway = gateway_mut(kept);
+        if let Some(twice) = gateway
+            .keys
+            .iter()
+            .find(|kept| kept.fingerprint == key.fingerprint)
+        {
+            return Err(proto::KeyTwice {
+                key: twice.id.clone(),
+            }
+            .into());
         }
-        .into());
-    }
-    gateway.keys.push(key.clone());
-    Ok(Answer::of(&key))
+        gateway.keys.push(key.clone());
+        Ok(Answer::of(&key))
+    })?
 }
 
-pub(super) fn revoke(state: &mut proto::State, change: proto::RevokeSshKey) -> Applied {
-    let at = gateway_at(state, &change.gateway)?;
-    let gateway = gateway_mut(state, at);
-    let key = gateway
-        .keys
-        .iter()
-        .position(|key| key.id == change.key)
-        .ok_or_else(|| proto::NoSuchSshKey {
-            key: change.key.clone(),
-        })?;
-    gateway.keys.remove(key);
-    Ok(Answer::of(&proto::Revoked {
-        revoked: change.key,
-    }))
+pub(super) fn revoke(state: &mut State, change: proto::RevokeSshKey) -> Applied {
+    gateway_changed(state, &change.gateway, |kept| {
+        let gateway = gateway_mut(kept);
+        let key = gateway
+            .keys
+            .iter()
+            .position(|key| key.id == change.key)
+            .ok_or_else(|| proto::NoSuchSshKey {
+                key: change.key.clone(),
+            })?;
+        gateway.keys.remove(key);
+        Ok(Answer::of(&proto::Revoked {
+            revoked: change.key,
+        }))
+    })?
 }
 
-pub(super) fn remove_gateway(state: &mut proto::State, change: proto::RemoveGateway) -> Applied {
-    let at = gateway_at(state, &change.gateway)?;
-    state.gateways.remove(at);
+pub(super) fn remove_gateway(state: &mut State, change: proto::RemoveGateway) -> Applied {
+    gateway_of(state, &change.gateway)?;
+    state.delete::<Gateways>(&change.gateway);
     Ok(removed(change.gateway))
 }
 
@@ -723,10 +752,10 @@ pub(super) fn create_zone(state: &mut State, change: proto::CreateZone) -> Appli
     Ok(Answer::of(&state.zones[zone_at(state, &id)?]))
 }
 
-fn listener_names(state: &proto::State) -> Vec<String> {
+fn listener_names(state: &State) -> Vec<String> {
     let mut names: Vec<String> = state
-        .listeners
-        .iter()
+        .table::<Listeners>()
+        .in_order()
         .filter_map(|listener| listener.dns.as_ref())
         .map(|dns| dns_name(&dns.name))
         .filter(|name| !name.is_empty())
@@ -744,7 +773,7 @@ fn listener_record(record: &proto::DnsRecord, name: &str) -> bool {
         )
 }
 
-pub(super) fn refresh_name_servers(state: &mut proto::State, before: &[proto::Listener]) {
+pub(super) fn refresh_name_servers(state: &mut State, before: &[proto::Listener]) {
     let names = listener_names(state);
     for old in before.iter().filter_map(|listener| listener.dns.as_ref()) {
         let name = dns_name(&old.name);
@@ -755,8 +784,8 @@ pub(super) fn refresh_name_servers(state: &mut proto::State, before: &[proto::Li
     }
     for name in &names {
         let addresses: Vec<IpAddr> = state
-            .listeners
-            .iter()
+            .table::<Listeners>()
+            .in_order()
             .filter_map(|listener| listener.dns.as_ref())
             .filter(|dns| dns_name(&dns.name) == *name)
             .filter_map(|dns| dns.address.parse().ok())
@@ -779,17 +808,14 @@ pub(super) fn refresh_name_servers(state: &mut proto::State, before: &[proto::Li
     }
 }
 
-pub(super) fn zone_delegated(
-    state: &mut crate::state::State,
-    change: proto::ZoneDelegated,
-) -> Applied {
+pub(super) fn zone_delegated(state: &mut State, change: proto::ZoneDelegated) -> Applied {
     let at = zone_at(state, &change.zone)?;
     state.zones[at].delegated = change.delegated;
     refresh_hosts(state);
     Ok(Answer::of(&state.zones[at]))
 }
 
-fn refresh_own_names(state: &mut crate::state::State, before: &[proto::OwnName]) {
+fn refresh_own_names(state: &mut State, before: &[proto::OwnName]) {
     let addresses = host_addresses(state);
     for old in before {
         for zone in &mut state.zones {
@@ -1263,6 +1289,9 @@ mod host_removed_tests;
 mod ordered_tests;
 
 #[cfg(test)]
+mod networks_tests;
+
+#[cfg(test)]
 mod zone_later_tests;
 
 pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolved) -> Applied {
@@ -1342,7 +1371,7 @@ fn address_records(name: &str, addresses: &[IpAddr]) -> Vec<proto::DnsRecord> {
         .collect()
 }
 
-pub(super) fn refresh_hosts(state: &mut crate::state::State) {
+pub(super) fn refresh_hosts(state: &mut State) {
     refresh_own_names(state, &[]);
     let addresses = host_addresses(state);
     let hosts: Vec<(String, Option<String>)> = state
@@ -1650,10 +1679,7 @@ pub fn proof_name(hostname: &str) -> String {
     )
 }
 
-pub(super) fn acme_account(
-    state: &mut crate::state::State,
-    account: proto::AcmeAccount,
-) -> Applied {
+pub(super) fn acme_account(state: &mut State, account: proto::AcmeAccount) -> Applied {
     given(&account.issuer, "the issuer the account is made with")?;
     given(&account.directory, "the directory the account is made with")?;
     if account.credentials.is_empty() {
@@ -1740,23 +1766,28 @@ fn unprove(state: &mut crate::state::State, certificate: &str, hostnames: &[Stri
     }
 }
 
-pub(super) fn forget_machine(state: &mut proto::State, machine: &str) {
-    for port in &mut state.ports {
-        if port.to.as_ref().is_some_and(|to| to.machine == machine) {
-            port.to = None;
-        }
+pub(super) fn forget_machine(state: &mut State, machine: &str) {
+    let machine = String::from(machine);
+    let ports: Vec<String> = state
+        .table::<Ports>()
+        .on::<PortByMachine>(&machine)
+        .map(|port| port.id.clone())
+        .collect();
+    for port in &ports {
+        let _ = state.update::<Ports, ()>(port, |port| port.to = None);
     }
     for host in &mut state.hosts {
         if host.to.as_ref().is_some_and(|to| to.machine == machine) {
             host.to = None;
         }
     }
-    for kept in &mut state.gateways {
-        if let Some(gateway) = kept.gateway.as_mut()
-            && gateway.to.as_deref() == Some(machine)
-        {
-            gateway.to = None;
-        }
+    let gateways: Vec<String> = state
+        .table::<Gateways>()
+        .on::<GatewayByMachine>(&machine)
+        .filter_map(|kept| kept.gateway.as_ref().map(|gateway| gateway.id.clone()))
+        .collect();
+    for gateway in &gateways {
+        let _ = state.update::<Gateways, ()>(gateway, |kept| gateway_mut(kept).to = None);
     }
 }
 
@@ -1764,7 +1795,7 @@ pub(super) fn forget_machine(state: &mut proto::State, machine: &str) {
 mod tests {
     use super::super::{Outcome, apply_to};
     use super::*;
-    use crate::state::State;
+    use State;
     use proto::change::Change;
 
     fn apply(state: &mut State, change: proto::Change) -> Outcome {
@@ -1780,7 +1811,7 @@ mod tests {
         )
     }
 
-    fn run_held(state: &mut crate::state::State, change: Change) -> Outcome {
+    fn run_held(state: &mut State, change: Change) -> Outcome {
         super::super::apply_to(
             state,
             proto::Change {
@@ -1824,7 +1855,7 @@ mod tests {
         let mut state = State::default();
         state.machines.push(machine("m-1", model::Kind::Oci));
         state.machines.push(machine("m-efi", model::Kind::Efi));
-        state.ranges.push(proto::Range {
+        let Ok(_) = state.put::<Ranges>(proto::Range {
             name: String::from("web"),
             r#use: proto::RangeUse::Hosts as i32,
             blocks: vec![String::from("198.51.100.10")],
@@ -2015,7 +2046,13 @@ mod tests {
         let port: proto::PublicPort = done(run(&mut state, Change::AllocatePort(change)));
         assert_eq!(port.to, Some(to("m-1", "eth0")));
         forget_machine(&mut state, "m-1");
-        assert_eq!(state.ports[0].to, None);
+        assert_eq!(
+            state
+                .table::<Ports>()
+                .get(&String::from("p-1"))
+                .map(|port| port.to.clone()),
+            Some(None)
+        );
         let released: proto::Removed = done(run(
             &mut state,
             Change::ReleasePort(proto::ReleasePort {
@@ -2023,7 +2060,7 @@ mod tests {
             }),
         ));
         assert_eq!(released.removed, "p-1");
-        assert!(state.ports.is_empty());
+        assert!(state.table::<Ports>().is_empty());
     }
 
     fn key(id: &str, fingerprint: &str) -> proto::NewSshKey {
@@ -2058,7 +2095,14 @@ mod tests {
         let made: proto::Gateway = done(run(&mut state, gateway("g-1", Some("m-1"))));
         assert_eq!((made.address.as_str(), made.port), ("203.0.113.9", 2222));
         assert_eq!(made.keys.len(), 1);
-        assert_eq!(state.gateways[0].host_key, vec![1, 2, 3]);
+        assert_eq!(
+            state
+                .table::<Gateways>()
+                .in_order()
+                .next()
+                .map(|kept| kept.host_key.clone()),
+            Some(vec![1, 2, 3])
+        );
         let port = refused(run(
             &mut state,
             allocate("p-1", ask(ports(&["203.0.113.9"]), None, one(2222), 1)),
@@ -2414,7 +2458,7 @@ mod tests {
 
     #[test]
     fn an_account_made_again_for_its_issuer_goes_last() {
-        let mut held = crate::state::State::default();
+        let mut held = State::default();
         for (issuer, credential) in [("a", 1u8), ("b", 2), ("a", 3)] {
             done::<proto::Noted>(run_held(
                 &mut held,

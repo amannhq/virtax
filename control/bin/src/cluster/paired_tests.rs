@@ -5,7 +5,25 @@ use virtax_cluster::proto::{
     CalledOff, Certificate, Gateway, Host, KeptCertificate, KeptGateway, Member, Placed,
     PublicPort, Zone,
 };
-use virtax_cluster::state::{CallOff, CallsOff, ControlBuild, ControlBuilds, Members, State};
+use virtax_cluster::state::{
+    CallOff, CallsOff, ControlBuild, ControlBuilds, Gateways, Held, Members, Networks, Ports, State,
+};
+
+/// A kind's rows in blob order, as the list of the agreed state held them.
+fn rows<K: Held>(state: &State) -> Vec<K::Row> {
+    state.table::<K>().in_order().cloned().collect()
+}
+
+/// Puts `rows` in place of every row of `K`, in their order.
+fn replace<K: Held<Key = String>>(state: &mut State, rows: Vec<K::Row>) {
+    let keys: Vec<String> = state.table::<K>().in_order().map(K::key).collect();
+    for key in &keys {
+        state.delete::<K>(key);
+    }
+    for row in rows {
+        assert!(state.put::<K>(row).is_ok());
+    }
+}
 
 /// The members of `state` in blob order, as the list was.
 fn members_of(state: &State) -> Vec<Member> {
@@ -193,9 +211,10 @@ fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
         }));
     }
 
+    let (networks_before, networks_after) = (rows::<Networks>(before), rows::<Networks>(after));
     let (old, new) = (
-        by_id_at_d6666079(&before.networks, |n| &n.id),
-        by_id_at_d6666079(&after.networks, |n| &n.id),
+        by_id_at_d6666079(&networks_before, |n| &n.id),
+        by_id_at_d6666079(&networks_after, |n| &n.id),
     );
     for (id, network) in &new {
         match old.get(id) {
@@ -320,15 +339,15 @@ fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
     changes_at_d6666079(
         &mut events,
         changed::Of::Port,
-        &before.ports,
-        &after.ports,
+        &rows::<Ports>(before),
+        &rows::<Ports>(after),
         |port| &port.id,
     );
     changes_at_d6666079(
         &mut events,
         changed::Of::Gateway,
-        &before.gateways,
-        &after.gateways,
+        &rows::<Gateways>(before),
+        &rows::<Gateways>(after),
         |kept| {
             kept.gateway
                 .as_ref()
@@ -455,7 +474,7 @@ fn state(dice: &mut Dice) -> State {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "net");
-        state.networks.push(virtax_machine::proto::Network {
+        let _ = state.put::<Networks>(virtax_machine::proto::Network {
             id,
             range: dice.chance(50).then(|| String::from("r")),
             ..Default::default()
@@ -467,7 +486,7 @@ fn state(dice: &mut Dice) -> State {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "prt");
-        state.ports.push(PublicPort {
+        let _ = state.put::<Ports>(PublicPort {
             id,
             port: u32::try_from(dice.roll(3)).expect("small"),
             ..Default::default()
@@ -475,7 +494,7 @@ fn state(dice: &mut Dice) -> State {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "gtw");
-        state.gateways.push(KeptGateway {
+        let _ = state.put::<Gateways>(KeptGateway {
             gateway: Some(Gateway {
                 id,
                 port: u32::try_from(dice.roll(3)).expect("small"),
@@ -598,9 +617,10 @@ fn changed(dice: &mut Dice, before: &State) -> State {
             _ => point.of.push('x'),
         },
     );
+    let mut networks = rows::<Networks>(&after);
     shake(
         dice,
-        &mut after.networks,
+        &mut networks,
         |dice| virtax_machine::proto::Network {
             id: fresh("net")(dice),
             ..Default::default()
@@ -609,6 +629,7 @@ fn changed(dice: &mut Dice, before: &State) -> State {
             network.range = Some(String::from("other"));
         },
     );
+    replace::<Networks>(&mut after, networks);
     let mut members = members_of(&after);
     shake(
         dice,
@@ -625,18 +646,21 @@ fn changed(dice: &mut Dice, before: &State) -> State {
         },
     );
     set_members(&mut after, members);
+    let mut ports = rows::<Ports>(&after);
     shake(
         dice,
-        &mut after.ports,
+        &mut ports,
         |dice| PublicPort {
             id: fresh("prt")(dice),
             ..Default::default()
         },
         |_, port| port.port += 1,
     );
+    replace::<Ports>(&mut after, ports);
+    let mut gateways = rows::<Gateways>(&after);
     shake(
         dice,
-        &mut after.gateways,
+        &mut gateways,
         |dice| KeptGateway {
             gateway: Some(Gateway {
                 id: fresh("gtw")(dice),
@@ -650,6 +674,7 @@ fn changed(dice: &mut Dice, before: &State) -> State {
             }
         },
     );
+    replace::<Gateways>(&mut after, gateways);
     shake(
         dice,
         &mut after.hosts,

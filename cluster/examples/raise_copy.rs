@@ -55,12 +55,8 @@ fn main() -> std::io::Result<()> {
     part!(
         rules,
         machines,
-        networks,
         disks,
         points,
-        ranges,
-        ports,
-        gateways,
         hosts,
         zones,
         certificates,
@@ -71,7 +67,6 @@ fn main() -> std::io::Result<()> {
         taken,
         regions,
         image_names,
-        listeners,
         credentials
     );
     differ.extend(before.differing_tables(&after));
