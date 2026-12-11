@@ -558,7 +558,9 @@ pub struct Pairs<'a, K: Kind> {
 
 /// A kind's rows by key, in blob order, with the indexes it declares. Each
 /// row is held once and shared by both maps, so that a walk in blob order
-/// reads the rows where they lie, without looking each key up again.
+/// reads the rows where they lie, without looking each key up again. From
+/// the fifth rules a table stands in key order ([`Order::Keys`]): its rows
+/// have no place, and every walk of the whole kind goes by key.
 pub struct Table<K: Kind> {
     rows: RedBlackTreeMapSync<K::Key, (u64, Arc<K::Row>)>,
     order: RedBlackTreeMapSync<u64, Arc<K::Row>>,
@@ -566,6 +568,17 @@ pub struct Table<K: Kind> {
     indexes: K::Indexes,
     #[cfg(debug_assertions)]
     trace: Trace<K::Key>,
+    stands: Order,
+}
+
+/// The order a table's rows stand in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Order {
+    /// The order they were first put in: below the fifth rules.
+    #[default]
+    Put,
+    /// The order of their keys: from the fifth rules.
+    Keys,
 }
 
 /// What a table holds and has written since it was marked for a write,
@@ -645,6 +658,7 @@ impl<K: Kind> Default for Table<K> {
             indexes: K::Indexes::default(),
             #[cfg(debug_assertions)]
             trace: Trace::new(),
+            stands: Order::Put,
         }
     }
 }
@@ -658,12 +672,13 @@ impl<K: Kind> Clone for Table<K> {
             indexes: self.indexes.clone(),
             #[cfg(debug_assertions)]
             trace: self.trace.clone(),
+            stands: self.stands,
         }
     }
 }
 
-/// Two tables are the same when they hold the same rows in the same blob
-/// order, whatever numbers they gave them.
+/// Two tables are the same when they hold the same rows in the same order,
+/// whatever numbers they gave them.
 impl<K: Kind> PartialEq for Table<K> {
     fn eq(&self, other: &Self) -> bool {
         self.tallied(0, 0, 1);
@@ -764,11 +779,18 @@ impl<K: Kind> Table<K> {
         self.ordered()
     }
 
-    /// The one walk of the rows in blob order, which every other walk of
-    /// the whole kind (in_order, the encoder, equality, Debug) goes through:
-    /// the rows by place, or by key for a kind whose rows stand in key order.
+    /// Whether the rows walk by key: a kind whose rows always stand in key
+    /// order, or a table standing by key from the fifth rules.
+    fn by_key(&self) -> bool {
+        K::KEY_ORDERED || self.stands == Order::Keys
+    }
+
+    /// The one walk of the rows in the order they stand, which every other
+    /// walk of the whole kind (in_order, the encoder, equality, Debug) goes
+    /// through: by place, or by key for a kind whose rows stand in key order
+    /// and for every kind from the fifth rules.
     fn ordered(&self) -> impl DoubleEndedIterator<Item = &K::Row> {
-        let (by_key, by_place) = match K::KEY_ORDERED {
+        let (by_key, by_place) = match self.by_key() {
             true => (Some(self.rows.values()), None),
             false => (None, Some(self.order.values())),
         };
@@ -777,6 +799,20 @@ impl<K: Kind> Table<K> {
             .flatten()
             .map(|(_, row)| &**row)
             .chain(by_place.into_iter().flatten().map(|row| &**row))
+    }
+
+    /// The order the rows stand in.
+    pub fn stands(&self) -> Order {
+        self.stands
+    }
+
+    /// The rows from now on in the order of their keys, for good: what the
+    /// raise to the fifth rules does to every table, and what a state taken
+    /// in at the fifth rules is given. Their places are dropped.
+    pub(crate) fn stand_by_key(&mut self) {
+        self.stands = Order::Keys;
+        self.order = RedBlackTreeMapSync::new_sync();
+        self.next = 0;
     }
 
     fn tallied(&self, read: u64, written: u64, walks: u64) {
@@ -867,11 +903,11 @@ impl<K: Kind> Table<K> {
                     .map(|(key, (number, row))| (*number, key, &**row))
             })
             .collect();
-        match K::KEY_ORDERED {
+        match self.by_key() {
             true => found.sort_by_key(|(_, key, _)| *key),
             false => found.sort_by_key(|(number, _, _)| *number),
         }
-        found.dedup_by_key(|(number, _, _)| *number);
+        found.dedup_by(|(_, one, _), (_, other, _)| one == other);
         found.into_iter().map(|(_, _, row)| row)
     }
 
@@ -1013,9 +1049,10 @@ impl<K: Kind> Table<K> {
         let held = self.rows.get(&key).cloned();
         self.indexes
             .write(&key, held.as_ref().map(|(_, before)| &**before), Some(&row));
-        let number = match &held {
-            Some((number, _)) => *number,
-            None => {
+        let number = match (&held, self.stands) {
+            (_, Order::Keys) => 0,
+            (Some((number, _)), Order::Put) => *number,
+            (None, Order::Put) => {
                 let number = self.next;
                 self.next += 1;
                 number
@@ -1024,7 +1061,9 @@ impl<K: Kind> Table<K> {
         let row = Arc::new(row);
         #[cfg(debug_assertions)]
         self.trace.wrote(&key);
-        self.order.insert_mut(number, Arc::clone(&row));
+        if self.stands == Order::Put {
+            self.order.insert_mut(number, Arc::clone(&row));
+        }
         self.rows.insert_mut(key, (number, row));
         Ok((number, held.map(|(_, before)| Arc::unwrap_or_clone(before))))
     }
@@ -1112,7 +1151,9 @@ impl<K: Kind> Table<K> {
         self.trace.wrote(key);
         self.indexes.write(key, Some(&*row), None);
         self.rows.remove_mut(key);
-        self.order.remove_mut(&number);
+        if self.stands == Order::Put {
+            self.order.remove_mut(&number);
+        }
         Some((number, Arc::unwrap_or_clone(row)))
     }
 
@@ -1136,6 +1177,7 @@ impl<K: Kind> Table<K> {
             indexes: self.indexes.clone(),
             #[cfg(debug_assertions)]
             trace: Trace::new(),
+            stands: self.stands,
         }
     }
 
