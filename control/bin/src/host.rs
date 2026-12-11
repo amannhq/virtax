@@ -116,6 +116,7 @@ impl Service for Api {
                     .collect(),
                 (None, None) => table.in_order().collect(),
             };
+        let hosts = state.in_taken_order::<virtax_cluster::state::Hosts>(hosts.into_iter());
         Ok(Response::new(ListAnswer {
             hosts: hosts
                 .into_iter()

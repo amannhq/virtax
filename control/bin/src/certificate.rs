@@ -150,8 +150,7 @@ impl Service for Api {
         Ok(Response::new(ListAnswer {
             certificates: self
                 .state()
-                .table::<virtax_cluster::state::Certificates>()
-                .in_order()
+                .taken_order::<virtax_cluster::state::Certificates>()
                 .filter_map(|kept| kept.certificate.clone())
                 .filter(|certificate| {
                     request.issuer.as_ref().is_none_or(|issuer| {

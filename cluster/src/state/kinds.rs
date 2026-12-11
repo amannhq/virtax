@@ -228,7 +228,13 @@ held!(
     reported: Table<ReportedUpTo>,
     credentials: Table<Credentials>,
     members_taken: Table<Taken<Members>>,
-    counted: Table<Counters>;
+    counted: Table<Counters>,
+    hosts_taken: Table<Taken<Hosts>>,
+    zones_taken: Table<Taken<Zones>>,
+    certificates_taken: Table<Taken<Certificates>>,
+    stores_taken: Table<Taken<Stores>>,
+    keys_taken: Table<Taken<Keys>>,
+    credentials_taken: Table<Taken<Credentials>>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,

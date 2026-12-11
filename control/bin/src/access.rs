@@ -482,10 +482,14 @@ impl Service for Api {
     ) -> Result<Response<ListKeysAnswer>, Status> {
         let caller = gate::of(&request)?;
         let matching = request.into_inner().matching;
-        let keys = self
-            .state()
-            .table::<virtax_cluster::state::Keys>()
-            .of_person(&caller.person)
+        let state = self.state();
+        let keys = state
+            .in_taken_order::<virtax_cluster::state::Keys>(
+                state
+                    .table::<virtax_cluster::state::Keys>()
+                    .of_person(&caller.person),
+            )
+            .into_iter()
             .filter_map(|kept| kept.key.clone())
             .filter(|key| matches(key, matching.as_ref()))
             .collect();

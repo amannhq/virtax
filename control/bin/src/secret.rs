@@ -177,8 +177,7 @@ impl Service for Api {
         let matching = request.into_inner().matching;
         let stores = self
             .state()
-            .table::<virtax_cluster::state::Stores>()
-            .in_order()
+            .taken_order::<virtax_cluster::state::Stores>()
             .filter_map(|kept| kept.store.clone())
             .filter(|store| matches(store, matching.as_ref()))
             .collect();

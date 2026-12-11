@@ -2,7 +2,6 @@
 //! secrets it keeps (stores, API keys and registry credentials), held as
 //! tables.
 
-use super::kinds::Feeds;
 use super::table::{Field, Kind, NoIndexes, Table};
 use crate::proto;
 
@@ -53,7 +52,7 @@ impl Kind for Hosts {
     }
 }
 
-impl Feeds for Hosts {}
+crate::ordered!(Hosts => "hosts_taken");
 
 impl Table<Hosts> {
     /// The host of `hostname`, if any.
@@ -98,7 +97,7 @@ impl Kind for Zones {
     }
 }
 
-impl Feeds for Zones {}
+crate::ordered!(Zones => "zones_taken");
 
 impl Table<Zones> {
     /// The zones `name` is under, in blob order: the first is the one that
@@ -192,7 +191,7 @@ impl Kind for Certificates {
     }
 }
 
-impl Feeds for Certificates {}
+crate::ordered!(Certificates => "certificates_taken");
 
 /// The stores of secrets, by id, with their sealed values: each is put last
 /// when made and written in place after.
@@ -219,7 +218,7 @@ impl Kind for Stores {
     }
 }
 
-impl Feeds for Stores {}
+crate::ordered!(Stores => "stores_taken");
 
 /// The API keys, by id, with the hash of each one's secret: each is put
 /// last when made and written in place after.
@@ -261,7 +260,7 @@ impl Kind for Keys {
     }
 }
 
-impl Feeds for Keys {}
+crate::ordered!(Keys => "keys_taken");
 
 impl Table<Keys> {
     /// The keys whose secret hashes to `hash`, in blob order.
@@ -313,4 +312,4 @@ impl Kind for Credentials {
     }
 }
 
-impl Feeds for Credentials {}
+crate::ordered!(Credentials => "credentials_taken");
