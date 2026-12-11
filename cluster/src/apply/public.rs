@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::state::{
@@ -14,7 +14,9 @@ use proto::dns_record::By;
 use proto::host::Dns;
 use proto::host_certificate::Choice;
 
-use crate::state::{CertificateByAlone, Certificates, HostByMachine, Hosts, Zones};
+use crate::state::{
+    CertificateByAlone, Certificates, HostByCertificate, HostByMachine, HostByZone, Hosts, Zones,
+};
 
 const HOST_RECORD_TTL: u64 = 60;
 const LAST_PORT: u32 = 65_535;
@@ -714,10 +716,7 @@ fn no_such_zone(id: &str) -> Refusal {
 }
 
 fn zone_of<'a>(state: &'a State, name: &str) -> Option<&'a proto::Zone> {
-    state
-        .table::<Zones>()
-        .in_order()
-        .find(|zone| under(name, &zone.domain))
+    state.table::<Zones>().over(name).next()
 }
 
 /// Changes each zone as `rewrite` says, where it stands.
@@ -762,13 +761,50 @@ fn replace_records(
 }
 
 /// Changes the zone of `id` where it stands; `None` when there is none.
+/// From the fifth rules its records stand in the order of their keys after
+/// every change.
 fn change_zone<T>(
     state: &mut State,
     id: &str,
     change: impl FnOnce(&mut proto::Zone) -> T,
 ) -> Option<T> {
-    let Ok(made) = state.update::<Zones, _>(&id.to_owned(), change)?;
+    let fifth = crate::rules::fifth(state);
+    let Ok(made) = state.update::<Zones, _>(&id.to_owned(), |zone| {
+        let made = change(zone);
+        if fifth {
+            in_key_order(&mut zone.records);
+        }
+        made
+    })?;
     Some(made)
+}
+
+/// `records` in the order of their keys: name, kind, values, time to live
+/// and maker.
+fn in_key_order(records: &mut [proto::DnsRecord]) {
+    records.sort_by(|one, other| {
+        (&one.name, one.kind, &one.values, one.ttl, one.by).cmp(&(
+            &other.name,
+            other.kind,
+            &other.values,
+            other.ttl,
+            other.by,
+        ))
+    });
+}
+
+/// The raise's step: every zone's records in the order of their keys.
+pub(crate) fn zones_in_key_order(state: &mut State) {
+    let ids: Vec<String> = state
+        .table::<Zones>()
+        .in_order()
+        .map(|zone| zone.id.clone())
+        .collect();
+    for id in ids {
+        let Ok(()) = state
+            .update::<Zones, _>(&id, |zone| in_key_order(&mut zone.records))
+            .unwrap_or(Ok(()));
+    }
 }
 
 /// Changes the host of `id` where it stands; `None` when there is none.
@@ -811,11 +847,7 @@ pub(super) fn create_zone(state: &mut State, change: proto::CreateZone) -> Appli
     if domain.starts_with("*.") {
         return Err(malformed("a name in DNS without a wildcard"));
     }
-    if let Some(other) = state
-        .table::<Zones>()
-        .in_order()
-        .find(|zone| under(&domain, &zone.domain) || under(&zone.domain, &domain))
-    {
+    if let Some(other) = state.table::<Zones>().overlapping(&domain).next() {
         return Err(proto::ZoneTaken {
             zone: other.id.clone(),
         }
@@ -1004,6 +1036,15 @@ pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Ap
             Some(_) => return Err(malformed("a certificate of the own name's alone")),
             None => {
                 fresh(state, &name.certificate)?;
+                if crate::rules::fifth(state)
+                    && new.iter().any(|made| {
+                        made.certificate
+                            .as_ref()
+                            .is_some_and(|made| made.id == name.certificate)
+                    })
+                {
+                    return Err(malformed("a new certificate of its own for each own name"));
+                }
                 let hostnames = vec![name.hostname.clone()];
                 provable(state, &hostnames, &issuer)?;
                 new.push(proto::KeptCertificate {
@@ -1043,10 +1084,10 @@ pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Ap
         .map(|own| own.certificate.clone())
         .filter(|certificate| !kept.contains(certificate))
         .filter(|certificate| {
-            !state
+            state
                 .table::<Hosts>()
-                .in_order()
-                .any(|host| host.certificate.as_deref() == Some(certificate.as_str()))
+                .count::<HostByCertificate>(certificate)
+                == 0
         })
         .collect();
     for certificate in &dropped {
@@ -1143,10 +1184,7 @@ pub(super) fn unset_record(state: &mut State, change: proto::UnsetRecord) -> App
 
 pub(super) fn remove_zone(state: &mut State, change: proto::RemoveZone) -> Applied {
     let domain = zone_at(state, &change.zone)?.domain.clone();
-    let hosts = state
-        .table::<Hosts>()
-        .in_order()
-        .any(|host| matches!(&host.dns, Some(Dns::Cluster(by)) if by.zone == change.zone));
+    let hosts = state.table::<Hosts>().count::<HostByZone>(&change.zone) > 0;
     let issued = certificates(state)
         .filter(|certificate| matches!(certificate.source, Some(Source::Issuer(_))))
         .any(|certificate| {
@@ -1207,12 +1245,19 @@ pub(super) fn certificate_ordered(
     ordered: proto::CertificateOrdered,
 ) -> Applied {
     certificate_at(state, &ordered.certificate)?;
+    let fifth = crate::rules::fifth(state);
     change_certificate(state, &ordered.certificate, |kept| {
+        let key = match kept.ordered.as_ref() {
+            Some(known) if fifth && known.url == ordered.url && !known.key.is_empty() => {
+                known.key.clone()
+            }
+            _ => ordered.key,
+        };
         kept.ordered = match ordered.url.is_empty() {
             true => None,
             false => Some(proto::Ordered {
                 url: ordered.url,
-                key: ordered.key,
+                key,
                 at: ordered.at,
             }),
         };
@@ -1370,7 +1415,95 @@ fn keep_shown(state: &mut State, host: &str, shown: Shown) {
     }
 }
 
+/// Settles each host's resolves and ready: from the fifth rules only the
+/// hosts the change could have moved (those it touched, those of a
+/// certificate or a zone it touched), every host otherwise and whenever a
+/// kind was taken in whole. Every host was settled at the raise.
 pub(super) fn settle_hosts(state: &mut State) {
+    if crate::rules::fifth(state)
+        && let Some(ids) = hosts_touched(state)
+    {
+        settle_these(state, ids);
+        return;
+    }
+    settle_all_hosts(state);
+}
+
+/// The hosts whose resolves or ready the writes since the last take could
+/// have moved, or `None` when hosts, certificates or zones were taken in
+/// whole.
+fn hosts_touched(state: &State) -> Option<BTreeSet<String>> {
+    use crate::state::Rows;
+    let touched = state.touched();
+    let hosts = state.table::<Hosts>();
+    let mut ids = BTreeSet::new();
+    match touched.of::<Hosts>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => ids.extend(written.keys().cloned()),
+        None => {}
+    }
+    match touched.of::<Certificates>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => {
+            for certificate in written.keys() {
+                ids.extend(
+                    hosts
+                        .on::<HostByCertificate>(certificate)
+                        .map(|host| host.id.clone()),
+                );
+            }
+        }
+        None => {}
+    }
+    match touched.of::<Zones>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => {
+            for zone in written.keys() {
+                ids.extend(hosts.on::<HostByZone>(zone).map(|host| host.id.clone()));
+            }
+        }
+        None => {}
+    }
+    Some(ids)
+}
+
+/// Settles the hosts of `ids` that are there, each by its own certificate
+/// and zone.
+fn settle_these(state: &mut State, ids: BTreeSet<String>) {
+    let moved: Vec<(String, (bool, bool))> = ids
+        .iter()
+        .filter_map(|id| state.table::<Hosts>().get(id))
+        .filter_map(|host| {
+            let resolves = match &host.dns {
+                Some(proto::host::Dns::Cluster(by)) => state
+                    .table::<Zones>()
+                    .get(&by.zone)
+                    .is_some_and(|zone| zone.delegated),
+                _ => host.resolves,
+            };
+            let shown = host.mode() == proto::Mode::Pass
+                || host.certificate.as_ref().is_some_and(|certificate| {
+                    state
+                        .table::<Certificates>()
+                        .get(certificate)
+                        .and_then(|kept| kept.certificate.as_ref())
+                        .is_some_and(|known| known.state() == proto::certificate::State::Issued)
+                });
+            let now = (resolves, resolves && shown);
+            (now != (host.resolves, host.ready)).then(|| (host.id.clone(), now))
+        })
+        .collect();
+    for (id, (resolves, ready)) in moved {
+        change_host(state, &id, |host| {
+            host.resolves = resolves;
+            host.ready = ready;
+        });
+    }
+}
+
+/// Settles every host: below the fifth rules after every change, and at the
+/// raise to them.
+pub(crate) fn settle_all_hosts(state: &mut State) {
     let issued: HashSet<String> = certificates(state)
         .filter(|certificate| certificate.state() == proto::certificate::State::Issued)
         .map(|certificate| certificate.id.clone())
@@ -1431,6 +1564,9 @@ mod refresh_tests;
 
 #[cfg(test)]
 mod unchanged_rows_tests;
+
+#[cfg(test)]
+mod fifth_tests;
 
 pub(super) fn host_resolved(state: &mut State, change: proto::HostResolved) -> Applied {
     host_at(state, &change.host)?;
@@ -1712,6 +1848,23 @@ pub(super) fn given_certificate(state: &mut State, change: proto::GivenCertifica
         .ok_or_else(|| malformed("the secret with the key"))?;
     secret_exists(state, &certificate)?;
     secret_exists(state, &key)?;
+    let holds = |secret: &model::SecretRef, read: &[u8]| {
+        read.is_empty()
+            || state
+                .table::<crate::state::Stores>()
+                .get(&secret.store)
+                .and_then(|kept| kept.sealed.get(&secret.name))
+                .is_some_and(|sealed| sealed.as_slice() == read)
+    };
+    if crate::rules::fifth(state)
+        && !(holds(&certificate, &change.certificate_read) && holds(&key, &change.key_read))
+    {
+        return Err(proto::NotACertificate {
+            certificate: Some(certificate),
+            key: Some(key),
+        }
+        .into());
+    }
     let hostnames = change
         .hostnames
         .iter()
@@ -1802,12 +1955,12 @@ pub(super) fn remove_certificate(state: &mut State, change: proto::RemoveCertifi
     certificate_at(state, &change.certificate)?;
     if state
         .table::<Hosts>()
-        .in_order()
-        .any(|host| host.certificate.as_deref() == Some(change.certificate.as_str()))
+        .count::<HostByCertificate>(&change.certificate)
+        > 0
         || state
             .table::<crate::state::OwnNames>()
-            .in_order()
-            .any(|own| own.certificate == change.certificate)
+            .count::<crate::state::OwnNameByCertificate>(&change.certificate)
+            > 0
     {
         return Err(proto::CertificateInUse {
             certificate: change.certificate,

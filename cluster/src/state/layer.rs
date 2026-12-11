@@ -2,14 +2,22 @@
 //! what the writes touched, private to this module, so that a kind's own
 //! module beside it reads and writes only through [`State`]'s calls.
 
+use std::ops::RangeBounds;
+
+use super::table::{length_of, tally_bytes, tally_handed};
 #[cfg(any(test, feature = "from-rest"))]
 use super::kinds;
-use super::table::{length_of, tally_bytes, tally_handed};
 use super::{
-    ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Touched,
-    Unreadable,
+    ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Taking,
+    Touched, Unreadable,
 };
 use crate::proto;
+
+/// Whether the agreed state `agreed`, not yet taken in, names the fifth
+/// rules or newer, as [`crate::rules::fifth`] asks of a state taken in.
+fn at_the_fifth(agreed: &proto::State) -> bool {
+    agreed.rules.max(1) >= crate::rules::fifth::RULES
+}
 
 /// The agreed state with what is worked out from it beside it.
 ///
@@ -28,6 +36,20 @@ pub struct State {
     derived: Derived,
     touched: Touched,
 }
+
+/// A write of many rows refused: the clash of the row at `position` in the
+/// rows given, where a put of each in turn would have been refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused<C> {
+    pub position: usize,
+    pub clash: C,
+}
+
+type Wrote<K> = (
+    <K as super::Field>::Key,
+    Option<Placed<<K as super::Field>::Row>>,
+    Option<Placed<<K as super::Field>::Row>>,
+);
 
 /// A copy shares every part of the tables it did not change, and carries
 /// nothing of what the writes to the original touched.
@@ -50,7 +72,10 @@ impl State {
     pub fn decode(whole: &[u8]) -> Result<Self, Unreadable> {
         let agreed = <proto::State as prost::Message>::decode(whole)?;
         let mut touched = Touched::default();
-        let tables = Tables::read(whole, &mut touched)?;
+        let mut tables = Tables::read(whole, &mut touched)?;
+        if at_the_fifth(&agreed) {
+            tables.stand_by_key(crate::rules::fifth::waits);
+        }
         Ok(Self {
             agreed,
             derived: tables.derived(),
@@ -153,12 +178,6 @@ impl State {
         prost::Message::encoded_len(&self.agreed) + self.tables.encoded_len()
     }
 
-    /// The holding of a kind of the list, whatever holds it.
-    #[cfg(any(test, feature = "from-rest"))]
-    pub(in crate::state) fn holding<K: Registered>(&self) -> &K::Holding {
-        K::holding(&self.tables)
-    }
-
     /// A kind held as a table.
     pub fn table<K: Held>(&self) -> &Table<K> {
         K::table(&self.tables)
@@ -212,11 +231,14 @@ impl State {
         self.derived = derived;
         let length = length_of(&row);
         let again = self.touched.wrote::<K>(
-            key,
+            key.clone(),
             before.clone().map(|row| Placed { at, row }),
             Some(Placed { at, row }),
         );
         tally_bytes(length, again);
+        if before.is_none() && crate::rules::fifth(self) {
+            K::taken(self, &key, Taking::In);
+        }
         Ok(before)
     }
 
@@ -264,7 +286,74 @@ impl State {
             }),
             None,
         );
+        if crate::rules::fifth(self) {
+            K::taken(self, key, Taking::Out);
+        }
         Some(before)
+    }
+
+    /// Puts each of `rows` in turn, as [`State::put`] of each would: the
+    /// same rows, places, what is derived and what is touched, with what is
+    /// derived fed once for the whole call. All or nothing: refused at the
+    /// first row a put of each in turn would refuse, with its clash and its
+    /// position in `rows`, and nothing changed.
+    pub fn put_many<K: Held>(
+        &mut self,
+        rows: impl IntoIterator<Item = K::Row>,
+    ) -> Result<(), Refused<ClashOf<K>>> {
+        let mut table = K::table(&self.tables).clone();
+        let mut derived = self.derived.clone().gather();
+        let mut wrote = Vec::new();
+        for (position, row) in rows.into_iter().enumerate() {
+            let key = K::key(&row);
+            K::feed(&mut derived, table.held(&key), Some(&row));
+            let (at, before) = table
+                .put(row.clone())
+                .map_err(|clash| Refused { position, clash })?;
+            wrote.push((
+                key,
+                before.map(|row| Placed { at, row }),
+                Some(Placed { at, row }),
+            ));
+        }
+        self.wrote_many::<K>(table, derived, wrote);
+        Ok(())
+    }
+
+    /// Takes out the row of each of `keys` in turn, as [`State::delete`] of
+    /// each would, with what is derived fed once for the whole call; answers
+    /// how many rows were taken out.
+    pub fn delete_many<K: Held>(&mut self, keys: impl IntoIterator<Item = K::Key>) -> usize {
+        let mut table = K::table(&self.tables).clone();
+        let mut derived = self.derived.clone().gather();
+        let mut wrote = Vec::new();
+        for key in keys {
+            if let Some(held) = table.held(&key) {
+                K::feed(&mut derived, Some(held), None);
+            }
+            if let Some((at, row)) = table.delete(&key) {
+                wrote.push((key, Some(Placed { at, row }), None));
+            }
+        }
+        let taken = wrote.len();
+        self.wrote_many::<K>(table, derived, wrote);
+        taken
+    }
+
+    /// Takes out every row whose key is in `keys`, in key order, as a scan
+    /// of them and [`State::delete_many`] of their keys would; answers how
+    /// many.
+    pub fn delete_range<K: Held>(&mut self, keys: impl RangeBounds<K::Key>) -> usize {
+        let keys: Vec<K::Key> = self.table::<K>().scan(keys).map(K::key).collect();
+        self.delete_many::<K>(keys)
+    }
+
+    fn wrote_many<K: Held>(&mut self, table: Table<K>, derived: Derived, wrote: Vec<Wrote<K>>) {
+        *K::table_mut(&mut self.tables) = table;
+        self.derived = derived.gathered();
+        for (key, before, after) in wrote {
+            self.touched.wrote::<K>(key, before, after);
+        }
     }
 
     /// A write to a kind whose holding is not a [`Table`]: `row` under `key`
@@ -355,15 +444,37 @@ impl State {
         &mut self.agreed.image_names
     }
 
-    /// What the writes touched since the last take, or since the state was
-    /// taken in whole, left where it is: for a pass after a change that
-    /// looks only at the rows the change wrote.
-    pub fn touched(&self) -> &Touched {
-        &self.touched
+    /// [`State::encode`] without the rows of the kinds held under the
+    /// fields in `but`.
+    pub(super) fn encode_but(&self, but: &[&str]) -> Vec<u8> {
+        self.tables.encoded_but(&self.agreed, but)
+    }
+
+    /// The holding of kind `K`.
+    pub(super) fn holding<K: Registered>(&self) -> &K::Holding {
+        K::holding(&self.tables)
+    }
+
+    /// This state with holdings that `fill` puts in place of its own, and
+    /// what is derived worked out again from every holding: for a store
+    /// that keeps some kinds apart from the rest. What is touched is left
+    /// as the state was taken in.
+    pub(super) fn with_holdings<E>(
+        mut self,
+        fill: impl FnOnce(&mut Tables) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        fill(&mut self.tables)?;
+        self.derived = self.tables.derived();
+        Ok(self)
     }
 
     /// What the writes touched since the last take, or since the state was
     /// taken in whole.
+    pub fn touched(&self) -> &Touched {
+        &self.touched
+    }
+
+    /// What the writes touched since the last take, taken out.
     pub fn take_touched(&mut self) -> Touched {
         std::mem::take(&mut self.touched)
     }
@@ -371,6 +482,13 @@ impl State {
     /// The pool's places as the state lists them, in the state's order.
     pub fn segments(&self) -> crate::apply::Segments<'_> {
         crate::apply::Segments::of(PoolPlaces::holding(&self.tables))
+    }
+
+    /// Every table in the order of its keys from now on, but the kinds
+    /// whose order still waits for a carrier ([`crate::rules::fifth::WAITING`]):
+    /// the raise to the fifth rules.
+    pub(crate) fn stand_by_key(&mut self) {
+        self.tables.stand_by_key(crate::rules::fifth::waits);
     }
 
     /// Lists `segment` last and answers its position.
@@ -497,7 +615,10 @@ impl State {
 impl From<proto::State> for State {
     fn from(agreed: proto::State) -> Self {
         let mut touched = Touched::default();
-        let tables = Tables::none(&mut touched);
+        let mut tables = Tables::none(&mut touched);
+        if at_the_fifth(&agreed) {
+            tables.stand_by_key(crate::rules::fifth::waits);
+        }
         Self {
             agreed,
             derived: tables.derived(),

@@ -19,7 +19,7 @@ export type Matching = { name?: string; labels?: Labels; tags?: string[] };
 
 export const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63 } as const;
 
-export type OverLimit = Invalid<"a name, a label or a tag is longer than it may be, or there are too many", { what: "name" | "labels" | "key" | "value" | "tags" | "tag" | "names" }>;
+export type OverLimit = Invalid<"a name, a label or a tag is longer than it may be, or there are too many of something", { what: "name" | "labels" | "key" | "value" | "tags" | "tag" | "names" }>;
 
 export type NetworkId = string;
 export type DiskId = VolumeName;
@@ -146,6 +146,7 @@ export type NothingToRun = Invalid<"no command was given, and the boot disk was 
 export type NotSmaller = Invalid<"a disk can be made larger, never smaller", { size: Bytes }>;
 export type Mismatch = Conflict<"the devices do not line up with the point the machine is to start from", { device: BlockName | NetName }>;
 export type AddressTaken = Conflict<"another net in the cluster has the address", { address: MachineAddress }>;
+export type NotOfTheNetwork = Invalid<"the address is not one of the network's range", { address: MachineAddress; range: AddressBlock }>;
 export type NoInit = Conflict<"nothing of virtax runs inside an efi machine", { machine: MachineId }>;
 export type NoRoom = Exhausted<"no worker has room for the machine">;
 

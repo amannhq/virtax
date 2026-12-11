@@ -120,6 +120,8 @@ pub mod derived;
 pub mod disks;
 pub mod hosts_secrets_regions;
 pub mod images;
+mod keeper;
+mod keys;
 pub mod kinds;
 mod layer;
 pub mod listed;
@@ -129,28 +131,33 @@ pub mod members;
 pub mod networks;
 pub mod places;
 pub mod points;
+#[cfg(feature = "keeper-rig")]
+pub mod rig;
 pub mod table;
+pub mod taken;
 pub mod touched;
 pub mod volumes;
 
 pub use access::{
     AttemptByUntil, AttemptIndexes, Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges,
-    OwnNames, PairingByCode, PairingByUntil, PairingIndexes, Pairings, SessionByPerson,
-    SessionIndexes, Sessions, Until,
+    OwnNameByCertificate, OwnNameIndexes, OwnNames, PairingByCode, PairingByUntil, PairingIndexes,
+    Pairings, SessionByPerson, SessionIndexes, Sessions, Until,
 };
-pub use derived::{Counted, Derived, LayerRef};
+pub use derived::{Counted, Derived, LayerRef, Unpointed};
 pub use disks::{DiskSettling, DiskWaiting, Disks};
 pub use hosts_secrets_regions::{
-    CertificateByAlone, CertificateIndexes, Certificates, Credentials, HostByHostname,
-    HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Region, Regions,
-    Stores, Zones,
+    CertificateByAlone, CertificateBySecret, CertificateByState, CertificateIndexes,
+    CertificateIssuedByExpiry, Certificates, CredentialBySecret, CredentialIndexes, Credentials,
+    HostByCertificate, HostByHostname, HostByMachine, HostByZone, HostIndexes, Hosts, KeyByHash,
+    KeyByOf, KeyIndexes, Keys, Region, Regions, Stores, ZoneByDomain, ZoneIndexes, Zones,
 };
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
     UnmadeImage,
 };
+pub(crate) use keeper::{KEY_ORDER, Keeper, KeptAt};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
-pub use layer::State;
+pub use layer::{Refused, State};
 pub use listed::{Beside, Listed, Listing};
 pub use machines::Machines;
 pub use maps::{
@@ -164,12 +171,16 @@ pub use networks::{
     PortIndexes, Ports, Ranges,
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
-pub use points::{ByDisk, ByMachine, Points, Taken};
+pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
     Changed, Clash, ClashOf, Cost, Cursor, Entries, Field, Has, Index, Indexes, Kind, NoIndexes,
-    Paged, Pairs, Table, Untaken, Values,
+    Order, Paged, Pairs, Table, Untaken, Values,
+};
+pub use taken::{
+    Beside as KeptBeside, Counters, KEPT_BESIDE, ORDERED, Ordered, Taken as TakenOf, TakenIndexes,
+    TakenThing, Taking,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
 pub use volumes::{LayerKey, Layers, VolumeByHolder, VolumeByLayer, Volumes};

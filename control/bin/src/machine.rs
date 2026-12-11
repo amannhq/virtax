@@ -17,7 +17,9 @@ use virtax_control_api::machine::{
     ResizeRequest, ResumeRequest, StartRequest, StopRequest, UnplugRequest, UpdateRequest,
     WakeRequest, console_request,
 };
-use virtax_machine::proto::{Device, NoSuchMachine, Point, Size, Start, device, start};
+use virtax_machine::proto::{
+    Device, NoSuchMachine, NotOfTheNetwork, Point, Size, Start, device, start,
+};
 
 use crate::api::{Agrees, Api, Kind, new_id, now};
 use crate::failure;
@@ -51,8 +53,45 @@ fn addresses(block: &str) -> Result<(Ipv4Addr, u32), Status> {
     Ok((Ipv4Addr::from(first + 2), size - 3))
 }
 
+/// The refusal of `given` for a net on a network whose nets' addresses come
+/// from `range`, unless it is an address a net may have: one of the range,
+/// and not the range's own address, its gateway's (the next) or its last,
+/// which would reach every machine.
+fn given_address(given: &str, range: &str) -> Result<(), Status> {
+    let refused = || {
+        failure::failure(
+            Code::InvalidArgument,
+            "the address is not one of the network's range",
+            "virtax.machine.NotOfTheNetwork",
+            &NotOfTheNetwork {
+                address: given.to_owned(),
+                range: range.to_owned(),
+            },
+        )
+    };
+    let address: Ipv4Addr = given.parse().map_err(|_| refused())?;
+    let (start, length) = range.split_once('/').ok_or_else(refused)?;
+    let start: Ipv4Addr = start.parse().map_err(|_| refused())?;
+    let length: u32 = length.parse().map_err(|_| refused())?;
+    if !(1..=30).contains(&length) {
+        return Err(refused());
+    }
+    let size = 1u32 << (32 - length);
+    let first = u32::from(start) & !(size - 1);
+    let last = first + (size - 1);
+    let at = u32::from(address);
+    if at < first + 2 || at >= last {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 impl Api {
-    fn new_devices(&self, devices: Vec<device::Kind>) -> Result<Vec<NewDevice>, Status> {
+    fn new_devices(
+        &self,
+        state: &virtax_cluster::state::State,
+        devices: Vec<device::Kind>,
+    ) -> Result<Vec<NewDevice>, Status> {
         let common = self.cluster.common();
         let block = common.addresses.as_str().to_owned();
         addresses(&block)?;
@@ -69,15 +108,27 @@ impl Api {
             .map(|device| {
                 let kind = match device {
                     device::Kind::Block(block) => new_device::Kind::Block(block),
-                    device::Kind::Net(net) => new_device::Kind::Net(NewNet {
-                        name: net.name,
-                        network: net.network,
-                        address: net.address.unwrap_or_default(),
-                        egress: net.egress,
-                        names: crate::limits::names(&net.names)?,
-                        pick_from: block.clone(),
-                        kept: kept.clone(),
-                    }),
+                    device::Kind::Net(net) => {
+                        if let Some(given) =
+                            net.address.as_deref().filter(|given| !given.is_empty())
+                        {
+                            let range = state
+                                .table::<virtax_cluster::state::Networks>()
+                                .get(&net.network)
+                                .and_then(|network| network.range.as_deref())
+                                .unwrap_or(&block);
+                            given_address(given, range)?;
+                        }
+                        new_device::Kind::Net(NewNet {
+                            name: net.name,
+                            network: net.network,
+                            address: net.address.unwrap_or_default(),
+                            egress: net.egress,
+                            names: crate::limits::names(&net.names)?,
+                            pick_from: block.clone(),
+                            kept: kept.clone(),
+                        })
+                    }
                 };
                 Ok(NewDevice { kind: Some(kind) })
             })
@@ -371,13 +422,14 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         let kinds = kinds(&request.devices);
+        let state = self.state();
         crate::limits::devices(&request.devices)?;
         if let Some(start::From::Oci(oci)) =
             request.start.as_ref().and_then(|start| start.from.as_ref())
         {
             self.known_services(oci.inside.iter().flat_map(|inside| &inside.services))?;
         }
-        let devices = self.new_devices(kinds)?;
+        let devices = self.new_devices(&state, kinds)?;
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine)?,
             made: Some(now()),
@@ -592,7 +644,8 @@ impl Service for Api {
         crate::given::Given::given(&request)?;
         let kinds = kinds(request.device.as_slice());
         crate::limits::devices(&request.device)?;
-        let device = self.new_devices(kinds)?.pop();
+        let state = self.state();
+        let device = self.new_devices(&state, kinds)?.pop();
         self.propose(Change::PlugDevice(PlugDevice {
             machine: request.machine,
             device,

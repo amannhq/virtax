@@ -33,13 +33,27 @@ index!(
     pub ByDisk on Points: String = |point| point.disks.iter().map(|disk| disk.disk.clone())
 );
 
-indexes!(pub PointIndexes for Points { ByDisk });
+index!(
+    /// The points not ready yet, by whether they failed: the few a settle
+    /// looks through for those to fail or to make ready.
+    pub Unready on Points: bool = |point| (!point.ready).then_some(point.failed.is_some())
+);
+
+index!(
+    /// The points by the machine they were taken of.
+    pub ByOf on Points: String = |point| Some(point.of.clone())
+);
+
+indexes!(pub PointIndexes for Points { ByDisk, Unready, ByOf });
 
 /// A point refers to the state layer its state is kept in, named by it.
 impl Feeds for Points {
     fn feed(derived: &mut Derived, before: Option<&model::Point>, after: Option<&model::Point>) {
         let state = |point: &model::Point| LayerRef::State(point.id.clone());
         derived.layers.moved(before.map(state), after.map(state));
+        derived
+            .unpointed
+            .point(before.map(|point| &point.id), after.map(|point| &point.id));
     }
 }
 
@@ -78,10 +92,46 @@ impl Feeds for Taken {
         before: Option<&proto::PointTaken>,
         after: Option<&proto::PointTaken>,
     ) {
-        derived.layers.moved(
-            before.into_iter().flat_map(referred),
-            after.into_iter().flat_map(referred),
+        let (gone, made) = differing(
+            before.into_iter().flat_map(referred).collect(),
+            after.into_iter().flat_map(referred).collect(),
         );
+        derived.layers.moved(gone, made);
+        derived.unpointed.taken(
+            before.map(|taken| &taken.point),
+            after.map(|taken| &taken.point),
+        );
+    }
+}
+
+/// What `before` holds and `after` does not, and what `after` holds and
+/// `before` does not, each as often as it is held more: a write that keeps
+/// most of a large row's layers moves only the few it changed.
+fn differing(
+    mut before: Vec<LayerRef>,
+    mut after: Vec<LayerRef>,
+) -> (Vec<LayerRef>, Vec<LayerRef>) {
+    if before == after {
+        return (Vec::new(), Vec::new());
+    }
+    before.sort_unstable();
+    after.sort_unstable();
+    let (mut gone, mut made) = (Vec::new(), Vec::new());
+    let (mut before, mut after) = (before.into_iter().peekable(), after.into_iter().peekable());
+    loop {
+        match (before.peek(), after.peek()) {
+            (Some(was), Some(is)) => match was.cmp(is) {
+                std::cmp::Ordering::Less => gone.extend(before.next()),
+                std::cmp::Ordering::Greater => made.extend(after.next()),
+                std::cmp::Ordering::Equal => {
+                    before.next();
+                    after.next();
+                }
+            },
+            (Some(_), None) => gone.extend(before.next()),
+            (None, Some(_)) => made.extend(after.next()),
+            (None, None) => return (gone, made),
+        }
     }
 }
 

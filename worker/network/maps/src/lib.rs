@@ -228,6 +228,24 @@ pub mod names {
     pub const HOSTS: &str = "VIRTAX_HOSTS";
     pub const UNDERLAYS: &str = "VIRTAX_UNDER";
     pub const SERVICES: &str = "VIRTAX_SERVICES";
+    /// The addresses of the cluster's nodes, each the address its programs
+    /// listen on in the network between the hosts, and this host's own
+    /// addresses, each marked with the bits of [`node`](super::node): a
+    /// machine opens nothing to them.
+    pub const NODES: &str = "VIRTAX_NODES";
+    /// What this node opened to machines: each flow, kept by the node that
+    /// opened it, so that a machine's answers pass only to what was opened,
+    /// wherever the machine moves.
+    pub const BY_NODES: &str = "VIRTAX_BY_NODES";
+    /// How many flows [`BY_NODES`] was ever given: once it is more than the
+    /// map holds, each new one put out the least recently used.
+    pub const BY_NODES_MADE: &str = "VIRTAX_BY_MADE";
+    /// The ranges wider than one address that the host's local table
+    /// delivers here, outside the blocks the programs take for the host's
+    /// own anyway: a machine reaches none of their addresses.
+    pub const WIDE: &str = "VIRTAX_WIDE";
+    /// How many ranges [`WIDE`] holds: while none, it is not looked up.
+    pub const WIDE_HELD: &str = "VIRTAX_WIDE_N";
     pub const FLOWS: &str = "VIRTAX_FLOWS";
     pub const PUBLIC: &str = "VIRTAX_PUBLIC";
     pub const ENTERED: &str = "VIRTAX_ENTERED";
@@ -252,6 +270,15 @@ pub mod names {
     pub const ANSWERED_FROM: &str = "VIRTAX_ANSWERED_FROM";
 }
 
+/// What an address of [`names::NODES`] is, one bit each: the map says both
+/// in one lookup.
+pub mod node {
+    /// A node of the cluster's address in the network between the hosts.
+    pub const NODE: u8 = 1;
+    /// An address of this host's own, on any of its devices.
+    pub const HERE: u8 = 2;
+}
+
 pub mod most {
     pub const NETS: u32 = 262_144;
     pub const TAPS: u32 = 16_384;
@@ -260,6 +287,8 @@ pub mod most {
     pub const PORTS: u32 = 65_536;
     pub const FLOWS: u32 = 262_144;
     pub const LEFT: u32 = 65_536;
+    pub const BY_NODES: u32 = 1_048_576;
+    pub const WIDE: u32 = 1_024;
 }
 
 pub mod reason {
@@ -288,15 +317,38 @@ pub mod reason {
     /// found no resolved route out of its card, and went back through the
     /// ingress node.
     pub const ANSWER_NO_ROUTE: u32 = 18;
+    /// A machine opened something to a node of the cluster at the node's own
+    /// address, to an address of the host it is on, or to the gateway for
+    /// anything but the names the worker answers there.
+    pub const NODE: u32 = 19;
+    /// A machine opened something whose destination the host's routes could
+    /// not be looked up for, so it could not be told from an address of the
+    /// host's own.
+    pub const UNLOOKED: u32 = 20;
+    /// Not a drop: a flow a node opened to a machine was recorded into a
+    /// full record, which put out the least recently used flow; a long idle
+    /// connection put out so is cut, its answers dropped as `node`.
+    pub const EVICTED: u32 = 21;
     /// The reasons that count packets carried back through the ingress node
     /// rather than dropped.
     pub const CARRIED_BACK: [u32; 2] = [ANSWER_NOT_OURS, ANSWER_NO_ROUTE];
-    /// The slots the worker's programs count their drops under, by program.
-    pub const AT_THE_MACHINE: u32 = 29;
-    pub const FROM_OTHER_HOSTS: u32 = 30;
-    pub const FROM_THIS_HOST: u32 = 31;
+    /// A program ran before its settings were written, and dropped what it
+    /// was given.
+    pub const NO_CONFIG: u32 = 22;
+    /// A packet was to be sent on to a device and the kernel refused it.
+    pub const NOT_REDIRECTED: u32 = 23;
     /// How many reasons the drops' counts have room for.
     pub const MOST: u32 = 32;
+
+    /// The reason a dropped packet is counted under: its own, or
+    /// [`NOT_REDIRECTED`] for a packet the kernel refused to send on, which
+    /// was given none.
+    pub const fn counted(reason: u32) -> u32 {
+        match reason {
+            NONE => NOT_REDIRECTED,
+            reason => reason,
+        }
+    }
 
     /// A reason's name, as the nodes say it.
     pub const fn name(reason: u32) -> &'static str {
@@ -320,9 +372,11 @@ pub mod reason {
             NOT_LEFT_HERE => "not-left-here",
             ANSWER_NOT_OURS => "public-port-not-ours",
             ANSWER_NO_ROUTE => "no-route-out-of-the-worker",
-            AT_THE_MACHINE => "at-the-machine",
-            FROM_OTHER_HOSTS => "from-other-hosts",
-            FROM_THIS_HOST => "from-this-host",
+            NODE => "node",
+            UNLOOKED => "route-not-looked-up",
+            EVICTED => "opened-by-a-node-evicted",
+            NO_CONFIG => "no-config",
+            NOT_REDIRECTED => "not-redirected",
             _ => "other",
         }
     }

@@ -329,3 +329,58 @@ fn of_two_disks_open_on_two_workers_the_first_listed_says_where_the_machine_goes
         }
     }
 }
+
+/// A change that would leave a volume or a stored layer as it is writes
+/// nothing and touches nothing: each looks at the row before it writes.
+#[test]
+fn changes_that_would_leave_volumes_and_layers_as_they_are_touch_nothing() {
+    let mut state = two_holders();
+    let unchanged = state.clone();
+    let dropped = Reported::Dropped(proto::reported::Dropped {
+        node: String::from("w9"),
+        volumes: vec![String::from("d-a"), String::from("d-b")],
+    });
+    let mut stored = state_of(
+        State::default(),
+        Vec::new(),
+        vec![proto::StoredLayer {
+            layer: Some(memory_layer("m")),
+            whole: true,
+            here: vec![String::from("w1")],
+        }],
+    );
+    let layers = stored.clone();
+    for (state, unchanged, reported) in [
+        (&mut state, &unchanged, dropped),
+        (
+            &mut stored,
+            &layers,
+            Reported::Here(proto::reported::Here {
+                here: String::from("m"),
+                on: String::from("w1"),
+            }),
+        ),
+    ] {
+        let noted = apply_noting(
+            state,
+            proto::Change {
+                change: Some(Change::Reported(proto::Reported {
+                    reported: Some(reported),
+                    ..Default::default()
+                })),
+            },
+        );
+        assert!(
+            matches!(noted.outcome, Outcome::Done(_)),
+            "{:?}",
+            noted.outcome
+        );
+        assert_eq!(noted.touched.of::<Volumes>(), None, "no volume touched");
+        assert_eq!(
+            noted.touched.of::<Layers>(),
+            None,
+            "no stored layer touched"
+        );
+        assert!(*state == *unchanged, "the state as it was");
+    }
+}

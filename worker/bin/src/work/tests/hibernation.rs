@@ -534,6 +534,24 @@ struct Staged {
     worker: Option<Running>,
     silences: crate::work::Silences,
     after_waking: Duration,
+    _logs: tracing::dispatcher::DefaultGuard,
+}
+
+/// What this file's tests log, to their own output and only while each runs:
+/// made once, so that every callsite is registered with it.
+fn logs() -> &'static tracing::Dispatch {
+    static LOGS: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    LOGS.get_or_init(|| {
+        tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_env("VIRTAX_LOG")
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .with_test_writer()
+                .finish(),
+        )
+    })
 }
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -586,8 +604,7 @@ impl Staged {
         silences: crate::work::Silences,
         after_waking: Duration,
     ) -> Self {
-        static LOGS: std::sync::Once = std::sync::Once::new();
-        LOGS.call_once(virtax_program::logs);
+        let logs = tracing::dispatcher::set_default(logs());
         let directory = tempfile::tempdir().unwrap();
         let [_, b, c, _] = virtax_program::testing::loopback().octets();
         let (control_at, worker_at) = (
@@ -719,6 +736,7 @@ impl Staged {
             worker: None,
             silences,
             after_waking,
+            _logs: logs,
         };
         staged
             .propose(cluster::change::Change::Join(cluster::JoinNode {
@@ -753,6 +771,7 @@ impl Staged {
         );
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .on_thread_start(|| std::mem::forget(tracing::dispatcher::set_default(logs())))
             .enable_all()
             .build()
             .unwrap();
