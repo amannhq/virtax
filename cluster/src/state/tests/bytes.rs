@@ -153,6 +153,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             "sessions",
             vec![proto::KeptSession::default().encode_to_vec()],
         ),
+        ("people", vec![proto::Person::default().encode_to_vec()]),
         (
             "attempts",
             vec![proto::SignInAttempt::default().encode_to_vec()],

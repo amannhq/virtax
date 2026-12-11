@@ -144,10 +144,11 @@ pub mod table;
 pub mod taken;
 pub mod touched;
 
+pub(crate) use access::people_of_sessions;
 pub use access::{
     AttemptByUntil, AttemptIndexes, Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges,
     OwnNameByCertificate, OwnNameIndexes, OwnNames, PairingByCode, PairingByUntil, PairingIndexes,
-    Pairings, SessionByPerson, SessionIndexes, Sessions, Until,
+    Pairings, People, SessionByPerson, SessionByUntil, SessionIndexes, Sessions, Until,
 };
 pub use derived::{Counted, Derived, LayerRef};
 pub use images::{

@@ -5,7 +5,7 @@ use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::State;
-use super::access::{Attempts, Challenges, OwnNames, Pairings, Sessions};
+use super::access::{Attempts, Challenges, OwnNames, Pairings, People, Sessions};
 use super::derived::Derived;
 use super::images::{Images, Makings, ReportedUpTo};
 use super::members::Members;
@@ -221,6 +221,7 @@ held!(
     challenges: Table<Challenges>,
     accounts: Table<Accounts>,
     sessions: Table<Sessions>,
+    people: Table<People>,
     attempts: Table<Attempts>,
     pairings: Table<Pairings>,
     making: Table<Makings>,

@@ -308,6 +308,7 @@ message State {
   repeated PointTaken taken = 18;
   repeated MachineRegion regions = 19;
   repeated KeptSession sessions = 20;
+  repeated Person people = 43;
   repeated SignInAttempt attempts = 26;
   repeated WaitingPairing pairings = 27;
   repeated Making making = 21;

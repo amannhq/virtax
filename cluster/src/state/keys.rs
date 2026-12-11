@@ -363,7 +363,13 @@ macro_rules! kept {
 
 kept!(
     super::Members,
+    super::OwnNames,
+    super::Challenges,
     super::Accounts,
+    super::Sessions,
+    super::People,
+    super::Attempts,
+    super::Pairings,
     super::Makings,
     super::Images,
     super::ReportedUpTo;

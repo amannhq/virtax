@@ -22,11 +22,18 @@ pub struct Step {
 /// the rows in the order they stand at the raise ([`crate::state::Table::in_order`],
 /// by rank, never a table's numbers) and writes through [`State::put`] and
 /// [`State::delete`], so the raise is the same on every node.
-pub const AT_THE_RAISE: &[Step] = &[Step {
-    name: "the members numbered in the order they joined in",
-    owner: "stage 3, the raise's frame",
-    run: crate::state::taken::numbered::<crate::state::Members>,
-}];
+pub const AT_THE_RAISE: &[Step] = &[
+    Step {
+        name: "the members numbered in the order they joined in",
+        owner: "stage 3, the raise's frame",
+        run: crate::state::taken::numbered::<crate::state::Members>,
+    },
+    Step {
+        name: "each person kept as their newest session names them",
+        owner: "sessions",
+        run: crate::state::people_of_sessions,
+    },
+];
 
 /// An order that decides an outcome below the fifth rules, by where a row
 /// stands, and that no carrier holds yet: the kind, what will carry it,
@@ -105,11 +112,6 @@ pub const WAITING: &[Waiting] = &[
         kind: "images",
         carrier: "the key, the digest: which image a fresh layer name goes to",
         owner: "images and making",
-    },
-    Waiting {
-        kind: "sessions",
-        carrier: "a person's name and email kept for the person, written at each sign-in, not read off the newest session",
-        owner: "sessions",
     },
     Waiting {
         kind: "segments",
