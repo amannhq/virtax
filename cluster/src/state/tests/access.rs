@@ -662,7 +662,13 @@ fn own_names_set_again_and_again_are_the_change_s_list_and_give_records_in_its_o
         let outcome = applied(
             &mut state,
             Change::SetOwnNames(proto::SetOwnNames { names, made: None }),
-            |before, after, touched| follows::<OwnNames>(before, after, touched, "own names"),
+            |before, after, touched| {
+                agrees::<OwnNames, crate::state::OwnNameByCertificate>(
+                    after.table::<OwnNames>(),
+                    "own names",
+                );
+                follows::<OwnNames>(before, after, touched, "own names");
+            },
         );
         let now: Vec<proto::OwnName> = state.table::<OwnNames>().in_order().cloned().collect();
         match refusal(&outcome) {

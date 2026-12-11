@@ -125,8 +125,8 @@ pub mod touched;
 
 pub use access::{
     AttemptByUntil, AttemptIndexes, Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges,
-    OwnNames, PairingByCode, PairingByUntil, PairingIndexes, Pairings, SessionByPerson,
-    SessionIndexes, Sessions, Until,
+    OwnNameByCertificate, OwnNameIndexes, OwnNames, PairingByCode, PairingByUntil, PairingIndexes,
+    Pairings, SessionByPerson, SessionIndexes, Sessions, Until,
 };
 pub use derived::{Counted, Derived, LayerRef};
 pub use images::{
