@@ -5,7 +5,7 @@ use virtax_machine::proto as model;
 
 use super::derived::{Derived, LayerRef};
 use super::kinds::Feeds;
-use super::table::Kind;
+use super::table::{Field, Kind};
 use crate::proto;
 use crate::{index, indexes};
 
@@ -13,10 +13,13 @@ use crate::{index, indexes};
 /// a point is otherwise changed in place or removed.
 pub struct Points;
 
-impl Kind for Points {
+impl Field for Points {
     const FIELD: &'static str = "points";
     type Key = String;
     type Row = model::Point;
+}
+
+impl Kind for Points {
     type Indexes = PointIndexes;
 
     fn key(row: &model::Point) -> String {
@@ -45,10 +48,13 @@ impl Feeds for Points {
 /// changed in place or removed.
 pub struct Taken;
 
-impl Kind for Taken {
+impl Field for Taken {
     const FIELD: &'static str = "taken";
     type Key = String;
     type Row = proto::PointTaken;
+}
+
+impl Kind for Taken {
     type Indexes = TakenIndexes;
 
     fn key(row: &proto::PointTaken) -> String {

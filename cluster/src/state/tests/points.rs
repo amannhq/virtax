@@ -6,7 +6,7 @@ use super::derived::fed_is_built_again;
 use crate::proto;
 use crate::state::table::{Kind, Table};
 use crate::state::{
-    ByDisk, ByMachine, Counted, Held, LayerRef, Placed, Points, Rows, State, Taken, Touched, Wrote,
+    ByDisk, ByMachine, Derived, Held, LayerRef, Placed, Points, Rows, State, Taken, Touched, Wrote,
 };
 
 /// Dice for a random run.
@@ -163,31 +163,31 @@ fn writes_are_touched_and_copies_kept<K: Held>(
 
 #[test]
 fn what_points_feed_is_their_state_layers_after_every_write() {
-    fed_is_built_again::<Points>(2_000, point, |state, step| {
-        let mut wanted = Counted::default();
+    fed_is_built_again::<Points>(2_000, point, |state| {
+        let mut wanted = Derived::default();
         for row in state.table::<Points>().in_order() {
-            wanted.add(LayerRef::State(row.id.clone()));
+            wanted.layers.add(LayerRef::State(row.id.clone()));
         }
-        assert_eq!(state.derived().layers(), &wanted, "step {step}: fed");
+        wanted
     });
 }
 
 #[test]
 fn what_taken_feeds_is_its_state_and_memory_layers_after_every_write() {
-    fed_is_built_again::<Taken>(2_000, taken, |state, step| {
-        let mut wanted = Counted::default();
+    fed_is_built_again::<Taken>(2_000, taken, |state| {
+        let mut wanted = Derived::default();
         for row in state.table::<Taken>().in_order() {
-            wanted.add(LayerRef::State(row.point.clone()));
+            wanted.layers.add(LayerRef::State(row.point.clone()));
             for layer in row
                 .taken
                 .iter()
                 .flat_map(|made| &made.memory)
                 .flat_map(|region| &region.layers)
             {
-                wanted.add(LayerRef::Memory(layer.clone()));
+                wanted.layers.add(LayerRef::Memory(layer.clone()));
             }
         }
-        assert_eq!(state.derived().layers(), &wanted, "step {step}: fed");
+        wanted
     });
 }
 
