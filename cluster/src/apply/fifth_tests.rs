@@ -190,6 +190,7 @@ fn a_frozen_layer_another_disk_has_open_is_not_recorded_when_one_is_let_go() {
     );
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     assert!(!whole_layer(&state, &disk_layer("f-2")), "d-b has it open");
+}
 
 /// A range that overlaps two networks' ranges, the networks made net_z
 /// then net_a: below the fifth rules the refusal names the one made first,
