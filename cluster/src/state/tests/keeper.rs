@@ -157,7 +157,7 @@ fn alike(one: &Touched, two: &Touched) -> bool {
 }
 
 fn read(keeper: &Keeper) -> (KeptAt, State) {
-    match keeper.read() {
+    match keeper.read_in_key_order() {
         Ok(Some(read)) => read,
         Ok(None) => panic!("the store holds nothing"),
         Err(unread) => panic!("the store is not read: {unread}"),
@@ -401,7 +401,10 @@ fn every_keep_reads_back_as_the_state_and_writes_what_was_touched() {
         let dir = tempfile::tempdir().expect("a directory");
         let place = dir.path().join("state");
         let mut keeper = Keeper::open(&place).expect("a store");
-        assert!(keeper.read().expect("reads").is_none(), "an empty store");
+        assert!(
+            keeper.read_in_key_order().expect("reads").is_none(),
+            "an empty store"
+        );
         assert_eq!(keeper.position().expect("reads"), None);
         let mut seeded = Seeded(seed);
         let mut state = start();
@@ -517,7 +520,10 @@ fn each_kinds_rows_are_kept_under_its_own_name() {
     append(&mut state, "x");
     let touched = state.take_touched();
     keeper.keep(&at(1), &touched, &state).expect("kept");
-    assert_eq!(keeper.names(), [META, "accounts", "clashing", "numbered"]);
+    assert_eq!(
+        keeper.names(),
+        [META, "accounts", "clashing", "members", "numbered"]
+    );
     drop(keeper);
     let database = Database::builder(&place).open().expect("opens");
     let held = |name: &str| -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -571,12 +577,12 @@ fn the_stores_names_and_forms_are_the_format() {
     assert_eq!(META, "#meta");
     assert_eq!(POSITION_FORM, 1);
     assert_eq!(REST_FORM, 1);
-    assert_eq!(KEPT, ["accounts"]);
+    assert_eq!(KEPT, ["members", "accounts"]);
     let dir = tempfile::tempdir().expect("a directory");
     let keeper = Keeper::open(&dir.path().join("state")).expect("a store");
     assert_eq!(
         keeper.names(),
-        ["#meta", "accounts", "clashing", "numbered"]
+        ["#meta", "accounts", "clashing", "members", "numbered"]
     );
 }
 
@@ -619,7 +625,7 @@ fn remove(database: &Database, name: &str, key: &[u8]) {
 
 fn refused(place: &Path) -> StoreUnreadable {
     let keeper = Keeper::open(place).expect("opens");
-    match keeper.read() {
+    match keeper.read_in_key_order() {
         Err(unread) => {
             assert!(!unread.to_string().is_empty());
             let said = std::io::Error::from(unread).to_string();
@@ -627,7 +633,7 @@ fn refused(place: &Path) -> StoreUnreadable {
             drop(keeper);
             Keeper::open(place)
                 .expect("opens")
-                .read()
+                .read_in_key_order()
                 .expect_err("refused again")
         }
         Ok(read) => panic!("read: {:?}", read.map(|(at, _)| at)),
@@ -771,7 +777,7 @@ fn a_store_with_rows_of_a_kind_this_build_does_not_keep_is_not_opened() {
             .expect("a keyspace");
     });
     let keeper = Keeper::open(&place).expect("an empty keyspace of a later kind is let be");
-    assert!(keeper.read().expect("reads").is_some());
+    assert!(keeper.read_in_key_order().expect("reads").is_some());
     drop(keeper);
     let (_dir, place) = spoiled(|database| put(database, "later", b"k", b"v"));
     let Err(refused) = Keeper::open(&place) else {
@@ -800,4 +806,71 @@ fn a_store_with_only_rows_and_no_position_is_refused() {
         refused(&place),
         StoreUnreadable::NoPosition { .. }
     ));
+}
+
+/// A node reads a store only from rules 5: below them a state's kinds stand
+/// in an order the store does not keep, and a store at rules 4 is refused.
+#[test]
+fn a_store_below_rules_five_is_refused_to_a_node() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut keeper = Keeper::open(&dir.path().join("state")).expect("a store");
+    let mut state = start();
+    let Ok(_) = state.put::<Accounts>(account("a", "d", 1));
+    let touched = state.take_touched();
+    keeper.keep(&at(1), &touched, &state).expect("kept");
+    let Err(refused) = keeper.read() else {
+        panic!("a rules-4 store is read");
+    };
+    assert!(
+        matches!(refused, StoreUnreadable::BeforeKeyOrder { rules: 4 }),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("rules 4"), "{refused}");
+    assert!(keeper.read_in_key_order().expect("reads").is_some());
+}
+
+/// From rules 5 a state read back from the store is the state itself, order
+/// included, when its kinds stand in the order of their keys (as rules 5
+/// have them in memory): the state's own equality, which compares each
+/// kind's rows in order, says so; and it tells a state whose rows stand in
+/// another order apart.
+#[test]
+fn from_rules_five_a_store_reads_back_as_the_state_order_included() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut keeper = Keeper::open(&dir.path().join("state")).expect("a store");
+    let mut state = State::from(proto::State {
+        rules: 5,
+        ..Default::default()
+    });
+    for issuer in ["a", "b", "c"] {
+        let Ok(_) = state.put::<Accounts>(account(issuer, "d", 1));
+    }
+    let touched = state.take_touched();
+    keeper.keep(&at(1), &touched, &state).expect("kept");
+    let (kept_at, kept) = read(&keeper);
+    assert_eq!(kept_at, at(1));
+    let Some((_, by_node)) = keeper.read().expect("reads") else {
+        panic!("the store holds nothing");
+    };
+    assert!(by_node == state, "{:?}", by_node.differing_tables(&state));
+    assert!(kept == state);
+
+    let mut other = State::from(proto::State {
+        rules: 5,
+        ..Default::default()
+    });
+    for issuer in ["c", "a", "b"] {
+        let Ok(_) = other.put::<Accounts>(account(issuer, "d", 1));
+    }
+    let touched = other.take_touched();
+    keeper.keep(&at(2), &touched, &other).expect("kept");
+    let Some((_, by_node)) = keeper.read().expect("reads") else {
+        panic!("the store holds nothing");
+    };
+    assert!(
+        by_node != other,
+        "rows out of key order differ from those read back"
+    );
+    assert_eq!(by_node.differing_tables(&other), ["accounts"]);
+    assert!(differing(&by_node, &other).is_empty(), "the same rows");
 }

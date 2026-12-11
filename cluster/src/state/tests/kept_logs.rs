@@ -181,7 +181,7 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
             drop(keeper);
             keeper = Keeper::open(&place).expect("opens again");
         }
-        let Some((kept_at, kept)) = keeper.read().expect("reads") else {
+        let Some((kept_at, kept)) = keeper.read_in_key_order().expect("reads") else {
             panic!("seed {seed}, rules {rules}: the store holds nothing");
         };
         assert_eq!(kept_at, at(index as u64));
@@ -193,7 +193,7 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
     }
     drop(keeper);
     let keeper = Keeper::open(&place).expect("opens again");
-    let Some((_, kept)) = keeper.read().expect("reads") else {
+    let Some((_, kept)) = keeper.read_in_key_order().expect("reads") else {
         panic!("seed {seed}, rules {rules}: the store holds nothing");
     };
     assert_eq!(

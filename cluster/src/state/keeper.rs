@@ -14,6 +14,10 @@
 //! row of a kind kept row by row. A store whose position is not there holds
 //! nothing yet.
 //!
+//! The store keeps no order but the keys': read back, every kind stands in
+//! the order of its keys, so the store holds the state only from rules 5,
+//! where every kind stands so in memory too.
+//!
 //! Driven by tests alone: no node keeps its state here yet.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +45,23 @@ const REST: &[u8] = b"rest";
 pub(crate) const POSITION_FORM: u8 = 1;
 /// The first byte of the rest's value: its form.
 pub(crate) const REST_FORM: u8 = 1;
+
+/// The first rules under which every kind stands in the order of its keys,
+/// in memory as in the store: a store, which keeps no other order, holds
+/// the state only from them.
+pub(crate) const KEY_ORDER: u32 = 5;
+
+/// Which states a read takes.
+#[derive(Clone, Copy)]
+enum Taking {
+    /// Only those at [`KEY_ORDER`] or higher: what a node reads.
+    FromKeyOrder,
+    /// Any, each kind's rows in the order of their keys whatever order the
+    /// state they were kept from had them in: for the tests of rules below
+    /// [`KEY_ORDER`], which compare each kind's rows as a set.
+    #[cfg(test)]
+    InKeyOrder,
+}
 
 /// How much journal the store keeps before fjall flushes what holds the
 /// oldest journal file, as the log does.
@@ -84,6 +105,10 @@ pub(crate) enum StoreUnreadable {
     Position(#[from] serde_json::Error),
     #[error("the store's rest: {0}")]
     Rest(Unreadable),
+    #[error(
+        "the store holds a state at rules {rules}; a store is read only from rules {KEY_ORDER}, where every kind stands in the order of its keys"
+    )]
+    BeforeKeyOrder { rules: u32 },
     #[error(
         "the store keeps the rows of {field} whole with the rest, and this build keeps them row by row"
     )]
@@ -268,9 +293,24 @@ impl Keeper {
     }
 
     /// The state the store holds and the position it stands for, read from
-    /// one snapshot of the store; `None` when it holds nothing yet. Refused
-    /// in words when anything in it is not what a keep writes.
+    /// one snapshot of the store; `None` when it holds nothing yet. Every
+    /// kind comes in the order of its keys, as a state stands from rules
+    /// [`KEY_ORDER`], and the store keeps no other order: a state at lower
+    /// rules is refused, as is anything in the store that a keep does not
+    /// write, in words.
     pub(crate) fn read(&self) -> Result<Option<(KeptAt, State)>, StoreUnreadable> {
+        self.read_taking(Taking::FromKeyOrder)
+    }
+
+    /// [`Keeper::read`] at any rules, each kind's rows in the order of their
+    /// keys whatever order the state that was kept had them in: equal to that
+    /// state only when each kind's rows are compared as a set.
+    #[cfg(test)]
+    pub(crate) fn read_in_key_order(&self) -> Result<Option<(KeptAt, State)>, StoreUnreadable> {
+        self.read_taking(Taking::InKeyOrder)
+    }
+
+    fn read_taking(&self, taking: Taking) -> Result<Option<(KeptAt, State)>, StoreUnreadable> {
         let snapshot = self.database.snapshot();
         let Some(at) = Self::position_in(&snapshot, &self.meta)? else {
             return match self.holding_anything(&snapshot)? {
@@ -283,6 +323,15 @@ impl Keeper {
         };
         let rest =
             State::decode(unformed("rest", REST_FORM, &rest)?).map_err(StoreUnreadable::Rest)?;
+        let rules = crate::rules_of(&rest);
+        match taking {
+            Taking::FromKeyOrder if rules < KEY_ORDER => {
+                return Err(StoreUnreadable::BeforeKeyOrder { rules });
+            }
+            Taking::FromKeyOrder => {}
+            #[cfg(test)]
+            Taking::InKeyOrder => {}
+        }
         for field in KEPT {
             if rest.rows_of(field).is_some_and(|rows| rows > 0) {
                 return Err(StoreUnreadable::WholeAndRows { field });
