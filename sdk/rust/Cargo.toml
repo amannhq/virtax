@@ -11,9 +11,10 @@ name = "virtax"
 
 [features]
 tool = []
-serde = ["dep:serde"]
+serde = ["dep:serde", "dep:base64"]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
 prost.workspace = true
 prost-types.workspace = true
 serde = { workspace = true, optional = true }

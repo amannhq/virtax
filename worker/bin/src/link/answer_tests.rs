@@ -10,12 +10,29 @@ use super::*;
 use crate::cluster::Local;
 use crate::state::State;
 
-/// A cluster whose view takes `slow` to make whenever the storage server is
+/// A cluster whose view is slow to make whenever the storage server is
 /// answered from it.
 struct SlowToAnswer {
     local: Local,
-    slow: Duration,
+    slow: Slow,
     granted: Vec<(AnyLayer, crate::state::Placed)>,
+}
+
+/// How slow a view is to make: a while, or until a test opens a gate, at
+/// most [`HELD_AT_MOST`], saying when it starts to be made.
+enum Slow {
+    For(Duration),
+    Until {
+        making: Arc<tokio::sync::Notify>,
+        gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    },
+}
+
+const HELD_AT_MOST: Duration = Duration::from_secs(5);
+
+fn open(gate: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
 }
 
 impl Cluster for SlowToAnswer {
@@ -24,7 +41,18 @@ impl Cluster for SlowToAnswer {
     }
 
     fn state(&self) -> Arc<State> {
-        std::thread::sleep(self.slow);
+        match &self.slow {
+            Slow::For(slow) => std::thread::sleep(*slow),
+            Slow::Until { making, gate } => {
+                making.notify_one();
+                let (opened, opening) = &**gate;
+                drop(
+                    opening
+                        .wait_timeout_while(opened.lock().unwrap(), HELD_AT_MOST, |opened| !*opened)
+                        .unwrap(),
+                );
+            }
+        }
         self.local.state()
     }
 
@@ -61,11 +89,21 @@ impl Cluster for SlowToAnswer {
     }
 }
 
+/// What the storage server sent or was sent, in the order it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Arrived {
+    Asked(u64),
+    Ordered,
+    Answered(u64),
+}
+
 /// A storage server that asks the worker about a volume the moment the
 /// worker talks to it, and `more` times again, `apart` apart, and says when
-/// each order and answer arrives.
+/// each ask leaves and each order and answer arrives. `asked` is the last
+/// question it has asked.
 struct Asking {
-    arrived: mpsc::UnboundedSender<(&'static str, Instant)>,
+    arrived: mpsc::UnboundedSender<(Arrived, Instant)>,
+    asked: Arc<std::sync::atomic::AtomicU64>,
     more: u64,
     apart: Duration,
 }
@@ -78,6 +116,7 @@ impl StorageLink for Asking {
     ) -> Result<tonic::Response<tonic::codegen::BoxStream<wire::TalkAnswer>>, tonic::Status> {
         let mut from_worker = request.into_inner();
         let (to_worker, for_worker) = mpsc::channel(8);
+        self.asked.store(1, std::sync::atomic::Ordering::SeqCst);
         to_worker
             .send(Ok(wire::TalkAnswer {
                 said: Some(wire::talk_answer::Said::Asked(wire::Asked {
@@ -90,13 +129,13 @@ impl StorageLink for Asking {
             .await
             .expect("the worker listens");
         let arrived = self.arrived.clone();
-        let _ = arrived.send(("asked", Instant::now()));
+        let _ = arrived.send((Arrived::Asked(1), Instant::now()));
         let (more, apart) = (self.more, self.apart);
-        let asking = to_worker.clone();
+        let (asking, asked, asked_said) = (to_worker.clone(), self.asked.clone(), arrived.clone());
         tokio::spawn(async move {
             for question in 2..2 + more {
                 tokio::time::sleep(apart).await;
-                let asked = wire::TalkAnswer {
+                let ask = wire::TalkAnswer {
                     said: Some(wire::talk_answer::Said::Asked(wire::Asked {
                         question,
                         ask: Some(wire::asked::Ask::Volume(wire::AskVolume {
@@ -104,17 +143,21 @@ impl StorageLink for Asking {
                         })),
                     })),
                 };
-                if asking.send(Ok(asked)).await.is_err() {
+                asked.store(question, std::sync::atomic::Ordering::SeqCst);
+                if asking.send(Ok(ask)).await.is_err() {
                     return;
                 }
+                let _ = asked_said.send((Arrived::Asked(question), Instant::now()));
             }
         });
         tokio::spawn(async move {
             let _keep = to_worker;
             while let Some(Ok(said)) = from_worker.next().await {
                 let what = match said.from_worker {
-                    Some(wire::talk_request::FromWorker::Ordered(_)) => "ordered",
-                    Some(wire::talk_request::FromWorker::Answered(_)) => "answered",
+                    Some(wire::talk_request::FromWorker::Ordered(_)) => Arrived::Ordered,
+                    Some(wire::talk_request::FromWorker::Answered(answered)) => {
+                        Arrived::Answered(answered.question)
+                    }
                     _ => continue,
                 };
                 let _ = arrived.send((what, Instant::now()));
@@ -126,21 +169,22 @@ impl StorageLink for Asking {
     }
 }
 
-fn serve(
-    at: &std::path::Path,
-    more: u64,
-    apart: Duration,
-) -> (
-    mpsc::UnboundedReceiver<(&'static str, Instant)>,
-    tokio_util::sync::CancellationToken,
-) {
+struct Served {
+    arrivals: mpsc::UnboundedReceiver<(Arrived, Instant)>,
+    asked: Arc<std::sync::atomic::AtomicU64>,
+    stop: tokio_util::sync::CancellationToken,
+}
+
+fn serve(at: &std::path::Path, more: u64, apart: Duration) -> Served {
     let (arrived, arrivals) = mpsc::unbounded_channel();
+    let asked = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let stop = tokio_util::sync::CancellationToken::new();
-    let (at, serving) = (at.to_owned(), stop.clone());
+    let (at, serving, asking) = (at.to_owned(), stop.clone(), asked.clone());
     tokio::spawn(async move {
         virtax_program::serve_unix(
             tonic::transport::Server::builder().add_service(StorageLinkServer::new(Asking {
                 arrived,
+                asked: asking,
                 more,
                 apart,
             })),
@@ -149,10 +193,14 @@ fn serve(
         )
         .await
     });
-    (arrivals, stop)
+    Served {
+        arrivals,
+        asked,
+        stop,
+    }
 }
 
-fn slow_cluster(directory: &std::path::Path, slow: Duration) -> SlowToAnswer {
+fn slow_cluster(directory: &std::path::Path, slow: Slow) -> SlowToAnswer {
     SlowToAnswer {
         local: Local::open("worker-0".into(), directory.join("record.json"), || {
             State::new(64 << 20, Vec::new())
@@ -163,80 +211,115 @@ fn slow_cluster(directory: &std::path::Path, slow: Duration) -> SlowToAnswer {
     }
 }
 
-async fn next(
-    arrivals: &mut mpsc::UnboundedReceiver<(&'static str, Instant)>,
-) -> (&'static str, Instant) {
+async fn next(arrivals: &mut mpsc::UnboundedReceiver<(Arrived, Instant)>) -> (Arrived, Instant) {
     tokio::time::timeout(Duration::from_secs(10), arrivals.recv())
         .await
         .expect("something arrives")
         .expect("the storage server runs")
 }
 
+/// The next order or answer to arrive, past the asks that left meanwhile.
+async fn next_sent(
+    arrivals: &mut mpsc::UnboundedReceiver<(Arrived, Instant)>,
+) -> (Arrived, Instant) {
+    loop {
+        match next(arrivals).await {
+            (Arrived::Asked(_), _) => continue,
+            sent => return sent,
+        }
+    }
+}
+
+/// An order made while an answer is being made, from a view that is slow to
+/// make, reaches the storage server while that answer is still being made:
+/// the answer is let through only once the order has arrived, or after
+/// [`HELD_AT_MOST`], when the order held behind it arrives after it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_order_goes_to_the_storage_server_at_once_while_an_answer_is_slow_to_make() {
     let directory = tempfile::tempdir().unwrap();
     let at = directory.path().join("storage.sock");
-    let (mut arrivals, stop) = serve(&at, 0, Duration::ZERO);
+    let mut served = serve(&at, 0, Duration::ZERO);
+    let (making, gate) = (Arc::new(tokio::sync::Notify::new()), Arc::default());
     let link = Link::open(
         at,
-        Arc::new(slow_cluster(directory.path(), Duration::from_secs(2))),
+        Arc::new(slow_cluster(
+            directory.path(),
+            Slow::Until {
+                making: Arc::clone(&making),
+                gate: Arc::clone(&gate),
+            },
+        )),
     );
-    assert_eq!(next(&mut arrivals).await.0, "asked");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let ordered_at = Instant::now();
+    tokio::time::timeout(Duration::from_secs(10), making.notified())
+        .await
+        .expect("the storage server's question is being answered");
     link.order(Order::Warm(VolumeName::from("dsk_b")));
-    let first = next(&mut arrivals).await;
+    let first = next_sent(&mut served.arrivals).await.0;
+    open(&gate);
     assert_eq!(
-        first.0, "ordered",
-        "the order arrives before the slow answer, not behind it"
+        first,
+        Arrived::Ordered,
+        "the order arrives while the slow answer is still being made, not behind it"
     );
-    assert!(
-        first.1.duration_since(ordered_at) < Duration::from_millis(500),
-        "the order took {:?} to arrive",
-        first.1.duration_since(ordered_at)
+    assert_eq!(
+        next_sent(&mut served.arrivals).await.0,
+        Arrived::Answered(1)
     );
-    assert_eq!(next(&mut arrivals).await.0, "answered");
-    stop.cancel();
+    served.stop.cancel();
 }
 
+/// Orders made while the storage server asks two hundred times a second, each
+/// answer taking a few milliseconds to make, are not held behind the answers
+/// to what it asks after them.
 #[tokio::test(flavor = "multi_thread")]
 async fn orders_go_through_within_milliseconds_while_the_storage_server_asks_two_hundred_times_a_second()
  {
     const ASKS: u64 = 400;
     let directory = tempfile::tempdir().unwrap();
     let at = directory.path().join("storage.sock");
-    let (mut arrivals, stop) = serve(&at, ASKS, Duration::from_millis(5));
+    let mut served = serve(&at, ASKS, Duration::from_millis(5));
     let link = Link::open(
         at,
-        Arc::new(slow_cluster(directory.path(), Duration::from_millis(5))),
+        Arc::new(slow_cluster(
+            directory.path(),
+            Slow::For(Duration::from_millis(5)),
+        )),
     );
-    assert_eq!(next(&mut arrivals).await.0, "asked");
-    let mut longest = Duration::ZERO;
-    let mut answered = 0;
+    assert_eq!(next(&mut served.arrivals).await.0, Arrived::Asked(1));
+    let (mut longest, mut answered, mut overtaken, mut most) = (Duration::ZERO, 0, 0, 0);
     for round in 0..100 {
+        let asked_before = served.asked.load(std::sync::atomic::Ordering::SeqCst);
         let ordered_at = Instant::now();
         link.order(Order::Warm(VolumeName::from(format!("dsk_{round}"))));
+        let mut after = 0;
         loop {
-            let (what, at) = next(&mut arrivals).await;
-            match what {
-                "ordered" => {
+            match next_sent(&mut served.arrivals).await {
+                (Arrived::Ordered, at) => {
                     longest = longest.max(at.duration_since(ordered_at));
                     break;
                 }
-                _ => answered += 1,
+                (Arrived::Answered(question), _) => {
+                    answered += 1;
+                    if question > asked_before {
+                        after += 1;
+                    }
+                }
+                (Arrived::Asked(_), _) => unreachable!(),
             }
         }
+        overtaken += after;
+        most = most.max(after);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     println!(
-        "virtax-try: 100 orders among {answered} answers to 200 asks a second: the longest took {longest:?} to arrive"
+        "virtax-try: 100 orders among {answered} answers to 200 asks a second: {overtaken} answers to asks made after their order arrived before it, at most {most} for one order; the longest order took {longest:?}"
     );
     assert!(answered > 50, "the storage server was answered meanwhile");
-    assert!(
-        longest < Duration::from_millis(50),
-        "an order took {longest:?} to reach the storage server"
+    assert_eq!(
+        overtaken, 0,
+        "orders arrived behind answers to what was asked after them, at most {most} for one order"
     );
-    stop.cancel();
+    served.stop.cancel();
 }
 
 #[tokio::test]
@@ -250,7 +333,7 @@ async fn a_layer_whose_only_trace_is_a_grant_of_this_worker_on_its_way_is_answer
     };
     let cluster = SlowToAnswer {
         granted: vec![(AnyLayer::Memory(layer.clone()), placed.clone())],
-        ..slow_cluster(directory.path(), Duration::ZERO)
+        ..slow_cluster(directory.path(), Slow::For(Duration::ZERO))
     };
     let asked = |layer: &MemoryLayerName| wire::Asked {
         question: 3,
