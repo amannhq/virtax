@@ -75,6 +75,7 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "range-taken"; range: string; network?: NetworkId; address?: string }
   | { class: "exhausted"; code: "no-room" }
   | { class: "exhausted"; code: "no-free-port"; address?: string }
+  | { class: "exhausted"; code: "no-address-free"; block: string }
   | { class: "forbidden"; code: "unproven" }
   | { class: "forbidden"; code: "needs-person" }
   | { class: "forbidden"; code: "not-admitted"; email: string }
