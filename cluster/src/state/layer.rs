@@ -6,6 +6,7 @@ use std::ops::{Deref, DerefMut, RangeBounds};
 
 #[cfg(any(test, feature = "from-rest"))]
 use super::kinds;
+use super::table::untallied;
 use super::{
     ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Touched,
     Unreadable,
@@ -28,6 +29,11 @@ pub struct State {
     /// Worked out from the tables, and kept with them.
     derived: Derived,
     touched: Touched,
+    /// The pool's places as runs, each place as its first listing has it:
+    /// what the fifth rules keep of them.
+    runs: super::runs::Runs,
+    /// The runs written since they were last taken.
+    ran: Vec<super::runs::Wrote>,
 }
 
 /// One write of [`State::write_places`]: a use given to the place listed
@@ -61,6 +67,8 @@ impl Clone for State {
             tables: self.tables.clone(),
             derived: self.derived.clone(),
             touched: Touched::default(),
+            runs: self.runs.clone(),
+            ran: Vec::new(),
         }
     }
 }
@@ -77,6 +85,8 @@ impl State {
         Ok(Self {
             agreed,
             derived: tables.derived(),
+            runs: runs_of(&tables),
+            ran: Vec::new(),
             tables,
             touched,
         })
@@ -418,9 +428,11 @@ impl State {
     /// Lists `segment` last and answers its position.
     pub(crate) fn list_place(&mut self, segment: proto::Segment) -> u64 {
         let position = PoolPlaces::holding(&self.tables).listed();
+        let (on, at) = (segment.on.clone(), segment.at);
         self.write::<PoolPlaces>(position, Some(segment), |places, segment| {
             Some((places.push(segment?), None))
         });
+        self.rerun(&on, at);
         position
     }
 
@@ -431,10 +443,34 @@ impl State {
             return;
         };
         segment.r#use = r#use;
+        let (on, at) = (segment.on.clone(), segment.at);
         self.write::<PoolPlaces>(position, Some(segment), |places, segment| {
             let before = places.set(position, segment?)?;
             Some((position, Some(before)))
         });
+        self.rerun(&on, at);
+    }
+
+    /// The run of the place at `at` of `on` made again from its first
+    /// listing, once a write of the places changed a listing of it.
+    fn rerun(&mut self, on: &str, at: u64) {
+        let r#use = PoolPlaces::holding(&self.tables)
+            .listed_at(on, at)
+            .next()
+            .and_then(|(_, place)| place.r#use.clone());
+        let wrote = self.runs.set(on, at, r#use);
+        self.ran.extend(wrote);
+    }
+
+    /// The pool's places as runs, as the fifth rules keep them.
+    pub fn runs(&self) -> &super::runs::Runs {
+        &self.runs
+    }
+
+    /// The runs written since this was last asked, in the order written:
+    /// what a keep of the fifth rules writes of the places.
+    pub fn take_ran(&mut self) -> Vec<super::runs::Wrote> {
+        std::mem::take(&mut self.ran)
     }
 
     /// Gives each place at a position of `uses` its use, in turn, as
@@ -461,6 +497,7 @@ impl State {
         let mut derived = self.derived.clone().gather();
         let mut wrote = Vec::new();
         let mut listed = false;
+        let mut placed: Vec<(String, u64)> = Vec::new();
         for write in writes {
             match write {
                 PlaceWrite::Use(position, r#use) => {
@@ -470,6 +507,7 @@ impl State {
                     let mut row = before.clone();
                     row.r#use = r#use;
                     PoolPlaces::feed(&mut derived, Some(&before), Some(&row));
+                    placed.push((row.on.clone(), row.at));
                     let Some(replaced) = places.set(position, row.clone()) else {
                         continue;
                     };
@@ -484,6 +522,7 @@ impl State {
                 }
                 PlaceWrite::List(row) => {
                     listed = true;
+                    placed.push((row.on.clone(), row.at));
                     PoolPlaces::feed(&mut derived, None, Some(&row));
                     let position = places.push(row.clone());
                     wrote.push((position, None, Some(Placed { at: position, row })));
@@ -503,6 +542,9 @@ impl State {
         for (position, before, after) in wrote {
             self.touched.wrote::<PoolPlaces>(position, before, after);
         }
+        for (on, at) in placed {
+            self.rerun(&on, at);
+        }
     }
 
     #[cfg(any(test, feature = "from-rest"))]
@@ -514,6 +556,7 @@ impl State {
         *K::holding_mut(&mut self.tables) = holding;
         self.touched.whole::<K>();
         self.derived = self.tables.derived();
+        self.runs = runs_of(&self.tables);
     }
 }
 
@@ -565,6 +608,8 @@ impl From<proto::State> for State {
         Self {
             agreed,
             derived: tables.derived(),
+            runs: runs_of(&tables),
+            ran: Vec::new(),
             tables,
             touched,
         }
@@ -610,4 +655,10 @@ impl State {
     pub(super) fn test_derived_mut(&mut self, _: &super::tests::Only) -> &mut Derived {
         &mut self.derived
     }
+}
+
+/// The runs of the places `tables` hold, each place as its first listing
+/// has it: worked out whole when a state is taken in, as what is derived is.
+fn runs_of(tables: &Tables) -> super::runs::Runs {
+    untallied(|| super::runs::Runs::of(PoolPlaces::holding(tables).rows()))
 }

@@ -1122,3 +1122,59 @@ fn a_map_that_names_another_place_finds_a_place_listed_twice_where_it_is_first_l
     );
     assert_eq!(super::missed_here() - before, 1);
 }
+
+#[test]
+fn the_runs_kept_beside_the_places_are_the_runs_the_places_make_after_every_write() {
+    use crate::state::runs::{Run, RunKey, Runs, Wrote};
+    for seed in 1..=16_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
+        let mut state = State::from_ordered(around(), some_places(1 + dice.roll(200)));
+        let mut kept: std::collections::BTreeMap<RunKey, Run> = state
+            .runs()
+            .rows()
+            .map(|(key, run)| (key.clone(), run.clone()))
+            .collect();
+        let _ = state.take_ran();
+        for step in 0..300 {
+            let on = format!("storage-{}", 1 + dice.roll(2));
+            let at = dice.roll(60) * GRID;
+            let named = proto::StoredLayerName {
+                name: Some(proto::stored_layer_name::Name::Disk(format!(
+                    "d{}",
+                    dice.roll(5)
+                ))),
+            };
+            match dice.roll(5) {
+                0 | 1 => state.hold(
+                    &on,
+                    at,
+                    &held("w1", &format!("d{}", dice.roll(5))).expect("held"),
+                ),
+                2 => state.give_back("w1", Some(&named), &[proto::SegmentAt { on, at }]),
+                3 => state.seal_layer(&named),
+                _ => state.free_layer(&named, dice.roll(2) == 0),
+            }
+            assert_eq!(
+                state.runs(),
+                &Runs::of(state.segments().iter()),
+                "seed {seed} step {step}: the runs kept"
+            );
+            for wrote in state.take_ran() {
+                match wrote {
+                    Wrote::Put(key, run) => {
+                        kept.insert(key, run);
+                    }
+                    Wrote::Gone(key) => {
+                        kept.remove(&key);
+                    }
+                }
+            }
+            let held: std::collections::BTreeMap<RunKey, Run> = state
+                .runs()
+                .rows()
+                .map(|(key, run)| (key.clone(), run.clone()))
+                .collect();
+            assert_eq!(kept, held, "seed {seed} step {step}: the runs written");
+        }
+    }
+}
