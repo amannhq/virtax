@@ -1,5 +1,9 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
 
@@ -40,7 +44,7 @@ fn image(digest: &str, layer: &str, made: bool) -> proto::ImageLayer {
     }
 }
 
-fn collected(mut state: proto::State) -> proto::State {
+fn collected(mut state: State) -> State {
     let noop = proto::Change {
         change: Some(Change::LeaderElected(Default::default())),
     };
@@ -48,7 +52,7 @@ fn collected(mut state: proto::State) -> proto::State {
     state
 }
 
-fn is_free(state: &proto::State, at: u64) -> bool {
+fn is_free(state: &State, at: u64) -> bool {
     state
         .segments
         .iter()
@@ -58,21 +62,23 @@ fn is_free(state: &proto::State, at: u64) -> bool {
 
 #[test]
 fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
-    let state = collected(proto::State {
-        members: vec![worker("w1")],
-        segments: vec![
-            held(0, "w1", Name::Disk(String::from("lyr_gone"))),
-            held(1, "w1", Name::State(String::from("pnt_gone"))),
-            held(2, "w1", Name::Memory(String::from("mem_coming"))),
-            held(3, "w1", Name::Disk(String::from("lyr_kept"))),
-        ],
-        volumes: vec![proto::Volume {
-            name: String::from("dsk_1"),
-            chain: vec![chain_layer("lyr_kept", proto::chain_layer::Is::Live)],
+    let state = collected(crate::state::members::with_members(
+        proto::State {
+            segments: vec![
+                held(0, "w1", Name::Disk(String::from("lyr_gone"))),
+                held(1, "w1", Name::State(String::from("pnt_gone"))),
+                held(2, "w1", Name::Memory(String::from("mem_coming"))),
+                held(3, "w1", Name::Disk(String::from("lyr_kept"))),
+            ],
+            volumes: vec![proto::Volume {
+                name: String::from("dsk_1"),
+                chain: vec![chain_layer("lyr_kept", proto::chain_layer::Is::Live)],
+                ..Default::default()
+            }],
             ..Default::default()
-        }],
-        ..Default::default()
-    });
+        },
+        vec![worker("w1")],
+    ));
     assert!(is_free(&state, 0));
     assert!(
         !is_free(&state, 1),
@@ -87,7 +93,7 @@ fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
 
 #[test]
 fn an_image_that_is_not_made_and_that_no_disk_makes_or_names_is_forgotten() {
-    let state = collected(proto::State {
+    let state = collected(State::from(proto::State {
         images: vec![
             image("sha256:aa", "image-aa-n9", false),
             image("sha256:bb", "image-bb-n10", false),
@@ -115,7 +121,7 @@ fn an_image_that_is_not_made_and_that_no_disk_makes_or_names_is_forgotten() {
             },
         ],
         ..Default::default()
-    });
+    }));
     let left: Vec<&str> = state
         .images
         .iter()

@@ -102,7 +102,8 @@ fn a_node_given_another_build_that_says_nothing_of_rules_applies_nothing_known()
     apply_to(&mut state, built("w1", "older"));
     apply_to(&mut state, built("ctl-0", "older"));
     assert_eq!(
-        member_at(&state, 0).applies, None,
+        member_at(&state, 0).applies,
+        None,
         "another build that says nothing applies nothing known"
     );
     assert_eq!(state.control_applies.get("ctl-0"), None);

@@ -193,12 +193,7 @@ pub fn near(
     }
 }
 
-pub fn on(
-    state: &State,
-    given: &str,
-    need: Need,
-    not: Option<&str>,
-) -> Result<String, Refusal> {
+pub fn on(state: &State, given: &str, need: Need, not: Option<&str>) -> Result<String, Refusal> {
     if given.is_empty() {
         return pick(state, need, not);
     }

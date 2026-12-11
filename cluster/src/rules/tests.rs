@@ -117,12 +117,16 @@ fn what_only_this_build_knows_is_carried_only_once_every_running_node_runs_it() 
         all_run(&state, "new"),
         "a member that is down does not count"
     );
-    edit_member(&mut state, 1, |member| member.set_health(proto::Health::Alive));
+    edit_member(&mut state, 1, |member| {
+        member.set_health(proto::Health::Alive)
+    });
     assert!(
         !all_run(&state, "new"),
         "a running node of the old build holds it back"
     );
-    edit_member(&mut state, 1, |member| member.build = Some(String::from("new")));
+    edit_member(&mut state, 1, |member| {
+        member.build = Some(String::from("new"))
+    });
     state
         .control_builds
         .insert(String::from("ctl-1"), String::from("old"));
@@ -150,7 +154,9 @@ fn the_leader_and_the_apply_judge_a_raise_by_the_same_nodes() {
         !all_can(&state, 2),
         "and for every node that applies the raise"
     );
-    edit_member(&mut state, 1, |member| member.set_health(proto::Health::Alive));
+    edit_member(&mut state, 1, |member| {
+        member.set_health(proto::Health::Alive)
+    });
     assert_eq!(raisable(&state, &[String::from("ctl-0")]), Some(2));
     assert!(all_can(&state, 2));
     state

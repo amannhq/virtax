@@ -5637,7 +5637,10 @@ mod tests {
             })),
         );
         transition(&mut state, "m1", Phase::Hibernated);
-        assert_eq!(crate::state::members::member_at(&state, 0).membership(), proto::Membership::Drained);
+        assert_eq!(
+            crate::state::members::member_at(&state, 0).membership(),
+            proto::Membership::Drained
+        );
         let left: proto::Left = done(leave(&mut state));
         assert_eq!(left.left, "w1");
     }

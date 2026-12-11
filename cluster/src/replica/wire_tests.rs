@@ -10,11 +10,11 @@ fn bytes(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-/// A state with two accounts, a member and an own name, at rules 4, as
+/// A state with two accounts, a member (worker w1) and an own name, at rules 4, as
 /// main's build (bbd0fea9) writes it, and the RestoreRequest that build sent
 /// with it (at 7, raft `{}`), when the request's state was a State message.
-const MAINS_STATE: &str = "0a00c201230a026c65121868747470733a2f2f61636d652e6578616d706c652f6469721a03010203c2011f0a027a73121668747470733a2f2f7a732e6578616d706c652f6469721a0104ca0100b80204";
-const MAINS_REQUEST: &str = "0a500a00c201230a026c65121868747470733a2f2f61636d652e6578616d706c652f6469721a03010203c2011f0a027a73121668747470733a2f2f7a732e6578616d706c652f6469721a0104ca0100b8020410071a027b7d";
+const MAINS_STATE: &str = "0a080a0612040a027731c201230a026c65121868747470733a2f2f61636d652e6578616d706c652f6469721a03010203c2011f0a027a73121668747470733a2f2f7a732e6578616d706c652f6469721a0104ca0100b80204";
+const MAINS_REQUEST: &str = "0a580a080a0612040a027731c201230a026c65121868747470733a2f2f61636d652e6578616d706c652f6469721a03010203c2011f0a027a73121668747470733a2f2f7a732e6578616d706c652f6469721a0104ca0100b8020410071a027b7d";
 
 #[test]
 fn a_snapshot_sent_by_the_build_before_is_read_with_every_account() {
@@ -32,6 +32,13 @@ fn a_snapshot_sent_by_the_build_before_is_read_with_every_account() {
         .map(|account| account.issuer.clone())
         .collect();
     assert_eq!(issuers, ["le", "zs"]);
+    assert!(
+        state
+            .table::<crate::state::Members>()
+            .get(&String::from("w1"))
+            .is_some(),
+        "with its member"
+    );
     assert_eq!(
         state.encode(),
         bytes(MAINS_STATE),

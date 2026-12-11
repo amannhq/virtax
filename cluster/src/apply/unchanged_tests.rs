@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 const PHASES: [Phase; 4] = [
     Phase::Stopped,
     Phase::Running,
@@ -17,7 +21,7 @@ fn ok(outcome: Outcome) {
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
 }
 
-fn settled(mut state: proto::State) -> proto::State {
+fn settled(mut state: State) -> State {
     ok(apply(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected {
@@ -54,8 +58,8 @@ fn machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn base() -> proto::State {
-    let mut state = proto::State::default();
+fn base() -> State {
+    let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
         ok(apply(
             &mut state,
@@ -117,7 +121,7 @@ fn report(by: &str, reported: Reported) -> proto::Reported {
 
 /// Whether the cheap test skips the report; whenever it does, applying the
 /// report answers the same and leaves the state as it was.
-fn agrees(state: &proto::State, reported: &proto::Reported) -> bool {
+fn agrees(state: &State, reported: &proto::Reported) -> bool {
     let cheap = unchanged::by(state, reported);
     let mut after = state.clone();
     let full = apply(&mut after, change(Change::Reported(reported.clone())));
@@ -174,8 +178,9 @@ fn a_transition_is_skipped_only_when_applying_it_changes_nothing() {
                     state.volumes[at].open = named(open);
                     state.volumes[at].held = named(held);
                     if draining {
-                        let at = worker_at(&state, "w2").unwrap();
-                        state.members[at].set_membership(proto::Membership::Draining);
+                        let mut member = worker_at(&state, "w2").unwrap().clone();
+                        member.set_membership(proto::Membership::Draining);
+                        let Ok(_) = state.put::<Members>(member);
                     }
                     let state = settled(state);
                     for to in PHASES {
@@ -222,8 +227,9 @@ fn a_machine_that_runs_where_it_says_is_skipped_and_one_that_arrives_is_not() {
         &transition("w1", "m1", Phase::Running, "w1")
     ));
     state.machines[at].moving = None;
-    let at = worker_at(&state, "w2").unwrap();
-    state.members[at].set_membership(proto::Membership::Draining);
+    let mut member = worker_at(&state, "w2").unwrap().clone();
+    member.set_membership(proto::Membership::Draining);
+    let Ok(_) = state.put::<Members>(member);
     assert!(
         !agrees(&state, &transition("w1", "m1", Phase::Running, "w1")),
         "a worker that drains with nothing on it is drained by the next transition"

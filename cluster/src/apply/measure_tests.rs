@@ -65,20 +65,20 @@ fn block(name: &str, disk: &str) -> model::Device {
 /// history leaves and `pool` times the segments.
 fn generated(history: usize, pool: usize) -> State {
     let members: Vec<proto::Member> = WORKERS
-            .iter()
-            .map(|name| {
-                member(proto::learner::Kind::Worker(proto::Worker {
-                    name: String::from(*name),
-                    ..Default::default()
-                }))
-            })
-            .chain(std::iter::once(member(proto::learner::Kind::Ingress(
-                proto::Ingress {
-                    name: String::from("virtax-ingress-0"),
-                    ..Default::default()
-                },
-            ))))
-            .collect();
+        .iter()
+        .map(|name| {
+            member(proto::learner::Kind::Worker(proto::Worker {
+                name: String::from(*name),
+                ..Default::default()
+            }))
+        })
+        .chain(std::iter::once(member(proto::learner::Kind::Ingress(
+            proto::Ingress {
+                name: String::from("virtax-ingress-0"),
+                ..Default::default()
+            },
+        ))))
+        .collect();
     let mut state = proto::State::default();
     let mut disk_layers: Vec<String> = Vec::new();
     let mut memory_layers: Vec<String> = Vec::new();
