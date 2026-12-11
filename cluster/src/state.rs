@@ -173,7 +173,7 @@ pub use networks::{
     RangeIndexes, Ranges,
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
-pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
+pub use points::{ByDisk, ByMachine, ByMemory, ByOf, Points, Taken, Unready};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{

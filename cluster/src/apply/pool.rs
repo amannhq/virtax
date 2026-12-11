@@ -39,7 +39,7 @@ fn hidden_points(state: &State) -> Vec<String> {
         .collect()
 }
 
-fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
+pub(super) fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
     layer.name.is_none() || state.derived().referenced(layer)
 }
 
