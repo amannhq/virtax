@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use rpds::RedBlackTreeMapSync;
 
+use super::derived::{Derived, Taken};
 use super::kinds::Feeds;
 use super::listed::{Beside, Listed, Listing};
 use super::table::Field;
@@ -25,7 +26,33 @@ impl Field for PoolPlaces {
     type Row = proto::Segment;
 }
 
-impl Feeds for PoolPlaces {}
+/// Each place feeds the pool's figures: its volume, and where it is held
+/// or sealed its use and where it lies.
+impl Feeds for PoolPlaces {
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        let volume = |place: &proto::Segment| place.on.clone();
+        let taken = |place: &proto::Segment| match place.r#use {
+            Some(Use::Held(_)) => Some(Taken::Held),
+            Some(Use::Sealed(_)) => Some(Taken::Sealed),
+            Some(Use::Free(_)) | None => None,
+        };
+        derived
+            .pool_volumes
+            .moved(before.map(volume), after.map(volume));
+        let used = |place: Option<&proto::Segment>| {
+            place.and_then(|place| taken(place).map(|taken| (place.on.clone(), place.at, taken)))
+        };
+        let (gone, made) = (used(before), used(after));
+        derived.pool_uses.moved(
+            gone.clone().map(|(on, _, taken)| (on, taken)),
+            made.clone().map(|(on, _, taken)| (on, taken)),
+        );
+        derived.pool_taken.moved(
+            gone.map(|(on, at, _)| (on, at)),
+            made.map(|(on, at, _)| (on, at)),
+        );
+    }
+}
 
 impl Listing for PoolPlaces {
     type Beside = Firsts;

@@ -178,3 +178,156 @@ fn the_collection_reads_the_places_of_layers_nothing_refers_to_and_walks_only_th
     );
     assert!(collected.segments().of_layer(&disk("d7")).next().is_none());
 }
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, below: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % below.max(1)
+    }
+}
+
+/// What the pool's figures came to by walking every place, as before the
+/// places were counted.
+fn by_scan(state: &State, worker: &str) -> (Option<u64>, BTreeMap<String, (u64, u64)>, Vec<usize>) {
+    let taken: Vec<(String, u64)> = state
+        .segments()
+        .iter()
+        .filter(|place| matches!(place.r#use, Some(Use::Held(_) | Use::Sealed(_))))
+        .map(|place| (place.on.clone(), place.at))
+        .collect();
+    let held = state.pools.get(worker).map(|pool| {
+        taken
+            .iter()
+            .filter(|(on, at)| {
+                pool.stretches
+                    .iter()
+                    .any(|stretch| stretch.pool == *on && (stretch.from..stretch.to).contains(at))
+            })
+            .count() as u64
+    });
+    let mut counts = BTreeMap::new();
+    for place in state.segments().iter() {
+        let counted: &mut (u64, u64) = counts.entry(place.on.clone()).or_default();
+        match place.r#use {
+            Some(Use::Held(_)) => counted.0 += 1,
+            Some(Use::Sealed(_)) => counted.1 += 1,
+            Some(Use::Free(_)) | None => {}
+        }
+    }
+    let pieces = (0..8)
+        .map(|piece| {
+            taken
+                .iter()
+                .filter(|(on, at)| {
+                    on == "storage-1" && (piece << 30..(piece + 1) << 30).contains(at)
+                })
+                .count()
+        })
+        .collect();
+    (held, counts, pieces)
+}
+
+#[test]
+fn the_pool_s_figures_are_what_walking_every_place_finds() {
+    for seed in 1..=24_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let places = (0..dice.roll(400)).map(|_| proto::Segment {
+            on: format!("storage-{}", dice.roll(2) + 1),
+            at: (dice.roll(160) << 26) + if dice.roll(10) == 0 { 4096 } else { 0 },
+            r#use: Some(match dice.roll(3) {
+                0 => held(&format!("w{}", dice.roll(2)), "d0"),
+                1 => Use::Sealed(proto::segment::Sealed {
+                    layer: Some(disk("d1")),
+                }),
+                _ => Use::Free(proto::segment::Free {}),
+            }),
+        });
+        let places: Vec<proto::Segment> = places.collect();
+        let stretches = (0..dice.roll(4))
+            .map(|_| {
+                let from = dice.roll(160) << 26;
+                proto::PoolStretch {
+                    pool: format!("storage-{}", dice.roll(2) + 1),
+                    from,
+                    to: from + (dice.roll(60) << 26),
+                }
+            })
+            .collect();
+        let mut rest = proto::State::default();
+        rest.pools.insert(
+            String::from("w0"),
+            proto::WorkerPool {
+                stretches,
+                segment: 64 << 20,
+            },
+        );
+        let state = State::from_ordered(rest, places);
+        let (held_scanned, counts_scanned, pieces_scanned) = by_scan(&state, "w0");
+        let segment = super::super::segment_of(&state, &state.pools["w0"]);
+        let total: u64 = state.pools["w0"]
+            .stretches
+            .iter()
+            .map(|stretch| stretch.to.saturating_sub(stretch.from))
+            .fold(0, u64::saturating_add);
+        assert_eq!(
+            super::super::pool_of(&state, "w0"),
+            held_scanned.map(|held| (total, total.saturating_sub(held * segment))),
+            "seed {seed}"
+        );
+        let counts: BTreeMap<String, (u64, u64)> = state
+            .segments()
+            .counts()
+            .into_iter()
+            .map(|(on, counted)| (String::from(on), (counted.held, counted.sealed)))
+            .collect();
+        assert_eq!(counts, counts_scanned, "seed {seed}");
+        let pieces: Vec<usize> = (0..8)
+            .map(|piece| {
+                state
+                    .segments()
+                    .used_in("storage-1", piece << 30, (piece + 1) << 30)
+            })
+            .collect();
+        assert_eq!(pieces, pieces_scanned, "seed {seed}");
+    }
+}
+
+#[test]
+fn the_pool_s_figures_read_the_places_they_count_and_walk_none() {
+    let state = many(1_000);
+    let mut rest = state.rest();
+    rest.pools.insert(
+        String::from("w1"),
+        proto::WorkerPool {
+            stretches: vec![proto::PoolStretch {
+                pool: String::from("storage-1"),
+                from: 0,
+                to: 8 << 26,
+            }],
+            segment: 64 << 20,
+        },
+    );
+    let state = State::from_ordered(rest, state.segments().iter().cloned());
+    let free = cost_of(|| {
+        assert!(super::super::pool_of(&state, "w1").is_some());
+    });
+    assert!(
+        free.fits(4, 0),
+        "a worker's free room reads the used places of its stretches: {free:?}"
+    );
+    let piece = cost_of(|| {
+        assert_eq!(state.segments().used_in("storage-1", 8 << 26, 16 << 26), 4);
+    });
+    assert!(piece.fits(4, 0), "a piece's used places: {piece:?}");
+    let counts = cost_of(|| {
+        assert_eq!(state.segments().counts().len(), 1);
+    });
+    assert!(
+        counts.fits(2, 1),
+        "the volumes' counts walk the volumes, not the places: {counts:?}"
+    );
+}

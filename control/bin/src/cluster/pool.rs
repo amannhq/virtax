@@ -20,17 +20,6 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
         .max()
         .filter(|segment| *segment != 0)
         .unwrap_or(virtax_cluster::apply::SEGMENT);
-    let holder = |on: &str, at: u64| {
-        state.pools.iter().find_map(|(node, pool)| {
-            pool.stretches
-                .iter()
-                .any(|stretch| stretch.pool == on && (stretch.from..stretch.to).contains(&at))
-                .then_some((
-                    node.as_str(),
-                    virtax_cluster::apply::segment_of(state, pool),
-                ))
-        })
-    };
     let names: BTreeSet<&str> = state
         .pool_sizes
         .keys()
@@ -64,17 +53,22 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
                 );
             }
         }
+        let places = state.segments();
         let mut used = 0;
-        for (_, at) in state.segments().taken().filter(|(on, _)| *on == name) {
-            let (node, size) = match holder(name, at) {
-                Some((node, size)) => (Some(node), size),
-                None => (None, common),
-            };
+        let mut in_stretches = 0;
+        for (node, pool) in &state.pools {
+            let taken = virtax_cluster::apply::taken_in(places, &pool.stretches, Some(name));
+            let size = taken.saturating_mul(virtax_cluster::apply::segment_of(state, pool));
             used += size;
-            if let Some(handed) = node.and_then(|node| by.get_mut(node)) {
+            in_stretches += taken;
+            if let Some(handed) = by.get_mut(node.as_str()) {
                 handed.used += size;
             }
         }
+        used += places
+            .used_on(name)
+            .saturating_sub(in_stretches)
+            .saturating_mul(common);
         volumes.push(PoolVolumeSeen {
             volume: name.to_owned(),
             size: state.pool_sizes.get(name).copied().unwrap_or(0),

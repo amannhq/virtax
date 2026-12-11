@@ -12,13 +12,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{layer_of, proto};
 use crate::state::places::{ByHolder, ByLayer, LayerKey};
-use crate::state::{Places, State};
+use crate::state::{Derived, Places, State, Taken};
 use proto::segment::{Held, Use};
 
 /// The pool's places as a state lists them.
 #[derive(Clone, Copy)]
 pub struct Segments<'a> {
     places: &'a Places,
+    counted: &'a Derived,
 }
 
 /// How many places of a pool volume are held and sealed.
@@ -29,8 +30,8 @@ pub struct Counts {
 }
 
 impl<'a> Segments<'a> {
-    pub(crate) fn of(places: &'a Places) -> Self {
-        Self { places }
+    pub(crate) fn of(places: &'a Places, counted: &'a Derived) -> Self {
+        Self { places, counted }
     }
 
     /// How many places are listed.
@@ -205,16 +206,15 @@ impl<'a> Segments<'a> {
     }
 
     /// How many of the places of pool volume `on` from `from` up to `to` are
-    /// held or sealed, each place listed counted.
+    /// held or sealed, each place listed counted: the places in it read.
     pub fn used_in(self, on: &str, from: u64, to: u64) -> usize {
-        self.places
-            .rows()
-            .filter(|segment| {
-                segment.on == on
-                    && (from..to).contains(&segment.at)
-                    && matches!(segment.r#use, Some(Use::Held(_) | Use::Sealed(_)))
-            })
-            .count()
+        usize::try_from(self.counted.pool_taken_in(on, from, to)).unwrap_or(usize::MAX)
+    }
+
+    /// How many places of pool volume `on` are held or sealed, each place
+    /// listed counted.
+    pub fn used_on(self, on: &str) -> u64 {
+        self.counted.pool_taken_on(on)
     }
 
     /// Every place held or sealed, as (pool volume, at), in position order.
@@ -227,25 +227,24 @@ impl<'a> Segments<'a> {
 
     /// The pool volumes some place is listed on, by name.
     pub fn volumes(self) -> BTreeSet<&'a str> {
-        self.places
-            .rows()
-            .map(|segment| segment.on.as_str())
-            .collect()
+        self.counted.pool_volumes().collect()
     }
 
     /// For each pool volume a place is listed on, by name, how many of its
     /// places are held and sealed.
     pub fn counts(self) -> BTreeMap<&'a str, Counts> {
-        let mut counts: BTreeMap<&'a str, Counts> = BTreeMap::new();
-        for segment in self.places.rows() {
-            let counted = counts.entry(segment.on.as_str()).or_default();
-            match segment.r#use {
-                Some(Use::Held(_)) => counted.held += 1,
-                Some(Use::Sealed(_)) => counted.sealed += 1,
-                Some(Use::Free(_)) | None => {}
-            }
-        }
-        counts
+        self.counted
+            .pool_volumes()
+            .map(|on| {
+                (
+                    on,
+                    Counts {
+                        held: self.counted.pool_used(on, Taken::Held),
+                        sealed: self.counted.pool_used(on, Taken::Sealed),
+                    },
+                )
+            })
+            .collect()
     }
 }
 

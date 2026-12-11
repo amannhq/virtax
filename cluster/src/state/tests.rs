@@ -1249,7 +1249,7 @@ pub(crate) mod allocations {
 }
 
 mod bytes;
-mod derived;
+pub(crate) mod derived;
 pub(in crate::state) mod holdings;
 mod indexes;
 mod writes;

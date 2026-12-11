@@ -158,3 +158,40 @@ fn a_worker_whose_record_does_not_say_its_segment_size_is_counted_in_the_engine_
         "the node's pool free counts the same"
     );
 }
+
+#[test]
+fn the_pool_s_answer_reads_the_places_used_in_handed_stretches_and_walks_no_place() {
+    for many in [100_u64, 10_000] {
+        let mut state = State::default();
+        state.pool_sizes.insert(String::from("storage-1"), 1 << 50);
+        state.pools.insert(
+            String::from("worker-0"),
+            WorkerPool {
+                stretches: vec![stretch("storage-1", 0, 64 * GIB)],
+                segment: SEGMENT,
+            },
+        );
+        let sealed = || segment::Use::Sealed(segment::Sealed { layer: None });
+        let places = (0..many).map(|n| {
+            segment(
+                "storage-1",
+                n * SEGMENT,
+                match n % 4 {
+                    0 => sealed(),
+                    _ => segment::Use::Free(segment::Free {}),
+                },
+            )
+        });
+        let held = virtax_cluster::state::State::from_ordered(state, places);
+        let mut answer = None;
+        let cost = virtax_cluster::state::cost_of(|| answer = Some(seen(&held)));
+        let answer = answer.expect("answered");
+        let used_in_stretch = many.min(1024).div_ceil(4);
+        assert_eq!(answer.volumes[0].by[0].used, used_in_stretch * SEGMENT);
+        assert_eq!(answer.volumes[0].used, many.div_ceil(4) * SEGMENT);
+        assert!(
+            cost.fits(used_in_stretch + 10, 1),
+            "{many} places: the answer reads the used places of the handed stretch, and walks only the volumes' count: {cost:?}"
+        );
+    }
+}

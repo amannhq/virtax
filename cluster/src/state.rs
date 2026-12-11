@@ -108,7 +108,7 @@ pub mod places;
 pub mod table;
 pub mod touched;
 
-pub use derived::{Counted, Derived, LayerRef};
+pub use derived::{Counted, Derived, LayerRef, Taken};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use listed::{Beside, Listed, Listing};
 pub use places::{Places, PoolPlaces};
@@ -366,7 +366,7 @@ impl State {
 
     /// The pool's places as the state lists them, in the state's order.
     pub fn segments(&self) -> crate::apply::Segments<'_> {
-        crate::apply::Segments::of(PoolPlaces::holding(&self.tables))
+        crate::apply::Segments::of(PoolPlaces::holding(&self.tables), &self.derived)
     }
 
     /// The agreed state but its kinds held as tables, to write.

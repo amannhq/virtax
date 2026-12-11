@@ -69,6 +69,15 @@ impl<V: Ord + Clone> Counted<V> {
         self.counts.is_empty()
     }
 
+    /// The values in `values` some row stands for, with their counts, in
+    /// value order: each value read.
+    pub fn within(&self, values: impl std::ops::RangeBounds<V>) -> impl Iterator<Item = (&V, u64)> {
+        self.counts.range(values).map(|(value, count)| {
+            super::table::tally(1, 0, 0);
+            (value, *count)
+        })
+    }
+
     /// Every value some row stands for, with its count, in value order: a
     /// walk of the whole count.
     pub fn values(&self) -> impl Iterator<Item = (&V, u64)> {
@@ -149,6 +158,56 @@ pub struct Derived {
     /// proof until a real feeder is converted.
     #[cfg(test)]
     pub(super) directories: Counted<String>,
+    /// The pool's places by pool volume, every place listed counted, free
+    /// ones too: fed by the places.
+    pub(super) pool_volumes: Counted<String>,
+    /// The pool's places held and sealed, by pool volume and use, each place
+    /// listed counted: fed by the places.
+    pub(super) pool_uses: Counted<(String, Taken)>,
+    /// The pool's places held and sealed, by pool volume and where they lie,
+    /// each place listed counted: fed by the places.
+    pub(super) pool_taken: Counted<(String, u64)>,
+}
+
+/// How a place of the pool that is not free is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Taken {
+    Held,
+    Sealed,
+}
+
+/// What is counted of the pool's places, for the pool's figures and for
+/// the room a stretch of it has.
+impl Derived {
+    /// The pool volumes some place is listed on, by name.
+    pub fn pool_volumes(&self) -> impl Iterator<Item = &str> {
+        self.pool_volumes
+            .values()
+            .map(|(volume, _)| volume.as_str())
+    }
+
+    /// How many places of pool volume `on` are used as `taken`.
+    pub fn pool_used(&self, on: &str, taken: Taken) -> u64 {
+        self.pool_uses.count(&(String::from(on), taken))
+    }
+
+    /// How many places of pool volume `on` from `from` up to `to` are held
+    /// or sealed, each place listed counted: the places in it read.
+    pub fn pool_taken_in(&self, on: &str, from: u64, to: u64) -> u64 {
+        if from >= to {
+            return 0;
+        }
+        self.pool_taken
+            .within((String::from(on), from)..(String::from(on), to))
+            .map(|(_, count)| count)
+            .sum()
+    }
+
+    /// How many places of pool volume `on` are held or sealed, each place
+    /// listed counted.
+    pub fn pool_taken_on(&self, on: &str) -> u64 {
+        self.pool_used(on, Taken::Held) + self.pool_used(on, Taken::Sealed)
+    }
 }
 
 /// Asked only by the state's own tests until every kind that refers to a
