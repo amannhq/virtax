@@ -57,3 +57,7 @@ test = true
 [[example]]
 name = "apply_log"
 test = true
+
+[[example]]
+name = "order"
+test = true
