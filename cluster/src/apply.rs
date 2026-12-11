@@ -9,8 +9,8 @@ use crate::state::{
     AskOn, AskedOn, ByDisk, ByHidden, ByMachine, CallOff, CallsOff, Carried, CarriedPoint,
     Certificates, ControlApplied, ControlApplies, ControlBuild, ControlBuilds, Credentials, Disks,
     KeyByHash, Keys, LayerKey, Layers, Listeners, Machines, Members, Networks, PointOn, Points,
-    PointsOn, Pools, Ranges, Region, Regions, State, Stores, Taken, Unready, VolumeByHolder,
-    VolumeByLayer, Volumes, is_worker, member_name,
+    PointsOn, Pools, RangeByHolder, Ranges, Region, Regions, State, Stores, Taken, Unready,
+    VolumeByHolder, VolumeByLayer, Volumes, is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -1957,37 +1957,43 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
         });
     }
     public::refresh_name_servers(state, &before);
-    let letting_go: Vec<String> = state
+    let mut rows: Vec<proto::Range> = state
         .table::<Ranges>()
-        .in_order()
-        .filter(|range| range.held.iter().any(|held| held.by == hold.node))
-        .map(|range| range.name.clone())
-        .collect();
-    for name in &letting_go {
-        let _ = state.update::<Ranges, ()>(name, |range| {
+        .by_in_order::<RangeByHolder>(&hold.node..=&hold.node)
+        .map(|range| {
+            let mut range = range.clone();
             range.held.retain(|held| held.by != hold.node);
-        });
-    }
+            range
+        })
+        .collect();
     for held in hold.held {
         let entry = proto::range::Held {
             address: held.address,
             by: hold.node.clone(),
         };
-        if state.table::<Ranges>().get(&held.range).is_some() {
-            let _ = state.update::<Ranges, ()>(&held.range, |range| {
-                range.r#use = held.r#use;
-                range.blocks = held.blocks;
-                range.only = held.only;
-                range.held.push(entry);
-            });
-        } else {
-            let Ok(_) = state.put::<Ranges>(proto::Range {
-                name: held.range,
-                r#use: held.r#use,
-                blocks: held.blocks,
-                held: vec![entry],
-                only: held.only,
-            });
+        let at = match rows.iter().position(|row| row.name == held.range) {
+            Some(at) => at,
+            None => {
+                let row = match state.table::<Ranges>().get(&held.range) {
+                    Some(row) => row.clone(),
+                    None => proto::Range {
+                        name: held.range.clone(),
+                        ..Default::default()
+                    },
+                };
+                rows.push(row);
+                rows.len() - 1
+            }
+        };
+        let row = &mut rows[at];
+        row.r#use = held.r#use;
+        row.blocks = held.blocks;
+        row.only = held.only;
+        row.held.push(entry);
+    }
+    for row in rows {
+        if state.table::<Ranges>().get(&row.name) != Some(&row) {
+            let Ok(_) = state.put::<Ranges>(row);
         }
     }
     public::refresh_hosts(state);
