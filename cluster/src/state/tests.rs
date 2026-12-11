@@ -1589,6 +1589,7 @@ mod bytes;
 mod derived;
 pub(in crate::state) mod holdings;
 mod indexes;
+mod keys;
 mod paired;
 mod walk;
 mod writes;

@@ -109,12 +109,14 @@
 
 pub mod declare;
 pub mod derived;
+pub mod keys;
 pub mod kinds;
 mod layer;
 pub mod table;
 pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef};
+pub use keys::{KEPT, Kept, KeyBytes, KeyUnread, from_key_bytes, from_record, key_bytes, record};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
 #[cfg(any(test, feature = "counted"))]
