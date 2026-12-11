@@ -3,6 +3,7 @@
 //! follow a change, and nothing more.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use super::kinds::{Registered, Slots};
 use super::table::Field;
@@ -96,27 +97,33 @@ impl Touched {
         *K::touched_mut(self) = Some(Rows::Whole);
     }
 
+    /// Notes a write of `key`'s row, and answers whether the key was
+    /// written already since the last take.
     pub(super) fn wrote<K: Registered>(
         &mut self,
         key: K::Key,
         before: Option<Placed<K::Row>>,
         after: Option<Placed<K::Row>>,
-    ) {
+    ) -> bool {
         let rows = K::touched_mut(self);
         let Rows::Changed(changed) = rows.get_or_insert_with(|| Rows::Changed(BTreeMap::new()))
         else {
-            return;
+            return false;
         };
-        let wrote = changed
-            .entry(key.clone())
-            .and_modify(|wrote| wrote.after = after.clone())
-            .or_insert(Wrote { before, after });
-        if wrote.before == wrote.after {
-            changed.remove(&key);
+        let (again, entry) = match changed.entry(key) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().after = after;
+                (true, entry)
+            }
+            Entry::Vacant(entry) => (false, entry.insert_entry(Wrote { before, after })),
+        };
+        if entry.get().before == entry.get().after {
+            entry.remove();
         }
         if changed.is_empty() {
             *rows = None;
         }
+        again
     }
 }
 

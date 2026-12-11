@@ -6,6 +6,7 @@ use std::ops::{Deref, DerefMut};
 
 #[cfg(any(test, feature = "from-rest"))]
 use super::kinds;
+use super::table::{length_of, tally_bytes};
 use super::{
     ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Touched,
     Unreadable,
@@ -208,11 +209,13 @@ impl State {
         let derived = self.fed::<K>(K::table(&self.tables).held(&key), Some(&row));
         let (at, before) = K::table_mut(&mut self.tables).put(row.clone())?;
         self.derived = derived;
-        self.touched.wrote::<K>(
+        let length = length_of(&row);
+        let again = self.touched.wrote::<K>(
             key,
             before.clone().map(|row| Placed { at, row }),
             Some(Placed { at, row }),
         );
+        tally_bytes(length, again);
         Ok(before)
     }
 
@@ -308,11 +311,13 @@ impl State {
         }
         *K::holding_mut(&mut self.tables) = holding;
         self.derived = derived;
-        self.touched.wrote::<K>(
+        let length = row.as_ref().and_then(length_of);
+        let again = self.touched.wrote::<K>(
             key,
             before.clone().map(|row| Placed { at, row }),
             row.map(|row| Placed { at, row }),
         );
+        tally_bytes(length, again);
         before
     }
 
