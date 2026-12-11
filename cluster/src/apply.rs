@@ -177,7 +177,7 @@ failures! {
     model::OtherRegistry => "virtax.machine.OtherRegistry", Invalid, "the credential is for another registry than the image's";
     model::SecretInUse => "virtax.machine.SecretInUse", Conflict, "something still refers to the secret";
     model::StoreInUse => "virtax.machine.StoreInUse", Conflict, "something still refers to a secret in the store";
-    model::OverLimit => "virtax.machine.OverLimit", Invalid, "a name, a label or a tag is longer than it may be, or there are too many";
+    model::OverLimit => "virtax.machine.OverLimit", Invalid, "a name, a label or a tag is longer than it may be, or there are too many of something";
     model::NoSuchMachine => "virtax.machine.NoSuchMachine", Missing, "no such machine";
     model::WrongPhase => "virtax.machine.WrongPhase", Conflict, "the machine cannot do this in the phase it is in";
     model::NameInUse => "virtax.machine.NameInUse", Conflict, "the machine has a block or a net of this name already";

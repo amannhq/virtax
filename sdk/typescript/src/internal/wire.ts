@@ -239,6 +239,13 @@ function words(type: protobuf.Type, value: Record<string, unknown>): Record<stri
   return out;
 }
 
+/** Failures of init that control passes through under init's own names, read as the control API's own messages of the same shape. */
+const passedThrough: Record<string, string> = {
+  "virtax.init.NothingListens": "virtax.control.inside.NothingListens",
+  "virtax.init.NoSuchService": "virtax.control.inside.NoSuchService",
+  "virtax.init.NoSuchUser": "virtax.control.inside.NoSuchUser",
+};
+
 function detailOf(bytes: string | Buffer | undefined): Detail | undefined {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return undefined;
   try {
@@ -246,7 +253,7 @@ function detailOf(bytes: string | Buffer | undefined): Detail | undefined {
     const { root } = protos();
     for (const any of status.details ?? []) {
       const name = any.type_url.slice(any.type_url.lastIndexOf("/") + 1);
-      const type = root.lookupType(name);
+      const type = root.lookupType(passedThrough[name] ?? name);
       const value = any.value ?? new Uint8Array();
       return { type: name, fields: words(type, type.toObject(type.decode(value), { longs: Number, enums: String, defaults: true, oneofs: false })) };
     }
@@ -352,6 +359,7 @@ export class Wire {
   readonly #outside: string | undefined;
   readonly #metadata: grpc.Metadata;
   readonly #clients = new Map<string, grpc.Client>();
+  readonly #streams = new Set<grpc.Call>();
   #known: string[] = [];
   #next = 0;
   #leader: string | undefined;
@@ -566,7 +574,7 @@ export class Wire {
     reject: (error: unknown) => void,
   ): void {
     {
-      const call = client.makeClientStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options, (error, answer) => {
+      const call = this.#held(client.makeClientStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options, (error, answer) => {
         signal?.removeEventListener("abort", abort);
         if (error) {
           const failure = this.#failed(error);
@@ -576,7 +584,7 @@ export class Wire {
           watching?.answered(operation, answer);
           resolve(answer);
         }
-      });
+      }));
       const abort = () => call.cancel();
       signal?.addEventListener("abort", abort, { once: true });
       void (async () => {
@@ -607,7 +615,7 @@ export class Wire {
     const waiting = new Waiting();
     const open = async () => {
       const client = await this.#ready(waiting, signal);
-      const call = client.makeServerStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options);
+      const call = this.#held(client.makeServerStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options));
       call.on("error", () => {});
       return call;
     };
@@ -621,7 +629,7 @@ export class Wire {
     const { call: options, signal } = this.#options(cancel);
     const waiting = new Waiting();
     const client = await this.#ready(waiting, signal);
-    const call = client.makeServerStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options);
+    const call = this.#held(client.makeServerStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, request, this.#metadata, options));
     call.on("error", () => {});
     if (signal?.aborted) call.cancel();
     else signal?.addEventListener("abort", () => call.cancel(), { once: true });
@@ -658,7 +666,7 @@ export class Wire {
     let written = false;
     const opened = () => {
       if (call === undefined) {
-        call = this.#client().makeBidiStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options);
+        call = this.#held(this.#client().makeBidiStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options));
         call.on("error", () => {});
       }
       return call;
@@ -730,8 +738,17 @@ export class Wire {
     }
   }
 
+  /** A stream call, remembered until it ends, so that closing the client ends it: closing a channel lets calls already open go on. */
+  #held<T extends grpc.Call>(call: T): T {
+    this.#streams.add(call);
+    call.on("status", () => this.#streams.delete(call));
+    return call;
+  }
+
   close(): void {
     this.#closed = true;
+    for (const call of this.#streams) call.cancel();
+    this.#streams.clear();
     for (const client of this.#clients.values()) client.close();
     this.#clients.clear();
   }
