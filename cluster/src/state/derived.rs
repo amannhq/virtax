@@ -21,8 +21,11 @@ pub struct Counted<V: Ord + Clone> {
 impl<V: Ord + Clone> Counted<V> {
     /// One more row stands for `value`.
     pub fn add(&mut self, value: V) {
-        if let Some(gathering) = &mut self.gathering {
-            *gathering.entry(value).or_default() += 1;
+        let Self { counts, gathering } = self;
+        if let Some(gathering) = gathering {
+            *gathering
+                .entry(value)
+                .or_insert_with_key(|value| counts.get(value).copied().unwrap_or(0)) += 1;
             return;
         }
         let count = self.counts.get(&value).copied().unwrap_or(0);
@@ -45,14 +48,17 @@ impl<V: Ord + Clone> Counted<V> {
     /// same on all of them. The count's own tests and every feeder's are what
     /// keep it from happening.
     pub fn take(&mut self, value: &V) {
-        if let Some(gathering) = &mut self.gathering {
-            match gathering.get_mut(value) {
-                Some(1) => {
-                    gathering.remove(value);
-                }
-                Some(count) => *count -= 1,
-                None => panic!("a count taken from a value no row stood for"),
-            }
+        let Self { counts, gathering } = self;
+        if let Some(gathering) = gathering {
+            let count = match gathering.get_mut(value) {
+                Some(count) => count,
+                None => gathering
+                    .entry(value.clone())
+                    .or_insert(counts.get(value).copied().unwrap_or(0)),
+            };
+            *count = count
+                .checked_sub(1)
+                .expect("a count taken from a value no row stood for");
             return;
         }
         match self.counts.get(value).copied() {
@@ -75,12 +81,24 @@ impl<V: Ord + Clone> Counted<V> {
         }
     }
 
+    /// The same count, gathering what is added and taken from now in a
+    /// plain map of the counts it changes, for a write of many rows: read
+    /// nothing of it before [`Counted::gathered`] makes it.
+    pub(super) fn gather(&mut self) {
+        self.gathering
+            .get_or_insert_with(std::collections::BTreeMap::new);
+    }
+
     /// What was gathered, made shared once: the same counts as each value
-    /// added one at a time.
+    /// added and taken one at a time.
     pub(super) fn gathered(mut self) -> Self {
         if let Some(gathering) = self.gathering.take() {
             for (value, count) in gathering {
-                self.counts.insert_mut(value, count);
+                if count == 0 {
+                    self.counts.remove_mut(&value);
+                } else {
+                    self.counts.insert_mut(value, count);
+                }
             }
         }
         self
@@ -199,6 +217,15 @@ impl Derived {
             #[cfg(test)]
             directories: Counted::gathering(),
         }
+    }
+
+    /// The same, gathering what a write of many rows feeds: read nothing
+    /// of it before [`Derived::gathered`] makes it.
+    pub(super) fn gather(mut self) -> Self {
+        self.layers.gather();
+        #[cfg(test)]
+        self.directories.gather();
+        self
     }
 
     /// What was gathered, made shared once.
