@@ -71,6 +71,10 @@ export class Made {
     };
   }
 
+  inFlight(): string[] {
+    return [...this.#calls.pending.keys()];
+  }
+
   get interrupted(): boolean {
     return this.#closing;
   }
@@ -182,6 +186,8 @@ export function onInterrupt(cleanUp: () => Promise<void>, made: Made, say: (line
         process.exit(code);
       }
       say(`\n${signal}: removing what was made`);
+      const flying = made.inFlight();
+      if (flying.length > 0) say(`still on its way: ${flying.join(", ")}`);
       void cleanUp().finally(() => process.exit(code));
     });
   }

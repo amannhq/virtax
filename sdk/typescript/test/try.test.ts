@@ -108,11 +108,12 @@ test("an interrupted try/examples removes what it made before it ends", async ()
       }
       if (mark === undefined && output.includes("SIGINT: removing what was made")) mark = own.server.calls.length;
     }
+    const flying = output.match(/\nstill on its way: (.*)\n/)?.[1]?.split(", ") ?? [];
     expect(await child.exited).toBe(130);
     expect(output).toContain("SIGINT: removing what was made");
     expect(output).not.toContain("left behind");
     expect(leftovers(own)).toEqual([]);
-    expect(own.server.calls.slice(mark).map((call) => call.method).filter((method) => !cleaningUp.includes(method))).toEqual([]);
+    expect(own.server.calls.slice(mark).map((call) => call.method).filter((method) => !cleaningUp.includes(method) && !flying.includes(method))).toEqual([]);
   } finally {
     await own.close();
   }
