@@ -1235,7 +1235,7 @@ impl State {
                     .volumes
                     .get_mut(volume)
                     .ok_or_else(|| Refused::NoSuchVolume(volume.clone()))?;
-                if found.live.as_ref() == Some(live) {
+                if found.chain().any(|known| known == live) {
                     return Ok(());
                 }
                 let old = found
@@ -2193,6 +2193,31 @@ mod tests {
         let text = serde_json::to_string(&taken).unwrap();
         assert!(text.contains("\"0102ff\""));
         assert_eq!(serde_json::from_str::<Taken>(&text).unwrap(), taken);
+    }
+
+    #[test]
+    fn a_late_freeze_whose_live_layer_the_volume_has_already_changes_nothing() {
+        let mut state = state();
+        state.add_volume("m.root".into(), MIB, &[]).unwrap();
+        let freeze = |live: &str| Change::Frozen {
+            volume: "m.root".into(),
+            live: live.into(),
+        };
+        state.apply(&freeze("m.root.heard")).unwrap();
+        state.apply(&freeze("m.root.later")).unwrap();
+        let before = state.volumes[&VolumeName::from("m.root")].clone();
+        state.apply(&freeze("m.root.heard")).unwrap();
+        let after = &state.volumes[&VolumeName::from("m.root")];
+        assert_eq!(after.live, Some(LayerName::from("m.root.later")));
+        assert_eq!(after.frozen, before.frozen);
+        assert_eq!(
+            after
+                .frozen
+                .iter()
+                .filter(|layer| **layer == LayerName::from("m.root.heard"))
+                .count(),
+            1
+        );
     }
 
     #[test]

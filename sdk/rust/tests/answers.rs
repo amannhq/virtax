@@ -264,8 +264,36 @@ async fn a_time_before_1970_reads_back_as_that_time() {
             250_000_000,
             epoch.checked_add(Duration::new(1_796_990_400, 250_000_000)),
         ),
+        (
+            -62_135_596_800,
+            0,
+            epoch.checked_sub(Duration::from_secs(62_135_596_800)),
+        ),
+        (
+            253_402_300_799,
+            999_999_999,
+            epoch.checked_add(Duration::new(253_402_300_799, 999_999_999)),
+        ),
+        (
+            i64::MIN,
+            0,
+            epoch.checked_sub(Duration::from_secs(i64::MIN.unsigned_abs())),
+        ),
+        (
+            i64::MIN,
+            999_999_999,
+            epoch
+                .checked_sub(Duration::from_secs(i64::MIN.unsigned_abs()))
+                .and_then(|at| at.checked_add(Duration::from_nanos(999_999_999))),
+        ),
+        (
+            i64::MAX,
+            0,
+            epoch.checked_add(Duration::from_secs(u64::try_from(i64::MAX).unwrap())),
+        ),
         (-1, -1, None),
         (0, 1_000_000_000, None),
+        (0, i32::MIN, None),
     ] {
         fake.answer(
             "Host.Get",
@@ -277,5 +305,10 @@ async fn a_time_before_1970_reads_back_as_that_time() {
         );
         let host = client.hosts().get("hst_1").await.unwrap();
         assert_eq!(host.made, read, "{seconds} s and {nanos} ns");
+        assert_eq!(
+            read.is_some(),
+            (0..1_000_000_000).contains(&nanos),
+            "every whole timestamp is a time: {seconds} s and {nanos} ns"
+        );
     }
 }

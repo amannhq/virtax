@@ -556,13 +556,13 @@ test("a net's rules and names are read before they are counted, net by net, as c
 
 test("a given certificate is read from its two secrets and refused when they are no certificate and key, as control's public.rs test has it", async () => {
   const fixture = (name: string) => readFileSync(join(import.meta.dir, `../../../control/bin/tests/fixtures/${name}.pem`), "utf8");
-  const store = await client.secret.createStore({ secrets: { cert: fixture("certificate"), key: fixture("key"), nonsense: "nonsense" } });
+  const store = await client.secret.createStore({ secrets: { cert: fixture("certificate"), key: fixture("key"), nonsense: "nonsense", "another-key": fixture("given/p256.key"), "rsa-key": fixture("given/rsa.key") } });
   const reference = (store: string, name: string) => ({ store, name }) as never;
   const given = (certificate: string, key: string, from = store.id) => client.certificate.given({ certificate: reference(from, certificate), key: reference(store.id, key) });
   const made = await given("cert", "key");
   expect(made.hostnames).toEqual(["app.example.com", "*.preview.example.com"]);
   expect(made.expires?.getTime()).toBe(2_111_447_210_000);
-  for (const [certificate, key] of [["key", "key"], ["cert", "cert"], ["nonsense", "key"]] as const) {
+  for (const [certificate, key] of [["key", "key"], ["cert", "cert"], ["nonsense", "key"], ["cert", "another-key"], ["cert", "rsa-key"]] as const) {
     expect(await failure(given(certificate, key))).toEqual({
       class: "invalid",
       code: "not-a-certificate",
@@ -577,5 +577,186 @@ test("a given certificate is read from its two secrets and refused when they are
     [() => given("nonsense", "none"), { store: store.id, name: "none" }],
   ] as const) {
     expect(await failure(call())).toEqual({ class: "missing", code: "no-such-secret", ...missing, message: "no such secret" });
+  }
+});
+
+const rule = (action: number, to: string, protocol: number | undefined, ports: string[]) => ({
+  action,
+  to,
+  ...(protocol === undefined ? {} : { protocol }),
+  ports: ports.map((port) => (port === "unset" ? {} : port.includes("-") ? { ports: { from: Number(port.split("-")[0]), to: Number(port.split("-")[1]) } } : { port: Number(port) })),
+});
+const good = (count: number) => Array.from({ length: count }, (_, at) => rule(0, "10.0.0.0/8", undefined, [String(1000 + at)]));
+const counted = (count: number, extra: string[]) => [...Array.from({ length: count }, (_, at) => `n${at}.internal`), ...extra];
+const names = (given: string[]) => given;
+const long = (length: number) => {
+  let name = "";
+  while (name.length < length) name += (name === "" ? "" : ".") + "a".repeat(Math.min(63, length - name.length - (name === "" ? 0 : 1)));
+  return name;
+};
+const label = (length: number) => `${"a".repeat(length)}.internal`;
+
+/** The pairs of a net's rules and names: the fake's answers here, control's in control/bin/tests/public.rs, one table in both, row for row in the same order. */
+const pairsOfNets: [string, string, [ReturnType<typeof rule>[], string[]][], number, string][] = [
+    ["create: rule 1 is no rule x 17 names", "create", [[[rule(0, "10.8.0.0/16", undefined, []), rule(0, "nope", undefined, [])], counted(17, [])]], 0, "rule-not-read:1:to"],
+    ["plug: rule 1 is no rule x 17 names", "plug", [[[rule(0, "10.8.0.0/16", undefined, []), rule(0, "nope", undefined, [])], counted(17, [])]], 0, "rule-not-read:1:to"],
+    ["plug on none: rule 1 is no rule x 17 names", "plug-none", [[[rule(0, "10.8.0.0/16", undefined, []), rule(0, "nope", undefined, [])], counted(17, [])]], 0, "rule-not-read:1:to"],
+    ["create: net 1 has 17 names, net 2 a rule that is no rule", "create", [[[], counted(17, [])], [[rule(0, "nope", undefined, [])], counted(0, [])]], 0, "over-limit:names"],
+    ["create: 16 names with a_b x a 129-long machine name", "create", [[[], counted(15, ["a_b"])]], 129, "not-a-name:a_b"],
+    ["egress: 33 rules", "egress", [[[...good(33)], []]], 0, "over-limit:rules"],
+    ["plug: action 7 x to nope", "plug", [[[rule(7, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:action"],
+    ["plug-none: action 7 x to nope", "plug-none", [[[rule(7, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:action"],
+    ["egress: action 7 x to nope", "egress", [[[rule(7, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:action"],
+    ["egress-none: action 7 x to nope", "egress-none", [[[rule(7, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:action"],
+    ["plug: to nope x protocol 9", "plug", [[[rule(0, "nope", 9, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug-none: to nope x protocol 9", "plug-none", [[[rule(0, "nope", 9, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress: to nope x protocol 9", "egress", [[[rule(0, "nope", 9, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress-none: to nope x protocol 9", "egress-none", [[[rule(0, "nope", 9, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug: protocol 9 x port 70000", "plug", [[[rule(0, "10.0.0.0/8", 9, ["70000"])], counted(0, [])]], 0, "rule-not-read:0:protocol"],
+    ["plug-none: protocol 9 x port 70000", "plug-none", [[[rule(0, "10.0.0.0/8", 9, ["70000"])], counted(0, [])]], 0, "rule-not-read:0:protocol"],
+    ["egress: protocol 9 x port 70000", "egress", [[[rule(0, "10.0.0.0/8", 9, ["70000"])], counted(0, [])]], 0, "rule-not-read:0:protocol"],
+    ["egress-none: protocol 9 x port 70000", "egress-none", [[[rule(0, "10.0.0.0/8", 9, ["70000"])], counted(0, [])]], 0, "rule-not-read:0:protocol"],
+    ["plug: port 0", "plug", [[[rule(0, "10.0.0.0/8", undefined, ["0"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["plug-none: port 0", "plug-none", [[[rule(0, "10.0.0.0/8", undefined, ["0"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["egress: port 0", "egress", [[[rule(0, "10.0.0.0/8", undefined, ["0"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["egress-none: port 0", "egress-none", [[[rule(0, "10.0.0.0/8", undefined, ["0"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["plug: span 9-3", "plug", [[[rule(0, "10.0.0.0/8", undefined, ["9-3"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["plug-none: span 9-3", "plug-none", [[[rule(0, "10.0.0.0/8", undefined, ["9-3"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["egress: span 9-3", "egress", [[[rule(0, "10.0.0.0/8", undefined, ["9-3"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["egress-none: span 9-3", "egress-none", [[[rule(0, "10.0.0.0/8", undefined, ["9-3"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["plug: a port that is neither", "plug", [[[rule(0, "10.0.0.0/8", undefined, ["unset"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["plug-none: a port that is neither", "plug-none", [[[rule(0, "10.0.0.0/8", undefined, ["unset"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["egress: a port that is neither", "egress", [[[rule(0, "10.0.0.0/8", undefined, ["unset"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["egress-none: a port that is neither", "egress-none", [[[rule(0, "10.0.0.0/8", undefined, ["unset"])], counted(0, [])]], 0, "rule-not-read:0:ports"],
+    ["plug: 32 good and a 33rd that is no rule", "plug", [[[...good(32), rule(0, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:32:to"],
+    ["plug-none: 32 good and a 33rd that is no rule", "plug-none", [[[...good(32), rule(0, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:32:to"],
+    ["egress: 32 good and a 33rd that is no rule", "egress", [[[...good(32), rule(0, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:32:to"],
+    ["egress-none: 32 good and a 33rd that is no rule", "egress-none", [[[...good(32), rule(0, "nope", undefined, [])], counted(0, [])]], 0, "rule-not-read:32:to"],
+    ["plug: 33 good x names with a_b", "plug", [[[...good(33)], counted(1, ["a_b"])]], 0, "over-limit:rules"],
+    ["plug-none: 33 good x names with a_b", "plug-none", [[[...good(33)], counted(1, ["a_b"])]], 0, "over-limit:rules"],
+    ["egress: 33 good x names with a_b", "egress", [[[...good(33)], counted(0, [])]], 0, "over-limit:rules"],
+    ["egress-none: 33 good x names with a_b", "egress-none", [[[...good(33)], counted(0, [])]], 0, "over-limit:rules"],
+    ["plug: an IPv6 zone", "plug", [[[rule(0, "fe80::1%eth0", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug-none: an IPv6 zone", "plug-none", [[[rule(0, "fe80::1%eth0", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress: an IPv6 zone", "egress", [[[rule(0, "fe80::1%eth0", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress-none: an IPv6 zone", "egress-none", [[[rule(0, "fe80::1%eth0", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug: a prefix of 33", "plug", [[[rule(0, "10.0.0.0/33", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug-none: a prefix of 33", "plug-none", [[[rule(0, "10.0.0.0/33", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress: a prefix of 33", "egress", [[[rule(0, "10.0.0.0/33", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress-none: a prefix of 33", "egress-none", [[[rule(0, "10.0.0.0/33", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug: a leading zero", "plug", [[[rule(0, "010.0.0.1", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug-none: a leading zero", "plug-none", [[[rule(0, "010.0.0.1", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress: a leading zero", "egress", [[[rule(0, "010.0.0.1", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["egress-none: a leading zero", "egress-none", [[[rule(0, "010.0.0.1", undefined, [])], counted(0, [])]], 0, "rule-not-read:0:to"],
+    ["plug: a prefix with a plus", "plug", [[[rule(0, "10.0.0.0/+8", undefined, [])], counted(0, [])]], 0, "ok"],
+    ["plug-none: a prefix with a plus", "plug-none", [[[rule(0, "10.0.0.0/+8", undefined, [])], counted(0, [])]], 0, "no-such-machine"],
+    ["egress: a prefix with a plus", "egress", [[[rule(0, "10.0.0.0/+8", undefined, [])], counted(0, [])]], 0, "ok"],
+    ["egress-none: a prefix with a plus", "egress-none", [[[rule(0, "10.0.0.0/+8", undefined, [])], counted(0, [])]], 0, "no-such-machine"],
+    ["plug: 17 names with a_b", "plug", [[[], counted(16, ["a_b"])]], 0, "over-limit:names"],
+    ["plug-none: 17 names with a_b", "plug-none", [[[], counted(16, ["a_b"])]], 0, "over-limit:names"],
+    ["names: 17 names with a_b", "names", [[[], counted(16, ["a_b"])]], 0, "over-limit:names"],
+    ["names-none: 17 names with a_b", "names-none", [[[], counted(16, ["a_b"])]], 0, "over-limit:names"],
+    ["plug: a name of 253", "plug", [[[], [long(253)]]], 0, "ok"],
+    ["plug-none: a name of 253", "plug-none", [[[], [long(253)]]], 0, "no-such-machine"],
+    ["names: a name of 253", "names", [[[], [long(253)]]], 0, "ok"],
+    ["names-none: a name of 253", "names-none", [[[], [long(253)]]], 0, "no-such-machine"],
+    ["plug: a name of 254", "plug", [[[], [long(254)]]], 0, "not-a-name:254"],
+    ["plug-none: a name of 254", "plug-none", [[[], [long(254)]]], 0, "not-a-name:254"],
+    ["names: a name of 254", "names", [[[], [long(254)]]], 0, "not-a-name:254"],
+    ["names-none: a name of 254", "names-none", [[[], [long(254)]]], 0, "not-a-name:254"],
+    ["plug: a label of 63", "plug", [[[], [label(63)]]], 0, "ok"],
+    ["plug-none: a label of 63", "plug-none", [[[], [label(63)]]], 0, "no-such-machine"],
+    ["names: a label of 63", "names", [[[], [label(63)]]], 0, "ok"],
+    ["names-none: a label of 63", "names-none", [[[], [label(63)]]], 0, "no-such-machine"],
+    ["plug: a label of 64", "plug", [[[], [label(64)]]], 0, "not-a-name:73"],
+    ["plug-none: a label of 64", "plug-none", [[[], [label(64)]]], 0, "not-a-name:73"],
+    ["names: a label of 64", "names", [[[], [label(64)]]], 0, "not-a-name:73"],
+    ["names-none: a label of 64", "names-none", [[[], [label(64)]]], 0, "not-a-name:73"],
+    ["plug: x.internal..", "plug", [[[], names(["x.internal.."])]], 0, "not-a-name:x.internal.."],
+    ["plug-none: x.internal..", "plug-none", [[[], names(["x.internal.."])]], 0, "not-a-name:x.internal.."],
+    ["names: x.internal..", "names", [[[], names(["x.internal.."])]], 0, "not-a-name:x.internal.."],
+    ["names-none: x.internal..", "names-none", [[[], names(["x.internal.."])]], 0, "not-a-name:x.internal.."],
+    ["plug: -a.internal", "plug", [[[], names(["-a.internal"])]], 0, "ok"],
+    ["plug-none: -a.internal", "plug-none", [[[], names(["-a.internal"])]], 0, "no-such-machine"],
+    ["names: -a.internal", "names", [[[], names(["-a.internal"])]], 0, "ok"],
+    ["names-none: -a.internal", "names-none", [[[], names(["-a.internal"])]], 0, "no-such-machine"],
+    ["plug: é.internal", "plug", [[[], names(["é.internal"])]], 0, "not-a-name:é.internal"],
+    ["plug-none: é.internal", "plug-none", [[[], names(["é.internal"])]], 0, "not-a-name:é.internal"],
+    ["names: é.internal", "names", [[[], names(["é.internal"])]], 0, "not-a-name:é.internal"],
+    ["names-none: é.internal", "names-none", [[[], names(["é.internal"])]], 0, "not-a-name:é.internal"],
+    ["plug: an empty name", "plug", [[[], names(["x.internal", ""])]], 0, "not-given:device.net.names[1]"],
+    ["plug-none: an empty name", "plug-none", [[[], names(["x.internal", ""])]], 0, "not-given:device.net.names[1]"],
+    ["names: an empty name", "names", [[[], names(["x.internal", ""])]], 0, "not-given:names[1]"],
+    ["names-none: an empty name", "names-none", [[[], names(["x.internal", ""])]], 0, "not-given:names[1]"],
+    ["create: an empty name", "create", [[[], names(["x.internal", ""])]], 0, "not-given:devices[1].net.names[1]"],
+    ["create: names are kept lowered and without the dot", "create-kept", [[[], names(["Web.Internal.", "x.internal"])]], 0, "kept:web.internal,x.internal"],
+    ["plug: names are kept lowered and without the dot", "plug", [[[], names(["Web.Internal.", "x.internal"])]], 0, "kept:web.internal,x.internal"],
+    ["names: names are kept lowered and without the dot", "names", [[[], names(["Web.Internal.", "x.internal"])]], 0, "kept:web.internal,x.internal"],
+];
+
+test("a net's rules and names are answered as control answers them, row for row", async () => {
+  const wire = new Wire("api.virtax.example", "key-1");
+  await wire.open();
+  try {
+    const app = await aMachine();
+    const eth0 = app.devices.find((device) => device.kind === "net")!;
+    const network = (eth0 as { network: string }).network;
+    const net = (name: string, rules: ReturnType<typeof rule>[], given: string[]) => ({ net: { name, network, ...(rules.length > 0 ? { egress: { rules: { rules } } } : {}), names: given } });
+    const namesOf = (placed: Record<string, any>, name: string) => (placed["shape"]["devices"].find((device: Record<string, any>) => device["net"]?.["name"] === name)?.["net"]?.["names"] ?? []).join(",");
+    const shown = (name: string | undefined) => ([...(name ?? "")].length > 40 ? String([...(name ?? "")].length) : String(name));
+    const answered = (failure: Record<string, any>): string => {
+      if (failure["code"] === "rule-not-read") return `rule-not-read:${failure["rule"]}:${failure["what"]}`;
+      if (failure["code"] === "over-limit") return `over-limit:${failure["what"]}`;
+      if (failure["code"] === "not-a-name") return `not-a-name:${shown(failure["name"])}`;
+      if (failure["code"] === "not-given") return `not-given:${failure["field"]}`;
+      if (failure["code"] === "no-such-machine") return "no-such-machine";
+      return `${failure["class"]}: ${failure["message"]}`;
+    };
+    const answers: [string, string][] = [];
+    for (const [at, [label, call, nets, name, expect]] of pairsOfNets.entries()) {
+      const machine = call.endsWith("-none") ? "mch_none" : app.id;
+      const [rules, given] = nets[0]!;
+      let asked: Promise<Record<string, any>>;
+      let kept: (placed: Record<string, any>) => string;
+      if (call === "create" || call === "create-kept") {
+        const disk = call === "create-kept" ? (await client.disk.create({ size: GiB(1) })).id : "dsk_none";
+        asked = wire.unary("Machine", "Create", {
+          start: { oci: { disk, size: { cpus: 1, memory: 1 << 30 }, inside: { run: { command: ["sleep", "infinity"] } } } },
+          ...(name > 0 ? { described: { name: "n".repeat(name) } } : {}),
+          devices: [net("eth0", [], []), ...nets.map(([r, n], k) => net(`c${k}`, r, n))],
+        });
+        kept = (placed) => namesOf(placed, "c0");
+      } else if (call.startsWith("plug")) {
+        asked = wire.unary("Machine", "Plug", { machine, device: net(`p${at}`, rules, given) });
+        kept = (placed) => namesOf(placed, `p${at}`);
+      } else if (call.startsWith("names")) {
+        asked = wire.unary("Machine", "Names", { machine, net: eth0.name, names: given });
+        kept = (placed) => namesOf(placed, eth0.name);
+      } else {
+        asked = wire.unary("Machine", "Egress", { machine, net: eth0.name, egress: { rules: { rules } } });
+        kept = () => "";
+      }
+      const answer = await asked.then(
+        (placed) => (expect.startsWith("kept:") ? `kept:${kept(placed)}` : "ok"),
+        (caught: unknown) => answered((caught as VirtaxError).failure as Record<string, any>),
+      );
+      answers.push([label, answer]);
+    }
+    expect(answers).toEqual(pairsOfNets.map(([label, , , , expect]) => [label, expect]));
+  } finally {
+    wire.close();
+  }
+}, 60_000);
+
+test("the fake takes a given certificate only with its own key, of a kind the ingress serves, as control's read() does", async () => {
+  const given = (name: string) => readFileSync(join(import.meta.dir, `../../../control/bin/tests/fixtures/given/${name}.pem`), "utf8");
+  const names = ["rsa", "rsa.key", "rsa.pkcs1.key", "rsa2.key", "p256", "p256.key", "p256.sec1.key", "p384", "p384.key", "ed25519", "ed25519.key", "ed25519b.key", "p521", "p521.key", "rsa1024", "rsa1024.key"];
+  const store = await client.secret.createStore({ secrets: Object.fromEntries(names.map((name) => [name, given(name)])) });
+  const pair = (certificate: string, key: string) => client.certificate.given({ certificate: { store: store.id, name: certificate } as never, key: { store: store.id, name: key } as never });
+  for (const [certificate, key] of [["rsa", "rsa.key"], ["rsa", "rsa.pkcs1.key"], ["p256", "p256.key"], ["p256", "p256.sec1.key"], ["p384", "p384.key"], ["ed25519", "ed25519.key"]]) {
+    expect([certificate, key, (await pair(certificate!, key!)).hostnames]).toEqual([certificate, key, [`${certificate}.example.com`]]);
+  }
+  for (const [certificate, key] of [["rsa", "rsa2.key"], ["ed25519", "ed25519b.key"], ["rsa", "p256.key"], ["p384", "ed25519.key"], ["ed25519", "rsa.key"], ["p521", "p521.key"], ["rsa1024", "rsa1024.key"]]) {
+    expect([certificate, key, ((await failure(pair(certificate!, key!))) as { code: string }).code]).toEqual([certificate, key, "not-a-certificate"]);
   }
 });

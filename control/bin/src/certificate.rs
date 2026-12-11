@@ -1,3 +1,6 @@
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::sign::CertifiedKey;
 use tonic::{Request, Response, Status};
 use virtax_cluster::apply::covers;
 use virtax_cluster::proto::{
@@ -25,12 +28,16 @@ pub struct Read {
 }
 
 pub fn read(certificate: &[u8], key: &[u8]) -> Option<Read> {
-    let (_, key) = parse_x509_pem(key).ok()?;
-    if !key.label.ends_with("PRIVATE KEY") {
-        return None;
-    }
+    let key = PrivateKeyDer::from_pem_slice(key).ok()?;
     let (_, pem) = parse_x509_pem(certificate).ok()?;
     let parsed = pem.parse_x509().ok()?;
+    let signing = rustls::crypto::ring::default_provider()
+        .key_provider
+        .load_private_key(key)
+        .ok()?;
+    CertifiedKey::new(vec![CertificateDer::from(pem.contents.clone())], signing)
+        .keys_match()
+        .ok()?;
     let mut hostnames: Vec<String> = parsed
         .subject_alternative_name()
         .ok()
@@ -258,5 +265,64 @@ mod tests {
         assert_eq!(super::read(KEY, KEY), None);
         assert_eq!(super::read(CERTIFICATE, CERTIFICATE), None);
         assert_eq!(super::read(b"nonsense", KEY), None);
+    }
+
+    macro_rules! given {
+        ($name:literal) => {
+            include_bytes!(concat!("../tests/fixtures/given/", $name, ".pem")).as_slice()
+        };
+    }
+
+    #[test]
+    fn a_certificate_is_given_only_with_its_own_key_of_a_kind_the_ingress_serves() {
+        let served = [
+            ("rsa", given!("rsa"), given!("rsa.key")),
+            ("rsa", given!("rsa"), given!("rsa.pkcs1.key")),
+            ("p256", given!("p256"), given!("p256.key")),
+            ("p256", given!("p256"), given!("p256.sec1.key")),
+            ("p384", given!("p384"), given!("p384.key")),
+            ("ed25519", given!("ed25519"), given!("ed25519.key")),
+        ];
+        for (name, certificate, key) in served {
+            let read = read(certificate, key).unwrap_or_else(|| panic!("{name} is read"));
+            assert_eq!(read.hostnames, [format!("{name}.example.com")]);
+        }
+        let refused = [
+            (
+                "rsa with another rsa key",
+                given!("rsa"),
+                given!("rsa2.key"),
+            ),
+            (
+                "p256 with another p256 key",
+                CERTIFICATE,
+                given!("p256.key"),
+            ),
+            (
+                "ed25519 with another ed25519 key",
+                given!("ed25519"),
+                given!("ed25519b.key"),
+            ),
+            ("rsa with a p256 key", given!("rsa"), given!("p256.key")),
+            (
+                "p384 with an ed25519 key",
+                given!("p384"),
+                given!("ed25519.key"),
+            ),
+            (
+                "ed25519 with an rsa key",
+                given!("ed25519"),
+                given!("rsa.key"),
+            ),
+            ("p521 with its own key", given!("p521"), given!("p521.key")),
+            (
+                "rsa 1024 with its own key",
+                given!("rsa1024"),
+                given!("rsa1024.key"),
+            ),
+        ];
+        for (what, certificate, key) in refused {
+            assert_eq!(read(certificate, key), None, "{what}");
+        }
     }
 }
