@@ -101,8 +101,8 @@ fn under(name: &str, domain: &str) -> bool {
 
 fn ingress_alive(state: &State) -> HashSet<&str> {
     state
-        .members
-        .iter()
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
         .filter(|member| member.health() == Health::Alive)
         .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
             learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),

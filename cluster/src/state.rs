@@ -117,6 +117,7 @@ pub mod declare;
 pub mod derived;
 pub mod kinds;
 mod layer;
+pub mod members;
 pub mod networks;
 pub mod table;
 pub mod touched;
@@ -124,6 +125,7 @@ pub mod touched;
 pub use derived::{Counted, Derived, LayerRef};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
+pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
 pub use networks::{
     GatewayByKey, GatewayByMachine, GatewayIndexes, Gateways, Listeners, Networks, PortByMachine,
     PortIndexes, Ports, Ranges,

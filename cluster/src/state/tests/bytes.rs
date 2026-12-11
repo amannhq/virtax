@@ -96,7 +96,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         vec![T::default()]
     }
     let mut rest = proto::State {
-        members: one(),
         machines: one(),
         disks: one(),
         points: one(),
@@ -149,6 +148,10 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         account("c", "x", 3),
     ];
     let others = [
+        (
+            "members",
+            vec![super::members::worker("w1").encode_to_vec()],
+        ),
         (
             "networks",
             vec![virtax_machine::proto::Network::default().encode_to_vec()],

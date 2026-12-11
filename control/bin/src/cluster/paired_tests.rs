@@ -5,7 +5,7 @@ use virtax_cluster::proto::{
     CalledOff, Certificate, Gateway, Host, KeptCertificate, KeptGateway, Member, Placed,
     PublicPort, Zone,
 };
-use virtax_cluster::state::{Gateways, Held, Networks, Ports, State};
+use virtax_cluster::state::{Gateways, Held, Members, Networks, Ports, State};
 
 /// A kind's rows in blob order, as the list of the agreed state held them.
 fn rows<K: Held>(state: &State) -> Vec<K::Row> {
@@ -20,6 +20,21 @@ fn replace<K: Held<Key = String>>(state: &mut State, rows: Vec<K::Row>) {
     }
     for row in rows {
         assert!(state.put::<K>(row).is_ok());
+    }
+}
+
+/// The members of `state` in blob order, as the list was.
+fn members_of(state: &State) -> Vec<Member> {
+    state.table::<Members>().in_order().cloned().collect()
+}
+
+/// `state` with its members replaced by `members`, in their order.
+fn set_members(state: &mut State, members: Vec<Member>) {
+    for member in members_of(state) {
+        state.delete::<Members>(&String::from(member_name(&member)));
+    }
+    for member in members {
+        let Ok(_) = state.put::<Members>(member);
     }
 }
 
@@ -217,9 +232,10 @@ fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
         }));
     }
 
+    let (before_members, after_members) = (members_of(before), members_of(after));
     let (old, new) = (
-        by_id_at_d6666079(&before.members, member_name),
-        by_id_at_d6666079(&after.members, member_name),
+        by_id_at_d6666079(&before_members, member_name),
+        by_id_at_d6666079(&after_members, member_name),
     );
     for (name, member) in &new {
         match old.get(name) {
@@ -457,7 +473,7 @@ fn state(dice: &mut Dice) -> State {
     }
     for _ in 0..count(dice) {
         let name = fresh(dice, "w");
-        state.members.push(member(dice, name));
+        let Ok(_) = state.put::<Members>(member(dice, name));
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "prt");
@@ -605,9 +621,10 @@ fn changed(dice: &mut Dice, before: &State) -> State {
         },
     );
     replace::<Networks>(&mut after, networks);
+    let mut members = members_of(&after);
     shake(
         dice,
-        &mut after.members,
+        &mut members,
         |dice| {
             let name = fresh("w")(dice);
             member(dice, name)
@@ -619,6 +636,7 @@ fn changed(dice: &mut Dice, before: &State) -> State {
             _ => member.cpus = Some(7),
         },
     );
+    set_members(&mut after, members);
     let mut ports = rows::<Ports>(&after);
     shake(
         dice,
@@ -803,7 +821,7 @@ fn pairing_finds_what_ordered_maps_found() {
 #[test]
 fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
     use virtax_cluster::proto::{change::Change as Kind, reported::Reported};
-    let apply = |state: &mut State, change: Kind| {
+    let apply = |state: &mut virtax_cluster::state::State, change: Kind| {
         virtax_cluster::apply::apply_to(
             state,
             virtax_cluster::proto::Change {
