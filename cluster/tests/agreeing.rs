@@ -424,6 +424,7 @@ fn granted(at: u64) -> Change {
         change: Some(change::Change::Reported(virtax_cluster::proto::Reported {
             reported: Some(virtax_cluster::proto::reported::Reported::Granted(
                 virtax_cluster::proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(virtax_cluster::proto::Segment {
                         on: String::from("storage-1"),
                         at,

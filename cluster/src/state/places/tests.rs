@@ -595,6 +595,7 @@ fn a_grant_of_a_taken_place_is_refused_though_the_map_names_a_free_row() {
             change: Some(proto::change::Change::Reported(proto::Reported {
                 reported: Some(proto::reported::Reported::Granted(
                     proto::reported::Granted {
+                        runs: Vec::new(),
                         granted: Some(place("storage-1", 2 * GRID, None)),
                         to: Some(proto::StoredLayerName {
                             name: Some(proto::stored_layer_name::Name::Disk(String::from("d9"))),

@@ -3386,6 +3386,7 @@ mod tests {
             change: Some(cluster::change::Change::Reported(cluster::Reported {
                 reported: Some(cluster::reported::Reported::Granted(
                     cluster::reported::Granted {
+                        runs: Vec::new(),
                         granted: Some(cluster::Segment {
                             on: "storage-0".into(),
                             at,

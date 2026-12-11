@@ -103,6 +103,7 @@ fn a_grant_of_a_listed_place_writes_it_where_it_stands_and_lists_nothing_again()
             change: Some(proto::change::Change::Reported(proto::Reported {
                 reported: Some(proto::reported::Reported::Granted(
                     proto::reported::Granted {
+                        runs: Vec::new(),
                         granted: Some(place("storage-1", 64 << 20, None)),
                         to: Some(disk("d9")),
                         by: String::from("w2"),

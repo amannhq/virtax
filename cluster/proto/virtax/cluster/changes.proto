@@ -803,6 +803,14 @@ message SegmentAt {
   uint64 at = 2;
 }
 
+// Places side by side on one pool volume, 64 MiB apart: `length` places
+// from `at` on. Read from the fifth rules on, never below them.
+message PlaceRun {
+  string on = 1;
+  uint64 at = 2;
+  uint64 length = 3;
+}
+
 message PoolStretch {
   string pool = 1;
   uint64 from = 2;

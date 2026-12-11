@@ -148,7 +148,7 @@ pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
 };
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
-pub use layer::{Refused, State};
+pub use layer::{PlaceWrite, Refused, State};
 pub use listed::{Beside, Listed, Listing};
 pub use machines::Machines;
 pub use maps::{

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{layer_of, proto};
 use crate::state::places::{ByHolder, ByLayer, CHUNK, LayerKey};
-use crate::state::{Derived, PlaceTaken, Places, State};
+use crate::state::{Derived, PlaceTaken, PlaceWrite, Places, State};
 use proto::segment::{Held, Use};
 
 /// The pool's places as a state lists them.
@@ -316,6 +316,7 @@ impl<'a> Segments<'a> {
 impl State {
     /// Gives the place at `at` of `on` the use `held`: the first place listed
     /// there, or a new place listed last when none is.
+    #[cfg(test)]
     pub(crate) fn hold(&mut self, on: &str, at: u64, held: &Use) {
         match self.segments().at(on, at) {
             Some((position, _)) => self.use_place(position, Some(held.clone())),
@@ -327,6 +328,30 @@ impl State {
                 });
             }
         }
+    }
+
+    /// Gives each of `places` the use `held`, as [`State::hold`] of each in
+    /// turn would, in one write of the places: a place named twice is held
+    /// once.
+    pub(crate) fn hold_all<'p>(
+        &mut self,
+        places: impl IntoIterator<Item = (&'p str, u64)>,
+        held: &Use,
+    ) {
+        let mut named: HashSet<(&str, u64)> = HashSet::new();
+        let writes: Vec<PlaceWrite> = places
+            .into_iter()
+            .filter(|place| named.insert(*place))
+            .map(|(on, at)| match self.segments().at(on, at) {
+                Some((position, _)) => PlaceWrite::Use(position, Some(held.clone())),
+                None => PlaceWrite::List(proto::Segment {
+                    on: String::from(on),
+                    at,
+                    r#use: Some(held.clone()),
+                }),
+            })
+            .collect();
+        self.write_places(writes);
     }
 
     /// Seals for `layer` every place held for it.

@@ -853,6 +853,11 @@ pub(crate) fn malformed_for_tests(what: &str) -> Refusal {
     malformed(what)
 }
 
+/// [`malformed`], for the places named by runs.
+pub(crate) fn malformed_for_runs(what: &str) -> Refusal {
+    malformed(what)
+}
+
 fn malformed(what: &str) -> Refusal {
     proto::Malformed {
         what: String::from(what),
@@ -3771,21 +3776,23 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 return Err(malformed("the segment and the layer it is granted to"));
             };
             given(&granted.by, "the worker the segment is granted to")?;
-            let places: Vec<proto::Segment> =
-                std::iter::once(segment).chain(granted.also).collect();
-            for (at, segment) in places.iter().enumerate() {
-                if let Some((_, known)) = state.segments().at(&segment.on, segment.at)
+            let runs = pool::places_of_runs(state, &granted.runs)?;
+            let places: Vec<(String, u64)> = std::iter::once(segment)
+                .chain(granted.also)
+                .map(|segment| (segment.on, segment.at))
+                .chain(runs)
+                .collect();
+            let mut named: HashSet<(&str, u64)> = HashSet::new();
+            for (on, at) in &places {
+                if let Some((_, known)) = state.segments().at(on, *at)
                     && !matches!(known.r#use, None | Some(proto::segment::Use::Free(_)))
                 {
                     return Err(segment_taken(known));
                 }
-                if places[..at]
-                    .iter()
-                    .any(|before| before.on == segment.on && before.at == segment.at)
-                {
+                if !named.insert((on.as_str(), *at)) {
                     return Err(proto::SegmentTaken {
-                        on: segment.on.clone(),
-                        at: segment.at,
+                        on: on.clone(),
+                        at: *at,
                     }
                     .into());
                 }
@@ -3811,9 +3818,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             if point_state(&layer).is_none() {
                 stored(state, layer, |_| {});
             }
-            for segment in places {
-                state.hold(&segment.on, segment.at, &held);
-            }
+            state.hold_all(places.iter().map(|(on, at)| (on.as_str(), *at)), &held);
             noted()
         }
         Some(Reported::Whole(layer)) => {
@@ -5015,6 +5020,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Granted(proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(proto::Segment {
                         on: String::from("pool-a"),
                         at: 0,
@@ -5067,6 +5073,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Granted(proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(proto::Segment {
                         on: String::from("pool-a"),
                         at: 1,
@@ -5094,6 +5101,7 @@ mod tests {
         done::<proto::Noted>(report(
             state,
             Reported::Granted(proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(segment(at)),
                 to: Some(to.clone()),
                 by: String::from("w1"),
@@ -6334,6 +6342,7 @@ mod tests {
         let mut state = cluster();
         let grant = |by: &str| {
             Reported::Granted(proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(proto::Segment {
                     on: String::from("pool-0"),
                     at: 7,

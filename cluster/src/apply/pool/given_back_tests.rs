@@ -32,6 +32,7 @@ fn give_back(state: &mut State, ats: &[u64]) {
         proto::Change {
             change: Some(Change::Reported(proto::Reported {
                 reported: Some(Reported::GivenBack(proto::reported::GivenBack {
+                    runs: Vec::new(),
                     layer: Some(layer("live-1")),
                     segments: ats
                         .iter()

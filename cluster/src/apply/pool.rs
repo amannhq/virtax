@@ -205,8 +205,52 @@ fn named_first(layer: &proto::StoredLayerName) -> bool {
 }
 
 pub fn given_back(state: &mut State, report: &proto::reported::GivenBack) -> super::Applied {
-    state.give_back(&report.node, report.layer.as_ref(), &report.segments);
+    let runs = places_of_runs(state, &report.runs)?;
+    let places: Vec<proto::SegmentAt> = report
+        .segments
+        .iter()
+        .cloned()
+        .chain(runs.into_iter().map(|(on, at)| proto::SegmentAt { on, at }))
+        .collect();
+    state.give_back(&report.node, report.layer.as_ref(), &places);
     Ok(super::Answer::of(&proto::Noted {}))
+}
+
+/// The most places a change may name by runs.
+const MOST_PLACES_BY_RUNS: u64 = 1 << 16;
+
+/// The places `runs` name, each run's one by one, 64 MiB apart: none below
+/// the fifth rules, which never read a report's runs, as a build that does
+/// not know them does not. A run that names no place, more places than a
+/// change may, or a place past the end of a volume is malformed.
+pub(super) fn places_of_runs(
+    state: &State,
+    runs: &[proto::PlaceRun],
+) -> Result<Vec<(String, u64)>, super::Refusal> {
+    if crate::rules_of(state) < 5 {
+        return Ok(Vec::new());
+    }
+    let mut places = Vec::new();
+    for run in runs {
+        let fits = run.length > 0
+            && u64::try_from(places.len())
+                .ok()
+                .and_then(|named| named.checked_add(run.length))
+                .is_some_and(|named| named <= MOST_PLACES_BY_RUNS)
+            && (run.length - 1)
+                .checked_mul(crate::state::runs::PLACE)
+                .and_then(|last| run.at.checked_add(last))
+                .is_some();
+        if run.on.is_empty() || !fits {
+            return Err(super::malformed_for_runs(
+                "runs of places that each name at least one place, within a volume and the most a change may name",
+            ));
+        }
+        places.extend(
+            (0..run.length).map(|n| (run.on.clone(), run.at + n * crate::state::runs::PLACE)),
+        );
+    }
+    Ok(places)
 }
 
 #[cfg(test)]

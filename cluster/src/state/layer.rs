@@ -30,6 +30,14 @@ pub struct State {
     touched: Touched,
 }
 
+/// One write of [`State::write_places`]: a use given to the place listed
+/// at a position, or a place listed last.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlaceWrite {
+    Use(u64, Option<proto::segment::Use>),
+    List(proto::Segment),
+}
+
 /// A write of many rows refused: the clash of the row at `position` in the
 /// rows given, where a put of each in turn would have been refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -428,35 +436,54 @@ impl State {
     }
 
     /// Gives each place at a position of `uses` its use, in turn, as
-    /// [`State::use_place`] of each would: the same rows, what is derived and
-    /// what is touched, with the places' list copied once for the whole call
-    /// (so each chunk written is copied at most once) and what is derived fed
-    /// once; a position no place is listed at changes nothing.
+    /// [`State::use_place`] of each would: [`State::write_places`] of them.
     pub(crate) fn use_places(
         &mut self,
         uses: impl IntoIterator<Item = (u64, Option<proto::segment::Use>)>,
     ) {
+        self.write_places(
+            uses.into_iter()
+                .map(|(position, r#use)| PlaceWrite::Use(position, r#use)),
+        );
+    }
+
+    /// Makes each write of `writes` in turn, as [`State::use_place`] and
+    /// [`State::list_place`] of each would: the same rows, positions, what is
+    /// derived and what is touched, with the places' list copied once for the
+    /// whole call (so each chunk written is copied at most once) and what is
+    /// derived fed once; a use given at a position no place is listed at
+    /// changes nothing.
+    pub(crate) fn write_places(&mut self, writes: impl IntoIterator<Item = PlaceWrite>) {
         let mut places = PoolPlaces::holding(&self.tables).clone();
         let mut derived = self.derived.clone().gather();
         let mut wrote = Vec::new();
-        for (position, r#use) in uses {
-            let Some(before) = places.held(&position).cloned() else {
-                continue;
-            };
-            let mut row = before.clone();
-            row.r#use = r#use;
-            PoolPlaces::feed(&mut derived, Some(&before), Some(&row));
-            let Some(replaced) = places.set(position, row.clone()) else {
-                continue;
-            };
-            wrote.push((
-                position,
-                Some(Placed {
-                    at: position,
-                    row: replaced,
-                }),
-                Some(Placed { at: position, row }),
-            ));
+        for write in writes {
+            match write {
+                PlaceWrite::Use(position, r#use) => {
+                    let Some(before) = places.held(&position).cloned() else {
+                        continue;
+                    };
+                    let mut row = before.clone();
+                    row.r#use = r#use;
+                    PoolPlaces::feed(&mut derived, Some(&before), Some(&row));
+                    let Some(replaced) = places.set(position, row.clone()) else {
+                        continue;
+                    };
+                    wrote.push((
+                        position,
+                        Some(Placed {
+                            at: position,
+                            row: replaced,
+                        }),
+                        Some(Placed { at: position, row }),
+                    ));
+                }
+                PlaceWrite::List(row) => {
+                    PoolPlaces::feed(&mut derived, None, Some(&row));
+                    let position = places.push(row.clone());
+                    wrote.push((position, None, Some(Placed { at: position, row })));
+                }
+            }
         }
         *PoolPlaces::holding_mut(&mut self.tables) = places;
         self.derived = derived.gathered();
