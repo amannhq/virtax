@@ -413,17 +413,31 @@ fn target(state: &proto::State, to: Option<&proto::Target>) -> Result<(), Refusa
     Ok(())
 }
 
-fn port_of(state: &crate::state::State, id: &str) -> Result<proto::PublicPort, Refusal> {
+fn no_such_port(id: &str) -> Refusal {
+    proto::NoSuchPort {
+        port: String::from(id),
+    }
+    .into()
+}
+
+fn port_of<'a>(state: &'a crate::state::State, id: &str) -> Result<&'a proto::PublicPort, Refusal> {
     state
         .table::<Ports>()
         .get(&String::from(id))
-        .cloned()
-        .ok_or_else(|| {
-            proto::NoSuchPort {
-                port: String::from(id),
-            }
-            .into()
-        })
+        .ok_or_else(|| no_such_port(id))
+}
+
+/// Changes the port `id` where it stands, giving what `change` gives.
+fn port_changed<T>(
+    state: &mut crate::state::State,
+    id: &str,
+    change: impl FnOnce(&mut proto::PublicPort) -> T,
+) -> Result<T, Refusal> {
+    match state.update::<Ports, T>(&String::from(id), change) {
+        Some(Ok(made)) => Ok(made),
+        Some(Err(never)) => match never {},
+        None => Err(no_such_port(id)),
+    }
 }
 
 pub(super) fn allocate_port(
@@ -456,27 +470,25 @@ pub(super) fn allocate_port(
 }
 
 pub(super) fn update_port(state: &mut crate::state::State, change: proto::UpdatePort) -> Applied {
-    let mut port = port_of(state, &change.port)?;
-    let answer = update(&mut port, change.described)?;
-    let Ok(_) = state.put::<Ports>(port);
-    Ok(answer)
+    port_changed(state, &change.port, |port| update(port, change.described))?
 }
 
 pub(super) fn point_port(state: &mut crate::state::State, change: proto::PointPort) -> Applied {
-    let mut port = port_of(state, &change.port)?;
+    port_of(state, &change.port)?;
     target(state, change.to.as_ref())?;
-    port.to = change.to;
-    let answer = Answer::of(&port);
-    let Ok(_) = state.put::<Ports>(port);
-    Ok(answer)
+    port_changed(state, &change.port, |port| {
+        port.to = change.to;
+        Answer::of(port)
+    })
 }
 
 pub(super) fn allow_port(state: &mut crate::state::State, change: proto::AllowPort) -> Applied {
-    let mut port = port_of(state, &change.port)?;
-    port.from = from_blocks(change.from)?;
-    let answer = Answer::of(&port);
-    let Ok(_) = state.put::<Ports>(port);
-    Ok(answer)
+    port_of(state, &change.port)?;
+    let from = from_blocks(change.from)?;
+    port_changed(state, &change.port, |port| {
+        port.from = from;
+        Answer::of(port)
+    })
 }
 
 pub(super) fn release_port(state: &mut crate::state::State, change: proto::ReleasePort) -> Applied {
@@ -485,17 +497,21 @@ pub(super) fn release_port(state: &mut crate::state::State, change: proto::Relea
     Ok(removed(change.port))
 }
 
-fn gateway_of(state: &crate::state::State, id: &str) -> Result<proto::KeptGateway, Refusal> {
+fn no_such_gateway(id: &str) -> Refusal {
+    proto::NoSuchGateway {
+        gateway: String::from(id),
+    }
+    .into()
+}
+
+fn gateway_of<'a>(
+    state: &'a crate::state::State,
+    id: &str,
+) -> Result<&'a proto::KeptGateway, Refusal> {
     state
         .table::<Gateways>()
         .get(&String::from(id))
-        .cloned()
-        .ok_or_else(|| {
-            proto::NoSuchGateway {
-                gateway: String::from(id),
-            }
-            .into()
-        })
+        .ok_or_else(|| no_such_gateway(id))
 }
 
 fn gateway_mut(kept: &mut proto::KeptGateway) -> &mut proto::Gateway {
@@ -506,15 +522,17 @@ fn gateway_answer(kept: &proto::KeptGateway) -> Answer {
     Answer::of(kept.gateway.as_ref().unwrap_or(&proto::Gateway::default()))
 }
 
-/// Writes `kept` back in place, answering what `answer` makes of it.
-fn gateway_written(
+/// Changes the gateway `id` where it stands, giving what `change` gives.
+fn gateway_changed<T>(
     state: &mut crate::state::State,
-    kept: proto::KeptGateway,
-    answer: impl FnOnce(&proto::KeptGateway) -> Answer,
-) -> Applied {
-    let answer = answer(&kept);
-    let Ok(_) = state.put::<Gateways>(kept);
-    Ok(answer)
+    id: &str,
+    change: impl FnOnce(&mut proto::KeptGateway) -> T,
+) -> Result<T, Refusal> {
+    match state.update::<Gateways, T>(&String::from(id), change) {
+        Some(Ok(made)) => Ok(made),
+        Some(Err(never)) => match never {},
+        None => Err(no_such_gateway(id)),
+    }
 }
 
 fn landing(state: &proto::State, to: Option<&String>) -> Result<(), Refusal> {
@@ -596,71 +614,77 @@ pub(super) fn update_gateway(
     state: &mut crate::state::State,
     change: proto::UpdateGateway,
 ) -> Applied {
-    let mut kept = gateway_of(state, &change.gateway)?;
-    let answer = update(gateway_mut(&mut kept), change.described)?;
-    gateway_written(state, kept, |_| answer)
+    gateway_changed(state, &change.gateway, |kept| {
+        update(gateway_mut(kept), change.described)
+    })?
 }
 
 pub(super) fn point_gateway(
     state: &mut crate::state::State,
     change: proto::PointGateway,
 ) -> Applied {
-    let mut kept = gateway_of(state, &change.gateway)?;
+    gateway_of(state, &change.gateway)?;
     landing(state, change.to.as_ref())?;
-    gateway_mut(&mut kept).to = change.to;
-    gateway_written(state, kept, gateway_answer)
+    gateway_changed(state, &change.gateway, |kept| {
+        gateway_mut(kept).to = change.to;
+        gateway_answer(kept)
+    })
 }
 
 pub(super) fn allow_gateway(
     state: &mut crate::state::State,
     change: proto::AllowGateway,
 ) -> Applied {
-    let mut kept = gateway_of(state, &change.gateway)?;
-    gateway_mut(&mut kept).from = from_blocks(change.from)?;
-    gateway_written(state, kept, gateway_answer)
+    gateway_of(state, &change.gateway)?;
+    let from = from_blocks(change.from)?;
+    gateway_changed(state, &change.gateway, |kept| {
+        gateway_mut(kept).from = from;
+        gateway_answer(kept)
+    })
 }
 
 pub(super) fn authorize(
     state: &mut crate::state::State,
     change: proto::AuthorizeSshKey,
 ) -> Applied {
-    let mut kept = gateway_of(state, &change.gateway)?;
+    gateway_of(state, &change.gateway)?;
     let key = change
         .key
         .ok_or_else(|| malformed("the key to authorize"))?;
     fresh(state, &key.id)?;
     let key = ssh_key(key)?;
-    let gateway = gateway_mut(&mut kept);
-    if let Some(twice) = gateway
-        .keys
-        .iter()
-        .find(|kept| kept.fingerprint == key.fingerprint)
-    {
-        return Err(proto::KeyTwice {
-            key: twice.id.clone(),
+    gateway_changed(state, &change.gateway, |kept| {
+        let gateway = gateway_mut(kept);
+        if let Some(twice) = gateway
+            .keys
+            .iter()
+            .find(|kept| kept.fingerprint == key.fingerprint)
+        {
+            return Err(proto::KeyTwice {
+                key: twice.id.clone(),
+            }
+            .into());
         }
-        .into());
-    }
-    gateway.keys.push(key.clone());
-    gateway_written(state, kept, |_| Answer::of(&key))
+        gateway.keys.push(key.clone());
+        Ok(Answer::of(&key))
+    })?
 }
 
 pub(super) fn revoke(state: &mut crate::state::State, change: proto::RevokeSshKey) -> Applied {
-    let mut kept = gateway_of(state, &change.gateway)?;
-    let gateway = gateway_mut(&mut kept);
-    let key = gateway
-        .keys
-        .iter()
-        .position(|key| key.id == change.key)
-        .ok_or_else(|| proto::NoSuchSshKey {
-            key: change.key.clone(),
-        })?;
-    gateway.keys.remove(key);
-    gateway_written(state, kept, |_| {
-        Answer::of(&proto::Revoked {
+    gateway_changed(state, &change.gateway, |kept| {
+        let gateway = gateway_mut(kept);
+        let key = gateway
+            .keys
+            .iter()
+            .position(|key| key.id == change.key)
+            .ok_or_else(|| proto::NoSuchSshKey {
+                key: change.key.clone(),
+            })?;
+        gateway.keys.remove(key);
+        Ok(Answer::of(&proto::Revoked {
             revoked: change.key,
-        })
-    })
+        }))
+    })?
 }
 
 pub(super) fn remove_gateway(
@@ -1770,29 +1794,27 @@ fn unprove(state: &mut proto::State, certificate: &str, hostnames: &[String]) {
 }
 
 pub(super) fn forget_machine(state: &mut crate::state::State, machine: &str) {
-    let machine_owned = String::from(machine);
-    let pointing: Vec<proto::PublicPort> = state
+    let machine = String::from(machine);
+    let ports: Vec<String> = state
         .table::<Ports>()
-        .on::<PortByMachine>(&machine_owned)
-        .cloned()
+        .on::<PortByMachine>(&machine)
+        .map(|port| port.id.clone())
         .collect();
-    for mut port in pointing {
-        port.to = None;
-        let Ok(_) = state.put::<Ports>(port);
+    for port in &ports {
+        let _ = state.update::<Ports, ()>(port, |port| port.to = None);
     }
     for host in &mut state.hosts {
         if host.to.as_ref().is_some_and(|to| to.machine == machine) {
             host.to = None;
         }
     }
-    let landing: Vec<proto::KeptGateway> = state
+    let gateways: Vec<String> = state
         .table::<Gateways>()
-        .on::<GatewayByMachine>(&machine_owned)
-        .cloned()
+        .on::<GatewayByMachine>(&machine)
+        .filter_map(|kept| kept.gateway.as_ref().map(|gateway| gateway.id.clone()))
         .collect();
-    for mut kept in landing {
-        gateway_mut(&mut kept).to = None;
-        let Ok(_) = state.put::<Gateways>(kept);
+    for gateway in &gateways {
+        let _ = state.update::<Gateways, ()>(gateway, |kept| gateway_mut(kept).to = None);
     }
 }
 

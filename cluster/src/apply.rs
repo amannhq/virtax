@@ -631,10 +631,13 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::LeaderElected(_) => Ok(Answer::of(&proto::Noted {})),
         Change::CreateNetwork(change) => create_network(state, change),
         Change::UpdateNetwork(change) => {
-            let mut network = network_of(state, &change.network)?.clone();
-            let answer = update(&mut network, change.described)?;
-            let Ok(_) = state.put::<Networks>(network);
-            Ok(answer)
+            match state.update::<Networks, Applied>(&change.network, |network| {
+                update(network, change.described)
+            }) {
+                Some(Ok(applied)) => applied,
+                Some(Err(never)) => match never {},
+                None => Err(no_such_network(&change.network)),
+            }
         }
         Change::RemoveNetwork(change) => remove_network(state, change),
         Change::CreateDisk(change) => create_disk(state, change),
@@ -828,16 +831,18 @@ fn removed(id: String) -> Answer {
     Answer::of(&proto::Removed { removed: id })
 }
 
+fn no_such_network(id: &str) -> Refusal {
+    model::NoSuchNetwork {
+        network: String::from(id),
+    }
+    .into()
+}
+
 fn network_of<'a>(state: &'a State, id: &str) -> Result<&'a model::Network, Refusal> {
     state
         .table::<Networks>()
         .get(&String::from(id))
-        .ok_or_else(|| {
-            model::NoSuchNetwork {
-                network: String::from(id),
-            }
-            .into()
-        })
+        .ok_or_else(|| no_such_network(id))
 }
 
 fn disk_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
@@ -1774,39 +1779,38 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
         });
     }
     public::refresh_name_servers(state, &before);
-    let letting_go: Vec<proto::Range> = state
+    let letting_go: Vec<String> = state
         .table::<Ranges>()
         .in_order()
         .filter(|range| range.held.iter().any(|held| held.by == hold.node))
-        .cloned()
+        .map(|range| range.name.clone())
         .collect();
-    for mut range in letting_go {
-        range.held.retain(|held| held.by != hold.node);
-        let Ok(_) = state.put::<Ranges>(range);
+    for name in &letting_go {
+        let _ = state.update::<Ranges, ()>(name, |range| {
+            range.held.retain(|held| held.by != hold.node);
+        });
     }
     for held in hold.held {
         let entry = proto::range::Held {
             address: held.address,
             by: hold.node.clone(),
         };
-        let range = match state.table::<Ranges>().get(&held.range) {
-            Some(known) => {
-                let mut range = known.clone();
+        if state.table::<Ranges>().get(&held.range).is_some() {
+            let _ = state.update::<Ranges, ()>(&held.range, |range| {
                 range.r#use = held.r#use;
                 range.blocks = held.blocks;
                 range.only = held.only;
                 range.held.push(entry);
-                range
-            }
-            None => proto::Range {
+            });
+        } else {
+            let Ok(_) = state.put::<Ranges>(proto::Range {
                 name: held.range,
                 r#use: held.r#use,
                 blocks: held.blocks,
                 held: vec![entry],
                 only: held.only,
-            },
-        };
-        let Ok(_) = state.put::<Ranges>(range);
+            });
+        }
     }
     public::refresh_hosts(state);
     noted()
