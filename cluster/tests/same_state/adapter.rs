@@ -12,9 +12,9 @@ use virtax_cluster::state::State;
 /// The state as a node holds it.
 pub type Held = State;
 
-/// The state a node holds, made from the agreed state written out whole.
+/// The state a node holds, taken in from the agreed state written whole.
 pub fn hold_whole(whole: &[u8]) -> Held {
-    State::decode(whole).expect("a start the generator wrote reads")
+    State::decode(whole).expect("a start the harness wrote reads")
 }
 
 /// `change` applied as a node applies it.

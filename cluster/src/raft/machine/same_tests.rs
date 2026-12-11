@@ -68,7 +68,7 @@ fn oracle(
     changes: &[proto::Change],
 ) -> Vec<([u8; 32], crate::state::State, [u8; 32])> {
     let mut before = crate::state::State::decode(&generator::start(rules, seed))
-        .expect("a start reads")
+        .expect("a start the harness wrote reads")
         .encode();
     changes
         .iter()
@@ -129,8 +129,8 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
     let afresh = oracle(shape, seed, rules, &changes);
     let mut differ = Vec::new();
 
-    let mut held =
-        crate::state::State::decode(&generator::start(rules, seed)).expect("a start reads");
+    let mut held = crate::state::State::decode(&generator::start(rules, seed))
+        .expect("a start the harness wrote reads");
     for (at, change) in changes.iter().enumerate() {
         let outcome = apply::apply_to(&mut held, change.clone());
         if digest(shape, &held) != afresh[at].0 || told(shape, &outcome) != afresh[at].2 {
@@ -143,8 +143,8 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
 
     let directory = tempfile::tempdir().expect("a directory");
     let (mut log, mut machine) = open(directory.path()).await;
-    machine.kept.state =
-        crate::state::State::decode(&generator::start(rules, seed)).expect("a start reads");
+    machine.kept.state = crate::state::State::decode(&generator::start(rules, seed))
+        .expect("a start the harness wrote reads");
     machine.publish();
     machine.keep().expect("kept");
     let dice = std::cell::Cell::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -161,9 +161,8 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
         let last = (next + 1 + roll(8) as usize).min(changes.len());
         let batch = &changes[next..last];
         let agreed_before = match next {
-            0 => {
-                crate::state::State::decode(&generator::start(rules, seed)).expect("a start reads")
-            }
+            0 => crate::state::State::decode(&generator::start(rules, seed))
+                .expect("a start the harness wrote reads"),
             _ => afresh[next - 1].1.clone(),
         };
         let repository = crate::repository::Repository::new(Some(machine.shared()), OWN);
