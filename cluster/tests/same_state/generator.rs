@@ -2549,6 +2549,28 @@ impl Log {
         self.push(C::HibernateMachine(proto::HibernateMachine {
             machine: m(),
         }));
+        let hidden = format!("{machine}.h{round}");
+        self.report(Reported::Taken(proto::TakenHere {
+            point: hidden.clone(),
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![format!("{machine}-mem{round}")],
+                }],
+                disks: Vec::new(),
+            }),
+            machine: m(),
+        }));
+        let layer = state_layer(&hidden);
+        let written = self.grant(layer, on);
+        self.stamped(
+            on,
+            Reported::Kept(hidden),
+            Some(proto::Places {
+                places: written.iter().map(Log::at).collect(),
+            }),
+        );
         self.transition(machine, model::Phase::Hibernated, on);
         let point = format!("cpoint{round}x{}", self.machines);
         let boot = self
