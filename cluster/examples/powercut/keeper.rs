@@ -10,7 +10,7 @@ use openraft::vote::RaftLeaderId;
 use virtax_cluster::apply::apply_noting;
 use virtax_cluster::raft::Types;
 use virtax_cluster::state::State;
-use virtax_cluster::state::rig::{Keeper, KeptAt};
+use virtax_cluster::state::rig::{Keeper, KeptAt, kept_kinds};
 
 use crate::{canonical, generator};
 
@@ -28,6 +28,9 @@ pub struct Plan {
     pub rules: u32,
     pub ops: usize,
     pub fault: Fault,
+    /// Whether the store is first kept by an older build, one that lacks a
+    /// keyspace this build keeps ([`made_older`]).
+    pub older: bool,
 }
 
 pub struct Dice(u64);
@@ -112,6 +115,37 @@ fn keeps(plan: &Plan, changes: usize) -> Vec<usize> {
     points
 }
 
+/// Keeps the start of the plan's log at change 0, then takes away the
+/// keyspace of a kind the start holds no row of, as a store an older build
+/// kept lacks it: the keeps that follow open it and add the keyspace back.
+pub fn made_older(dir: &Path, plan: &Plan) -> Result<(), String> {
+    let mut state = start(plan)?;
+    let touched = state.take_touched();
+    {
+        let mut keeper = Keeper::open(dir).map_err(|error| error.to_string())?;
+        keeper
+            .keep(&at(0), &touched, &state)
+            .map_err(|error| error.to_string())?;
+    }
+    let Some(lacking) = kept_kinds()
+        .iter()
+        .find(|field| state.rows_of(field) == Some(0))
+    else {
+        return Err("every kind kept holds rows at the start: none to take away".into());
+    };
+    let database = fjall::Database::builder(dir)
+        .open()
+        .map_err(|error| error.to_string())?;
+    let keyspace = database
+        .keyspace(lacking, fjall::KeyspaceCreateOptions::default)
+        .map_err(|error| error.to_string())?;
+    database
+        .delete_keyspace(keyspace)
+        .map_err(|error| error.to_string())?;
+    eprintln!("powercut write: the store starts without the keyspace {lacking}");
+    Ok(())
+}
+
 /// Keeps the plan's log, calling `acknowledged(n)` once the keep at change
 /// `n` has returned and before the next change is applied.
 pub fn write(
@@ -163,6 +197,13 @@ pub fn check(dir: &Path, plan: &Plan, acknowledged: u64) -> Result<Found, String
         .map_err(|error| format!("does not read: {error}"))?;
     let open_ms = started.elapsed().as_secs_f64() * 1e3;
     let Some((kept_at, kept)) = read else {
+        if plan.older {
+            return Ok(Found {
+                open_ms,
+                holds: 0,
+                problem: Some("LOST: holds nothing, the older store was kept at change 0".into()),
+            });
+        }
         return Ok(Found {
             open_ms,
             holds: 0,
@@ -189,7 +230,8 @@ pub fn check(dir: &Path, plan: &Plan, acknowledged: u64) -> Result<Found, String
             "TORN: a position {holds} past any change"
         ))));
     };
-    if !points.contains(&at_change) || kept_at != at(holds) {
+    let older_start = plan.older && at_change == 0;
+    if !(points.contains(&at_change) || older_start) || kept_at != at(holds) {
         return Ok(found(Some(format!(
             "TORN: a position no keep wrote: {kept_at:?}"
         ))));
