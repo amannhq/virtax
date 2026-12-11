@@ -304,6 +304,11 @@ fn hosts_zones_and_certificates_through_every_change_keep_their_indexes_touched_
             certificate: String::from("c-2"),
         }),
     );
+    assert_eq!(
+        ids::<Certificates>(&state),
+        ["c-2", "c-9"],
+        "a certificate written in place keeps its place"
+    );
     done(
         &mut state,
         Change::UpdateCertificate(proto::UpdateCertificate {
@@ -470,11 +475,24 @@ fn stores_keys_and_credentials_through_every_change_keep_their_indexes_touched_a
     );
     done(
         &mut state,
+        Change::CreateStore(proto::CreateStore {
+            id: String::from("s-0"),
+            sealed: sealed(&["z"]),
+            ..Default::default()
+        }),
+    );
+    done(
+        &mut state,
         Change::SetSecret(proto::SetSecret {
             secret: Some(secret("c")),
             sealed: vec![4],
             made: None,
         }),
+    );
+    assert_eq!(
+        ids::<Stores>(&state),
+        ["s-1", "s-0"],
+        "a store written in place keeps its place"
     );
     done(
         &mut state,
@@ -548,14 +566,6 @@ fn stores_keys_and_credentials_through_every_change_keep_their_indexes_touched_a
     );
     done(
         &mut state,
-        Change::UpdateCredential(proto::UpdateCredential {
-            credential: String::from("crd-1"),
-            username: Some(String::from("v")),
-            ..Default::default()
-        }),
-    );
-    done(
-        &mut state,
         Change::CreateCredential(proto::CreateCredential {
             credential: Some(model::RegistryCredential {
                 id: String::from("crd-2"),
@@ -566,6 +576,19 @@ fn stores_keys_and_credentials_through_every_change_keep_their_indexes_touched_a
             }),
             sealed: Vec::new(),
         }),
+    );
+    done(
+        &mut state,
+        Change::UpdateCredential(proto::UpdateCredential {
+            credential: String::from("crd-1"),
+            username: Some(String::from("v")),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        ids::<Credentials>(&state),
+        ["crd-1", "crd-2"],
+        "a credential written in place keeps its place"
     );
     done(
         &mut state,
@@ -594,7 +617,7 @@ fn stores_keys_and_credentials_through_every_change_keep_their_indexes_touched_a
             store: String::from("s-1"),
         }),
     );
-    assert!(state.table::<Stores>().is_empty());
+    assert_eq!(ids::<Stores>(&state), ["s-0"]);
     assert!(state.table::<Credentials>().is_empty());
     assert_eq!(ids::<Keys>(&state), ["k-1", "k-3"]);
 }
@@ -872,4 +895,66 @@ fn a_copy_of_the_tables_reads_and_writes_nothing_and_stays_as_it_was() {
     };
     assert!(records(&zones), "the copy keeps the host's records");
     assert!(!records(state.table::<Zones>()), "the state lost them");
+}
+
+/// Zones written in place (a record set, the name servers of every zone)
+/// keep their places in the agreed bytes.
+#[test]
+fn zones_written_in_place_keep_their_places() {
+    let mut state = cluster();
+    done(&mut state, zone("z-b", "b.org"));
+    done(&mut state, zone("z-a", "a.org"));
+    done(
+        &mut state,
+        Change::SetRecord(proto::SetRecord {
+            zone: String::from("z-b"),
+            name: String::from("www.b.org"),
+            kind: proto::RecordKind::Txt as i32,
+            values: vec![String::from("v")],
+            ttl: 60,
+        }),
+    );
+    done(
+        &mut state,
+        Change::HoldAddresses(proto::HoldAddresses {
+            node: String::from("ingress-0"),
+            held: Vec::new(),
+            dns: Some(proto::Dns {
+                address: String::from("192.0.2.1"),
+                name: String::from("ns1.a.org"),
+            }),
+        }),
+    );
+    assert_eq!(ids::<Zones>(&state), ["z-b", "z-a"]);
+    assert!(
+        state
+            .table::<Zones>()
+            .in_order()
+            .all(|zone| zone.name_servers == ["ns1.a.org"])
+    );
+}
+
+/// Of two zones one inside the other, which builds before the refusal of
+/// such zones may have kept, a name is in the first in the agreed bytes,
+/// whatever their ids.
+#[test]
+fn a_name_is_in_the_first_zone_in_the_agreed_bytes_that_holds_it() {
+    let mut state = cluster();
+    for (id, domain) in [("z-2", "example.com"), ("z-1", "a.example.com")] {
+        let Ok(_) = state.put::<Zones>(proto::Zone {
+            id: String::from(id),
+            domain: String::from(domain),
+            ..Default::default()
+        });
+    }
+    done(&mut state, host("h-1", "h.a.example.com", None));
+    assert_eq!(
+        state
+            .table::<Hosts>()
+            .get(&String::from("h-1"))
+            .and_then(|host| host.dns.clone()),
+        Some(proto::host::Dns::Cluster(proto::host::ByCluster {
+            zone: String::from("z-2")
+        }))
+    );
 }
