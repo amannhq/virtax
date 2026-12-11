@@ -72,7 +72,7 @@ impl Serialize for Most {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = object(serializer)?;
         out.field("cpus", &self.cpus.unwrap_or_default())?;
-        out.field("memory", &self.memory.map(Bytes::get).unwrap_or_default())?;
+        out.field("memory", &self.memory.map(Bytes::whole).unwrap_or_default())?;
         out.end()
     }
 }

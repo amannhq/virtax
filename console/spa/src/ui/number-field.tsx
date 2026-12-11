@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { useWrongInForm } from "@/ui/form";
 import { TextField } from "@/ui/text-field";
 
 const whole = /^-?\d+$/;
@@ -63,8 +64,12 @@ export function NumberField({
     set(fitting(read(next), least, most));
   };
 
+  const at = useWrongInForm(label, wrong);
+
   return (
-    <TextField
+    <>
+      <span ref={at} hidden />
+      <TextField
       label={label}
       holds={typed}
       set={change}
@@ -87,5 +92,6 @@ export function NumberField({
         )
       }
     />
+    </>
   );
 }

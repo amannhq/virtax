@@ -77,7 +77,7 @@ impl Bytes {
         Self(self.0.saturating_add(other.0))
     }
 
-    pub(crate) fn sent(self, field: &'static str) -> Result<u64, crate::Error> {
+    pub(crate) fn sent(self, field: &str) -> Result<u64, crate::Error> {
         crate::wire::as_given(field, crate::wire::Carried::Total(self.0))
     }
 }

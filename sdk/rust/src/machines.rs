@@ -750,7 +750,7 @@ impl CreateOci {
     }
 
     fn into_request(self) -> Result<(Client, api::CreateRequest), Error> {
-        let size = self.size.wire()?;
+        let size = self.size.wire("start.oci.size")?;
         Ok(self
             .common
             .request(virtax_machine::proto::start::From::Oci(Box::new(
@@ -783,7 +783,7 @@ impl CreateEfi {
     }
 
     fn into_request(self) -> Result<(Client, api::CreateRequest), Error> {
-        let size = self.size.wire()?;
+        let size = self.size.wire("start.efi.size")?;
         Ok(self.common.request(virtax_machine::proto::start::From::Efi(
             virtax_machine::proto::FromEfi {
                 disk: self.boot.into(),

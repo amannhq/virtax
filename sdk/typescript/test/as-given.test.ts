@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { connect, GiB, type Client, type OciMachine } from "@virtax/sdk";
+import protobuf from "protobufjs";
+import { asGiven } from "../src/internal/given.js";
+import { Wire } from "../src/internal/wire.js";
 import { control, type Control } from "../src/testing/control.js";
 
 let cluster: Control;
@@ -19,10 +22,10 @@ afterEach(async () => {
 });
 
 type Width = "u32" | "u64" | "span";
-const bad: Record<Width, unknown[]> = {
-  u32: [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 32, "5"],
-  u64: [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 64, "5"],
-  span: [-1, 0.5, Number.NaN, Number.NEGATIVE_INFINITY, 2 ** 63, "5"],
+const bad: Record<Width, [value: unknown, written: string][]> = {
+  u32: [[-1, "-1"], [1.5, "1.5"], [Number.NaN, "NaN"], [Number.POSITIVE_INFINITY, "Infinity"], [2 ** 32, "4294967296"], [2 ** 32 + 1, "4_294_967_297"], ["5", "type string ('5')"], [5n, "type bigint (5n)"]],
+  u64: [[-1, "-1"], [1.5, "1.5"], [Number.NaN, "NaN"], [Number.POSITIVE_INFINITY, "Infinity"], [2 ** 64, "18_446_744_073_709_552_000"], ["5", "type string ('5')"], [2n ** 63n, "type bigint (9_223_372_036_854_775_808n)"]],
+  span: [[-1, "-1"], [0.5, "0.5"], [Number.NaN, "NaN"], [Number.NEGATIVE_INFINITY, "-Infinity"], [2 ** 63, "9_223_372_036_854_776_000"], ["5", "type string ('5')"]],
 };
 const most: Record<Width, string> = { u32: "4294967295", u64: "18446744073709551615", span: "9223372036854775807" };
 
@@ -74,14 +77,14 @@ async function refusal(made: Promise<unknown> | AsyncIterable<unknown>): Promise
 
 test("every number a request carries is refused before it is sent when its field cannot carry it as given, as Node refuses an argument", async () => {
   for (const [method, field, width, call] of rows()) {
-    for (const value of bad[width]) {
+    for (const [value, written] of bad[width]) {
       const before = cluster.server.calls.filter((one) => one.method === method).length;
       const error = (await refusal(call(value as never))) as Error & { code?: string };
       const said = `${method} ${field} ${String(value)}`;
       expect([said, error?.constructor?.name]).toEqual([said, typeof value === "number" ? "RangeError" : "TypeError"]);
       expect([said, error.code]).toEqual([said, typeof value === "number" ? "ERR_OUT_OF_RANGE" : "ERR_INVALID_ARG_TYPE"]);
-      const must = Number.isInteger(value) ? `It must be >= ${width === "span" || width === "u32" || width === "u64" ? 0 : ""} && <= ${most[width]}. Received ${String(value)}` : `It must be an integer. Received ${String(value)}`;
-      expect([said, error.message]).toEqual([said, typeof value === "number" ? `The value of "${field}" is out of range. ${must}` : `The "${field}" argument must be of type number. Received type string ("5")`]);
+      const must = Number.isInteger(value) ? `It must be >= 0 && <= ${most[width]}` : "It must be an integer";
+      expect([said, error.message]).toEqual([said, typeof value === "number" ? `The value of "${field}" is out of range. ${must}. Received ${written}` : `The "${field}" argument must be of type number. Received ${written}`]);
       expect([said, cluster.server.calls.filter((one) => one.method === method).length]).toEqual([said, before]);
     }
   }
@@ -90,7 +93,7 @@ test("every number a request carries is refused before it is sent when its field
 test("adding to what a machine has is refused when the total is not whole or is more than the field holds", async () => {
   const before = cluster.server.calls.filter((one) => one.method === "Machine.Resize").length;
   expect(((await refusal(client.machine.addCpu(machine.id, 0.5))) as Error).message).toBe(`The value of "cpus" is out of range. It must be an integer. Received 2.5`);
-  expect(((await refusal(client.machine.addCpu(machine.id, 2 ** 32))) as Error).message).toBe(`The value of "cpus" is out of range. It must be >= 0 && <= 4294967295. Received ${2 + 2 ** 32}`);
+  expect(((await refusal(client.machine.addCpu(machine.id, 2 ** 32))) as Error).message).toBe(`The value of "cpus" is out of range. It must be >= 0 && <= 4294967295. Received 4_294_967_298`);
   expect(((await refusal(client.machine.addMemory(machine.id, 2 ** 64))) as Error).constructor.name).toBe("RangeError");
   expect(cluster.server.calls.filter((one) => one.method === "Machine.Resize").length).toBe(before);
 });
@@ -109,10 +112,14 @@ test("the numbers carried in a stream are refused before they are written: an ex
     ["port", () => client.machine.tunnel(machine.id, 70000.5)],
     ["mode", () => client.machine.fs.write(machine.id, "/f", "x", { mode: -1 })],
   ];
+  const opened = () => cluster.server.calls.filter((one) => ["Inside.Exec", "Inside.Tunnel", "Fs.Write"].includes(one.method)).length;
+  const before = opened();
   for (const [field, call] of calls) {
     const error = (await refusal(call())) as Error;
     expect([field, error?.constructor?.name, error?.message]).toMatchObject([field, "RangeError", expect.stringContaining(`${field}" is out of range`)]);
   }
+  await client.machine.get(machine.id);
+  expect(opened()).toBe(before);
 });
 
 test("a number its field carries as given goes out unchanged", async () => {
@@ -122,4 +129,45 @@ test("a number its field carries as given goes out unchanged", async () => {
   await client.disk.create({ size: 2 ** 60 });
   const made = cluster.server.calls.find((one) => one.method === "Disk.Create")!.request as { size: number };
   expect(Number(made.size)).toBe(2 ** 60);
+});
+
+test("following the events refuses a point to follow from that is not one, before the stream is opened", async () => {
+  const wire = new Wire("api.virtax.example", "key-1");
+  await wire.open();
+  try {
+    const before = cluster.server.calls.filter((one) => one.method === "Cluster.Events").length;
+    const error = (await wire.follow("Cluster", "Events", { after: -1, follow: true }).catch((caught: unknown) => caught)) as Error;
+    expect([error.constructor.name, error.message]).toEqual(["RangeError", `The value of "after" is out of range. It must be >= 0 && <= 18446744073709551615. Received -1`]);
+    expect(cluster.server.calls.filter((one) => one.method === "Cluster.Events").length).toBe(before);
+  } finally {
+    wire.close();
+  }
+});
+
+test("a number in a map is judged as any other, named by its key", () => {
+  const root = protobuf.Root.fromJSON({
+    nested: {
+      t: {
+        nested: {
+          Counted: { fields: { counts: { keyType: "string", type: "uint32", id: 1 } as protobuf.IField } },
+          Answer: { fields: {} },
+          T: { methods: { Do: { requestType: "Counted", responseType: "Answer" } } },
+        },
+      },
+    },
+  });
+  root.resolveAll();
+  expect(() => asGiven(root, "/t.T/Do", { counts: { a: 1, b: 7 } })).not.toThrow();
+  expect(() => asGiven(root, "/t.T/Do", { counts: { a: 1, b: -1 } })).toThrow(`The value of "counts["b"]" is out of range. It must be >= 0 && <= 4294967295. Received -1`);
+});
+
+test("null where a number must be given is refused before anything is sent; where a number may be left out, null leaves it out", async () => {
+  const allocations = () => cluster.server.calls.filter((one) => one.method === "Port.Allocate").length;
+  const before = allocations();
+  const error = (await refusal(client.port.allocate({ range: "public", protocol: "tcp", port: null as never }))) as Error;
+  expect([error.constructor.name, error.message]).toEqual(["TypeError", `The "port" argument must be of type number. Received null`]);
+  expect(allocations()).toBe(before);
+  await client.machine.move(machine.id, { heldStillAtMost: null as never }).catch(() => undefined);
+  const moved = cluster.server.calls.filter((one) => one.method === "Machine.Move").at(-1)!.request as Record<string, unknown>;
+  expect(moved["held_still_at_most"] ?? undefined).toBeUndefined();
 });

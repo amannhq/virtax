@@ -28,18 +28,42 @@ const largest: Record<string, string> = {
 
 const neverBelowNothing = new Set(["held_still_at_most"]);
 
-function shown(value: unknown): string {
-  if (typeof value === "string") return `type string (${JSON.stringify(value)})`;
-  if (value === null || typeof value !== "object") return `type ${typeof value} (${String(value)})`;
-  return `an instance of ${value.constructor?.name ?? "Object"}`;
+function separated(digits: string): string {
+  const start = digits.startsWith("-") ? 1 : 0;
+  let out = "";
+  let at = digits.length;
+  for (; at >= start + 4; at -= 3) out = `_${digits.slice(at - 3, at)}${out}`;
+  return `${digits.slice(0, at)}${out}`;
+}
+
+/** A value as Node writes it after "Received" when it refuses an argument. */
+function received(value: unknown, kind: "type" | "range"): string {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value === "bigint") {
+    const written = value > 2n ** 32n || value < -(2n ** 32n) ? separated(String(value)) : String(value);
+    return kind === "type" ? `type bigint (${written}n)` : `${written}n`;
+  }
+  if (typeof value === "number") {
+    const written = Number.isInteger(value) && Math.abs(value) > 2 ** 32 ? separated(String(value)) : String(value);
+    return kind === "type" ? `type number (${written})` : written;
+  }
+  if (typeof value === "string") return `type string ('${value.length > 28 ? `${value.slice(0, 25)}...` : value}')`;
+  if (typeof value === "function") return `function ${value.name}`;
+  if (typeof value === "object") return value.constructor?.name ? `an instance of ${value.constructor.name}` : "an object";
+  return `type ${typeof value} (${String(value)})`;
 }
 
 function refused(kind: "type" | "range", field: string, value: unknown, must: string): Error {
   const error =
     kind === "type"
-      ? new TypeError(`The "${field}" argument must be of type number. Received ${shown(value)}`)
-      : new RangeError(`The value of "${field}" is out of range. It must be ${must}. Received ${String(value)}`);
+      ? new TypeError(`The "${field}" argument must be of type number. Received ${received(value, "type")}`)
+      : new RangeError(`The value of "${field}" is out of range. It must be ${must}. Received ${received(value, "range")}`);
   return Object.assign(error, { code: kind === "type" ? "ERR_INVALID_ARG_TYPE" : "ERR_OUT_OF_RANGE" });
+}
+
+/** The refusal of a number that must be given and is not one, as Node refuses an argument. */
+export function notANumber(field: string, value: unknown): Error {
+  return refused("type", field, value, "");
 }
 
 function number(field: string, name: string, type: string, value: unknown): void {

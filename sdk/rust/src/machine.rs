@@ -162,12 +162,12 @@ impl Most {
         }
     }
 
-    pub(crate) fn wire(self) -> Result<model::MostGiven, crate::Error> {
+    pub(crate) fn wire(self, at: &str) -> Result<model::MostGiven, crate::Error> {
         Ok(model::MostGiven {
             cpus: self.cpus,
             memory: self
                 .memory
-                .map(|memory| memory.sent("memory"))
+                .map(|memory| memory.sent(&format!("{at}.memory")))
                 .transpose()?,
         })
     }
@@ -230,11 +230,14 @@ impl Size {
         self
     }
 
-    pub(crate) fn wire(self) -> Result<model::Size, crate::Error> {
+    pub(crate) fn wire(self, at: &str) -> Result<model::Size, crate::Error> {
         Ok(model::Size {
             cpus: self.cpus,
-            memory: self.memory.sent("memory")?,
-            most: self.most.map(Most::wire).transpose()?,
+            memory: self.memory.sent(&format!("{at}.memory"))?,
+            most: self
+                .most
+                .map(|most| most.wire(&format!("{at}.most")))
+                .transpose()?,
         })
     }
 }

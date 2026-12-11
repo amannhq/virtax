@@ -129,7 +129,7 @@ async fn a_size_worked_out_past_what_a_field_holds_is_kept_whole_and_refused_at_
     assert_eq!(past.get(), u64::MAX);
     assert_eq!(past.to_string(), "16777216 TiB");
     assert_eq!(Bytes::gib(u64::MAX).whole(), u128::from(u64::MAX) << 30);
-    let given = || ("memory".to_owned(), Given::Total(whole));
+    let given = |field: &str| (field.to_owned(), Given::Total(whole));
     assert_eq!(
         refused(client.disks().create(past).await),
         ("size".to_owned(), Given::Total(whole))
@@ -145,7 +145,7 @@ async fn a_size_worked_out_past_what_a_field_holds_is_kept_whole_and_refused_at_
                 .create_oci("dsk_boot", virtax::Size::new(1, past))
                 .await
         ),
-        given()
+        given("start.oci.size.memory")
     );
     assert_eq!(
         refused(
@@ -155,7 +155,7 @@ async fn a_size_worked_out_past_what_a_field_holds_is_kept_whole_and_refused_at_
                 .wait()
                 .await
         ),
-        given()
+        given("start.oci.size.memory")
     );
     assert_eq!(
         refused(
@@ -167,11 +167,11 @@ async fn a_size_worked_out_past_what_a_field_holds_is_kept_whole_and_refused_at_
                 )
                 .await
         ),
-        given()
+        given("start.efi.size.most.memory")
     );
     assert_eq!(
         refused(client.machine("mch_1").resize().memory(past).await),
-        given()
+        given("memory")
     );
     assert_eq!(
         refused(client.machine("mch_1").add_memory(past).await),
@@ -194,10 +194,10 @@ async fn a_size_worked_out_past_what_a_field_holds_is_kept_whole_and_refused_at_
 fn nothing_outside_the_one_function_turns_a_span_or_a_sum_into_a_wire_number() {
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let forbidden = [
-        "as_secs(",
-        "as_millis(",
-        "as_micros(",
-        "as_nanos(",
+        "as_secs",
+        "as_millis",
+        "as_micros",
+        "as_nanos",
         "saturating_",
         " as u32",
         " as u64",

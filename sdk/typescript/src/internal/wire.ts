@@ -523,8 +523,20 @@ export class Wire {
     });
   }
 
-  upload(service: string, name: string, requests: AsyncIterable<object> | Iterable<object>, cancel?: Cancel): Promise<any> {
+  async upload(service: string, name: string, requests: AsyncIterable<object> | Iterable<object>, cancel?: Cancel): Promise<any> {
     const found = method(service, name);
+    const each = Symbol.asyncIterator in requests ? requests[Symbol.asyncIterator]() : requests[Symbol.iterator]();
+    const first = await each.next();
+    if (!first.done) asGiven(protos().root, found.path, first.value);
+    const rest = (async function* () {
+      if (first.done) return;
+      yield first.value;
+      for (let next = await each.next(); !next.done; next = await each.next()) yield next.value;
+    })();
+    return this.#upload(found, service, name, rest, cancel);
+  }
+
+  #upload(found: Method, service: string, name: string, requests: AsyncIterable<object>, cancel?: Cancel): Promise<any> {
     const { call: options, signal } = this.#options(cancel);
     const operation = `${service}.${name}`;
     const watching = watcher;
@@ -640,19 +652,25 @@ export class Wire {
   duplex(service: string, name: string, cancel?: Cancel): Duplex {
     const found = method(service, name);
     const { call: options, signal } = this.#options(cancel);
-    const call = this.#client().makeBidiStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options);
-    call.on("error", () => {});
+    let call: grpc.ClientDuplexStream<unknown, unknown> | undefined;
+    const opened = () => {
+      if (call === undefined) {
+        call = this.#client().makeBidiStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options);
+        call.on("error", () => {});
+      }
+      return call;
+    };
     return {
-      answers: this.#answers(`${service}.${name}`, async () => call, signal, new Waiting(), false),
+      answers: this.#answers(`${service}.${name}`, async () => opened(), signal, new Waiting(), false),
       send: (request) =>
         new Promise<void>((resolve, reject) => {
           asGiven(protos().root, found.path, request);
-          call.write(request, (error: Error | null | undefined) => (error ? reject(error) : resolve()));
+          opened().write(request, (error: Error | null | undefined) => (error ? reject(error) : resolve()));
         }),
       end: async () => {
-        call.end();
+        opened().end();
       },
-      cancel: () => call.cancel(),
+      cancel: () => call?.cancel(),
     };
   }
 

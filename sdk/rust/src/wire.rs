@@ -18,10 +18,7 @@ pub(crate) enum Carried {
 
 /// The one way a number reaches a request when its type does not already bound it: as it was given, or refused
 /// before anything is sent.
-pub(crate) fn as_given<T: TryFrom<u128>>(
-    field: &'static str,
-    carried: Carried,
-) -> Result<T, Error> {
+pub(crate) fn as_given<T: TryFrom<u128>>(field: &str, carried: Carried) -> Result<T, Error> {
     let refused = || {
         Error::Invalid(Invalid::NotAsGiven {
             field: field.to_owned(),
