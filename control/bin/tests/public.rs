@@ -1264,6 +1264,14 @@ async fn a_given_certificate_is_read_from_its_two_secrets_and_refused_when_they_
                         include_bytes!("fixtures/key.pem").to_vec(),
                     ),
                     ("nonsense".to_owned(), b"nonsense".to_vec()),
+                    (
+                        "another-key".to_owned(),
+                        include_bytes!("fixtures/given/p256.key.pem").to_vec(),
+                    ),
+                    (
+                        "rsa-key".to_owned(),
+                        include_bytes!("fixtures/given/rsa.key.pem").to_vec(),
+                    ),
                 ]
                 .into(),
                 described: None,
@@ -1293,7 +1301,13 @@ async fn a_given_certificate_is_read_from_its_two_secrets_and_refused_when_they_
         assert_eq!(made.hostnames, ["app.example.com", "*.preview.example.com"]);
         assert_eq!(made.expires.unwrap().seconds, 2_111_447_210);
 
-        for (certificate, key) in [("key", "key"), ("cert", "cert"), ("nonsense", "key")] {
+        for (certificate, key) in [
+            ("key", "key"),
+            ("cert", "cert"),
+            ("nonsense", "key"),
+            ("cert", "another-key"),
+            ("cert", "rsa-key"),
+        ] {
             let refused = given(reference(&store.id, certificate), reference(&store.id, key))
                 .await
                 .expect_err("no certificate and key");
