@@ -115,6 +115,7 @@
 
 pub mod declare;
 pub mod derived;
+pub mod images;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "no node keeps its state here until rules 5")
@@ -132,6 +133,9 @@ pub mod table;
 pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef};
+pub use images::{
+    ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
+};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};

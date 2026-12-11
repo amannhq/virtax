@@ -347,7 +347,10 @@ macro_rules! kept {
 
 kept!(
     super::Members,
-    super::Accounts;
+    super::Accounts,
+    super::Makings,
+    super::Images,
+    super::ReportedUpTo;
     #[cfg(test)] tests:
     super::tests::holdings::Clashing,
     super::tests::holdings::Numbered,
