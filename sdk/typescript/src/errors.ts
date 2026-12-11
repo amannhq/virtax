@@ -47,8 +47,6 @@ export type Failure = { readonly message: string } & (
   | { class: "unavailable"; code: "unreachable"; machine: MachineId }
   | { class: "missing"; code: "no-such-guest-service"; service: ServiceName }
   | { class: "missing"; code: "no-such-host-service"; service: ServiceName }
-  | { class: "missing"; code: "nothing-listens" }
-  | { class: "missing"; code: "no-such-service"; service: ServiceName }
   | { class: "invalid"; code: "no-such-user"; user: string }
   | { class: "conflict"; code: "not-moving"; machine: MachineId }
   | { class: "conflict"; code: "not-ready"; disk?: DiskId; point?: PointId }
@@ -105,6 +103,14 @@ export type Failure = { readonly message: string } & (
   | { class: "unavailable"; code: "no-leader" }
   | { class: "unavailable"; code: "not-settled"; machine: MachineId; on: NodeName }
   | { class: "unavailable"; code: "disks-not-said"; machine: MachineId }
+  | { class: "missing"; code: "not-found"; path: string }
+  | { class: "forbidden"; code: "denied"; path: string }
+  | { class: "conflict"; code: "exists" | "is-directory" | "not-directory" | "not-empty" | "not-regular" | "busy" | "cross-device" | "read-only"; path: string }
+  | { class: "invalid"; code: "loop" | "too-long"; path: string }
+  | { class: "invalid"; code: "bad-path" }
+  | { class: "invalid"; code: "size-mismatch"; said: number; arrived: number }
+  | { class: "exhausted"; code: "no-space"; path: string }
+  | { class: "unavailable"; code: "io-error"; path: string }
   | { class: "unavailable"; code: "no-provider" }
   | { class: "unavailable"; code: "api-unreachable" | "connection-lost" | "certificate-refused" | "timed-out" | "outcome-unknown" | "cancelled" | "closed" }
   | { class: FailureClass; code: string; proposed: true }
