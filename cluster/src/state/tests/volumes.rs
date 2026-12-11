@@ -50,32 +50,95 @@ fn scanned(
         .collect()
 }
 
+/// The volumes' indexes as a walk of every row makes them, held against
+/// the table's, and what the rows feed, counted the same way.
+fn as_scanned(state: &State) -> Derived {
+    let table = state.table::<Volumes>();
+    assert_eq!(
+        table.entries::<VolumeByLayer>(),
+        scanned(state, |row| row
+            .chain
+            .iter()
+            .map(|layer| layer.layer.clone())
+            .collect()),
+        "the volumes by layer"
+    );
+    assert_eq!(
+        table.entries::<VolumeByHolder>(),
+        scanned(state, |row| row.held.iter().cloned().collect()),
+        "the volumes by holder"
+    );
+    let mut wanted = Derived::default();
+    for row in table.in_order() {
+        for layer in &row.chain {
+            wanted.layers.add(LayerRef::Disk(layer.layer.clone()));
+        }
+    }
+    wanted
+}
+
 #[test]
 fn the_volumes_indexes_and_what_they_feed_are_what_their_rows_make_after_every_write() {
-    fed_is_built_again::<Volumes>(3_000, volume, |state| {
-        let table = state.table::<Volumes>();
-        assert_eq!(
-            table.entries::<VolumeByLayer>(),
-            scanned(state, |row| row
-                .chain
-                .iter()
-                .map(|layer| layer.layer.clone())
-                .collect()),
-            "the volumes by layer"
-        );
-        assert_eq!(
-            table.entries::<VolumeByHolder>(),
-            scanned(state, |row| row.held.iter().cloned().collect()),
-            "the volumes by holder"
-        );
-        let mut wanted = Derived::default();
-        for row in table.in_order() {
-            for layer in &row.chain {
-                wanted.layers.add(LayerRef::Disk(layer.layer.clone()));
-            }
-        }
-        wanted
+    fed_is_built_again::<Volumes>(3_000, volume, as_scanned);
+}
+
+/// A volume of two disks whose chain is long, past the length at which a
+/// write tells its old and new values apart by a set, and names layers
+/// again.
+fn long_volume(dice: &mut Dice) -> proto::Volume {
+    proto::Volume {
+        name: String::from(NAMES[dice.roll(2) as usize]),
+        chain: (0..dice.roll(40))
+            .map(|_| proto::ChainLayer {
+                layer: format!("l-{}", dice.roll(13)),
+                is: i32::from(dice.roll(3) == 0),
+            })
+            .collect(),
+        held: (dice.roll(2) == 0).then(|| String::from(WORKERS[dice.roll(3) as usize])),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn long_chains_written_again_move_only_what_changed_and_end_as_their_rows_make_them() {
+    fed_is_built_again::<Volumes>(1_000, long_volume, as_scanned);
+}
+
+#[test]
+fn a_chain_one_layer_longer_moves_that_layer_alone() {
+    let mut state = State::default();
+    let chain = |length: usize| {
+        (0..length)
+            .map(|at| proto::ChainLayer {
+                layer: format!("l-{}", at % 7),
+                is: 0,
+            })
+            .collect::<Vec<_>>()
+    };
+    let Ok(_) = state.put::<Volumes>(proto::Volume {
+        name: String::from("d-a"),
+        chain: chain(30),
+        ..Default::default()
     });
+    let Some(Ok(())) = state.update::<Volumes, _>(&String::from("d-a"), |volume| {
+        volume.chain = chain(31);
+    }) else {
+        panic!("d-a");
+    };
+    let counts: Vec<u64> = (0..7)
+        .map(|at| {
+            state
+                .derived()
+                .layers()
+                .count(&LayerRef::Disk(format!("l-{at}")))
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        [5, 5, 5, 4, 4, 4, 4],
+        "31 layers named in turn over 7"
+    );
+    assert_eq!(as_scanned(&state), *state.derived());
 }
 
 #[test]
