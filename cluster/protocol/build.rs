@@ -46,8 +46,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[rustfmt::skip]
 const HELD: &[&str] = &[
     "members",
+    "own_names",
+    "challenges",
     "accounts",
     "segments",
+    "sessions",
+    "attempts",
+    "pairings",
     "making",
     "images",
     "control_builds",

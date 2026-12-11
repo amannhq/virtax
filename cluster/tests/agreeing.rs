@@ -427,6 +427,86 @@ fn granted(at: u64) -> Change {
     }
 }
 
+/// The changes that give a row to each of the sessions, sign-ins, pairings,
+/// HTTP challenges and own names.
+fn access_and_names() -> Vec<Change> {
+    use virtax_cluster::proto as p;
+    let at = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+    let http = || {
+        Some(p::IssuerChosen {
+            name: "le".to_owned(),
+            proof: p::Proof::Http01 as i32,
+        })
+    };
+    let person = || {
+        Some(p::Person {
+            id: "ada".to_owned(),
+            ..Default::default()
+        })
+    };
+    [
+        change::Change::StartSession(p::StartSession {
+            person: person(),
+            hash: vec![1],
+            until: None,
+        }),
+        change::Change::BeginSignIn(p::BeginSignIn {
+            attempt: Some(p::SignInAttempt {
+                id: "a-1".to_owned(),
+                nonce: "n".to_owned(),
+                until: at(4_000_000_000),
+            }),
+            made: at(1),
+        }),
+        change::Change::Pair(p::Pair {
+            pairing: Some(p::WaitingPairing {
+                id: "p-1".to_owned(),
+                code: "AB12".to_owned(),
+                until: at(4_000_000_000),
+                ..Default::default()
+            }),
+            made: at(1),
+        }),
+        change::Change::CreateZone(p::CreateZone {
+            id: "z-1".to_owned(),
+            domain: "example.com".to_owned(),
+            ..Default::default()
+        }),
+        change::Change::IssueCertificate(p::IssueCertificate {
+            id: "c-1".to_owned(),
+            hostnames: vec!["app.example.com".to_owned()],
+            issuer: http(),
+            ..Default::default()
+        }),
+        change::Change::Prove(p::Prove {
+            certificate: "c-1".to_owned(),
+            dns: Vec::new(),
+            http: vec![p::Http01 {
+                token: "t".to_owned(),
+                answer: "t.print".to_owned(),
+                hostname: "app.example.com".to_owned(),
+                certificate: String::new(),
+            }],
+        }),
+        change::Change::SetOwnNames(p::SetOwnNames {
+            names: vec![p::set_own_names::Named {
+                name: Some(p::OwnName {
+                    hostname: "api.example.com".to_owned(),
+                    certificate: "c-api".to_owned(),
+                    ..Default::default()
+                }),
+                issuer: http(),
+            }],
+            made: None,
+        }),
+    ]
+    .into_iter()
+    .map(|change| Change {
+        change: Some(change),
+    })
+    .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -488,6 +568,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         .await;
         propose(&control.cluster, granted(64 << 20)).await;
         propose(&control.cluster, granted(0)).await;
+        for change in access_and_names() {
+            propose(&control.cluster, change).await;
+        }
         for name in ["worker-9", "ingress-9"] {
             propose(&control.cluster, joined(name)).await;
         }

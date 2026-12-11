@@ -108,8 +108,8 @@ pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> Vi
             .filter_map(|kept| gateway(kept, kek))
             .collect(),
         challenges: state
-            .challenges
-            .iter()
+            .table::<virtax_cluster::state::Challenges>()
+            .in_order()
             .map(|challenge| Challenge {
                 token: challenge.token.clone(),
                 answer: challenge.answer.clone(),
@@ -121,7 +121,11 @@ pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> Vi
             .in_order()
             .filter_map(ingress)
             .collect(),
-        own_names: state.own_names.iter().filter_map(own_name).collect(),
+        own_names: state
+            .table::<virtax_cluster::state::OwnNames>()
+            .in_order()
+            .filter_map(own_name)
+            .collect(),
         at: 0,
     }
 }
@@ -478,7 +482,7 @@ mod tests {
 
     fn state() -> virtax_cluster::state::State {
         let kek = kek();
-        with_members(
+        let mut state = with_members(
             virtax_cluster::state::State::from(proto::State {
                 ranges: vec![proto::Range {
                     name: "web".to_owned(),
@@ -563,26 +567,6 @@ mod tests {
                     }],
                     ..Default::default()
                 }],
-                challenges: vec![proto::Http01 {
-                    token: "t".to_owned(),
-                    answer: "t.print".to_owned(),
-                    hostname: "a.example.test".to_owned(),
-                    certificate: String::new(),
-                }],
-                own_names: vec![
-                    proto::OwnName {
-                        program: proto::own_name::Program::Api.into(),
-                        hostname: "api.example.test".to_owned(),
-                        certificate: "c1".to_owned(),
-                        from: vec!["192.0.2.0/24".to_owned()],
-                    },
-                    proto::OwnName {
-                        program: proto::own_name::Program::Console.into(),
-                        hostname: "not a name".to_owned(),
-                        certificate: "c1".to_owned(),
-                        from: Vec::new(),
-                    },
-                ],
                 ..Default::default()
             }),
             vec![proto::Member {
@@ -594,7 +578,30 @@ mod tests {
                 }),
                 ..Default::default()
             }],
-        )
+        );
+        let Ok(_) = state.put::<virtax_cluster::state::Challenges>(proto::Http01 {
+            token: "t".to_owned(),
+            answer: "t.print".to_owned(),
+            hostname: "a.example.test".to_owned(),
+            certificate: String::new(),
+        });
+        for own in [
+            proto::OwnName {
+                program: proto::own_name::Program::Api.into(),
+                hostname: "api.example.test".to_owned(),
+                certificate: "c1".to_owned(),
+                from: vec!["192.0.2.0/24".to_owned()],
+            },
+            proto::OwnName {
+                program: proto::own_name::Program::Console.into(),
+                hostname: "not a name".to_owned(),
+                certificate: "c1".to_owned(),
+                from: Vec::new(),
+            },
+        ] {
+            let Ok(_) = state.put::<virtax_cluster::state::OwnNames>(own);
+        }
+        state
     }
 
     #[test]
@@ -632,8 +639,9 @@ mod tests {
         assert_eq!(view.gateways[0].keys[0].users, None);
         assert_eq!(view.zones[0].records.len(), 1);
         assert_eq!(view.challenge("t").unwrap().answer, "t.print");
-        assert_eq!(view.own_names.len(), 1);
-        let api = &view.own_names[0];
+        let View { own_names, .. } = &view;
+        assert_eq!(own_names.len(), 1);
+        let api = &own_names[0];
         assert_eq!(api.program, Program::Api);
         assert_eq!(api.certificate, CertificateId::from("c1"));
         assert_eq!(api.from.as_ref().map(Vec::len), Some(1));

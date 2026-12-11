@@ -6,6 +6,7 @@ use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 #[cfg(any(test, feature = "from-rest"))]
 use super::State;
+use super::access::{Attempts, Challenges, OwnNames, Pairings, Sessions};
 use super::derived::{Derived, LayerRef};
 use super::images::{Images, Makings, ReportedUpTo};
 use super::maps::{
@@ -195,8 +196,13 @@ macro_rules! held {
 
 held!(
     members: Table<Members>,
+    own_names: Table<OwnNames>,
+    challenges: Table<Challenges>,
     accounts: Table<Accounts>,
     segments: Listed<PoolPlaces>,
+    sessions: Table<Sessions>,
+    attempts: Table<Attempts>,
+    pairings: Table<Pairings>,
     making: Table<Makings>,
     images: Table<Images>,
     control_builds: Table<ControlBuilds>,

@@ -779,14 +779,17 @@ pub(super) fn refresh_name_servers(state: &mut proto::State, before: &[proto::Li
     }
 }
 
-pub(super) fn zone_delegated(state: &mut proto::State, change: proto::ZoneDelegated) -> Applied {
+pub(super) fn zone_delegated(
+    state: &mut crate::state::State,
+    change: proto::ZoneDelegated,
+) -> Applied {
     let at = zone_at(state, &change.zone)?;
     state.zones[at].delegated = change.delegated;
     refresh_hosts(state);
     Ok(Answer::of(&state.zones[at]))
 }
 
-fn refresh_own_names(state: &mut proto::State, before: &[proto::OwnName]) {
+fn refresh_own_names(state: &mut crate::state::State, before: &[proto::OwnName]) {
     let addresses = host_addresses(state);
     for old in before {
         for zone in &mut state.zones {
@@ -801,8 +804,8 @@ fn refresh_own_names(state: &mut proto::State, before: &[proto::OwnName]) {
         }
     }
     let names: Vec<String> = state
-        .own_names
-        .iter()
+        .table::<crate::state::OwnNames>()
+        .in_order()
         .map(|own| own.hostname.clone())
         .collect();
     for name in names {
@@ -868,11 +871,21 @@ pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Ap
         }
         names.push(name);
     }
-    let before = std::mem::replace(&mut state.own_names, names);
+    let before: Vec<proto::OwnName> = state
+        .table::<crate::state::OwnNames>()
+        .in_order()
+        .cloned()
+        .collect();
+    for old in &before {
+        state.delete::<crate::state::OwnNames>(&old.hostname);
+    }
+    for name in names {
+        let Ok(_) = state.put::<crate::state::OwnNames>(name);
+    }
     state.certificates.extend(new);
     let kept: Vec<String> = state
-        .own_names
-        .iter()
+        .table::<crate::state::OwnNames>()
+        .in_order()
         .map(|own| own.certificate.clone())
         .collect();
     let dropped: Vec<String> = before
@@ -1329,7 +1342,7 @@ fn address_records(name: &str, addresses: &[IpAddr]) -> Vec<proto::DnsRecord> {
         .collect()
 }
 
-pub(super) fn refresh_hosts(state: &mut proto::State) {
+pub(super) fn refresh_hosts(state: &mut crate::state::State) {
     refresh_own_names(state, &[]);
     let addresses = host_addresses(state);
     let hosts: Vec<(String, Option<String>)> = state
@@ -1374,7 +1387,10 @@ pub(super) fn create_host(state: &mut State, change: proto::CreateHost) -> Appli
     fresh(state, &change.id)?;
     let hostname = host_name(&change.hostname)?;
     if state.hosts.iter().any(|host| host.hostname == hostname)
-        || state.own_names.iter().any(|own| own.hostname == hostname)
+        || state
+            .table::<crate::state::OwnNames>()
+            .get(&hostname)
+            .is_some()
     {
         return Err(proto::HostNameTaken { hostname }.into());
     }
@@ -1591,7 +1607,7 @@ pub(super) fn renew_certificate(
 }
 
 pub(super) fn remove_certificate(
-    state: &mut proto::State,
+    state: &mut crate::state::State,
     change: proto::RemoveCertificate,
 ) -> Applied {
     let at = certificate_at(state, &change.certificate)?;
@@ -1600,8 +1616,8 @@ pub(super) fn remove_certificate(
         .iter()
         .any(|host| host.certificate.as_deref() == Some(change.certificate.as_str()))
         || state
-            .own_names
-            .iter()
+            .table::<crate::state::OwnNames>()
+            .in_order()
             .any(|own| own.certificate == change.certificate)
     {
         return Err(proto::CertificateInUse {
@@ -1648,7 +1664,7 @@ pub(super) fn acme_account(
     Ok(Answer::of(&proto::Noted {}))
 }
 
-pub(super) fn prove(state: &mut proto::State, prove: proto::Prove) -> Applied {
+pub(super) fn prove(state: &mut crate::state::State, prove: proto::Prove) -> Applied {
     let at = certificate_at(state, &prove.certificate)?;
     let mut records: Vec<(usize, String, String)> = Vec::with_capacity(prove.dns.len());
     for proof in &prove.dns {
@@ -1689,8 +1705,8 @@ pub(super) fn prove(state: &mut proto::State, prove: proto::Prove) -> Applied {
         }
     }
     for http in prove.http {
-        state.challenges.retain(|known| known.token != http.token);
-        state.challenges.push(proto::Http01 {
+        state.delete::<crate::state::Challenges>(&http.token);
+        let Ok(_) = state.put::<crate::state::Challenges>(proto::Http01 {
             certificate: prove.certificate.clone(),
             ..http
         });
@@ -1698,17 +1714,22 @@ pub(super) fn prove(state: &mut proto::State, prove: proto::Prove) -> Applied {
     Ok(certificate_answer(state, at))
 }
 
-pub(super) fn proved(state: &mut proto::State, certificate: &str) -> Applied {
+pub(super) fn proved(state: &mut crate::state::State, certificate: &str) -> Applied {
     let at = certificate_at(state, certificate)?;
     let hostnames = hostnames_of(state, at);
     unprove(state, certificate, &hostnames);
     Ok(certificate_answer(state, at))
 }
 
-fn unprove(state: &mut proto::State, certificate: &str, hostnames: &[String]) {
-    state
-        .challenges
-        .retain(|challenge| challenge.certificate != certificate);
+fn unprove(state: &mut crate::state::State, certificate: &str, hostnames: &[String]) {
+    let proving: Vec<String> = state
+        .table::<crate::state::Challenges>()
+        .on::<crate::state::ChallengeByCertificate>(&certificate.to_owned())
+        .map(|challenge| challenge.token.clone())
+        .collect();
+    for token in &proving {
+        state.delete::<crate::state::Challenges>(token);
+    }
     let names: Vec<String> = hostnames.iter().map(|name| proof_name(name)).collect();
     for zone in &mut state.zones {
         zone.records.retain(|record| {
@@ -2348,7 +2369,14 @@ mod tests {
         assert_eq!(txt[0].name, "_acme-challenge.example.com");
         assert_eq!(txt[0].values, ["apex", "wild"]);
         assert_eq!(txt[0].by(), By::Cluster);
-        assert_eq!(state.challenges[0].certificate, "c-1");
+        assert_eq!(
+            state
+                .table::<crate::state::Challenges>()
+                .in_order()
+                .next()
+                .map(|challenge| challenge.certificate.as_str()),
+            Some("c-1")
+        );
         done::<proto::Certificate>(run(
             &mut state,
             Change::Proved(proto::Proved {
@@ -2356,7 +2384,7 @@ mod tests {
             }),
         ));
         assert!(state.zones[0].records.is_empty());
-        assert!(state.challenges.is_empty());
+        assert!(state.table::<crate::state::Challenges>().is_empty());
         let mut held = state.clone();
         done::<proto::Noted>(run_held(
             &mut held,
@@ -2443,7 +2471,14 @@ mod tests {
                 own(Program::Console, "app.example.com", "c-app"),
             ]),
         ));
-        assert_eq!(state.own_names[0].hostname, "api.example.com");
+        assert_eq!(
+            state
+                .table::<crate::state::OwnNames>()
+                .in_order()
+                .next()
+                .map(|own| own.hostname.as_str()),
+            Some("api.example.com")
+        );
         assert!(state.hosts.is_empty());
         let pending: Vec<&str> = certificates(&state)
             .filter(|known| known.state() == proto::certificate::State::Pending)
@@ -2481,7 +2516,7 @@ mod tests {
             &mut state,
             set(vec![own(Program::Api, "api.example.com", "c-api")]),
         ));
-        assert_eq!(state.own_names.len(), 1);
+        assert_eq!(state.table::<crate::state::OwnNames>().len(), 1);
         assert_eq!(records(&state, "app.example.com"), 0);
         assert_eq!(records(&state, "api.example.com"), 1);
         assert!(certificates(&state).all(|known| known.id != "c-app"));

@@ -445,18 +445,19 @@ fn the_cost_counts_reads_writes_and_walks() {
 }
 
 /// The agreed state's other fields around the accounts (24): prost writes
-/// fields by number, not as the descriptor lists them (own_names, 25, is
-/// declared before stores, 12). One map entry only, as the reference writes
-/// a map's entries in an order of its own.
+/// fields by number, not as the descriptor lists them (image_names, 28, is
+/// declared before listeners, 23). One map entry only, as the reference
+/// writes a map's entries in an order of its own.
 fn around() -> proto::State {
     let mut rest = proto::State {
         rules: 4,
+        image_names: 3,
         ..Default::default()
     };
     rest.machines.push(proto::Placed::default());
-    rest.challenges.push(proto::Http01::default());
+    rest.keys.push(proto::KeptKey::default());
     rest.volumes.push(proto::Volume::default());
-    rest.own_names.push(proto::OwnName::default());
+    rest.listeners.push(proto::Listener::default());
     rest.stores.push(proto::KeptStore::default());
     rest
 }
@@ -465,7 +466,7 @@ fn around() -> proto::State {
 fn below() -> proto::State {
     let mut rest = proto::State::default();
     rest.machines.push(proto::Placed::default());
-    rest.challenges.push(proto::Http01::default());
+    rest.keys.push(proto::KeptKey::default());
     rest
 }
 
@@ -1646,6 +1647,7 @@ pub(in crate::state) struct Only(());
 
 const ONLY: Only = Only(());
 
+mod access;
 mod bulk;
 mod bytes;
 mod derived;

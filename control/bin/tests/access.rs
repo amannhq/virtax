@@ -216,7 +216,12 @@ async fn a_person_signs_in_makes_a_key_pairs_a_program_and_nothing_is_open_witho
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(me.person.unwrap().id, "person-1");
+        let person = me.person.unwrap();
+        assert_eq!(person.id, "person-1");
+        assert_eq!(
+            person.email, "ada@virtax.test",
+            "who the caller is comes from the session it signed in with"
+        );
         assert_eq!(me.with, Some(me_answer::With::Session(true)));
 
         let not_given = |field: &str, refused: tonic::Status| {
@@ -453,6 +458,154 @@ async fn only_the_people_the_configuration_admits_are_let_in() {
 
 #[tokio::test]
 async fn a_sign_in_and_a_pairing_outlast_a_restart_of_the_control_node() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let listener =
+            tokio::net::TcpListener::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
+                .await
+                .unwrap();
+        let provider = Provider {
+            issuer: format!("http://{}", listener.local_addr().unwrap()),
+            nonces: Arc::default(),
+            people: Arc::default(),
+        };
+        let routes = Router::new()
+            .route("/.well-known/openid-configuration", get(discovery))
+            .route("/token", post(token))
+            .with_state(provider.clone());
+        tokio::spawn(async move { axum::serve(listener, routes).await });
+        let config = directory.path().join("control.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                [common]
+                controls = [{{ name = "ctl-0", at = "{address}" }}]
+                kek = "kek"
+                node_key = "node-key"
+
+                [common.sign_in]
+                issuer = "{issuer}"
+                client = "{CLIENT}"
+                console = "{CONSOLE}"
+
+                [own]
+                name = "ctl-0"
+                at = "{address}"
+                listen = "{address}"
+                keep = "{keep}"
+                "#,
+                issuer = provider.issuer,
+                keep = directory.path().join("keep").display()
+            ),
+        )
+        .unwrap();
+        let program = env!("CARGO_BIN_EXE_virtax-control");
+        let start = || Running::start(program, &["--config", config.to_str().unwrap()]);
+        let led = |api: Channel| async move {
+            let mut open = AccessClient::new(api);
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    match open.begin(access::BeginRequest {}).await {
+                        Ok(begun) => return begun.into_inner(),
+                        Err(status) if status.code() == Code::Unavailable => {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        Err(status) => panic!("begin failed: {status}"),
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        };
+
+        let mut running = start();
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let begun = led(api.clone()).await;
+        let at = url::Url::parse(&begun.at).unwrap();
+        let asked: HashMap<String, String> = at.query_pairs().into_owned().collect();
+        provider
+            .nonces
+            .lock()
+            .unwrap()
+            .insert("code-1".to_owned(), asked["nonce"].clone());
+        drop(api);
+        assert!(running.stop().await.success());
+
+        let mut running = start();
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        led(api.clone()).await;
+        let mut open = AccessClient::new(api.clone());
+        let session = open
+            .finish(access::FinishRequest {
+                attempt: begun.attempt.clone(),
+                answer: format!("{CONSOLE}/?code=code-1&state={}", begun.attempt),
+            })
+            .await
+            .expect("a sign-in begun before the restart finishes after it")
+            .into_inner();
+        let pairing = open
+            .pair(access::PairRequest {
+                what: Some("vx on build-7".to_owned()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        drop((api, open));
+        assert!(running.stop().await.success());
+
+        let mut running = start();
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        led(api.clone()).await;
+        let mut signed_in = access(&api, &session.token);
+        let waiting = signed_in
+            .pairing(access::PairingRequest {
+                code: pairing.code.clone(),
+            })
+            .await
+            .expect("a pairing made before the restart is known after it")
+            .into_inner();
+        assert_eq!(waiting.what.as_deref(), Some("vx on build-7"));
+        let mut paired = AccessClient::new(api.clone());
+        let paired = tokio::spawn(async move {
+            paired
+                .paired(access::PairedRequest {
+                    pairing: pairing.pairing,
+                })
+                .await
+        });
+        signed_in
+            .approve(access::ApproveRequest { code: pairing.code })
+            .await
+            .unwrap();
+        let program = paired.await.unwrap().unwrap().into_inner();
+        networks(&api, &program.token)
+            .list(network::ListRequest::default())
+            .await
+            .unwrap();
+        let again = AccessClient::new(api.clone())
+            .finish(access::FinishRequest {
+                attempt: begun.attempt.clone(),
+                answer: format!("{CONSOLE}/?code=code-1&state={}", begun.attempt),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(again.code(), Code::NotFound);
+        drop((api, signed_in));
+        assert!(running.stop().await.success());
+    })
+    .await
+    .expect("the test ends in time, and its control node stops with it");
+}
+
+/// Who a person is, as control says it, comes from the newest session they
+/// started, whatever order the sessions' hashes sort in: the same person
+/// signs in with one email, then another, until the session whose hash sorts
+/// last carries another email than the newest one.
+#[tokio::test]
+async fn a_person_is_who_their_newest_session_says_whatever_the_hashes() {
+    use sha2::{Digest, Sha256};
     let directory = tempfile::tempdir().unwrap();
     let address = loopback();
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
@@ -494,11 +647,16 @@ async fn a_sign_in_and_a_pairing_outlast_a_restart_of_the_control_node() {
         ),
     )
     .unwrap();
-    let program = env!("CARGO_BIN_EXE_virtax-control");
-    let start = || Running::start(program, &["--config", config.to_str().unwrap()]);
-    let led = |api: Channel| async move {
-        let mut open = AccessClient::new(api);
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+    let mut running = Running::start(
+        env!("CARGO_BIN_EXE_virtax-control"),
+        &["--config", config.to_str().unwrap()],
+    );
+    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+    let mut open = AccessClient::new(api.clone());
+    let emails = ["ada@virtax.test", "ada@elsewhere.test"];
+    let mut sessions: Vec<(Vec<u8>, String, String)> = Vec::new();
+    for n in 0..40 {
+        let begun = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 match open.begin(access::BeginRequest {}).await {
                     Ok(begun) => return begun.into_inner(),
@@ -510,81 +668,57 @@ async fn a_sign_in_and_a_pairing_outlast_a_restart_of_the_control_node() {
             }
         })
         .await
-        .unwrap()
-    };
-
-    let mut running = start();
-    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
-    let begun = led(api.clone()).await;
-    let at = url::Url::parse(&begun.at).unwrap();
-    let asked: HashMap<String, String> = at.query_pairs().into_owned().collect();
-    provider
-        .nonces
-        .lock()
-        .unwrap()
-        .insert("code-1".to_owned(), asked["nonce"].clone());
-    drop(api);
-    assert!(running.stop().await.success());
-
-    let mut running = start();
-    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
-    led(api.clone()).await;
-    let mut open = AccessClient::new(api.clone());
-    let session = open
-        .finish(access::FinishRequest {
-            attempt: begun.attempt.clone(),
-            answer: format!("{CONSOLE}/?code=code-1&state={}", begun.attempt),
-        })
-        .await
-        .expect("a sign-in begun before the restart finishes after it")
-        .into_inner();
-    let pairing = open
-        .pair(access::PairRequest {
-            what: Some("vx on build-7".to_owned()),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    drop((api, open));
-    assert!(running.stop().await.success());
-
-    let mut running = start();
-    let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
-    led(api.clone()).await;
-    let mut signed_in = access(&api, &session.token);
-    let waiting = signed_in
-        .pairing(access::PairingRequest {
-            code: pairing.code.clone(),
-        })
-        .await
-        .expect("a pairing made before the restart is known after it")
-        .into_inner();
-    assert_eq!(waiting.what.as_deref(), Some("vx on build-7"));
-    let mut paired = AccessClient::new(api.clone());
-    let paired = tokio::spawn(async move {
-        paired
-            .paired(access::PairedRequest {
-                pairing: pairing.pairing,
+        .unwrap();
+        let at = url::Url::parse(&begun.at).unwrap();
+        let asked: HashMap<String, String> = at.query_pairs().into_owned().collect();
+        let code = format!("code-{n}");
+        let email = emails[n % 2];
+        provider
+            .nonces
+            .lock()
+            .unwrap()
+            .insert(code.clone(), asked["nonce"].clone());
+        provider
+            .people
+            .lock()
+            .unwrap()
+            .insert(code.clone(), (email.to_owned(), serde_json::json!(true)));
+        let session = open
+            .finish(access::FinishRequest {
+                attempt: begun.attempt.clone(),
+                answer: format!("{CONSOLE}/?code={code}&state={}", begun.attempt),
             })
             .await
-    });
-    signed_in
-        .approve(access::ApproveRequest { code: pairing.code })
+            .unwrap()
+            .into_inner();
+        sessions.push((
+            Sha256::digest(session.token.as_bytes()).to_vec(),
+            email.to_owned(),
+            session.token,
+        ));
+        let last_by_hash = sessions.iter().max().map(|(_, email, _)| email.clone());
+        if n > 0 && last_by_hash.as_deref() != Some(email) {
+            break;
+        }
+    }
+    let (_, newest, token) = sessions.last().cloned().unwrap();
+    let (_, by_hash, _) = sessions.iter().max().cloned().unwrap();
+    assert_ne!(
+        newest, by_hash,
+        "the session whose hash sorts last carries another email than the newest"
+    );
+    let me = access(&api, &token)
+        .me(access::MeRequest {})
         .await
-        .unwrap();
-    let program = paired.await.unwrap().unwrap().into_inner();
-    networks(&api, &program.token)
-        .list(network::ListRequest::default())
-        .await
-        .unwrap();
-    let again = AccessClient::new(api.clone())
-        .finish(access::FinishRequest {
-            attempt: begun.attempt.clone(),
-            answer: format!("{CONSOLE}/?code=code-1&state={}", begun.attempt),
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(again.code(), Code::NotFound);
-    drop((api, signed_in));
-    assert!(running.stop().await.success());
+        .unwrap()
+        .into_inner();
+    let person = me.person.unwrap();
+    assert_eq!(person.id, "person-1");
+    assert_eq!(
+        person.email,
+        newest,
+        "after {} sign-ins, the newest session's email",
+        sessions.len()
+    );
+    running.stop().await;
 }

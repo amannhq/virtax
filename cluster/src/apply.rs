@@ -748,7 +748,7 @@ fn applied(state: &mut State, change: Change) -> Applied {
         }
         Change::StartSession(change) => start_session(state, change),
         Change::SignOut(change) => {
-            state.sessions.retain(|session| session.hash != change.hash);
+            state.delete::<crate::state::Sessions>(&change.hash);
             Ok(Answer::of(&proto::SignedOut {
                 signed_out: change.person,
             }))
@@ -791,6 +791,12 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::RenewCertificate(change) => public::renew_certificate(state, change),
         Change::RemoveCertificate(change) => public::remove_certificate(state, change),
     }
+}
+
+/// [`malformed`], for the tests that hold a refusal to its words.
+#[cfg(test)]
+pub(crate) fn malformed_for_tests(what: &str) -> Refusal {
+    malformed(what)
 }
 
 fn malformed(what: &str) -> Refusal {
@@ -1757,7 +1763,7 @@ mod second_tests;
 #[cfg(test)]
 mod built_tests;
 
-fn hold_addresses(state: &mut proto::State, hold: proto::HoldAddresses) -> Applied {
+fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
     given(&hold.node, "the node that holds the addresses")?;
     let before = state.listeners.clone();
     state
@@ -3610,7 +3616,7 @@ fn create_key(state: &mut State, change: proto::CreateKey) -> Applied {
     Ok(answer)
 }
 
-fn start_session(state: &mut proto::State, change: proto::StartSession) -> Applied {
+fn start_session(state: &mut State, change: proto::StartSession) -> Applied {
     if change.hash.is_empty() {
         return Err(malformed("the session's hash"));
     }
@@ -3621,8 +3627,8 @@ fn start_session(state: &mut proto::State, change: proto::StartSession) -> Appli
         person: Some(person.clone()),
         until: change.until,
     });
-    state.sessions.retain(|session| session.hash != change.hash);
-    state.sessions.push(proto::KeptSession {
+    state.delete::<crate::state::Sessions>(&change.hash);
+    let Ok(_) = state.put::<crate::state::Sessions>(proto::KeptSession {
         person: Some(person),
         hash: change.hash,
         until: change.until,
@@ -6096,7 +6102,7 @@ mod tests {
                 until: None,
             })),
         ));
-        assert_eq!(state.sessions.len(), 1);
+        assert_eq!(state.table::<crate::state::Sessions>().len(), 1);
         let out: proto::SignedOut = done(apply_to(
             &mut state,
             change(Change::SignOut(proto::SignOut {
@@ -6105,7 +6111,7 @@ mod tests {
             })),
         ));
         assert_eq!(out.signed_out, "ann");
-        assert!(state.sessions.is_empty());
+        assert!(state.table::<crate::state::Sessions>().is_empty());
     }
 
     fn report(state: &mut State, reported: Reported) -> Outcome {

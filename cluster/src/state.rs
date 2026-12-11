@@ -114,6 +114,7 @@
 //! `assert!(cost_of(|| list()).fits(20, 0))`, at most 20 rows and no
 //! walk of a whole kind.
 
+pub mod access;
 pub mod declare;
 pub mod derived;
 pub mod images;
@@ -126,6 +127,10 @@ pub mod places;
 pub mod table;
 pub mod touched;
 
+pub use access::{
+    Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges, OwnNames, PairingByCode,
+    PairingIndexes, Pairings, SessionByPerson, SessionIndexes, Sessions,
+};
 pub use derived::{Counted, Derived, LayerRef};
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
