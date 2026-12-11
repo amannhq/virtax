@@ -5,6 +5,7 @@ use virtax_cluster::proto::{
     CalledOff, Certificate, Gateway, Host, KeptCertificate, KeptGateway, Member, Placed,
     PublicPort, Zone,
 };
+use virtax_cluster::state::{Disks, State};
 
 // The pairing as it was at d6666079, by ordered maps of every thing: the
 // reference the side-by-side walk is compared against.
@@ -114,9 +115,13 @@ fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
         }
     }
 
+    let (before_disks, after_disks): (Vec<_>, Vec<_>) = (
+        before.table::<Disks>().in_order().cloned().collect(),
+        after.table::<Disks>().in_order().cloned().collect(),
+    );
     let (old, new) = (
-        by_id_at_d6666079(&before.disks, |d| &d.id),
-        by_id_at_d6666079(&after.disks, |d| &d.id),
+        by_id_at_d6666079(&before_disks, |d| &d.id),
+        by_id_at_d6666079(&after_disks, |d| &d.id),
     );
     for (id, disk) in &new {
         match old.get(id) {
@@ -412,7 +417,7 @@ fn state(dice: &mut Dice) -> State {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "dsk");
-        state.disks.push(virtax_machine::proto::Disk {
+        let Ok(_) = state.put::<Disks>(virtax_machine::proto::Disk {
             id,
             ready: dice.chance(50),
             size: dice.roll(3),
@@ -500,6 +505,45 @@ fn state(dice: &mut Dice) -> State {
     state
 }
 
+/// The disks of `state` changed by `dice` as `changed`'s shake changes a
+/// list, with the writes a table takes: a disk changed in place, one taken
+/// out, one made (which goes last whatever place the list would give it),
+/// and two swapped (each taken out and put back, so both go last).
+fn shake_disks(dice: &mut Dice, state: &mut State, fresh: impl Fn(&mut Dice) -> String) {
+    use virtax_machine::proto::Disk;
+    let listed: Vec<Disk> = state.table::<Disks>().in_order().cloned().collect();
+    for mut disk in listed.iter().cloned() {
+        if dice.chance(15) {
+            match dice.roll(2) {
+                0 => disk.ready = !disk.ready,
+                _ => disk.size += 1,
+            }
+            let Ok(_) = state.put::<Disks>(disk);
+        }
+    }
+    if !listed.is_empty() && dice.chance(25) {
+        let at = usize::try_from(dice.roll(listed.len() as u64)).expect("small");
+        state.delete::<Disks>(&listed[at].id);
+    }
+    let listed: Vec<Disk> = state.table::<Disks>().in_order().cloned().collect();
+    if dice.chance(25) {
+        let _ = dice.roll(listed.len() as u64 + 1);
+        let Ok(_) = state.put::<Disks>(Disk {
+            id: fresh(dice),
+            ..Default::default()
+        });
+    }
+    let listed: Vec<Disk> = state.table::<Disks>().in_order().cloned().collect();
+    if listed.len() > 1 && dice.chance(10) {
+        for _ in 0..2 {
+            let at = usize::try_from(dice.roll(listed.len() as u64)).expect("small");
+            if let Some(disk) = state.delete::<Disks>(&listed[at].id) {
+                let Ok(_) = state.put::<Disks>(disk);
+            }
+        }
+    }
+}
+
 /// `before` changed by `dice` as changes and their passes change a state:
 /// things changed in place, made at the end or in the middle, removed, and
 /// now and then a list in another order.
@@ -548,18 +592,7 @@ fn changed(dice: &mut Dice, before: &State) -> State {
             _ => machine.wanted = (machine.wanted + 1) % 4,
         },
     );
-    shake(
-        dice,
-        &mut after.disks,
-        |dice| virtax_machine::proto::Disk {
-            id: fresh("dsk")(dice),
-            ..Default::default()
-        },
-        |dice, disk| match dice.roll(2) {
-            0 => disk.ready = !disk.ready,
-            _ => disk.size += 1,
-        },
-    );
+    shake_disks(dice, &mut after, |dice| fresh("dsk")(dice));
     shake(
         dice,
         &mut after.points,
@@ -780,7 +813,7 @@ fn pairing_finds_what_ordered_maps_found() {
 fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
     use virtax_cluster::proto::{change::Change as Kind, reported::Reported};
     let apply = |state: &mut State, change: Kind| {
-        virtax_cluster::apply::apply(
+        virtax_cluster::apply::apply_to(
             state,
             virtax_cluster::proto::Change {
                 change: Some(change),

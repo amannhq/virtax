@@ -25,7 +25,7 @@ fn disk(id: &str) -> model::Disk {
 }
 
 fn before() -> virtax_cluster::state::State {
-    proto::State {
+    let mut state: virtax_cluster::state::State = proto::State {
         machines: vec![proto::Placed {
             id: "mch_1".to_owned(),
             shape: Some(model::Shape {
@@ -34,10 +34,13 @@ fn before() -> virtax_cluster::state::State {
             }),
             ..Default::default()
         }],
-        disks: vec![disk("dsk_boot"), disk("dsk_data"), disk("dsk_new")],
         ..Default::default()
     }
-    .into()
+    .into();
+    for id in ["dsk_boot", "dsk_data", "dsk_new"] {
+        let Ok(_) = state.put::<virtax_cluster::state::Disks>(disk(id));
+    }
+    state
 }
 
 fn agreed(at: u64, change: Change) -> Agreed {

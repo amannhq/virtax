@@ -159,27 +159,21 @@ struct Seen {
 /// Applies `change` as [`crate::apply::apply`] does, but runs both
 /// collections on the state the passes before the collection leave, and
 /// fails when they differ.
-fn step(state: &mut proto::State, change: Change, seen: &mut Seen, case: &str) {
-    let mut held = State::from(std::mem::take(state));
-    let applied = applied(&mut held, change);
-    *state = held.into_rest();
-    if applied.is_err() {
+fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
+    if applied(state, change).is_err() {
         return;
     }
     let (_, passes) = SETTLE
         .split_last()
         .expect("the collection is the last pass");
-    let mut held = State::from(std::mem::take(state));
     for (_, pass) in passes {
-        pass(&mut held);
+        pass(state);
     }
-    *state = held.into_rest();
     let mut before = state.clone();
     collect_at_f18a98c6(&mut before);
     let start = std::mem::take(state);
-    let mut now = State::from(start.clone());
+    let mut now = start.clone();
     collect(&mut now);
-    let now = now.into_rest();
     assert!(
         now == before,
         "{case}: the collection leaves the state as before"
@@ -291,7 +285,7 @@ fn made(n: u64) -> [Change; 4] {
     ]
 }
 
-fn joined(state: &mut proto::State, seen: &mut Seen) {
+fn joined(state: &mut State, seen: &mut Seen) {
     step(
         state,
         Change::Join(proto::JoinNode {
@@ -389,7 +383,7 @@ fn next(state: &proto::State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Cha
 fn over_a_random_run_of_changes_the_collection_leaves_every_state_as_f18a98c6_did() {
     for seed in 1..=3 {
         let mut dice = Dice(seed);
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let mut seen = Seen::default();
         joined(&mut state, &mut seen);
         let mut made_so_far = 0;
@@ -416,7 +410,7 @@ fn over_a_random_run_of_changes_the_collection_leaves_every_state_as_f18a98c6_di
 
 #[test]
 fn a_state_with_nothing_taken_and_every_layer_referenced_is_collected_as_before() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     let mut seen = Seen::default();
     joined(&mut state, &mut seen);
     for n in 0..20 {

@@ -1,6 +1,10 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -36,8 +40,8 @@ const LIVE: &str = "d1-live";
 
 /// A machine running on w1 with its disk d1, two places granted to the
 /// disk's live layer by w1 (its reports 1 and 2), moving to w2.
-fn moving() -> proto::State {
-    let mut state = proto::State::default();
+fn moving() -> State {
+    let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
         done(apply(
             &mut state,
@@ -168,7 +172,7 @@ fn switch(held: &[u64]) -> proto::Switch {
     }
 }
 
-fn holders(state: &proto::State) -> Vec<(u64, String)> {
+fn holders(state: &State) -> Vec<(u64, String)> {
     state
         .segments
         .iter()
@@ -220,7 +224,7 @@ fn a_switch_as_expected_places_the_machine_on_the_worker_it_moves_to_with_its_vo
 #[test]
 fn a_switch_the_state_is_not_as_expected_for_is_refused_and_changes_nothing() {
     let base = moving();
-    let mut cases: Vec<(&str, proto::State, proto::Switch)> = vec![
+    let mut cases: Vec<(&str, State, proto::Switch)> = vec![
         ("a place it does not name", base.clone(), switch(&[7])),
         ("a place not held", base.clone(), switch(&[7, 9, 11])),
         (
@@ -402,7 +406,7 @@ fn back() -> proto::Change {
     }))
 }
 
-fn switched(rules: u32) -> proto::State {
+fn switched(rules: u32) -> State {
     let mut state = moving();
     state.rules = rules;
     done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
@@ -616,7 +620,7 @@ fn a_moving_machine_is_neither_plugged_nor_unplugged_until_its_move_is_over() {
 
 #[test]
 fn a_block_plugged_into_a_running_machine_is_open_on_its_worker_and_moves_with_it() {
-    fn plugged_of(state: &proto::State, name: &str) -> Option<(Option<String>, Option<String>)> {
+    fn plugged_of(state: &State, name: &str) -> Option<(Option<String>, Option<String>)> {
         state
             .volumes
             .iter()
@@ -824,7 +828,7 @@ fn a_block_another_worker_still_has_open_is_not_plugged_until_it_lets_it_go() {
 
 /// The machine m1 running on w1, with the disk d2 plugged into it as block
 /// "extra": open and held on w1, nothing of its live layer in the pool yet.
-fn plugged() -> proto::State {
+fn plugged() -> State {
     let mut state = moving();
     state.machines[0].moving = None;
     done(apply(
@@ -866,7 +870,7 @@ fn plug_d2() -> proto::Change {
     }))
 }
 
-fn volume_of<'a>(state: &'a proto::State, name: &str) -> &'a proto::Volume {
+fn volume_of<'a>(state: &'a State, name: &str) -> &'a proto::Volume {
     state
         .volumes
         .iter()
@@ -874,7 +878,7 @@ fn volume_of<'a>(state: &'a proto::State, name: &str) -> &'a proto::Volume {
         .expect("the volume")
 }
 
-fn dropped(state: &mut proto::State, by: &str, sequence: u64, volume: &str) {
+fn dropped(state: &mut State, by: &str, sequence: u64, volume: &str) {
     done(apply(
         state,
         report(
@@ -931,7 +935,7 @@ fn an_unplugged_disk_stays_held_by_its_worker_until_it_lets_it_go_and_no_other_w
     );
 }
 
-fn transition(state: &mut proto::State, sequence: u64, to: Phase) {
+fn transition(state: &mut State, sequence: u64, to: Phase) {
     done(apply(
         state,
         report(
@@ -957,7 +961,7 @@ fn copy_of(id: &str, disk: &str) -> proto::Change {
     }))
 }
 
-fn chain_of(state: &proto::State, volume: &str) -> Vec<(String, Is)> {
+fn chain_of(state: &State, volume: &str) -> Vec<(String, Is)> {
     volume_of(state, volume)
         .chain
         .iter()
@@ -1048,11 +1052,7 @@ fn a_second_copy_right_after_the_first_while_its_worker_still_holds_the_disk_wai
         &mut state,
         report("w1", 5, Reported::Whole(disk_layer("d2-live"))),
     ));
-    let first = state
-        .disks
-        .iter()
-        .find(|disk| disk.id == "c1")
-        .expect("the first copy");
+    let first = disk_at(&state, "c1").expect("the first copy");
     assert!(first.ready, "ready once the layer it copies is whole");
     dropped(&mut state, "w1", 6, "d2");
     let second = copied(apply(&mut state, copy_of("c2", "d2")));
@@ -1110,10 +1110,7 @@ fn the_volumes_an_operator_looks_at_say_who_has_them_and_what_each_layer_is() {
     let mut state = plugged();
     transition(&mut state, 3, Phase::Stopped);
     use proto::volumes_request::Of;
-    let looked = volumes_looked(
-        &crate::state::State::from(state.clone()),
-        Some(&Of::Layer(String::from(LIVE))),
-    );
+    let looked = volumes_looked(&state, Some(&Of::Layer(String::from(LIVE))));
     assert_eq!(looked.len(), 1);
     let d1 = &looked[0];
     assert_eq!(
@@ -1126,14 +1123,11 @@ fn the_volumes_an_operator_looks_at_say_who_has_them_and_what_each_layer_is() {
         (LIVE, true, false, 2),
         "the live layer with the two places w1 was granted"
     );
-    let by_disk = volumes_looked(
-        &crate::state::State::from(state.clone()),
-        Some(&Of::Disk(String::from("d2"))),
-    );
+    let by_disk = volumes_looked(&state, Some(&Of::Disk(String::from("d2"))));
     assert_eq!(by_disk.len(), 1);
     assert_eq!(by_disk[0].chain.last().map(|layer| layer.segments), Some(0));
     assert_eq!(
-        volumes_looked(&crate::state::State::from(state.clone()), None).len(),
+        volumes_looked(&state.clone(), None).len(),
         state.volumes.len(),
         "every volume when no disk or layer is named"
     );
@@ -1180,7 +1174,7 @@ fn told_phase(sequence: u64, to: Phase) -> proto::Change {
 
 /// A machine switched to w2 in `phase`, as the second or third rules have
 /// it: still arriving from w1, though w2 runs it, or holds it paused.
-fn switched_in(rules: u32, phase: Phase) -> proto::State {
+fn switched_in(rules: u32, phase: Phase) -> State {
     let mut state = moving();
     state.rules = rules;
     state.machines[0].set_phase(phase);
@@ -1200,7 +1194,7 @@ fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_t
             let mut state = switched_in(rules, phase);
             let before = state.clone();
             assert_eq!(
-                crate::apply::not_let_go(&crate::state::State::from(state.clone()), "d1"),
+                crate::apply::not_let_go(&state, "d1"),
                 Some(model::DiskNotLetGo {
                     disk: String::from("d1"),
                     worker: String::from("w1"),
@@ -1220,10 +1214,7 @@ fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_t
                 state == expected,
                 "the phase it has changes nothing but arriving (rules {rules}, {phase:?})"
             );
-            assert_eq!(
-                crate::apply::not_let_go(&crate::state::State::from(state.clone()), "d1"),
-                None
-            );
+            assert_eq!(crate::apply::not_let_go(&state, "d1"), None);
             assert!(
                 crate::proposer::changes_nothing(&state, &told_phase(2, phase)).is_some(),
                 "told again once it arrived, the phase changes nothing and is not proposed"
@@ -1236,14 +1227,8 @@ fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_t
 fn a_machine_switched_while_it_runs_is_copied_and_captured_once_its_worker_tells_it_runs() {
     let mut state = switched_in(2, Phase::Running);
     done(apply(&mut state, told_phase(1, Phase::Running)));
-    assert_eq!(
-        crate::apply::not_let_go(&crate::state::State::from(state.clone()), "d1"),
-        None
-    );
-    assert_eq!(
-        crate::apply::not_whole(&crate::state::State::from(state.clone()), "d1"),
-        None
-    );
+    assert_eq!(crate::apply::not_let_go(&state, "d1"), None);
+    assert_eq!(crate::apply::not_whole(&state, "d1"), None);
     done(apply(
         &mut state,
         change(Change::CopyDisk(proto::CopyDisk {

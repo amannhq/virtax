@@ -18,7 +18,7 @@
 use std::path::PathBuf;
 
 use prost::Message;
-use virtax_cluster::apply::{Outcome, apply};
+use virtax_cluster::apply::Outcome;
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
 use virtax_machine::proto as model;
 
@@ -369,17 +369,19 @@ fn encoded(changes: &[Change]) -> Vec<u8> {
         .collect()
 }
 
-fn applied(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>) {
-    let mut state = proto::State {
+fn applied(rules: u32, changes: &[Change]) -> (virtax_cluster::state::State, Vec<String>) {
+    let mut state = virtax_cluster::state::State::from(proto::State {
         rules,
         ..Default::default()
-    };
+    });
     let outcomes = changes
         .iter()
-        .map(|change| match apply(&mut state, change.clone()) {
-            Outcome::Done(_) => String::from("done"),
-            Outcome::Refused(refusal) => refusal.detail_type,
-        })
+        .map(
+            |change| match virtax_cluster::apply::apply_to(&mut state, change.clone()) {
+                Outcome::Done(_) => String::from("done"),
+                Outcome::Refused(refusal) => refusal.detail_type,
+            },
+        )
         .collect();
     (state, outcomes)
 }
@@ -410,7 +412,10 @@ fn under_the_third_rules_the_log_ends_where_the_build_before_the_fourth_ended() 
 /// What each change of `changes` came to at `rules`, with whether it was a
 /// copy or a capture that went through for a disk not let go or not whole
 /// in the state it landed on.
-fn marked_unready(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>, usize) {
+fn marked_unready(
+    rules: u32,
+    changes: &[Change],
+) -> (virtax_cluster::state::State, Vec<String>, usize) {
     let mut state = virtax_cluster::state::State::from(proto::State {
         rules,
         ..Default::default()
@@ -434,7 +439,7 @@ fn marked_unready(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>,
         }
         outcomes.push(outcome);
     }
-    (state.into_rest(), outcomes, marked)
+    (state, outcomes, marked)
 }
 
 #[test]

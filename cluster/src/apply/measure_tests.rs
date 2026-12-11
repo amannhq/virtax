@@ -63,8 +63,8 @@ fn block(name: &str, disk: &str) -> model::Device {
 
 /// A state shaped like staging's during the walk, `history` times what
 /// history leaves and `pool` times the segments.
-fn generated(history: usize, pool: usize) -> proto::State {
-    let mut state = proto::State {
+fn generated(history: usize, pool: usize) -> State {
+    let mut state = State::from(proto::State {
         members: WORKERS
             .iter()
             .map(|name| {
@@ -81,7 +81,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
             ))))
             .collect(),
         ..Default::default()
-    };
+    });
     let mut disk_layers: Vec<String> = Vec::new();
     let mut memory_layers: Vec<String> = Vec::new();
     for image in 0..IMAGES {
@@ -132,13 +132,16 @@ fn generated(history: usize, pool: usize) -> proto::State {
                 chain,
                 ..Default::default()
             });
-            state.disks.push(model::Disk {
-                id: disk,
-                size: 10 << 30,
-                ready: true,
-                name: format!("disk-{at}"),
-                ..Default::default()
-            });
+            put_disk(
+                &mut state,
+                model::Disk {
+                    id: disk,
+                    size: 10 << 30,
+                    ready: true,
+                    name: format!("disk-{at}"),
+                    ..Default::default()
+                },
+            );
         }
     }
     let machines = MACHINES * history;
@@ -152,8 +155,8 @@ fn generated(history: usize, pool: usize) -> proto::State {
                 cpus: 2,
                 memory: 4 << 30,
                 devices: vec![
-                    block("boot", &state.disks[2 * at].id),
-                    block("data", &state.disks[2 * at + 1].id),
+                    block("boot", &format!("dsk_{:020x}", 2 * at)),
+                    block("data", &format!("dsk_{:020x}", 2 * at + 1)),
                 ],
                 ..Default::default()
             }),
@@ -176,7 +179,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
     let points = POINTS * history;
     for at in 0..points {
         let id = format!("pnt_{at:020x}");
-        let of = &state.machines[at % machines];
+        let of = state.machines[at % machines].clone();
         let disks: Vec<String> = blocks(of.shape.as_ref())
             .map(|block| block.disk.clone())
             .collect();
@@ -303,7 +306,7 @@ fn measure_apply_against_the_state_s_size() {
         "shape (history x pool): encoded bytes, volumes, layers over all chains, layers, points, taken, segments; then microseconds, fastest and median"
     );
     for (history, pool) in shapes() {
-        let mut state = State::from(generated(history, pool));
+        let mut state = generated(history, pool);
         assert!(matches!(apply_to(&mut state, noop()), Outcome::Done(_)));
         let encoded = state.encode_to_vec();
         let chains: usize = state.volumes.iter().map(|volume| volume.chain.len()).sum();

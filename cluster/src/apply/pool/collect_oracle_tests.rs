@@ -214,7 +214,7 @@ mod old_copies {
 
     use crate::proto;
 
-    pub(super) fn settle_copies(state: &mut proto::State) {
+    pub(super) fn settle_copies(state: &mut crate::state::State) {
         let whole: HashSet<String> = state
             .layers
             .iter()
@@ -230,8 +230,8 @@ mod old_copies {
             .map(|making| making.disk.clone())
             .collect();
         let ready: Vec<String> = state
-            .disks
-            .iter()
+            .table::<crate::state::Disks>()
+            .in_order()
             .filter(|disk| !disk.ready && disk.failed.is_none() && !making.contains(&disk.id))
             .filter(|disk| {
                 crate::apply::volume_at(state, &disk.id).is_some_and(|at| {
@@ -245,9 +245,11 @@ mod old_copies {
             })
             .map(|disk| disk.id.clone())
             .collect();
-        for disk in &mut state.disks {
-            if ready.contains(&disk.id) {
+        for id in ready {
+            if let Some(disk) = state.table::<crate::state::Disks>().get(&id) {
+                let mut disk = disk.clone();
                 disk.ready = true;
+                let Ok(_) = state.put::<crate::state::Disks>(disk);
             }
         }
     }
@@ -307,7 +309,7 @@ impl OldReferenced {
 
 /// What followed every applied change at 0d586ddf, pass by pass; the passes
 /// that have not changed since are called as they are.
-fn settled_before(state: &mut proto::State) {
+fn settled_before(state: &mut crate::state::State) {
     crate::apply::public::settle_hosts(state);
     old_copies::settle_copies(state);
     on_state(state, crate::apply::settle_unplaced);
@@ -320,10 +322,8 @@ fn settled_before(state: &mut proto::State) {
 }
 
 /// Runs a pass that takes the node's [`State`] on a bare agreed state.
-fn on_state(state: &mut proto::State, pass: impl FnOnce(&mut State)) {
-    let mut held = State::from(std::mem::take(state));
-    pass(&mut held);
-    *state = held.into_rest();
+fn on_state(state: &mut crate::state::State, pass: impl FnOnce(&mut State)) {
+    pass(state);
 }
 
 struct Dice(u64);
@@ -387,11 +387,11 @@ fn worker(name: &str) -> proto::Member {
     }
 }
 
-fn state(dice: &mut Dice) -> proto::State {
-    let mut state = proto::State {
+fn state(dice: &mut Dice) -> crate::state::State {
+    let mut state = crate::state::State::from(proto::State {
         members: vec![worker("w1"), worker("w2")],
         ..Default::default()
-    };
+    });
     for at in 0..dice.roll(40) {
         let r#use = match dice.roll(4) {
             0 => None,
@@ -436,12 +436,15 @@ fn state(dice: &mut Dice) -> proto::State {
             continue;
         }
         let phase = dice.roll(4);
-        state.disks.push(virtax_machine::proto::Disk {
-            id: String::from(disk),
-            ready: phase == 0,
-            failed: (phase == 1).then(|| String::from("failed")),
-            ..Default::default()
-        });
+        crate::apply::put_disk(
+            &mut state,
+            virtax_machine::proto::Disk {
+                id: String::from(disk),
+                ready: phase == 0,
+                failed: (phase == 1).then(|| String::from("failed")),
+                ..Default::default()
+            },
+        );
         if phase == 2 || dice.chance(40) {
             state.making.push(proto::Making {
                 disk: String::from(disk),
@@ -515,7 +518,7 @@ fn the_cheap_collection_leaves_every_state_as_the_old_one_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         before(&mut old);
-        let mut new = State::from(start.clone());
+        let mut new = start.clone();
         collect(&mut new);
         assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
@@ -534,11 +537,12 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         settled_before(&mut old);
-        let mut new = State::from(start.clone());
+        let mut new = start.clone();
         crate::apply::settle(&mut new);
         assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
-        copies += usize::from(old.disks != start.disks);
+        copies +=
+            usize::from(old.table::<crate::state::Disks>() != start.table::<crate::state::Disks>());
         images += usize::from(old.images != start.images || old.volumes != start.volumes);
         renamed += usize::from(old.volumes != start.volumes);
     }
@@ -553,10 +557,9 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
 
 /// Whether a collection changed the state, as it says, and the state it
 /// was given and left.
-fn said_and_did(start: &proto::State) -> (bool, proto::State) {
-    let mut state = State::from(start.clone());
+fn said_and_did(start: &crate::state::State) -> (bool, crate::state::State) {
+    let mut state = start.clone();
     let said = collect(&mut state);
-    let state = state.into_rest();
     let differs = state != *start;
     assert_eq!(
         said == Collected::Something,

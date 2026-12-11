@@ -1,6 +1,10 @@
 use super::*;
 use prost::Message;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -14,7 +18,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+fn report(state: &mut State, reported: Reported) -> Outcome {
     apply(
         state,
         change(Change::Reported(proto::Reported {
@@ -24,7 +28,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,8 +39,8 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -88,7 +92,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
+fn disk(state: &mut State, id: &str) {
     done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -110,7 +114,7 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn copy(state: &mut proto::State, id: &str, of: &str) -> model::Disk {
+fn copy(state: &mut State, id: &str, of: &str) -> model::Disk {
     done(apply(
         state,
         change(Change::CopyDisk(proto::CopyDisk {
@@ -124,7 +128,7 @@ fn copy(state: &mut proto::State, id: &str, of: &str) -> model::Disk {
     ))
 }
 
-fn granted(state: &mut proto::State, at: u64, layer: &str) {
+fn granted(state: &mut State, at: u64, layer: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
@@ -168,7 +172,7 @@ fn a_copy_of_a_disk_a_running_machine_writes_is_ready_once_its_frozen_layer_is_w
             name: Some(proto::stored_layer_name::Name::Disk(frozen)),
         }),
     ));
-    let ready = state.disks.iter().find(|disk| disk.id == "d3").unwrap();
+    let ready = disk_at(&state, "d3").unwrap();
     assert!(
         ready.ready,
         "the copy is ready once its frozen layer is whole"

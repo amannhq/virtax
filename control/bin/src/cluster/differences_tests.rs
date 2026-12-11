@@ -1,8 +1,10 @@
 use super::*;
 use event::What;
+use virtax_cluster::proto::State as Rest;
 use virtax_cluster::proto::{
     Certificate, Gateway, Host, KeptCertificate, KeptGateway, KeptStore, Placed, PublicPort, Zone,
 };
+use virtax_cluster::state::{Disks, State};
 use virtax_control_api::cluster::changed::Of;
 
 fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
@@ -17,7 +19,7 @@ fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
 
 #[test]
 fn ten_machines_removed_together_are_ten_events() {
-    let before = State {
+    let before = State::from(Rest {
         machines: (0..10)
             .map(|at| Placed {
                 id: format!("mch_{at}"),
@@ -25,7 +27,7 @@ fn ten_machines_removed_together_are_ten_events() {
             })
             .collect(),
         ..Default::default()
-    };
+    });
     let events = differences(&before, &State::default());
     let removed = events
         .iter()
@@ -44,7 +46,7 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
         }),
         ..Default::default()
     };
-    let before = State {
+    let before = State::from(Rest {
         certificates: vec![certificate(0)],
         hosts: vec![Host {
             id: String::from("hst_1"),
@@ -66,7 +68,7 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
             ..Default::default()
         }],
         ..Default::default()
-    };
+    });
     let mut after = before.clone();
     after.certificates = vec![certificate(1)];
     after.hosts[0].resolves = true;
@@ -126,15 +128,11 @@ fn everything() -> State {
         ..Default::default()
     };
     member.set_membership(virtax_cluster::proto::Membership::Serving);
-    State {
+    let mut state = State::from(Rest {
         members: vec![member],
         machines: vec![Placed {
             id: String::from("mch_1"),
             on: Some(String::from("worker-0")),
-            ..Default::default()
-        }],
-        disks: vec![virtax_machine::proto::Disk {
-            id: String::from("dsk_1"),
             ..Default::default()
         }],
         networks: vec![virtax_machine::proto::Network {
@@ -172,7 +170,23 @@ fn everything() -> State {
             ..Default::default()
         }],
         ..Default::default()
-    }
+    });
+    let Ok(_) = state.put::<Disks>(virtax_machine::proto::Disk {
+        id: String::from("dsk_1"),
+        ..Default::default()
+    });
+    state
+}
+
+/// Changes the one disk of `state`, as a change of it writes it in place.
+fn disk(state: &mut State, change: impl FnOnce(&mut virtax_machine::proto::Disk)) {
+    let mut disk = state
+        .table::<Disks>()
+        .get(&String::from("dsk_1"))
+        .cloned()
+        .expect("the disk");
+    change(&mut disk);
+    let Ok(_) = state.put::<Disks>(disk);
 }
 
 type Case = (Of, &'static str, Box<dyn FnOnce(&mut State)>);
@@ -239,13 +253,13 @@ fn a_change_of_any_part_of_a_thing_is_said() {
         (
             Of::Disk,
             "dsk_1",
-            Box::new(|s| s.disks[0].failed = Some(String::from("gone"))),
+            Box::new(|s| disk(s, |d| d.failed = Some(String::from("gone")))),
         ),
-        (Of::Disk, "dsk_1", Box::new(|s| s.disks[0].size = 2)),
+        (Of::Disk, "dsk_1", Box::new(|s| disk(s, |d| d.size = 2))),
         (
             Of::Disk,
             "dsk_1",
-            Box::new(|s| s.disks[0].name = String::from("data")),
+            Box::new(|s| disk(s, |d| d.name = String::from("data"))),
         ),
         (
             Of::Network,
@@ -344,18 +358,18 @@ fn a_credential_says_when_it_is_made_changed_or_gone_and_never_its_password() {
         sealed,
     };
     let none = State::default();
-    let one = State {
+    let one = State::from(Rest {
         credentials: vec![kept("laur", vec![1, 2, 3])],
         ..Default::default()
-    };
-    let other = State {
+    });
+    let other = State::from(Rest {
         credentials: vec![kept("laur", vec![4, 5, 6])],
         ..Default::default()
-    };
-    let renamed = State {
+    });
+    let renamed = State::from(Rest {
         credentials: vec![kept("bot", vec![1, 2, 3])],
         ..Default::default()
-    };
+    });
     for (before, after, gone) in [
         (&none, &one, false),
         (&one, &other, false),
@@ -385,13 +399,13 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
         times,
         at: None,
     };
-    let before = State {
+    let before = State::from(Rest {
         machines: vec![Placed {
             id: String::from("mch_1"),
             ..Default::default()
         }],
         ..Default::default()
-    };
+    });
     let mut after = before.clone();
     after.called_off.insert(
         String::from("mch_1"),
