@@ -509,6 +509,10 @@ pub struct View {
     pub own_names: Vec<OwnName>,
     #[serde(default)]
     pub at: u64,
+    /// The cluster applies rules 5 or later: the records of one name are
+    /// answered in the order of their keys, not in the order they were set.
+    #[serde(default)]
+    pub keyed: bool,
 }
 
 impl View {

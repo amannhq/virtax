@@ -526,8 +526,21 @@ fn each_kinds_rows_are_kept_under_its_own_name() {
     assert_eq!(
         keeper.names(),
         [
-            META, "accounts", "clashing", "images", "machines", "making", "members", "numbered",
+            META,
+            "accounts",
+            "attempts",
+            "challenges",
+            "clashing",
+            "images",
+            "machines",
+            "making",
+            "members",
+            "numbered",
+            "own_names",
+            "pairings",
+            "people",
             "reported",
+            "sessions",
         ]
     );
     drop(keeper);
@@ -586,7 +599,18 @@ fn the_stores_names_and_forms_are_the_format() {
     assert_eq!(
         KEPT,
         [
-            "members", "machines", "accounts", "making", "images", "reported"
+            "members",
+            "machines",
+            "own_names",
+            "challenges",
+            "accounts",
+            "sessions",
+            "people",
+            "attempts",
+            "pairings",
+            "making",
+            "images",
+            "reported"
         ]
     );
     let dir = tempfile::tempdir().expect("a directory");
@@ -594,8 +618,21 @@ fn the_stores_names_and_forms_are_the_format() {
     assert_eq!(
         keeper.names(),
         [
-            "#meta", "accounts", "clashing", "images", "machines", "making", "members", "numbered",
+            "#meta",
+            "accounts",
+            "attempts",
+            "challenges",
+            "clashing",
+            "images",
+            "machines",
+            "making",
+            "members",
+            "numbered",
+            "own_names",
+            "pairings",
+            "people",
             "reported",
+            "sessions",
         ]
     );
 }
