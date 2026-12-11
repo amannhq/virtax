@@ -17,13 +17,22 @@
 # stopped. A name the record keeps that the module no longer holds is said, and stays in the record until the
 # worker gives that entry up.
 #
-# The record's place must be known, never guessed: LEFTOVER_HELD when given; else the --held of the worker's unit
-# while it is loaded (the worker's default /var/lib/virtax/worker/held.json when it has none); else, with the
-# worker stopped (its units are transient and gone once stopped), the --held of the argv rollout kept when it
-# stopped it (LEFTOVER_STAGED/virtax-*/before-NODE/argv-worker, which worker_up starts it with again), when
-# every kept argv names the same. When none of these tells it, it refuses: it offers nothing and exits 1, saying
-# so. No file there means nothing is kept; anything there that is not a file that reads, or a record of any shape
-# other than the one the worker writes, is refused the same way.
+# The record's place is taken from exactly three sources. (1) The worker's unit while it is loaded: while the
+# worker runs, its own command line, read exactly (/proc/PID/cmdline, NUL by NUL); loaded and not running,
+# systemd's text of it, which does not show a space in a path, so a place followed by a word that is no flag is
+# refused. (2) LEFTOVER_HELD, the operator's word. (3) With the unit not loaded (its units are transient and gone
+# once stopped) and no LEFTOVER_HELD, it never decides alone: it lists each argv rollout kept when it stopped the
+# worker (LEFTOVER_STAGED/virtax-*/before-NODE/argv-worker, of any age a hint, never a certainty; an empty one is
+# no argv kept), with its age, its place and what is there, and the node's own place, then refuses and says the
+# line to run again with (LEFTOVER_HELD=PLACE). No rollout step runs this tool. In (1) and (2) a --held given
+# twice is refused, as the worker refuses to start so; with none, the worker's default
+# /var/lib/virtax/worker/held.json is the place. (4) A place counts only where it shows the worker ran there: its
+# held.json, which the worker writes whenever it holds a machine and never removes, or its record. No file the
+# worker writes at every start exists, so a directory with neither is refused, never read as nothing kept; no
+# record beside a held.json means nothing is kept. Anything at the record's place that is not a file that reads,
+# or a record of any shape other than the one the worker writes, is refused; so is one naming a machine, region
+# or layer outside printable ASCII (machine ids are mch_ and hex, made by control). A refusal offers nothing and
+# exits 1, saying why.
 #
 # usage: leftover-layers WORKER [NODE]
 #   WORKER: an ssh destination of a worker host; NODE: its node name in the unit names and run/ (WORKER).
@@ -47,70 +56,8 @@ leftovers() {
         said=$("$1" holds 2>&1)
         grep -q 'holds LAYER' <<<"$said"
     }
-    held_of() {
-        local words i
-        read -r -a words <<<"$1"
-        for ((i = 0; i < ${#words[@]}; i++)); do
-            case "${words[i]}" in
-            --held) echo "${words[i + 1]:-}"; return ;;
-            --held=*) echo "${words[i]#--held=}"; return ;;
-            esac
-        done
-        echo /var/lib/virtax/worker/held.json
-    }
-    if [ -n "$look" ]; then
-        knows "$look" && look_ok=$look
-    else
-        while IFS= read -r look; do
-            [ -x "$look" ] && knows "$look" && { look_ok=$look; break; }
-        done < <(echo "$node_dir/bin/virtax-module-look"; ls -t "$staged"/virtax-*/virtax-module-look 2>/dev/null)
-    fi
-    [ -n "$look_ok" ] || { echo "no virtax-module-look that knows holds on this host (the node's and the staged ones are older): stage a build that has it" >&2; return 2; }
-    local held
-    held=$("$look_ok" held) || { echo "the host module's held does not read" >&2; return 1; }
-    echo "the host module holds: $held"
-    local held_from argv kept places="" why=""
-    if [ -n "$held_file" ]; then
-        held_from="LEFTOVER_HELD"
-    else
-        argv=$(systemctl show -p ExecStart --value "virtax-worker-$node" 2>/dev/null | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//') || argv=""
-        if [ -n "$argv" ]; then
-            held_file=$(held_of "$argv")
-            held_from="the unit virtax-worker-$node"
-        else
-            for kept in "$staged"/virtax-*/before-"$node"/argv-worker; do
-                if [ -e "$kept" ] || [ -L "$kept" ]; then
-                    argv=$(cat "$kept") || { why="$kept does not read"; places=""; break; }
-                    places=$(printf '%s\n%s\n' "$places" "$(held_of "$argv")" | grep . | sort -u)
-                fi
-            done
-            if [ -z "$why" ] && [ -n "$places" ] && [ "$(grep -c . <<<"$places")" = 1 ]; then
-                held_file=$places
-                held_from="the argv rollout kept when it stopped the worker, under $staged/virtax-*/before-$node"
-            else
-                [ -n "$why" ] || why=${places:+the argvs kept under $staged/virtax-*/before-$node name different ones}
-                echo "REFUSED: where the worker's record is cannot be told: its unit virtax-worker-$node is not loaded, and ${why:-no argv is kept under $staged/virtax-*/before-$node}; nothing is offered. Give the worker's held.json in LEFTOVER_HELD (the node's own scripts put it at $node_dir/run/$node/worker/held.json)" >&2
-                return 1
-            fi
-        fi
-    fi
-    case "$held_file" in
-    /*) ;;
-    *) echo "REFUSED: the worker's held.json from $held_from is not a whole path: ${held_file:-nothing}; nothing is offered" >&2; return 1 ;;
-    esac
-    local record=${held_file%/*}/left-over.json recorded="{}"
-    [ -d "${held_file%/*}" ] || { echo "REFUSED: ${held_file%/*}, the worker's directory from $held_from, is not a directory here: what the worker keeps cannot be told; nothing is offered" >&2; return 1; }
-    if [ -e "$record" ] || [ -L "$record" ]; then
-        if ! [ -f "$record" ] || ! recorded=$(cat "$record"); then
-            echo "REFUSED: $record (beside the held.json from $held_from) is there but is not a file that reads: what the worker keeps cannot be told; nothing is offered" >&2
-            return 1
-        fi
-        echo "the worker's record $record (beside the held.json from $held_from):"
-    else
-        echo "the worker's record $record (beside the held.json from $held_from): none (it keeps nothing and nothing is left over)"
-    fi
-    local parsed
-    parsed=$(python3 -c '
+    local shape held_in
+    shape='
 import json, re, sys
 FIELDS = {"region", "own", "under", "attempt", "kept", "refused_at"}
 NAME, TEXT = re.compile(r"[!-~]+\Z"), re.compile(r"[ -~]+\Z")
@@ -161,10 +108,129 @@ try:
 except ValueError as error:
     print(error, file=sys.stderr)
     sys.exit(1)
+lines.append("machines\t%d" % len(record))
 print("\n".join(lines))
-' <<<"$recorded" 2>&1) || { echo "REFUSED: $record does not parse as the record the worker writes ($parsed): what it keeps cannot be told; nothing is offered" >&2; return 1; }
+'
+    held_in='
+import sys
+data = sys.stdin.buffer.read()
+if sys.argv[1] == "nul":
+    words = [word.decode("utf-8", "surrogateescape") for word in data.split(b"\0")]
+    words = words[:-1] if words and words[-1] == "" else words
+else:
+    words = data.decode("utf-8", "surrogateescape").split()
+def refused(why):
+    print(why, file=sys.stderr)
+    sys.exit(1)
+places = []
+for at, word in enumerate(words[1:], start=1):
+    if word == "--held":
+        if at + 1 >= len(words):
+            refused("--held is given no place")
+        places.append((words[at + 1], at + 2))
+    elif word.startswith("--held="):
+        places.append((word[len("--held="):], at + 1))
+if len(places) > 1:
+    refused("--held is given %d times, and the worker refuses to start so (the argument cannot be used multiple times)" % len(places))
+if not places:
+    print("/var/lib/virtax/worker/held.json")
+    sys.exit(0)
+place, after = places[0]
+if after < len(words) and not words[after].startswith("-"):
+    refused("the word after its place %r is %r, no flag: the worker would not start so, or the place holds a space that is not shown" % (place, words[after]))
+if not place.startswith("/") or any(c in place for c in "\t\n"):
+    refused("its place %r is not a whole path on one line" % place)
+print(place)
+'
+    if [ -n "$look" ]; then
+        knows "$look" && look_ok=$look
+    else
+        while IFS= read -r look; do
+            [ -x "$look" ] && knows "$look" && { look_ok=$look; break; }
+        done < <(echo "$node_dir/bin/virtax-module-look"; ls -t "$staged"/virtax-*/virtax-module-look 2>/dev/null)
+    fi
+    [ -n "$look_ok" ] || { echo "no virtax-module-look that knows holds on this host (the node's and the staged ones are older): stage a build that has it" >&2; return 2; }
+    local held
+    held=$("$look_ok" held) || { echo "the host module's held does not read" >&2; return 1; }
+    echo "the host module holds: $held"
+    local held_from argv pid
+    describe() {
+        local directory=$1 record=$1/left-over.json said
+        if ! [ -d "$directory" ]; then
+            echo "no such directory"
+            return
+        fi
+        printf 'held.json there: %s; ' "$( [ -f "$directory/held.json" ] && echo yes || echo no)"
+        if ! [ -e "$record" ] && ! [ -L "$record" ]; then
+            echo "no record there"
+        elif [ -f "$record" ] && said=$(python3 -c "$shape" <"$record" 2>/dev/null); then
+            echo "a record there keeping layers for $(sed -n 's/^machines\t//p' <<<"$said") machines"
+        else
+            echo "a record there that does not read or parse"
+        fi
+    }
+    if [ -n "$held_file" ]; then
+        held_from="LEFTOVER_HELD"
+        case "$held_file" in
+        /*) ;;
+        *) echo "REFUSED: LEFTOVER_HELD is not a whole path: $held_file; nothing is offered" >&2; return 1 ;;
+        esac
+    else
+        pid=$(systemctl show -p MainPID --value "virtax-worker-$node" 2>/dev/null) || pid=""
+        argv=$(systemctl show -p ExecStart --value "virtax-worker-$node" 2>/dev/null | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//') || argv=""
+        if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/cmdline" ]; then
+            held_from="the running worker's own command line (virtax-worker-$node, pid $pid)"
+            held_file=$(python3 -c "$held_in" nul <"/proc/$pid/cmdline" 2>&1) || { echo "REFUSED: $held_from: $held_file; nothing is offered" >&2; return 1; }
+        elif [ -n "$argv" ]; then
+            held_from="the unit virtax-worker-$node, loaded and not running, as systemd writes its command line"
+            held_file=$(python3 -c "$held_in" text <<<"$argv" 2>&1) || { echo "REFUSED: $held_from: $held_file; nothing is offered" >&2; return 1; }
+        else
+            local kept age place places=()
+            {
+                echo "the unit virtax-worker-$node is not loaded (the worker is stopped), and LEFTOVER_HELD is not given. What is found here:"
+                for kept in "$staged"/virtax-*/before-"$node"/argv-worker; do
+                    [ -e "$kept" ] || [ -L "$kept" ] || continue
+                    age=$(( ($(date +%s) - $(stat -L -c %Y "$kept" 2>/dev/null || date +%s)) / 60 ))
+                    if ! argv=$(cat "$kept" 2>/dev/null); then
+                        echo "  $kept: does not read"
+                    elif [ -z "${argv//[[:space:]]/}" ]; then
+                        echo "  $kept, kept $age minutes ago: empty, no argv kept"
+                    elif place=$(python3 -c "$held_in" text <<<"$argv" 2>&1); then
+                        echo "  kept $age minutes ago under ${kept%/argv-worker}: --held $place; $(describe "${place%/*}")"
+                        places+=("$place")
+                    else
+                        echo "  kept $age minutes ago under ${kept%/argv-worker}: $place"
+                    fi
+                done
+                [ ${#places[@]} -gt 0 ] || echo "  no argv kept under $staged/virtax-*/before-$node"
+                echo "  where the node's own scripts put it, $node_dir/run/$node/worker/held.json: $(describe "$node_dir/run/$node/worker")"
+                echo "REFUSED: with the worker stopped this tool does not decide alone where its record is: a kept argv of any age is a hint, never a certainty; nothing is offered."
+                printf '%s\n' "${places[@]}" | sort -u | while IFS= read -r place; do
+                    [ -z "$place" ] || echo "  if that is the worker's, run again with: LEFTOVER_HELD=$place"
+                done
+            } >&2
+            return 1
+        fi
+    fi
+    local directory=${held_file%/*}
+    local record=$directory/left-over.json recorded="{}"
+    [ -d "$directory" ] || { echo "REFUSED: $directory, the worker's directory from $held_from, is not a directory here: what the worker keeps cannot be told; nothing is offered" >&2; return 1; }
+    if [ -e "$record" ] || [ -L "$record" ]; then
+        if ! [ -f "$record" ] || ! recorded=$(cat "$record"); then
+            echo "REFUSED: $record (beside the held.json from $held_from) is there but is not a file that reads: what the worker keeps cannot be told; nothing is offered" >&2
+            return 1
+        fi
+        echo "the worker's record $record (beside the held.json from $held_from):"
+    elif [ -f "$directory/held.json" ] && ! [ -L "$directory/held.json" ]; then
+        echo "the worker's record $record (beside the held.json from $held_from): none (it keeps nothing and nothing is left over)"
+    else
+        echo "REFUSED: $directory (from $held_from) has neither the worker's held.json nor a record: nothing shows the worker ran there, so no record there cannot mean nothing kept; nothing is offered" >&2
+        return 1
+    fi
+    local parsed
+    parsed=$(python3 -c "$shape" <<<"$recorded" 2>&1) || { echo "REFUSED: $record does not parse as the record the worker writes ($parsed): what it keeps cannot be told; nothing is offered" >&2; return 1; }
     local keepers named
-    keepers=$(grep -v '^entry' <<<"$parsed" || :)
+    keepers=$(grep -E '^(keeper|region)'$'\t' <<<"$parsed" || :)
     grep '^entry' <<<"$parsed" | cut -f2- || :
     named=$(cut -f2 <<<"$keepers" | grep . | sort -u || :)
     local recorded_answers=""

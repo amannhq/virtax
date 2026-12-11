@@ -17,6 +17,8 @@ tool=${1:-$(cd "$(dirname "$0")" && pwd)/rollout}
 here=$(mktemp -d)
 mkdir -p "$here/worker" "$here/bin"
 eval "$(sed -n '/^say() {/p;/^fail() {/p;/^record_lines() {/,/^}/p;/^node_holds() {/,/^}/p;/^drained() {/,/^}/p;/^verify() {/,/^}/p' "$tool")"
+# worker_down, with /var/tmp/ under this test's directory.
+eval "$(sed -n '/^worker_down() {/,/^}/p' "$tool" | sed "s|/var/tmp/|$here/var/|g")"
 unit_argv="$here/bin/virtax-worker --config /node/node.toml --held $here/worker/held.json --taps vx"
 systemctl() {
     [ "${1:-}" = show ] || return 0
@@ -143,10 +145,35 @@ eval "$real_node_holds"
 unit_argv=""
 record "$kept_and_left"
 record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
-result "with the worker's unit not loaded, the record is not guessed at and that is warned of" 'grep -q "^WARN	node: the worker.s unit is not loaded, so where its record is cannot be told" "$here/out" && ! grep -q "layers kept for" "$here/out"'
+result "with the worker's unit not loaded, the record is not guessed at and that is warned of" 'grep -q "^WARN	node: where the worker.s record is cannot be told (its unit is not loaded, or" "$here/out" && ! grep -q "layers kept for" "$here/out"'
 unit_argv="$here/bin/virtax-worker --config /node/node.toml --held $here/worker/held.json --taps vx"
 
-rm "$here/worker/left-over.json"
+record '{"mch_aaaaaaaaaaaaaaaaaaaa": [{"region": "kept", "own": "", "under": ["'$a'", "'$a'"], "kept": "on its way here"}]}'
+holds=$(holds_with 0 2)
+{ printf '%s\n' "$holds"; record_lines worker-0 "$holds"; } > "$here/out"
+result "each entry's count is of its distinct layers" 'grep -q "^kept	mch_aaaaaaaaaaaaaaaaaaaa	on its way here	1	" "$here/out" && grep -q "^-	node: layers kept for mch_aaaaaaaaaaaaaaaaaaaa (on its way here): 1," "$here/out"'
+
+# worker_down keeps the units' command lines for worker_up, and never an empty one: with the unit not loaded it
+# keeps none, says so, and leaves before-HOST at what was kept before.
+mkdir -p "$here/var/virtax-s1/before-worker-9-old"
+echo "/b/virtax-worker --held /kept/before/held.json" > "$here/var/virtax-s1/before-worker-9-old/argv-worker"
+ln -s "$here/var/virtax-s1/before-worker-9-old" "$here/var/virtax-s1/before-worker-9"
+real_systemctl=$(declare -f systemctl)
+systemctl() { case "$1" in show) [ -z "$unit_argv" ] || echo "argv[]=$unit_argv ; ignore_errors=no" ;; esac; return 0; }
+unit_argv=""
+(worker_down worker-9 /node s1) > "$here/out" 2>&1
+result "worker_down with the unit not loaded keeps no empty argv and leaves before-HOST as it was" '[ "$(readlink "$here/var/virtax-s1/before-worker-9")" = "$here/var/virtax-s1/before-worker-9-old" ] && ! ls "$here"/var/virtax-s1/before-worker-9-2*/argv-worker > /dev/null 2>&1 && grep -q "virtax-worker-worker-9 shows no command line (it is not loaded): no argv-worker is kept" "$here/out" && grep -q "before-worker-9 is left as it was" "$here/out"'
+unit_argv="/b/virtax-worker --held /now/held.json"
+sleep 1
+(worker_down worker-9 /node s1) > "$here/out" 2>&1
+result "worker_down with the units loaded keeps their argv and points before-HOST at it" '[ "$(cat "$here/var/virtax-s1/before-worker-9/argv-worker")" = "/b/virtax-worker --held /now/held.json" ] && grep -q "worker-9 is down" "$here/out"'
+unit_argv="$here/bin/virtax-worker --config /node/node.toml --held $here/worker/held.json --taps vx"
+eval "$real_systemctl"
+
+rm "$here/worker/left-over.json" "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a place with neither held.json nor a record is not read as nothing kept" 'grep -q "^WARN	node: where the worker.s record is cannot be told (its unit is not loaded, or $here/worker has neither" "$here/out" && grep -q "what the worker keeps cannot be told: name them" "$here/out" && ! grep -q "have no keeper" "$here/out"'
+echo '{}' > "$here/worker/held.json"
 record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
 result "with no record every layer with no region has no keeper" 'grep -q "names 0 distinct layers, 0 of them held, so 3 have no keeper" "$here/out"'
 

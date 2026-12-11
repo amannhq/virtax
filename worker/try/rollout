@@ -104,13 +104,21 @@
 #   by hand. A name of the record the module no longer holds (after a forget)
 #   stays in the file until the worker gives that entry up, at its next
 #   decision on that machine; nothing is given up twice.
-# - leftover-layers must know where the record is, and never guesses: the
-#   --held of the worker's unit while it is loaded; with the worker stopped
-#   (its units are transient and gone), the --held of the argv worker_down
-#   kept in /var/tmp/virtax-SHA/before-HOST/argv-worker, which worker_up
-#   starts it with again; or LEFTOVER_HELD. With none of these it refuses and
-#   offers nothing to forget, as it does for a record it cannot read or of a
-#   shape the worker does not write. drained and verify warn instead.
+# - leftover-layers takes the record's place from exactly three sources:
+#   the loaded unit (the running worker's own command line, read exactly;
+#   loaded and not running, systemd's text, refused where a space may cut the
+#   place); LEFTOVER_HELD; and, with the unit not loaded, nothing alone: it
+#   lists the argvs worker_down kept (/var/tmp/virtax-SHA/before-HOST/
+#   argv-worker, of any age only a hint) and what is at each place, refuses,
+#   and says to run again with LEFTOVER_HELD=PLACE. No step of this tool runs
+#   it. A place counts only with the worker's held.json (written whenever it
+#   holds a machine, never removed) or its record there: no file is written
+#   at every start, so a directory with neither is refused, never read as
+#   nothing kept. A --held given twice is refused, as the worker refuses it.
+#   It refuses too, offering nothing, a record it cannot read, of a shape the
+#   worker does not write, or naming anything outside printable ASCII.
+#   drained and verify warn instead. worker_down keeps no empty argv: with a
+#   unit not loaded it says so and leaves before-HOST where it was.
 # - A roll back to a worker built before 66268cef turns kept layers into
 #   orphans again: the older build reads a kept entry as a region named
 #   "kept", finds no such region and drops it, and drops the layers listed
@@ -1084,8 +1092,9 @@ def entries(record):
                 lines.append("left_over\t%s\t%s\t%d\t%s" % (machine, region, len(set(under + [own])), " ".join(under + [own])))
     return lines
 record = os.path.join(os.path.dirname(path), "left-over.json")
-if not known:
-    print("left_over_unplaced\t%s" % record)
+if not known or not (os.path.lexists(record) or (os.path.isfile(path) and not os.path.islink(path))):
+    known = False
+    print("left_over_unplaced\t%s" % os.path.dirname(record))
 else:
     try:
         lines = entries(json.loads(open(record).read(), object_pairs_hook=pairs)) if os.path.lexists(record) else []
@@ -1163,7 +1172,7 @@ for machine, region, count in left:
 if unread:
     print("WARN\tnode: the worker'"'"'s %s does not parse: what it keeps cannot be told" % unread)
 elif unplaced:
-    print("WARN\tnode: the worker'"'"'s unit is not loaded, so where its record is cannot be told (perhaps %s): what it keeps cannot be told" % unplaced)
+    print("WARN\tnode: where the worker'"'"'s record is cannot be told (its unit is not loaded, or %s has neither its held.json nor a record): what it keeps cannot be told" % unplaced)
 if layers and regions == 0:
     if unread or unplaced:
         print("WARN\tnode: the host module holds %d layers with no region, and what the worker keeps cannot be told: name them with worker/try/leftover-layers %s (a module change refuses while any is held)" % (layers, worker))
@@ -1612,15 +1621,25 @@ print(struct.unpack("<5Q", buf)[4])' 2>/dev/null || echo 0)
             exit 1
         fi
     fi
-    local keep unit
+    local keep unit argv every=1
     keep=/var/tmp/virtax-$sha/before-$host-$(date -u +%Y%m%dT%H%M%SZ)
     mkdir -p "$keep"
     for unit in storage worker; do
         systemctl show "virtax-$unit-$host" >"$keep/unit-$unit"
-        systemctl show -p ExecStart --value "virtax-$unit-$host" | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//' >"$keep/argv-$unit"
+        argv=$(systemctl show -p ExecStart --value "virtax-$unit-$host" | sed 's/.*argv\[\]=//; s/ ; ignore_errors.*//')
+        if [ -n "$argv" ]; then
+            printf '%s\n' "$argv" >"$keep/argv-$unit"
+        else
+            every=""
+            echo "virtax-$unit-$host shows no command line (it is not loaded): no argv-$unit is kept in $keep" >&2
+        fi
         cp "/run/systemd/transient/virtax-$unit-$host.service" "$keep/unit-$unit.service" 2>/dev/null || :
     done
-    ln -sfn "$keep" "/var/tmp/virtax-$sha/before-$host"
+    if [ -n "$every" ]; then
+        ln -sfn "$keep" "/var/tmp/virtax-$sha/before-$host"
+    else
+        echo "/var/tmp/virtax-$sha/before-$host is left as it was ($(readlink "/var/tmp/virtax-$sha/before-$host" || echo "none")): worker_up starts the worker again with what was kept before" >&2
+    fi
     systemctl stop "virtax-worker-$host"
     systemctl stop "virtax-storage-$host"
     local pid left

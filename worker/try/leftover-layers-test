@@ -52,6 +52,7 @@ mkdir -p "$here/worker" "$here/staged" "$here/path"
 # A systemctl that knows no unit, as for the worker's transient units once they are stopped.
 printf '#!/bin/bash\nexit 0\n' > "$here/path/systemctl" && chmod +x "$here/path/systemctl"
 held=$here/worker/held.json
+echo '{}' > "$held"
 run() { PATH=$here/path:$PATH LEFTOVER_HERE=1 LEFTOVER_NODE_DIR=$node LEFTOVER_LOOK=$here/look LEFTOVER_HELD=$held LEFTOVER_STAGED=$here/staged bash "$script" worker-9 > "$here/out" 2>&1; status=$?; }
 result() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; sed 's/^/  /' "$here/out"; failed=1; fi; }
 failed=0
@@ -84,23 +85,58 @@ result "a layer the record keeps is shown with its keeper and never offered" 'gr
 result "the logs are read only for what the record does not account for" 'grep -q "held: $b, 3 runs, 4665344 bytes, NO KEEPER" "$here/out" && grep -q "the record does not name: 2" "$here/out"'
 result "a layer the record names that the module no longer holds is said" 'grep -q "not held: $k, the own layer of region mch_bbbbbbbbbbbbbbbbbbbb.r1 left over for mch_bbbbbbbbbbbbbbbbbbbb" "$here/out"'
 
-# The worker stopped: its unit is not loaded, and the record is where the node's scripts put it.
+# The record's place. The worker stopped: its unit is not loaded, and the record is where the node's scripts put
+# it; with no LEFTOVER_HELD the tool never decides alone: it lists what it found and refuses, offering nothing.
+mkdir -p "$here/old"
 cp "$here/worker/left-over.json" "$node/run/worker-9/worker/left-over.json"
+stopped() { [ $status = 1 ] && grep -q "REFUSED: with the worker stopped this tool does not decide alone where its record is" "$here/out" && ! grep -q "forget\|held: " "$here/out"; }
 held="" run
-result "with the unit not loaded and no argv kept, it refuses and offers nothing" '[ $status = 1 ] && grep -q "REFUSED: where the worker.s record is cannot be told: its unit virtax-worker-worker-9 is not loaded, and no argv is kept" "$here/out" && ! grep -q "forget" "$here/out" && ! grep -q "held: " "$here/out"'
+result "with the unit not loaded and no argv kept, it refuses, offers nothing, and says what it found" 'stopped && grep -q "no argv kept under $here/staged/virtax-\*/before-worker-9" "$here/out" && grep -q "where the node.s own scripts put it, $node/run/worker-9/worker/held.json: held.json there: no; a record there keeping layers for 2 machines" "$here/out"'
 mkdir -p "$here/staged/virtax-1/before-worker-9" "$here/staged/virtax-2/before-worker-9"
-echo "$node/bin/virtax-worker --config c --held=$node/run/worker-9/worker/held.json --taps x" > "$here/staged/virtax-1/before-worker-9/argv-worker"
-echo "$node/bin/virtax-worker --config c --held $node/run/worker-9/worker/held.json --taps x" > "$here/staged/virtax-2/before-worker-9/argv-worker"
+: > "$here/staged/virtax-1/before-worker-9/argv-worker"
 held="" run
-result "with the unit not loaded, the argv rollout kept gives the record's place, and nothing kept is offered" '[ $status = 0 ] && grep -q "record $node/run/worker-9/worker/left-over.json (beside the held.json from the argv rollout kept" "$here/out" && grep -q "held: $a, 3 runs, 4370432 bytes, kept for mch_aaaaaaaaaaaaaaaaaaaa" "$here/out" && grep -q "virtax-module-look forget $b\$" "$here/out"'
-echo "$node/bin/virtax-worker --config c --held /elsewhere/held.json" > "$here/staged/virtax-2/before-worker-9/argv-worker"
+result "an empty kept argv is no argv kept" 'stopped && grep -q "virtax-1/before-worker-9/argv-worker, kept [0-9]* minutes ago: empty, no argv kept" "$here/out" && ! grep -q "LEFTOVER_HELD=/var/lib" "$here/out"'
+echo "$node/bin/virtax-worker --config c --held $here/old/held.json --taps x" > "$here/staged/virtax-2/before-worker-9/argv-worker"
+touch -d "3 hours ago" "$here/staged/virtax-2/before-worker-9/argv-worker"
 held="" run
-result "kept argvs that name different places are refused" '[ $status = 1 ] && grep -q "the argvs kept under .* name different ones" "$here/out" && ! grep -q "forget" "$here/out"'
-rm -r "$here/staged/virtax-1" "$here/staged/virtax-2" "$node/run/worker-9/worker/left-over.json"
-printf '#!/bin/bash\n[ "$1 $2 $3 $4" = "show -p ExecStart --value" ] && echo "argv[]=/b/virtax-worker --config c --held %s --taps x ; ignore_errors=no"\nexit 0\n' "$here/worker/held.json" > "$here/path/systemctl"
+result "a stale kept argv whose directory holds no record is only a hint: refused" 'stopped && grep -q "kept 180 minutes ago under $here/staged/virtax-2/before-worker-9: --held $here/old/held.json; held.json there: no; no record there" "$here/out" && grep -q "if that is the worker.s, run again with: LEFTOVER_HELD=$here/old/held.json" "$here/out"'
+echo '{"mch_dddddddddddddddddddd": [{"region": "kept", "own": "", "under": ["'$b'"], "kept": "it is expected here"}]}' > "$here/old/left-over.json"
 held="" run
-result "with the unit loaded, its --held gives the record's place" '[ $status = 0 ] && grep -q "beside the held.json from the unit virtax-worker-worker-9" "$here/out" && grep -q "kept for mch_aaaaaaaaaaaaaaaaaaaa" "$here/out"'
+result "a stale kept argv whose directory holds a record is only a hint: refused" 'stopped && grep -q "kept 180 minutes ago under .*virtax-2/before-worker-9: --held $here/old/held.json; held.json there: no; a record there keeping layers for 1 machines" "$here/out"'
+rm "$here/old/left-over.json"
+echo "$node/bin/virtax-worker --config c --held $here/wo rker/held.json --taps x" > "$here/staged/virtax-2/before-worker-9/argv-worker"
+held="" run
+result "a kept argv whose place holds a space is not read" 'stopped && grep -q "the word after its place .*/wo. is .rker/held.json., no flag" "$here/out" && ! grep -q "LEFTOVER_HELD=$here/wo\$" "$here/out"'
+rm -r "$here/staged/virtax-1" "$here/staged/virtax-2"
+
+# The unit loaded and its worker running: its own command line, read exactly, NUL by NUL.
+mkdir -p "$here/wo rker"
+cp "$here/worker/left-over.json" "$here/wo rker/left-over.json"
+printf '#!/usr/bin/python3\nimport time\ntime.sleep(60)\n' > "$here/path/virtax-worker" && chmod +x "$here/path/virtax-worker"
+running() {
+    "$here/path/virtax-worker" --config c "$@" --taps x &
+    pid=$!
+    printf '#!/bin/bash\ncase "$*" in\n"show -p MainPID --value"*) echo %s ;;\n"show -p ExecStart --value"*) echo "argv[]=%s ; ignore_errors=no" ;;\nesac\nexit 0\n' "$pid" "$here/path/virtax-worker --config c $* --taps x" > "$here/path/systemctl"
+}
+running --held "$here/wo rker/held.json"; held="" run; kill "$pid"
+result "a running worker's place with a space is read whole from its command line" '[ $status = 0 ] && grep -q "record $here/wo rker/left-over.json (beside the held.json from the running worker.s own command line (virtax-worker-worker-9, pid [0-9]*)):" "$here/out" && grep -q "kept for mch_aaaaaaaaaaaaaaaaaaaa" "$here/out" && grep -q "virtax-module-look forget $b\$" "$here/out"'
+running --held "$here/worker/held.json" --held "$here/old/held.json"; held="" run; kill "$pid"
+result "a running worker's command line with --held twice is refused, as the worker refuses it" '[ $status = 1 ] && grep -q "REFUSED: the running worker.s own command line .*: --held is given 2 times, and the worker refuses to start so" "$here/out" && ! grep -q "forget" "$here/out"'
+# Loaded, not running: systemd's text, which does not show a space, is read only behind the proof.
+printf '#!/bin/bash\ncase "$*" in\n"show -p MainPID --value"*) echo 0 ;;\n"show -p ExecStart --value"*) echo "argv[]=/b/virtax-worker --config c --held %s --taps x ; ignore_errors=no" ;;\nesac\nexit 0\n' "$here/wo rker/held.json" > "$here/path/systemctl"
+held="" run
+result "a loaded unit's text with a space in the place is not read" '[ $status = 1 ] && grep -q "REFUSED: the unit virtax-worker-worker-9, loaded and not running, .*: the word after its place .*/wo. is .rker/held.json., no flag" "$here/out" && ! grep -q "forget" "$here/out"'
+printf '#!/bin/bash\ncase "$*" in\n"show -p MainPID --value"*) echo 0 ;;\n"show -p ExecStart --value"*) echo "argv[]=/b/virtax-worker --config c --held %s --taps x ; ignore_errors=no" ;;\nesac\nexit 0\n' "$here/worker/held.json" > "$here/path/systemctl"
+held="" run
+result "a loaded unit's --held gives the place, behind the proof" '[ $status = 0 ] && grep -q "beside the held.json from the unit virtax-worker-worker-9, loaded and not running" "$here/out" && grep -q "kept for mch_aaaaaaaaaaaaaaaaaaaa" "$here/out"'
+printf '#!/bin/bash\ncase "$*" in\n"show -p MainPID --value"*) echo 0 ;;\n"show -p ExecStart --value"*) echo "argv[]=/b/virtax-worker --config c --held %s --taps x ; ignore_errors=no" ;;\nesac\nexit 0\n' "$here/old/held.json" > "$here/path/systemctl"
+held="" run
+result "a loaded unit's place with no held.json and no record is refused" '[ $status = 1 ] && grep -q "REFUSED: $here/old (from the unit virtax-worker-worker-9, loaded and not running.*) has neither the worker.s held.json nor a record" "$here/out" && ! grep -q "forget" "$here/out"'
 printf '#!/bin/bash\nexit 0\n' > "$here/path/systemctl"
+rm -r "$here/wo rker" "$node/run/worker-9/worker/left-over.json"
+
+held=$here/old/held.json run
+result "LEFTOVER_HELD at a place with no worker file is refused" '[ $status = 1 ] && grep -q "REFUSED: $here/old (from LEFTOVER_HELD) has neither the worker.s held.json nor a record: nothing shows the worker ran there" "$here/out" && ! grep -q "forget" "$here/out"'
 
 # What is at the place, and the record's shape: anything the worker does not write is refused, nothing offered.
 cp "$here/worker/left-over.json" "$here/kept.json"
