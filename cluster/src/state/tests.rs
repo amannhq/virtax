@@ -37,7 +37,7 @@ fn listed(rest: proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
 /// What prost writes for the agreed state with every field (the Rust type
 /// has no field for the accounts any more): written through the protocol's
 /// own descriptors, field by field.
-fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
+pub(crate) fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
     use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value};
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let files = protox::compile(
@@ -486,6 +486,12 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// takes them out of the generated state.
 const HELD: &[&str] = proto::HELD_FIELDS;
 
+/// Held fields whose name other types carry too (a give-back's places, a
+/// worker's records of a layer): no scan of text tells whose field a line
+/// reads, so for these the generated state having no such field, which the
+/// compiler holds, is the whole guard.
+const NAMED_ELSEWHERE: &[&str] = &["segments"];
+
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -507,7 +513,7 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         }
         let text = std::fs::read_to_string(&file).expect("read");
         for (at, line) in text.lines().enumerate() {
-            for field in HELD {
+            for field in HELD.iter().filter(|field| !NAMED_ELSEWHERE.contains(field)) {
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {

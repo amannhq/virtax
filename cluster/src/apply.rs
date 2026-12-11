@@ -4351,7 +4351,6 @@ pub fn pool_of(state: &State, worker: &str) -> Option<(u64, u64)> {
 }
 
 mod pool;
-pub(crate) use pool::replace_all;
 pub use pool::{Counts, Segments};
 #[cfg(test)]
 mod pool_tests;
@@ -4809,7 +4808,10 @@ mod tests {
         ));
         assert!(state.points[0].ready);
         assert_eq!(
-            state.segments[0].r#use,
+            state
+                .segments()
+                .get(0)
+                .and_then(|segment| segment.r#use.clone()),
             Some(proto::segment::Use::Sealed(proto::segment::Sealed {
                 layer: Some(p1.clone()),
             }))
@@ -4828,7 +4830,10 @@ mod tests {
         ));
         assert!(disk_at(&state, "d9").is_err());
         assert_eq!(
-            state.segments[0].r#use,
+            state
+                .segments()
+                .get(0)
+                .and_then(|segment| segment.r#use.clone()),
             Some(proto::segment::Use::Free(proto::segment::Free {}))
         );
         let refusal = refused(apply(
@@ -4872,7 +4877,7 @@ mod tests {
 
     fn use_of(state: &State, at: u64) -> Option<proto::segment::Use> {
         state
-            .segments
+            .segments()
             .iter()
             .find(|known| known.at == at)
             .and_then(|known| known.r#use.clone())
@@ -5116,7 +5121,7 @@ mod tests {
 
     fn held(state: &State) -> Vec<String> {
         state
-            .segments
+            .segments()
             .iter()
             .filter(|segment| !matches!(segment.r#use, Some(proto::segment::Use::Free(_))))
             .map(|segment| format!("{}:{:?}", segment.at, segment.r#use))
