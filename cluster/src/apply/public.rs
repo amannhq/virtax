@@ -1291,6 +1291,9 @@ mod host_removed_tests;
 mod ordered_tests;
 
 #[cfg(test)]
+mod networks_tests;
+
+#[cfg(test)]
 mod zone_later_tests;
 
 pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolved) -> Applied {
