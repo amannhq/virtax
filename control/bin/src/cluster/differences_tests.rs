@@ -1,9 +1,16 @@
 use super::*;
 use event::What;
 use virtax_cluster::proto::{
-    Certificate, Gateway, Host, KeptCertificate, KeptGateway, KeptStore, Placed, PublicPort, Zone,
+    Certificate, Gateway, Host, KeptCertificate, KeptGateway, KeptStore, Placed, PublicPort, State,
+    Zone,
 };
+use virtax_cluster::state::{Points, State as Held};
 use virtax_control_api::cluster::changed::Of;
+
+/// What two states without points or what was taken of them come to.
+fn differences(before: &State, after: &State) -> Vec<What> {
+    super::differences(&Held::from(before.clone()), &Held::from(after.clone()))
+}
 
 fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
     events
@@ -101,10 +108,10 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
     );
 }
 
-fn said(before: &State, change: impl FnOnce(&mut State)) -> Vec<What> {
+fn said(before: &Held, change: impl FnOnce(&mut Held)) -> Vec<What> {
     let mut after = before.clone();
     change(&mut after);
-    differences(before, &after)
+    super::differences(before, &after)
 }
 
 fn changed_of(events: &[What], of: Of, id: &str) -> bool {
@@ -113,7 +120,7 @@ fn changed_of(events: &[What], of: Of, id: &str) -> bool {
         .any(|(kind, said, gone)| *kind == of && said == id && !gone)
 }
 
-fn everything() -> State {
+fn everything() -> Held {
     let mut member = virtax_cluster::proto::Member {
         node: Some(virtax_cluster::proto::Learner {
             kind: Some(virtax_cluster::proto::learner::Kind::Worker(
@@ -126,7 +133,7 @@ fn everything() -> State {
         ..Default::default()
     };
     member.set_membership(virtax_cluster::proto::Membership::Serving);
-    State {
+    let mut held = Held::from(State {
         members: vec![member],
         machines: vec![Placed {
             id: String::from("mch_1"),
@@ -139,10 +146,6 @@ fn everything() -> State {
         }],
         networks: vec![virtax_machine::proto::Network {
             id: String::from("net_1"),
-            ..Default::default()
-        }],
-        points: vec![virtax_machine::proto::Point {
-            id: String::from("pnt_1"),
             ..Default::default()
         }],
         ports: vec![PublicPort {
@@ -172,10 +175,15 @@ fn everything() -> State {
             ..Default::default()
         }],
         ..Default::default()
-    }
+    });
+    let Ok(_) = held.put::<Points>(virtax_machine::proto::Point {
+        id: String::from("pnt_1"),
+        ..Default::default()
+    });
+    held
 }
 
-type Case = (Of, &'static str, Box<dyn FnOnce(&mut State)>);
+type Case = (Of, &'static str, Box<dyn FnOnce(&mut Held)>);
 
 #[test]
 fn a_change_of_any_part_of_a_thing_is_said() {
@@ -255,7 +263,11 @@ fn a_change_of_any_part_of_a_thing_is_said() {
         (
             Of::Point,
             "pnt_1",
-            Box::new(|s| s.points[0].name = String::from("before")),
+            Box::new(|s| {
+                let mut point = s.table::<Points>().in_order().next().cloned().unwrap();
+                point.name = String::from("before");
+                let Ok(_) = s.put::<Points>(point);
+            }),
         ),
         (
             Of::Machine,
@@ -316,7 +328,7 @@ fn a_node_s_membership_placement_and_leaving_and_a_machine_s_move_are_said() {
 #[test]
 fn everything_removed_says_gone() {
     let state = everything();
-    let events = changed(&differences(&state, &State::default()));
+    let events = changed(&super::differences(&state, &Held::default()));
     for (of, id) in [
         (Of::Port, "prt_1"),
         (Of::Gateway, "gtw_1"),

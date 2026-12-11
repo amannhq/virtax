@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 use virtax_cluster::proto::{self as cluster, ChainLayer, chain_layer, segment, stored_layer_name};
+use virtax_cluster::state::{Points, Taken as PointsTaken};
 use virtax_cluster::{Common, Usage};
 use virtax_machine::proto::{self as model, device};
 
@@ -1937,8 +1938,8 @@ impl Cluster for Real {
             .carried
             .get(point.0.as_str())
             .map_or(point.0.as_str(), String::as_str);
-        let taken = light.taken.iter().find(|taken| taken.point == carrier);
-        let known = taken.is_some() || light.points.iter().any(|found| found.id == point.0);
+        let taken = light.table::<PointsTaken>().get(&String::from(carrier));
+        let known = taken.is_some() || light.table::<Points>().get(&point.0).is_some();
         known.then(|| crate::cluster::PointFacts {
             taken: taken.is_some_and(|taken| taken.taken.is_some()),
             kept_in_pool: taken.is_some_and(|taken| taken.kept),
@@ -2733,8 +2734,8 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         );
     }
     let sizes: BTreeMap<MemoryLayerName, u64> = agreed
-        .taken
-        .iter()
+        .table::<PointsTaken>()
+        .in_order()
         .filter_map(|taken| taken.taken.as_ref())
         .flat_map(|taken| taken.memory.iter().map(region))
         .chain(agreed.regions.iter().map(|found| {
@@ -2867,11 +2868,6 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             },
         );
     }
-    let taken: BTreeMap<&str, &cluster::PointTaken> = agreed
-        .taken
-        .iter()
-        .map(|taken| (taken.point.as_str(), taken))
-        .collect();
     let made_of = |found: &cluster::Taken| Taken {
         on: NodeName::from(""),
         state: state::Saved(Vec::new()),
@@ -2892,8 +2888,8 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             .cloned()
             .unwrap_or_else(|| point.to_owned())
     };
-    for point in &agreed.points {
-        let found = taken.get(carrier(&point.id).as_str());
+    for point in agreed.table::<Points>().in_order() {
+        let found = agreed.table::<PointsTaken>().get(&carrier(&point.id));
         let (shape, _) = shape(point.shape.as_ref());
         state.points.insert(
             point.id.as_str().into(),
@@ -2918,7 +2914,7 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             },
         );
     }
-    for found in &agreed.taken {
+    for found in agreed.table::<PointsTaken>().in_order() {
         if state
             .points
             .contains_key(&PointId::from(found.point.as_str()))
@@ -3092,6 +3088,15 @@ mod tests {
         assert!(said.load(std::sync::atomic::Ordering::SeqCst), "said once");
     }
     use super::*;
+
+    /// `rest` with what was taken of points put in its order.
+    fn taken_in(rest: cluster::State, taken: Vec<cluster::PointTaken>) -> Agreed {
+        let mut agreed = Agreed::from(rest);
+        for taken in taken {
+            let Ok(_) = agreed.put::<PointsTaken>(taken);
+        }
+        agreed
+    }
 
     #[test]
     fn a_granted_place_stays_this_worker_s_to_watch_until_the_agreed_state_holds_it() {
@@ -3604,26 +3609,28 @@ mod tests {
                 name: Some(stored_layer_name::Name::State(point.into())),
             })
         };
-        let agreed = Agreed::from(cluster::State {
-            machines: vec![cluster::Placed {
-                id: "mch_a".into(),
-                from: Some("pnt_a".into()),
+        let agreed = taken_in(
+            cluster::State {
+                machines: vec![cluster::Placed {
+                    id: "mch_a".into(),
+                    from: Some("pnt_a".into()),
+                    ..Default::default()
+                }],
+                segments: vec![cluster::Segment {
+                    on: "storage-1".into(),
+                    at: 0,
+                    r#use: Some(segment::Use::Sealed(segment::Sealed {
+                        layer: state_of("pnt_a"),
+                    })),
+                }],
                 ..Default::default()
-            }],
-            taken: vec![cluster::PointTaken {
+            },
+            vec![cluster::PointTaken {
                 point: "pnt_a".into(),
                 kept: true,
                 ..Default::default()
             }],
-            segments: vec![cluster::Segment {
-                on: "storage-1".into(),
-                at: 0,
-                r#use: Some(segment::Use::Sealed(segment::Sealed {
-                    layer: state_of("pnt_a"),
-                })),
-            }],
-            ..Default::default()
-        });
+        );
         let mut state = from_cluster(&agreed, &fitted());
         let point = PointId::from("pnt_a");
         assert_eq!(state.state_segments(&point).unwrap().len(), 1);
@@ -3641,12 +3648,15 @@ mod tests {
 
     #[test]
     fn a_point_a_move_took_is_known_here_so_that_its_state_can_be_kept() {
-        let agreed = Agreed::from(cluster::State {
-            machines: vec![cluster::Placed {
-                id: "mch_a".into(),
+        let agreed = taken_in(
+            cluster::State {
+                machines: vec![cluster::Placed {
+                    id: "mch_a".into(),
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            taken: vec![
+            },
+            vec![
                 cluster::PointTaken {
                     point: "mch_a.18ed".into(),
                     ..Default::default()
@@ -3656,8 +3666,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            ..Default::default()
-        });
+        );
         let state = from_cluster(&agreed, &fitted());
         let moving = &state.points[&PointId::from("mch_a.18ed")];
         assert_eq!(moving.of, MachineId::from("mch_a"));
@@ -3682,18 +3691,20 @@ mod tests {
                 ..Default::default()
             })),
         };
-        let agreed = Agreed::from(cluster::State {
-            machines: vec![cluster::Placed {
-                id: "mch_a".into(),
-                from: Some("pnt_a".into()),
+        let agreed = taken_in(
+            cluster::State {
+                machines: vec![cluster::Placed {
+                    id: "mch_a".into(),
+                    from: Some("pnt_a".into()),
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            taken: vec![cluster::PointTaken {
+            },
+            vec![cluster::PointTaken {
                 point: "pnt_a".into(),
                 ..Default::default()
             }],
-            ..Default::default()
-        });
+        );
         let segment = from_cluster(&agreed, &fitted()).segment;
         let agreed = Agreed::from(cluster::State {
             segments: vec![held(0, "pnt_gone"), held(segment, "pnt_a")],
