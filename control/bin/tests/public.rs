@@ -655,11 +655,16 @@ async fn networks_ranges_ports_and_gateways_are_answered_from_the_state_held() {
             .await
             .unwrap()
             .into_inner();
-        assert!(
-            listed
-                .ranges
-                .iter()
-                .any(|range| range.name == "edge" && range.held.len() == 1),
+        let listed_held: Vec<(String, String)> = listed
+            .ranges
+            .iter()
+            .filter(|range| range.name == "edge")
+            .flat_map(|range| &range.held)
+            .map(|held| (held.address.clone(), held.by.clone()))
+            .collect();
+        assert_eq!(
+            listed_held,
+            [("203.0.113.1".to_owned(), "ingress-0".to_owned())],
             "the list holds the holder too"
         );
     })

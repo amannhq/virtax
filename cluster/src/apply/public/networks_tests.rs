@@ -604,3 +604,183 @@ fn a_port_pointed_elsewhere_keeps_its_place() {
         Some(None)
     );
 }
+
+fn named(name: &str) -> Option<model::Described> {
+    Some(model::Described {
+        name: Some(String::from(name)),
+        ..Default::default()
+    })
+}
+
+fn blocks() -> Option<model::AddressBlocks> {
+    Some(model::AddressBlocks {
+        blocks: vec![String::from("10.0.0.0/8")],
+    })
+}
+
+/// A port, a gateway and a network to change, each held with something the
+/// changes below set otherwise.
+fn to_change() -> State {
+    let mut state = State::default();
+    let Ok(_) = state.put::<Ports>(port("p-1", Some("m-1")));
+    let Ok(_) = state.put::<Gateways>(kept_gateway("g-1", Some("m-1"), &["k-1", "k-2"]));
+    let Ok(_) = state.put::<Networks>(model::Network {
+        id: String::from("n-1"),
+        ..Default::default()
+    });
+    state
+}
+
+fn port_row(state: &State) -> proto::PublicPort {
+    state
+        .table::<Ports>()
+        .get(&String::from("p-1"))
+        .cloned()
+        .expect("the port")
+}
+
+fn gateway_row(state: &State) -> proto::Gateway {
+    state
+        .table::<Gateways>()
+        .get(&String::from("g-1"))
+        .and_then(|kept| kept.gateway.clone())
+        .expect("the gateway")
+}
+
+/// Every write in place of a port, a gateway or a network answers the row
+/// as the write left it, with each part the change sets.
+#[test]
+fn a_write_in_place_answers_the_row_it_wrote() {
+    type Check = Box<dyn Fn(&State, Outcome)>;
+    let cases: Vec<(&str, Change, Check)> = vec![
+        (
+            "update_port",
+            Change::UpdatePort(proto::UpdatePort {
+                port: String::from("p-1"),
+                described: named("web"),
+            }),
+            Box::new(|state, outcome| {
+                let answered: proto::PublicPort = done(outcome);
+                assert_eq!(answered.name, "web");
+                assert_eq!(answered, port_row(state));
+            }),
+        ),
+        (
+            "point_port",
+            Change::PointPort(proto::PointPort {
+                port: String::from("p-1"),
+                to: None,
+            }),
+            Box::new(|state, outcome| {
+                let answered: proto::PublicPort = done(outcome);
+                assert_eq!(answered.to, None);
+                assert_eq!(answered, port_row(state));
+            }),
+        ),
+        (
+            "allow_port",
+            Change::AllowPort(proto::AllowPort {
+                port: String::from("p-1"),
+                from: blocks(),
+            }),
+            Box::new(|state, outcome| {
+                let answered: proto::PublicPort = done(outcome);
+                assert_eq!(answered.from, ["10.0.0.0/8"]);
+                assert_eq!(answered, port_row(state));
+            }),
+        ),
+        (
+            "update_gateway",
+            Change::UpdateGateway(proto::UpdateGateway {
+                gateway: String::from("g-1"),
+                described: named("shell"),
+            }),
+            Box::new(|state, outcome| {
+                let answered: proto::Gateway = done(outcome);
+                assert_eq!(answered.name, "shell");
+                assert_eq!(answered, gateway_row(state));
+            }),
+        ),
+        (
+            "point_gateway",
+            Change::PointGateway(proto::PointGateway {
+                gateway: String::from("g-1"),
+                to: None,
+            }),
+            Box::new(|state, outcome| {
+                let answered: proto::Gateway = done(outcome);
+                assert_eq!(answered.to, None);
+                assert_eq!(answered, gateway_row(state));
+            }),
+        ),
+        (
+            "allow_gateway",
+            Change::AllowGateway(proto::AllowGateway {
+                gateway: String::from("g-1"),
+                from: blocks(),
+            }),
+            Box::new(|state, outcome| {
+                let answered: proto::Gateway = done(outcome);
+                assert_eq!(answered.from, ["10.0.0.0/8"]);
+                assert_eq!(answered, gateway_row(state));
+            }),
+        ),
+        (
+            "authorize",
+            Change::AuthorizeSshKey(proto::AuthorizeSshKey {
+                gateway: String::from("g-1"),
+                key: Some(proto::NewSshKey {
+                    id: String::from("k-3"),
+                    key: String::from("ssh-ed25519 three"),
+                    fingerprint: String::from("SHA256:k-3"),
+                    users: vec![String::from("root")],
+                    ..Default::default()
+                }),
+            }),
+            Box::new(|state, outcome| {
+                let answered: proto::SshKey = done(outcome);
+                assert_eq!(answered.id, "k-3");
+                assert_eq!(answered.users, ["root"]);
+                assert_eq!(gateway_row(state).keys.last(), Some(&answered));
+            }),
+        ),
+        (
+            "revoke",
+            Change::RevokeSshKey(proto::RevokeSshKey {
+                gateway: String::from("g-1"),
+                key: String::from("k-1"),
+            }),
+            Box::new(|state, outcome| {
+                let answered: proto::Revoked = done(outcome);
+                assert_eq!(answered.revoked, "k-1");
+                let keys: Vec<String> = gateway_row(state)
+                    .keys
+                    .iter()
+                    .map(|key| key.id.clone())
+                    .collect();
+                assert_eq!(keys, ["k-2"]);
+            }),
+        ),
+        (
+            "update_network",
+            Change::UpdateNetwork(proto::UpdateNetwork {
+                network: String::from("n-1"),
+                described: named("front"),
+            }),
+            Box::new(|state, outcome| {
+                let answered: model::Network = done(outcome);
+                assert_eq!(answered.name, "front");
+                assert_eq!(
+                    Some(&answered),
+                    state.table::<Networks>().get(&String::from("n-1"))
+                );
+            }),
+        ),
+    ];
+    for (name, change, check) in cases {
+        let mut state = to_change();
+        let outcome = applied(&mut state, change);
+        eprintln!("checking {name}");
+        check(&state, outcome);
+    }
+}
