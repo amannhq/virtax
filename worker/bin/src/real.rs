@@ -3435,6 +3435,14 @@ mod tests {
             }],
             ..Default::default()
         });
+        let mut agreed = agreed;
+        for (id, size) in [("dsk_z", 1 << 20), ("dsk_a", 3 << 30)] {
+            let Ok(_) = agreed.put::<virtax_cluster::state::Disks>(model::Disk {
+                id: id.into(),
+                size,
+                ..Default::default()
+            });
+        }
         let fitted = Fitted {
             kernel: "/kernel".into(),
             command_line: "plain".into(),
@@ -3470,7 +3478,7 @@ mod tests {
             state.making[&VolumeName::from("dsk_a")].step,
             Step::Resolve(state::Image {
                 image: "alpine".into(),
-                size: 0,
+                size: 3 << 30,
                 credentials: None,
             })
         );

@@ -120,12 +120,7 @@ impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        self.state()
-            .table::<Disks>()
-            .get(&request.disk)
-            .cloned()
-            .map(Response::new)
-            .ok_or_else(|| no_such_disk(&request.disk))
+        got(&self.state(), &request.disk).map(Response::new)
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
@@ -151,11 +146,7 @@ impl Service for Api {
         let id = request.disk;
         self.cluster
             .repository()
-            .until(|state| match state.table::<Disks>().get(&id) {
-                None => Some(Err(no_such_disk(&id))),
-                Some(disk) if disk.ready || disk.failed.is_some() => Some(Ok(disk.clone())),
-                Some(_) => None,
-            })
+            .until(|state| settled(state, &id))
             .await
             .unwrap_or_else(|| Err(Status::unavailable("this node stopped")))
             .map(Response::new)
@@ -174,6 +165,25 @@ impl Service for Api {
                     removed: removed.removed,
                 })
             })
+    }
+}
+
+/// The disk `id`, as `state` holds it.
+fn got(state: &virtax_cluster::state::State, id: &str) -> Result<Disk, Status> {
+    state
+        .table::<Disks>()
+        .get(&id.to_owned())
+        .cloned()
+        .ok_or_else(|| no_such_disk(id))
+}
+
+/// The disk `id` once it is ready or failed in `state`; refused when there
+/// is no such disk; nothing while it is still being made.
+fn settled(state: &virtax_cluster::state::State, id: &str) -> Option<Result<Disk, Status>> {
+    match state.table::<Disks>().get(&id.to_owned()) {
+        None => Some(Err(no_such_disk(id))),
+        Some(disk) if disk.ready || disk.failed.is_some() => Some(Ok(disk.clone())),
+        Some(_) => None,
     }
 }
 

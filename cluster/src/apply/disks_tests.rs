@@ -219,3 +219,82 @@ fn a_point_made_ready_makes_its_disks_ready_even_one_said_failed() {
         "the point's settle writes its disk ready"
     );
 }
+
+fn reported(what: proto::reported::Reported) -> Change {
+    Change::Reported(proto::Reported {
+        reported: Some(what),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn every_write_of_a_disk_in_place_keeps_its_place() {
+    use proto::reported::Reported as R;
+    let mut state = three();
+    let placed = |state: &State| -> Vec<(String, bool, Option<String>, Option<String>)> {
+        state
+            .table::<Disks>()
+            .in_order()
+            .map(|disk| {
+                (
+                    disk.id.clone(),
+                    disk.ready,
+                    disk.waiting.clone(),
+                    disk.failed.clone(),
+                )
+            })
+            .collect()
+    };
+    done(
+        &mut state,
+        reported(R::DiskWaiting(proto::reported::DiskWaiting {
+            disk: String::from("dsk_c"),
+            why: Some(String::from("the pool is full")),
+        })),
+    );
+    done(
+        &mut state,
+        reported(R::DiskWaiting(proto::reported::DiskWaiting {
+            disk: String::from("dsk_a"),
+            why: Some(String::from("the pool is full")),
+        })),
+    );
+    let waiting = Some(String::from("the pool is full"));
+    assert_eq!(
+        placed(&state),
+        [
+            (String::from("dsk_c"), false, waiting.clone(), None),
+            (String::from("dsk_a"), false, waiting.clone(), None),
+            (String::from("dsk_b"), false, None, None),
+        ]
+    );
+    done(
+        &mut state,
+        reported(R::Ready(proto::ReadyDisk {
+            disk: String::from("dsk_c"),
+            size: 2 << 30,
+            says: None,
+        })),
+    );
+    done(
+        &mut state,
+        reported(R::Failed(proto::reported::Failed {
+            failed: String::from("dsk_a"),
+            why: String::from("the registry went away"),
+        })),
+    );
+    assert_eq!(
+        placed(&state),
+        [
+            (String::from("dsk_c"), true, None, None),
+            (
+                String::from("dsk_a"),
+                false,
+                waiting,
+                Some(String::from("the registry went away"))
+            ),
+            (String::from("dsk_b"), false, None, None),
+        ],
+        "made ready (its reason to wait forgotten) and failed, each where it was"
+    );
+}

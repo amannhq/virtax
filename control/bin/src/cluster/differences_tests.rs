@@ -452,3 +452,64 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
         )]
     );
 }
+
+/// Disks made out of the order of their ids, several changed in one change:
+/// their events come as `paired` gave them on lists, those changed by id,
+/// then those gone by id, whatever order the disks were made in.
+#[test]
+fn several_disks_changed_at_once_are_told_by_id_whatever_order_they_were_made_in() {
+    use virtax_control_api::cluster::{Changed, DiskCreated, DiskReady, DiskRemoved};
+    let mut before = State::default();
+    for id in ["dsk_c", "dsk_a", "dsk_e", "dsk_b"] {
+        let Ok(_) = before.put::<Disks>(virtax_machine::proto::Disk {
+            id: String::from(id),
+            ..Default::default()
+        });
+    }
+    let mut after = before.clone();
+    after.update::<Disks, _>(&String::from("dsk_c"), |disk| disk.ready = true);
+    after.update::<Disks, _>(&String::from("dsk_a"), |disk| disk.size = 2);
+    after.delete::<Disks>(&String::from("dsk_e"));
+    after.delete::<Disks>(&String::from("dsk_b"));
+    for id in ["dsk_d", "dsk_aa"] {
+        let Ok(_) = after.put::<Disks>(virtax_machine::proto::Disk {
+            id: String::from(id),
+            ..Default::default()
+        });
+    }
+    let told: Vec<What> = differences(&before, &after)
+        .into_iter()
+        .filter(|what| {
+            matches!(
+                what,
+                What::DiskCreated(_) | What::DiskReady(_) | What::DiskRemoved(_)
+            ) || matches!(what, What::Changed(changed) if changed.of() == Of::Disk)
+        })
+        .collect();
+    let disk = String::from;
+    assert_eq!(
+        told,
+        [
+            What::Changed(Changed {
+                of: Of::Disk as i32,
+                id: disk("dsk_a"),
+                gone: false,
+            }),
+            What::DiskCreated(DiskCreated {
+                disk: disk("dsk_aa")
+            }),
+            What::DiskReady(DiskReady {
+                disk: disk("dsk_c")
+            }),
+            What::DiskCreated(DiskCreated {
+                disk: disk("dsk_d")
+            }),
+            What::DiskRemoved(DiskRemoved {
+                disk: disk("dsk_b")
+            }),
+            What::DiskRemoved(DiskRemoved {
+                disk: disk("dsk_e")
+            }),
+        ]
+    );
+}
