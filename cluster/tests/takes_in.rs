@@ -62,7 +62,7 @@ fn unpacked(name: &str, into: &Path) -> PathBuf {
 /// The rows of every kind the run of `seed` at `rules` leaves at this build.
 fn last_rows(seed: u64, rules: u32) -> std::collections::BTreeMap<&'static str, usize> {
     let mut state = adapter::hold_whole(&generator::start(rules, seed));
-    for change in generator::generated(seed, 1_500) {
+    for change in generator::generated(seed, 1_500, rules) {
         adapter::apply(&mut state, change);
     }
     takes_in::rows(&prost::Message::encode_to_vec(&adapter::whole(&state)))
@@ -126,7 +126,7 @@ async fn the_keep_of_the_released_build_is_taken_in_with_every_row_of_the_seeds_
             "{name}: {:#?}",
             report.lines
         );
-        let changes = generator::generated(seed, 1_500).len();
+        let changes = generator::generated(seed, 1_500, rules).len();
         assert_eq!(report.replayed as usize, changes - applied, "{name}");
         assert!(report.unchanged, "{name}");
     }
@@ -236,7 +236,7 @@ async fn the_keep_of_a_worker_of_the_released_build_is_taken_in_and_every_kind_o
         "{:#?}",
         report.lines
     );
-    let changes = generator::generated(seed, 1_500).len();
+    let changes = generator::generated(seed, 1_500, rules).len();
     assert_eq!(report.replayed as usize, changes - applied);
     assert_eq!(
         (report.control, report.learner),
@@ -335,7 +335,7 @@ fn writer(
                     .await
                     .expect("installed");
                 let mut index = 1;
-                for batch in generator::generated(7, 1_500).chunks(20).cycle() {
+                for batch in generator::generated(7, 1_500, 4).chunks(20).cycle() {
                     if stop.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
