@@ -5,7 +5,8 @@
 //! test there: `VIRTAX_WRITE_BASE_BYTES=1 cargo test -p virtax-cluster
 //! --test base_bytes -- --nocapture` prints one line for each change. The
 //! state is compared written out the one fixed way (see `canonical`), and no
-//! assertion prints it. The lines below were written by 9e7374e1.
+//! assertion prints it. The lines below were written by 9e7374e1 and again,
+//! the same, by 79f6c080.
 
 #[path = "same_state/canonical.rs"]
 mod canonical;
