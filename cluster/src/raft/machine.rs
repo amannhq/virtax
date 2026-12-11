@@ -24,6 +24,9 @@ use crate::{Agreed, Position, apply};
 pub struct Current {
     pub at: Position,
     pub state: Arc<State>,
+    /// Which copy this is, and what the changes since the copies handed
+    /// before touched.
+    pub lineage: crate::lineage::Lineage,
 }
 
 pub struct Shared {
@@ -50,6 +53,7 @@ impl Shared {
             current: watch::Sender::new(Current {
                 at: Position(1),
                 state: Arc::new(state.into()),
+                lineage: crate::lineage::Lineage::alone(),
             }),
             agreed: crate::agreed::Sender::new(),
             stopped: watch::Sender::new(false),
@@ -74,6 +78,7 @@ impl Shared {
         self.current.send_replace(Current {
             at: Position(at),
             state: Arc::new(state.into()),
+            lineage: crate::lineage::Lineage::alone(),
         });
     }
 
@@ -208,6 +213,10 @@ pub struct Machine {
     /// that ended on an error, so that no change applied is ever left out of
     /// the batches a spare is brought up by.
     unpublished: Vec<(Change, apply::Collected)>,
+    /// What each change of [`Machine::unpublished`] touched, in order.
+    touched: Vec<crate::state::Touched>,
+    /// The lineage of the copies readers are handed.
+    following: crate::lineage::Following,
     /// How large the state was encoded when it was last kept, for
     /// [`compares`].
     kept_bytes: usize,
@@ -293,7 +302,7 @@ fn applied_one(
     told: &crate::told::Told,
     entry: EntryOf<Types>,
 ) -> io::Result<(Option<apply::Outcome>, Option<Agreed>)> {
-    applied_one_noting(kept, told, entry).map(|(outcome, agreed, _)| (outcome, agreed))
+    applied_one_noting(kept, told, entry).map(|(outcome, agreed, _, _)| (outcome, agreed))
 }
 
 /// Applies one entry as [`applied_one`] does, and says whether the
@@ -302,19 +311,36 @@ fn applied_one_noting(
     kept: &mut Kept,
     told: &crate::told::Told,
     entry: EntryOf<Types>,
-) -> io::Result<(Option<apply::Outcome>, Option<Agreed>, apply::Collected)> {
+) -> io::Result<(
+    Option<apply::Outcome>,
+    Option<Agreed>,
+    apply::Collected,
+    crate::state::Touched,
+)> {
     let at = entry.log_id.index;
     let applied = match entry.payload {
-        EntryPayload::Blank => (None, None, apply::Collected::Nothing),
+        EntryPayload::Blank => (
+            None,
+            None,
+            apply::Collected::Nothing,
+            crate::state::Touched::default(),
+        ),
         EntryPayload::Membership(membership) => {
             kept.membership = StoredMembershipOf::<Types>::new(Some(entry.log_id), membership);
-            (None, None, apply::Collected::Nothing)
+            (
+                None,
+                None,
+                apply::Collected::Nothing,
+                crate::state::Touched::default(),
+            )
         }
         EntryPayload::Normal(proposal) => {
             let change = Change::decode(proposal.change.as_slice()).map_err(io)?;
             let repeats = crate::told::repeats(&kept.state, &change);
             let apply::Noted {
-                outcome, collected, ..
+                outcome,
+                collected,
+                touched,
             } = apply::apply_noting(&mut kept.state, change.clone());
             (
                 Some(told.answered(&change, &repeats, outcome)),
@@ -324,6 +350,7 @@ fn applied_one_noting(
                     trace: proposal.trace.map(Into::into),
                 }),
                 collected,
+                touched,
             )
         }
     };
@@ -483,9 +510,11 @@ impl Machine {
                 "the state is brought from where it was kept to what was applied"
             );
         }
+        let following = crate::lineage::Following::default();
         let (current, _) = watch::channel(Current {
             at: Position(kept.applied.as_ref().map_or(0, |id| id.index)),
             state: Arc::new(kept.state.clone()),
+            lineage: following.lineage(),
         });
         let kept_at = log.kept();
         let rules = log.rules();
@@ -520,6 +549,8 @@ impl Machine {
             spares: Vec::new(),
             batches: std::collections::VecDeque::new(),
             unpublished: Vec::new(),
+            touched: Vec::new(),
+            following,
             kept_bytes: 0,
             compared: None,
             bringing_up: true,
@@ -664,6 +695,7 @@ impl Machine {
         self.behind = false;
         self.batches.clear();
         self.unpublished.clear();
+        self.touched.clear();
         for (_, spare) in self.spares.drain(..) {
             self.dropper.hand(spare);
         }
@@ -672,6 +704,7 @@ impl Machine {
         let replaced = self.shared.current.send_replace(Current {
             at: Position(self.kept.applied.as_ref().map_or(0, |id| id.index)),
             state: Arc::new(self.kept.state.clone()),
+            lineage: self.following.anew(),
         });
         self.dropper.hand(replaced.state);
     }
@@ -691,6 +724,7 @@ impl Machine {
     /// for the second apply before it saw its answer.
     fn hand_over(&mut self) {
         let batch = std::mem::take(&mut self.unpublished);
+        let lineage = self.following.stepped(std::mem::take(&mut self.touched));
         let at = self.kept.applied.as_ref().map_or(0, |id| id.index);
         self.rules
             .store(crate::rules_of(&self.kept.state), Ordering::Release);
@@ -698,6 +732,7 @@ impl Machine {
         let replaced = self.shared.current.send_replace(Current {
             at: Position(at),
             state,
+            lineage,
         });
         self.spares.push((replaced.at.0, replaced.state));
         if self.spares.len() > SPARES {
@@ -876,11 +911,12 @@ impl RaftStateMachine<Types> for Machine {
                 }
                 continue;
             }
-            let (outcome, told, collected) =
+            let (outcome, told, collected, touched) =
                 applied_one_noting(&mut self.kept, &self.shared.told, entry)?;
             if let Some(told) = &told {
                 self.unpublished.push((told.change.clone(), collected));
             }
+            self.touched.push(touched);
             agreed.extend(told);
             self.since_kept += 1;
             if let Some(responder) = responder {

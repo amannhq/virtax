@@ -171,7 +171,7 @@ pub use table::{
     Changed, Clash, ClashOf, Cost, Cursor, Entries, Field, Has, Index, Indexes, Kind, NoIndexes,
     Paged, Pairs, Table, Untaken, Values,
 };
-pub use touched::{Placed, Rows, Touched, Written, Wrote};
+pub use touched::{Placed, Rows, Since, Touched, TouchedKeys, Written, Wrote};
 pub use volumes::{LayerKey, Layers, VolumeByHolder, VolumeByLayer, Volumes};
 
 #[cfg(test)]

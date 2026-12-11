@@ -417,6 +417,12 @@ pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
     }
 }
 
+/// Applies one of `node`'s own changes as [`apply_own_noting`] does.
+#[cfg(test)]
+pub(crate) fn apply_own(state: &mut State, change: proto::Change, node: &str) -> Outcome {
+    apply_own_noting(state, change, node).0
+}
+
 /// Applies one of `node`'s own changes, still on its way to agreement, to a
 /// copy of the agreed state, as the agreed change will be applied. A report
 /// that a layer is whole or a point's state kept, naming its places, is
@@ -425,7 +431,12 @@ pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
 /// Neither its sequence nor whether `node` may report it is judged here: a
 /// report the cluster will answer as one it applied before is in the view
 /// until it leaves it. Every other change is applied as it is.
-pub(crate) fn apply_own(state: &mut State, change: proto::Change, node: &str) -> Outcome {
+/// Says what it wrote to the state's tables beside its outcome.
+pub(crate) fn apply_own_noting(
+    state: &mut State,
+    change: proto::Change,
+    node: &str,
+) -> (Outcome, crate::state::Touched) {
     let own = match &change.change {
         Some(Change::Reported(reported))
             if reported.by.is_empty()
@@ -440,7 +451,10 @@ pub(crate) fn apply_own(state: &mut State, change: proto::Change, node: &str) ->
                 ..reported.clone()
             }
         }
-        _ => return apply_to(state, change),
+        _ => {
+            let noted = apply_noting(state, change);
+            return (noted.outcome, noted.touched);
+        }
     };
     let outcome = match self::reported(state, own) {
         Ok(answer) => {
@@ -449,8 +463,7 @@ pub(crate) fn apply_own(state: &mut State, change: proto::Change, node: &str) ->
         }
         Err(refusal) => Outcome::Refused(refusal),
     };
-    drop(state.take_touched());
-    outcome
+    (outcome, state.take_touched())
 }
 
 /// Applies `change` again to a copy that is where the state was when the
