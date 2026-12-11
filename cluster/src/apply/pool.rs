@@ -44,10 +44,7 @@ fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
                         .iter()
                         .any(|region| region.layers.contains(name))
                 })
-            }) || state
-                .table::<crate::state::Regions>()
-                .in_order()
-                .any(|row| row.region.layers.contains(name))
+            }) || state.derived().names_memory(name)
         }
         Some(Name::State(point)) => point_known(state, point),
         None => true,
@@ -110,6 +107,7 @@ struct Referenced<'a> {
     disks: HashSet<&'a str, Quickly>,
     images: &'a Table<Images>,
     memory: HashSet<&'a str, Quickly>,
+    derived: &'a crate::state::Derived,
     states: HashSet<&'a str, Quickly>,
 }
 
@@ -118,7 +116,7 @@ struct Referrers<'a> {
     volumes: &'a [proto::Volume],
     images: &'a Table<Images>,
     taken: &'a [proto::PointTaken],
-    regions: &'a crate::state::Table<crate::state::Regions>,
+    derived: &'a crate::state::Derived,
     points: &'a [super::model::Point],
     carried: &'a HashMap<String, String>,
 }
@@ -136,11 +134,6 @@ impl<'a> Referenced<'a> {
             .filter_map(|taken| taken.taken.as_ref())
             .flat_map(|made| made.memory.iter())
             .flat_map(|region| region.layers.iter().map(String::as_str))
-            .chain(
-                by.regions
-                    .in_order()
-                    .flat_map(|row| row.region.layers.iter().map(String::as_str)),
-            )
             .collect();
         let states = by
             .points
@@ -153,6 +146,7 @@ impl<'a> Referenced<'a> {
             disks,
             images: by.images,
             memory,
+            derived: by.derived,
             states,
         }
     }
@@ -160,7 +154,9 @@ impl<'a> Referenced<'a> {
     fn holds(&self, layer: &proto::StoredLayerName) -> bool {
         match layer.name.as_ref() {
             Some(Name::Disk(name)) => self.disks.contains(name.as_str()) || self.images.names(name),
-            Some(Name::Memory(name)) => self.memory.contains(name.as_str()),
+            Some(Name::Memory(name)) => {
+                self.memory.contains(name.as_str()) || self.derived.names_memory(name)
+            }
             Some(Name::State(point)) => self.states.contains(point.as_str()),
             None => true,
         }
@@ -205,14 +201,14 @@ pub(crate) fn replace_all(
 /// storage began after it told.
 pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> super::Applied {
     let images = state.table::<Images>().clone();
-    let regions = state.table::<crate::state::Regions>().clone();
-    local_agreed(state.agreed_mut(), &images, &regions, by, local)
+    let derived = state.derived().clone();
+    local_agreed(state.agreed_mut(), &images, &derived, by, local)
 }
 
 fn local_agreed(
     state: &mut proto::State,
     images: &Table<Images>,
-    regions: &crate::state::Table<crate::state::Regions>,
+    derived: &crate::state::Derived,
     by: &str,
     local: &proto::reported::Local,
 ) -> super::Applied {
@@ -225,7 +221,7 @@ fn local_agreed(
         volumes: &state.volumes,
         images,
         taken: &state.taken,
-        regions,
+        derived,
         points: &state.points,
         carried: &state.carried,
     });
@@ -275,8 +271,8 @@ pub fn collect(state: &mut State) -> Collected {
     super::images::forget_unmade(state);
     let images = state.table::<Images>().clone();
     let members = state.table::<crate::state::Members>().clone();
-    let regions = state.table::<crate::state::Regions>().clone();
-    collect_agreed(state.agreed_mut(), &images, &members, &regions, sizes)
+    let derived = state.derived().clone();
+    collect_agreed(state.agreed_mut(), &images, &members, &derived, sizes)
 }
 
 /// The collection of what nothing keeps, once the points and images are
@@ -285,7 +281,7 @@ fn collect_agreed(
     state: &mut proto::State,
     images: &Table<Images>,
     members: &crate::state::Table<crate::state::Members>,
-    regions: &crate::state::Table<crate::state::Regions>,
+    derived: &crate::state::Derived,
     sizes: (usize, usize, u64, usize, usize),
 ) -> Collected {
     let mut changed = false;
@@ -293,7 +289,7 @@ fn collect_agreed(
         volumes: &state.volumes,
         images,
         taken: &state.taken,
-        regions,
+        derived,
         points: &state.points,
         carried: &state.carried,
     });

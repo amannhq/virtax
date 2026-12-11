@@ -217,6 +217,15 @@ impl Derived {
 /// request of P8 that converts the last such kind opens both to the crate,
 /// for the pool's collection.
 impl Derived {
+    /// Whether a row of a converted kind names the memory layer `name`: a
+    /// machine's region does, counted as regions are written, so nothing
+    /// walks the regions to ask.
+    pub(crate) fn names_memory(&self, name: &str) -> bool {
+        self.layers.holds(&LayerRef::Memory(name.to_owned()))
+    }
+}
+
+impl Derived {
     /// Whether some row of a converted kind refers to `layer`.
     #[cfg(test)]
     pub(super) fn referenced(&self, layer: &proto::StoredLayerName) -> bool {

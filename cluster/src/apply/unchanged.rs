@@ -124,7 +124,10 @@ fn gone(state: &proto::State, gone: &proto::reported::Gone) -> Option<Answer> {
         .then(|| Answer::of(&proto::Noted {}))
 }
 
-fn regions(state: &crate::state::State, regions: &proto::Regions) -> Option<Answer> {
+/// A report of `regions` that would leave the state as it is: the machine's
+/// rows are the last of all, in the report's order, and nothing else of the
+/// machine's is held.
+pub(super) fn regions(state: &crate::state::State, regions: &proto::Regions) -> Option<Answer> {
     if !state
         .machines
         .iter()

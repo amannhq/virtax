@@ -3823,6 +3823,9 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         }
         Some(Reported::Regions(regions)) => {
             machine_at(state, &regions.machine)?;
+            if unchanged::regions(state, &regions).is_some() {
+                return noted();
+            }
             forget_regions(state, &regions.machine);
             for (ordinal, region) in (0u64..).zip(regions.are) {
                 let Ok(_) = state.put::<Regions>(Region {
