@@ -1,0 +1,8 @@
+# The raise to rules 5's frame: its seeded faults: name[@tests it must fail]|file|what it does|perl substitution
+fifth-asked-as-fourth@rules::fifth|cluster/src/rules.rs|the fifth rules are taken to be agreed at the fourth|s/crate::rules_of\(state\) >= fifth::RULES/crate::rules_of(state) >= 4/
+raise-past-every-node@rules::fifth|cluster/src/apply.rs|a raise is taken though some node cannot apply its rules|s/    if !crate::rules::all_can\(state, raise\.to\) \{/    if false \&\& !crate::rules::all_can(state, raise.to) {/
+raise-to-fifth-not-held@raft::machine::fifth_tests|cluster/src/raft/machine.rs|a node goes on past a raise to rules its build does not apply|s/            can_follow\(applies, raise\.to\)\.err\(\)/            None/
+tests-raise-lowers@rules::fifth|cluster/src/rules/fifth.rs|the tests' raise lowers rules newer than the fifth|s/raised_to\(state, RULES\.max\(crate::rules_of\(state\)\)\);/raised_to(state, RULES);/
+scan-blind-to-constants@rules::fifth|cluster/src/rules/fifth/tests.rs|a comparison of rules with a constant goes unseen|s/\(by_number \|\| compared_with_a_constant\(line\)\)/by_number/
+scan-blind-to-at-least-five@rules::fifth|cluster/src/rules/fifth/tests.rs|a comparison of rules at least 5 goes unseen|s/">=5", ">4",/">=4", ">4",/
+raise-does-not-raise@virtax-cluster/raise_five=a_log_raised_to_the_fifth_rules|cluster/src/rules/fifth.rs|the raise leaves the rules where they were|s/    state\.rules = to;/    state.rules = to.min(4);/
