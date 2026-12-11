@@ -3003,9 +3003,8 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
                 state::Image {
                     image: image.clone(),
                     size: agreed
-                        .disks
-                        .iter()
-                        .find(|disk| disk.id == making.disk)
+                        .table::<virtax_cluster::state::Disks>()
+                        .get(&making.disk)
                         .map_or(0, |disk| disk.size),
                     credentials: making
                         .credentials

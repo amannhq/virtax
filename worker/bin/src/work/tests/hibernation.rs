@@ -1840,7 +1840,12 @@ async fn copies_made_while_the_worker_was_stopped_are_both_ready_and_the_disk_st
     let ready = tokio::time::timeout(PATIENCE, async {
         loop {
             let (_, agreed) = staged.control.repository().agreed();
-            let ready = |id: &str| agreed.disks.iter().any(|disk| disk.id == id && disk.ready);
+            let ready = |id: &str| {
+                agreed
+                    .table::<virtax_cluster::state::Disks>()
+                    .get(&String::from(id))
+                    .is_some_and(|disk| disk.ready)
+            };
             if ready("dsk-ahead-1") && ready("dsk-ahead-2") {
                 return;
             }
@@ -1911,7 +1916,12 @@ async fn a_point_asked_for_while_the_worker_is_two_layers_behind_is_taken_and_ev
     let ready = tokio::time::timeout(PATIENCE, async {
         loop {
             let (_, agreed) = staged.control.repository().agreed();
-            let disk = |id: &str| agreed.disks.iter().any(|disk| disk.id == id && disk.ready);
+            let disk = |id: &str| {
+                agreed
+                    .table::<virtax_cluster::state::Disks>()
+                    .get(&String::from(id))
+                    .is_some_and(|disk| disk.ready)
+            };
             let point = agreed
                 .points
                 .iter()
@@ -1978,7 +1988,12 @@ async fn a_hibernation_asked_for_while_the_worker_is_two_layers_behind_leaves_ev
     let ready = tokio::time::timeout(PATIENCE, async {
         loop {
             let (_, agreed) = staged.control.repository().agreed();
-            let disk = |id: &str| agreed.disks.iter().any(|disk| disk.id == id && disk.ready);
+            let disk = |id: &str| {
+                agreed
+                    .table::<virtax_cluster::state::Disks>()
+                    .get(&String::from(id))
+                    .is_some_and(|disk| disk.ready)
+            };
             if disk("dsk-sleepy-1") && disk("dsk-sleepy-2") {
                 return;
             }
@@ -2021,7 +2036,12 @@ async fn a_hibernation_asked_for_while_two_layers_behind_waits_to_hear_what_its_
     let ready = tokio::time::timeout(PATIENCE, async {
         loop {
             let (_, agreed) = staged.control.repository().agreed();
-            let disk = |id: &str| agreed.disks.iter().any(|disk| disk.id == id && disk.ready);
+            let disk = |id: &str| {
+                agreed
+                    .table::<virtax_cluster::state::Disks>()
+                    .get(&String::from(id))
+                    .is_some_and(|disk| disk.ready)
+            };
             if disk("dsk-told-late-1") && disk("dsk-told-late-2") {
                 return;
             }
@@ -2085,7 +2105,12 @@ async fn a_hibernation_whose_storage_server_says_too_late_what_it_writes_holds_n
     let ready = tokio::time::timeout(PATIENCE, async {
         loop {
             let (_, agreed) = staged.control.repository().agreed();
-            let disk = |id: &str| agreed.disks.iter().any(|disk| disk.id == id && disk.ready);
+            let disk = |id: &str| {
+                agreed
+                    .table::<virtax_cluster::state::Disks>()
+                    .get(&String::from(id))
+                    .is_some_and(|disk| disk.ready)
+            };
             if disk("dsk-unsaid-1") && disk("dsk-unsaid-2") {
                 return;
             }

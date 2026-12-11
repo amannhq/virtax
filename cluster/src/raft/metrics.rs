@@ -436,7 +436,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                 }
                 let (_, state) = repository.agreed();
                 let (mut making, mut ready, mut failed, mut frozen) = (0u64, 0u64, 0u64, 0u64);
-                for disk in &state.disks {
+                for disk in state.table::<crate::state::Disks>().in_order() {
                     if disk.failed.is_some() {
                         failed += 1;
                     } else if disk.frozen {

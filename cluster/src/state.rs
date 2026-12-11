@@ -94,11 +94,13 @@ use crate::proto;
 
 pub mod declare;
 pub mod derived;
+pub mod disks;
 pub mod kinds;
 pub mod table;
 pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef};
+pub use disks::Disks;
 pub use kinds::{Accounts, Feeds, Held, Holding, Tables, Unreadable};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;

@@ -8,7 +8,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status};
 use virtax_cluster::proto::{
     Control, DrainNode, ExcludeNode, IncludeNode, JoinNode, LeaveNode, Left, Member, NodeKind,
-    State, UndrainNode, change::Change, learner,
+    UndrainNode, change::Change, learner,
 };
 use virtax_cluster::{Ingress, NodeAddress, NodeName, Worker};
 use virtax_control_api::cluster::cluster_server::Cluster as Service;
@@ -518,7 +518,10 @@ mod pool;
 #[cfg(test)]
 mod pool_tests;
 
-pub fn differences(before: &State, after: &State) -> Vec<event::What> {
+pub fn differences(
+    before: &virtax_cluster::state::State,
+    after: &virtax_cluster::state::State,
+) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
         Changed, DiskCreated, DiskReady, DiskRemoved, MachineCalledOff, MachineCreated,
@@ -586,7 +589,8 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
         }
     }
 
-    let disks = paired(&before.disks, &after.disks, |d| &d.id);
+    use virtax_cluster::state::{Disks, Table};
+    let disks = Table::paired(before.table::<Disks>(), after.table::<Disks>());
     for &(id, was, disk) in &disks.changed {
         match was {
             None => events.push(What::DiskCreated(DiskCreated {

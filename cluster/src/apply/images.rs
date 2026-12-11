@@ -1,6 +1,6 @@
 use super::{
-    Answer, Applied, Refusal, chain_layer, disk_at, disk_layer, malformed, model, noted, proto,
-    stored, volume_at,
+    Answer, Applied, Refusal, chain_layer, changed_disk, disk_at, disk_layer, malformed, model,
+    noted, proto, stored, update_disk, volume_at,
 };
 use crate::state::State;
 use proto::chain_layer::Is;
@@ -150,8 +150,8 @@ fn frozen_first<'a>(state: &'a proto::State, disk: &str) -> Option<&'a str> {
         .map(|layer| layer.layer.as_str())
 }
 
-pub fn resolved(state: &mut proto::State, resolved: proto::reported::Resolved) -> Applied {
-    let at = disk_at(state, &resolved.disk)?;
+pub fn resolved(state: &mut State, resolved: proto::reported::Resolved) -> Applied {
+    disk_at(state, &resolved.disk)?;
     let digest = Digest::parse(&resolved.digest)?;
     let Some(making) = making_at(state, &resolved.disk) else {
         let earlier = image_at(state, &resolved.digest).map(|image| &state.images[image]);
@@ -159,7 +159,7 @@ pub fn resolved(state: &mut proto::State, resolved: proto::reported::Resolved) -
             && frozen_first(state, &resolved.disk)
                 .is_some_and(|layer| layer.starts_with(&digest.stem()));
         return match named {
-            true => Ok(Answer::of(&state.disks[at])),
+            true => Ok(Answer::of(disk_at(state, &resolved.disk)?)),
             false => Err(malformed("a disk that is being made from an image")),
         };
     };
@@ -171,16 +171,19 @@ pub fn resolved(state: &mut proto::State, resolved: proto::reported::Resolved) -
     }
     match state.making[making].digest.as_str() {
         "" => {}
-        earlier if earlier == resolved.digest => return Ok(Answer::of(&state.disks[at])),
+        earlier if earlier == resolved.digest => {
+            return Ok(Answer::of(disk_at(state, &resolved.disk)?));
+        }
         _ => return Err(malformed("the digest the disk was resolved to before")),
     }
     let image = match image_at(state, &resolved.digest) {
         Some(image) => image,
         None => {
+            let layer = mint(&mut state.image_names, &digest.stem());
             state.images.push(proto::ImageLayer {
                 digest: resolved.digest.clone(),
                 generation: 1,
-                layer: mint(&mut state.image_names, &digest.stem()),
+                layer,
                 ..Default::default()
             });
             state.images.len() - 1
@@ -202,41 +205,38 @@ pub fn resolved(state: &mut proto::State, resolved: proto::reported::Resolved) -
     if image.maker.is_empty() {
         image.maker.clone_from(&resolved.disk);
     }
-    Ok(Answer::of(&state.disks[at]))
+    Ok(Answer::of(disk_at(state, &resolved.disk)?))
 }
 
-fn ready(
-    state: &mut proto::State,
-    disk: &str,
-    size: u64,
-    says: Option<model::ImageSays>,
-) -> Applied {
-    let at = disk_at(state, disk)?;
+fn ready(state: &mut State, disk: &str, size: u64, says: Option<model::ImageSays>) -> Applied {
+    disk_at(state, disk)?;
     state.making.retain(|making| making.disk != disk);
     if size != 0
         && let Some(volume) = volume_at(state, disk)
     {
         state.volumes[volume].size = size;
     }
-    let disk = &mut state.disks[at];
-    disk.ready = true;
-    disk.failed = None;
-    if size != 0 {
-        disk.size = size;
-    }
-    if says.is_some() {
-        disk.says = says;
-    }
-    Ok(Answer::of(disk))
+    changed_disk(state, disk, |row| {
+        row.ready = true;
+        row.failed = None;
+        if size != 0 {
+            row.size = size;
+        }
+        if says.is_some() {
+            row.says = says;
+        }
+        Answer::of(&*row)
+    })
 }
 
-fn failed(state: &mut proto::State, disk: &str, why: String) -> Applied {
-    let at = disk_at(state, disk)?;
+fn failed(state: &mut State, disk: &str, why: String) -> Applied {
+    disk_at(state, disk)?;
     state.making.retain(|making| making.disk != disk);
-    let disk = &mut state.disks[at];
-    disk.ready = false;
-    disk.failed = Some(why);
-    Ok(Answer::of(disk))
+    changed_disk(state, disk, |row| {
+        row.ready = false;
+        row.failed = Some(why);
+        Answer::of(&*row)
+    })
 }
 
 fn digest_of(state: &proto::State, disk: &str) -> Option<String> {
@@ -317,9 +317,7 @@ pub fn unreadable(state: &mut proto::State, report: proto::reported::Unreadable)
         .map(|volume| volume.name.clone())
         .collect();
     for disk in broken {
-        if let Some(at) = state.disks.iter().position(|known| known.id == disk) {
-            state.disks[at].failed = Some(why.clone());
-        }
+        update_disk(state, &disk, |known| known.failed = Some(why.clone()));
     }
     noted()
 }

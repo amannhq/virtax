@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use virtax_machine::proto as model;
 
 use crate::proto;
-use crate::state::State;
+use crate::state::{Disks, State};
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
 use proto::change::Change;
@@ -570,9 +570,43 @@ fn forget_called_off(state: &mut proto::State) {
     }
 }
 
-fn forget_disks_waiting(state: &mut proto::State) {
-    for disk in state.disks.iter_mut().filter(|disk| disk.ready) {
-        disk.waiting = None;
+fn forget_disks_waiting(state: &mut State) {
+    let waiting: Vec<String> = state
+        .table::<Disks>()
+        .in_order()
+        .filter(|disk| disk.ready && disk.waiting.is_some())
+        .map(|disk| disk.id.clone())
+        .collect();
+    for id in waiting {
+        update_disk(state, &id, |disk| disk.waiting = None);
+    }
+}
+
+fn put_disk(state: &mut State, disk: model::Disk) {
+    let Ok(_) = state.put::<Disks>(disk);
+}
+
+/// Changes the disk `id` where it stands, as [`State::update`] does: what
+/// `change` gave, or `None` when there is no such disk.
+fn update_disk<T>(
+    state: &mut State,
+    id: &str,
+    change: impl FnOnce(&mut model::Disk) -> T,
+) -> Option<T> {
+    let Ok(made) = state.update::<Disks, T>(&String::from(id), change)?;
+    Some(made)
+}
+
+/// [`update_disk`] for a change that names the disk: refused as
+/// [`disk_at`] refuses one there is none of.
+fn changed_disk<T>(
+    state: &mut State,
+    id: &str,
+    change: impl FnOnce(&mut model::Disk) -> T,
+) -> Result<T, Refusal> {
+    match update_disk(state, id, change) {
+        Some(made) => Ok(made),
+        None => Err(no_such_disk(id)),
     }
 }
 
@@ -641,8 +675,7 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::CopyDisk(change) => copy_disk(state, change),
         Change::GrowDisk(change) => grow_disk(state, change),
         Change::UpdateDisk(change) => {
-            let at = disk_at(state, &change.disk)?;
-            update(&mut state.disks[at], change.described)
+            changed_disk(state, &change.disk, |disk| update(disk, change.described))?
         }
         Change::RemoveDisk(change) => remove_disk(state, change),
         Change::CreateMachine(change) => create_machine(state, change),
@@ -839,17 +872,18 @@ fn network_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
         })
 }
 
-fn disk_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
+fn disk_at<'a>(state: &'a State, id: &str) -> Result<&'a model::Disk, Refusal> {
     state
-        .disks
-        .iter()
-        .position(|disk| disk.id == id)
-        .ok_or_else(|| {
-            model::NoSuchDisk {
-                disk: String::from(id),
-            }
-            .into()
-        })
+        .table::<Disks>()
+        .get(&String::from(id))
+        .ok_or_else(|| no_such_disk(id))
+}
+
+fn no_such_disk(id: &str) -> Refusal {
+    model::NoSuchDisk {
+        disk: String::from(id),
+    }
+    .into()
 }
 
 fn machine_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
@@ -1069,7 +1103,7 @@ fn fresh_id(state: &proto::State, id: &str) -> Result<(), Refusal> {
             .credentials
             .iter()
             .any(|kept| kept.credential.as_ref().is_some_and(|thing| thing.id == id))
-        || state.disks.iter().any(|thing| thing.id == id)
+        || state.table::<Disks>().get(&String::from(id)).is_some()
         || state.machines.iter().any(|thing| thing.id == id)
         || state.points.iter().any(|thing| thing.id == id)
         || state
@@ -1213,7 +1247,7 @@ fn new_disk(
         left: None,
     });
     let answer = Answer::of(&disk);
-    state.disks.push(disk);
+    put_disk(state, disk);
     answer
 }
 
@@ -1596,11 +1630,11 @@ fn waiting(state: &mut proto::State, report: proto::reported::Waiting) -> Applie
 #[cfg(test)]
 mod waiting_tests;
 
-fn disk_waiting(state: &mut proto::State, report: proto::reported::DiskWaiting) -> Applied {
-    let at = disk_at(state, &report.disk)?;
-    let disk = &mut state.disks[at];
-    disk.waiting = report.why.filter(|why| !why.is_empty() && !disk.ready);
-    Ok(Answer::of(&*disk))
+fn disk_waiting(state: &mut State, report: proto::reported::DiskWaiting) -> Applied {
+    changed_disk(state, &report.disk, |disk| {
+        disk.waiting = report.why.filter(|why| !why.is_empty() && !disk.ready);
+        Answer::of(&*disk)
+    })
 }
 
 #[cfg(test)]
@@ -1827,14 +1861,10 @@ fn settle_copies(state: &mut proto::State) {
         .iter()
         .map(|making| making.disk.as_str())
         .collect();
-    let waiting: Vec<usize> = state
-        .disks
-        .iter()
-        .enumerate()
-        .filter(|(_, disk)| {
-            !disk.ready && disk.failed.is_none() && !making.contains(disk.id.as_str())
-        })
-        .map(|(at, _)| at)
+    let waiting: Vec<&model::Disk> = state
+        .table::<Disks>()
+        .in_order()
+        .filter(|disk| !disk.ready && disk.failed.is_none() && !making.contains(disk.id.as_str()))
         .collect();
     if waiting.is_empty() {
         return;
@@ -1848,10 +1878,10 @@ fn settle_copies(state: &mut proto::State) {
             _ => None,
         })
         .collect();
-    let ready: Vec<usize> = waiting
+    let ready: Vec<String> = waiting
         .into_iter()
-        .filter(|at| {
-            volume_at(state, &state.disks[*at].id).is_some_and(|volume| {
+        .filter(|disk| {
+            volume_at(state, &disk.id).is_some_and(|volume| {
                 state.volumes[volume]
                     .chain
                     .iter()
@@ -1860,9 +1890,10 @@ fn settle_copies(state: &mut proto::State) {
                     .is_none_or(|layer| whole.contains(layer.layer.as_str()))
             })
         })
+        .map(|disk| disk.id.clone())
         .collect();
-    for at in ready {
-        state.disks[at].ready = true;
+    for id in ready {
+        update_disk(state, &id, |disk| disk.ready = true);
     }
 }
 
@@ -1877,8 +1908,7 @@ fn copy_disk(state: &mut State, change: proto::CopyDisk) -> Applied {
     }
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
-    let at = disk_at(state, &change.disk)?;
-    let source = state.disks[at].clone();
+    let source = disk_at(state, &change.disk)?.clone();
     never_ready(&source)?;
     if !source.ready {
         return Err(model::NotReady {
@@ -1908,20 +1938,22 @@ fn copy_disk(state: &mut State, change: proto::CopyDisk) -> Applied {
     Ok(new_disk(state, disk, by, chain))
 }
 
-fn grow_disk(state: &mut proto::State, change: proto::GrowDisk) -> Applied {
-    let at = disk_at(state, &change.disk)?;
-    let disk = &state.disks[at];
+fn grow_disk(state: &mut State, change: proto::GrowDisk) -> Applied {
+    let disk = disk_at(state, &change.disk)?;
     if change.size < disk.size {
         return Err(model::NotSmaller { size: change.size }.into());
     }
     if disk.frozen {
         return Err(model::DiskFrozen { disk: change.disk }.into());
     }
-    state.disks[at].size = change.size;
+    let answer = changed_disk(state, &change.disk, |disk| {
+        disk.size = change.size;
+        Answer::of(&*disk)
+    })?;
     if let Some(volume) = volume_at(state, &change.disk) {
         state.volumes[volume].size = change.size;
     }
-    Ok(Answer::of(&state.disks[at]))
+    Ok(answer)
 }
 
 fn using(state: &proto::State, disk: &str) -> Option<String> {
@@ -1933,7 +1965,7 @@ fn using(state: &proto::State, disk: &str) -> Option<String> {
 }
 
 fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
-    let at = disk_at(state, &change.disk)?;
+    disk_at(state, &change.disk)?;
     if let Some(machine) = using(state, &change.disk) {
         return Err(model::DiskInUse {
             disk: change.disk,
@@ -1966,7 +1998,7 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
                 .collect()
         })
         .unwrap_or_default();
-    state.disks.remove(at);
+    state.delete::<Disks>(&change.disk);
     state.volumes.retain(|volume| volume.name != change.disk);
     state.making.retain(|making| making.disk != change.disk);
     pool::release(state, &layers, release);
@@ -1979,7 +2011,7 @@ fn usable_disk(
     machine: &str,
     claimed: &mut HashSet<String>,
 ) -> Result<(), Refusal> {
-    let disk = &state.disks[disk_at(state, id)?];
+    let disk = disk_at(state, id)?;
     never_ready(disk)?;
     if !disk.ready {
         return Err(model::NotReady {
@@ -2410,7 +2442,7 @@ fn started(state: &proto::State, start: Option<model::Start>) -> Result<Started,
     match start.and_then(|start| start.from) {
         Some(model::start::From::Oci(oci)) => {
             let (cpus, memory, most) = sized(oci.size);
-            let says = state.disks[disk_at(state, &oci.disk)?].says.as_ref();
+            let says = disk_at(state, &oci.disk)?.says.as_ref();
             let inside = oci.inside.unwrap_or_default();
             if let Some(signal) = inside
                 .run
@@ -3209,12 +3241,7 @@ fn inside_of(state: &proto::State, at: usize) -> Result<(), Refusal> {
 
 fn boot_says(state: &proto::State, machine: &proto::Placed) -> Option<model::ImageSays> {
     let boot = blocks(machine.shape.as_ref()).find(|block| block.name == BOOT_BLOCK)?;
-    state
-        .disks
-        .iter()
-        .find(|disk| disk.id == boot.disk)?
-        .says
-        .clone()
+    state.table::<Disks>().get(&boot.disk)?.says.clone()
 }
 
 fn environment(state: &mut proto::State, change: proto::SetEnvironment) -> Applied {
@@ -3298,9 +3325,8 @@ fn capture(state: &mut State, change: proto::CaptureMachine) -> Applied {
             continue;
         };
         let source = state
-            .disks
-            .iter()
-            .find(|disk| disk.id == block.disk)
+            .table::<Disks>()
+            .get(&block.disk)
             .cloned()
             .unwrap_or_default();
         let chain = frozen_layers(state, &block.disk, &captured.live);
@@ -3370,9 +3396,9 @@ fn remove_point(state: &mut State, change: proto::RemovePoint) -> Applied {
         }
     }
     let frozen: HashSet<&str> = point.disks.iter().map(|disk| disk.disk.as_str()).collect();
-    state
-        .disks
-        .retain(|disk| !frozen.contains(disk.id.as_str()));
+    for disk in &frozen {
+        state.delete::<Disks>(&String::from(*disk));
+    }
     state
         .volumes
         .retain(|volume| !frozen.contains(volume.name.as_str()));
@@ -4101,10 +4127,8 @@ fn settle_points(state: &mut proto::State) {
             }
         }
     }
-    for disk in &mut state.disks {
-        if ready_disks.contains(&disk.id) {
-            disk.ready = true;
-        }
+    for id in ready_disks {
+        update_disk(state, &id, |disk| disk.ready = true);
     }
 }
 

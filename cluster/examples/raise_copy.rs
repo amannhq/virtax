@@ -10,8 +10,9 @@
     reason = "a tool that compares two agreed states read from files, field by field"
 )]
 
-use virtax_cluster::apply::{Outcome, apply};
-use virtax_cluster::proto::{Change, RaiseRules, State, change};
+use virtax_cluster::apply::{Outcome, apply_to};
+use virtax_cluster::proto::{Change, RaiseRules, change};
+use virtax_cluster::state::{Disks, State};
 
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -31,11 +32,9 @@ fn main() -> std::io::Result<()> {
     let bytes: Vec<u8> = connection
         .query_row("SELECT state FROM kept", [], |row| row.get(0))
         .map_err(std::io::Error::other)?;
-    let before: State = virtax_cluster::state::State::decode(&bytes)
-        .map_err(std::io::Error::other)?
-        .into_rest();
+    let before = State::decode(&bytes).map_err(std::io::Error::other)?;
     let mut after = before.clone();
-    let outcome = apply(
+    let outcome = apply_to(
         &mut after,
         Change {
             change: Some(change::Change::RaiseRules(RaiseRules { to })),
@@ -58,7 +57,6 @@ fn main() -> std::io::Result<()> {
         members,
         machines,
         networks,
-        disks,
         points,
         ranges,
         ports,
@@ -93,6 +91,9 @@ fn main() -> std::io::Result<()> {
         called_off,
         asked_on
     );
+    if before.table::<Disks>() != after.table::<Disks>() {
+        differ.push("disks");
+    }
     let mut rest = after.clone();
     rest.rules = before.rules;
     let only_rules = rest == before;
