@@ -538,7 +538,10 @@ const OTHER_THINGS: &[(&str, &str)] = &[
     ("cluster/src/state/tests/writes.rs", "credentials"),
     ("cluster/src/state/tests/walk.rs", "credentials"),
     ("cluster/src/state/tests/paired.rs", "credentials"),
-    ("control/bin/src/cluster/paired_rows_tests.rs", "credentials"),
+    (
+        "control/bin/src/cluster/paired_rows_tests.rs",
+        "credentials",
+    ),
     ("control/bin/src/acme.rs", "credentials"),
     ("control/bin/src/disk.rs", "credentials"),
     ("control/bin/src/given.rs", "credentials"),
