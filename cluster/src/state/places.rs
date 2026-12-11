@@ -12,7 +12,7 @@ use rpds::RedBlackTreeMapSync;
 
 use super::kinds::Feeds;
 use super::listed::{Beside, Listed, Listing};
-use super::table::Field;
+use super::table::{Field, untallied};
 use crate::proto;
 
 /// The pool's places, as the agreed state lists them, each known by its
@@ -371,7 +371,7 @@ impl Listed<PoolPlaces> {
     pub fn first(&self, on: &str, at: u64) -> Option<(u64, &proto::Segment)> {
         let Some(position) = self.beside().first(on, at) else {
             debug_assert!(
-                on_purpose() || !self.rows().any(|row| row.on == on && row.at == at),
+                on_purpose() || !untallied(|| self.rows().any(|row| row.on == on && row.at == at)),
                 "the map of where places are first listed has no place on {on} at {at}, which is listed"
             );
             return None;
