@@ -34,11 +34,11 @@ impl<'a> Segments<'a> {
 
     /// How many places are listed.
     pub fn len(self) -> u64 {
-        self.places.len()
+        self.places.listed()
     }
 
     pub fn is_empty(self) -> bool {
-        self.places.is_empty()
+        self.places.listed() == 0
     }
 
     /// Every place listed, in position order: a walk of every place.

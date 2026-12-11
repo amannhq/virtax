@@ -9,16 +9,29 @@ use std::sync::Arc;
 
 use rpds::RedBlackTreeMapSync;
 
-use super::listed::{Listed, Listing};
+use super::kinds::Feeds;
+use super::listed::{Beside, Listed, Listing};
+use super::table::Field;
 use crate::proto;
 
-/// The pool's places, as the agreed state lists them.
+/// The pool's places, as the agreed state lists them, each known by its
+/// position.
 pub struct PoolPlaces;
 
-impl Listing for PoolPlaces {
+impl Field for PoolPlaces {
     const FIELD: &'static str = "segments";
+    type Key = u64;
     type Row = proto::Segment;
 }
+
+impl Feeds for PoolPlaces {}
+
+impl Listing for PoolPlaces {
+    type Beside = Firsts;
+}
+
+/// The pool's places as a node holds them.
+pub type Places = Listed<PoolPlaces>;
 
 /// Places on a pool volume's grid of 64 MiB lie at a multiple of it; their
 /// first positions are held in slots of a chunk, the rest in a map.
@@ -29,7 +42,7 @@ const SLOTS: usize = 1024;
 /// multiple of 64 MiB listed first at a position that fits a slot, and in a
 /// map for every other. Only the size depends on how many lie on the grid.
 #[derive(Clone, Default)]
-struct Firsts {
+pub struct Firsts {
     grid: RedBlackTreeMapSync<String, RedBlackTreeMapSync<u64, Arc<[u32; SLOTS]>>>,
     off: RedBlackTreeMapSync<String, RedBlackTreeMapSync<u64, u64>>,
 }
@@ -91,32 +104,10 @@ impl Firsts {
     }
 }
 
-/// The pool's places: the list as the agreed state has it, and where each
-/// place is first listed.
-#[derive(Clone, Default)]
-pub struct Places {
-    rows: Listed<PoolPlaces>,
-    firsts: Firsts,
-}
-
-/// The same places listed in the same order: where each is first listed
-/// follows from that.
-impl PartialEq for Places {
-    fn eq(&self, other: &Self) -> bool {
-        self.rows == other.rows
-    }
-}
-
-impl std::fmt::Debug for Places {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.rows.fmt(f)
-    }
-}
-
 /// Where each place is first listed, gathered in plain maps while a whole
 /// list is read and made shared once at its end.
 #[derive(Default)]
-struct Gathering {
+pub struct Gathering {
     grid: BTreeMap<String, BTreeMap<u64, Box<[u32; SLOTS]>>>,
     off: BTreeMap<String, BTreeMap<u64, u64>>,
 }
@@ -177,76 +168,27 @@ impl Gathering {
     }
 }
 
-impl FromIterator<proto::Segment> for Places {
-    fn from_iter<I: IntoIterator<Item = proto::Segment>>(rows: I) -> Self {
-        let mut gathering = Gathering::default();
-        let mut position = 0;
-        let rows = rows
-            .into_iter()
-            .inspect(|row| {
-                gathering.note(&row.on, row.at, position);
-                position += 1;
-            })
-            .collect();
-        Self {
-            rows,
-            firsts: gathering.shared(),
-        }
+impl Beside<proto::Segment> for Firsts {
+    type Gathering = Gathering;
+
+    fn gather(gathering: &mut Gathering, row: &proto::Segment, position: u64) {
+        gathering.note(&row.on, row.at, position);
+    }
+
+    fn gathered(gathering: Gathering) -> Self {
+        gathering.shared()
+    }
+
+    fn listed(&mut self, row: &proto::Segment, position: u64) {
+        self.note(&row.on, row.at, position);
     }
 }
 
-impl Places {
-    pub fn len(&self) -> u64 {
-        self.rows.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    /// The place at `position`.
-    pub fn get(&self, position: u64) -> Option<&proto::Segment> {
-        self.rows.get(position)
-    }
-
-    /// Every place in position order: a walk of every place.
-    pub fn rows(&self) -> impl Iterator<Item = &proto::Segment> + '_ {
-        self.rows.rows()
-    }
-
-    /// Every place with its position, in position order: a walk of every
-    /// place.
-    pub fn positioned(&self) -> impl Iterator<Item = (u64, &proto::Segment)> + '_ {
-        self.rows.positioned()
-    }
-
+impl Listed<PoolPlaces> {
     /// The first place listed at `at` of `on`, with its position.
     pub fn first(&self, on: &str, at: u64) -> Option<(u64, &proto::Segment)> {
-        let position = self.firsts.first(on, at)?;
-        self.rows.get(position).map(|row| (position, row))
-    }
-
-    pub(crate) fn listed(&self) -> &Listed<PoolPlaces> {
-        &self.rows
-    }
-
-    /// Lists `row` last and answers its position.
-    pub(super) fn push(&mut self, row: proto::Segment) -> u64 {
-        let position = self.rows.len();
-        self.firsts.note(&row.on, row.at, position);
-        self.rows.push(row)
-    }
-
-    /// Gives the place at `position` the use `r#use`, and answers the place
-    /// as it was; nothing changes when no place is listed there.
-    pub(super) fn set_use(
-        &mut self,
-        position: u64,
-        r#use: Option<proto::segment::Use>,
-    ) -> Option<proto::Segment> {
-        let mut row = self.rows.get(position)?.clone();
-        row.r#use = r#use;
-        self.rows.set(position, row)
+        let position = self.beside().first(on, at)?;
+        self.get(position).map(|row| (position, row))
     }
 }
 

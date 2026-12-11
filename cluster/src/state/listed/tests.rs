@@ -1,24 +1,22 @@
 use super::{CHUNK, Listed, Listing};
 use crate::proto;
-use crate::state::kinds::{Listings, written_listed};
+use crate::state::Feeds;
+use crate::state::kinds::written;
+use crate::state::table::Field;
 use crate::state::tests::prost_whole;
-use crate::state::touched::Touched;
 
 struct Accounts;
 
-impl Listing for Accounts {
+impl Field for Accounts {
     const FIELD: &'static str = "accounts";
+    type Key = u64;
     type Row = proto::AcmeAccount;
 }
 
-impl Listings for Listed<Accounts> {
-    type Kind = Accounts;
+impl Feeds for Accounts {}
 
-    fn rows(&self) -> impl Iterator<Item = &proto::AcmeAccount> {
-        Listed::rows(self)
-    }
-
-    fn whole(_: &mut Touched) {}
+impl Listing for Accounts {
+    type Beside = ();
 }
 
 fn row(n: u64) -> proto::AcmeAccount {
@@ -42,7 +40,7 @@ impl Dice {
 }
 
 fn same(listed: &Listed<Accounts>, model: &[proto::AcmeAccount]) -> bool {
-    listed.len() == model.len() as u64
+    listed.listed() == model.len() as u64
         && listed.rows().eq(model.iter())
         && (0..)
             .zip(model)
@@ -125,12 +123,12 @@ fn a_copy_shares_every_chunk_until_it_writes_one_and_then_that_one_alone() {
     let listed: Listed<Accounts> = (0..(CHUNK as u64 * 5 + 3)).map(row).collect();
     let mut copy = listed.clone();
     assert!(
-        (0..listed.len()).all(|at| listed.shares(&copy, at)),
+        (0..listed.listed()).all(|at| listed.shares(&copy, at)),
         "a copy shares every chunk"
     );
     let written = CHUNK as u64 * 2 + 7;
     copy.set(written, row(1));
-    for at in 0..listed.len() {
+    for at in 0..listed.listed() {
         let same_chunk = at / CHUNK as u64 == written / CHUNK as u64;
         assert_eq!(
             listed.shares(&copy, at),
@@ -140,7 +138,7 @@ fn a_copy_shares_every_chunk_until_it_writes_one_and_then_that_one_alone() {
     }
     let mut appended = listed.clone();
     appended.push(row(2));
-    let last = listed.len() - 1;
+    let last = listed.listed() - 1;
     assert!(
         !listed.shares(&appended, last),
         "a row put last copies the last chunk"
@@ -189,7 +187,7 @@ fn a_list_is_written_as_prost_writes_its_rows_as_a_repeated_field() {
     for count in [0, 1, 63, 64, 65, 300] {
         let rows: Vec<_> = (0..count).map(row).collect();
         let listed: Listed<Accounts> = rows.iter().cloned().collect();
-        let (_, ours) = written_listed(&listed);
+        let (_, ours) = written(&listed);
         assert_eq!(
             ours,
             prost_whole(&proto::State::default(), &rows),

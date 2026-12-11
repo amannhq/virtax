@@ -3,7 +3,7 @@ use prost::Message;
 use super::{Firsts, GRID, Places};
 use crate::proto;
 use crate::proto::segment::Use;
-use crate::state::{Changes, Placed, State, Wrote};
+use crate::state::{Placed, PoolPlaces, Registered, Rows, State, Wrote};
 
 fn held(by: &str, layer: &str) -> Option<Use> {
     Some(Use::Held(proto::segment::Held {
@@ -52,6 +52,15 @@ fn drawn(dice: &mut Dice) -> (String, u64) {
     (on, at)
 }
 
+/// The place at `position` given the use `r#use`, as the state's write of
+/// it does.
+fn set_use(places: &mut Places, position: u64, r#use: Option<Use>) {
+    if let Some(mut row) = places.get(position).cloned() {
+        row.r#use = r#use;
+        places.set(position, row);
+    }
+}
+
 fn first_by_scan(places: &Places, on: &str, at: u64) -> Option<u64> {
     places
         .positioned()
@@ -69,9 +78,9 @@ fn where_a_place_is_first_listed_is_what_a_scan_finds_after_every_write() {
             let (on, at) = drawn(&mut dice);
             asked.push((on.clone(), at));
             match dice.roll(3) {
-                0 if !places.is_empty() => {
-                    let position = dice.roll(places.len());
-                    places.set_use(position, held("w1", &format!("l{step}")));
+                0 if places.listed() > 0 => {
+                    let position = dice.roll(places.listed());
+                    set_use(&mut places, position, held("w1", &format!("l{step}")));
                 }
                 _ => {
                     places.push(place(&on, at, free()));
@@ -106,8 +115,8 @@ fn a_place_listed_twice_is_found_where_it_is_first_listed_and_a_write_does_not_m
         places.first("storage-2", 5 * GRID + 4096).map(|(at, _)| at),
         Some(2)
     );
-    places.set_use(0, held("w3", "d9-live"));
-    places.set_use(1, free());
+    set_use(&mut places, 0, held("w3", "d9-live"));
+    set_use(&mut places, 1, free());
     assert_eq!(
         places.first("storage-1", 3 * GRID).map(|(at, _)| at),
         Some(0)
@@ -247,14 +256,14 @@ fn a_state_with_places_is_written_byte_for_byte_as_prost_writes_it_and_reads_bac
 fn every_write_of_a_place_is_noted_with_its_position_and_a_state_taken_in_is_whole() {
     let kept = State::from_ordered(around(), some_places(10)).encode();
     let mut state = State::decode(&kept).expect("read");
-    assert_eq!(state.take_touched().places(), Some(&Changes::Whole));
+    assert_eq!(state.take_touched().of::<PoolPlaces>(), Some(&Rows::Whole));
     let before = state.segments().get(4).cloned();
     state.use_place(4, held("w9", "d4"));
     let added = place("storage-3", GRID, held("w9", "d4"));
     let position = state.list_place(added.clone());
     assert_eq!(position, 10);
     let touched = state.take_touched();
-    let Some(Changes::Changed(changed)) = touched.places() else {
+    let Some(Rows::Changed(changed)) = touched.of::<PoolPlaces>() else {
         panic!("the places were written: {touched:?}");
     };
     let expected = [
@@ -282,13 +291,13 @@ fn every_write_of_a_place_is_noted_with_its_position_and_a_state_taken_in_is_who
     state.use_place(2, held("w1", "d7"));
     state.use_place(2, as_it_was);
     assert_eq!(
-        state.take_touched().places(),
+        state.take_touched().of::<PoolPlaces>(),
         None,
         "a place written back as it was"
     );
     state.use_place(99, free());
     assert_eq!(
-        state.take_touched().places(),
+        state.take_touched().of::<PoolPlaces>(),
         None,
         "no place at that position"
     );
@@ -299,10 +308,7 @@ fn a_copy_of_the_state_shares_its_places_until_one_writes() {
     let state = State::from_ordered(around(), some_places(300));
     let mut copy = state.clone();
     let shares = |one: &State, two: &State, at: u64| {
-        one.tables
-            .places()
-            .listed()
-            .shares(two.tables.places().listed(), at)
+        PoolPlaces::holding(&one.tables).shares(PoolPlaces::holding(&two.tables), at)
     };
     assert!((0..300).all(|at| shares(&state, &copy, at)));
     copy.use_place(130, free());

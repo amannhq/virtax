@@ -6,7 +6,8 @@
 //!
 //! The pool's places (the state's segments) are held as a list, each known
 //! by its position ([`places`]): read through [`State::segments`] and
-//! written only by the calls of `apply::pool`, each write noted touched.
+//! written only by the calls of `apply::pool`, each write through
+//! [`State::write`].
 //!
 //! A kind held as a table ([`kinds`]) has no field in the generated agreed
 //! state (`proto::State`, which is only the rest): it is read with
@@ -18,31 +19,38 @@
 //!
 //! # How to convert a kind
 //!
-//! A pull request moves one kind, or a few that are written together:
+//! A pull request moves one kind, or a few that are written together, in
+//! three steps:
 //!
-//! 1. its field's name goes into `HELD` in `cluster/protocol/build.rs`: the
-//!    field leaves the generated state, and every use of it stops compiling;
-//! 2. in [`kinds`]: the [`Kind`] (field, key, row, indexes, and `keyed` when
-//!    a row can lack its key), its field in `Touched`, its [`Held`] and
-//!    [`Feeds`] impls, and its line in the `held!` list, the one list of held
-//!    kinds that `Tables` and its reading, writing, measuring and
-//!    `Tables::derived` are made from, so a kind held is never left out of
-//!    one of them. A holding that is not a [`Table`] joins the same list
-//!    through [`Holding`];
-//! 3. what it feeds: a kind whose rows refer to something worked out from
-//!    several kinds ([`Derived`]) feeds it in [`Feeds::feed`], from the row
-//!    before and after each write, and its test runs
-//!    `tests::derived::fed_is_built_again` for it, so that after every write
-//!    of a random run what the writes fed is what the state's bytes build
-//!    again;
-//! 4. every reader and writer goes through [`State::table`], [`State::put`]
+//! 1. register it, one line in each of two lists: its field in `HELD` in
+//!    `cluster/protocol/build.rs` (the field leaves the generated state, and
+//!    every use of it stops compiling), and `field: Table<Kind>` in the
+//!    `held!` list in [`kinds`]. That list makes everything else a kind
+//!    needs: its place in [`Tables`] and in [`Touched`], its [`Held`] and
+//!    [`Registered`] impls, its reading, writing, measuring and
+//!    [`Derived`] feeding, and the field-named calls tools use
+//!    ([`State::differing_tables`], [`State::rows_of`],
+//!    [`State::put_again`]). A test holds the two lists to the same fields.
+//!    In both, and in every other list, each item stands on its own line in
+//!    the order the agreed state declares its fields, never appended at the
+//!    end, so that groups registering at once merge without a conflict. A
+//!    holding that is not a [`Table`] joins the same list through
+//!    [`Holding`];
+//! 2. declare it, in a module of the group's own (its rows, its [`Kind`]:
+//!    field, key, row, indexes, `keyed` when a row can lack its key,
+//!    `taken_in` when its rows are worked out from the list, and its
+//!    [`Feeds`] impl, which feeds nothing unless its rows refer to something
+//!    derived from several kinds, [`Derived`]); one `pub mod` and one `pub
+//!    use` line in this file. A kind that feeds runs
+//!    `tests::derived::fed_is_built_again` for itself;
+//! 3. move every reader and writer onto [`State::table`], [`State::put`]
 //!    and [`State::delete`]. Where today's code walks the list and its order
 //!    reaches an outcome, the agreed bytes or an answer (the kind's identity
 //!    sheet says where), it walks [`Table::in_order`] or
-//!    [`Table::by_in_order`]; elsewhere a key or an index;
-//! 5. its proofs: same_state on every seed and rules against fixtures the
-//!    base wrote, an index against a scan after every write, and its seeded
-//!    faults in `cluster/tests/same-state/faults.d/<kind>.list`, each caught.
+//!    [`Table::by_in_order`]; elsewhere a key or an index. Then its proofs:
+//!    same_state on every seed and rules against fixtures the base wrote, an
+//!    index against a scan after every write, and its seeded faults in
+//!    `cluster/tests/same-state/faults.d/<group>.list`, each caught.
 //!
 //! # How to add an index
 //!
@@ -101,16 +109,16 @@ pub mod table;
 pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef};
-pub use kinds::{Accounts, Feeds, Held, Holding, Tables, Unreadable};
-pub use listed::{Listed, Listing};
+pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
+pub use listed::{Beside, Listed, Listing};
 pub use places::{Places, PoolPlaces};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
-    Clash, ClashOf, Cost, Cursor, Entries, Has, Index, Indexes, Kind, NoIndexes, Paged, Table,
-    Untaken, Values,
+    Clash, ClashOf, Cost, Cursor, Entries, Field, Has, Index, Indexes, Kind, NoIndexes, Paged,
+    Table, Untaken, Values,
 };
-pub use touched::{Changes, Placed, Positions, Rows, Touched, Written, Wrote};
+pub use touched::{Placed, Rows, Touched, Written, Wrote};
 
 /// The agreed state with what is worked out from it beside it.
 ///
@@ -261,12 +269,32 @@ impl State {
         &self.derived
     }
 
+    /// The fields of the kinds held as tables whose rows, or their order,
+    /// differ from `other`'s: for tools that say where two states part.
+    pub fn differing_tables(&self, other: &Self) -> Vec<&'static str> {
+        self.tables.differing(&other.tables)
+    }
+
+    /// How many rows the kind held under `field` has; `None` when the field
+    /// is not held as a table.
+    pub fn rows_of(&self, field: &str) -> Option<usize> {
+        self.tables.rows_of(field)
+    }
+
+    /// Puts the rows of the kind held under `field` again by its own writes,
+    /// taking them in the order `order` gives by their places in the blob (a
+    /// permutation of `0..rows`), for the tools that show an order decides
+    /// nothing; `false` when the field is not held as a table.
+    pub fn put_again(&mut self, field: &str, order: &[usize]) -> bool {
+        kinds::put_again(self, field, order)
+    }
+
     /// What is derived once a write of `K` replaces `before` with `after`,
     /// worked out on a copy before the write is made, as a table works out a
     /// put before it changes anything: should feeding fail (a count taken
     /// from a value no row stood for panics), the rows, what is derived and
     /// what is touched are all left as they were.
-    fn fed<K: Held>(&self, before: Option<&K::Row>, after: Option<&K::Row>) -> Derived {
+    fn fed<K: Feeds>(&self, before: Option<&K::Row>, after: Option<&K::Row>) -> Derived {
         let mut derived = self.derived.clone();
         K::feed(&mut derived, before, after);
         derived
@@ -307,6 +335,29 @@ impl State {
         Some(before)
     }
 
+    /// A write to a kind whose holding is not a [`Table`]: `row` under `key`
+    /// (`None`: taken out), made by `write` on the holding, which answers
+    /// the place of the row it wrote and the row it replaced, or `None` when
+    /// it wrote nothing. What the write feeds is worked out first, from the
+    /// row the holding has under `key`, and kept only once the write is made;
+    /// the write is noted touched, as [`State::put`] notes a table's.
+    pub(crate) fn write<K: Registered>(
+        &mut self,
+        key: K::Key,
+        row: Option<K::Row>,
+        write: impl FnOnce(&mut K::Holding, Option<K::Row>) -> Option<(u64, Option<K::Row>)>,
+    ) -> Option<K::Row> {
+        let derived = self.fed::<K>(K::holding(&self.tables).held(&key), row.as_ref());
+        let (at, before) = write(K::holding_mut(&mut self.tables), row.clone())?;
+        self.derived = derived;
+        self.touched.wrote::<K>(
+            key,
+            before.clone().map(|row| Placed { at, row }),
+            row.map(|row| Placed { at, row }),
+        );
+        before
+    }
+
     /// What the writes touched since the last take, or since the state was
     /// taken in whole.
     pub fn take_touched(&mut self) -> Touched {
@@ -315,7 +366,7 @@ impl State {
 
     /// The pool's places as the state lists them, in the state's order.
     pub fn segments(&self) -> crate::apply::Segments<'_> {
-        crate::apply::Segments::of(self.tables.places())
+        crate::apply::Segments::of(PoolPlaces::holding(&self.tables))
     }
 
     /// The agreed state but its kinds held as tables, to write.
@@ -323,21 +374,26 @@ impl State {
         &mut self.agreed
     }
 
-    /// Lists `segment` last, notes it touched, and answers its position.
+    /// Lists `segment` last and answers its position.
     pub(crate) fn list_place(&mut self, segment: proto::Segment) -> u64 {
-        let position = self.tables.places_mut().push(segment.clone());
-        self.touched.placed(position, None, Some(segment));
+        let position = PoolPlaces::holding(&self.tables).listed();
+        self.write::<PoolPlaces>(position, Some(segment), |places, segment| {
+            Some((places.push(segment?), None))
+        });
         position
     }
 
-    /// Gives the place at `position` the use `r#use` and notes it touched;
-    /// nothing changes when no place is listed there.
+    /// Gives the place at `position` the use `r#use`; nothing changes when
+    /// no place is listed there.
     pub(crate) fn use_place(&mut self, position: u64, r#use: Option<proto::segment::Use>) {
-        let Some(before) = self.tables.places_mut().set_use(position, r#use) else {
+        let Some(mut segment) = PoolPlaces::holding(&self.tables).held(&position).cloned() else {
             return;
         };
-        let after = self.tables.places().get(position).cloned();
-        self.touched.placed(position, Some(before), after);
+        segment.r#use = r#use;
+        self.write::<PoolPlaces>(position, Some(segment), |places, segment| {
+            let before = places.set(position, segment?)?;
+            Some((position, Some(before)))
+        });
     }
 }
 
@@ -358,8 +414,9 @@ impl State {
     /// a test that puts the places in another order, never for applying a
     /// change, which only lists a place last or writes one where it stands.
     pub fn list_places_anew(&mut self, segments: impl IntoIterator<Item = proto::Segment>) {
-        self.tables = std::mem::take(&mut self.tables).with_places(segments.into_iter().collect());
-        self.touched.places_whole();
+        *PoolPlaces::holding_mut(&mut self.tables) = segments.into_iter().collect();
+        self.touched.whole::<PoolPlaces>();
+        self.derived = self.tables.derived();
     }
 }
 

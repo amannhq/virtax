@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use super::{Accounts, Changes, Kind, State, Table, account, around, cost_of, written};
+use super::{Accounts, Field, Kind, Rows, State, Table, account, around, cost_of, written};
 use crate::proto;
 use crate::state::{Touched, Written};
 
@@ -36,8 +36,8 @@ fn followed(before: &State, touched: &Touched) -> Vec<(u64, proto::AcmeAccount)>
 fn changed(touched: &Touched) -> Written<Accounts> {
     match touched.of::<Accounts>() {
         None => BTreeMap::new(),
-        Some(Changes::Changed(changed)) => changed.clone(),
-        Some(Changes::Whole) => panic!("a copy is never taken in whole"),
+        Some(Rows::Changed(changed)) => changed.clone(),
+        Some(Rows::Whole) => panic!("a copy is never taken in whole"),
     }
 }
 
@@ -170,10 +170,13 @@ thread_local! {
 
 struct PanickingKind;
 
-impl Kind for PanickingKind {
+impl Field for PanickingKind {
     const FIELD: &'static str = "accounts";
     type Key = String;
     type Row = proto::AcmeAccount;
+}
+
+impl Kind for PanickingKind {
     type Indexes = PanickingIndexes;
 
     fn key(row: &proto::AcmeAccount) -> String {

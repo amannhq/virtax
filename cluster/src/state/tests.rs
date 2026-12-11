@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use prost::Message;
 
-use super::table::{Index, Kind, Table};
-use super::{Accounts, Changes, Placed, State, Untaken, Wrote, cost_of};
+use super::table::{Field, Index, Kind, Table};
+use super::{Accounts, Placed, Rows, State, Untaken, Wrote, cost_of};
 use crate::proto;
 
 fn account(issuer: &str, directory: &str, credential: u8) -> proto::AcmeAccount {
@@ -83,10 +83,13 @@ fn issuers<K: Kind<Row = proto::AcmeAccount>>(table: &Table<K>) -> Vec<String> {
 /// on, declared as any kind declares them.
 struct ByDirectoryKind;
 
-impl Kind for ByDirectoryKind {
+impl Field for ByDirectoryKind {
     const FIELD: &'static str = "accounts";
     type Key = String;
     type Row = proto::AcmeAccount;
+}
+
+impl Kind for ByDirectoryKind {
     type Indexes = DirectoryIndexes;
 
     fn key(row: &proto::AcmeAccount) -> String {
@@ -106,10 +109,13 @@ crate::indexes!(DirectoryIndexes for ByDirectoryKind { ByDirectory });
 /// Accounts again, whose directory is unique.
 struct UniqueKind;
 
-impl Kind for UniqueKind {
+impl Field for UniqueKind {
     const FIELD: &'static str = "accounts";
     type Key = String;
     type Row = proto::AcmeAccount;
+}
+
+impl Kind for UniqueKind {
     type Indexes = UniqueIndexes;
 
     fn key(row: &proto::AcmeAccount) -> String {
@@ -330,7 +336,7 @@ fn touched_says_whole_after_a_take_and_each_row_before_and_after_its_writes() {
         vec![account("a", "x", 1)],
     ))
     .expect("taken");
-    assert_eq!(state.take_touched().of::<Accounts>(), Some(&Changes::Whole));
+    assert_eq!(state.take_touched().of::<Accounts>(), Some(&Rows::Whole));
     assert!(state.take_touched().is_empty(), "taken once");
     let Ok(_) = state.put::<Accounts>(account("a", "x", 2));
     let Ok(_) = state.put::<Accounts>(account("a", "x", 3));
@@ -338,7 +344,7 @@ fn touched_says_whole_after_a_take_and_each_row_before_and_after_its_writes() {
     state.delete::<Accounts>(&"b".into());
     state.delete::<Accounts>(&"nobody".into());
     let touched = state.take_touched();
-    let Some(Changes::Changed(changed)) = touched.of::<Accounts>() else {
+    let Some(Rows::Changed(changed)) = touched.of::<Accounts>() else {
         panic!("accounts were written: {touched:?}");
     };
     assert_eq!(
@@ -577,8 +583,23 @@ fn bare_state_reads(text: &str, in_the_cluster_crate: bool) -> Vec<String> {
             for (at, _) in collapsed.match_indices(&format!("{base}::{{")) {
                 if starts_a_path(at) {
                     let inside = &collapsed[at + base.len() + 3..];
-                    let inside = &inside[..inside.find('}').unwrap_or(inside.len())];
-                    for part in inside.split(',') {
+                    let (mut parts, mut nested, mut from) = (Vec::new(), 0usize, 0);
+                    for (at, c) in inside.char_indices() {
+                        match c {
+                            '{' => nested += 1,
+                            '}' if nested == 0 => {
+                                parts.push(&inside[from..at]);
+                                break;
+                            }
+                            '}' => nested -= 1,
+                            ',' if nested == 0 => {
+                                parts.push(&inside[from..at]);
+                                from = at + 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    for part in parts {
                         if let Some(alias) = part.trim().strip_prefix("self as ") {
                             aliases.push(identifier(alias));
                         }
@@ -774,6 +795,7 @@ fn every_spelling_of_a_read_into_the_generated_state_is_found() {
         "use virtax_cluster::proto as cluster;\nlet state = cluster::State::decode_length_delimited(bytes)?;",
         "use virtax_cluster_proto::{self as zz};\nlet state = <zz::State as prost::Message>::decode(bytes)?;",
         "use virtax_cluster_proto::{Change, self as zz};\nlet state = zz::State::decode(bytes)?;",
+        "use virtax_cluster_proto::{change::{Change}, self as zz};\nlet state = zz::State::decode(bytes)?;",
         "use virtax_cluster_proto as cluster;\nuse cluster as zz;\nlet state = <zz::State as prost::Message>::decode(bytes)?;",
         "use virtax_cluster::proto as a;\nuse a as b;\nuse b as c;\nlet state = c::State::decode(bytes)?;",
         "let state: Result<proto::State, _> = <_>::decode(bytes);",
@@ -844,12 +866,12 @@ fn a_change_s_touched_holds_its_own_writes_and_the_state_keeps_none_between_chan
     let first = crate::apply::apply_noting(&mut state, made("b"));
     assert_eq!(
         first.touched.of::<Accounts>(),
-        Some(&Changes::Whole),
+        Some(&Rows::Whole),
         "the first change after a state taken in whole says so"
     );
     assert!(state.take_touched().is_empty(), "the state keeps none");
     let second = crate::apply::apply_noting(&mut state, made("c"));
-    let Some(Changes::Changed(changed)) = second.touched.of::<Accounts>() else {
+    let Some(Rows::Changed(changed)) = second.touched.of::<Accounts>() else {
         panic!("the second change wrote accounts");
     };
     assert_eq!(
@@ -1122,7 +1144,7 @@ pub(crate) mod allocations {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
-    use super::{Kind, Table, account, proto};
+    use super::{Field, Kind, Table, account, proto};
 
     thread_local! {
         static COUNTING: Cell<bool> = const { Cell::new(false) };
@@ -1173,10 +1195,13 @@ pub(crate) mod allocations {
         ($kind:ident, $indexes:ident) => {
             struct $kind;
 
-            impl Kind for $kind {
+            impl Field for $kind {
                 const FIELD: &'static str = "accounts";
                 type Key = String;
                 type Row = proto::AcmeAccount;
+            }
+
+            impl Kind for $kind {
                 type Indexes = $indexes;
 
                 fn key(row: &proto::AcmeAccount) -> String {
@@ -1225,5 +1250,44 @@ pub(crate) mod allocations {
 
 mod bytes;
 mod derived;
+pub(in crate::state) mod holdings;
 mod indexes;
 mod writes;
+
+#[test]
+fn the_kinds_held_are_the_fields_the_protocol_leaves_out_of_the_rest() {
+    let mut held = super::Tables::FIELDS.to_vec();
+    let mut left_out = proto::HELD_FIELDS.to_vec();
+    held.sort_unstable();
+    left_out.sort_unstable();
+    assert_eq!(
+        held, left_out,
+        "a field in HELD (build.rs) is in the held! list, and the other way round"
+    );
+}
+
+#[test]
+fn a_kind_is_reached_by_its_field_for_its_length_its_order_and_how_two_states_differ() {
+    let mut state = State::from(proto::State::default());
+    for issuer in ["a", "b", "c"] {
+        let Ok(_) = state.put::<Accounts>(account(issuer, "x", 1));
+    }
+    assert_eq!(state.rows_of("accounts"), Some(3));
+    assert_eq!(state.rows_of("machines"), None, "a field of the rest");
+    let before = state.clone();
+    let _ = state.take_touched();
+    assert!(state.put_again("accounts", &[2, 0, 1]));
+    assert!(!state.put_again("machines", &[0]));
+    assert_eq!(
+        issuers(state.table::<Accounts>()),
+        ["c", "a", "b"],
+        "in the order given, by blob place"
+    );
+    assert_eq!(state.differing_tables(&before), ["accounts"]);
+    assert_eq!(state.differing_tables(&state.clone()), Vec::<&str>::new());
+    assert_eq!(
+        state.take_touched().kinds().collect::<Vec<_>>(),
+        ["accounts"],
+        "put again by its own writes, which are noted"
+    );
+}
