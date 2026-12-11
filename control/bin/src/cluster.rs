@@ -128,15 +128,14 @@ impl Service for Api {
     async fn join(&self, request: Request<JoinRequest>) -> Result<Response<Member>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        let named = request
+        let node = request
             .node
-            .as_ref()
-            .and_then(|node| node.kind.as_ref())
-            .map(|kind| match kind {
-                learner::Kind::Ingress(ingress) => ingress.name.clone(),
-                learner::Kind::Worker(worker) => worker.name.clone(),
-            })
-            .unwrap_or_default();
+            .and_then(|node| node.kind)
+            .unwrap_or_else(|| learner::Kind::Worker(Default::default()));
+        let named = match &node {
+            learner::Kind::Ingress(ingress) => ingress.name.clone(),
+            learner::Kind::Worker(worker) => worker.name.clone(),
+        };
         let applies = request
             .applies
             .or_else(|| self.cluster.applies_said(&named))
@@ -145,9 +144,6 @@ impl Service for Api {
         if !(applies.from <= agreed && agreed <= applies.to) {
             return Err(cannot_follow(applies, agreed));
         }
-        let node = request.node.and_then(|node| node.kind).ok_or_else(|| {
-            Status::invalid_argument("a node that joins is an ingress node or a worker")
-        })?;
         let (kind, name, at) = match &node {
             learner::Kind::Ingress(ingress) => (NodeKind::Ingress, &ingress.name, &ingress.at),
             learner::Kind::Worker(worker) => (NodeKind::Worker, &worker.name, &worker.at),

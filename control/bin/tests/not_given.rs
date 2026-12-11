@@ -180,7 +180,7 @@ fn device_cases(at: &str) -> Vec<(String, model::Device)> {
             devices(Some(Kind::Net(net("eth0", "net_x", Some(""))))),
         ),
         (
-            format!("{at}.net.egress"),
+            format!("{at}.net.egress.egress"),
             devices(Some(Kind::Net(model::NetDevice {
                 egress: Some(model::Egress { egress: None }),
                 ..net("eth0", "net_x", None)
@@ -208,8 +208,15 @@ fn environment_cases(at: &str) -> Vec<(String, model::Environment)> {
     };
     vec![
         (
-            format!(r#"{at}.env["A"]"#),
+            format!(r#"{at}.env["A"].env_value"#),
             with_env(model::EnvValue { env_value: None }),
+        ),
+        (
+            format!(r#"{at}.env[""]"#),
+            model::Environment {
+                env: [(s(""), value("1"))].into(),
+                ..Default::default()
+            },
         ),
         (
             format!(r#"{at}.env["A"].secret.store"#),
@@ -508,9 +515,12 @@ async fn machine_requests_name_what_they_leave_out() {
             ..Default::default()
         })
     );
-    for egress in [None, Some(model::Egress { egress: None })] {
+    for (field, egress) in [
+        ("egress", None),
+        ("egress.egress", Some(model::Egress { egress: None })),
+    ] {
         case!(
-            "egress",
+            field,
             m.egress(machine::EgressRequest {
                 machine: s("mch_x"),
                 net: s("eth0"),
@@ -908,6 +918,10 @@ async fn host_gateway_port_range_and_zone_requests_name_what_they_leave_out() {
     };
     let port_cases = [
         ("port.port_or_range", ports(None)),
+        (
+            "port.port",
+            ports(Some(model::port_or_range::PortOrRange::Port(0))),
+        ),
         ("port.ports.from", ports(span(0, 80))),
         ("port.ports.to", ports(span(80, 0))),
     ];

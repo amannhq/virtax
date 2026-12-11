@@ -1223,13 +1223,13 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
             assert_eq!(detail.field, field);
         };
         let says_nothing = Some(Egress { egress: None });
-        for (machine, egress) in [
-            (placed.id.clone(), None),
-            (placed.id.clone(), says_nothing.clone()),
-            ("mch_none".to_owned(), None),
+        for (field, machine, egress) in [
+            ("egress", placed.id.clone(), None),
+            ("egress.egress", placed.id.clone(), says_nothing.clone()),
+            ("egress", "mch_none".to_owned(), None),
         ] {
             not_given(
-                "egress",
+                field,
                 machines
                     .egress(machine::EgressRequest {
                         machine,
@@ -1250,7 +1250,7 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
             })),
         };
         not_given(
-            "devices[1].net.egress",
+            "devices[1].net.egress.egress",
             machines
                 .create(machine::CreateRequest {
                     devices: [oci(32).devices, vec![silent.clone()]].concat(),
@@ -1260,7 +1260,7 @@ async fn a_nets_rules_are_counted_by_their_ports_and_every_call_that_takes_them_
                 .unwrap_err(),
         );
         not_given(
-            "device.net.egress",
+            "device.net.egress.egress",
             machines
                 .plug(machine::PlugRequest {
                     machine: placed.id.clone(),

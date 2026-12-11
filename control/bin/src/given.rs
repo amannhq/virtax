@@ -69,7 +69,9 @@ fn secret_given(secret: Option<&SecretRef>, field: &Field) -> Result<(), Status>
 
 fn port_or_range(ports: &PortOrRange, field: &Field) -> Result<(), Status> {
     match given(ports.port_or_range.as_ref(), &field.then("port_or_range"))? {
-        port_or_range::PortOrRange::Port(_) => Ok(()),
+        port_or_range::PortOrRange::Port(port) => {
+            more_than_nothing((*port).into(), &field.then("port"))
+        }
         port_or_range::PortOrRange::Ports(span) => {
             more_than_nothing(span.from.into(), &field.then("ports").then("from"))?;
             more_than_nothing(span.to.into(), &field.then("ports").then("to"))
@@ -109,7 +111,13 @@ fn environment(environment: &Environment, field: &Field) -> Result<(), Status> {
     keys.sort();
     for key in keys {
         let at = field.then("env").key(key);
-        match given(environment.env[key].env_value.as_ref(), &at)? {
+        if key.is_empty() {
+            return Err(not_given(&at));
+        }
+        match given(
+            environment.env[key].env_value.as_ref(),
+            &at.then("env_value"),
+        )? {
             env_value::EnvValue::Value(_) => {}
             env_value::EnvValue::Secret(secret) => secret_ref(secret, &at.then("secret"))?,
         }
@@ -163,9 +171,9 @@ fn start(start: Option<&Start>, field: &Field) -> Result<(), Status> {
     }
 }
 
-/// An egress that says nothing is one left out.
+/// An egress that is there and says nothing is named by its oneof.
 fn egress(egress: &Egress, field: &Field) -> Result<(), Status> {
-    given(egress.egress.as_ref(), field).map(|_| ())
+    given(egress.egress.as_ref(), &field.then("egress")).map(|_| ())
 }
 
 fn device(device: &Device, field: &Field) -> Result<(), Status> {
