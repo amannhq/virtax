@@ -3751,19 +3751,6 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             let of = taken
                 .of
                 .ok_or_else(|| malformed("what the point is made of"))?;
-            match state.table::<Taken>().get(&taken.point) {
-                Some(_) => {
-                    state.update::<Taken, _>(&taken.point, |known| known.taken = Some(of));
-                }
-                None => {
-                    let Ok(_) = state.put::<Taken>(proto::PointTaken {
-                        point: taken.point.clone(),
-                        taken: Some(of),
-                        kept: false,
-                        machine: String::new(),
-                    });
-                }
-            }
             let hidden = state.table::<Points>().get(&taken.point).is_none();
             let taken_of = match taken.machine.as_str() {
                 "" => taken
@@ -3784,14 +3771,33 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                     "a hidden point is tied to no hibernating machine"
                 );
             }
-            if hidden && let Some(machine) = owner.map(|at| &mut state.machines[at]) {
-                machine.from = Some(taken.point.clone());
-                let owner = machine.id.clone();
+            let tied = owner
+                .filter(|_| hidden)
+                .map(|at| state.machines[at].id.clone());
+            match state.table::<Taken>().get(&taken.point) {
+                Some(_) => {
+                    state.update::<Taken, _>(&taken.point, |known| {
+                        known.taken = Some(of);
+                        if let Some(owner) = &tied {
+                            known.machine.clone_from(owner);
+                        }
+                    });
+                }
+                None => {
+                    let Ok(_) = state.put::<Taken>(proto::PointTaken {
+                        point: taken.point.clone(),
+                        taken: Some(of),
+                        kept: false,
+                        machine: tied.clone().unwrap_or_default(),
+                    });
+                }
+            }
+            if let (Some(tied), Some(at)) = (tied, owner) {
+                state.machines[at].from = Some(taken.point.clone());
                 let carried: HashSet<String> = state.carried.values().cloned().collect();
-                drop_taken_of(state, &owner, |known| {
+                drop_taken_of(state, &tied, |known| {
                     known.point == taken.point || carried.contains(&known.point)
                 });
-                state.update::<Taken, _>(&taken.point, |known| known.machine = owner);
             }
             settle_points(state);
             noted()
