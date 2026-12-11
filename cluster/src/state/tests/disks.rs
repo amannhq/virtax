@@ -52,7 +52,7 @@ fn change_of(roll: u64, state: &State) -> Change {
         })),
         4 | 5 => report(Reported::DiskWaiting(proto::reported::DiskWaiting {
             disk: id,
-            why: (roll / 1_100 % 3 != 0).then(|| String::from("fetching its image")),
+            why: (!(roll / 1_100).is_multiple_of(3)).then(|| String::from("fetching its image")),
         })),
         6 => Change::GrowDisk(proto::GrowDisk {
             disk: id,
