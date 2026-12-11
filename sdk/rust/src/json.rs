@@ -552,9 +552,10 @@ fn missing<M: SerializeMap>(failure: &Missing, out: &mut Object<M>) -> Result<()
         }
         Missing::NoSuchIssuer { issuer } => out.field("issuer", issuer),
         Missing::NoSuchCertificate { certificate } => out.field("certificate", certificate),
-        Missing::NoSuchGuestService { service } | Missing::NoSuchHostService { service } => {
-            out.field("service", service)
-        }
+        Missing::NothingListens => Ok(()),
+        Missing::NoSuchGuestService { service }
+        | Missing::NoSuchHostService { service }
+        | Missing::NoSuchService { service } => out.field("service", service),
         Missing::NotFound { path } => out.field("path", &Base64(path)),
         Missing::Other { .. } => Ok(()),
     }

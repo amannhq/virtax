@@ -731,6 +731,13 @@ pub enum Missing {
         /// The id given.
         certificate: CertificateId,
     },
+    /// Nothing listens there inside the machine.
+    NothingListens,
+    /// The machine has no such guest service.
+    NoSuchService {
+        /// The service named.
+        service: String,
+    },
     /// The configuration has no such guest service.
     NoSuchGuestService {
         /// The name given.
@@ -778,6 +785,8 @@ impl Missing {
             Self::NoSuchRecord { .. } => "the zone has no such record",
             Self::NoSuchIssuer { .. } => "the configuration has no such issuer",
             Self::NoSuchCertificate { .. } => "no such certificate",
+            Self::NothingListens => "nothing listens there inside the machine",
+            Self::NoSuchService { .. } => "the machine has no such guest service",
             Self::NoSuchGuestService { .. } => "the configuration has no such guest service",
             Self::NoSuchHostService { .. } => "the configuration has no such host service",
             Self::NotFound { .. } => "nothing is at this path",
@@ -813,9 +822,10 @@ impl fmt::Display for Missing {
             Self::NoSuchCertificate { certificate } => {
                 Said::new(self.reason()).field("certificate", certificate)
             }
-            Self::NoSuchGuestService { service } | Self::NoSuchHostService { service } => {
-                Said::new(self.reason()).field("service", service)
-            }
+            Self::NothingListens => Said::new(self.reason()),
+            Self::NoSuchGuestService { service }
+            | Self::NoSuchHostService { service }
+            | Self::NoSuchService { service } => Said::new(self.reason()).field("service", service),
             Self::NotFound { path } => {
                 Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
@@ -2084,6 +2094,16 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             let it: cluster::NoSuchCertificate = decoded(bytes)?;
             Error::Missing(Missing::NoSuchCertificate {
                 certificate: it.certificate.into(),
+            })
+        }
+        "virtax.init.NothingListens" => {
+            let _: api::inside::NothingListens = decoded(bytes)?;
+            Error::Missing(Missing::NothingListens)
+        }
+        "virtax.init.NoSuchService" => {
+            let it: api::inside::NoSuchService = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchService {
+                service: it.service,
             })
         }
         "virtax.cluster.NoSuchGuestService" => {

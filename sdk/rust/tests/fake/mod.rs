@@ -806,6 +806,47 @@ impl m::machine_server::Machine for Fake {
 
 #[async_trait]
 impl i::inside_server::Inside for Fake {
+    async fn exec(
+        &self,
+        request: Request<tonic::Streaming<i::ExecRequest>>,
+    ) -> Result<Response<BoxStream<i::Written>>, Status> {
+        let mut incoming = request.into_inner();
+        while let Some(message) = incoming.message().await? {
+            self.state.asked("Inside.Exec", &message)?;
+        }
+        Ok(Response::new(self.streamed("Inside.Exec")))
+    }
+
+    async fn tunnel(
+        &self,
+        request: Request<tonic::Streaming<i::TunnelRequest>>,
+    ) -> Result<Response<BoxStream<i::Chunk>>, Status> {
+        let mut incoming = request.into_inner();
+        while let Some(message) = incoming.message().await? {
+            self.state.asked("Inside.Tunnel", &message)?;
+        }
+        Ok(Response::new(self.streamed("Inside.Tunnel")))
+    }
+
+    async fn logs(
+        &self,
+        request: Request<i::LogsRequest>,
+    ) -> Result<Response<BoxStream<i::Line>>, Status> {
+        self.state.asked("Inside.Logs", request.get_ref())?;
+        Ok(Response::new(self.streamed("Inside.Logs")))
+    }
+
+    async fn call(
+        &self,
+        request: Request<tonic::Streaming<i::CallRequest>>,
+    ) -> Result<Response<BoxStream<i::Chunk>>, Status> {
+        let mut incoming = request.into_inner();
+        while let Some(message) = incoming.message().await? {
+            self.state.asked("Inside.Call", &message)?;
+        }
+        Ok(Response::new(self.streamed("Inside.Call")))
+    }
+
     async fn environment(
         &self,
         request: Request<i::EnvironmentRequest>,

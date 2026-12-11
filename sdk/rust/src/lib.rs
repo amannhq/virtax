@@ -10,6 +10,7 @@ mod fs;
 mod gateways;
 mod hosts;
 mod ids;
+mod inside;
 #[cfg(feature = "serde")]
 mod json;
 mod machine;
@@ -55,6 +56,7 @@ pub use ids::{
     CertificateId, CredentialId, DiskId, GatewayId, HostId, IssuerName, MachineId, NetworkId,
     NodeName, PointId, PortId, RangeName, SshKeyId, StoreId, ZoneId,
 };
+pub use inside::{Exec, Line, LineStream, Signal, Terminal, TunnelTo, Typed, Written};
 pub use machine::{
     Action, Block, CalledOff, Device, Doing, Egress, Ended, EnvValue, Environment, Inside, Kind,
     Machine, Most, Net, Phase, Ports, Protocol, Rule, Run, SecretFile, SecretRef, Shape, Size,

@@ -175,6 +175,94 @@ impl MachineHandle {
         })))
     }
 
+    /// Runs a command inside the running machine: what `typed` gives is its input (bytes, a terminal's new size, a
+    /// signal, or the end of it), and the answer is what it writes as it writes it, ending with how it ended. A shell
+    /// with a terminal is one such command.
+    ///
+    /// # Errors
+    ///
+    /// [`Invalid::NotAsGiven`](crate::Invalid::NotAsGiven) for a timeout finer than a second, before anything is
+    /// sent; [`Invalid::NoSuchUser`](crate::Invalid::NoSuchUser); and
+    /// [`Missing::NoSuchMachine`](crate::Missing::NoSuchMachine), [`Conflict::NoInit`](crate::Conflict::NoInit),
+    /// [`Conflict::WrongPhase`](crate::Conflict::WrongPhase) or
+    /// [`Unavailable::Unreachable`](crate::Unavailable::Unreachable), at once or in the stream.
+    pub async fn exec<S>(
+        &self,
+        exec: crate::Exec,
+        typed: S,
+    ) -> Result<
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<crate::Written, Error>> + Send>>,
+        Error,
+    >
+    where
+        S: tokio_stream::Stream<Item = crate::Typed> + Send + 'static,
+    {
+        self.client.exec(self.id.clone(), exec, typed).await
+    }
+
+    /// A connection to a port or a socket inside the machine that travels over the machine's own channel: it works
+    /// for a machine with no net at all. What `sent` gives arrives there; the answer is what comes back.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NothingListens`](crate::Missing::NothingListens), and the machine's own refusals as
+    /// [`MachineHandle::exec`] has them.
+    pub async fn tunnel<S>(
+        &self,
+        to: crate::TunnelTo,
+        sent: S,
+    ) -> Result<
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Vec<u8>, Error>> + Send>>,
+        Error,
+    >
+    where
+        S: tokio_stream::Stream<Item = Vec<u8>> + Send + 'static,
+    {
+        self.client.tunnel(self.id.clone(), to, sent).await
+    }
+
+    /// What the machine's command has written since the machine started, or only its last `tail` lines, and then,
+    /// with `follow`, each line as it is written.
+    ///
+    /// # Errors
+    ///
+    /// The machine's own refusals as [`MachineHandle::exec`] has them.
+    pub async fn logs(
+        &self,
+        follow: bool,
+        tail: Option<u32>,
+    ) -> Result<
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<crate::Line, Error>> + Send>>,
+        Error,
+    > {
+        self.client.logs(self.id.clone(), follow, tail).await
+    }
+
+    /// One call to an operation of a guest service the machine has, its method named as gRPC names it: what `said`
+    /// gives is the request's messages, encoded, and the answer is the service's. The service opens no network port
+    /// for it.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchService`](crate::Missing::NoSuchService), and the machine's own refusals as
+    /// [`MachineHandle::exec`] has them.
+    pub async fn call<S>(
+        &self,
+        service: impl Into<String>,
+        method: impl Into<String>,
+        said: S,
+    ) -> Result<
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Vec<u8>, Error>> + Send>>,
+        Error,
+    >
+    where
+        S: tokio_stream::Stream<Item = Vec<u8>> + Send + 'static,
+    {
+        self.client
+            .call(self.id.clone(), service.into(), method.into(), said)
+            .await
+    }
+
     /// The files inside the machine, an oci machine, as its user sees them.
     #[must_use]
     pub fn fs(&self) -> crate::Fs {

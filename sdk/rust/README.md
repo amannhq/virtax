@@ -80,6 +80,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - The files inside an oci machine are [`MachineHandle::fs`]: read, write, stat, list, mkdir, remove, rename and
   realpath, as the machine's user or as [`Fs::user`] names one. Paths are bytes, so any name works. A read and a list
   are streams, and a write takes one.
+- Inside a running oci machine: [`MachineHandle::exec`] runs a command, [`MachineHandle::tunnel`] reaches a port or a
+  socket, [`MachineHandle::logs`] reads its command's lines and [`MachineHandle::call`] calls one of its guest
+  services. Each takes a stream of what goes in, where something does, and answers a stream of what comes back.
 - [`MachineHandle::console`] is a running machine's serial port: it takes a stream of what is typed and answers a
   stream of what the machine writes.
   [`Client::version`] says which build the cluster runs and which rules it applies changes by; [`Client::nodes`],
