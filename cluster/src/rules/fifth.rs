@@ -22,11 +22,53 @@ pub struct Step {
 /// the rows in the order they stand at the raise ([`crate::state::Table::in_order`],
 /// by rank, never a table's numbers) and writes through [`State::put`] and
 /// [`State::delete`], so the raise is the same on every node.
-pub const AT_THE_RAISE: &[Step] = &[Step {
-    name: "the members numbered in the order they joined in",
-    owner: "stage 3, the raise's frame",
-    run: crate::state::taken::numbered::<crate::state::Members>,
-}];
+pub const AT_THE_RAISE: &[Step] = &[
+    Step {
+        name: "every zone's records in the order of their keys, which from then on decides the order of one name's records in an answer",
+        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
+        run: crate::apply::public::zones_in_key_order,
+    },
+    Step {
+        name: "every host settled, so that from the raise a change settles only the hosts it moved",
+        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
+        run: crate::apply::public::settle_all_hosts,
+    },
+    Step {
+        name: "the members numbered in the order they joined in",
+        owner: "stage 3, the raise's frame",
+        run: crate::state::taken::numbered::<crate::state::Members>,
+    },
+    Step {
+        name: "the hosts numbered in the order they stand in",
+        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
+        run: crate::state::taken::numbered::<crate::state::Hosts>,
+    },
+    Step {
+        name: "the zones numbered in the order they stand in",
+        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
+        run: crate::state::taken::numbered::<crate::state::Zones>,
+    },
+    Step {
+        name: "the certificates numbered in the order they stand in",
+        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
+        run: crate::state::taken::numbered::<crate::state::Certificates>,
+    },
+    Step {
+        name: "the stores numbered in the order they stand in",
+        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
+        run: crate::state::taken::numbered::<crate::state::Stores>,
+    },
+    Step {
+        name: "the keys numbered in the order they stand in",
+        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
+        run: crate::state::taken::numbered::<crate::state::Keys>,
+    },
+    Step {
+        name: "the credentials numbered in the order they stand in",
+        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
+        run: crate::state::taken::numbered::<crate::state::Credentials>,
+    },
+];
 
 /// An order that decides an outcome below the fifth rules, by where a row
 /// stands, and that no carrier holds yet: the kind, what will carry it,
@@ -70,36 +112,6 @@ pub const WAITING: &[Waiting] = &[
         kind: "gateways",
         carrier: "a kind beside it: the number it was taken in under, for the gateways list",
         owner: "networks, gateways, listeners, ports, ranges",
-    },
-    Waiting {
-        kind: "hosts",
-        carrier: "a kind beside it: the number it was taken in under, for the hosts list",
-        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
-    },
-    Waiting {
-        kind: "zones",
-        carrier: "a kind beside it: the number it was taken in under, for the zones list",
-        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
-    },
-    Waiting {
-        kind: "certificates",
-        carrier: "a kind beside it: the number it was taken in under, for the certificates list",
-        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
-    },
-    Waiting {
-        kind: "stores",
-        carrier: "a kind beside it: the number it was taken in under, for the stores list",
-        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
-    },
-    Waiting {
-        kind: "keys",
-        carrier: "a kind beside it: the number it was taken in under, for the keys list; and one key a hash, refused at the change, for which key signs a caller in",
-        owner: "hosts, zones, certificates, stores, keys, credentials, regions; only one, at the change",
-    },
-    Waiting {
-        kind: "credentials",
-        carrier: "a kind beside it: the number it was taken in under, for the registry credentials list",
-        owner: "hosts, zones, certificates, stores, keys, credentials, regions",
     },
     Waiting {
         kind: "images",

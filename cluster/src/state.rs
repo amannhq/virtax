@@ -147,9 +147,10 @@ pub use access::{
 pub use derived::{Counted, Derived, LayerRef, PlaceTaken, Unpointed};
 pub use disks::{DiskSettling, DiskWaiting, Disks};
 pub use hosts_secrets_regions::{
-    CertificateByAlone, CertificateIndexes, Certificates, Credentials, HostByHostname,
-    HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Region, Regions,
-    Stores, Zones,
+    CertificateByAlone, CertificateBySecret, CertificateByState, CertificateIndexes,
+    CertificateIssuedByExpiry, Certificates, CredentialBySecret, CredentialIndexes, Credentials,
+    HostByCertificate, HostByHostname, HostByMachine, HostByZone, HostIndexes, Hosts, KeyByHash,
+    KeyByOf, KeyIndexes, Keys, Region, Regions, Stores, ZoneByDomain, ZoneIndexes, Zones,
 };
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,

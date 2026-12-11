@@ -8,9 +8,9 @@ use crate::proto;
 use crate::state::{
     AskOn, AskedOn, ByDisk, ByHidden, ByMachine, CallOff, CallsOff, Carried, CarriedPoint,
     Certificates, ControlApplied, ControlApplies, ControlBuild, ControlBuilds, Credentials, Disks,
-    Keys, LayerKey, Layers, Listeners, Machines, Members, Networks, PointOn, Points, PointsOn,
-    Pools, Ranges, Region, Regions, State, Stores, Taken, Unready, VolumeByHolder, VolumeByLayer,
-    Volumes, is_worker, member_name,
+    KeyByHash, Keys, LayerKey, Layers, Listeners, Machines, Members, Networks, PointOn, Points,
+    PointsOn, Pools, Ranges, Region, Regions, State, Stores, Taken, Unready, VolumeByHolder,
+    VolumeByLayer, Volumes, is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -3584,12 +3584,17 @@ fn refers_to_secret(state: &State, secret: &model::SecretRef) -> bool {
     }) || registries::refers_to(state, secret)
         || state
             .table::<Certificates>()
-            .in_order()
-            .filter_map(|kept| kept.certificate.as_ref())
-            .any(|certificate| {
-                matches!(&certificate.source, Some(proto::certificate::Source::Secrets(from))
-                    if from.certificate.as_ref() == Some(secret) || from.key.as_ref() == Some(secret))
-            })
+            .count::<crate::state::CertificateBySecret>(&(secret.store.clone(), secret.name.clone()))
+            > 0
+        || crate::rules::fifth(state)
+            && state
+                .table::<crate::state::Makings>()
+                .in_order()
+                .filter_map(|making| making.credentials.as_ref())
+                .any(|credentials| {
+                    matches!(&credentials.password,
+                        Some(proto::image_credentials::Password::Secret(named)) if named == secret)
+                })
 }
 
 fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {
@@ -3760,6 +3765,9 @@ fn create_key(state: &mut State, change: proto::CreateKey) -> Applied {
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
     given(&change.of, "the person the key is of")?;
+    if crate::rules::fifth(state) && state.table::<Keys>().count::<KeyByHash>(&change.hash) > 0 {
+        return Err(malformed("a key whose hash no other key has"));
+    }
     let mut key = proto::ApiKey {
         id: change.id,
         of: change.of,

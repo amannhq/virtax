@@ -93,12 +93,6 @@ async fn record(api: &Api, id: &str, change: Change) {
     }
 }
 
-fn under(name: &str, domain: &str) -> bool {
-    let name = name.trim_end_matches('.').to_lowercase();
-    let domain = domain.trim_end_matches('.').to_lowercase();
-    name == domain || name.ends_with(&format!(".{domain}"))
-}
-
 fn ingress_alive(state: &State) -> HashSet<&str> {
     state
         .table::<virtax_cluster::state::Members>()
@@ -123,8 +117,9 @@ fn provable(state: &State, hostnames: &[String], challenge: configuration::Chall
                 && hostnames.iter().all(|name| {
                     state
                         .table::<Zones>()
-                        .in_order()
-                        .any(|zone| under(name, &zone.domain))
+                        .over(&virtax_cluster::apply::dns_name(name))
+                        .next()
+                        .is_some()
                 })
         }
         configuration::Challenge::Http01 => {
@@ -156,8 +151,8 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
                 .chain(hostnames.iter().map(|name| {
                     state
                         .table::<Zones>()
-                        .in_order()
-                        .any(|zone| zone.delegated && under(name, &zone.domain))
+                        .over(&virtax_cluster::apply::dns_name(name))
+                        .any(|zone| zone.delegated)
                 }))
                 .collect()
         }
@@ -195,8 +190,8 @@ fn way(
     let handed = hostnames.iter().all(|name| {
         state
             .table::<Zones>()
-            .in_order()
-            .any(|zone| zone.delegated && under(name, &zone.domain))
+            .over(&virtax_cluster::apply::dns_name(name))
+            .any(|zone| zone.delegated)
     });
     let wildcard = hostnames.iter().any(|name| name.starts_with("*."));
     if handed || wildcard { Dns01 } else { Http01 }
@@ -229,23 +224,24 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
         let now = SystemTime::now();
         let whole = api.state();
         let certificates = whole.table::<Certificates>().clone();
-        for kept in certificates.in_order().cloned() {
-            let running_out = running_out(&kept, now);
+        for kept in certificates.in_order() {
+            let running_out = running_out(kept, now);
             let Some(Certificate {
                 id,
                 hostnames,
                 source: Some(certificate::Source::Issuer(from)),
                 state,
                 ..
-            }) = kept.certificate
+            }) = kept.certificate.as_ref()
             else {
                 continue;
             };
-            let asked = state == certificate::State::Pending as i32 || kept.renewing;
-            let failed = state == certificate::State::Failed as i32;
+            let asked = *state == certificate::State::Pending as i32 || kept.renewing;
+            let failed = *state == certificate::State::Failed as i32;
             if !asked && !running_out && !failed {
                 continue;
             }
+            let (id, hostnames, from) = (id.clone(), hostnames.clone(), from.clone());
             let issuer = api
                 .cluster
                 .common()

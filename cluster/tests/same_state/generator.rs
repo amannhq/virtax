@@ -3695,6 +3695,8 @@ impl Log {
                 hostnames,
                 expires: self.later(90 * 86_400),
                 described: None,
+                certificate_read: Vec::new(),
+                key_read: Vec::new(),
             }));
         }
         self.push(C::CertifyHost(proto::CertifyHost {
