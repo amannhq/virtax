@@ -33,6 +33,7 @@ use super::keys::{
     EachKept, KEPT, KeptRows, KeyUnread, NotHeld, each_kept, from_key_bytes, from_record,
     key_bytes, record,
 };
+use super::streamed::Summed;
 use super::{Registered, Rows, State, Touched, Unreadable};
 use crate::raft::Types;
 
@@ -43,7 +44,7 @@ pub(crate) const META: &str = "#meta";
 /// The key in [`META`] of the position the store stands for.
 const POSITION: &[u8] = b"position";
 /// The key in [`META`] of the rest, written whole.
-const REST: &[u8] = b"rest";
+pub(crate) const REST: &[u8] = b"rest";
 /// The first byte of the position's value: its form.
 pub(crate) const POSITION_FORM: u8 = 1;
 /// The first byte of the rest's value: its form.
@@ -247,7 +248,21 @@ impl Keeper {
         Self::open(place)
     }
 
-    /// Refuses a store that holds rows in a keyspace this build does not
+    /// A store at `place` to write a state sent row by row into: whatever
+    /// a receiving stopped part way left there is removed first. Nothing
+    /// in it is read until [`Receiving::finish`] has written its position.
+    pub(crate) fn receive(place: &Path) -> io::Result<Receiving> {
+        if place.try_exists()? {
+            std::fs::remove_dir_all(place)?;
+        }
+        let keeper = Self::found(place)?;
+        Ok(Receiving {
+            keeper,
+            counts: BTreeMap::new(),
+            summed: Summed::new(),
+        })
+    }
+
     /// write: a kind kept row by row by a build after it. An empty one, a
     /// kind that starts empty, is let be.
     fn unknown(&self) -> Result<(), StoreUnreadable> {
@@ -428,7 +443,7 @@ impl Keeper {
     }
 }
 
-fn formed(form: u8, value: &[u8]) -> Vec<u8> {
+pub(super) fn formed(form: u8, value: &[u8]) -> Vec<u8> {
     let mut formed = Vec::with_capacity(value.len() + 1);
     formed.push(form);
     formed.extend_from_slice(value);
@@ -557,5 +572,75 @@ impl EachKept for Reading<'_> {
             .map_err(|error| StoreUnreadable::Rows { field, error })?;
         *<K as Registered>::holding_mut(self.tables) = holding;
         Ok(())
+    }
+}
+
+/// A store being written from a state sent row by row.
+pub(crate) struct Receiving {
+    keeper: Keeper,
+    counts: BTreeMap<String, u64>,
+    summed: Summed,
+}
+
+impl Receiving {
+    /// Writes one piece of rows, each `(kind, key, record)`, in one write of
+    /// the store. A kind this build does not keep row by row is refused.
+    pub(crate) fn rows(
+        &mut self,
+        rows: impl IntoIterator<Item = (String, Vec<u8>, Vec<u8>)>,
+    ) -> io::Result<()> {
+        let mut batch = self.keeper.database.batch();
+        for (kind, key, value) in rows {
+            self.summed.add(&kind, &key, &value);
+            let keyspace = match self.keeper.kinds.get(kind.as_str()) {
+                Some(keyspace) => keyspace,
+                None if kind == META && key == REST => &self.keeper.meta,
+                None => {
+                    return Err(io::Error::other(format!(
+                        "the state sent holds rows of {kind}, which this build does not keep row by row"
+                    )));
+                }
+            };
+            batch.insert(keyspace, key, value);
+            *self.counts.entry(kind).or_default() += 1;
+        }
+        batch.commit().map_err(io)
+    }
+
+    /// Checks what was written against the trailer's `counts` and
+    /// `sha256`, then writes the position `at` and syncs the store: only
+    /// then does it hold a state.
+    pub(crate) fn finish(
+        self,
+        at: &KeptAt,
+        counts: &BTreeMap<String, u64>,
+        sha256: &[u8],
+    ) -> io::Result<()> {
+        let mut written = self.counts;
+        written.retain(|_, rows| *rows > 0);
+        let mut told = counts.clone();
+        told.retain(|_, rows| *rows > 0);
+        if written != told {
+            return Err(io::Error::other(format!(
+                "the state sent says it holds {told:?} rows, and {written:?} came"
+            )));
+        }
+        if self.summed.finish() != sha256 {
+            return Err(io::Error::other(
+                "the rows sent do not sum to what the state sent says",
+            ));
+        }
+        let position = serde_json::to_vec(at).map_err(io::Error::other)?;
+        let mut last = self
+            .keeper
+            .database
+            .batch()
+            .durability(Some(PersistMode::SyncAll));
+        last.insert(
+            &self.keeper.meta,
+            POSITION,
+            formed(POSITION_FORM, &position),
+        );
+        last.commit().map_err(io)
     }
 }

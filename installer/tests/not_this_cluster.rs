@@ -399,3 +399,54 @@ fn a_state_given_as_a_link_is_made_where_the_link_leads_and_nothing_is_left_besi
         }
     }
 }
+
+#[test]
+fn a_run_says_it_waits_for_another_that_holds_the_state_and_goes_on_once_it_lets_go() {
+    use std::io::BufRead;
+    let dir = tempfile::tempdir().expect("a directory");
+    let cluster = cluster_file(dir.path());
+    let held = std::fs::File::open(dir.path()).expect("the directory opens");
+    held.lock().expect("a run that stopped holds the lock");
+    let mut run = Command::new(INSTALLER)
+        .args(["up", "--dry-run"])
+        .arg(&cluster)
+        .env("NO_COLOR", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the installer runs");
+    let stderr = run.stderr.take().expect("its standard error");
+    let (said, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = said.send(line);
+        }
+    });
+    let line = heard
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the run says it waits");
+    assert_eq!(
+        line,
+        format!(
+            "virtax-install: waiting for another run of the installer to let go of {}",
+            dir.path().display()
+        )
+    );
+    assert!(
+        run.try_wait().expect("it is there").is_none(),
+        "it waits while the lock is held"
+    );
+    assert!(
+        !dir.path().join(".virtax-state").exists(),
+        "and makes nothing"
+    );
+    drop(held);
+    assert!(
+        run.wait().expect("it ends").success(),
+        "it goes on once the lock is let go"
+    );
+    assert!(dir.path().join(".virtax-state").join("kek").exists());
+}

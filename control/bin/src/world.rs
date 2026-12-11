@@ -145,8 +145,7 @@ async fn addresses(hostname: &str) -> Option<BTreeSet<IpAddr>> {
 fn held_for_hosts(state: &State) -> BTreeSet<IpAddr> {
     state
         .table::<virtax_cluster::state::Ranges>()
-        .in_order()
-        .filter(|range| range.r#use() == RangeUse::Hosts)
+        .on::<virtax_cluster::state::RangeByUse>(&(RangeUse::Hosts as i32))
         .flat_map(|range| &range.held)
         .filter_map(|held| held.address.parse().ok())
         .collect()

@@ -133,6 +133,7 @@ pub mod places;
 pub mod points;
 #[cfg(feature = "keeper-rig")]
 pub mod rig;
+mod streamed;
 pub mod table;
 pub mod taken;
 pub mod touched;
@@ -167,11 +168,14 @@ pub use maps::{
 };
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
 pub use networks::{
-    GatewayByKey, GatewayByMachine, GatewayIndexes, Gateways, Listeners, Networks, PortByMachine,
-    PortIndexes, Ports, Ranges,
+    GatewayByAddress, GatewayByKey, GatewayByMachine, GatewayByRange, GatewayIndexes, Gateways,
+    ListenerByAddress, ListenerByName, ListenerIndexes, Listeners, Networks, PortByAddress,
+    PortByMachine, PortByRange, PortIndexes, Ports, RangeByAddress, RangeByHolder, RangeByUse,
+    RangeIndexes, Ranges,
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
 pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
+pub(crate) use streamed::{PIECE_BYTES, Summed, each_row};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
