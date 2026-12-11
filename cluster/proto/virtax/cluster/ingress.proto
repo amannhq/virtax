@@ -257,6 +257,10 @@ message NoSuchSshKey {
 
 message NotAKey {}
 
+message NotABlock {
+  string block = 1;
+}
+
 message KeyTwice {
   string key = 1;
 }

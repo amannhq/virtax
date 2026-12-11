@@ -135,7 +135,7 @@ fn a_stopped_machine_is_on_no_worker_and_a_start_places_it_anew() {
     disk(&mut state, "d1");
     done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
-    assert!(state.machines[0].on.is_some());
+    assert!(held::machine(&state, 0).on.is_some());
     done::<proto::Wanted>(apply(
         &mut state,
         change(Change::StopMachine(proto::StopMachine {
@@ -145,7 +145,7 @@ fn a_stopped_machine_is_on_no_worker_and_a_start_places_it_anew() {
         })),
     ));
     transition(&mut state, "m1", Phase::Stopped);
-    assert_eq!(state.machines[0].on, None);
+    assert_eq!(held::machine(&state, 0).on, None);
     done::<proto::Noted>(report(
         &mut state,
         Reported::Dropped(proto::reported::Dropped {
@@ -164,6 +164,6 @@ fn a_stopped_machine_is_on_no_worker_and_a_start_places_it_anew() {
         "virtax.cluster.NoSuchNode"
     );
     done::<proto::Wanted>(apply(&mut state, start("w2")));
-    assert_eq!(state.machines[0].on.as_deref(), Some("w2"));
-    assert_eq!(state.machines[0].wanted(), Phase::Running);
+    assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w2"));
+    assert_eq!(held::machine(&state, 0).wanted(), Phase::Running);
 }

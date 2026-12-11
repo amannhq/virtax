@@ -1,5 +1,5 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use tokio_stream::StreamExt;
 
 use super::{Applied, Log, Types, io};
 use crate::proto::Change;
-use crate::state::State;
+use crate::state::{KEY_ORDER, Keeper, KeptAt, State, Touched};
 use crate::{Agreed, Position, apply};
 
 #[derive(Debug, Clone, Default)]
@@ -116,6 +116,34 @@ struct Kept {
     applied: Option<LogIdOf<Types>>,
     membership: StoredMembershipOf<Types>,
     state: State,
+    /// What the changes applied since the state was last kept touched, laid
+    /// over one another: what the next keep into the store writes.
+    touched: Touched,
+}
+
+impl Kept {
+    /// The state `state` at `applied`, taken in whole: its next keep into
+    /// the store writes every row.
+    fn whole(
+        applied: Option<LogIdOf<Types>>,
+        membership: StoredMembershipOf<Types>,
+        mut state: State,
+    ) -> Self {
+        let touched = state.take_touched();
+        Self {
+            applied,
+            membership,
+            state,
+            touched,
+        }
+    }
+}
+
+/// Where a node keeps its state row by row from the rules where every kind
+/// stands in the order of its keys: beside the database it keeps it whole
+/// in before then.
+fn store_place(at: &Path) -> PathBuf {
+    at.with_extension("rows")
 }
 
 /// How many entries a node applies before it keeps its state again, at most.
@@ -161,6 +189,12 @@ impl Dropper {
 
 pub struct Machine {
     connection: Arc<Mutex<Connection>>,
+    /// Where the state is kept row by row from the rules where every kind
+    /// stands in the order of its keys.
+    store_at: PathBuf,
+    /// The store, once the first keep at those rules has filled it: from
+    /// then on the state is kept there alone.
+    store: Option<Keeper>,
     /// The state as applied, which is kept on disk only now and then.
     kept: Kept,
     shared: Arc<Shared>,
@@ -314,8 +348,11 @@ fn applied_one_noting(
             let change = Change::decode(proposal.change.as_slice()).map_err(io)?;
             let repeats = crate::told::repeats(&kept.state, &change);
             let apply::Noted {
-                outcome, collected, ..
+                outcome,
+                collected,
+                touched,
             } = apply::apply_noting(&mut kept.state, change.clone());
+            kept.touched.then(touched);
             (
                 Some(told.answered(&change, &repeats, outcome)),
                 Some(Agreed {
@@ -387,21 +424,45 @@ impl Machine {
             .optional()
             .map_err(io)?;
         let mut kept = match row {
-            Some((applied, membership, state)) => Kept {
-                applied: serde_json::from_str(&applied).map_err(io)?,
-                membership: serde_json::from_str(&membership).map_err(io)?,
-                state: State::decode(&state).map_err(|unread| {
+            Some((applied, membership, state)) => Kept::whole(
+                serde_json::from_str(&applied).map_err(io)?,
+                serde_json::from_str(&membership).map_err(io)?,
+                State::decode(&state).map_err(|unread| {
                     io::Error::other(format!(
                         "the kept state cannot be read: {unread}; it is not opened, and a person must look at it"
                     ))
                 })?,
-            },
-            None => Kept {
-                applied: None,
-                membership: StoredMembershipOf::<Types>::default(),
-                state: State::default(),
-            },
+            ),
+            None => Kept::whole(
+                None,
+                StoredMembershipOf::<Types>::default(),
+                State::default(),
+            ),
         };
+        let store_at = store_place(at);
+        let mut store = None;
+        if crate::raft::made::finished(&store_at)? {
+            let keeper = Keeper::open(&store_at)?;
+            match keeper.read() {
+                Ok(Some((position, mut state))) => {
+                    state.take_touched();
+                    kept = Kept {
+                        applied: position.applied,
+                        membership: position.membership,
+                        state,
+                        touched: Touched::default(),
+                    };
+                    store = Some(keeper);
+                }
+                Ok(None) => store = None,
+                Err(unreadable) => {
+                    return Err(io::Error::other(format!(
+                        "the state kept at {} cannot be read: {unreadable}; it is not opened, and a person must look at it",
+                        store_at.display()
+                    )));
+                }
+            }
+        }
         let aside = connection
             .query_row("SELECT meta, snapshot FROM set_aside", [], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
@@ -416,11 +477,7 @@ impl Machine {
             if let Ok(state) = state
                 && can_follow(applies, crate::rules_of(&state)).is_ok()
             {
-                kept = Kept {
-                    applied: meta.last_log_id,
-                    membership: meta.last_membership.clone(),
-                    state,
-                };
+                kept = Kept::whole(meta.last_log_id, meta.last_membership.clone(), state);
                 installed_aside = true;
             } else {
                 set_aside = Some((meta, snapshot));
@@ -447,8 +504,16 @@ impl Machine {
                 .filter(|base| purged.is_none_or(|purged| purged <= *base))
                 .filter(|base| on_disk.is_some_and(|kept| *base <= kept.index)))
         };
-        let base = at("replay_base")?;
-        let next = at("replay_next")?.filter(|next| base.is_some_and(|base| base < *next));
+        let (base, next) = match store {
+            Some(_) => (None, None),
+            None => {
+                let base = at("replay_base")?;
+                (
+                    base,
+                    at("replay_next")?.filter(|next| base.is_some_and(|base| base < *next)),
+                )
+            }
+        };
         let committed = log.read_committed().await?;
         let told = crate::told::Told::default();
         let mut replayed = 0;
@@ -493,6 +558,8 @@ impl Machine {
         kept_at.store(purge_bound(on_disk.as_ref(), base), Ordering::Release);
         let mut machine = Self {
             connection: Arc::new(Mutex::new(connection)),
+            store_at,
+            store,
             kept,
             shared: Arc::new(Shared {
                 current,
@@ -547,6 +614,37 @@ impl Machine {
     /// the new one, never a part of either.
     fn keep(&mut self) -> io::Result<()> {
         self.ready();
+        if crate::rules_of(&self.kept.state) >= KEY_ORDER {
+            let at = KeptAt {
+                applied: self.kept.applied,
+                membership: self.kept.membership.clone(),
+            };
+            let touched = std::mem::take(&mut self.kept.touched);
+            if let Some(store) = &mut self.store {
+                if let Err(error) = store.keep(&at, &touched, &self.kept.state) {
+                    let mut again = touched;
+                    again.then(std::mem::take(&mut self.kept.touched));
+                    self.kept.touched = again;
+                    return Err(error);
+                }
+                self.kept_on_disk();
+                return Ok(());
+            }
+            match Keeper::fill(&self.store_at, &at, &self.kept.state) {
+                Ok(store) => self.store = Some(store),
+                Err(error) => {
+                    let mut again = touched;
+                    again.then(std::mem::take(&mut self.kept.touched));
+                    self.kept.touched = again;
+                    return Err(error);
+                }
+            }
+            tracing::info!(
+                at = ?self.kept.applied,
+                store = %self.store_at.display(),
+                "the state is kept row by row from now on: the whole copy is written one last time"
+            );
+        }
         let applied = serde_json::to_string(&self.kept.applied).map_err(io)?;
         let membership = serde_json::to_string(&self.kept.membership).map_err(io)?;
         let state = self.kept.state.encode_to_vec();
@@ -607,6 +705,17 @@ impl Machine {
             }
         }
         drop(connection);
+        if self.store.is_some() {
+            self.base = None;
+            self.next = None;
+        }
+        self.kept_on_disk();
+        Ok(())
+    }
+
+    /// Says the state as applied is kept: the log may be purged up to it,
+    /// or up to the replay base while the state is kept whole.
+    fn kept_on_disk(&mut self) {
         self.on_disk = self.kept.applied;
         self.kept_at.store(
             purge_bound(self.on_disk.as_ref(), self.base),
@@ -614,7 +723,6 @@ impl Machine {
         );
         self.since_kept = 0;
         self.kept_when = Instant::now();
-        Ok(())
     }
 
     /// Keeps `snapshot` aside on disk, as it came, for a build that can
@@ -935,11 +1043,7 @@ impl RaftStateMachine<Types> for Machine {
         if self.set_aside.is_some() {
             self.forget_aside()?;
         }
-        self.kept = Kept {
-            applied: meta.last_log_id,
-            membership: meta.last_membership.clone(),
-            state,
-        };
+        self.kept = Kept::whole(meta.last_log_id, meta.last_membership.clone(), state);
         self.base = None;
         self.next = None;
         self.behind = false;
@@ -991,6 +1095,9 @@ mod held_tests;
 
 #[cfg(test)]
 mod fourth_tests;
+
+#[cfg(test)]
+mod fifth_tests;
 
 #[cfg(test)]
 mod replay_tests;

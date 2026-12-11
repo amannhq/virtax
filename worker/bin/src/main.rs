@@ -7,6 +7,8 @@ mod dns;
 mod ending;
 mod inside;
 mod link;
+#[cfg(test)]
+mod machines_held;
 mod maker;
 mod measure;
 mod memory;

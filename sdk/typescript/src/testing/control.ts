@@ -312,6 +312,7 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Host.Point": ["host", "to.machine", "to.port"],
   "Port.Allocate": ["range", "address", "port.port_or_range", "port.port", "port.ports.from", "port.ports.to", "to.machine", "to.net", "to.port"],
   "Port.Point": ["port", "to.machine", "to.net", "to.port"],
+  "Machine.Names": ["machine", "net", "names[]"],
   "Gateway.Create": ["range", "address", "port.port_or_range", "port.port", "port.ports.from", "port.ports.to", "to", "keys[].key", "keys[].users[]"],
   "Gateway.List": ["range", "machine"],
   "Gateway.Authorize": ["gateway", "key", "users[]"],
@@ -372,8 +373,11 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Secret.UpdateStore": ["store"],
   "Secret.RemoveStore": ["store"],
   "Secret.List": ["store"],
+  "Access.Finish": ["attempt", "answer"],
+  "Access.Pairing": ["code"],
   "Access.Approve": ["code"],
   "Access.Paired": ["pairing"],
+  "Access.GetKey": ["key"],
   "Access.UpdateKey": ["key"],
   "Access.RevokeKey": ["key"],
   "Cluster.Drain": ["node"],
@@ -500,6 +504,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     zones: new Map<string, W>(),
     certificates: new Map<string, W>(),
     keys: new Map<string, W>(),
+    attempts: new Set<string>(),
     credentials: new Map<string, W>(),
     files: new Map<string, Map<string, W>>(),
     events: [] as W[],
@@ -639,6 +644,17 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     }
   };
 
+  const givenAddressesFit = (devices: W[]) => {
+    for (const device of devices) {
+      const given: string | undefined = device?.["net"]?.["address"];
+      if (!given) continue;
+      const range: string = state.networks.get(device["net"]["network"])?.["range"] ?? ADDRESSES;
+      const [first, last] = block(range);
+      const at = isIP(given) === 4 ? given.split(".").reduce((all, part) => all * 256 + Number(part), 0) : -1;
+      if (at < first + 2 || at >= last) throw new Failed("invalid", "the address is not one of the network's range", { address: given, range }, "virtax.machine.NotOfTheNetwork");
+    }
+  };
+
   const setPhase = (m: W, phase: string) => {
     if (m["phase"] !== phase) happen({ machine_phase: { machine: m["id"], from: m["phase"], to: phase } });
     m["phase"] = phase;
@@ -717,7 +733,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   };
   const blocksOf = (request: W): string[] => {
     const blocks: string[] = request["from"]?.["blocks"] ?? [];
-    if (!blocks.every(aBlock)) throw new Failed("invalid", "the change does not carry what applying it needs", { what: "address blocks such as 203.0.113.0/28" }, "virtax.cluster.Malformed");
+    const wrong = blocks.find((block) => !aBlock(block));
+    if (wrong !== undefined) throw new Failed("invalid", "this is not a block of addresses", { block: wrong }, "virtax.cluster.NotABlock");
     return blocks;
   };
   const notAKey = () => new Failed("invalid", "this is not a public key in OpenSSH's form", {}, "virtax.cluster.NotAKey");
@@ -824,6 +841,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       }
     });
   };
+
+  /** Commands kept under a name, by machine and name, as init keeps them: the call that has each now, and how to run it again for a caller that joins. */
+  const kept = new Map<string, { call: any; command: string[]; terminal: boolean }>();
 
   const bytesOf = (said: string | Uint8Array) => (typeof said === "string" ? encoder.encode(said) : said);
 
@@ -1039,8 +1059,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Machine.Create": ({ request }) => {
+      if (!request["start"]?.["from"]) throw new Failed("invalid", "the request leaves out start", { field: "start" }, "virtax.NotGiven");
       devicesWithin(request["devices"], (index) => `devices[${index}]`);
       limited(request["described"]);
+      givenAddressesFit(request["devices"] ?? []);
       const start: W = request["start"];
       const m: W = {
         id: newId("mch"),
@@ -1177,6 +1199,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Machine.Plug": ({ request }) => {
       devicesWithin([request["device"]], () => "device");
+      givenAddressesFit([request["device"]]);
       const m = machine(request["machine"]);
       plugDevice(m, request["device"]);
       return m;
@@ -1342,8 +1365,44 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
             return reject(error);
           }
           const exec: W = request["start"]["exec"];
+          const named = exec["keep"] && exec["as"] ? `${request["start"]["machine"]}/${exec["as"]}` : undefined;
+          if (named !== undefined) {
+            if (kept.has(named)) {
+              return reject(new Failed("conflict", "a command of that name runs in the machine already", { exec: exec["as"] }, "virtax.init.ExecNameTaken"));
+            }
+            kept.set(named, { call, command: exec["command"], terminal: Boolean(exec["terminal"]) });
+            call.on("finish", () => {
+              if (kept.get(named)?.call === call) kept.delete(named);
+            });
+          }
           if (scripted) run(call, request["start"]["machine"], exec);
           else shell(call, exec["command"], Boolean(exec["terminal"]));
+          call.on("finish", () => resolve());
+          call.on("cancelled", () => resolve());
+        });
+      }),
+    "Inside.Join": (call) =>
+      new Promise<void>((resolve, reject) => {
+        call.sendMetadata(new grpc.Metadata());
+        call.once("data", (request: W) => {
+          const start: W = request["start"];
+          try {
+            const m = machine(start["machine"]);
+            oci(m);
+            running(m, "PHASE_RUNNING");
+          } catch (error) {
+            return reject(error);
+          }
+          const named = `${start["machine"]}/${start["exec"]}`;
+          const had = kept.get(named);
+          if (!had) return reject(new Failed("missing", "no command of that name is kept in the machine", { exec: start["exec"] }, "virtax.init.NoSuchExec"));
+          had.call.write({ taken: {} });
+          had.call.end();
+          kept.set(named, { ...had, call });
+          call.on("finish", () => {
+            if (kept.get(named)?.call === call) kept.delete(named);
+          });
+          shell(call, had.command, true);
           call.on("finish", () => resolve());
           call.on("cancelled", () => resolve());
         });
@@ -1473,11 +1532,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       askedAPort(request);
       pointedAPort(request["to"]);
       fromWithin(request);
+      const from = blocksOf(request);
       const protocol = request["protocol"];
       const range = rangeOf(request);
       limited(request["described"]);
       const to = target(request["to"]);
-      const from = blocksOf(request);
       const { address, port } = allocate(range, request, protocol);
       const made = { id: newId("prt"), range: request["range"], address, port, protocol, to, from, ...describedOf(request), made: now() };
       state.ports.set(made.id, made);
@@ -1496,8 +1555,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Port.Allow": ({ request }) => {
       fromWithin(request);
+      const from = blocksOf(request);
       const p = get("port", state.ports, request["port"]);
-      p["from"] = request["from"]?.["blocks"] ?? [];
+      p["from"] = from;
       return p;
     },
     "Port.Release": ({ request }) => {
@@ -1509,11 +1569,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Gateway.Create": ({ request }) => {
       askedAPort(request);
       fromWithin(request);
+      blocksOf(request);
       const range = rangeOf(request);
       if ((request["keys"] ?? []).some((key: W) => !aKey(key["key"]))) throw notAKey();
       limited(request["described"]);
       if (request["to"]) oci(machine(request["to"]));
-      blocksOf(request);
       for (const key of request["keys"] ?? []) limited(key["name"] === undefined || key["name"] === null ? undefined : { name: key["name"] });
       const { address, port } = allocate(range, request, "PROTOCOL_TCP");
       const made = {
@@ -1559,8 +1619,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Gateway.Update": ({ request }) => redescribe(get("gateway", state.gateways, request["gateway"]), request),
     "Gateway.Allow": ({ request }) => {
       fromWithin(request);
+      const from = blocksOf(request);
       const g = get("gateway", state.gateways, request["gateway"]);
-      g["from"] = request["from"]?.["blocks"] ?? [];
+      g["from"] = from;
       return g;
     },
     "Gateway.Remove": ({ request }) => {
@@ -1572,6 +1633,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Host.Create": ({ request }) => {
       pointedAPort(request["to"]);
       fromWithin(request);
+      const from = blocksOf(request);
       const mode = request["mode"] ?? "MODE_HTTP";
       const choice: W | null = request["certificate"];
       if (mode === "MODE_PASS" && choice) throw new Failed("invalid", "a host that passes TLS through has no certificate", {});
@@ -1583,7 +1645,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         machine(request["to"]["machine"]);
         portNumber(request["to"]["port"]);
       }
-      const from = blocksOf(request);
       let certificate: string | undefined;
       if (issuer === undefined && choice?.["choice"] === "certificate") {
         const found = get("certificate", state.certificates, choice["certificate"]);
@@ -1629,8 +1690,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Host.Allow": ({ request }) => {
       fromWithin(request);
+      const from = blocksOf(request);
       const h = get("host", state.hosts, request["host"]);
-      h["from"] = request["from"]?.["blocks"] ?? [];
+      h["from"] = from;
       return h;
     },
     "Host.ProxyProtocol": ({ request }) => {
@@ -1718,6 +1780,28 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return { removed: request["certificate"] };
     },
 
+    "Access.Provider": () => ({ issuer: "https://accounts.virtax.example" }),
+    "Access.Begin": () => {
+      const attempt = newId("att");
+      state.attempts.add(attempt);
+      return { attempt, at: `https://accounts.virtax.example/auth?state=${attempt}` };
+    },
+    "Access.Finish": ({ request }) => {
+      if (!state.attempts.delete(request["attempt"])) throw new Failed("missing", "no such sign-in is under way; it may have taken too long", {}, "virtax.control.access.NoSuchAttempt");
+      if (!String(request["answer"]).includes("code=")) throw new Failed("invalid", "the provider's answer does not vouch for anyone", {}, "virtax.control.access.Refused");
+      return { token: "session-token", person: { id: "person-1", email: "ada@example.com", name: "Ada" }, until: { seconds: Math.floor(Date.now() / 1000) + 30 * 86400, nanos: 0 } };
+    },
+    "Access.Pairing": (call) => {
+      const proof = call.metadata.get("authorization")[0]?.toString();
+      if (proof !== undefined && proof !== "Bearer session-token") throw new Failed("forbidden", "only a person who is signed in can do this, not an API key", {});
+      if (call.request["code"] !== "ABCD-EFGH") throw new Failed("missing", "no program is waiting with this code; it may have taken too long", {}, "virtax.control.access.NoSuchPairing");
+      return { what: "vx on build-7", since: now() };
+    },
+    "Access.GetKey": ({ request }) => {
+      const key = state.keys.get(request["key"]);
+      if (!key) throw new Failed("missing", "no such API key", { key: request["key"] }, "virtax.control.access.NoSuchKey");
+      return key;
+    },
     "Access.Pair": () => ({ pairing: "pairing-1", code: "ABCD-EFGH", at: "https://console.virtax.example/pair" }),
     "Access.Paired": () => ({ token: "session-token", person: { id: "person-1", email: "ada@example.com", name: "Ada" }, until: { seconds: Math.floor(Date.now() / 1000) + 30 * 86400, nanos: 0 } }),
     "Access.Me": (call) => {
@@ -1791,6 +1875,9 @@ function entryOf(path: string, entry: W): W {
     gid: 1000,
   };
 }
+
+/** The addresses the fake gives machines, as control's configuration names them. */
+const ADDRESSES = "10.232.0.0/16";
 
 function block(range: string): [number, number] {
   const [address = "", bits = "32"] = range.split("/");

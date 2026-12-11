@@ -24,8 +24,14 @@ async fn while_reports_pile_up_a_disk_s_writes_wait_and_a_machine_s_memory_does_
     .await;
     pool.until("the disk is made", |pool| {
         let agreed = pool.agreed();
-        !agreed.making.iter().any(|making| making.disk == "dsk-p")
-            && agreed.volumes.iter().any(|volume| volume.name == "dsk-p")
+        agreed
+            .table::<virtax_cluster::state::Makings>()
+            .get(&String::from("dsk-p"))
+            .is_none()
+            && agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from("dsk-p"))
+                .is_some()
     })
     .await;
     let writer = Arc::clone(&pool.workers[1]);
@@ -43,7 +49,7 @@ async fn while_reports_pile_up_a_disk_s_writes_wait_and_a_machine_s_memory_does_
         .expect("a place for a machine's memory");
     assert!(
         pool.agreed()
-            .segments
+            .segments()
             .iter()
             .any(|segment| segment.on == placed.on.0
                 && segment.at == placed.at
