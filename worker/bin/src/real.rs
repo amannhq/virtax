@@ -3039,6 +3039,10 @@ mod usage_tests;
 mod leader_tests;
 
 #[cfg(test)]
+#[path = "real_secret_tests.rs"]
+mod secret_tests;
+
+#[cfg(test)]
 #[path = "real_judged_tests.rs"]
 mod judged_tests;
 
