@@ -352,6 +352,17 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     }
   };
 
+  const givenAddressesFit = (devices: W[]) => {
+    for (const device of devices) {
+      const given: string | undefined = device?.["net"]?.["address"];
+      if (!given) continue;
+      const range: string = state.networks.get(device["net"]["network"])?.["range"] ?? ADDRESSES;
+      const [first, last] = block(range);
+      const at = isIP(given) === 4 ? given.split(".").reduce((all, part) => all * 256 + Number(part), 0) : -1;
+      if (at < first + 2 || at >= last) throw new Failed("invalid", "the address is not one of the network's range", { address: given, range }, "virtax.machine.NotOfTheNetwork");
+    }
+  };
+
   const setPhase = (m: W, phase: string) => {
     if (m["phase"] !== phase) happen({ machine_phase: { machine: m["id"], from: m["phase"], to: phase } });
     m["phase"] = phase;
@@ -752,6 +763,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Machine.Create": ({ request }) => {
+      givenAddressesFit(request["devices"] ?? []);
       const start: W = request["start"];
       const m: W = {
         id: newId("mch"),
@@ -887,6 +899,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Plug": ({ request }) => {
+      givenAddressesFit([request["device"]]);
       const m = machine(request["machine"]);
       plugDevice(m, request["device"]);
       return m;
@@ -1471,6 +1484,9 @@ function entryOf(path: string, entry: W): W {
     gid: 1000,
   };
 }
+
+/** The addresses the fake gives machines, as control's configuration names them. */
+const ADDRESSES = "10.232.0.0/16";
 
 function block(range: string): [number, number] {
   const [address = "", bits = "32"] = range.split("/");
