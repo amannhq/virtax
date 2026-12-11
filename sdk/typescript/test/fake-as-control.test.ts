@@ -500,6 +500,8 @@ test("a key is judged as control reads it: one line, one space, strict padded ba
     ["base64 without its padding", unpadded, false],
     ["base64 with one = too many", `${EC}=`, false],
     ["an ecdsa blob naming another curve", otherCurve(EC), false],
+    ["a tab inside the comment", `${ED} person\tat laptop`, true],
+    ["a byte-order mark before the key", `\ufeff${ED}`, false],
   ];
   for (const [row, key, good] of rows) {
     const answer = await failure(client.gateway.create({ range: "public", to: "mch_none", keys: [{ key }] }));

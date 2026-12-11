@@ -169,6 +169,7 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Zone.Update": ["zone"],
   "Zone.Remove": ["zone"],
   "Certificate.Get": ["certificate"],
+  "Certificate.Update": ["certificate"],
   "Certificate.Ready": ["certificate"],
   "Certificate.Renew": ["certificate"],
   "Certificate.Remove": ["certificate"],
@@ -282,10 +283,15 @@ function strings(blob: Buffer): Buffer[] | undefined {
   return parts;
 }
 
+/** Trims as Rust's str::trim does: Unicode White_Space only, so a byte-order mark stays. */
+function trimmed(text: string): string {
+  return text.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g, "");
+}
+
 /** Whether a public key is in OpenSSH's form as control reads it: one line, the algorithm and the key apart by one space, the key strict, padded base64, whose blob names the same algorithm and, for ecdsa, the same curve; an ed25519 key holds 32 bytes. It does not judge whether the numbers of an rsa, dss or ecdsa key make a key. */
 export function aKey(text: string): boolean {
-  const line = text.trim();
-  if (/[\r\n\t]/.test(line)) return false;
+  const line = trimmed(text);
+  if (/[\r\n]/.test(line)) return false;
   const [algorithm, body] = line.split(" ");
   if (algorithm === undefined || body === undefined || !keyAlgorithms.includes(algorithm)) return false;
   if (body.length === 0 || body.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(body) || Buffer.from(body, "base64").toString("base64") !== body) return false;
@@ -1493,6 +1499,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Certificate.Issue": ({ request }) => certificateFor(request["hostnames"], request["issuer"], request),
     "Certificate.Get": ({ request }) => get("certificate", state.certificates, request["certificate"]),
+    "Certificate.Update": ({ request }) => redescribe(get("certificate", state.certificates, request["certificate"]), request),
     "Certificate.List": ({ request }) => ({
       certificates: listOf(state.certificates, request, (c) => (request["issuer"] === undefined || c["issuer"]?.["issuer"] === request["issuer"]) && (request["covering"] === undefined || covers(c, request["covering"]))),
     }),

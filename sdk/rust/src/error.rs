@@ -212,7 +212,7 @@ words! {
         Tag => "tag",
         /// A net's egress rules: there are too many.
         Rules => "rules",
-        /// Where a public port is reached from.
+        /// The blocks of addresses a public port, an SSH gateway or a host lets in.
         From => "from",
         /// The names a net is found by.
         Names => "names",

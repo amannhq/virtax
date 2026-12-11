@@ -1,4 +1,4 @@
-import type { CertificateId, CredentialId, DiskId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, StoreId, ZoneId } from "./common.js";
+import type { CertificateId, CredentialId, DiskId, GatewayId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, StoreId, ZoneId } from "./common.js";
 import type { Phase } from "./machine.js";
 import type { SecretRef } from "./secret.js";
 
@@ -55,6 +55,8 @@ export type Failure = { readonly message: string } & (
   | { class: "invalid"; code: "port-not-given"; range: string; port: number }
   | { class: "invalid"; code: "not-a-port"; port?: number; ports?: { from: number; to: number } }
   | { class: "invalid"; code: "not-a-key" }
+  | { class: "invalid"; code: "over-limit"; what: "name" | "labels" | "key" | "value" | "tags" | "tag" | "rules" | "from" | "names" }
+  | { class: "missing"; code: "no-such-gateway"; gateway: GatewayId }
   | { class: "unavailable"; code: "rules-not-agreed"; needs: number; agreed: number; waitsFor: NodeName[] }
   | { class: "invalid"; code: "not-in-zone"; name: string; zone: ZoneId }
   | { class: "invalid"; code: "no-issuer" }
