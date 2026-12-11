@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use virtax_machine::proto as model;
 
 use crate::proto;
-use crate::state::{Machines, Members, State, is_worker, member_name};
+use crate::state::{
+    MachineAddress, MachineDisk, MachineFrom, MachineOn, Machines, Members, State, is_worker,
+    member_name,
+};
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
 use proto::change::Change;
@@ -1037,16 +1040,12 @@ fn settle_drains(state: &mut State) {
     {
         return;
     }
-    let machines = state.table::<Machines>().clone();
-    let busy: HashSet<&str> = machines
-        .in_order()
-        .filter_map(|machine| machine.on.as_deref())
-        .collect();
+    let machines = state.table::<Machines>();
     let drained: Vec<String> = state
         .table::<Members>()
         .on::<crate::state::MemberByMembership>(&draining)
         .filter_map(member_name)
-        .filter(|name| !busy.contains(name))
+        .filter(|name| machines.count::<MachineOn>(&String::from(*name)) == 0)
         .map(String::from)
         .collect();
     for node in drained {
@@ -1410,12 +1409,13 @@ pub fn not_whole(state: &State, disk: &str) -> Option<model::DiskNotWhole> {
 /// same call goes through.
 pub fn not_let_go(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
     let volume = volume_at(state, disk).map(|at| &state.volumes[at]);
-    let of_disk =
-        |machine: &&proto::Placed| blocks(machine.shape.as_ref()).any(|block| block.disk == disk);
-    if let Some(machine) = machines(state)
-        .filter(of_disk)
-        .find(|machine| machine.arriving.is_some())
-    {
+    let of_disk = || {
+        let disk = String::from(disk);
+        state
+            .table::<Machines>()
+            .by_in_order::<MachineDisk>(disk.clone()..=disk)
+    };
+    if let Some(machine) = of_disk().find(|machine| machine.arriving.is_some()) {
         return Some(model::DiskNotLetGo {
             disk: String::from(disk),
             worker: machine
@@ -1426,7 +1426,7 @@ pub fn not_let_go(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
         });
     }
     let open = volume.and_then(|volume| volume.open.clone());
-    if let Some(machine) = machines(state).filter(of_disk).find(|machine| {
+    if let Some(machine) = of_disk().find(|machine| {
         let leaving = matches!(machine.wanted(), Phase::Stopped | Phase::Hibernated);
         let left = matches!(machine.phase(), Phase::Stopped | Phase::Hibernated);
         leaving && (!left || (machine.wanted() == Phase::Stopped && open.is_some()))
@@ -1912,8 +1912,11 @@ fn grow_disk(state: &mut proto::State, change: proto::GrowDisk) -> Applied {
 }
 
 fn using(state: &State, disk: &str) -> Option<String> {
-    machines(state)
-        .find(|machine| blocks(machine.shape.as_ref()).any(|block| block.disk == disk))
+    let disk = String::from(disk);
+    state
+        .table::<Machines>()
+        .by_in_order::<MachineDisk>(disk.clone()..=disk)
+        .next()
         .map(|machine| machine.id.clone())
 }
 
@@ -2160,9 +2163,10 @@ fn usable_address(
 ) -> Result<(), Refusal> {
     given(address, "the net's address")?;
     let taken = kept.iter().any(|kept| kept == address)
-        || machines(state).any(|machine| {
-            nets(machine.shape.as_ref()).any(|net| net.address.as_deref() == Some(address))
-        });
+        || state
+            .table::<Machines>()
+            .count::<MachineAddress>(&String::from(address))
+            > 0;
     if taken || !claimed.insert(String::from(address)) {
         return Err(model::AddressTaken {
             address: String::from(address),
@@ -2806,6 +2810,8 @@ fn dropped(state: &mut proto::State, report: &proto::reported::Dropped) -> Appli
 }
 
 #[cfg(test)]
+mod machine_indexes_tests;
+#[cfg(test)]
 mod machines_tests;
 #[cfg(test)]
 mod start_tests;
@@ -2980,7 +2986,7 @@ fn stayed(state: &mut State, stayed: proto::reported::Stayed) -> Applied {
         let point = stayed.point.clone();
         let named = state.points.iter().any(|known| known.id == point)
             || state.carried.values().any(|hidden| *hidden == point)
-            || machines(state).any(|machine| machine.from.as_deref() == Some(point.as_str()));
+            || state.table::<Machines>().count::<MachineFrom>(&point) > 0;
         if !named {
             state.taken.retain(|taken| taken.point != point);
             pool::free(
@@ -3375,7 +3381,7 @@ fn remove_point(state: &mut State, change: proto::RemovePoint) -> Applied {
     state.taken.retain(|taken| taken.point != point.id);
     if let Some(hidden) = state.carried.remove(&point.id)
         && !state.carried.values().any(|other| *other == hidden)
-        && !machines(state).any(|machine| machine.from.as_deref() == Some(hidden.as_str()))
+        && state.table::<Machines>().count::<MachineFrom>(&hidden) == 0
     {
         state.taken.retain(|taken| taken.point != hidden);
     }

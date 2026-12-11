@@ -1,8 +1,6 @@
 use std::collections::HashSet;
 
-use super::{
-    Answer, Outcome, Phase, State, blocks, machine_of, machines, member_name, memory_layer, proto,
-};
+use super::{Answer, Outcome, Phase, State, blocks, machine_of, member_name, memory_layer, proto};
 use crate::state::{MemberByMembership, Members};
 use proto::reported::Reported;
 
@@ -76,10 +74,10 @@ fn drains_settle(state: &State) -> bool {
     if draining.is_empty() {
         return false;
     }
-    let busy: HashSet<&str> = machines(state)
-        .filter_map(|machine| machine.on.as_deref())
-        .collect();
-    draining.iter().any(|name| !busy.contains(name))
+    let machines = state.table::<crate::state::Machines>();
+    draining
+        .iter()
+        .any(|name| machines.count::<crate::state::MachineOn>(&String::from(*name)) == 0)
 }
 
 fn waiting(state: &State, waiting: &proto::reported::Waiting) -> Option<Answer> {

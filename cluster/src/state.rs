@@ -129,7 +129,9 @@ pub use images::{
 };
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
-pub use machines::Machines;
+pub use machines::{
+    MachineAddress, MachineDisk, MachineFrom, MachineIndexes, MachineMoving, MachineOn, Machines,
+};
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
