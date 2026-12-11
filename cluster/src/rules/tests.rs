@@ -189,3 +189,24 @@ fn the_leader_raises_past_no_configured_control_node_that_has_not_said_its_build
         }])
     );
 }
+
+#[test]
+fn a_raise_waits_for_the_members_behind_it_in_the_order_they_joined() {
+    let state = cluster(
+        (1, 3),
+        vec![
+            member("z", Some((1, 2)), true),
+            member("a", Some((1, 2)), true),
+        ],
+    );
+    let raise = raise(&state, &[String::from("ctl-0")]).expect("a raise to 3 waits");
+    assert_eq!(
+        raise
+            .waits_for
+            .iter()
+            .map(|waiting| waiting.node.as_str())
+            .collect::<Vec<_>>(),
+        ["z", "a"],
+        "z joined before a"
+    );
+}
