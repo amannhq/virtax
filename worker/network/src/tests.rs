@@ -2,6 +2,7 @@ mod edge;
 mod flows_cost;
 mod geneve;
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::io;
 use std::net::Ipv4Addr;
@@ -141,6 +142,89 @@ fn read<K: aya::Pod, V: aya::Pod>(network: &mut Network, name: &'static str) -> 
         .iter()
         .collect::<Result<_, _>>()
         .expect("the map can be read")
+}
+
+/// The addresses the nodes' map holds as this host's own.
+fn here(network: &mut Network) -> BTreeSet<Ipv4Addr> {
+    read::<Address, u8>(network, names::NODES)
+        .into_iter()
+        .filter(|(_, kind)| kind & maps::node::HERE != 0)
+        .map(|(address, _)| Ipv4Addr::from(address))
+        .collect()
+}
+
+/// How long the network may take to follow a change of the host's
+/// addresses: the kernel tells it at once, and it reads them all again.
+const FOLLOWED_WITHIN: Duration = Duration::from_secs(1);
+
+/// Whether `held` comes to hold within [`FOLLOWED_WITHIN`].
+fn comes_to(network: &mut Network, held: impl Fn(&BTreeSet<Ipv4Addr>) -> bool) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < FOLLOWED_WITHIN {
+        if held(&here(network)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn every_address_of_every_device_is_the_hosts_own_once_the_network_opens() {
+    isolated("here-opened", |settings| {
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .make_pair("vx-here0", "vx-here1")
+            .expect("two more devices");
+        let first = system::index("vx-here0").expect("a device");
+        let second = system::index("vx-here1").expect("a device");
+        let addresses = [
+            (first, Ipv4Addr::new(192, 0, 2, 10)),
+            (first, Ipv4Addr::new(192, 0, 2, 11)),
+            (second, Ipv4Addr::new(198, 51, 100, 1)),
+        ];
+        for (device, address) in addresses {
+            netlink.add_address(device, address).expect("an address");
+        }
+        let mut network = Network::open(settings).expect("the network opens");
+        let here = here(&mut network);
+        for address in addresses.map(|(_, address)| address).into_iter().chain([
+            THIS,
+            GATEWAY,
+            Ipv4Addr::LOCALHOST,
+        ]) {
+            assert!(here.contains(&address), "{address} in {here:?}");
+        }
+        assert!(!here.contains(&OTHER), "{here:?}");
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_address_the_host_is_given_later_is_its_own_until_it_is_taken_away() {
+    isolated("here-later", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let later = Ipv4Addr::new(192, 0, 2, 77);
+        assert!(!here(&mut network).contains(&later));
+        let lo = system::index("lo").expect("lo");
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .add_address(lo, later)
+            .expect("an address given later");
+        assert!(
+            comes_to(&mut network, |here| here.contains(&later)),
+            "an address given later is the host's own within {FOLLOWED_WITHIN:?}"
+        );
+        netlink
+            .remove_address(lo, later)
+            .expect("the address taken away");
+        assert!(
+            comes_to(&mut network, |here| !here.contains(&later)),
+            "an address taken away is let go within {FOLLOWED_WITHIN:?}"
+        );
+        assert!(here(&mut network).contains(&THIS));
+    });
 }
 
 fn ordered<K: aya::Pod + Ord, V: aya::Pod>(
@@ -571,10 +655,14 @@ fn apply_brings_every_map_the_routes_and_the_addresses_to_the_routes_given() {
         );
         let services: Vec<(Address, u8)> = ordered(&mut network, names::SERVICES);
         assert_eq!(services, [([10, 0, 0, 1], 1), ([10, 0, 0, 53], 1)]);
-        let nodes: Vec<(Address, u8)> = ordered(&mut network, names::NODES);
+        let nodes: Vec<Address> = ordered::<Address, u8>(&mut network, names::NODES)
+            .into_iter()
+            .filter(|(_, kind)| kind & maps::node::NODE != 0)
+            .map(|(address, _)| address)
+            .collect();
         assert_eq!(
             nodes,
-            [THIS, OTHER, INGRESS, CONTROL].map(|address| (address.octets(), 1)),
+            [THIS, OTHER, INGRESS, CONTROL].map(|address| address.octets()),
             "every host's address and every other node's are the nodes'"
         );
         let egress: Vec<(Address, maps::Egress)> = ordered(&mut network, names::EGRESS);
@@ -1423,6 +1511,65 @@ fn a_machine_reaches_nobody_at_every_address_or_a_group_behind_a_default_route()
         assert!(
             answered,
             "the machine's question for its settings is still answered"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_datagram_to_where_the_host_has_no_route_is_refused_by_the_host_from_its_own_address() {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    isolated("no-route", |settings| {
+        std::fs::write("/proc/sys/net/ipv4/conf/all/forwarding", "1")
+            .expect("the host forwards what machines send, as a worker does");
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-noroute");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network.tap(&name, address).expect("the tap");
+        network.apply(&routes(&name)).expect("apply");
+        let machine = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
+        let host = std::net::UdpSocket::bind((THIS, 0)).expect("a socket on the host");
+        (0..15)
+            .find_map(|_| {
+                host.send_to(b"to the machine", (address, 9999))
+                    .expect("sent");
+                receive(&machine, Duration::from_millis(200), |seen| {
+                    seen.to == (address, 9999)
+                })
+            })
+            .expect("the machine hears the host once its tap has a queue");
+        let nowhere = Ipv4Addr::new(100, 64, 0, 9);
+        let frame = udp_frame((address, 4444), (nowhere, 53), b"to nowhere");
+        let mut buffer = vec![0; 65_536];
+        let refused = (0..4).find_map(|_| {
+            std::io::Write::write_all(&mut &machine, &frame).expect("the machine sends");
+            let deadline = std::time::Instant::now() + Duration::from_millis(1100);
+            while std::time::Instant::now() < deadline {
+                let mut wait = libc::pollfd {
+                    fd: machine.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: poll reads and writes one pollfd, which lives across the call.
+                if unsafe { libc::poll(&raw mut wait, 1, 50) } <= 0 {
+                    continue;
+                }
+                let read = (&machine).read(&mut buffer).expect("a frame from the tap");
+                let ip = &buffer[VIRTIO_NET_HEADER + 14..read];
+                if ip.len() >= 28 && ip[9] == 1 && ip[20] == 3 {
+                    let from = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+                    let quoted = Ipv4Addr::new(ip[44], ip[45], ip[46], ip[47]);
+                    return Some((from, ip[21], quoted));
+                }
+            }
+            None
+        });
+        let (from, code, quoted) = refused.expect("the host answers that it has no route");
+        assert_eq!(
+            (from, quoted),
+            (THIS, nowhere),
+            "the host's own address says it, of the datagram sent to nowhere (code {code})"
         );
     });
 }

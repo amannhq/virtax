@@ -9,7 +9,8 @@ use aya::{Ebpf, EbpfLoader, Pod};
 use tempfile::TempDir;
 use virtax_network_maps::{
     Address, Block, Config, Egress, FlowKey, Hardware, Host, Left, MOST_NAME_SERVERS, MOST_RULES,
-    Net, Rule, Tap, Trace, flags, hardware, host, names, place, protocol, reason, verdict, wrapped,
+    Net, Rule, Tap, Trace, flags, hardware, host, names, node, place, protocol, reason, verdict,
+    wrapped,
 };
 
 // The TC actions of linux/pkt_cls.h.
@@ -273,9 +274,12 @@ impl Kernel {
 
         let mut nodes = self.hash::<Address, u8>(names::NODES);
         for (address, _) in hosts {
-            nodes.insert(&address, &1, 0).expect("node");
+            nodes.insert(&address, &node::NODE, 0).expect("node");
         }
-        nodes.insert(&CONTROL, &1, 0).expect("node");
+        nodes.insert(&CONTROL, &node::NODE, 0).expect("node");
+        nodes
+            .insert(&CARD_ADDRESS, &node::HERE, 0)
+            .expect("the host's own address");
 
         let mut services = self.hash::<Address, u8>(names::SERVICES);
         services.insert(&GATEWAY, &1, 0).expect("service");
@@ -855,18 +859,13 @@ fn a_machine_opens_nothing_to_the_card_of_the_host_it_is_on() {
 fn what_a_machine_opens_is_dropped_when_the_hosts_routes_cannot_be_looked_up() {
     let mut kernel = Kernel::new();
     kernel.enter_by(4242);
-    for destination in [OUTSIDE, FAR_OUTSIDE, CARD_ADDRESS] {
+    dropped(
+        &kernel.sent_by_the_machine(&tcp_from_sender(CARD_ADDRESS, 443)),
+        reason::NODE,
+    );
+    for destination in [OUTSIDE, FAR_OUTSIDE] {
         dropped(
             &kernel.sent_by_the_machine(&tcp_from_sender(destination, 443)),
-            reason::UNLOOKED,
-        );
-        dropped(
-            &kernel.sent_by_the_machine(&from_machine(
-                SENDER,
-                destination,
-                protocol::UDP,
-                &udp(40000, 53, &[0; 8]),
-            )),
             reason::UNLOOKED,
         );
         dropped(
@@ -879,14 +878,34 @@ fn what_a_machine_opens_is_dropped_when_the_hosts_routes_cannot_be_looked_up() {
             reason::UNLOOKED,
         );
     }
+    for destination in [OUTSIDE, FAR_OUTSIDE] {
+        redirected(
+            &kernel.sent_by_the_machine(&from_machine(
+                SENDER,
+                destination,
+                protocol::UDP,
+                &udp(40000, 53, &[0; 8]),
+            )),
+            4242,
+        );
+    }
     dropped(
+        &kernel.sent_by_the_machine(&from_machine(
+            SENDER,
+            CARD_ADDRESS,
+            protocol::UDP,
+            &udp(40000, 53, &[0; 8]),
+        )),
+        reason::NODE,
+    );
+    redirected(
         &kernel.sent_by_the_machine(&from_machine(
             SENDER,
             OUTSIDE,
             protocol::TCP,
             &tcp_flagged(443, 40000, ACK),
         )),
-        reason::UNLOOKED,
+        4242,
     );
     kernel.enter_by(DEVICE);
     into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
@@ -1821,15 +1840,12 @@ fn what_a_machine_opens_to_where_the_host_has_no_route_is_dropped() {
         &kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)),
         reason::NODE,
     );
-    dropped(
-        &kernel.sent_by_the_machine(&from_machine(
-            SENDER,
-            OUTSIDE,
-            protocol::UDP,
-            &udp(40000, 443, &[0; 8]),
-        )),
-        reason::NODE,
-    );
+    into_the_host(&kernel.sent_by_the_machine(&from_machine(
+        SENDER,
+        OUTSIDE,
+        protocol::UDP,
+        &udp(40000, 443, &[0; 8]),
+    )));
     dropped(
         &kernel.sent_by_the_machine(&from_machine(SENDER, OUTSIDE, protocol::ICMP, &echo())),
         reason::NODE,
@@ -2133,4 +2149,68 @@ fn a_full_record_puts_out_the_least_recently_used_flow_and_counts_it() {
 fn delivered_to_tap(run: &Run) {
     assert_eq!(run.action, REDIRECTED, "{:?}", run.trace);
     assert_eq!(run.trace.reason, reason::NONE, "{:?}", run.trace);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn what_may_answer_asks_the_map_and_never_the_hosts_routes() {
+    let mut kernel = Kernel::new();
+    let unmapped = [192, 0, 2, 77];
+    let [a, b, c, d] = unmapped;
+    let status = Command::new("ip")
+        .args([
+            "address",
+            "add",
+            &format!("{a}.{b}.{c}.{d}/32"),
+            "dev",
+            "card0",
+        ])
+        .status()
+        .expect("ip runs");
+    assert!(status.success(), "an address the map was not told of");
+    dropped(
+        &kernel.sent_by_the_machine(&tcp_from_sender(unmapped, 22)),
+        reason::NODE,
+    );
+    dropped(
+        &kernel.sent_by_the_machine(&from_machine(SENDER, unmapped, protocol::ICMP, &echo())),
+        reason::NODE,
+    );
+    for flags in PROBES {
+        into_the_host(&kernel.sent_by_the_machine(&back_to(
+            SENDER,
+            unmapped,
+            protocol::TCP,
+            flags,
+            b"",
+        )));
+    }
+    into_the_host(&kernel.sent_by_the_machine(&back_to(SENDER, unmapped, protocol::UDP, 0, b"")));
+    kernel
+        .hash::<Address, u8>(names::NODES)
+        .insert(&unmapped, &node::HERE, 0)
+        .expect("the host's own address");
+    dropped(
+        &kernel.sent_by_the_machine(&back_to(SENDER, unmapped, protocol::TCP, ACK, b"")),
+        reason::NODE,
+    );
+    dropped(
+        &kernel.sent_by_the_machine(&back_to(SENDER, unmapped, protocol::UDP, 0, b"")),
+        reason::NODE,
+    );
+    for never_out in [
+        [127, 0, 0, 1],
+        [224, 0, 0, 251],
+        [255, 255, 255, 255],
+        [0, 0, 0, 0],
+    ] {
+        dropped(
+            &kernel.sent_by_the_machine(&back_to(SENDER, never_out, protocol::UDP, 0, b"")),
+            reason::NODE,
+        );
+        dropped(
+            &kernel.sent_by_the_machine(&back_to(SENDER, never_out, protocol::TCP, ACK, b"")),
+            reason::NODE,
+        );
+    }
 }

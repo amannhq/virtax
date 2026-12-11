@@ -60,6 +60,12 @@ pub fn reaches_many(address: [u8; 4], config: &Config) -> bool {
         || matches!(address[0], 224..=239)
 }
 
+/// Whether `address` is one the host never sends out: its loopback, the
+/// unspecified block, multicast and broadcast. Taken for the host's own.
+pub fn never_outside(address: [u8; 4]) -> bool {
+    matches!(address[0], 0 | 127 | 224..)
+}
+
 /// Whether `packet` asks the names the worker answers at the gateway.
 pub fn asks_names(packet: &Packet) -> bool {
     matches!(packet.ip.protocol, protocol::UDP | protocol::TCP)

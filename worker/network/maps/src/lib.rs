@@ -229,8 +229,9 @@ pub mod names {
     pub const UNDERLAYS: &str = "VIRTAX_UNDER";
     pub const SERVICES: &str = "VIRTAX_SERVICES";
     /// The addresses of the cluster's nodes, each the address its programs
-    /// listen on in the network between the hosts: a machine opens nothing
-    /// to them.
+    /// listen on in the network between the hosts, and this host's own
+    /// addresses, each marked with the bits of [`node`](super::node): a
+    /// machine opens nothing to them.
     pub const NODES: &str = "VIRTAX_NODES";
     /// What this node opened to machines: each flow, kept by the node that
     /// opened it, so that a machine's answers pass only to what was opened,
@@ -261,6 +262,15 @@ pub mod names {
     /// On a worker: the blocks of the ranges of its own configuration whose
     /// answers leave from the workers; no answer leaves under another.
     pub const ANSWERED_FROM: &str = "VIRTAX_ANSWERED_FROM";
+}
+
+/// What an address of [`names::NODES`] is, one bit each: the map says both
+/// in one lookup.
+pub mod node {
+    /// A node of the cluster's address in the network between the hosts.
+    pub const NODE: u8 = 1;
+    /// An address of this host's own, on any of its devices.
+    pub const HERE: u8 = 2;
 }
 
 pub mod most {

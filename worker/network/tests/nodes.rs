@@ -8,14 +8,15 @@ mod bench;
 
 use std::process::Command;
 
-use bench::{Bench, CALLER, GATEWAY, MACHINE, Shape, Transport, answer, ip_frame, outside_network};
+use bench::{
+    Bench, CALLER, CARD_ADDRESS, GATEWAY, MACHINE, Shape, Transport, answer, ip_frame,
+    outside_network,
+};
 use virtax_network_maps::{Address, hardware, protocol, reason};
 
 const REDIRECTED: i32 = 7;
 const DROPPED: i32 = 2;
 
-/// The address `outside_network` gives the host's card.
-const CARD_ADDRESS: Address = [198, 51, 100, 1];
 /// An address the host is given after the programs are loaded.
 const LATER_ADDRESS: Address = [192, 0, 2, 77];
 

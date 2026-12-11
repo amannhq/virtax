@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::iter;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aya::maps::{Array, HashMap as Table, MapData, MapError};
@@ -15,7 +16,8 @@ use virtax_network_maps::{
 };
 
 use crate::entries::{self, Located};
-use crate::netlink::{Change, Kind, Netlink};
+use crate::here::{self, Nodes, Watch};
+use crate::netlink::{AddressChanges, Change, Kind, Netlink};
 use crate::outside;
 use crate::system;
 use crate::{
@@ -123,6 +125,9 @@ pub struct Network {
     tapped: HashMap<TapName, Tapped>,
     /// The programs' drops by reason, as last asked.
     dropped: Vec<u64>,
+    /// The nodes' and this host's own addresses, as the programs see them.
+    nodes: Arc<Mutex<Nodes>>,
+    _watch: Watch,
 }
 
 /// What the packet programs counted over a while.
@@ -201,6 +206,17 @@ impl Network {
             return Err(Error::NotBpf(settings.pins));
         }
         let ebpf = load(&settings.pins, crate::programs(), &Program::WORKER)?;
+        let changes = AddressChanges::subscribe()?;
+        let here = netlink.every_address()?;
+        let nodes = Arc::new(Mutex::new(Nodes::open(
+            &settings.pins.join(names::NODES),
+            &here,
+        )?));
+        info!(
+            addresses = here.len(),
+            "the host's own addresses are kept from the machines before any program is attached"
+        );
+        let watch = Watch::start(Arc::clone(&nodes), changes);
         let mut network = Self {
             ebpf,
             edge: None,
@@ -212,6 +228,8 @@ impl Network {
             shut: crate::shut::Shut::default(),
             tapped: HashMap::new(),
             dropped: Vec::new(),
+            nodes,
+            _watch: watch,
         };
         network.configure()?;
         attach(
@@ -511,14 +529,13 @@ impl Network {
             entries::always,
         )?;
         bring(&mut self.ebpf, names::SERVICES, &services, entries::always)?;
-        let nodes: HashMap<Address, u8> = routes
+        let nodes: HashSet<Address> = routes
             .nodes
             .iter()
             .map(Ipv4Addr::octets)
             .chain(hosts.keys().copied())
-            .map(|address| (address, 1))
             .collect();
-        bring(&mut self.ebpf, names::NODES, &nodes, entries::always)?;
+        here::lock(&self.nodes).nodes(nodes)?;
         if let Some(edge) = &mut self.edge {
             let from_worker = entries::from_worker(&routes.public, &self.settings.answered_from);
             bring(edge, names::FROM_WORKER, &from_worker, entries::always)?;

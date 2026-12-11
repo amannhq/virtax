@@ -184,10 +184,11 @@ pub fn underlay_is(address: Address, kind: u8) -> bool {
     }
 }
 
-/// Whether `address` is a node's own address in the network between the
-/// hosts.
-pub fn is_node(address: Address) -> bool {
-    NODES.get_ptr(&address).is_some()
+/// What `address` is of the cluster's nodes and of this host: the bits of
+/// [`node`](virtax_network_maps::node), none for neither.
+pub fn node_kind(address: Address) -> u8 {
+    // SAFETY: as in net.
+    unsafe { NODES.get(&address).copied().unwrap_or(0) }
 }
 
 pub fn is_service(address: Address) -> bool {

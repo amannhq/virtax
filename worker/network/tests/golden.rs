@@ -29,9 +29,7 @@ use virtax_network_maps::{Address, FlowKey, Left, hardware, names, protocol, wra
 const BEFORE: &str = include_str!("golden/before.txt");
 
 /// The lines this build changes on purpose, as it now writes them: a caller
-/// offering a segment larger than its port's cap; what a machine sends from
-/// its public port to an address the worker has no route to, dropped as
-/// sent to a node that opened nothing; and the drops' counts.
+/// offering a segment larger than its port's cap.
 const CHANGED: &str = include_str!("golden/changed.txt");
 
 const NONE: ([u8; 4], u16) = ([0; 4], 0);
@@ -475,10 +473,7 @@ fn public_ports_that_say_nothing_are_handled_as_by_the_build_before() {
     let before: Vec<&str> = BEFORE.lines().collect();
     let changed: Vec<&str> = CHANGED.lines().collect();
     assert_eq!(now.len(), before.len(), "as many cases as recorded");
-    let name = |line: &str| {
-        let named = line.split(" action=").next().unwrap_or(line);
-        named.split(": [").next().unwrap_or(named).to_owned()
-    };
+    let name = |line: &str| line.split(" action=").next().unwrap_or(line).to_owned();
     for (now, before) in now.iter().zip(before) {
         match changed.iter().find(|line| name(line) == name(before)) {
             Some(changed) => {
