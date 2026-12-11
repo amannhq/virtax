@@ -1642,6 +1642,7 @@ mod kept_logs;
 pub(super) mod keys;
 mod members;
 mod paired;
+mod taken;
 mod walk;
 mod writes;
 
