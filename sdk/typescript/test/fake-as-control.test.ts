@@ -164,6 +164,7 @@ const requests: Record<string, string> = {
   "Gateway.Authorize": "gateway::AuthorizeRequest",
   "Host.Create": "host::CreateRequest",
   "Host.Point": "host::PointRequest",
+  "Zone.Set": "zone::SetRequest",
 };
 
 const leaves: Record<string, string> = { filled: "", some_filled: "", more_than_nothing: "", bytes_filled: "", given: "", not_given: "", each_filled: "[]" };
@@ -246,6 +247,7 @@ const bases: Record<string, Record<string, unknown>> = {
   "Gateway.Create": { range: "nowhere", address: "192.0.2.1", port: { port: 2222 }, to: "mch_none", keys: [{ key: "k", users: ["root"] }] },
   "Gateway.List": { range: "r", machine: "m" },
   "Gateway.Authorize": { gateway: "gtw_none", key: "k", users: ["root"] },
+  "Zone.Set": { zone: "zon_none", name: "www", kind: "RECORD_KIND_A", values: ["192.0.2.1"], ttl: 300 },
 };
 
 function typeOf(method: string): protobuf.Type {
@@ -271,7 +273,7 @@ function leaveOut(type: protobuf.Type, message: Record<string, unknown>, path: s
   const field = type.fields[name]!;
   chooseIn(type, message, name);
   if (rest.length === 0 && !head.endsWith("[]")) {
-    message[name] = field.type === "string" ? "" : 0;
+    message[name] = field.repeated ? [] : field.type === "string" ? "" : 0;
     return;
   }
   if (head.endsWith("[]")) {
