@@ -1514,3 +1514,405 @@ async fn secret_registry_access_cluster_and_service_requests_name_what_they_leav
     case!("service", hs.get(host_service::GetRequest::default()));
     case!("service", gs.get(guest_service::GetRequest::default()));
 }
+
+fn passes<T>(
+    refused: &mut Vec<String>,
+    operation: &str,
+    answered: Result<tonic::Response<T>, tonic::Status>,
+) {
+    if let Err(answer) = answered
+        && virtax_program::failure_detail::<virtax_machine::refused::NotGiven>(
+            &answer,
+            "virtax.NotGiven",
+        )
+        .is_some()
+    {
+        refused.push(format!("{operation}: {}", answer.message()));
+    }
+}
+
+macro_rules! lawful {
+    ($refused:expr, $operation:expr, $call:expr) => {
+        passes(&mut $refused, $operation, $call.await)
+    };
+}
+
+#[tokio::test]
+async fn a_lawful_request_that_leaves_out_only_what_it_may_gets_past_what_must_be_given() {
+    use access::access_client::AccessClient;
+    use certificate::certificate_client::CertificateClient;
+    use cluster::cluster_client::ClusterClient;
+    use disk::disk_client::DiskClient;
+    use gateway::gateway_client::GatewayClient;
+    use host::host_client::HostClient;
+    use inside::inside_client::InsideClient;
+    use machine::machine_client::MachineClient;
+    use network::network_client::NetworkClient;
+    use point::point_client::PointClient;
+    use port::port_client::PortClient;
+    use registry::registry_credential_client::RegistryCredentialClient;
+    use secret::secret_client::SecretClient;
+    use zone::zone_client::ZoneClient;
+    let bench = bench().await;
+    let (api, proof) = (bench.api.clone(), bench.proof.clone());
+    let mut m = MachineClient::with_interceptor(api.clone(), proof.clone());
+    let mut i = InsideClient::with_interceptor(api.clone(), proof.clone());
+    let mut h = HostClient::with_interceptor(api.clone(), proof.clone());
+    let mut g = GatewayClient::with_interceptor(api.clone(), proof.clone());
+    let mut p = PortClient::with_interceptor(api.clone(), proof.clone());
+    let mut z = ZoneClient::with_interceptor(api.clone(), proof.clone());
+    let mut c = CertificateClient::with_interceptor(api.clone(), proof.clone());
+    let mut n = NetworkClient::with_interceptor(api.clone(), proof.clone());
+    let mut pt = PointClient::with_interceptor(api.clone(), proof.clone());
+    let mut d = DiskClient::with_interceptor(api.clone(), proof.clone());
+    let mut st = SecretClient::with_interceptor(api.clone(), proof.clone());
+    let mut rc = RegistryCredentialClient::with_interceptor(api.clone(), proof.clone());
+    let mut a = AccessClient::with_interceptor(api.clone(), proof.clone());
+    let mut cs = ClusterClient::with_interceptor(api.clone(), proof.clone());
+
+    let mut refused = Vec::new();
+    let unnamed = || {
+        Some(model::Described {
+            name: Some(s("")),
+            labels: None,
+            tags: None,
+        })
+    };
+    let loose = || {
+        Some(model::Matching {
+            name: Some(s("")),
+            labels: [(s("team"), s(""))].into(),
+            tags: vec![s("")],
+        })
+    };
+
+    lawful!(
+        refused,
+        "Machine.Create",
+        m.create(machine::CreateRequest {
+            start: oci(size(1, 1 << 30), None),
+            described: unnamed(),
+            devices: vec![devices(Some(model::device::Kind::Net(net(
+                "eth0", "net_x", None
+            ))))],
+            on: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Machine.List",
+        m.list(machine::ListRequest {
+            matching: loose(),
+            ..Default::default()
+        })
+    );
+    lawful!(
+        refused,
+        "Machine.Update",
+        m.update(machine::UpdateRequest {
+            machine: s("mch_x"),
+            described: unnamed(),
+        })
+    );
+    lawful!(
+        refused,
+        "Machine.Stop",
+        m.stop(machine::StopRequest {
+            machine: s("mch_x"),
+            force: None,
+            grace: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Machine.Move",
+        m.r#move(machine::MoveRequest {
+            machine: s("mch_x"),
+            to: None,
+            held_still_at_most: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Machine.Resize",
+        m.resize(machine::ResizeRequest {
+            machine: s("mch_x"),
+            cpus: None,
+            memory: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Machine.Back",
+        m.back(machine::BackRequest {
+            machine: s("mch_x"),
+            silent: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Machine.Names",
+        m.names(machine::NamesRequest {
+            machine: s("mch_x"),
+            net: s("eth0"),
+            names: Vec::new(),
+        })
+    );
+    lawful!(
+        refused,
+        "Inside.Environment",
+        i.environment(inside::EnvironmentRequest {
+            machine: s("mch_x"),
+            environment: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Inside.Services",
+        i.services(inside::ServicesRequest {
+            machine: s("mch_x"),
+            services: Vec::new(),
+        })
+    );
+
+    lawful!(
+        refused,
+        "Host.Create",
+        h.create(host::CreateRequest {
+            hostname: s("a.example.com"),
+            described: unnamed(),
+            ..Default::default()
+        })
+    );
+    lawful!(
+        refused,
+        "Host.Point",
+        h.point(host::PointRequest {
+            host: s("hst_x"),
+            to: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Host.ProxyProtocol",
+        h.proxy_protocol(host::ProxyProtocolRequest {
+            host: s("hst_x"),
+            on: false,
+        })
+    );
+    lawful!(
+        refused,
+        "Host.Update",
+        h.update(host::UpdateRequest {
+            host: s("hst_x"),
+            described: unnamed(),
+        })
+    );
+    lawful!(
+        refused,
+        "Host.List",
+        h.list(host::ListRequest {
+            matching: loose(),
+            ..Default::default()
+        })
+    );
+    lawful!(
+        refused,
+        "Gateway.Create",
+        g.create(gateway::CreateRequest {
+            range: s("ports"),
+            keys: vec![gateway::GatewayKey {
+                key: s("ssh-ed25519 AAAA"),
+                users: Vec::new(),
+                name: Some(s("")),
+            }],
+            described: unnamed(),
+            ..Default::default()
+        })
+    );
+    lawful!(
+        refused,
+        "Gateway.Point",
+        g.point(gateway::PointRequest {
+            gateway: s("gtw_x"),
+            to: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Gateway.Update",
+        g.update(gateway::UpdateRequest {
+            gateway: s("gtw_x"),
+            described: unnamed(),
+        })
+    );
+    lawful!(
+        refused,
+        "Port.Allocate",
+        p.allocate(port::AllocateRequest {
+            range: s("ports"),
+            protocol: cl::Protocol::Tcp as i32,
+            described: unnamed(),
+            ..Default::default()
+        })
+    );
+    lawful!(
+        refused,
+        "Port.Point",
+        p.point(port::PointRequest {
+            port: s("prt_x"),
+            to: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Port.Update",
+        p.update(port::UpdateRequest {
+            port: s("prt_x"),
+            described: unnamed(),
+        })
+    );
+    lawful!(
+        refused,
+        "Zone.Set",
+        z.set(zone::SetRequest {
+            zone: s("zon_x"),
+            name: s("www"),
+            kind: cl::RecordKind::A as i32,
+            values: vec![s("192.0.2.1")],
+            ttl: 60,
+        })
+    );
+    lawful!(
+        refused,
+        "Zone.Unset",
+        z.unset(zone::UnsetRequest {
+            zone: s("zon_x"),
+            name: s("www"),
+            kind: cl::RecordKind::A as i32,
+        })
+    );
+    lawful!(
+        refused,
+        "Zone.Update",
+        z.update(zone::UpdateRequest {
+            zone: s("zon_x"),
+            described: unnamed(),
+        })
+    );
+    lawful!(
+        refused,
+        "Certificate.Update",
+        c.update(certificate::UpdateRequest {
+            certificate: s("crt_x"),
+            described: unnamed(),
+        })
+    );
+    lawful!(
+        refused,
+        "Certificate.List",
+        c.list(certificate::ListRequest {
+            matching: loose(),
+            ..Default::default()
+        })
+    );
+    lawful!(
+        refused,
+        "Network.Create",
+        n.create(network::CreateRequest {
+            described: unnamed(),
+            range: None,
+        })
+    );
+    lawful!(
+        refused,
+        "Network.Update",
+        n.update(network::UpdateRequest {
+            network: s("net_x"),
+            described: unnamed(),
+        })
+    );
+    lawful!(
+        refused,
+        "Point.Update",
+        pt.update(point::UpdateRequest {
+            point: s("pnt_x"),
+            described: unnamed(),
+        })
+    );
+    lawful!(
+        refused,
+        "Disk.Update",
+        d.update(disk::UpdateRequest {
+            disk: s("dsk_x"),
+            described: unnamed(),
+        })
+    );
+    lawful!(
+        refused,
+        "Disk.FromImage",
+        d.from_image(disk::FromImageRequest {
+            image: s("docker.io/library/alpine:3"),
+            ..Default::default()
+        })
+    );
+    lawful!(
+        refused,
+        "Secret.CreateStore",
+        st.create_store(secret::CreateStoreRequest {
+            secrets: Default::default(),
+            described: unnamed(),
+        })
+    );
+    lawful!(
+        refused,
+        "Secret.UpdateStore",
+        st.update_store(secret::UpdateStoreRequest {
+            store: s("sto_x"),
+            described: unnamed(),
+        })
+    );
+    lawful!(
+        refused,
+        "Secret.Set",
+        st.set(secret::SetRequest {
+            secret: secret_ref("sto_x", "N"),
+            value: Vec::new(),
+        })
+    );
+    lawful!(
+        refused,
+        "Registry.Update",
+        rc.update(registry::UpdateRequest {
+            credential: s("rgc_x"),
+            described: unnamed(),
+            ..Default::default()
+        })
+    );
+    lawful!(
+        refused,
+        "Access.CreateKey",
+        a.create_key(access::CreateKeyRequest {
+            expires: None,
+            described: unnamed(),
+        })
+    );
+    lawful!(
+        refused,
+        "Cluster.Join",
+        cs.join(cluster::JoinRequest {
+            node: Some(cl::Learner {
+                kind: Some(cl::learner::Kind::Worker(cl::Worker {
+                    name: s("worker-9"),
+                    at: s("10.0.0.9"),
+                })),
+            }),
+            applies: None,
+        })
+    );
+    assert!(
+        refused.is_empty(),
+        "lawful requests refused as not given:\n{}",
+        refused.join("\n")
+    );
+}
