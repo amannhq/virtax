@@ -1,5 +1,6 @@
 //! The cluster's members (its workers and ingress nodes) as a table.
 
+use super::kinds::Feeds;
 use super::table::Kind;
 use crate::proto;
 
@@ -34,6 +35,9 @@ crate::index!(
 );
 crate::indexes!(pub MemberIndexes for Members { MemberByMembership });
 
+/// A member names no layer: it feeds nothing derived.
+impl Feeds for Members {}
+
 impl Kind for Members {
     const FIELD: &'static str = "members";
     type Key = String;
@@ -67,7 +71,11 @@ pub(crate) fn with_members(
 /// Writes the member at `at` in blob order with `edit`, in place, for the
 /// tests that change one by hand.
 #[cfg(test)]
-pub(crate) fn edit_member(state: &mut super::State, at: usize, edit: impl FnOnce(&mut proto::Member)) {
+pub(crate) fn edit_member(
+    state: &mut super::State,
+    at: usize,
+    edit: impl FnOnce(&mut proto::Member),
+) {
     let mut member = state
         .table::<Members>()
         .in_order()
