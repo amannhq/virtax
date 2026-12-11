@@ -17,6 +17,7 @@ impl Feeds for Accounts {}
 
 impl Listing for Accounts {
     type Beside = ();
+    type Indexes = crate::state::NoIndexes;
 }
 
 fn row(n: u64) -> proto::AcmeAccount {

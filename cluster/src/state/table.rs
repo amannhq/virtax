@@ -1,6 +1,7 @@
 //! A kind of thing in the agreed state held as rows by key, with the indexes
 //! it declares, in maps that share every part a copy did not change.
 
+use std::borrow::Borrow;
 use std::fmt::Debug;
 use std::ops::RangeBounds;
 use std::sync::Arc;
@@ -54,7 +55,7 @@ pub trait Kind: Field {
 /// One index a kind declares: the values a row is found under. Derived and
 /// never kept: see "How to add an index" in [`crate::state`], and declare one
 /// with [`index!`](crate::index).
-pub trait Index<K: Kind>: 'static {
+pub trait Index<K: Field>: 'static {
     const NAME: &'static str;
     /// Whether at most one row may hold a value; a clash is found with
     /// [`Table::clashes`] at the change that would make it.
@@ -70,7 +71,7 @@ pub trait Index<K: Kind>: 'static {
 
 /// The indexes a kind declares, kept with its rows in the same put and
 /// delete.
-pub trait Indexes<K: Kind>: Default + Clone + PartialEq + Debug + Send + Sync {
+pub trait Indexes<K: Field>: Default + Clone + PartialEq + Debug + Send + Sync {
     /// What a put that would make two rows hold one value of a unique index
     /// is refused with: `Infallible` for a kind without one, so that its
     /// puts cannot fail, and something the change's code has to answer for
@@ -91,16 +92,18 @@ pub trait Indexes<K: Kind>: Default + Clone + PartialEq + Debug + Send + Sync {
     /// that order makes, each index gathered whole and made once. Refused,
     /// with the key of the row refused, where that put would be: at the
     /// first row in blob order that holds a value of a unique index an
-    /// earlier row holds.
-    fn of<'r, I: Iterator<Item = (&'r K::Key, &'r K::Row)>>(
+    /// earlier row holds. A key is given as anything that borrows as one,
+    /// so a holding that keeps no keys (a list's positions) gives them as it
+    /// walks.
+    fn of<'r, Q: Borrow<K::Key> + Clone, I: Iterator<Item = (Q, &'r K::Row)>>(
         rows: impl Fn() -> I,
     ) -> Result<Self, (K::Key, Self::Clash)>
     where
-        K::Key: 'r,
         K::Row: 'r,
     {
         let mut indexes = Self::default();
         for (key, row) in rows() {
+            let key = key.borrow();
             indexes
                 .clash(key, row)
                 .map_err(|clash| (key.clone(), clash))?;
@@ -117,7 +120,7 @@ pub type ClashOf<K> = <<K as Kind>::Indexes as Indexes<K>>::Clash;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NoIndexes;
 
-impl<K: Kind> Indexes<K> for NoIndexes {
+impl<K: Field> Indexes<K> for NoIndexes {
     type Clash = std::convert::Infallible;
 
     fn clash(&self, _: &K::Key, _: &K::Row) -> Result<(), Self::Clash> {
@@ -146,11 +149,11 @@ impl<Key> From<std::convert::Infallible> for Clash<Key> {
 }
 
 /// The rows of a kind by one index's values.
-pub struct Entries<K: Kind, I: Index<K>> {
+pub struct Entries<K: Field, I: Index<K>> {
     by: RedBlackTreeMapSync<I::Value, RedBlackTreeSetSync<K::Key>>,
 }
 
-impl<K: Kind, I: Index<K>> Entries<K, I> {
+impl<K: Field, I: Index<K>> Entries<K, I> {
     /// The values `row` is found under, worked out whole.
     pub fn values(row: Option<&K::Row>) -> Values<I::Value> {
         row.map(|row| I::values(row).into_iter().collect())
@@ -184,8 +187,14 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
         }
     }
 
-    fn keys(&self, values: impl RangeBounds<I::Value>) -> impl Iterator<Item = &K::Key> {
+    /// The keys holding the values in `values`, in value-then-key order.
+    pub(crate) fn keys(&self, values: impl RangeBounds<I::Value>) -> impl Iterator<Item = &K::Key> {
         self.by.range(values).flat_map(|(_, keys)| keys.iter())
+    }
+
+    /// Every value some row holds, in value order: a walk of the index.
+    pub(crate) fn held_values(&self) -> impl Iterator<Item = &I::Value> {
+        self.by.keys()
     }
 
     /// Every value and the keys under it, for the tests that hold the index
@@ -208,16 +217,18 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
     /// The entries of every row `rows` gives with its key, gathered whole in
     /// a plain map and made shared once: the same entries as a write of
     /// each row.
-    pub fn of<'r>(rows: impl Iterator<Item = (&'r K::Key, &'r K::Row)>) -> Self
+    pub fn of<'r, Q: Borrow<K::Key>>(rows: impl Iterator<Item = (Q, &'r K::Row)>) -> Self
     where
-        K::Key: 'r,
         K::Row: 'r,
     {
         let mut gathered: std::collections::BTreeMap<I::Value, Vec<K::Key>> =
             std::collections::BTreeMap::new();
         for (key, row) in rows {
             for value in I::values(row) {
-                gathered.entry(value).or_default().push(key.clone());
+                gathered
+                    .entry(value)
+                    .or_default()
+                    .push(key.borrow().clone());
             }
         }
         let mut by = RedBlackTreeMapSync::new_sync();
@@ -234,32 +245,31 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
     /// For a unique index: the first of `rows`, in their order, whose put
     /// one after another would clash, with its place among them, its key and
     /// the clash; none when no put would.
-    pub fn first_clash<'r>(
-        rows: impl Iterator<Item = (&'r K::Key, &'r K::Row)>,
+    pub fn first_clash<'r, Q: Borrow<K::Key> + Clone>(
+        rows: impl Iterator<Item = (Q, &'r K::Row)>,
     ) -> Option<(usize, K::Key, Clash<K::Key>)>
     where
-        K::Key: 'r,
         K::Row: 'r,
     {
         if !I::UNIQUE {
             return None;
         }
-        let mut held: std::collections::BTreeMap<I::Value, &K::Key> =
-            std::collections::BTreeMap::new();
+        let mut held: std::collections::BTreeMap<I::Value, Q> = std::collections::BTreeMap::new();
         for (at, (key, row)) in rows.enumerate() {
             let values: Values<I::Value> = I::values(row).into_iter().collect();
-            let holder = values
-                .iter()
-                .find_map(|value| held.get(value).filter(|holder| **holder != key));
+            let holder = values.iter().find_map(|value| {
+                held.get(value)
+                    .filter(|holder| (*holder).borrow() != key.borrow())
+            });
             if let Some(holder) = holder {
                 let clash = Clash {
                     index: I::NAME,
-                    holder: (*holder).clone(),
+                    holder: holder.borrow().clone(),
                 };
-                return Some((at, key.clone(), clash));
+                return Some((at, key.borrow().clone(), clash));
             }
             for value in values {
-                held.entry(value).or_insert(key);
+                held.entry(value).or_insert_with(|| key.clone());
             }
         }
         None
@@ -307,12 +317,15 @@ impl<K: Kind, I: Index<K>> Entries<K, I> {
     }
 
     /// The keys holding `value`.
-    pub fn holding(&self, value: &I::Value) -> impl Iterator<Item = &K::Key> {
+    pub fn holding<'a>(
+        &'a self,
+        value: &I::Value,
+    ) -> impl Iterator<Item = &'a K::Key> + use<'a, K, I> {
         self.by.get(value).into_iter().flat_map(|keys| keys.iter())
     }
 }
 
-impl<K: Kind, I: Index<K>> Default for Entries<K, I> {
+impl<K: Field, I: Index<K>> Default for Entries<K, I> {
     fn default() -> Self {
         Self {
             by: RedBlackTreeMapSync::new_sync(),
@@ -320,7 +333,7 @@ impl<K: Kind, I: Index<K>> Default for Entries<K, I> {
     }
 }
 
-impl<K: Kind, I: Index<K>> Clone for Entries<K, I> {
+impl<K: Field, I: Index<K>> Clone for Entries<K, I> {
     fn clone(&self) -> Self {
         Self {
             by: self.by.clone(),
@@ -328,13 +341,13 @@ impl<K: Kind, I: Index<K>> Clone for Entries<K, I> {
     }
 }
 
-impl<K: Kind, I: Index<K>> PartialEq for Entries<K, I> {
+impl<K: Field, I: Index<K>> PartialEq for Entries<K, I> {
     fn eq(&self, other: &Self) -> bool {
         self.by == other.by
     }
 }
 
-impl<K: Kind, I: Index<K>> Debug for Entries<K, I> {
+impl<K: Field, I: Index<K>> Debug for Entries<K, I> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map().entries(self.by.iter()).finish()
     }
@@ -342,12 +355,12 @@ impl<K: Kind, I: Index<K>> Debug for Entries<K, I> {
 
 /// A place in index `I`'s order of a kind's rows: the value and key of the
 /// last row a page gave, where the next page starts.
-pub struct Cursor<K: Kind, I: Index<K>> {
+pub struct Cursor<K: Field, I: Index<K>> {
     pub value: I::Value,
     pub key: K::Key,
 }
 
-impl<K: Kind, I: Index<K>> Clone for Cursor<K, I> {
+impl<K: Field, I: Index<K>> Clone for Cursor<K, I> {
     fn clone(&self) -> Self {
         Self {
             value: self.value.clone(),
@@ -356,13 +369,13 @@ impl<K: Kind, I: Index<K>> Clone for Cursor<K, I> {
     }
 }
 
-impl<K: Kind, I: Index<K>> PartialEq for Cursor<K, I> {
+impl<K: Field, I: Index<K>> PartialEq for Cursor<K, I> {
     fn eq(&self, other: &Self) -> bool {
         self.value == other.value && self.key == other.key
     }
 }
 
-impl<K: Kind, I: Index<K>> Debug for Cursor<K, I> {
+impl<K: Field, I: Index<K>> Debug for Cursor<K, I> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Cursor")
             .field(&self.value)
@@ -372,13 +385,13 @@ impl<K: Kind, I: Index<K>> Debug for Cursor<K, I> {
 }
 
 /// A row a page gave, with the value it stands under in the page's index.
-pub struct Paged<'a, K: Kind, I: Index<K>> {
+pub struct Paged<'a, K: Field, I: Index<K>> {
     pub value: &'a I::Value,
     pub key: &'a K::Key,
     pub row: &'a K::Row,
 }
 
-impl<K: Kind, I: Index<K>> Paged<'_, K, I> {
+impl<K: Field, I: Index<K>> Paged<'_, K, I> {
     /// Where the page after this row starts.
     pub fn cursor(&self) -> Cursor<K, I> {
         Cursor {
@@ -389,7 +402,7 @@ impl<K: Kind, I: Index<K>> Paged<'_, K, I> {
 }
 
 /// The indexes of a kind that hold the entries of index `I`.
-pub trait Has<K: Kind, I: Index<K>> {
+pub trait Has<K: Field, I: Index<K>> {
     fn entries(&self) -> &Entries<K, I>;
 }
 

@@ -111,11 +111,14 @@ macro_rules! indexes {
                 ::core::result::Result::Ok(())
             }
 
-            fn of<'r, R: ::core::iter::Iterator<Item = (&'r <$kind as $crate::state::Field>::Key, &'r <$kind as $crate::state::Field>::Row)>>(
+            fn of<
+                'r,
+                Q: ::core::borrow::Borrow<<$kind as $crate::state::Field>::Key> + ::core::clone::Clone,
+                R: ::core::iter::Iterator<Item = (Q, &'r <$kind as $crate::state::Field>::Row)>,
+            >(
                 rows: impl Fn() -> R,
             ) -> ::core::result::Result<Self, (<$kind as $crate::state::Field>::Key, $clash)>
             where
-                <$kind as $crate::state::Field>::Key: 'r,
                 <$kind as $crate::state::Field>::Row: 'r,
             {
                 #[allow(unused_mut, reason = "a kind without a unique index never sets it")]
