@@ -254,7 +254,7 @@ fn waiting(state: &proto::State, digest: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn disk_ready(state: &mut proto::State, made: proto::ReadyDisk) -> Applied {
+pub fn disk_ready(state: &mut State, made: proto::ReadyDisk) -> Applied {
     let digest = digest_of(state, &made.disk);
     let answer = ready(state, &made.disk, made.size, made.says.clone())?;
     let Some(digest) = digest else {
@@ -277,7 +277,7 @@ pub fn disk_ready(state: &mut proto::State, made: proto::ReadyDisk) -> Applied {
     Ok(answer)
 }
 
-pub fn disk_failed(state: &mut proto::State, report: proto::reported::Failed) -> Applied {
+pub fn disk_failed(state: &mut State, report: proto::reported::Failed) -> Applied {
     let digest = digest_of(state, &report.failed);
     let answer = failed(state, &report.failed, report.why.clone())?;
     if let Some(digest) = digest
@@ -296,7 +296,7 @@ pub fn disk_failed(state: &mut proto::State, report: proto::reported::Failed) ->
     Ok(answer)
 }
 
-pub fn unreadable(state: &mut proto::State, report: proto::reported::Unreadable) -> Applied {
+pub fn unreadable(state: &mut State, report: proto::reported::Unreadable) -> Applied {
     let Some(image) = state
         .images
         .iter()
@@ -322,7 +322,7 @@ pub fn unreadable(state: &mut proto::State, report: proto::reported::Unreadable)
     noted()
 }
 
-fn give_up(state: &mut proto::State, image: usize, why: &str) -> Result<(), Refusal> {
+fn give_up(state: &mut State, image: usize, why: &str) -> Result<(), Refusal> {
     let digest = state.images[image].digest.clone();
     let next = mint(&mut state.image_names, &Digest::parse(&digest)?.stem());
     let known = &mut state.images[image];

@@ -1096,7 +1096,7 @@ fn settle_drains(state: &mut proto::State) {
     }
 }
 
-fn fresh_id(state: &proto::State, id: &str) -> Result<(), Refusal> {
+fn fresh_id(state: &State, id: &str) -> Result<(), Refusal> {
     given(id, "a new id")?;
     let taken = state.networks.iter().any(|thing| thing.id == id)
         || state
@@ -1120,7 +1120,7 @@ fn fresh_id(state: &proto::State, id: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn create_network(state: &mut proto::State, change: proto::CreateNetwork) -> Applied {
+fn create_network(state: &mut State, change: proto::CreateNetwork) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -1228,7 +1228,7 @@ fn chain_layer(name: &str, is: Is) -> proto::ChainLayer {
 }
 
 fn new_disk(
-    state: &mut proto::State,
+    state: &mut State,
     disk: model::Disk,
     by: model::Described,
     chain: Vec<proto::ChainLayer>,
@@ -1251,7 +1251,7 @@ fn new_disk(
     answer
 }
 
-fn create_disk(state: &mut proto::State, change: proto::CreateDisk) -> Applied {
+fn create_disk(state: &mut State, change: proto::CreateDisk) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -1280,7 +1280,7 @@ fn create_disk(state: &mut proto::State, change: proto::CreateDisk) -> Applied {
     ))
 }
 
-fn disk_from_image(state: &mut proto::State, change: proto::DiskFromImage) -> Applied {
+fn disk_from_image(state: &mut State, change: proto::DiskFromImage) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -1320,7 +1320,7 @@ fn disk_from_image(state: &mut proto::State, change: proto::DiskFromImage) -> Ap
     ))
 }
 
-fn disk_from_url(state: &mut proto::State, change: proto::DiskFromUrl) -> Applied {
+fn disk_from_url(state: &mut State, change: proto::DiskFromUrl) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -1855,7 +1855,7 @@ fn never_ready(disk: &model::Disk) -> Result<(), Refusal> {
     }
 }
 
-fn settle_copies(state: &mut proto::State) {
+fn settle_copies(state: &mut State) {
     let making: HashSet<&str> = state
         .making
         .iter()
@@ -2006,7 +2006,7 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
 }
 
 fn usable_disk(
-    state: &proto::State,
+    state: &State,
     id: &str,
     machine: &str,
     claimed: &mut HashSet<String>,
@@ -2220,7 +2220,7 @@ fn usable_address(
 }
 
 fn placed_device(
-    state: &proto::State,
+    state: &State,
     device: proto::NewDevice,
     machine: &str,
     disks: &mut HashSet<String>,
@@ -2423,7 +2423,7 @@ fn a_step(now: u64, asked: u64, most: u64) -> Result<(), Refusal> {
 #[cfg(test)]
 mod steps_tests;
 
-fn started(state: &proto::State, start: Option<model::Start>) -> Result<Started, Refusal> {
+fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusal> {
     let sized = |size: Option<model::Size>| {
         let size = size.unwrap_or_default();
         let mut most = size.most.map_or(
@@ -2555,7 +2555,7 @@ fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Re
 #[cfg(test)]
 mod placement_tests;
 
-fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> Applied {
+fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -3106,7 +3106,7 @@ fn pluggable(machine: &proto::Placed) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn plug(state: &mut proto::State, change: proto::PlugDevice) -> Applied {
+fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
     let at = machine_at(state, &change.machine)?;
     let machine = &state.machines[at];
     pluggable(machine)?;
@@ -3239,12 +3239,12 @@ fn inside_of(state: &proto::State, at: usize) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn boot_says(state: &proto::State, machine: &proto::Placed) -> Option<model::ImageSays> {
+fn boot_says(state: &State, machine: &proto::Placed) -> Option<model::ImageSays> {
     let boot = blocks(machine.shape.as_ref()).find(|block| block.name == BOOT_BLOCK)?;
     state.table::<Disks>().get(&boot.disk)?.says.clone()
 }
 
-fn environment(state: &mut proto::State, change: proto::SetEnvironment) -> Applied {
+fn environment(state: &mut State, change: proto::SetEnvironment) -> Applied {
     let at = machine_at(state, &change.machine)?;
     inside_of(state, at)?;
     let environment = change.environment.unwrap_or_default();
@@ -3472,7 +3472,7 @@ fn names(sealed: &HashMap<String, Vec<u8>>) -> Vec<String> {
     names
 }
 
-fn create_store(state: &mut proto::State, change: proto::CreateStore) -> Applied {
+fn create_store(state: &mut State, change: proto::CreateStore) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -3597,7 +3597,7 @@ fn remove_store(state: &mut proto::State, change: proto::RemoveStore) -> Applied
     Ok(removed(change.store))
 }
 
-fn create_key(state: &mut proto::State, change: proto::CreateKey) -> Applied {
+fn create_key(state: &mut State, change: proto::CreateKey) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -3928,7 +3928,7 @@ fn kept(state: &mut State, point: String, by: &str, of: Option<&proto::Places>) 
 }
 
 /// A known point's state kept, its places sealed already.
-fn kept_sealed(state: &mut proto::State, point: String) -> Applied {
+fn kept_sealed(state: &mut State, point: String) -> Applied {
     let taken = state.taken.iter_mut().find(|taken| taken.point == point);
     let judged = taken.is_some();
     if let Some(taken) = taken {
@@ -4081,7 +4081,7 @@ fn stop_unstartable(state: &mut proto::State) {
     }
 }
 
-fn settle_points(state: &mut proto::State) {
+fn settle_points(state: &mut State) {
     let whole: HashSet<proto::StoredLayerName> = state
         .layers
         .iter()
