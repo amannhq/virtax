@@ -1,4 +1,6 @@
-use aya_ebpf::bindings::{BPF_ANY, BPF_F_NO_PREALLOC};
+use core::intrinsics::{AtomicOrdering, atomic_xadd};
+
+use aya_ebpf::bindings::{BPF_ANY, BPF_F_NO_PREALLOC, BPF_NOEXIST};
 use aya_ebpf::helpers::bpf_ktime_get_ns;
 use aya_ebpf::macros::map;
 use aya_ebpf::maps::{Array, HashMap, LruHashMap, PerCpuArray};
@@ -26,6 +28,12 @@ static SERVICES: HashMap<Address, u8> = HashMap::pinned(most::SERVICES, 0);
 
 #[map(name = "VIRTAX_NODES")]
 static NODES: HashMap<Address, u8> = HashMap::pinned(most::HOSTS, 0);
+
+#[map(name = "VIRTAX_BY_NODES")]
+static BY_NODES: LruHashMap<FlowKey, u64> = LruHashMap::pinned(most::BY_NODES, 0);
+
+#[map(name = "VIRTAX_BY_MADE")]
+static BY_NODES_MADE: Array<u64> = Array::pinned(1, 0);
 
 #[map(name = "VIRTAX_FLOWS")]
 static FLOWS: LruHashMap<FlowKey, Through> = LruHashMap::pinned(most::FLOWS, 0);
@@ -217,6 +225,37 @@ pub fn opened(key: &FlowKey) {
             let _ = OPENED.insert(key, &now, u64::from(BPF_ANY));
         }
     }
+}
+
+/// Records that this node opened `key` (its machine the destination) to a
+/// machine, or refreshes the record of it. A record made into a full map puts
+/// out the least recently used one, and is counted.
+pub fn node_opened(key: &FlowKey) {
+    if BY_NODES.get_ptr(key).is_some() {
+        return;
+    }
+    // SAFETY: bpf_ktime_get_ns has no preconditions.
+    let now = unsafe { bpf_ktime_get_ns() };
+    if BY_NODES.insert(key, &now, u64::from(BPF_NOEXIST)).is_err() {
+        return;
+    }
+    let Some(made) = BY_NODES_MADE.get_ptr_mut(0) else {
+        return;
+    };
+    // SAFETY: the pointer is the array's only value, valid and 8-byte aligned for the program's run, and only ever changed atomically; BPF v1 has no fetching add, so the count is read after it.
+    let after = unsafe {
+        atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(made, 1);
+        made.read_volatile()
+    };
+    if after > u64::from(most::BY_NODES) {
+        dropped(reason::EVICTED);
+    }
+}
+
+/// Whether this node opened `key` (its machine the source) to the machine
+/// it is an answer from. Looking refreshes the record.
+pub fn node_opened_to(key: &FlowKey) -> bool {
+    BY_NODES.get_ptr(key).is_some()
 }
 
 pub fn left_behind(key: &FlowKey, flags: u8) -> Option<Address> {

@@ -1458,6 +1458,44 @@ fn tcp_taken() -> std::os::fd::OwnedFd {
 
 /// Whether the host took a TCP segment from `from` to its port `port` before
 /// the raw socket's timeout.
+/// A TCP socket of the host's, bound to `from`, asking `to` for a
+/// connection: its opening goes out at once and the socket waits.
+fn connecting(from: (Ipv4Addr, u16), to: (Ipv4Addr, u16)) -> std::os::fd::OwnedFd {
+    let address = |(ip, port): (Ipv4Addr, u16)| libc::sockaddr_in {
+        sin_family: libc::sa_family_t::try_from(libc::AF_INET).expect("a family"),
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    let length = libc::socklen_t::try_from(size_of::<libc::sockaddr_in>()).expect("a length");
+    // SAFETY: socket has no memory preconditions; a descriptor it returns is owned by no one else.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK,
+            libc::IPPROTO_TCP,
+        )
+    };
+    assert!(raw >= 0, "a socket: {}", std::io::Error::last_os_error());
+    // SAFETY: raw is a descriptor just opened here and owned by nothing else.
+    let owned = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+    let bound = address(from);
+    // SAFETY: bound is a sockaddr_in that lives across the call, its size given.
+    let done = unsafe { libc::bind(raw, (&raw const bound).cast(), length) };
+    assert_eq!(done, 0, "bound: {}", std::io::Error::last_os_error());
+    let peer = address(to);
+    // SAFETY: peer is a sockaddr_in that lives across the call, its size given.
+    let done = unsafe { libc::connect(raw, (&raw const peer).cast(), length) };
+    let error = std::io::Error::last_os_error();
+    assert!(
+        done == 0 || error.raw_os_error() == Some(libc::EINPROGRESS),
+        "connecting: {error}"
+    );
+    owned
+}
+
 fn took(raw: &std::os::fd::OwnedFd, from: Ipv4Addr, port: u16) -> bool {
     let mut buffer = [0u8; 128];
     loop {
@@ -1510,6 +1548,15 @@ fn the_host_hears_a_machine_on_another_worker_answer_through_the_tunnel_under_a_
         let remote = Ipv4Addr::new(10, 1, 2, 4);
 
         let taken = tcp_taken();
+        let unasked = wrapped(tcp_frame((remote, 4444), (THIS, 9995), 0x12));
+        let heard = (0..5).any(|_| {
+            other
+                .send_to(&unasked, (THIS, maps::GENEVE_PORT))
+                .expect("sent wrapped");
+            took(&taken, remote, 9995)
+        });
+        assert!(!heard, "the host hears no answer to what it did not open");
+        let _opening = connecting((THIS, 9997), (remote, 4444));
         let answer = wrapped(tcp_frame((remote, 4444), (THIS, 9997), 0x12));
         let heard = (0..10).any(|_| {
             other

@@ -5,17 +5,48 @@ use aya_ebpf::programs::TcContext;
 use virtax_network_maps::{Config, protocol};
 
 use crate::maps;
-use crate::packet::{Packet, same};
+use crate::packet::{End, Packet, same};
 
 const AF_INET: u8 = 2;
 const NAMES: [u8; 2] = 53u16.to_be_bytes();
 const ACK: u8 = 0x10;
+const SYN: u8 = 0x02;
 
-/// Whether `packet` may open something rather than answer: anything but
-/// TCP, and a TCP segment that acknowledges nothing, as the one asking for a
-/// connection does (or a later fragment, whose flags cannot be read).
-pub fn opens(packet: &Packet) -> bool {
-    packet.ip.protocol != protocol::TCP || packet.tcp_flags() & ACK == 0
+/// What a packet a machine sends to a node may be.
+pub enum Claim {
+    /// It can only open something: anything but TCP and UDP, a TCP segment
+    /// that acknowledges nothing, as the one asking for a connection does,
+    /// and a later fragment, whose ports and flags cannot be read.
+    Opens,
+    /// It may answer what the node opened: a TCP segment that acknowledges,
+    /// or a UDP datagram. It passes only for a flow the node opened.
+    MayAnswer,
+}
+
+pub fn claim(packet: &Packet) -> Claim {
+    match packet.ip.protocol {
+        protocol::TCP if packet.tcp_flags() & ACK != 0 => Claim::MayAnswer,
+        protocol::UDP if packet.ports().is_some() => Claim::MayAnswer,
+        _ => Claim::Opens,
+    }
+}
+
+/// Whether `packet`, sent by this host to a machine, opens a flow: a TCP
+/// segment that asks for a connection, or a UDP datagram.
+pub fn host_opens(packet: &Packet) -> bool {
+    match packet.ip.protocol {
+        protocol::TCP => packet.tcp_flags() & (SYN | ACK) == SYN,
+        protocol::UDP => true,
+        _ => false,
+    }
+}
+
+/// Whether `packet`, from a machine, answers a flow this node opened to it.
+pub fn answers_what_this_node_opened(packet: &Packet) -> bool {
+    matches!(claim(packet), Claim::MayAnswer)
+        && packet
+            .flow(End::Source)
+            .is_some_and(|flow| maps::node_opened_to(&flow))
 }
 
 /// Whether `address` is every address at once (the limited broadcast), every

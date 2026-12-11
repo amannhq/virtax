@@ -1,1 +1,3 @@
 edge: a caller opens a connection offering a larger segment action=7 trace=7,99,[192, 168, 0, 10],3,0,[0, 0, 0, 0] packet=02000a0000020200c0a8001408004500002c000140004006068dc63364090a0000029c4d1f9000000001000000006002ffffa86d000002040550
+worker: the machine sends from its public port to another caller action=2 trace=2,0,[0, 0, 0, 0],0,19,[0, 0, 0, 0] packet=02000affff0102000a000002080045000035000140004006cc770a000002644000091f90000100000001000000005018ffff7daf000068656c6c6f2c2063616c6c6572
+drops counted: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]

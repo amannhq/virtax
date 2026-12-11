@@ -1,11 +1,13 @@
 use aya_ebpf::bindings::TC_ACT_REDIRECT;
 use aya_ebpf::programs::TcContext;
-use virtax_network_maps::{Address, Config, Hardware, Trace, hardware, protocol, reason, wrapped};
+use virtax_network_maps::{
+    Address, Config, Hardware, Trace, hardware, host, protocol, reason, wrapped,
+};
 
 use crate::answer::{self, NotSent};
 use crate::decision::{Decision, Reason};
 use crate::egress::{self, Leaving};
-use crate::nodes::Destination;
+use crate::nodes::{Claim, Destination};
 use crate::packet::{self, ARP, End, Frame, IPV4, Packet, same};
 use crate::{arp, deliver, dhcp, maps, nodes};
 
@@ -59,6 +61,17 @@ fn asks_settings(packet: &Packet) -> bool {
         })
 }
 
+/// What a machine sends to an address of this host as an answer: into the
+/// host when this host opened its flow, dropped as an opening otherwise.
+#[inline(always)]
+fn judged_here(frame: Frame, packet: &Packet, config: &Config) -> Decision {
+    if nodes::answers_what_this_node_opened(packet) {
+        deliver::to_the_host(frame, config)
+    } else {
+        Decision::Drop(Reason::Node)
+    }
+}
+
 fn route(
     ctx: &TcContext,
     frame: Frame,
@@ -102,7 +115,7 @@ fn route(
         return deliver::to_net(frame, config, &net, destination, wrapped::NORMAL);
     }
     if same(&destination, &config.gateway) {
-        return if nodes::asks_names(packet) {
+        return if nodes::asks_names(packet) || nodes::answers_what_this_node_opened(packet) {
             deliver::to_the_host(frame, config)
         } else {
             Decision::Drop(Reason::Node)
@@ -111,24 +124,33 @@ fn route(
     if maps::is_service(destination) {
         return deliver::to_the_host(frame, config);
     }
-    if nodes::opens(packet) {
-        if maps::is_node(destination) {
-            return Decision::Drop(Reason::Node);
-        }
-        match nodes::destination(ctx, config, packet) {
-            Destination::ThisHost => return Decision::Drop(Reason::Node),
-            Destination::Unknown => return Decision::Drop(Reason::Unlooked),
-            Destination::Elsewhere => {}
-        }
-    }
-    if maps::is_this_host(destination) {
-        return deliver::to_the_host(frame, config);
-    }
-    if let Some(host) = maps::host(destination) {
-        return Decision::Wrap {
-            remote: host.underlay,
-            wrapped: wrapped::NORMAL,
+    let host = maps::host(destination);
+    if host.is_some() || maps::is_node(destination) {
+        return match (nodes::claim(packet), host) {
+            (Claim::Opens, _) | (Claim::MayAnswer, None) => Decision::Drop(Reason::Node),
+            (Claim::MayAnswer, Some(host)) if host.kind == host::THIS => {
+                judged_here(frame, packet, config)
+            }
+            (Claim::MayAnswer, Some(host)) => Decision::Wrap {
+                remote: host.underlay,
+                wrapped: wrapped::NORMAL,
+            },
         };
+    }
+    match (
+        nodes::destination(ctx, config, packet),
+        nodes::claim(packet),
+    ) {
+        (Destination::ThisHost, Claim::Opens) => return Decision::Drop(Reason::Node),
+        (Destination::ThisHost, Claim::MayAnswer) => return judged_here(frame, packet, config),
+        (Destination::Unknown, _) => {
+            return if nodes::answers_what_this_node_opened(packet) {
+                deliver::to_the_host(frame, config)
+            } else {
+                Decision::Drop(Reason::Unlooked)
+            };
+        }
+        (Destination::Elsewhere, _) => {}
     }
     let leaving = Leaving::of(packet);
     if !egress::allows(maps::egress(source), &leaving) {

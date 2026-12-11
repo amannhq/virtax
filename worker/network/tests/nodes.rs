@@ -1,6 +1,6 @@
 //! A machine opens nothing to an address of the host it is on, whichever of
 //! the host's cards holds it and whenever it came, while the outside beyond
-//! that card stays reached and answers to what the host opened still pass;
+//! that card stays reached and answers pass only to what the host opened;
 //! behind a default route too, where every address at once and a group of
 //! addresses reach nobody.
 
@@ -81,7 +81,15 @@ fn a_machine_opens_nothing_to_an_address_of_the_host_it_is_on() {
     dropped_as_node(&bench.sent_by_the_machine(&opening(CARD_ADDRESS, 22)));
     dropped_as_node(&bench.sent_by_the_machine(&echo(CARD_ADDRESS)));
     dropped_as_node(&bench.sent_by_the_machine(&datagram(CARD_ADDRESS, 53)));
-    into_the_host(&bench.sent_by_the_machine(&answer(Transport::Tcp, 8080, (CARD_ADDRESS, 40000))));
+    let answered = answer(Transport::Tcp, 8080, (CARD_ADDRESS, 40000));
+    dropped_as_node(&bench.sent_by_the_machine(&answered));
+    let _ = bench.sent_by_the_host(&bench::opening(
+        (CARD_ADDRESS, 40000),
+        (MACHINE, 8080),
+        SYN,
+        &[],
+    ));
+    into_the_host(&bench.sent_by_the_machine(&answered));
 
     into_the_host(&bench.sent_by_the_machine(&opening(CALLER, 443)));
     into_the_host(&bench.sent_by_the_machine(&echo(CALLER)));

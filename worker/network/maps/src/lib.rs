@@ -232,6 +232,13 @@ pub mod names {
     /// listen on in the network between the hosts: a machine opens nothing
     /// to them.
     pub const NODES: &str = "VIRTAX_NODES";
+    /// What this node opened to machines: each flow, kept by the node that
+    /// opened it, so that a machine's answers pass only to what was opened,
+    /// wherever the machine moves.
+    pub const BY_NODES: &str = "VIRTAX_BY_NODES";
+    /// How many flows [`BY_NODES`] was ever given: once it is more than the
+    /// map holds, each new one put out the least recently used.
+    pub const BY_NODES_MADE: &str = "VIRTAX_BY_MADE";
     pub const FLOWS: &str = "VIRTAX_FLOWS";
     pub const PUBLIC: &str = "VIRTAX_PUBLIC";
     pub const ENTERED: &str = "VIRTAX_ENTERED";
@@ -264,6 +271,7 @@ pub mod most {
     pub const PORTS: u32 = 65_536;
     pub const FLOWS: u32 = 262_144;
     pub const LEFT: u32 = 65_536;
+    pub const BY_NODES: u32 = 1_048_576;
 }
 
 pub mod reason {
@@ -300,6 +308,10 @@ pub mod reason {
     /// not be looked up for, so it could not be told from an address of the
     /// host's own.
     pub const UNLOOKED: u32 = 20;
+    /// Not a drop: a flow a node opened to a machine was recorded into a
+    /// full record, which put out the least recently used flow; a long idle
+    /// connection put out so is cut, its answers dropped as `node`.
+    pub const EVICTED: u32 = 21;
     /// The reasons that count packets carried back through the ingress node
     /// rather than dropped.
     pub const CARRIED_BACK: [u32; 2] = [ANSWER_NOT_OURS, ANSWER_NO_ROUTE];
@@ -334,6 +346,7 @@ pub mod reason {
             ANSWER_NO_ROUTE => "no-route-out-of-the-worker",
             NODE => "node",
             UNLOOKED => "route-not-looked-up",
+            EVICTED => "opened-by-a-node-evicted",
             AT_THE_MACHINE => "at-the-machine",
             FROM_OTHER_HOSTS => "from-other-hosts",
             FROM_THIS_HOST => "from-this-host",

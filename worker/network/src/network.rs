@@ -26,13 +26,15 @@ use crate::{
 pub const TUNNEL: &str = "virtax-net-tun";
 pub const DEVICE: &str = "virtax-net0";
 
-const MAPS: [&str; 19] = [
+const MAPS: [&str; 21] = [
     names::NETS,
     names::TAPS,
     names::HOSTS,
     names::UNDERLAYS,
     names::SERVICES,
     names::NODES,
+    names::BY_NODES,
+    names::BY_NODES_MADE,
     names::FLOWS,
     names::PUBLIC,
     names::ENTERED,

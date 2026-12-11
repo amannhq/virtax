@@ -307,6 +307,14 @@ impl Kernel {
         config.set(0, &changed, 0).expect("config");
     }
 
+    fn counted(&mut self, why: u32) -> u64 {
+        let counts = aya::maps::PerCpuArray::<_, u64>::try_from(
+            self.ebpf.map(names::DROPS).expect("the drops' counts"),
+        )
+        .expect("per processor");
+        counts.get(&why, 0).expect("the count").iter().sum()
+    }
+
     fn seen(&mut self, address: Address) -> Option<u64> {
         self.hash::<Address, u64>(names::SEEN).get(&address, 0).ok()
     }
@@ -792,6 +800,8 @@ fn a_machine_opens_nothing_to_a_node_at_its_own_address() {
             &kernel.sent_by_the_machine(&from_machine(SENDER, node, protocol::ICMP, &echo())),
             reason::NODE,
         );
+    }
+    for node in [GATEWAY, THIS_HOST, CONTROL] {
         dropped(
             &kernel.sent_by_the_machine(&from_machine(
                 SENDER,
@@ -869,14 +879,14 @@ fn what_a_machine_opens_is_dropped_when_the_hosts_routes_cannot_be_looked_up() {
             reason::UNLOOKED,
         );
     }
-    redirected(
+    dropped(
         &kernel.sent_by_the_machine(&from_machine(
             SENDER,
             OUTSIDE,
             protocol::TCP,
             &tcp_flagged(443, 40000, ACK),
         )),
-        4242,
+        reason::UNLOOKED,
     );
     kernel.enter_by(DEVICE);
     into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)));
@@ -965,6 +975,7 @@ fn a_host_service_is_reached_on_any_port() {
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn answers_to_what_a_node_opened_to_the_machine_pass() {
     let mut kernel = Kernel::new();
+    let _ = kernel.sent_by_this_host(&from_this_host(THIS_HOST, SENDER, protocol::TCP, SYN));
     for flags in [SYN | ACK, ACK, ACK | FIN] {
         let answer = |node| {
             from_machine(
@@ -1376,6 +1387,12 @@ fn from_another_host_to_this_host_is_passed_to_the_host() {
 #[ignore = "needs CAP_BPF: ./check runs it with sudo"]
 fn from_another_host_a_machine_opens_nothing_to_this_host() {
     let mut kernel = Kernel::new();
+    let _ = kernel.sent_by_this_host(&frame(
+        hardware(REMOTE),
+        hardware(GATEWAY),
+        ETHERNET_IPV4,
+        &ipv4(THIS_HOST, REMOTE, protocol::TCP, &tcp(40000, 443)),
+    ));
     for destination in [THIS_HOST, SERVICE] {
         let opening = wrapped_packet(REMOTE, destination);
         dropped(
@@ -1817,4 +1834,303 @@ fn what_a_machine_opens_to_where_the_host_has_no_route_is_dropped() {
         &kernel.sent_by_the_machine(&from_machine(SENDER, OUTSIDE, protocol::ICMP, &echo())),
         reason::NODE,
     );
+}
+const PSH: u8 = 0x08;
+const NODE_PORT: u16 = 40000;
+const MACHINE_PORT: u16 = 8080;
+
+fn segment(protocol: u8, source: u16, destination: u16, flags: u8, payload: &[u8]) -> Vec<u8> {
+    match protocol {
+        protocol::UDP => udp(source, destination, payload),
+        _ => {
+            let mut segment = tcp_flagged(source, destination, flags);
+            segment.extend_from_slice(payload);
+            segment
+        }
+    }
+}
+
+/// What this host (from its address `node`) sends a machine at `machine`.
+fn from_this_host(node: Address, machine: Address, protocol: u8, flags: u8) -> Vec<u8> {
+    frame(
+        hardware(machine),
+        hardware(GATEWAY),
+        ETHERNET_IPV4,
+        &ipv4(
+            node,
+            machine,
+            protocol,
+            &segment(protocol, NODE_PORT, MACHINE_PORT, flags, &[0; 8]),
+        ),
+    )
+}
+
+/// What the machine at `machine` sends `node` back, as it leaves the
+/// machine's tap.
+fn back_to(machine: Address, node: Address, protocol: u8, flags: u8, payload: &[u8]) -> Vec<u8> {
+    from_machine(
+        machine,
+        node,
+        protocol,
+        &segment(protocol, MACHINE_PORT, NODE_PORT, flags, payload),
+    )
+}
+
+/// As [`back_to`], as it arrives at `node` wrapped by the machine's worker.
+fn wrapped_back_to(machine: Address, node: Address, protocol: u8, flags: u8) -> Vec<u8> {
+    frame(
+        [0x02, 0, 0, 0, 0, 0x99],
+        [0x02, 0, 0, 0, 0, 0x98],
+        ETHERNET_IPV4,
+        &ipv4(
+            machine,
+            node,
+            protocol,
+            &segment(protocol, MACHINE_PORT, NODE_PORT, flags, b"data"),
+        ),
+    )
+}
+
+const PROBES: [u8; 3] = [SYN | ACK, ACK, ACK | PSH];
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn what_claims_to_answer_a_node_that_opened_nothing_is_dropped() {
+    let mut kernel = Kernel::new();
+    for flags in [ACK, ACK | PSH, SYN | ACK, FIN | ACK] {
+        delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
+            THIS_HOST,
+            SENDER,
+            protocol::TCP,
+            flags,
+        )));
+    }
+    for flags in PROBES {
+        for node in [THIS_HOST, CARD_ADDRESS, GATEWAY] {
+            dropped(
+                &kernel.sent_by_the_machine(&back_to(SENDER, node, protocol::TCP, flags, b"data")),
+                reason::NODE,
+            );
+        }
+        dropped(
+            &kernel.sent_by_another_host(
+                &wrapped_back_to(REMOTE, THIS_HOST, protocol::TCP, flags),
+                OTHER_WORKER,
+                wrapped::NORMAL,
+            ),
+            reason::NODE,
+        );
+        wrapped_to(
+            &kernel.sent_by_the_machine(&back_to(
+                SENDER,
+                OTHER_WORKER,
+                protocol::TCP,
+                flags,
+                b"data",
+            )),
+            OTHER_WORKER,
+            wrapped::NORMAL,
+        );
+    }
+    for node in [THIS_HOST, CARD_ADDRESS] {
+        dropped(
+            &kernel.sent_by_the_machine(&back_to(SENDER, node, protocol::UDP, 0, b"data")),
+            reason::NODE,
+        );
+    }
+    dropped(
+        &kernel.sent_by_another_host(
+            &wrapped_back_to(REMOTE, THIS_HOST, protocol::UDP, 0),
+            OTHER_WORKER,
+            wrapped::NORMAL,
+        ),
+        reason::NODE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn answers_to_what_this_host_opened_pass_and_nothing_beside_them() {
+    let mut kernel = Kernel::new();
+    for node in [THIS_HOST, CARD_ADDRESS] {
+        delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
+            node,
+            SENDER,
+            protocol::TCP,
+            SYN,
+        )));
+        for flags in PROBES {
+            into_the_host(&kernel.sent_by_the_machine(&back_to(
+                SENDER,
+                node,
+                protocol::TCP,
+                flags,
+                b"data",
+            )));
+        }
+        let mut other_port = back_to(SENDER, node, protocol::TCP, ACK, b"data");
+        other_port[34..36].copy_from_slice(&22u16.to_be_bytes());
+        dropped(&kernel.sent_by_the_machine(&other_port), reason::NODE);
+        dropped(
+            &kernel.sent_by_the_machine(&back_to(SENDER, node, protocol::UDP, 0, b"data")),
+            reason::NODE,
+        );
+    }
+    let mut unopened = back_to(SENDER, THIS_HOST, protocol::TCP, ACK, b"");
+    unopened[36..38].copy_from_slice(&(NODE_PORT + 1).to_be_bytes());
+    dropped(&kernel.sent_by_the_machine(&unopened), reason::NODE);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn udp_answers_pass_only_to_what_this_host_opened() {
+    let mut kernel = Kernel::new();
+    delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
+        THIS_HOST,
+        SENDER,
+        protocol::UDP,
+        0,
+    )));
+    into_the_host(&kernel.sent_by_the_machine(&back_to(
+        SENDER,
+        THIS_HOST,
+        protocol::UDP,
+        0,
+        b"answer",
+    )));
+    dropped(
+        &kernel.sent_by_the_machine(&back_to(SENDER, THIS_HOST, protocol::TCP, ACK, b"")),
+        reason::NODE,
+    );
+    let mut later = back_to(SENDER, THIS_HOST, protocol::UDP, 0, b"answer");
+    let ip = 14;
+    later[ip + 6..ip + 8].copy_from_slice(&0x2001u16.to_be_bytes());
+    dropped(&kernel.sent_by_the_machine(&later), reason::NODE);
+    wrapped_to(
+        &kernel.sent_by_the_machine(&back_to(SENDER, INGRESS, protocol::UDP, 0, b"answer")),
+        INGRESS,
+        wrapped::NORMAL,
+    );
+    dropped(
+        &kernel.sent_by_the_machine(&from_machine(
+            SENDER,
+            THIS_HOST,
+            protocol::ICMP,
+            &[3, 3, 0, 0, 0, 0, 0, 0],
+        )),
+        reason::NODE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn the_record_on_this_host_judges_answers_wrapped_from_another_worker_and_follows_the_machine() {
+    let mut kernel = Kernel::new();
+    wrapped_to(
+        &kernel.sent_by_this_host(&from_this_host(THIS_HOST, REMOTE, protocol::TCP, SYN)),
+        OTHER_WORKER,
+        wrapped::NORMAL,
+    );
+    for flags in PROBES {
+        into_the_host(&kernel.sent_by_another_host(
+            &wrapped_back_to(REMOTE, THIS_HOST, protocol::TCP, flags),
+            OTHER_WORKER,
+            wrapped::NORMAL,
+        ));
+    }
+    kernel
+        .hash::<Address, Net>(names::NETS)
+        .insert(&REMOTE, &there(NETWORK, NEW_WORKER, false), 0)
+        .expect("net");
+    for flags in PROBES {
+        into_the_host(&kernel.sent_by_another_host(
+            &wrapped_back_to(REMOTE, THIS_HOST, protocol::TCP, flags),
+            NEW_WORKER,
+            wrapped::NORMAL,
+        ));
+    }
+    dropped(
+        &kernel.sent_by_another_host(
+            &wrapped_back_to(MOVED, THIS_HOST, protocol::TCP, ACK),
+            NEW_WORKER,
+            wrapped::NORMAL,
+        ),
+        reason::NODE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_machine_sends_a_control_nothing() {
+    let mut kernel = Kernel::new();
+    let _ = kernel.sent_by_this_host(&from_this_host(CONTROL, SENDER, protocol::TCP, SYN));
+    let _ = kernel.sent_by_this_host(&from_this_host(CONTROL, SENDER, protocol::UDP, 0));
+    for flags in [SYN, SYN | ACK, ACK, ACK | PSH, ACK | FIN] {
+        dropped(
+            &kernel.sent_by_the_machine(&back_to(SENDER, CONTROL, protocol::TCP, flags, b"")),
+            reason::NODE,
+        );
+    }
+    dropped(
+        &kernel.sent_by_the_machine(&back_to(SENDER, CONTROL, protocol::UDP, 0, b"")),
+        reason::NODE,
+    );
+}
+
+#[test]
+#[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]
+fn a_full_record_puts_out_the_least_recently_used_flow_and_counts_it() {
+    let mut kernel = Kernel::new();
+    delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
+        THIS_HOST,
+        SENDER,
+        protocol::TCP,
+        SYN,
+    )));
+    let most = virtax_network_maps::most::BY_NODES;
+    {
+        let mut record = kernel.hash::<FlowKey, u64>(names::BY_NODES);
+        for at in 0..most {
+            let [_, a, b, c] = at.to_be_bytes();
+            let key = FlowKey {
+                machine: [10, a, b, c],
+                caller: OUTSIDE,
+                machine_port: MACHINE_PORT.to_be_bytes(),
+                caller_port: NODE_PORT.to_be_bytes(),
+                protocol: protocol::TCP,
+                _pad: [0; 3],
+            };
+            record.insert(&key, &0, 0).expect("a flow");
+        }
+    }
+    kernel
+        .array::<u64>(names::BY_NODES_MADE)
+        .set(0, &u64::from(most), 0)
+        .expect("made");
+    dropped(
+        &kernel.sent_by_the_machine(&back_to(SENDER, THIS_HOST, protocol::TCP, ACK, b"")),
+        reason::NODE,
+    );
+    let evicted = kernel.counted(reason::EVICTED);
+    delivered_to_tap(&kernel.sent_by_this_host(&from_this_host(
+        CARD_ADDRESS,
+        SENDER,
+        protocol::TCP,
+        SYN,
+    )));
+    assert_eq!(kernel.counted(reason::EVICTED), evicted + 1);
+    let _ = kernel.sent_by_this_host(&from_this_host(CARD_ADDRESS, SENDER, protocol::TCP, SYN));
+    assert_eq!(kernel.counted(reason::EVICTED), evicted + 1);
+    into_the_host(&kernel.sent_by_the_machine(&back_to(
+        SENDER,
+        CARD_ADDRESS,
+        protocol::TCP,
+        ACK,
+        b"",
+    )));
+}
+
+fn delivered_to_tap(run: &Run) {
+    assert_eq!(run.action, REDIRECTED, "{:?}", run.trace);
+    assert_eq!(run.trace.reason, reason::NONE, "{:?}", run.trace);
 }
