@@ -1,4 +1,5 @@
 import * as grpc from "@grpc/grpc-js";
+import { isIP } from "node:net";
 import { fake, Failed, type Fake, type Handlers } from "./fake.js";
 
 type W = Record<string, any>;
@@ -305,15 +306,96 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   const taken = (address: string, port: number, protocol: string) =>
     [...state.ports.values(), ...state.gateways.values()].some((p) => p["address"] === address && p["port"] === port && (p["protocol"] ?? "PROTOCOL_TCP") === protocol);
 
-  const askedGiven = (request: W) => {
-    const asked: W | null = request["port"];
-    const leftOut = (field: string) => new Failed("invalid", `the request leaves out ${field}`, { field }, "virtax.NotGiven");
-    if (asked?.["port_or_range"] === "port" && !asked["port"]) throw leftOut("port.port");
-    if (asked?.["port_or_range"] === "ports" && !asked["ports"]["from"]) throw leftOut("port.ports.from");
-    if (asked?.["port_or_range"] === "ports" && !asked["ports"]["to"]) throw leftOut("port.ports.to");
+  type Fields = [string, unknown][];
+  const present = (request: W, name: string): Fields => (typeof request[name] === "string" ? [[name, request[name]]] : []);
+  const portFields = (asked: W | null): Fields =>
+    asked?.["port_or_range"] === "port"
+      ? [["port.port", asked["port"]]]
+      : asked?.["port_or_range"] === "ports"
+        ? [
+            ["port.ports.from", asked["ports"]["from"]],
+            ["port.ports.to", asked["ports"]["to"]],
+          ]
+        : [];
+  const given: Record<string, (request: W) => Fields> = {
+    "Host.Create": (request) => [
+      ["hostname", request["hostname"]],
+      ...(request["to"]
+        ? ([
+            ["to.machine", request["to"]["machine"]],
+            ["to.port", request["to"]["port"]],
+          ] as Fields)
+        : []),
+      ...(request["certificate"] ? ([[`certificate.${request["certificate"]["choice"] ?? "choice"}`, request["certificate"][request["certificate"]["choice"]]]] as Fields) : []),
+    ],
+    "Port.Allocate": (request) => [
+      ["range", request["range"]],
+      ...present(request, "address"),
+      ...portFields(request["port"]),
+      ...(request["to"]
+        ? ([
+            ["to.machine", request["to"]["machine"]],
+            ["to.net", request["to"]["net"]],
+            ["to.port", request["to"]["port"]],
+          ] as Fields)
+        : []),
+    ],
+    "Gateway.Create": (request) => [
+      ["range", request["range"]],
+      ...present(request, "address"),
+      ...portFields(request["port"]),
+      ...present(request, "to"),
+      ...(request["keys"] ?? []).flatMap((key: W, at: number): Fields => [[`keys[${at}].key`, key["key"]], ...(key["users"] ?? []).map((user: string, which: number): [string, unknown] => [`keys[${at}].users[${which}]`, user])]),
+    ],
+    "Gateway.List": (request) => [...present(request, "range"), ...present(request, "machine")],
+    "Port.Point": (request) => [
+      ["port", request["port"]],
+      ...(request["to"]
+        ? ([
+            ["to.machine", request["to"]["machine"]],
+            ["to.net", request["to"]["net"]],
+            ["to.port", request["to"]["port"]],
+          ] as Fields)
+        : []),
+    ],
+    "Host.Point": (request) => [
+      ["host", request["host"]],
+      ...(request["to"]
+        ? ([
+            ["to.machine", request["to"]["machine"]],
+            ["to.port", request["to"]["port"]],
+          ] as Fields)
+        : []),
+    ],
+  };
+  const allGiven = (method: string, request: W) => {
+    const missing = given[method]!(request).find(([, value]) => !value);
+    if (missing) throw new Failed("invalid", `the request leaves out ${missing[0]}`, { field: missing[0] }, "virtax.NotGiven");
+  };
+  const aBlock = (text: string): boolean => {
+    const [address, length, ...more] = text.split("/");
+    const family = isIP(address ?? "");
+    if (more.length > 0 || family === 0) return false;
+    return length === undefined || (/^\d+$/.test(length) && Number(length) <= (family === 4 ? 32 : 128));
+  };
+  const blocksOf = (request: W): string[] => {
+    const blocks: string[] = request["from"]?.["blocks"] ?? [];
+    if (!blocks.every(aBlock)) throw new Failed("invalid", "the change does not carry what applying it needs", { what: "address blocks such as 203.0.113.0/28" }, "virtax.cluster.Malformed");
+    return blocks;
+  };
+  const keyAlgorithms = ["ssh-ed25519", "ssh-rsa", "ssh-dss", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com"];
+  const aKey = (text: string): boolean => {
+    const [algorithm, body] = text.trim().split(/\s+/);
+    if (algorithm === undefined || body === undefined || !keyAlgorithms.includes(algorithm) || !/^[A-Za-z0-9+/]+={0,2}$/.test(body)) return false;
+    const blob = Buffer.from(body, "base64");
+    if (blob.length < 4) return false;
+    const named = blob.readUInt32BE(0);
+    if (4 + named > blob.length || blob.subarray(4, 4 + named).toString() !== algorithm) return false;
+    if (algorithm !== "ssh-ed25519") return true;
+    const at = 4 + named;
+    return blob.length === at + 4 + 32 && blob.readUInt32BE(at) === 32;
   };
   const rangeOf = (request: W) => {
-    askedGiven(request);
     const range = ranges.find((r) => r.name === request["range"]);
     if (!range) throw new Failed("missing", "no such range", { range: request["range"] });
     return range;
@@ -1036,11 +1118,13 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Range.List": () => ({ ranges }),
 
     "Port.Allocate": ({ request }) => {
+      allGiven("Port.Allocate", request);
       const protocol = request["protocol"];
       const range = rangeOf(request);
       const to = target(request["to"]);
+      const from = blocksOf(request);
       const { address, port } = allocate(range, request, protocol);
-      const made = { id: newId("prt"), range: request["range"], address, port, protocol, to, from: request["from"]?.["blocks"] ?? [], ...describedOf(request), made: now() };
+      const made = { id: newId("prt"), range: request["range"], address, port, protocol, to, from, ...describedOf(request), made: now() };
       state.ports.set(made.id, made);
       return made;
     },
@@ -1050,6 +1134,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     }),
     "Port.Update": ({ request }) => redescribe(get("port", state.ports, request["port"]), request),
     "Port.Point": ({ request }) => {
+      allGiven("Port.Point", request);
       const p = get("port", state.ports, request["port"]);
       p["to"] = target(request["to"]);
       return p;
@@ -1066,8 +1151,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Gateway.Create": ({ request }) => {
+      allGiven("Gateway.Create", request);
       const range = rangeOf(request);
+      if ((request["keys"] ?? []).some((key: W) => !aKey(key["key"]))) throw new Failed("invalid", "this is not a public key in OpenSSH's form", {}, "virtax.cluster.NotAKey");
       if (request["to"]) oci(machine(request["to"]));
+      blocksOf(request);
       const { address, port } = allocate(range, request, "PROTOCOL_TCP");
       const made = {
         id: newId("gtw"),
@@ -1086,9 +1174,12 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return made;
     },
     "Gateway.Get": ({ request }) => get("gateway", state.gateways, request["gateway"]),
-    "Gateway.List": ({ request }) => ({
-      gateways: listOf(state.gateways, request, (g) => (request["range"] === undefined || g["range"] === request["range"]) && (request["machine"] === undefined || g["to"] === request["machine"])),
-    }),
+    "Gateway.List": ({ request }) => {
+      allGiven("Gateway.List", request);
+      return {
+        gateways: listOf(state.gateways, request, (g) => (request["range"] === undefined || g["range"] === request["range"]) && (request["machine"] === undefined || g["to"] === request["machine"])),
+      };
+    },
     "Gateway.Point": ({ request }) => {
       const g = get("gateway", state.gateways, request["gateway"]);
       if (request["to"]) oci(machine(request["to"]));
@@ -1119,6 +1210,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Host.Create": ({ request }) => {
+      allGiven("Host.Create", request);
       const mode = request["mode"] ?? "MODE_HTTP";
       const choice: W | null = request["certificate"];
       if (mode === "MODE_PASS" && choice) throw new Failed("invalid", "a host that passes TLS through has no certificate", {});
@@ -1129,6 +1221,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         machine(request["to"]["machine"]);
         portNumber(request["to"]["port"]);
       }
+      const from = blocksOf(request);
       let certificate: string | undefined;
       if (issuer === undefined && choice?.["choice"] === "certificate") {
         const found = get("certificate", state.certificates, choice["certificate"]);
@@ -1145,7 +1238,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         mode,
         to: request["to"] ?? null,
         ...(certificate ? { certificate } : {}),
-        from: request["from"]?.["blocks"] ?? [],
+        from,
         ...(request["proxy_protocol"] !== undefined ? { proxy_protocol: request["proxy_protocol"] } : {}),
         wakes: Boolean(request["wakes"]),
         ...hostDns(request["hostname"]),
@@ -1163,6 +1256,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     }),
     "Host.Ready": ({ request }) => get("host", state.hosts, request["host"]),
     "Host.Point": ({ request }) => {
+      allGiven("Host.Point", request);
       const h = get("host", state.hosts, request["host"]);
       if (request["to"]) {
         machine(request["to"]["machine"]);

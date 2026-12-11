@@ -134,7 +134,7 @@ export const byReason: Record<string, string> = {
   "another zone already covers this name, or a name under it": "zone-taken",
 };
 
-const known = new Set([
+export const known = new Set([
   "rule-not-read",
   "not-given",
   "api-unreachable",
