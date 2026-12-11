@@ -129,7 +129,7 @@ pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
 pub use listed::{Beside, Listed, Listing};
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
-pub use places::{Places, PoolPlaces};
+pub use places::{Places, PoolPlaces, first_places_missed};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
