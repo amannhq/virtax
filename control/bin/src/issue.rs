@@ -120,14 +120,12 @@ fn provable(state: &Whole, hostnames: &[String], challenge: configuration::Chall
                 .iter()
                 .any(|listener| listener.dns.is_some() && alive.contains(listener.node.as_str()));
             answered
-                && hostnames
-                    .iter()
-                    .all(|name| {
-                        state
-                            .table::<Zones>()
-                            .in_order()
-                            .any(|zone| under(name, &zone.domain))
-                    })
+                && hostnames.iter().all(|name| {
+                    state
+                        .table::<Zones>()
+                        .in_order()
+                        .any(|zone| under(name, &zone.domain))
+                })
         }
         configuration::Challenge::Http01 => {
             let held = state

@@ -180,8 +180,8 @@ impl Service for Api {
 
     async fn ready(&self, request: Request<ReadyRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
-        self.until_found(
-            |state| match state
+        self.until_found(|state| {
+            match state
                 .table::<virtax_cluster::state::Hosts>()
                 .get(&request.host)
             {
@@ -190,8 +190,8 @@ impl Service for Api {
                 }))),
                 Some(host) if host.ready => Some(Ok(host.clone())),
                 Some(_) => None,
-            },
-        )
+            }
+        })
         .await
         .map(Response::new)
     }

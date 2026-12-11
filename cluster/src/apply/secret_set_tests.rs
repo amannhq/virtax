@@ -28,8 +28,8 @@ fn refused(outcome: Outcome) -> String {
     }
 }
 
-fn store(state: &mut proto::State, names: &[&str], made: i64) {
-    done(apply(
+fn store(state: &mut State, names: &[&str], made: i64) {
+    done(apply_to(
         state,
         change(Change::CreateStore(proto::CreateStore {
             id: String::from("sto_1"),
@@ -43,8 +43,11 @@ fn store(state: &mut proto::State, names: &[&str], made: i64) {
     ));
 }
 
-fn set_times(state: &proto::State) -> Vec<(String, i64)> {
-    let mut times: Vec<(String, i64)> = state.stores[0]
+fn set_times(state: &State) -> Vec<(String, i64)> {
+    let mut times: Vec<(String, i64)> = state
+        .table::<Stores>()
+        .get(&String::from("sto_1"))
+        .expect("the store")
         .set
         .iter()
         .map(|(name, when)| (name.clone(), when.seconds))
@@ -55,13 +58,13 @@ fn set_times(state: &proto::State) -> Vec<(String, i64)> {
 
 #[test]
 fn a_secret_says_when_its_value_was_last_set() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     store(&mut state, &["a", "b"], 100);
     assert_eq!(
         set_times(&state),
         [(String::from("a"), 100), (String::from("b"), 100)]
     );
-    done(apply(
+    done(apply_to(
         &mut state,
         change(Change::SetSecret(proto::SetSecret {
             secret: Some(secret("b")),
@@ -73,7 +76,7 @@ fn a_secret_says_when_its_value_was_last_set() {
         set_times(&state),
         [(String::from("a"), 100), (String::from("b"), 200)]
     );
-    done(apply(
+    done(apply_to(
         &mut state,
         change(Change::SetAllSecrets(proto::SetAllSecrets {
             store: String::from("sto_1"),
@@ -82,7 +85,7 @@ fn a_secret_says_when_its_value_was_last_set() {
         })),
     ));
     assert_eq!(set_times(&state), [(String::from("a"), 300)]);
-    done(apply(
+    done(apply_to(
         &mut state,
         change(Change::RemoveSecret(proto::RemoveSecret {
             secret: Some(secret("a")),
@@ -94,9 +97,9 @@ fn a_secret_says_when_its_value_was_last_set() {
 #[test]
 fn a_secret_a_certificate_names_cannot_be_removed() {
     for (certificate, key) in [("cert", "other"), ("other", "cert")] {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         store(&mut state, &["cert", "other"], 100);
-        done(apply(
+        done(apply_to(
             &mut state,
             change(Change::GivenCertificate(proto::GivenCertificate {
                 id: String::from("crt_1"),
@@ -107,7 +110,7 @@ fn a_secret_a_certificate_names_cannot_be_removed() {
             })),
         ));
         assert_eq!(
-            refused(apply(
+            refused(apply_to(
                 &mut state,
                 change(Change::RemoveSecret(proto::RemoveSecret {
                     secret: Some(secret("cert")),
@@ -122,7 +125,7 @@ fn a_secret_a_certificate_names_cannot_be_removed() {
             }
         );
         assert_eq!(
-            refused(apply(
+            refused(apply_to(
                 &mut state,
                 change(Change::SetAllSecrets(proto::SetAllSecrets {
                     store: String::from("sto_1"),

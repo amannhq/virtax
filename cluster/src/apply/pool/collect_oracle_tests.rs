@@ -308,7 +308,7 @@ impl OldReferenced {
 /// What followed every applied change at 0d586ddf, pass by pass; the passes
 /// that have not changed since are called as they are.
 fn settled_before(state: &mut proto::State) {
-    crate::apply::public::settle_hosts(state);
+    on_state(state, crate::apply::public::settle_hosts);
     old_copies::settle_copies(state);
     on_state(state, crate::apply::settle_unplaced);
     on_state(state, crate::apply::fail_points);

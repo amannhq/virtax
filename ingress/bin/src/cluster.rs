@@ -105,11 +105,7 @@ pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> Vi
             .table::<virtax_cluster::state::Certificates>()
             .in_order()
             .filter_map(|kept| {
-                certificate(
-                    kept,
-                    state.table::<virtax_cluster::state::Stores>(),
-                    kek,
-                )
+                certificate(kept, state.table::<virtax_cluster::state::Stores>(), kek)
             })
             .collect(),
         gateways: state
@@ -670,8 +666,8 @@ mod tests {
             .unwrap();
         kept.chain.clear();
         kept.key.clear();
-        kept.certificate.as_mut().unwrap().source = Some(
-            proto::certificate::Source::Secrets(proto::certificate::FromSecrets {
+        kept.certificate.as_mut().unwrap().source = Some(proto::certificate::Source::Secrets(
+            proto::certificate::FromSecrets {
                 certificate: Some(virtax_machine::proto::SecretRef {
                     store: "sto_1".to_owned(),
                     name: "cert".to_owned(),
@@ -680,8 +676,8 @@ mod tests {
                     store: "sto_1".to_owned(),
                     name: "key".to_owned(),
                 }),
-            }),
-        );
+            },
+        ));
         let Ok(_) = state.put::<virtax_cluster::state::Certificates>(kept);
         let Ok(_) = state.put::<virtax_cluster::state::Stores>(proto::KeptStore {
             store: Some(virtax_machine::proto::SecretStore {

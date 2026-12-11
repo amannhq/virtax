@@ -3,7 +3,22 @@ use event::What;
 use virtax_cluster::proto::{
     Certificate, Gateway, Host, KeptCertificate, KeptGateway, KeptStore, Placed, PublicPort, Zone,
 };
+use virtax_cluster::state::{Certificates, Credentials, Held, Hosts, State, Stores, Zones};
 use virtax_control_api::cluster::changed::Of;
+
+fn whole(rest: virtax_cluster::proto::State) -> State {
+    State::from(rest)
+}
+
+fn rewrite<K: Held<Key = String>>(state: &mut State, key: &str, change: impl FnOnce(&mut K::Row)) {
+    let mut row = state
+        .table::<K>()
+        .get(&key.to_owned())
+        .cloned()
+        .expect("the row");
+    change(&mut row);
+    assert!(state.put::<K>(row).is_ok(), "the row is written again");
+}
 
 fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
     events
@@ -17,7 +32,7 @@ fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
 
 #[test]
 fn ten_machines_removed_together_are_ten_events() {
-    let before = State {
+    let before = whole(virtax_cluster::proto::State {
         machines: (0..10)
             .map(|at| Placed {
                 id: format!("mch_{at}"),
@@ -25,7 +40,7 @@ fn ten_machines_removed_together_are_ten_events() {
             })
             .collect(),
         ..Default::default()
-    };
+    });
     let events = differences(&before, &State::default());
     let removed = events
         .iter()
@@ -44,37 +59,39 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
         }),
         ..Default::default()
     };
-    let before = State {
-        certificates: vec![certificate(0)],
-        hosts: vec![Host {
-            id: String::from("hst_1"),
-            ..Default::default()
-        }],
-        zones: vec![Zone {
-            id: String::from("zon_1"),
-            ..Default::default()
-        }],
+    let mut before = whole(virtax_cluster::proto::State {
         ports: vec![PublicPort {
             id: String::from("prt_1"),
             ..Default::default()
         }],
-        stores: vec![KeptStore {
-            store: Some(virtax_machine::proto::SecretStore {
-                id: String::from("sto_1"),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }],
         ..Default::default()
-    };
+    });
+    let Ok(_) = before.put::<Certificates>(certificate(0));
+    before
+        .put::<Hosts>(Host {
+            id: String::from("hst_1"),
+            ..Default::default()
+        })
+        .unwrap();
+    let Ok(_) = before.put::<Zones>(Zone {
+        id: String::from("zon_1"),
+        ..Default::default()
+    });
+    let Ok(_) = before.put::<Stores>(KeptStore {
+        store: Some(virtax_machine::proto::SecretStore {
+            id: String::from("sto_1"),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
     let mut after = before.clone();
-    after.certificates = vec![certificate(1)];
-    after.hosts[0].resolves = true;
-    after.zones[0].delegated = true;
+    let Ok(_) = after.put::<Certificates>(certificate(1));
+    rewrite::<Hosts>(&mut after, "hst_1", |host| host.resolves = true);
+    rewrite::<Zones>(&mut after, "zon_1", |zone| zone.delegated = true);
     after.ports.clear();
-    after.stores[0]
-        .sealed
-        .insert(String::from("token"), vec![1, 2, 3]);
+    rewrite::<Stores>(&mut after, "sto_1", |kept| {
+        kept.sealed.insert(String::from("token"), vec![1, 2, 3]);
+    });
     after.gateways.push(KeptGateway {
         gateway: Some(Gateway {
             id: String::from("gtw_1"),
@@ -126,7 +143,7 @@ fn everything() -> State {
         ..Default::default()
     };
     member.set_membership(virtax_cluster::proto::Membership::Serving);
-    State {
+    let mut state = whole(virtax_cluster::proto::State {
         members: vec![member],
         machines: vec![Placed {
             id: String::from("mch_1"),
@@ -156,23 +173,26 @@ fn everything() -> State {
             }),
             ..Default::default()
         }],
-        hosts: vec![Host {
+        ..Default::default()
+    });
+    state
+        .put::<Hosts>(Host {
             id: String::from("hst_1"),
             ..Default::default()
-        }],
-        zones: vec![Zone {
-            id: String::from("zon_1"),
-            ..Default::default()
-        }],
-        certificates: vec![KeptCertificate {
-            certificate: Some(Certificate {
-                id: String::from("crt_1"),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }],
+        })
+        .unwrap();
+    let Ok(_) = state.put::<Zones>(Zone {
+        id: String::from("zon_1"),
         ..Default::default()
-    }
+    });
+    let Ok(_) = state.put::<Certificates>(KeptCertificate {
+        certificate: Some(Certificate {
+            id: String::from("crt_1"),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    state
 }
 
 type Case = (Of, &'static str, Box<dyn FnOnce(&mut State)>);
@@ -203,28 +223,48 @@ fn a_change_of_any_part_of_a_thing_is_said() {
                     .push(String::from("10.0.0.0/8"))
             }),
         ),
-        (Of::Host, "hst_1", Box::new(|s| s.hosts[0].resolves = true)),
-        (Of::Host, "hst_1", Box::new(|s| s.hosts[0].ready = true)),
-        (Of::Zone, "zon_1", Box::new(|s| s.zones[0].delegated = true)),
+        (
+            Of::Host,
+            "hst_1",
+            Box::new(|s| rewrite::<Hosts>(s, "hst_1", |host| host.resolves = true)),
+        ),
+        (
+            Of::Host,
+            "hst_1",
+            Box::new(|s| rewrite::<Hosts>(s, "hst_1", |host| host.ready = true)),
+        ),
         (
             Of::Zone,
             "zon_1",
-            Box::new(|s| s.zones[0].records.push(Default::default())),
+            Box::new(|s| rewrite::<Zones>(s, "zon_1", |zone| zone.delegated = true)),
+        ),
+        (
+            Of::Zone,
+            "zon_1",
+            Box::new(|s| {
+                rewrite::<Zones>(s, "zon_1", |zone| zone.records.push(Default::default()))
+            }),
         ),
         (
             Of::Certificate,
             "crt_1",
-            Box::new(|s| s.certificates[0].certificate.as_mut().unwrap().state = 2),
+            Box::new(|s| {
+                rewrite::<Certificates>(s, "crt_1", |kept| {
+                    kept.certificate.as_mut().unwrap().state = 2
+                })
+            }),
         ),
         (
             Of::Certificate,
             "crt_1",
-            Box::new(|s| s.certificates[0].renewing = true),
+            Box::new(|s| rewrite::<Certificates>(s, "crt_1", |kept| kept.renewing = true)),
         ),
         (
             Of::Certificate,
             "crt_1",
-            Box::new(|s| s.certificates[0].chain = String::from("renewed")),
+            Box::new(|s| {
+                rewrite::<Certificates>(s, "crt_1", |kept| kept.chain = String::from("renewed"))
+            }),
         ),
         (
             Of::Node,
@@ -343,19 +383,15 @@ fn a_credential_says_when_it_is_made_changed_or_gone_and_never_its_password() {
         }),
         sealed,
     };
+    let with = |kept: virtax_cluster::proto::KeptCredential| {
+        let mut state = State::default();
+        let Ok(_) = state.put::<Credentials>(kept);
+        state
+    };
     let none = State::default();
-    let one = State {
-        credentials: vec![kept("laur", vec![1, 2, 3])],
-        ..Default::default()
-    };
-    let other = State {
-        credentials: vec![kept("laur", vec![4, 5, 6])],
-        ..Default::default()
-    };
-    let renamed = State {
-        credentials: vec![kept("bot", vec![1, 2, 3])],
-        ..Default::default()
-    };
+    let one = with(kept("laur", vec![1, 2, 3]));
+    let other = with(kept("laur", vec![4, 5, 6]));
+    let renamed = with(kept("bot", vec![1, 2, 3]));
     for (before, after, gone) in [
         (&none, &one, false),
         (&one, &other, false),
@@ -385,13 +421,13 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
         times,
         at: None,
     };
-    let before = State {
+    let before = whole(virtax_cluster::proto::State {
         machines: vec![Placed {
             id: String::from("mch_1"),
             ..Default::default()
         }],
         ..Default::default()
-    };
+    });
     let mut after = before.clone();
     after.called_off.insert(
         String::from("mch_1"),

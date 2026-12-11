@@ -51,10 +51,13 @@ fn a_layer_of_a_volume_a_worker_still_holds_is_recorded_empty_under_the_first_ru
     assert!(second == before, "a refused empty changes nothing");
 }
 
-fn host_pointing(rules: u32) -> proto::State {
-    proto::State {
+fn host_pointing(rules: u32) -> State {
+    let mut state = State::from(proto::State {
         rules,
-        hosts: vec![proto::Host {
+        ..Default::default()
+    });
+    state
+        .put::<crate::state::Hosts>(proto::Host {
             id: String::from("hst_1"),
             hostname: String::from("app.example.com"),
             to: Some(proto::HostTarget {
@@ -62,9 +65,9 @@ fn host_pointing(rules: u32) -> proto::State {
                 port: 80,
             }),
             ..Default::default()
-        }],
-        ..Default::default()
-    }
+        })
+        .unwrap();
+    state
 }
 
 #[test]
@@ -78,13 +81,20 @@ fn a_host_is_pointed_nowhere_under_the_second_rules_only() {
     let mut first = host_pointing(1);
     let before = first.clone();
     assert!(
-        matches!(apply(&mut first, nowhere()), Outcome::Refused(_)),
+        matches!(apply_to(&mut first, nowhere()), Outcome::Refused(_)),
         "the first rules refuse a host with no target, as every build before them did"
     );
     assert!(first == before);
     let mut second = host_pointing(2);
-    assert!(matches!(apply(&mut second, nowhere()), Outcome::Done(_)));
-    assert_eq!(second.hosts[0].to, None, "it points at nothing");
+    assert!(matches!(apply_to(&mut second, nowhere()), Outcome::Done(_)));
+    assert_eq!(
+        second
+            .table::<crate::state::Hosts>()
+            .get(&String::from("hst_1"))
+            .map(|host| host.to.clone()),
+        Some(None),
+        "it points at nothing"
+    );
 }
 
 #[test]

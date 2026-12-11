@@ -47,9 +47,9 @@ fn wanted(api: &Api) -> Result<Vec<Named>, String> {
                     .and_then(|kept| kept.certificate.as_ref())
                     .is_some_and(|known| {
                         matches!(
-                                &known.source,
-                                Some(certificate::Source::Issuer(from)) if from.issuer == issuer.name
-                            )
+                            &known.source,
+                            Some(certificate::Source::Issuer(from)) if from.issuer == issuer.name
+                        )
                     })
             });
         let mut name = OwnName {

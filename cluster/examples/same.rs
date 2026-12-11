@@ -158,9 +158,7 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use virtax_cluster::proto;
-    use virtax_cluster::state::{
-    Accounts, Certificates, Credentials, Hosts, Keys, State, Stores, Zones,
-};
+    use virtax_cluster::state::{Accounts, State};
 
     fn with(issuer: &str) -> State {
         let mut state = State::from(proto::State {

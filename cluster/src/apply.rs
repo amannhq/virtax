@@ -883,15 +883,12 @@ fn point_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
 }
 
 fn store_at<'a>(state: &'a State, id: &str) -> Result<&'a proto::KeptStore, Refusal> {
-    state
-        .table::<Stores>()
-        .get(&id.to_owned())
-        .ok_or_else(|| {
-            model::NoSuchStore {
-                store: String::from(id),
-            }
-            .into()
-        })
+    state.table::<Stores>().get(&id.to_owned()).ok_or_else(|| {
+        model::NoSuchStore {
+            store: String::from(id),
+        }
+        .into()
+    })
 }
 
 fn key_at<'a>(state: &'a State, id: &str, of: &str) -> Result<&'a proto::KeptKey, Refusal> {
@@ -2242,10 +2239,7 @@ fn secret_exists(state: &State, secret: &model::SecretRef) -> Result<(), Refusal
     Ok(())
 }
 
-fn environment_refers(
-    state: &State,
-    environment: &model::Environment,
-) -> Result<(), Refusal> {
+fn environment_refers(state: &State, environment: &model::Environment) -> Result<(), Refusal> {
     let mut keys: Vec<&String> = environment.env.keys().collect();
     keys.sort();
     for value in keys.into_iter().filter_map(|key| environment.env.get(key)) {

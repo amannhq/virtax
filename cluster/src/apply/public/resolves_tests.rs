@@ -1,9 +1,10 @@
-use super::super::{Outcome, apply};
+use super::super::{Outcome, apply_to};
 use super::*;
+use crate::state::State;
 use proto::change::Change;
 
-fn run(state: &mut proto::State, change: Change) -> proto::Host {
-    let outcome = apply(
+fn run(state: &mut State, change: Change) -> proto::Host {
+    let outcome = apply_to(
         state,
         proto::Change {
             change: Some(change),
@@ -15,8 +16,8 @@ fn run(state: &mut proto::State, change: Change) -> proto::Host {
     }
 }
 
-fn cluster() -> proto::State {
-    proto::State {
+fn cluster() -> State {
+    State::from(proto::State {
         machines: vec![proto::Placed {
             id: String::from("m-1"),
             shape: Some(model::Shape {
@@ -32,7 +33,7 @@ fn cluster() -> proto::State {
             ..Default::default()
         }],
         ..Default::default()
-    }
+    })
 }
 
 fn host(id: &str, hostname: &str) -> Change {
@@ -70,11 +71,20 @@ fn a_host_in_a_zone_handed_to_the_cluster_resolves_the_moment_it_is_made() {
     assert!(!early.resolves, "the zone is not handed over yet");
     run(&mut state, delegated("z-1", true));
     assert!(
-        state.hosts[0].resolves,
+        state
+            .table::<crate::state::Hosts>()
+            .in_order()
+            .next()
+            .is_some_and(|host| host.resolves),
         "it resolves the moment the zone is handed over"
     );
     let made = run(&mut state, host("h-2", "late.staging.example.com"));
     assert!(made.resolves, "and a host made after resolves at once");
     run(&mut state, delegated("z-1", false));
-    assert!(state.hosts.iter().all(|host| !host.resolves));
+    assert!(
+        state
+            .table::<crate::state::Hosts>()
+            .in_order()
+            .all(|host| !host.resolves)
+    );
 }

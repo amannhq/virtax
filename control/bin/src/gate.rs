@@ -190,7 +190,7 @@ mod tests {
     fn gate() -> Gate {
         Gate {
             state: Arc::new(|| {
-                Arc::new(virtax_cluster::state::State::from(State {
+                Arc::new(State::from(virtax_cluster::proto::State {
                     sessions: vec![KeptSession {
                         hash: hash("signed-in"),
                         ..Default::default()

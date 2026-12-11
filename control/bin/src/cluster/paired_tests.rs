@@ -2,9 +2,66 @@ use std::collections::BTreeMap;
 
 use super::*;
 use virtax_cluster::proto::{
-    CalledOff, Certificate, Gateway, Host, KeptCertificate, KeptGateway, Member, Placed,
-    PublicPort, Zone,
+    CalledOff, Certificate, Gateway, Host, KeptCertificate, KeptCredential, KeptGateway, KeptStore,
+    Member, Placed, PublicPort, State, Zone,
 };
+use virtax_cluster::state::{Certificates, Credentials, Hosts, Stores, Zones};
+
+/// A state with the kinds a node holds as tables listed beside the rest, in
+/// their order, as the reference below reads them.
+#[derive(Debug, Clone, Default)]
+struct Lists {
+    rest: State,
+    hosts: Vec<Host>,
+    zones: Vec<Zone>,
+    certificates: Vec<KeptCertificate>,
+    stores: Vec<KeptStore>,
+    credentials: Vec<KeptCredential>,
+}
+
+impl std::ops::Deref for Lists {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.rest
+    }
+}
+
+impl std::ops::DerefMut for Lists {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.rest
+    }
+}
+
+impl Lists {
+    fn of(rest: State) -> Self {
+        Self {
+            rest,
+            ..Default::default()
+        }
+    }
+
+    /// The state a node holds with these lists, each row put in its order.
+    fn held(&self) -> virtax_cluster::state::State {
+        let mut held = virtax_cluster::state::State::from(self.rest.clone());
+        for host in &self.hosts {
+            held.put::<Hosts>(host.clone()).expect("hostnames differ");
+        }
+        for zone in &self.zones {
+            let Ok(_) = held.put::<Zones>(zone.clone());
+        }
+        for kept in &self.certificates {
+            let Ok(_) = held.put::<Certificates>(kept.clone());
+        }
+        for kept in &self.stores {
+            let Ok(_) = held.put::<Stores>(kept.clone());
+        }
+        for kept in &self.credentials {
+            let Ok(_) = held.put::<Credentials>(kept.clone());
+        }
+        held
+    }
+}
 
 // The pairing as it was at d6666079, by ordered maps of every thing: the
 // reference the side-by-side walk is compared against.
@@ -43,7 +100,7 @@ fn changes_at_d6666079<T: PartialEq>(
     }
 }
 
-fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
+fn differences_at_d6666079(before: &Lists, after: &Lists) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
         Changed, DiskCreated, DiskReady, DiskRemoved, MachineCalledOff, MachineCreated,
@@ -382,8 +439,8 @@ fn member(dice: &mut Dice, name: String) -> Member {
 
 /// One of every kind of thing the events tell of, each list with its own
 /// ids, cast by `dice`.
-fn state(dice: &mut Dice) -> State {
-    let mut state = State::default();
+fn state(dice: &mut Dice) -> Lists {
+    let mut state = Lists::default();
     let count = |dice: &mut Dice| dice.roll(8);
     let mut seen = std::collections::HashSet::new();
     let mut fresh = |dice: &mut Dice, prefix: &str| loop {
@@ -462,9 +519,10 @@ fn state(dice: &mut Dice) -> State {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "hst");
+        let hostname = format!("{id}.h{}", dice.roll(3));
         state.hosts.push(Host {
             id,
-            hostname: format!("h{}", dice.roll(3)),
+            hostname,
             ..Default::default()
         });
     }
@@ -503,7 +561,7 @@ fn state(dice: &mut Dice) -> State {
 /// `before` changed by `dice` as changes and their passes change a state:
 /// things changed in place, made at the end or in the middle, removed, and
 /// now and then a list in another order.
-fn changed(dice: &mut Dice, before: &State) -> State {
+fn changed(dice: &mut Dice, before: &Lists) -> Lists {
     fn shake<T: Clone>(
         dice: &mut Dice,
         list: &mut Vec<T>,
@@ -687,10 +745,10 @@ fn every_pair_of_states_gives_the_events_it_gave_before() {
         let before = state(&mut dice);
         let after = changed(&mut dice, &before);
         let then = differences_at_d6666079(&before, &after);
-        let now = differences(&before, &after);
+        let now = differences(&before.held(), &after.held());
         assert_eq!(now, then, "before {before:?}\nafter {after:?}");
         told += usize::from(!now.is_empty());
-        let order = |state: &State| {
+        let order = |state: &Lists| {
             state
                 .machines
                 .iter()
@@ -901,8 +959,15 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
         for change in changes {
             let before = state.clone();
             let _ = apply(&mut state, change);
-            let now = differences(&before, &state);
-            assert_eq!(now, differences_at_d6666079(&before, &state), "step {step}");
+            let now = differences(
+                &virtax_cluster::state::State::from(before.clone()),
+                &virtax_cluster::state::State::from(state.clone()),
+            );
+            assert_eq!(
+                now,
+                differences_at_d6666079(&Lists::of(before), &Lists::of(state.clone())),
+                "step {step}"
+            );
             told += usize::from(!now.is_empty());
         }
     }
