@@ -70,13 +70,6 @@ pub(crate) enum KeyUnread {
     #[error("a key's string is not UTF-8")]
     NotUtf8,
     #[error("a key's shape {tag:#04x} is none this build knows")]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no kind kept has a key of several shapes until LayerKey"
-        )
-    )]
     Shape { tag: u8 },
     #[error("{left} bytes are left after the key")]
     Trailing { left: usize },
@@ -105,7 +98,8 @@ macro_rules! key_leaves {
 key_leaves!(
     u64,
     String,
-    Vec<u8>;
+    Vec<u8>,
+    super::LayerKey;
     #[cfg(test)] tests:
     Shaped,
 );
@@ -299,13 +293,6 @@ pub(crate) enum NotHeld {
     #[error("the row kept under key {key} has no key")]
     NoKey { key: String },
     #[error("no row is kept at place {at}, and the places of a list follow one another from 0")]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no kind kept is listed by position until the pool's places"
-        )
-    )]
     Hole { at: u64 },
     #[error("{0}")]
     Unreadable(#[from] super::Unreadable),
@@ -398,20 +385,106 @@ macro_rules! kept {
 
 kept!(
     super::Members,
+    super::Machines,
+    super::Networks,
+    super::Disks,
+    super::Points,
+    super::Ranges,
+    super::Ports,
+    super::Gateways,
+    super::Hosts,
+    super::Zones,
+    super::Certificates,
     super::OwnNames,
+    super::Stores,
+    super::Keys,
     super::Challenges,
     super::Accounts,
+    super::Volumes,
+    super::PoolPlaces,
+    super::Layers,
+    super::Taken,
+    super::Regions,
     super::Sessions,
     super::People,
     super::Attempts,
     super::Pairings,
     super::Makings,
     super::Images,
-    super::ReportedUpTo;
+    super::Listeners,
+    super::ControlBuilds,
+    super::ReportedUpTo,
+    super::Carried,
+    super::PointsOn,
+    super::Credentials,
+    super::Pools,
+    super::PoolSizes,
+    super::CallsOff,
+    super::AskedOn,
+    super::ControlApplies,
+    super::TakenOf<super::Members>,
+    super::Counters,
+    super::TakenOf<super::Hosts>,
+    super::TakenOf<super::Zones>,
+    super::TakenOf<super::Certificates>,
+    super::TakenOf<super::Stores>,
+    super::TakenOf<super::Keys>,
+    super::TakenOf<super::Credentials>;
     #[cfg(test)] tests:
     super::tests::holdings::Clashing,
     super::tests::holdings::Numbered,
 );
+
+/// A layer's key: one byte for its shape, fixed for good and given in the
+/// order of `Ord` (absent 0, unnamed 1, disk 2, memory 3, state 4), then the
+/// name of a named one.
+impl KeyBytes for super::LayerKey {
+    fn write_key(&self, into: &mut Vec<u8>) {
+        let (tag, name) = match self {
+            Self::Absent => (0, None),
+            Self::Unnamed => (1, None),
+            Self::Disk(name) => (2, Some(name)),
+            Self::Memory(name) => (3, Some(name)),
+            Self::State(name) => (4, Some(name)),
+        };
+        into.push(tag);
+        if let Some(name) = name {
+            name.write_key(into);
+        }
+    }
+
+    fn read_key(from: &mut &[u8]) -> Result<Self, KeyUnread> {
+        let Some((tag, rest)) = from.split_first() else {
+            return Err(KeyUnread::Short { left: 0 });
+        };
+        *from = rest;
+        match tag {
+            0 => Ok(Self::Absent),
+            1 => Ok(Self::Unnamed),
+            2 => Ok(Self::Disk(String::read_key(from)?)),
+            3 => Ok(Self::Memory(String::read_key(from)?)),
+            4 => Ok(Self::State(String::read_key(from)?)),
+            tag => Err(KeyUnread::Shape { tag: *tag }),
+        }
+    }
+}
+
+/// A list's rows are kept under their positions, which follow one another
+/// from 0: read back, a hole is refused, never closed up.
+impl<L: super::Listing> KeptRows for super::Listed<L> {
+    fn keyed(&self) -> impl Iterator<Item = (u64, &L::Row)> {
+        self.positioned()
+    }
+
+    fn from_keyed(rows: Vec<(u64, L::Row)>) -> Result<Self, NotHeld> {
+        for (at, (key, _)) in (0..).zip(&rows) {
+            if *key != at {
+                return Err(NotHeld::Hole { at });
+            }
+        }
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
+    }
+}
 
 /// A key of two shapes, for the tests of the rule of shapes: tags in the
 /// order of `Ord`.
