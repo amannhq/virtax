@@ -1,8 +1,6 @@
 //! Giving up layers and regions in the host module, which frees their pages
 //! before it returns, while other work goes on.
 
-use std::sync::atomic::AtomicU64;
-
 use super::*;
 
 /// A worker that is not running, and its shared part: what the give-ups use.
@@ -143,7 +141,11 @@ async fn a_left_over_kept_while_others_are_swept_does_not_wait_for_their_removal
         RegionName::from("left-1"),
         (Vec::new(), MemoryLayerName::from("left-1.own")),
     );
-    shared.leave_over(&MachineId::from("m-1"), &region("left-1"));
+    shared.leave_over(
+        &MachineId::from("m-1"),
+        &region("left-1"),
+        durable::Keeping::Synced,
+    );
     memory.0.lock().unwrap().gives_up_takes = Some(Duration::from_millis(400));
     let sweeping = {
         let shared = Arc::clone(&shared);
@@ -151,7 +153,11 @@ async fn a_left_over_kept_while_others_are_swept_does_not_wait_for_their_removal
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
     let started = Instant::now();
-    shared.leave_over(&MachineId::from("m-2"), &region("left-2"));
+    shared.leave_over(
+        &MachineId::from("m-2"),
+        &region("left-2"),
+        durable::Keeping::Synced,
+    );
     let took = started.elapsed();
     sweeping.join().unwrap();
     assert!(
@@ -170,7 +176,8 @@ async fn a_left_over_kept_while_others_are_swept_does_not_wait_for_their_removal
 }
 
 /// Regions made for a coming machine's pages are let go of on a blocking
-/// thread: the runtime's own thread goes on with other work meanwhile.
+/// thread: the runtime's own thread goes on with other work meanwhile, which
+/// is what the removal waits for here.
 #[tokio::test(flavor = "current_thread")]
 async fn letting_go_of_a_coming_machines_regions_leaves_the_runtime_to_other_work() {
     let directory = tempfile::tempdir().unwrap();
@@ -179,19 +186,13 @@ async fn letting_go_of_a_coming_machines_regions_leaves_the_runtime_to_other_wor
         RegionName::from("coming-1"),
         (Vec::new(), MemoryLayerName::from("coming-1.own")),
     );
-    memory.0.lock().unwrap().gives_up_takes = Some(Duration::from_millis(300));
-    let ticks = Arc::new(AtomicU64::new(0));
-    let ticking = {
-        let ticks = Arc::clone(&ticks);
-        tokio::spawn(async move {
-            loop {
-                ticks.fetch_add(1, Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-    };
-    tokio::task::yield_now().await;
-    let before = ticks.load(Ordering::Relaxed);
+    let gate: Gate = Arc::default();
+    memory.0.lock().unwrap().gives_up_gated = Some(Arc::clone(&gate));
+    let opening = tokio::spawn(async move {
+        let (open, opened) = &*gate;
+        *open.lock().unwrap() = true;
+        opened.notify_all();
+    });
     shared
         .let_go_of(
             &MachineId::from("m"),
@@ -204,11 +205,11 @@ async fn letting_go_of_a_coming_machines_regions_leaves_the_runtime_to_other_wor
             }],
         )
         .await;
-    let during = ticks.load(Ordering::Relaxed) - before;
-    ticking.abort();
-    assert!(
-        during >= 20,
-        "other work went on while the region was removed: {during} ticks in 300 ms"
+    opening.await.unwrap();
+    assert_eq!(
+        memory.0.lock().unwrap().gives_up_found_open,
+        Some(true),
+        "the runtime's thread went on with other work while the region was removed"
     );
 }
 
@@ -464,7 +465,11 @@ async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_m
     );
     let receiving = {
         let (shared, id) = (Arc::clone(&shared), id.clone());
-        tokio::spawn(async move { shared.receive(&id, &BTreeSet::new()).await })
+        tokio::spawn(async move {
+            shared
+                .receive(&id, &BTreeSet::new(), durable::Keeping::Synced)
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(

@@ -48,6 +48,10 @@ pub struct State {
     pub networks: Mutex<HashMap<String, model::Network>>,
     pub points: Mutex<HashMap<String, model::Point>>,
     pub zones: Mutex<HashMap<String, cluster::Zone>>,
+    /// What a streaming answer of this method sends, each message encoded, in order.
+    pub streams: Mutex<HashMap<String, Vec<Vec<u8>>>>,
+    /// The failure a streaming answer of this method ends with, after what it sends.
+    pub ends: Mutex<HashMap<String, fn() -> Status>>,
     at: AtomicU64,
     events: Mutex<Option<broadcast::Sender<c::Event>>>,
 }
@@ -134,6 +138,17 @@ impl Fake {
                 .add_service(api::range::range_server::RangeServer::new(fake.clone()))
                 .add_service(api::port::port_server::PortServer::new(fake.clone()))
                 .add_service(api::host::host_server::HostServer::new(fake.clone()))
+                .add_service(api::gateway::gateway_server::GatewayServer::new(
+                    fake.clone(),
+                ))
+                .add_service(api::fs::fs_server::FsServer::new(fake.clone()))
+                .add_service(api::access::access_server::AccessServer::new(fake.clone()))
+                .add_service(
+                    api::guest_service::guest_service_server::GuestServiceServer::new(fake.clone()),
+                )
+                .add_service(
+                    api::host_service::host_service_server::HostServiceServer::new(fake.clone()),
+                )
                 .add_service(api::zone::zone_server::ZoneServer::new(fake.clone()))
                 .add_service(api::issuer::issuer_server::IssuerServer::new(fake.clone()))
                 .add_service(
@@ -211,6 +226,18 @@ impl Fake {
 
     pub fn behave(&self, behaviour: Behaviour) {
         *lock(&self.state.behaviour) = behaviour;
+    }
+
+    /// Waits until the fake has seen what a test needs before its next step, such as a call that has arrived or a
+    /// machine wanted in a phase; never longer than five seconds.
+    pub async fn seen(&self, what: impl Fn(&Self) -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !what(self) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the fake sees it in time");
     }
 
     pub fn forget_calls(&self) {
@@ -375,6 +402,76 @@ impl Fake {
 
 #[async_trait]
 impl c::cluster_server::Cluster for Fake {
+    async fn join(
+        &self,
+        request: Request<c::JoinRequest>,
+    ) -> Result<Response<cluster::Member>, Status> {
+        self.answered("Cluster.Join", &request)
+    }
+
+    async fn drain(
+        &self,
+        request: Request<c::DrainRequest>,
+    ) -> Result<Response<cluster::Member>, Status> {
+        self.answered("Cluster.Drain", &request)
+    }
+
+    async fn exclude(
+        &self,
+        request: Request<c::ExcludeRequest>,
+    ) -> Result<Response<cluster::Member>, Status> {
+        self.answered("Cluster.Exclude", &request)
+    }
+
+    async fn include(
+        &self,
+        request: Request<c::IncludeRequest>,
+    ) -> Result<Response<cluster::Member>, Status> {
+        self.answered("Cluster.Include", &request)
+    }
+
+    async fn leave(
+        &self,
+        request: Request<c::LeaveRequest>,
+    ) -> Result<Response<c::LeaveAnswer>, Status> {
+        self.answered("Cluster.Leave", &request)
+    }
+
+    async fn nodes(
+        &self,
+        request: Request<c::NodesRequest>,
+    ) -> Result<Response<c::NodesAnswer>, Status> {
+        self.answered("Cluster.Nodes", &request)
+    }
+
+    async fn node(
+        &self,
+        request: Request<c::NodeRequest>,
+    ) -> Result<Response<c::NodeAnswer>, Status> {
+        self.answered("Cluster.Node", &request)
+    }
+
+    async fn undrain(
+        &self,
+        request: Request<c::UndrainRequest>,
+    ) -> Result<Response<cluster::Member>, Status> {
+        self.answered("Cluster.Undrain", &request)
+    }
+
+    async fn pool(
+        &self,
+        request: Request<c::PoolRequest>,
+    ) -> Result<Response<c::PoolAnswer>, Status> {
+        self.answered("Cluster.Pool", &request)
+    }
+
+    async fn totals(
+        &self,
+        request: Request<c::TotalsRequest>,
+    ) -> Result<Response<c::Totals>, Status> {
+        self.answered("Cluster.Totals", &request)
+    }
+
     async fn leadership(
         &self,
         request: Request<c::LeadershipRequest>,
@@ -420,6 +517,25 @@ impl c::cluster_server::Cluster for Fake {
 
 #[async_trait]
 impl m::machine_server::Machine for Fake {
+    async fn moving(
+        &self,
+        request: Request<m::MovingRequest>,
+    ) -> Result<Response<BoxStream<m::MoveProgress>>, Status> {
+        self.state.asked("Machine.Moving", request.get_ref())?;
+        Ok(Response::new(self.streamed("Machine.Moving")))
+    }
+
+    async fn console(
+        &self,
+        request: Request<tonic::Streaming<m::ConsoleRequest>>,
+    ) -> Result<Response<BoxStream<m::Chunk>>, Status> {
+        let mut incoming = request.into_inner();
+        while let Some(message) = incoming.message().await? {
+            self.state.asked("Machine.Console", &message)?;
+        }
+        Ok(Response::new(self.streamed("Machine.Console")))
+    }
+
     async fn create(
         &self,
         request: Request<m::CreateRequest>,
@@ -711,6 +827,47 @@ impl m::machine_server::Machine for Fake {
 
 #[async_trait]
 impl i::inside_server::Inside for Fake {
+    async fn exec(
+        &self,
+        request: Request<tonic::Streaming<i::ExecRequest>>,
+    ) -> Result<Response<BoxStream<i::Written>>, Status> {
+        let mut incoming = request.into_inner();
+        while let Some(message) = incoming.message().await? {
+            self.state.asked("Inside.Exec", &message)?;
+        }
+        Ok(Response::new(self.streamed("Inside.Exec")))
+    }
+
+    async fn tunnel(
+        &self,
+        request: Request<tonic::Streaming<i::TunnelRequest>>,
+    ) -> Result<Response<BoxStream<i::Chunk>>, Status> {
+        let mut incoming = request.into_inner();
+        while let Some(message) = incoming.message().await? {
+            self.state.asked("Inside.Tunnel", &message)?;
+        }
+        Ok(Response::new(self.streamed("Inside.Tunnel")))
+    }
+
+    async fn logs(
+        &self,
+        request: Request<i::LogsRequest>,
+    ) -> Result<Response<BoxStream<i::Line>>, Status> {
+        self.state.asked("Inside.Logs", request.get_ref())?;
+        Ok(Response::new(self.streamed("Inside.Logs")))
+    }
+
+    async fn call(
+        &self,
+        request: Request<tonic::Streaming<i::CallRequest>>,
+    ) -> Result<Response<BoxStream<i::Chunk>>, Status> {
+        let mut incoming = request.into_inner();
+        while let Some(message) = incoming.message().await? {
+            self.state.asked("Inside.Call", &message)?;
+        }
+        Ok(Response::new(self.streamed("Inside.Call")))
+    }
+
     async fn environment(
         &self,
         request: Request<i::EnvironmentRequest>,
@@ -985,6 +1142,45 @@ canned!(api::port::port_server::Port, "Port" => {
     release(api::port::ReleaseRequest) -> api::port::ReleaseAnswer, "Release";
 });
 
+canned!(api::access::access_server::Access, "Access" => {
+    provider(api::access::ProviderRequest) -> api::access::ProviderAnswer, "Provider";
+    begin(api::access::BeginRequest) -> api::access::BeginAnswer, "Begin";
+    finish(api::access::FinishRequest) -> api::access::Session, "Finish";
+    pair(api::access::PairRequest) -> api::access::PairAnswer, "Pair";
+    pairing(api::access::PairingRequest) -> api::access::PairingAnswer, "Pairing";
+    approve(api::access::ApproveRequest) -> api::access::ApproveAnswer, "Approve";
+    paired(api::access::PairedRequest) -> api::access::Session, "Paired";
+    me(api::access::MeRequest) -> api::access::MeAnswer, "Me";
+    sign_out(api::access::SignOutRequest) -> api::access::SignOutAnswer, "SignOut";
+    create_key(api::access::CreateKeyRequest) -> api::access::CreateKeyAnswer, "CreateKey";
+    get_key(api::access::GetKeyRequest) -> cluster::ApiKey, "GetKey";
+    list_keys(api::access::ListKeysRequest) -> api::access::ListKeysAnswer, "ListKeys";
+    update_key(api::access::UpdateKeyRequest) -> cluster::ApiKey, "UpdateKey";
+    revoke_key(api::access::RevokeKeyRequest) -> api::access::RevokeKeyAnswer, "RevokeKey";
+});
+
+canned!(api::guest_service::guest_service_server::GuestService, "GuestService" => {
+    get(api::guest_service::GetRequest) -> cluster::GuestService, "Get";
+    list(api::guest_service::ListRequest) -> api::guest_service::ListAnswer, "List";
+});
+
+canned!(api::host_service::host_service_server::HostService, "HostService" => {
+    get(api::host_service::GetRequest) -> cluster::HostService, "Get";
+    list(api::host_service::ListRequest) -> api::host_service::ListAnswer, "List";
+});
+
+canned!(api::gateway::gateway_server::Gateway, "Gateway" => {
+    create(api::gateway::CreateRequest) -> cluster::Gateway, "Create";
+    get(api::gateway::GetRequest) -> cluster::Gateway, "Get";
+    list(api::gateway::ListRequest) -> api::gateway::ListAnswer, "List";
+    update(api::gateway::UpdateRequest) -> cluster::Gateway, "Update";
+    point(api::gateway::PointRequest) -> cluster::Gateway, "Point";
+    allow(api::gateway::AllowRequest) -> cluster::Gateway, "Allow";
+    authorize(api::gateway::AuthorizeRequest) -> cluster::SshKey, "Authorize";
+    revoke(api::gateway::RevokeRequest) -> api::gateway::RevokeAnswer, "Revoke";
+    remove(api::gateway::RemoveRequest) -> api::gateway::RemoveAnswer, "Remove";
+});
+
 canned!(api::host::host_server::Host, "Host" => {
     create(api::host::CreateRequest) -> cluster::Host, "Create";
     get(api::host::GetRequest) -> cluster::Host, "Get";
@@ -1129,3 +1325,100 @@ canned!(api::registry::registry_credential_server::RegistryCredential, "Registry
     update(api::registry::UpdateRequest) -> model::RegistryCredential, "Update";
     remove(api::registry::RemoveRequest) -> api::registry::RemoveAnswer, "Remove";
 });
+
+impl Fake {
+    /// A streaming answer of this method sends these messages, then ends.
+    pub fn stream(&self, method: &str, messages: &[impl Message]) {
+        lock(&self.state.streams).insert(
+            method.to_owned(),
+            messages.iter().map(Message::encode_to_vec).collect(),
+        );
+    }
+
+    /// A streaming answer of this method ends with this failure, after what it sends.
+    pub fn end_with(&self, method: &str, status: fn() -> Status) {
+        lock(&self.state.ends).insert(method.to_owned(), status);
+    }
+
+    fn streamed<T: Message + Default + 'static>(&self, method: &str) -> BoxStream<T> {
+        let sent: Vec<Result<T, Status>> = lock(&self.state.streams)
+            .get(method)
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter_map(|bytes| T::decode(bytes.as_slice()).ok())
+                    .map(Ok)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let end = lock(&self.state.ends)
+            .get(method)
+            .map(|status| Err(status()));
+        Box::pin(tokio_stream::iter(sent.into_iter().chain(end)))
+    }
+}
+
+#[async_trait]
+impl api::fs::fs_server::Fs for Fake {
+    async fn read(
+        &self,
+        request: Request<api::fs::ReadRequest>,
+    ) -> Result<Response<BoxStream<api::fs::Read>>, Status> {
+        self.state.asked("Fs.Read", request.get_ref())?;
+        Ok(Response::new(self.streamed("Fs.Read")))
+    }
+
+    async fn write(
+        &self,
+        request: Request<tonic::Streaming<api::fs::WriteRequest>>,
+    ) -> Result<Response<api::fs::Entry>, Status> {
+        let mut incoming = request.into_inner();
+        while let Some(message) = incoming.message().await? {
+            self.state.asked("Fs.Write", &message)?;
+        }
+        Ok(Response::new(self.canned("Fs.Write")))
+    }
+
+    async fn stat(
+        &self,
+        request: Request<api::fs::StatRequest>,
+    ) -> Result<Response<api::fs::Entry>, Status> {
+        self.answered("Fs.Stat", &request)
+    }
+
+    async fn list(
+        &self,
+        request: Request<api::fs::ListRequest>,
+    ) -> Result<Response<BoxStream<api::fs::Entry>>, Status> {
+        self.state.asked("Fs.List", request.get_ref())?;
+        Ok(Response::new(self.streamed("Fs.List")))
+    }
+
+    async fn mkdir(
+        &self,
+        request: Request<api::fs::MkdirRequest>,
+    ) -> Result<Response<api::fs::Entry>, Status> {
+        self.answered("Fs.Mkdir", &request)
+    }
+
+    async fn remove(
+        &self,
+        request: Request<api::fs::RemoveRequest>,
+    ) -> Result<Response<api::fs::RemoveAnswer>, Status> {
+        self.answered("Fs.Remove", &request)
+    }
+
+    async fn rename(
+        &self,
+        request: Request<api::fs::RenameRequest>,
+    ) -> Result<Response<api::fs::Entry>, Status> {
+        self.answered("Fs.Rename", &request)
+    }
+
+    async fn realpath(
+        &self,
+        request: Request<api::fs::RealpathRequest>,
+    ) -> Result<Response<api::fs::RealpathAnswer>, Status> {
+        self.answered("Fs.Realpath", &request)
+    }
+}

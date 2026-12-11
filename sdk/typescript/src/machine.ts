@@ -202,11 +202,20 @@ export type Arrival =
  */
 export type Waiting = { wait: true } & Cancel;
 
+/** How a move is going, as the worker the machine is leaving tells it. */
 export interface MoveProgress {
   readonly machine: MachineId;
   readonly from: NodeName;
   readonly to: NodeName;
-  readonly step: "preparing" | "done" | "failed";
+  readonly step: "preparing" | "copying-memory" | "switching-over" | "done" | "failed";
+  /** Which round of its memory has just been sent, from 0. */
+  readonly round?: number;
+  /** The memory still to send. It falls as rounds go by, and rises when the machine writes faster than it is copied. */
+  readonly remaining?: Bytes;
+  /** Milliseconds: how long the machine was held still for the switch, once that has happened. */
+  readonly heldStill?: number;
+  /** In plain words, why it failed: the same words the cluster's events give for a move that is called off. */
+  readonly why?: string;
 }
 
 type Inside = OciMachine | MachineId;
@@ -277,6 +286,7 @@ export interface Machines {
   move(machine: Ref<Machine>, options: { to?: NodeName; heldStillAtMost?: number } & Waiting): Promise<Arrival>;
   /** Brings back a machine the cluster moved to a worker which has not run it: it is on the worker it came from again, which lets it run on. The worker it moved to is asked first whether it runs it; when that worker is silent, only `silent` (the caller has made sure it does not run the machine) brings it back. Under the cluster's second rules. */
   back(machine: Ref<Machine>, options?: { silent?: boolean } & Cancel): Promise<Machine>;
+  /** How the move of a machine goes, as the worker it is leaving tells it: where it stands now, then again at each step and after each round of its memory, and at the end whether it is done or failed, after which nothing more comes. A machine that is not moving fails as `not-moving`. */
   moving(machine: Ref<Machine>, options?: Cancel): AsyncIterable<MoveProgress>;
 
   /**

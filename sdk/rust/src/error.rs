@@ -32,8 +32,8 @@ use virtax_control_api as api;
 use virtax_machine::proto as model;
 
 use crate::ids::{
-    CertificateId, CredentialId, DiskId, HostId, IssuerName, MachineId, NetworkId, NodeName,
-    PointId, PortId, RangeName, StoreId, ZoneId,
+    CertificateId, CredentialId, DiskId, GatewayId, HostId, IssuerName, KeyId, MachineId,
+    NetworkId, NodeName, PointId, PortId, RangeName, SshKeyId, StoreId, ZoneId,
 };
 use crate::machine::{Most, Phase, SecretRef};
 use crate::units::Bytes;
@@ -418,6 +418,32 @@ pub enum Invalid {
         /// The variable, `VIRTAX_API` or `VIRTAX_API_KEY`.
         variable: String,
     },
+    /// Symlinks on the path lead in a circle.
+    Loop {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
+    /// A name on the path is too long.
+    TooLong {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
+    /// This is not a path: it is empty or has a zero byte in it.
+    BadPath,
+    /// Fewer or more bytes arrived than the write said it would send.
+    SizeMismatch {
+        /// How many bytes the write said it would send.
+        said: Bytes,
+        /// How many arrived.
+        arrived: Bytes,
+    },
+    /// The machine has no such user.
+    NoSuchUser {
+        /// The user given.
+        user: String,
+    },
+    /// The provider's answer does not vouch for anyone.
+    Refused,
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure, such as `virtax.machine.Something`; empty when it sent none.
@@ -481,6 +507,14 @@ impl Invalid {
             Self::NotOfTheNetwork { .. } => "the address is not one of the network's range",
             Self::NoApi { .. } => "no API was given, and the variable that names it is not set",
             Self::NotReadable { .. } => "the variable does not hold what it stands for",
+            Self::Loop { .. } => "symlinks on the path lead in a circle",
+            Self::TooLong { .. } => "a name on the path is too long",
+            Self::BadPath { .. } => "this is not a path: it is empty or has a zero byte in it",
+            Self::SizeMismatch { .. } => {
+                "fewer or more bytes arrived than the write said it would send"
+            }
+            Self::NoSuchUser { .. } => "the machine has no such user",
+            Self::Refused { .. } => "the provider's answer does not vouch for anyone",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -587,6 +621,18 @@ impl fmt::Display for Invalid {
             Self::NoApi { variable } | Self::NotReadable { variable } => {
                 Said::new(self.reason()).field("variable", variable)
             }
+            Self::Loop { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
+            Self::TooLong { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
+            Self::BadPath => Said::new(self.reason()),
+            Self::SizeMismatch { said, arrived } => Said::new(self.reason())
+                .field("said", said)
+                .field("arrived", arrived),
+            Self::NoSuchUser { user } => Said::new(self.reason()).field("user", user),
+            Self::Refused => Said::new(self.reason()),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -652,6 +698,16 @@ pub enum Missing {
         /// The id given.
         port: PortId,
     },
+    /// No such SSH gateway.
+    NoSuchGateway {
+        /// The id given.
+        gateway: GatewayId,
+    },
+    /// The SSH gateway has no such key.
+    NoSuchSshKey {
+        /// The id given.
+        key: SshKeyId,
+    },
     /// No such host.
     NoSuchHost {
         /// The id given.
@@ -679,6 +735,37 @@ pub enum Missing {
         /// The id given.
         certificate: CertificateId,
     },
+    /// Nothing listens there inside the machine.
+    NothingListens,
+    /// The machine has no such guest service.
+    NoSuchService {
+        /// The service named.
+        service: String,
+    },
+    /// The configuration has no such guest service.
+    NoSuchGuestService {
+        /// The name given.
+        service: String,
+    },
+    /// The configuration has no such host service.
+    NoSuchHostService {
+        /// The name given.
+        service: String,
+    },
+    /// Nothing is at this path inside the machine.
+    NotFound {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
+    /// No such sign-in is under way; it may have taken too long.
+    NoSuchAttempt,
+    /// No program is waiting with this code; it may have taken too long.
+    NoSuchPairing,
+    /// No such API key.
+    NoSuchKey {
+        /// The id given.
+        key: KeyId,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -704,11 +791,25 @@ impl Missing {
             Self::NoSuchNode { .. } => "no such node",
             Self::NoSuchRange { .. } => "no such range",
             Self::NoSuchPort { .. } => "no such public port",
+            Self::NoSuchGateway { .. } => "no such gateway",
+            Self::NoSuchSshKey { .. } => "the gateway has no such key",
             Self::NoSuchHost { .. } => "no such host",
             Self::NoSuchZone { .. } => "no such zone",
             Self::NoSuchRecord { .. } => "the zone has no such record",
             Self::NoSuchIssuer { .. } => "the configuration has no such issuer",
             Self::NoSuchCertificate { .. } => "no such certificate",
+            Self::NothingListens => "nothing listens there inside the machine",
+            Self::NoSuchService { .. } => "the machine has no such guest service",
+            Self::NoSuchGuestService { .. } => "the configuration has no such guest service",
+            Self::NoSuchHostService { .. } => "the configuration has no such host service",
+            Self::NotFound { .. } => "nothing is at this path",
+            Self::NoSuchAttempt { .. } => {
+                "no such sign-in is under way; it may have taken too long"
+            }
+            Self::NoSuchPairing { .. } => {
+                "no program is waiting with this code; it may have taken too long"
+            }
+            Self::NoSuchKey { .. } => "no such API key",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -730,6 +831,8 @@ impl fmt::Display for Missing {
             Self::NoSuchNode { node } => Said::new(self.reason()).field("node", node),
             Self::NoSuchRange { range } => Said::new(self.reason()).field("range", range),
             Self::NoSuchPort { port } => Said::new(self.reason()).field("port", port),
+            Self::NoSuchGateway { gateway } => Said::new(self.reason()).field("gateway", gateway),
+            Self::NoSuchSshKey { key } => Said::new(self.reason()).field("key", key),
             Self::NoSuchHost { host } => Said::new(self.reason()).field("host", host),
             Self::NoSuchZone { zone } => Said::new(self.reason()).field("zone", zone),
             Self::NoSuchRecord { name, kind } => Said::new(self.reason())
@@ -739,6 +842,16 @@ impl fmt::Display for Missing {
             Self::NoSuchCertificate { certificate } => {
                 Said::new(self.reason()).field("certificate", certificate)
             }
+            Self::NothingListens => Said::new(self.reason()),
+            Self::NoSuchGuestService { service }
+            | Self::NoSuchHostService { service }
+            | Self::NoSuchService { service } => Said::new(self.reason()).field("service", service),
+            Self::NotFound { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
+            Self::NoSuchAttempt => Said::new(self.reason()),
+            Self::NoSuchPairing => Said::new(self.reason()),
+            Self::NoSuchKey { key } => Said::new(self.reason()).field("key", key),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -922,6 +1035,64 @@ pub enum Conflict {
         /// The address a net already has in it, when that is why.
         address: Option<String>,
     },
+    /// The SSH gateway has this key already.
+    KeyTwice {
+        /// The key it has.
+        key: SshKeyId,
+    },
+    /// The machine is not moving.
+    NotMoving {
+        /// The machine.
+        machine: MachineId,
+    },
+    /// The node's build cannot apply the rules the cluster has agreed to: it is not let in, and asks again once it
+    /// runs a build that can.
+    CannotFollow {
+        /// The rules its build can apply.
+        applies: crate::Applies,
+        /// The rules the cluster has agreed to.
+        agreed: u32,
+    },
+    /// Something is at this path already.
+    Exists {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
+    /// This is a directory.
+    IsDirectory {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
+    /// A part of the path is not a directory.
+    NotDirectory {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
+    /// The directory is not empty.
+    NotEmpty {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
+    /// Only a regular file can be read or written this way.
+    NotRegular {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
+    /// The path is in use, as a mount point is.
+    Busy {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
+    /// The two paths are on different file systems.
+    CrossDevice {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
+    /// The file system cannot be written.
+    ReadOnly {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -985,6 +1156,19 @@ impl Conflict {
             Self::RangeTaken { .. } => {
                 "the range shares addresses with another network's range, or holds an address a net already has"
             }
+            Self::KeyTwice { .. } => "the gateway has this key already",
+            Self::NotMoving { .. } => "the machine is not moving",
+            Self::CannotFollow { .. } => {
+                "the node's build cannot apply the rules the cluster has agreed to"
+            }
+            Self::Exists { .. } => "something is at this path already",
+            Self::IsDirectory { .. } => "this is a directory",
+            Self::NotDirectory { .. } => "a part of the path is not a directory",
+            Self::NotEmpty { .. } => "the directory is not empty",
+            Self::NotRegular { .. } => "only a regular file can be read or written this way",
+            Self::Busy { .. } => "the path is in use, as a mount point is",
+            Self::CrossDevice { .. } => "the two paths are on different file systems",
+            Self::ReadOnly { .. } => "the file system cannot be written",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1061,6 +1245,35 @@ impl fmt::Display for Conflict {
                 .field("range", range)
                 .maybe("network", network.as_ref())
                 .maybe("address", address.as_ref()),
+            Self::KeyTwice { key } => Said::new(self.reason()).field("key", key),
+            Self::NotMoving { machine } => Said::new(self.reason()).field("machine", machine),
+            Self::CannotFollow { applies, agreed } => Said::new(self.reason())
+                .field("applies", format!("{}-{}", applies.from, applies.to))
+                .field("agreed", agreed),
+            Self::Exists { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
+            Self::IsDirectory { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
+            Self::NotDirectory { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
+            Self::NotEmpty { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
+            Self::NotRegular { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
+            Self::Busy { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
+            Self::CrossDevice { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
+            Self::ReadOnly { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1085,6 +1298,11 @@ pub enum Exhausted {
         /// The address on which none is, when one was asked for.
         address: Option<String>,
     },
+    /// The file system is full.
+    NoSpace {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -1103,6 +1321,7 @@ impl Exhausted {
             Self::NoAddressFree { .. } => "no address of the machines' block is free",
             Self::PoolFull { .. } => "the pool has no room left to hand out",
             Self::NoFreePort { .. } => "no port is free",
+            Self::NoSpace { .. } => "the file system is full",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1116,6 +1335,9 @@ impl fmt::Display for Exhausted {
             Self::PoolFull => Said::new(self.reason()),
             Self::NoFreePort { address } => {
                 Said::new(self.reason()).maybe("address", address.as_ref())
+            }
+            Self::NoSpace { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
             Self::Other { .. } => Said::new(self.reason()),
         }
@@ -1131,6 +1353,16 @@ pub enum Forbidden {
     Unproven,
     /// Only a person who is signed in can do this, not an API key.
     NeedsPerson,
+    /// The machine's user may not do this here.
+    Denied {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
+    /// The provider vouches for this person, and the configuration does not let them in.
+    NotAdmitted {
+        /// Their address.
+        email: String,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -1149,6 +1381,10 @@ impl Forbidden {
             Self::NeedsPerson { .. } => {
                 "only a person who is signed in can do this, not an API key"
             }
+            Self::Denied { .. } => "the machine's user may not do this here",
+            Self::NotAdmitted { .. } => {
+                "the provider vouches for this person, and the configuration does not let them in"
+            }
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1159,6 +1395,10 @@ impl fmt::Display for Forbidden {
         match self {
             Self::Unproven => Said::new(self.reason()),
             Self::NeedsPerson => Said::new(self.reason()),
+            Self::Denied { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
+            Self::NotAdmitted { email } => Said::new(self.reason()).field("email", email),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1214,6 +1454,13 @@ pub enum Unavailable {
         /// The machine.
         machine: MachineId,
     },
+    /// The disk under the file system failed.
+    IoError {
+        /// The path, as bytes.
+        path: Vec<u8>,
+    },
+    /// The configuration names no provider to sign in with.
+    NoProvider,
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -1246,6 +1493,8 @@ impl Unavailable {
             Self::RulesNotAgreed { .. } => {
                 "the cluster's nodes do not all run a build that can do this yet"
             }
+            Self::IoError { .. } => "the disk under the file system failed",
+            Self::NoProvider { .. } => "the configuration names no provider to sign in with",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1278,6 +1527,10 @@ impl fmt::Display for Unavailable {
                         .collect::<Vec<_>>()
                         .join(", "),
                 ),
+            Self::IoError { path } => {
+                Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
+            }
+            Self::NoProvider => Said::new(self.reason()),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1295,8 +1548,9 @@ pub enum Transport {
         /// What went wrong underneath.
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    /// No control node answered, or the connection broke before the answer came. Whether a change was made is not
-    /// known: read the thing before asking for it again.
+    /// No control node answered, the connection broke before the answer came, or the answer held what the API
+    /// never sends, such as a port past 65535. Whether a change was made is not known: read the thing before asking
+    /// for it again.
     Broken {
         /// What went wrong underneath.
         source: Box<dyn std::error::Error + Send + Sync>,
@@ -1357,26 +1611,117 @@ fn secret(secret: Option<model::SecretRef>) -> SecretRef {
     SecretRef::new(secret.store, secret.name)
 }
 
-fn port(value: u32) -> u16 {
-    u16::try_from(value).unwrap_or(u16::MAX)
-}
-
-fn limited(value: i32) -> Limited {
-    match model::over_limit::What::try_from(value) {
-        Ok(model::over_limit::What::Name) | Err(_) => Limited::Name,
-        Ok(model::over_limit::What::Labels) => Limited::Labels,
-        Ok(model::over_limit::What::Key) => Limited::Key,
-        Ok(model::over_limit::What::Value) => Limited::Value,
-        Ok(model::over_limit::What::Tags) => Limited::Tags,
-        Ok(model::over_limit::What::Tag) => Limited::Tag,
-        Ok(model::over_limit::What::Rules) => Limited::Rules,
-        Ok(model::over_limit::What::From) => Limited::From,
-        Ok(model::over_limit::What::Names) => Limited::Names,
-    }
+fn limited(value: i32) -> Option<Limited> {
+    Some(match model::over_limit::What::try_from(value).ok()? {
+        model::over_limit::What::Name => Limited::Name,
+        model::over_limit::What::Labels => Limited::Labels,
+        model::over_limit::What::Key => Limited::Key,
+        model::over_limit::What::Value => Limited::Value,
+        model::over_limit::What::Tags => Limited::Tags,
+        model::over_limit::What::Tag => Limited::Tag,
+        model::over_limit::What::Rules => Limited::Rules,
+        model::over_limit::What::From => Limited::From,
+        model::over_limit::What::Names => Limited::Names,
+    })
 }
 
 fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
     let failure = match name {
+        "virtax.control.access.NotAdmitted" => {
+            let it: api::access::NotAdmitted = decoded(bytes)?;
+            Error::Forbidden(Forbidden::NotAdmitted { email: it.email })
+        }
+        "virtax.control.access.NoSuchKey" => {
+            let it: api::access::NoSuchKey = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchKey { key: it.key.into() })
+        }
+        "virtax.control.access.NoSuchPairing" => {
+            let _: api::access::NoSuchPairing = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchPairing)
+        }
+        "virtax.control.access.NoSuchAttempt" => {
+            let _: api::access::NoSuchAttempt = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchAttempt)
+        }
+        "virtax.control.access.NoProvider" => {
+            let _: api::access::NoProvider = decoded(bytes)?;
+            Error::Unavailable(Unavailable::NoProvider)
+        }
+        "virtax.control.access.Refused" => {
+            let _: api::access::Refused = decoded(bytes)?;
+            Error::Invalid(Invalid::Refused)
+        }
+        "virtax.control.fs.IoError" => {
+            let it: api::fs::IoError = decoded(bytes)?;
+            Error::Unavailable(Unavailable::IoError { path: it.path })
+        }
+        "virtax.control.fs.NoSpace" => {
+            let it: api::fs::NoSpace = decoded(bytes)?;
+            Error::Exhausted(Exhausted::NoSpace { path: it.path })
+        }
+        "virtax.control.fs.NoSuchUser" | "virtax.init.NoSuchUser" => {
+            let it: api::fs::NoSuchUser = decoded(bytes)?;
+            Error::Invalid(Invalid::NoSuchUser { user: it.user })
+        }
+        "virtax.control.fs.SizeMismatch" => {
+            let it: api::fs::SizeMismatch = decoded(bytes)?;
+            Error::Invalid(Invalid::SizeMismatch {
+                said: Bytes::new(it.said),
+                arrived: Bytes::new(it.arrived),
+            })
+        }
+        "virtax.control.fs.BadPath" => {
+            let _: api::fs::BadPath = decoded(bytes)?;
+            Error::Invalid(Invalid::BadPath)
+        }
+        "virtax.control.fs.TooLong" => {
+            let it: api::fs::TooLong = decoded(bytes)?;
+            Error::Invalid(Invalid::TooLong { path: it.path })
+        }
+        "virtax.control.fs.Loop" => {
+            let it: api::fs::Loop = decoded(bytes)?;
+            Error::Invalid(Invalid::Loop { path: it.path })
+        }
+        "virtax.control.fs.ReadOnly" => {
+            let it: api::fs::ReadOnly = decoded(bytes)?;
+            Error::Conflict(Conflict::ReadOnly { path: it.path })
+        }
+        "virtax.control.fs.CrossDevice" => {
+            let it: api::fs::CrossDevice = decoded(bytes)?;
+            Error::Conflict(Conflict::CrossDevice { path: it.path })
+        }
+        "virtax.control.fs.Busy" => {
+            let it: api::fs::Busy = decoded(bytes)?;
+            Error::Conflict(Conflict::Busy { path: it.path })
+        }
+        "virtax.control.fs.NotRegular" => {
+            let it: api::fs::NotRegular = decoded(bytes)?;
+            Error::Conflict(Conflict::NotRegular { path: it.path })
+        }
+        "virtax.control.fs.NotEmpty" => {
+            let it: api::fs::NotEmpty = decoded(bytes)?;
+            Error::Conflict(Conflict::NotEmpty { path: it.path })
+        }
+        "virtax.control.fs.NotDirectory" => {
+            let it: api::fs::NotDirectory = decoded(bytes)?;
+            Error::Conflict(Conflict::NotDirectory { path: it.path })
+        }
+        "virtax.control.fs.IsDirectory" => {
+            let it: api::fs::IsDirectory = decoded(bytes)?;
+            Error::Conflict(Conflict::IsDirectory { path: it.path })
+        }
+        "virtax.control.fs.Exists" => {
+            let it: api::fs::Exists = decoded(bytes)?;
+            Error::Conflict(Conflict::Exists { path: it.path })
+        }
+        "virtax.control.fs.Denied" => {
+            let it: api::fs::Denied = decoded(bytes)?;
+            Error::Forbidden(Forbidden::Denied { path: it.path })
+        }
+        "virtax.control.fs.NotFound" => {
+            let it: api::fs::NotFound = decoded(bytes)?;
+            Error::Missing(Missing::NotFound { path: it.path })
+        }
         "virtax.machine.NameTwice" => {
             let it: model::NameTwice = decoded(bytes)?;
             Error::Invalid(Invalid::NameTwice { name: it.name })
@@ -1400,7 +1745,7 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
         "virtax.machine.OverLimit" => {
             let it: model::OverLimit = decoded(bytes)?;
             Error::Invalid(Invalid::OverLimit {
-                what: limited(it.what),
+                what: limited(it.what)?,
                 sentence: sentence.to_owned(),
             })
         }
@@ -1702,7 +2047,7 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
             let it: cluster::PortNotGiven = decoded(bytes)?;
             Error::Invalid(Invalid::PortNotGiven {
                 range: it.range.into(),
-                port: port(it.port),
+                port: u16::try_from(it.port).ok()?,
             })
         }
         "virtax.control.port.NotAPort" => {
@@ -1773,6 +2118,33 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 port: it.port.into(),
             })
         }
+        "virtax.cluster.NoSuchGateway" => {
+            let it: cluster::NoSuchGateway = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchGateway {
+                gateway: it.gateway.into(),
+            })
+        }
+        "virtax.cluster.NoSuchSshKey" => {
+            let it: cluster::NoSuchSshKey = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchSshKey { key: it.key.into() })
+        }
+        "virtax.machine.NotMoving" => {
+            let it: model::NotMoving = decoded(bytes)?;
+            Error::Conflict(Conflict::NotMoving {
+                machine: it.machine.into(),
+            })
+        }
+        "virtax.cluster.CannotFollow" => {
+            let it: cluster::CannotFollow = decoded(bytes)?;
+            Error::Conflict(Conflict::CannotFollow {
+                applies: crate::cluster::applies(it.applies?),
+                agreed: it.agreed,
+            })
+        }
+        "virtax.cluster.KeyTwice" => {
+            let it: cluster::KeyTwice = decoded(bytes)?;
+            Error::Conflict(Conflict::KeyTwice { key: it.key.into() })
+        }
         "virtax.cluster.NoSuchHost" => {
             let it: cluster::NoSuchHost = decoded(bytes)?;
             Error::Missing(Missing::NoSuchHost {
@@ -1804,10 +2176,32 @@ fn known(name: &str, bytes: &[u8], sentence: &str) -> Option<Error> {
                 certificate: it.certificate.into(),
             })
         }
+        "virtax.init.NothingListens" => {
+            let _: api::inside::NothingListens = decoded(bytes)?;
+            Error::Missing(Missing::NothingListens)
+        }
+        "virtax.init.NoSuchService" => {
+            let it: api::inside::NoSuchService = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchService {
+                service: it.service,
+            })
+        }
+        "virtax.cluster.NoSuchGuestService" => {
+            let it: cluster::NoSuchGuestService = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchGuestService {
+                service: it.service,
+            })
+        }
+        "virtax.cluster.NoSuchHostService" => {
+            let it: cluster::NoSuchHostService = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchHostService {
+                service: it.service,
+            })
+        }
         "virtax.cluster.PortTaken" => {
             let it: cluster::PortTaken = decoded(bytes)?;
             Error::Conflict(Conflict::PortTaken {
-                port: port(it.port),
+                port: u16::try_from(it.port).ok()?,
                 address: it.address,
             })
         }

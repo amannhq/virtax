@@ -15,7 +15,7 @@ use aya::{Ebpf, EbpfLoader, Pod};
 use tempfile::TempDir;
 use virtax_network_maps::{
     Address, Block, Config, Egress, Hardware, Host, MOST_BLOCKS, MOST_NAME_SERVERS, MOST_RULES,
-    Net, PortKey, Public, Rule, Tap, Trace, flags, host, names, place, protocol, verdict,
+    Net, PortKey, Public, Rule, Tap, Trace, flags, host, names, node, place, protocol, verdict,
 };
 
 /// The verdict a worker writes for a net with no rules: everything leaves.
@@ -72,6 +72,9 @@ pub const SAME_TARGET_PORT: u16 = 8000;
 pub const LOCAL_PORT: u16 = 8443;
 
 pub const CALLER: Address = [198, 51, 100, 9];
+/// The address [`outside_network`] gives the host's card, kept from the
+/// machines as the worker keeps every address of the host's.
+pub const CARD_ADDRESS: Address = [198, 51, 100, 1];
 pub const OTHER_CALLER: Address = [192, 0, 2, 33];
 pub const UNREACHABLE: Address = [100, 64, 0, 9];
 pub const CALLER_PORT: u16 = 40000;
@@ -368,6 +371,16 @@ impl Bench {
         hash::<Address, u8>(ebpf, names::SERVICES)
             .insert(&GATEWAY, &1, 0)
             .expect("service");
+        let mut nodes = hash::<Address, u8>(ebpf, names::NODES);
+        for address in [OTHER_WORKER, NEW_WORKER, INGRESS] {
+            nodes.insert(&address, &node::NODE, 0).expect("node");
+        }
+        nodes
+            .insert(&WORKER, &(node::NODE | node::HERE), 0)
+            .expect("this worker's own address, a node's and the host's");
+        nodes
+            .insert(&CARD_ADDRESS, &node::HERE, 0)
+            .expect("the host's own address");
     }
 
     fn fill_the_edge(&mut self) {

@@ -1,5 +1,5 @@
 import * as grpc from "@grpc/grpc-js";
-import { X509Certificate } from "node:crypto";
+import { createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
 import { isIP } from "node:net";
 import protobuf from "protobufjs";
 import { protos } from "../internal/wire.js";
@@ -17,13 +17,85 @@ function now(): { seconds: number; nanos: number } {
   return { seconds: Math.floor(Date.now() / 1000), nanos: 0 };
 }
 
-const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63 } as const;
+const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63, rules: 32, names: 16 } as const;
 
-/** What control's apply refuses of a name, labels and tags, in its order: the name, how many labels, a key, a value, how many tags, a tag. */
-function overLimit(what: string): Failed {
-  return new Failed("invalid", "a name, a label or a tag is longer than it may be, or there are too many of something", { what }, "virtax.machine.OverLimit");
+const overLimit = (what: string) => new Failed("invalid", "a name, a label or a tag is longer than it may be, or there are too many of something", { what }, "virtax.machine.OverLimit");
+
+/** A net's name as control keeps it, or none when DNS does not allow it: no trailing dot, lower case, labels of letters, digits and hyphens of at most 63, 253 in all. */
+function internalName(name: string): string | undefined {
+  const kept = (name.endsWith(".") ? name.slice(0, -1) : name).replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  const fits = kept.length > 0 && kept.length <= 253 && kept.split(".").every((label) => label.length > 0 && label.length <= 63 && /^[A-Za-z0-9-]+$/.test(label));
+  return fits ? kept : undefined;
 }
 
+/** What control's door refuses of a net's names, as limits.rs's names: more than it may have, then the first that is no name. Answers the names as control keeps them. */
+function namesWithin(names: readonly string[] | undefined): string[] {
+  if ((names ?? []).length > limits.names) throw overLimit("WHAT_NAMES");
+  return (names ?? []).map((name) => {
+    const kept = internalName(name);
+    if (kept === undefined) throw new Failed("invalid", "a name of a net is not one DNS allows: letters, digits, hyphens and dots, labels of at most 63 and 253 in all", { name }, "virtax.machine.NotAName");
+    return kept;
+  });
+}
+
+/** Whether a rule's to is an address block as control's limits.rs reads one: an address, and a prefix no longer than it. */
+function ruleBlock(to: string): boolean {
+  const at = to.indexOf("/");
+  const [address, prefix] = at < 0 ? [to, undefined] : [to.slice(0, at), to.slice(at + 1)];
+  const family = address.includes("%") ? 0 : isIP(address);
+  if (family === 0) return false;
+  if (prefix === undefined) return true;
+  if (!/^\+?[0-9]+$/.test(prefix) || Number(prefix) > 255) return false;
+  return Number(prefix) <= (family === 4 ? 32 : 128);
+}
+
+const aPort = (port: unknown): boolean => typeof port === "number" && port >= 1 && port <= 65535;
+
+/** The part of a rule that cannot be read first, in the order a rule has its parts, as control's limits.rs: action, to, protocol, ports. */
+function unread(rule: W): string | undefined {
+  if (typeof rule["action"] === "number") return "WHAT_ACTION";
+  if (!ruleBlock(rule["to"] ?? "")) return "WHAT_TO";
+  if (typeof rule["protocol"] === "number") return "WHAT_PROTOCOL";
+  const ports: W[] = rule["ports"] ?? [];
+  const read = ports.every((one) => {
+    if (one["port_or_range"] === "port") return aPort(one["port"]);
+    if (one["port_or_range"] === "ports") return aPort(one["ports"]?.["from"]) && aPort(one["ports"]?.["to"]) && one["ports"]["from"] <= one["ports"]["to"];
+    return false;
+  });
+  return read ? undefined : "WHAT_PORTS";
+}
+
+/** What control's door refuses of an egress, as limits.rs's rules: the first rule that cannot be read, every rule read before any is counted, then more rules than a net may have, counted by their ports. */
+function rulesWithin(egress: W | null | undefined): void {
+  const rules: W[] | undefined = egress?.["egress"] === "rules" || egress?.["rules"] ? egress?.["rules"]?.["rules"] : undefined;
+  if (!rules) return;
+  rules.forEach((rule, at) => {
+    const what = unread(rule);
+    if (what !== undefined) throw new Failed("invalid", "a part of a rule cannot be read", { rule: at, what }, "virtax.machine.RuleNotRead");
+  });
+  if (rules.reduce((counted, rule) => counted + Math.max(1, (rule["ports"] ?? []).length), 0) > limits.rules) throw overLimit("WHAT_RULES");
+}
+
+/** What given.rs refuses of a net's names before the limits are judged: a name left empty, as NotGiven with its place. */
+function namesGiven(names: readonly string[] | undefined, at: string): void {
+  const empty = (names ?? []).findIndex((name) => name === "" || name === undefined || name === null);
+  if (empty >= 0) throw new Failed("invalid", `the request leaves out ${at}[${empty}]`, { field: `${at}[${empty}]` }, "virtax.NotGiven");
+}
+
+/** What control's door refuses of the nets a machine is given: first an empty name anywhere, as given.rs does, then net by net in order, as limits.rs's devices: the net's rules, then its names. */
+function devicesWithin(devices: readonly W[] | undefined, at: (index: number) => string): void {
+  (devices ?? []).forEach((device, index) => {
+    if (device["net"]) namesGiven(device["net"]["names"], `${at(index)}.net.names`);
+  });
+  for (const device of devices ?? []) {
+    const net = device["net"];
+    if (!net) continue;
+    rulesWithin(net["egress"]);
+    namesWithin(net["names"]);
+  }
+}
+
+/** What control's apply refuses of a name, labels and tags, in its order: the name, how many labels, a key, a value, how many tags, a tag. */
 function limited(described: W | null | undefined): void {
   if (!described) return;
   const over = overLimit;
@@ -53,8 +125,25 @@ function pem(bytes: Uint8Array): { label: string; der: Buffer } | undefined {
   return { label: lines[begin]!.slice("-----BEGIN ".length).replace(/-+$/, ""), der: Buffer.from(body, "base64") };
 }
 
+/** A private key as the ingress loads it (rustls on ring): RSA of 2048 to 8192 bits, ECDSA on P-256 or P-384, or Ed25519. */
+function servedKey(key: Uint8Array): KeyObject | undefined {
+  let loaded: KeyObject;
+  try {
+    loaded = createPrivateKey({ key: Buffer.from(key), format: "pem" });
+  } catch {
+    return undefined;
+  }
+  const details = loaded.asymmetricKeyDetails ?? {};
+  const served =
+    (loaded.asymmetricKeyType === "rsa" && (details.modulusLength ?? 0) >= 2048 && (details.modulusLength ?? 0) <= 8192) ||
+    (loaded.asymmetricKeyType === "ec" && ["prime256v1", "secp384r1"].includes(details.namedCurve ?? "")) ||
+    loaded.asymmetricKeyType === "ed25519";
+  return served ? loaded : undefined;
+}
+
 function readCertificate(certificate: Uint8Array, key: Uint8Array): { hostnames: string[]; expires: number } | undefined {
-  if (!pem(key)?.label.endsWith("PRIVATE KEY")) return undefined;
+  const own = servedKey(key);
+  if (own === undefined) return undefined;
   const der = pem(certificate)?.der;
   if (der === undefined) return undefined;
   let parsed: X509Certificate;
@@ -63,6 +152,8 @@ function readCertificate(certificate: Uint8Array, key: Uint8Array): { hostnames:
   } catch {
     return undefined;
   }
+  const spki = (one: KeyObject) => one.export({ type: "spki", format: "der" });
+  if (!spki(createPublicKey(own)).equals(spki(parsed.publicKey))) return undefined;
   const named = (parsed.subjectAltName ?? "").split(", ").filter((name) => name.startsWith("DNS:")).map((name) => name.slice(4).toLowerCase());
   const hostnames = named.length > 0 ? named : parsed.subject.split("\n").filter((line) => line.startsWith("CN=")).map((line) => line.slice(3).toLowerCase());
   return hostnames.length === 0 ? undefined : { hostnames, expires: Math.floor(Date.parse(parsed.validTo) / 1000) };
@@ -179,6 +270,7 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Machine.Hibernate": ["machine"],
   "Machine.Wake": ["machine"],
   "Machine.Capture": ["machine"],
+  "Machine.Moving": ["machine"],
   "Inside.Logs": ["machine"],
   "Host.Get": ["host"],
   "Host.Update": ["host"],
@@ -485,7 +577,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       for (const other of state.machines.values()) {
         if (other["shape"]["devices"].some((d: W) => d["net"]?.["address"] === address)) throw new Failed("conflict", "another net in the cluster has the address", { address });
       }
-      m["shape"]["devices"].push({ net: { name: net["name"], network: net["network"], address, egress: net["egress"] ?? { everything: true }, names: [...(net["names"] ?? [])] } });
+      m["shape"]["devices"].push({ net: { name: net["name"], network: net["network"], address, egress: net["egress"] ?? { everything: true }, names: (net["names"] ?? []).map((name: string) => internalName(name) ?? name) } });
     }
   };
 
@@ -889,6 +981,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Machine.Create": ({ request }) => {
+      devicesWithin(request["devices"], (index) => `devices[${index}]`);
       limited(request["described"]);
       const start: W = request["start"];
       const m: W = {
@@ -1025,6 +1118,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Plug": ({ request }) => {
+      devicesWithin([request["device"]], () => "device");
       const m = machine(request["machine"]);
       plugDevice(m, request["device"]);
       return m;
@@ -1038,8 +1132,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Egress": ({ request }) => {
-      const rules: W[] = request["egress"]?.["rules"]?.["rules"] ?? [];
-      if (rules.reduce((counted, rule) => counted + Math.max((rule["ports"] ?? []).length, 1), 0) > 32) throw overLimit("WHAT_RULES");
+      rulesWithin(request["egress"]);
       const m = machine(request["machine"]);
       const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
       if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });
@@ -1047,19 +1140,35 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Names": ({ request }) => {
-      if ((request["names"] ?? []).length > 16) throw overLimit("WHAT_NAMES");
+      namesGiven(request["names"], "names");
+      const names = namesWithin(request["names"]);
       const m = machine(request["machine"]);
       const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
       if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });
-      net["net"]["names"] = [...(request["names"] ?? [])];
+      net["net"]["names"] = names;
       return m;
     },
+    "Machine.Moving": (call) => {
+      const m = machine(call.request["machine"]);
+      if (!m["moving"]) throw new Failed("conflict", "the machine is not moving", { machine: m["id"] }, "virtax.machine.NotMoving");
+      const going = { machine: m["id"], from: m["on"], to: m["moving"] };
+      const memory = Number(m["shape"]["memory"]);
+      call.write({ ...going, step: "STEP_PREPARING" });
+      call.write({ ...going, step: "STEP_COPYING_MEMORY", round: 0, remaining: memory });
+      call.write({ ...going, step: "STEP_COPYING_MEMORY", round: 1, remaining: memory / 64 });
+      call.write({ ...going, step: "STEP_SWITCHING_OVER", round: 2, remaining: 0 });
+      call.write({ ...going, step: "STEP_DONE", held_still: 40 });
+    },
     "Machine.Console": (call) =>
-      new Promise<void>((resolve) => {
+      new Promise<void>((resolve, reject) => {
         call.sendMetadata(new grpc.Metadata());
         call.on("data", (request: W) => {
           if (request["machine"]) {
-            machine(request["machine"]);
+            try {
+              machine(request["machine"]);
+            } catch (error) {
+              return reject(error);
+            }
             call.write({ bytes: encoder.encode("login: ") });
           } else if (request["typed"]) call.write({ bytes: request["typed"]["bytes"] });
         });

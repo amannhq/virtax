@@ -1,5 +1,10 @@
 #![no_std]
 #![no_main]
+#![feature(core_intrinsics)]
+#![expect(
+    internal_features,
+    reason = "the BPF target has no atomic types, and a count shared by every processor needs an atomic add"
+)]
 #![expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "aya's program macros hand the kernel's context pointer to a safe function"
@@ -15,6 +20,7 @@ mod from_other_hosts;
 mod from_this_host;
 mod machine;
 mod maps;
+mod nodes;
 mod packet;
 mod wrap;
 

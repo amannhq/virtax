@@ -364,6 +364,7 @@ pub trait Cluster: Send + Sync + 'static {
 pub struct Local {
     node: NodeName,
     path: PathBuf,
+    steps: Mutex<Arc<dyn crate::work::durable::Steps>>,
     state: Arc<Mutex<State>>,
     changed: Arc<watch::Sender<u64>>,
     usage: Mutex<Option<Usage>>,
@@ -393,10 +394,11 @@ impl Local {
             true => serde_json::from_slice(&std::fs::read(&path)?)?,
             false => empty(),
         };
-        store(&state, &path)?;
+        store(&state, &path, &crate::work::durable::Disk)?;
         Ok(Self {
             node,
             path,
+            steps: Mutex::new(Arc::new(crate::work::durable::Disk)),
             state: Arc::new(Mutex::new(state)),
             changed: Arc::new(watch::Sender::new(0)),
             usage: Mutex::new(None),
@@ -464,6 +466,9 @@ impl Local {
         Self {
             node,
             path: self.path.clone(),
+            steps: Mutex::new(Arc::clone(
+                &self.steps.lock().expect("the steps are not poisoned"),
+            )),
             state: Arc::clone(&self.state),
             changed: Arc::clone(&self.changed),
             usage: Mutex::new(None),
@@ -476,12 +481,19 @@ impl Local {
         }
     }
 
+    /// Writes the record with `steps` from now on.
+    #[cfg(test)]
+    pub fn written_with(&self, steps: Arc<dyn crate::work::durable::Steps>) {
+        *self.steps.lock().expect("the steps are not poisoned") = steps;
+    }
+
     pub fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> anyhow::Result<T> {
+        let steps = Arc::clone(&self.steps.lock().expect("the steps are not poisoned"));
         let mut state = self.state.lock().expect("the state is not poisoned");
         let mut changed = state.clone();
         let answer = change(&mut changed);
         if changed != *state {
-            store(&changed, &self.path)?;
+            store(&changed, &self.path, &*steps)?;
             *state = changed;
             drop(state);
             self.changed.send_modify(|generation| *generation += 1);
@@ -507,13 +519,17 @@ fn proposing(reporting: &Reporting) {
     }
 }
 
-fn store(state: &State, path: &Path) -> anyhow::Result<()> {
+fn store(
+    state: &State,
+    path: &Path,
+    steps: &dyn crate::work::durable::Steps,
+) -> anyhow::Result<()> {
     if let Some(directory) = path.parent() {
         std::fs::create_dir_all(directory)?;
     }
     let temporary = PathBuf::from(format!("{}.new", path.display()));
-    std::fs::write(&temporary, serde_json::to_vec_pretty(state)?)?;
-    std::fs::rename(&temporary, path)?;
+    steps.write(&temporary, &serde_json::to_vec_pretty(state)?)?;
+    steps.rename(&temporary, path)?;
     Ok(())
 }
 
