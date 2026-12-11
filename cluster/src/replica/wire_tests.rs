@@ -25,7 +25,7 @@ fn the_state_once_printed_with_a_member_without_its_node_is_refused_in_words() {
     match State::decode(&bytes(MAINS_STATE_WITH_A_NODELESS_MEMBER)) {
         Err(unread) => assert_eq!(
             unread.to_string(),
-            "the state lists rows no table holds: members: a row without a key"
+            "the state lists rows that cannot be held: members: a row without a key"
         ),
         Ok(_) => panic!("a member without its node is taken in"),
     }

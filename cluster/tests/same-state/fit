@@ -5,8 +5,9 @@
 # and an adapter for BASE. BASE keeps its own adapter when it holds kinds as
 # tables; a commit before any kind was held as a table (no cluster/src/state/
 # directory) is given adapter-before-tables.rs in its place; a commit with
-# tables whose adapter cannot take a start in as bytes is given the
-# hold_whole every commit since #1048 can have, as it has State::decode.
+# tables whose adapter cannot take a start in as bytes, or cannot say why
+# it refuses one, is given the hold_whole and taken_in every commit since
+# #1048 can have, as it has State::decode.
 #
 #   cluster/tests/same-state/fit BASE TREE
 set -euo pipefail
@@ -30,14 +31,26 @@ for file in "$root"/cluster/tests/same_state/*.rs; do
 done
 if [ ! -d "$tree/cluster/src/state" ]; then
     cp "$here/adapter-before-tables.rs" "$adapter"
-elif ! grep -q 'pub fn hold_whole' "$adapter"; then
-    cat >> "$adapter" <<'RUST'
+else
+    if ! grep -q 'pub fn hold_whole' "$adapter"; then
+        cat >> "$adapter" <<'RUST'
 
 /// The state a node holds, taken in from the agreed state written whole.
 pub fn hold_whole(whole: &[u8]) -> Held {
     State::decode(whole).expect("a start the harness wrote reads")
 }
 RUST
+    fi
+    if ! grep -q 'pub fn taken_in' "$adapter"; then
+        cat >> "$adapter" <<'RUST'
+
+/// The state a node holds, taken in from the agreed state written whole, or
+/// the words in which the build refuses it.
+pub fn taken_in(whole: &[u8]) -> Result<Held, String> {
+    State::decode(whole).map_err(|unread| unread.to_string())
+}
+RUST
+    fi
 fi
 for crate in prost-reflect protox sha2; do
     if ! grep -q "^$crate" "$tree/cluster/Cargo.toml"; then

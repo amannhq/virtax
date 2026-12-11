@@ -338,7 +338,7 @@ fn a_member_without_its_node_is_refused_at_load_in_words() {
         match taken_in(&[worker("w1"), row]) {
             Err(Unreadable::Rows(untaken @ Untaken::NoKey { field: "members" })) => assert_eq!(
                 Unreadable::Rows(untaken).to_string(),
-                "the state lists rows no table holds: members: a row without a key",
+                "the state lists rows that cannot be held: members: a row without a key",
                 "{what}"
             ),
             other => panic!("{what}: {other:?}"),

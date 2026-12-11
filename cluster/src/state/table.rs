@@ -537,7 +537,7 @@ impl<K: Kind> Debug for Table<K> {
 pub enum Untaken {
     #[error("{field}: a row without a key")]
     NoKey { field: &'static str },
-    #[error("{field}: two rows of key {key}: the kind's key is not what tells its things apart")]
+    #[error("{field}: two rows of key {key}, where a key names one row")]
     SameKey { field: &'static str, key: String },
     #[error(
         "{field}: the row of key {key} holds a value of the unique index {index} that the row of key {holder} holds"

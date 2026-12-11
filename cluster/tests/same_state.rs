@@ -912,16 +912,12 @@ fn records(whole: &[u8], field: &str) -> usize {
 #[test]
 fn two_rows_of_one_key_are_refused_at_load_where_a_build_before_tables_took_them_in() {
     let whole = two_accounts_of_one_issuer();
-    let taken = std::panic::catch_unwind(|| adapter::hold_whole(&whole));
-    match taken {
-        Err(refused) => {
-            let said = refused
-                .downcast_ref::<String>()
-                .cloned()
-                .unwrap_or_default();
-            assert!(
-                said.contains("SameKey { field: \"accounts\", key: \"\\\"le\\\"\" }"),
-                "a build with tables refuses it in its words: {said}"
+    match adapter::taken_in(&whole) {
+        Err(said) => {
+            assert_eq!(
+                said,
+                "the state lists rows that cannot be held: accounts: two rows of key \"le\", where a key names one row",
+                "a build with tables refuses it in its words"
             );
             println!("virtax-try: refused at load: {said}");
         }

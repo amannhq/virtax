@@ -412,7 +412,7 @@ fn fed_by<H: Holding>(holding: &H, derived: &mut Derived) {
 pub enum Unreadable {
     #[error("the state cannot be read: {0}")]
     Bytes(#[from] prost::DecodeError),
-    #[error("the state lists rows no table holds: {0}")]
+    #[error("the state lists rows that cannot be held: {0}")]
     Rows(#[from] Untaken),
     #[error("the state cannot be read: its field {field} is written as {wire:?}, not as records")]
     Wire { field: &'static str, wire: WireType },
