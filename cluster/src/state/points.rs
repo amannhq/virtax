@@ -39,7 +39,12 @@ index!(
     pub Unready on Points: bool = |point| (!point.ready).then_some(point.failed.is_some())
 );
 
-indexes!(pub PointIndexes for Points { ByDisk, Unready });
+index!(
+    /// The points by the machine they were taken of.
+    pub ByOf on Points: String = |point| Some(point.of.clone())
+);
+
+indexes!(pub PointIndexes for Points { ByDisk, Unready, ByOf });
 
 /// A point refers to the state layer its state is kept in, named by it.
 impl Feeds for Points {

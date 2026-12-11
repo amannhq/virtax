@@ -6,7 +6,7 @@ use super::derived::fed_is_built_again;
 use crate::proto;
 use crate::state::table::{Kind, Table};
 use crate::state::{
-    ByDisk, ByMachine, Derived, Held, LayerRef, Placed, Points, Rows, State, Taken, Touched,
+    ByDisk, ByMachine, ByOf, Derived, Held, LayerRef, Placed, Points, Rows, State, Taken, Touched,
     Unready, Wrote,
 };
 
@@ -223,6 +223,15 @@ fn unready_points_are_what_a_walk_finds_and_writes_are_touched() {
             scanned(table, unready),
             "a ready point is in no entry, an unready one under whether it failed"
         );
+    });
+}
+
+#[test]
+fn points_by_their_machine_are_what_a_walk_finds_and_writes_are_touched() {
+    writes_are_touched_and_copies_kept::<Points>(point, |state| {
+        let table = state.table::<Points>();
+        let of = |point: &model::Point| vec![point.of.clone()];
+        assert_eq!(table.entries::<ByOf>(), scanned(table, of));
     });
 }
 
