@@ -3,11 +3,101 @@ use std::time::{Duration, SystemTime};
 
 use virtax_machine::proto as model;
 
+use crate::error::{Error, Given, Invalid, Transport};
+
+/// How a number a caller gave goes on the wire.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Carried {
+    /// A length of time, in whole seconds.
+    Seconds(Duration),
+    /// A length of time, in whole milliseconds.
+    Millis(Duration),
+    /// A number worked out from what the caller gave, such as a total.
+    Total(u128),
+}
+
+/// The one way a number reaches a request when its type does not already bound it: as it was given, or refused
+/// before anything is sent.
+pub(crate) fn as_given<T: TryFrom<u128>>(field: &str, carried: Carried) -> Result<T, Error> {
+    let refused = || {
+        Error::Invalid(Invalid::NotAsGiven {
+            field: field.to_owned(),
+            given: match carried {
+                Carried::Seconds(span) | Carried::Millis(span) => Given::Span(span),
+                Carried::Total(total) => Given::Total(total),
+            },
+        })
+    };
+    let count = match carried {
+        Carried::Seconds(span) if span.subsec_nanos() == 0 => u128::from(span.as_secs()),
+        Carried::Millis(span) if span.subsec_nanos() % 1_000_000 == 0 => span.as_millis(),
+        Carried::Seconds(_) | Carried::Millis(_) => return Err(refused()),
+        Carried::Total(total) => total,
+    };
+    T::try_from(count).map_err(|_| refused())
+}
+
+/// A port the cluster answered: whole, or the call fails, since an answer past 65535 holds no port.
+pub(crate) fn port(field: &'static str, value: u32) -> Result<u16, Error> {
+    u16::try_from(value).map_err(|_| {
+        Error::Transport(Transport::Broken {
+            source: Box::new(NotAPort { field, value }),
+        })
+    })
+}
+
+#[derive(Debug)]
+struct NotAPort {
+    field: &'static str,
+    value: u32,
+}
+
+impl std::fmt::Display for NotAPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the answer holds {} as {}, which is no port",
+            self.value, self.field
+        )
+    }
+}
+
+impl std::error::Error for NotAPort {}
+
+/// A time the cluster answered, before 1970 as after it: whole seconds from the epoch, then the nanoseconds within
+/// that second, which a timestamp keeps from 0 to 999 999 999.
+/// An answer that leaves out what it must hold: the call fails, since nothing is made up in its place.
+pub(crate) fn left_out(field: &'static str) -> Error {
+    Error::Transport(Transport::Broken {
+        source: Box::new(LeftOut { field }),
+    })
+}
+
+#[derive(Debug)]
+struct LeftOut {
+    field: &'static str,
+}
+
+impl std::fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the answer leaves out {}", self.field)
+    }
+}
+
+impl std::error::Error for LeftOut {}
+
 pub(crate) fn time(at: Option<&prost_types::Timestamp>) -> Option<SystemTime> {
     let at = at?;
-    let seconds = u64::try_from(at.seconds).ok()?;
-    let nanos = u32::try_from(at.nanos).ok()?;
-    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
+    let nanos = u32::try_from(at.nanos)
+        .ok()
+        .filter(|nanos| *nanos < 1_000_000_000)?;
+    let second = match u64::try_from(at.seconds) {
+        Ok(after) => SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(after))?,
+        Err(_) => {
+            SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(at.seconds.unsigned_abs()))?
+        }
+    };
+    second.checked_add(Duration::from_nanos(u64::from(nanos)))
 }
 
 pub(crate) fn labels(labels: HashMap<String, String>) -> BTreeMap<String, String> {

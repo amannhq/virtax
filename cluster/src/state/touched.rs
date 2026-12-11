@@ -2,6 +2,7 @@
 //! by kind: what a store that keeps each row at its place has to write to
 //! follow a change, and nothing more.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -73,7 +74,7 @@ impl<K: Field> std::fmt::Debug for Rows<K> {
 /// so it holds one change; it never holds more keys than there were rows
 /// before and after, as a key whose row and place came back to what they
 /// were is dropped.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Touched {
     pub(super) slots: Slots,
 }
@@ -91,6 +92,14 @@ impl Touched {
 
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    /// What this and then `later` touched, as one take over both would
+    /// have noted it: for each key, the row before the first write and
+    /// after the last, a key whose row and place came back to what they
+    /// were dropped; a kind taken in whole in either is taken in whole.
+    pub fn then(&mut self, later: Touched) {
+        self.slots.then(later.slots);
     }
 
     pub(super) fn whole<K: Registered>(&mut self) {
@@ -195,5 +204,38 @@ impl Since {
             }
         }
         TouchedKeys::Some(keys)
+    }
+}
+
+/// What `later` came to for a kind, laid over what `into` came to.
+pub(super) fn then<K: Field>(into: &mut Option<Rows<K>>, later: Option<Rows<K>>) {
+    let Some(later) = later else {
+        return;
+    };
+    let Some(Rows::Changed(changed)) = into else {
+        if into.is_none() {
+            *into = Some(later);
+        }
+        return;
+    };
+    let Rows::Changed(later) = later else {
+        *into = Some(Rows::Whole);
+        return;
+    };
+    for (key, wrote) in later {
+        match changed.entry(key) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(wrote);
+            }
+            Entry::Occupied(mut occupied) => {
+                occupied.get_mut().after = wrote.after;
+                if occupied.get().before == occupied.get().after {
+                    occupied.remove();
+                }
+            }
+        }
+    }
+    if changed.is_empty() {
+        *into = None;
     }
 }

@@ -45,8 +45,7 @@ fn member_name(member: &Member) -> &str {
 
 fn given(state: &virtax_cluster::state::State) -> Vec<Member> {
     state
-        .table::<virtax_cluster::state::Members>()
-        .in_order()
+        .taken_order::<virtax_cluster::state::Members>()
         .cloned()
         .map(|mut member| {
             if matches!(
@@ -237,8 +236,7 @@ impl Service for Api {
             .filter(|row| row.build.as_str() != build)
             .map(|row| row.node.clone());
         let members = state
-            .table::<virtax_cluster::state::Members>()
-            .in_order()
+            .taken_order::<virtax_cluster::state::Members>()
             .filter(|member| {
                 member
                     .build
@@ -552,6 +550,8 @@ mod paired_tests;
 mod pool;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(test)]
+mod taken_order_tests;
 
 pub fn differences(
     before: &virtax_cluster::state::State,

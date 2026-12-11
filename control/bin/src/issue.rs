@@ -93,12 +93,6 @@ async fn record(api: &Api, id: &str, change: Change) {
     }
 }
 
-fn under(name: &str, domain: &str) -> bool {
-    let name = name.trim_end_matches('.').to_lowercase();
-    let domain = domain.trim_end_matches('.').to_lowercase();
-    name == domain || name.ends_with(&format!(".{domain}"))
-}
-
 fn ingress_alive(state: &State) -> HashSet<&str> {
     state
         .table::<virtax_cluster::state::Members>()
@@ -115,23 +109,25 @@ fn provable(state: &State, hostnames: &[String], challenge: configuration::Chall
     let alive = ingress_alive(state);
     match challenge {
         configuration::Challenge::Dns01 => {
-            let answered = state
-                .table::<virtax_cluster::state::Listeners>()
-                .in_order()
-                .any(|listener| listener.dns.is_some() && alive.contains(listener.node.as_str()));
+            let listeners = state.table::<virtax_cluster::state::Listeners>();
+            let answered = alive.iter().any(|node| {
+                listeners
+                    .get(&String::from(*node))
+                    .is_some_and(|listener| listener.dns.is_some())
+            });
             answered
                 && hostnames.iter().all(|name| {
                     state
                         .table::<Zones>()
-                        .in_order()
-                        .any(|zone| under(name, &zone.domain))
+                        .over(&virtax_cluster::apply::dns_name(name))
+                        .next()
+                        .is_some()
                 })
         }
         configuration::Challenge::Http01 => {
             let held = state
                 .table::<virtax_cluster::state::Ranges>()
-                .in_order()
-                .filter(|range| range.r#use() == RangeUse::Hosts)
+                .on::<virtax_cluster::state::RangeByUse>(&(RangeUse::Hosts as i32))
                 .flat_map(|range| &range.held)
                 .any(|held| alive.contains(held.by.as_str()));
             held && hostnames.iter().all(|name| {
@@ -148,24 +144,25 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
     let alive = ingress_alive(state);
     match challenge {
         configuration::Challenge::Dns01 => {
-            let answered = state
-                .table::<virtax_cluster::state::Listeners>()
-                .in_order()
-                .any(|listener| listener.dns.is_some() && alive.contains(listener.node.as_str()));
+            let listeners = state.table::<virtax_cluster::state::Listeners>();
+            let answered = alive.iter().any(|node| {
+                listeners
+                    .get(&String::from(*node))
+                    .is_some_and(|listener| listener.dns.is_some())
+            });
             std::iter::once(answered)
                 .chain(hostnames.iter().map(|name| {
                     state
                         .table::<Zones>()
-                        .in_order()
-                        .any(|zone| zone.delegated && under(name, &zone.domain))
+                        .over(&virtax_cluster::apply::dns_name(name))
+                        .any(|zone| zone.delegated)
                 }))
                 .collect()
         }
         configuration::Challenge::Http01 => {
             let held = state
                 .table::<virtax_cluster::state::Ranges>()
-                .in_order()
-                .filter(|range| range.r#use() == RangeUse::Hosts)
+                .on::<virtax_cluster::state::RangeByUse>(&(RangeUse::Hosts as i32))
                 .flat_map(|range| &range.held)
                 .any(|held| alive.contains(held.by.as_str()));
             std::iter::once(held)
@@ -195,8 +192,8 @@ fn way(
     let handed = hostnames.iter().all(|name| {
         state
             .table::<Zones>()
-            .in_order()
-            .any(|zone| zone.delegated && under(name, &zone.domain))
+            .over(&virtax_cluster::apply::dns_name(name))
+            .any(|zone| zone.delegated)
     });
     let wildcard = hostnames.iter().any(|name| name.starts_with("*."));
     if handed || wildcard { Dns01 } else { Http01 }
@@ -229,23 +226,24 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
         let now = SystemTime::now();
         let whole = api.state();
         let certificates = whole.table::<Certificates>().clone();
-        for kept in certificates.in_order().cloned() {
-            let running_out = running_out(&kept, now);
+        for kept in certificates.in_order() {
+            let running_out = running_out(kept, now);
             let Some(Certificate {
                 id,
                 hostnames,
                 source: Some(certificate::Source::Issuer(from)),
                 state,
                 ..
-            }) = kept.certificate
+            }) = kept.certificate.as_ref()
             else {
                 continue;
             };
-            let asked = state == certificate::State::Pending as i32 || kept.renewing;
-            let failed = state == certificate::State::Failed as i32;
+            let asked = *state == certificate::State::Pending as i32 || kept.renewing;
+            let failed = *state == certificate::State::Failed as i32;
             if !asked && !running_out && !failed {
                 continue;
             }
+            let (id, hostnames, from) = (id.clone(), hostnames.clone(), from.clone());
             let issuer = api
                 .cluster
                 .common()

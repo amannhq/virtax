@@ -129,6 +129,8 @@ pub struct Real {
     overcommit: std::sync::OnceLock<virtax_cluster::Overcommit>,
     flag_ignored: std::sync::atomic::AtomicBool,
     triggers: Option<crate::triggers::Triggers>,
+    /// The addresses of the nodes whose address is a host name.
+    resolved: Arc<crate::resolved::Resolved>,
     sizes: Mutex<BTreeMap<String, u64>>,
     views: Views,
     agreed_views: Views,
@@ -471,7 +473,17 @@ impl Real {
             unsure_once: std::sync::atomic::AtomicBool::new(false),
             proof: proof.clone(),
             triggers,
+            resolved: Arc::default(),
         });
+        {
+            let changed = real.changed.clone();
+            tokio::spawn(Arc::clone(&real.resolved).keep(
+                crate::resolved::resolve,
+                crate::resolved::EVERY,
+                crate::resolved::AT_MOST,
+                move || changed.send_modify(|generation| *generation += 1),
+            ));
+        }
         if let Some(mut moves) = real.cluster.repository().moves() {
             let changed = real.changed.clone();
             tokio::spawn(async move {
@@ -2391,13 +2403,17 @@ impl Cluster for Real {
         let _ = agreed;
         let state = self.cluster.repository().merged();
         let mut routes = crate::net::routes(&state, at.0, &self.node, tap);
-        routes.services = self
-            .cluster
-            .common()
+        let common = self.cluster.common();
+        routes.services = common
             .host_services
             .iter()
             .filter_map(|service| service.at.as_str().parse().ok())
             .collect();
+        routes.nodes.extend(crate::net::other_nodes(
+            &state,
+            common.controls.iter().map(|control| control.at.as_str()),
+            &self.resolved,
+        ));
         Some(routes)
     }
 
@@ -3996,38 +4012,104 @@ mod tests {
         assert_eq!(state.state_segments(&point).unwrap().len(), 2);
     }
 
+    fn with_regions(
+        mut agreed: Agreed,
+        regions: impl IntoIterator<Item = (&'static str, u64, u64, u64, &'static str)>,
+    ) -> Agreed {
+        for (machine, ordinal, at, size, layer) in regions {
+            let Ok(_) =
+                agreed.put::<virtax_cluster::state::Regions>(virtax_cluster::state::Region {
+                    ordinal,
+                    region: cluster::MachineRegion {
+                        machine: machine.into(),
+                        at,
+                        size,
+                        layers: vec![layer.into()],
+                    },
+                });
+        }
+        agreed
+    }
+
+    fn memory_layer(name: &str) -> cluster::StoredLayer {
+        cluster::StoredLayer {
+            layer: Some(cluster::StoredLayerName {
+                name: Some(stored_layer_name::Name::Memory(name.into())),
+            }),
+            whole: true,
+            here: Vec::new(),
+        }
+    }
+
     #[test]
     fn a_memory_layer_a_machine_s_region_names_has_the_region_s_size() {
-        let mut agreed = agreed_of(
+        let agreed = with_regions(
+            agreed_of(
+                crate::machines_held::with(
+                    cluster::State {
+                        ..Default::default()
+                    },
+                    vec![cluster::Placed {
+                        id: "mch_a".into(),
+                        ..Default::default()
+                    }],
+                ),
+                Vec::new(),
+                vec![memory_layer("mem_a"), memory_layer("mem_b")],
+            ),
+            [
+                ("mch_a", 0, 0, 1 << 30, "mem_a"),
+                ("mch_a", 1, 1 << 30, 1 << 29, "mem_b"),
+            ],
+        );
+        let state = from_cluster(&agreed, &fitted());
+        assert_eq!(state.memory[&MemoryLayerName::from("mem_a")].size, 1 << 30);
+        assert_eq!(state.memory[&MemoryLayerName::from("mem_b")].size, 1 << 29);
+    }
+
+    #[test]
+    fn each_machine_here_has_only_its_own_regions_in_their_order() {
+        let agreed = with_regions(
             crate::machines_held::with(
                 cluster::State {
                     ..Default::default()
                 },
-                vec![cluster::Placed {
-                    id: "mch_a".into(),
-                    ..Default::default()
-                }],
+                vec![
+                    cluster::Placed {
+                        id: "mch_a".into(),
+                        ..Default::default()
+                    },
+                    cluster::Placed {
+                        id: "mch_b".into(),
+                        ..Default::default()
+                    },
+                ],
             ),
-            Vec::new(),
-            vec![cluster::StoredLayer {
-                layer: Some(cluster::StoredLayerName {
-                    name: Some(stored_layer_name::Name::Memory("mem_a".into())),
-                }),
-                whole: true,
-                here: Vec::new(),
-            }],
+            [
+                ("mch_b", 0, 0, 1 << 20, "mem_b0"),
+                ("mch_a", 0, 1 << 30, 1 << 20, "mem_a0"),
+                ("mch_a", 1, 0, 1 << 21, "mem_a1"),
+            ],
         );
-        let Ok(_) = agreed.put::<virtax_cluster::state::Regions>(virtax_cluster::state::Region {
-            ordinal: 0,
-            region: cluster::MachineRegion {
-                machine: "mch_a".into(),
-                at: 0,
-                size: 1 << 30,
-                layers: vec!["mem_a".into()],
-            },
-        });
         let state = from_cluster(&agreed, &fitted());
-        assert_eq!(state.memory[&MemoryLayerName::from("mem_a")].size, 1 << 30);
+        let regions = |machine: &str| -> Vec<(u64, u64, Vec<MemoryLayerName>)> {
+            state.machines[&MachineId::from(machine)]
+                .regions
+                .iter()
+                .map(|region| (region.at, region.size, region.layers.clone()))
+                .collect()
+        };
+        assert_eq!(
+            regions("mch_a"),
+            [
+                (1 << 30, 1 << 20, vec![MemoryLayerName::from("mem_a0")]),
+                (0, 1 << 21, vec![MemoryLayerName::from("mem_a1")]),
+            ]
+        );
+        assert_eq!(
+            regions("mch_b"),
+            [(0, 1 << 20, vec![MemoryLayerName::from("mem_b0")])]
+        );
     }
 
     #[test]

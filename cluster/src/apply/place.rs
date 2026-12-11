@@ -112,8 +112,7 @@ pub fn grows(state: &State, worker: &str, cpus: u32, more: u64) -> Result<(), Re
 
 pub fn pick(state: &State, need: Need, not: Option<&str>) -> Result<String, Refusal> {
     state
-        .table::<Members>()
-        .in_order()
+        .taken_order::<Members>()
         .enumerate()
         .filter(|(_, member)| super::is_worker(member) && member_name(member) != not)
         .filter_map(|(at, member)| Some((at, member, room(state, member, need)?)))
@@ -130,8 +129,26 @@ pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
     }
 }
 
+/// The volumes of `disks`, a machine's disks in the order it has its
+/// blocks, its boot disk first: from the fifth rules in that order, each
+/// found by its disk; below them in the order the state lists the volumes.
+fn volumes_of<'s>(state: &'s State, disks: &[&str]) -> Vec<&'s proto::Volume> {
+    match crate::rules::fifth(state) {
+        true => disks
+            .iter()
+            .filter_map(|disk| {
+                state
+                    .table::<crate::state::Volumes>()
+                    .get(&String::from(*disk))
+            })
+            .collect(),
+        false => super::volumes_of(state, disks.iter().copied()),
+    }
+}
+
 pub fn where_open<'a>(state: &State, disks: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    super::volumes_of(state, disks)
+    let disks: Vec<&str> = disks.into_iter().collect();
+    volumes_of(state, &disks)
         .into_iter()
         .find_map(|volume| volume.open.clone())
 }
@@ -140,7 +157,8 @@ pub fn where_held<'a>(
     state: &State,
     disks: impl IntoIterator<Item = &'a str>,
 ) -> Option<(String, String)> {
-    super::volumes_of(state, disks)
+    let disks: Vec<&str> = disks.into_iter().collect();
+    volumes_of(state, &disks)
         .into_iter()
         .find_map(|volume| Some((volume.name.clone(), volume.held.clone()?)))
 }

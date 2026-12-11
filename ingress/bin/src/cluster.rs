@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -17,15 +18,79 @@ use crate::state::{
     SshKey, SshKeyId, View, Worker, Zone, ZoneId,
 };
 
-fn current(repository: &Repository, kek: Option<&SecretKey>, ranges: &[RangeConfig]) -> View {
+/// What the view made of each host, zone and certificate, by key, and the
+/// state it made them from: a view of a later state makes again only the
+/// rows written since, and every certificate when a store was written, as a
+/// certificate kept in secrets is read from its store.
+#[derive(Default)]
+struct Made {
+    from: Option<Arc<virtax_cluster::state::State>>,
+    hosts: HashMap<String, Option<Host>>,
+    zones: HashMap<String, Option<Zone>>,
+    certificates: HashMap<String, Option<Certificate>>,
+}
+
+impl Made {
+    /// Forgets what was made of every row written from `before` to `now`.
+    fn forget_written(
+        &mut self,
+        before: &virtax_cluster::state::State,
+        now: &virtax_cluster::state::State,
+    ) {
+        use virtax_cluster::state::{Certificates, Hosts, Stores, Table, Zones};
+        forget(
+            &mut self.hosts,
+            Table::paired(before.table::<Hosts>(), now.table::<Hosts>()),
+        );
+        forget(
+            &mut self.zones,
+            Table::paired(before.table::<Zones>(), now.table::<Zones>()),
+        );
+        let stores = Table::paired(before.table::<Stores>(), now.table::<Stores>());
+        if stores.changed.is_empty() && stores.gone.is_empty() {
+            forget(
+                &mut self.certificates,
+                Table::paired(before.table::<Certificates>(), now.table::<Certificates>()),
+            );
+        } else {
+            self.certificates.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.hosts.clear();
+        self.zones.clear();
+        self.certificates.clear();
+    }
+}
+
+fn forget<K: virtax_cluster::state::Kind<Key = String>, T>(
+    made: &mut HashMap<String, Option<T>>,
+    pairs: virtax_cluster::state::Pairs<'_, K>,
+) {
+    for (key, _, _) in pairs.changed {
+        made.remove(key);
+    }
+    for (key, _) in pairs.gone {
+        made.remove(key);
+    }
+}
+
+fn current(
+    repository: &Repository,
+    kek: Option<&SecretKey>,
+    ranges: &[RangeConfig],
+    made: &mut Made,
+) -> View {
     let (at, _) = repository.agreed();
-    configured(
-        View {
-            at: at.0,
-            ..view(&repository.merged(), kek)
-        },
-        ranges,
-    )
+    let merged = repository.merged();
+    match made.from.take() {
+        Some(before) => made.forget_written(&before, &merged),
+        None => made.clear(),
+    }
+    let view = made_view(&merged, kek, made);
+    made.from = Some(merged);
+    configured(View { at: at.0, ..view }, ranges)
 }
 
 pub fn configured(view: View, ranges: &[RangeConfig]) -> View {
@@ -59,7 +124,13 @@ pub fn learn(
     ranges: Vec<RangeConfig>,
     stop: CancellationToken,
 ) -> Learned {
-    let (send, learned) = watch::channel(Arc::new(current(&repository, kek.as_ref(), &ranges)));
+    let mut made = Made::default();
+    let (send, learned) = watch::channel(Arc::new(current(
+        &repository,
+        kek.as_ref(),
+        &ranges,
+        &mut made,
+    )));
     let Some(mut moves) = repository.moves() else {
         return learned;
     };
@@ -71,7 +142,7 @@ pub fn learn(
                     return;
                 },
             }
-            let view = current(&repository, kek.as_ref(), &ranges);
+            let view = current(&repository, kek.as_ref(), &ranges, &mut made);
             tracing::info!(
                 at = view.at,
                 hosts = view.hosts.len(),
@@ -87,6 +158,14 @@ pub fn learn(
 }
 
 pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> View {
+    made_view(state, kek, &mut Made::default())
+}
+
+fn made_view(
+    state: &virtax_cluster::state::State,
+    kek: Option<&SecretKey>,
+    made: &mut Made,
+) -> View {
     View {
         ranges: state
             .table::<virtax_cluster::state::Ranges>()
@@ -106,18 +185,38 @@ pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> Vi
         hosts: state
             .table::<virtax_cluster::state::Hosts>()
             .in_order()
-            .filter_map(host)
+            .filter_map(|row| {
+                made.hosts
+                    .entry(row.id.clone())
+                    .or_insert_with(|| host(row))
+                    .clone()
+            })
             .collect(),
         zones: state
             .table::<virtax_cluster::state::Zones>()
             .in_order()
-            .filter_map(zone)
+            .filter_map(|row| {
+                made.zones
+                    .entry(row.id.clone())
+                    .or_insert_with(|| zone(row))
+                    .clone()
+            })
             .collect(),
         certificates: state
             .table::<virtax_cluster::state::Certificates>()
             .in_order()
             .filter_map(|kept| {
-                certificate(kept, state.table::<virtax_cluster::state::Stores>(), kek)
+                let key = kept
+                    .certificate
+                    .as_ref()
+                    .map(|certificate| certificate.id.clone())
+                    .unwrap_or_default();
+                made.certificates
+                    .entry(key)
+                    .or_insert_with(|| {
+                        certificate(kept, state.table::<virtax_cluster::state::Stores>(), kek)
+                    })
+                    .clone()
             })
             .collect(),
         gateways: state
@@ -477,6 +576,9 @@ fn gateway(kept: &proto::KeptGateway, kek: Option<&SecretKey>) -> Option<Gateway
 mod nothing_tests;
 
 #[cfg(test)]
+mod made_tests;
+
+#[cfg(test)]
 mod tests {
     use virtax_machine::proto::{Device, NetDevice, Shape};
 
@@ -730,7 +832,7 @@ mod tests {
             }))
             .await;
         }
-        let view = current(cluster.repository(), None, &[]);
+        let view = current(cluster.repository(), None, &[], &mut Made::default());
         assert_eq!(
             view.machines
                 .iter()

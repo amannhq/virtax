@@ -40,15 +40,42 @@ impl Kind for Volumes {
 /// chain names one.
 impl Feeds for Volumes {
     fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
-        let named = |volume: Option<&proto::Volume>| {
-            volume
-                .into_iter()
-                .flat_map(|volume| volume.chain.iter())
-                .map(|layer| LayerRef::Disk(layer.layer.clone()))
-                .collect::<Vec<_>>()
-        };
-        derived.layers.moved(named(before), named(after));
+        let (gone, made) = chain_moved(before, after);
+        derived.layers.moved(
+            gone.into_iter()
+                .map(|layer| LayerRef::Disk(String::from(layer))),
+            made.into_iter()
+                .map(|layer| LayerRef::Disk(String::from(layer))),
+        );
     }
+}
+
+/// The layers a volume's chain names `before` and not `after`, and `after`
+/// and not `before`, each as many times more as it is named more: a write
+/// moves only what its chain changed into the count, and a freeze moves one
+/// layer, however long the chain.
+fn chain_moved<'v>(
+    before: Option<&'v proto::Volume>,
+    after: Option<&'v proto::Volume>,
+) -> (Vec<&'v str>, Vec<&'v str>) {
+    let mut by: std::collections::BTreeMap<&str, i64> = std::collections::BTreeMap::new();
+    for layer in before.into_iter().flat_map(|volume| volume.chain.iter()) {
+        *by.entry(layer.layer.as_str()).or_default() -= 1;
+    }
+    for layer in after.into_iter().flat_map(|volume| volume.chain.iter()) {
+        *by.entry(layer.layer.as_str()).or_default() += 1;
+    }
+    let mut gone = Vec::new();
+    let mut made = Vec::new();
+    for (layer, moved) in by {
+        let times = usize::try_from(moved.unsigned_abs()).unwrap_or(usize::MAX);
+        match moved {
+            ..0 => gone.extend(std::iter::repeat_n(layer, times)),
+            1.. => made.extend(std::iter::repeat_n(layer, times)),
+            0 => {}
+        }
+    }
+    (gone, made)
 }
 
 /// A stored layer is what is referred to, and refers to nothing.

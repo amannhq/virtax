@@ -4,13 +4,21 @@
 //! and the cluster's own names.
 
 use super::kinds::Feeds;
-use super::table::{Field, Kind, NoIndexes, Table};
+use super::table::{Field, Kind, Table};
 use crate::proto;
 
 /// The names the cluster's own programs are served under, by hostname: a
 /// change of them takes every one out and puts the new ones in its order
 /// (`apply::public::set_own_names`).
 pub struct OwnNames;
+
+crate::index!(
+    /// An own name by the certificate it is served with.
+    pub OwnNameByCertificate on OwnNames: String = |own: &proto::OwnName| Some(
+        own.certificate.clone()
+    )
+);
+crate::indexes!(pub OwnNameIndexes for OwnNames { OwnNameByCertificate });
 
 impl Field for OwnNames {
     const FIELD: &'static str = "own_names";
@@ -19,7 +27,7 @@ impl Field for OwnNames {
 }
 
 impl Kind for OwnNames {
-    type Indexes = NoIndexes;
+    type Indexes = OwnNameIndexes;
 
     fn key(row: &proto::OwnName) -> String {
         row.hostname.clone()
