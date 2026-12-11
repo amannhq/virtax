@@ -130,10 +130,7 @@ lists!(
     sessions,
     attempts,
     pairings,
-    making,
-    images,
     listeners,
-    reported,
     credentials,
 );
 

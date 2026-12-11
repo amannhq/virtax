@@ -1996,8 +1996,9 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
             image_names: 3,
             ..Default::default()
         };
-        stuck_images(&mut state, &["b", "a", "c"]);
-        return prost::Message::encode_to_vec(&state);
+        let mut beside = Beside::default();
+        stuck_images(&mut state, &mut beside, &["b", "a", "c"]);
+        return beside.written_after(prost::Message::encode_to_vec(&state));
     }
     if !(5..=8).contains(&seed) && seed < 10 {
         return prost::Message::encode_to_vec(&proto::State {
@@ -2044,14 +2045,15 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
         rules,
         ..Default::default()
     };
+    let mut beside = Beside::default();
     if matches!(seed, 6..=8) || seed >= 10 {
-        seeded_beside(&mut state);
+        beside = seeded_beside(&mut state);
     }
     let mut whole = prost::Message::encode_to_vec(&state);
     for segment in &segments {
         prost::encoding::message::encode(PLACES_FIELD, segment, &mut whole);
     }
-    whole
+    beside.written_after(whole)
 }
 
 /// One cpu and 1 GiB that may grow to two cpus and 2 GiB, read from its
@@ -2072,17 +2074,42 @@ fn growable_size() -> model::Size {
 
 /// The agreed state's field number of its places.
 const PLACES_FIELD: u32 = 16;
+/// The agreed state's field number of the disks being made.
+const MAKING_FIELD: u32 = 21;
+/// The agreed state's field number of the images' layers.
+const IMAGES_FIELD: u32 = 22;
+
+/// What a start lists beside the rest, in the kinds the agreed state's Rust
+/// type may have no field for.
+#[derive(Default)]
+struct Beside {
+    making: Vec<proto::Making>,
+    images: Vec<proto::ImageLayer>,
+}
+
+impl Beside {
+    /// `whole` with these listed after it, at their fields' numbers.
+    fn written_after(&self, mut whole: Vec<u8>) -> Vec<u8> {
+        for making in &self.making {
+            prost::encoding::message::encode(MAKING_FIELD, making, &mut whole);
+        }
+        for image in &self.images {
+            prost::encoding::message::encode(IMAGES_FIELD, image, &mut whole);
+        }
+        whole
+    }
+}
 
 /// Images made by no disk yet, each named by the frozen layer of a disk
 /// still being made from it, under the names builds before gave them: the
 /// first settle gives each a fresh name in one pass, in the order listed,
 /// and moves their volumes to it.
-fn stuck_images(state: &mut proto::State, names: &[&str]) {
+fn stuck_images(state: &mut proto::State, beside: &mut Beside, names: &[&str]) {
     for name in names {
         let digest = format!("sha256:{}", name.repeat(64));
         let layer = format!("image{name}-1");
         let disk = format!("dimage-{name}");
-        state.images.push(proto::ImageLayer {
+        beside.images.push(proto::ImageLayer {
             digest: digest.clone(),
             generation: 1,
             layer: layer.clone(),
@@ -2111,7 +2138,7 @@ fn stuck_images(state: &mut proto::State, names: &[&str]) {
             ],
             ..Default::default()
         });
-        state.making.push(proto::Making {
+        beside.making.push(proto::Making {
             disk,
             from: Some(proto::making::From::Image(format!(
                 "registry.example/image{name}:1"
@@ -2126,8 +2153,9 @@ fn stuck_images(state: &mut proto::State, names: &[&str]) {
 /// hold beside its places: two images made and named by no volume, so that
 /// both get a fresh name in one pass; two zones, one inside the other; and
 /// every address of a range for ports held by two nodes.
-fn seeded_beside(state: &mut proto::State) {
-    stuck_images(state, &["a", "b", "c"]);
+fn seeded_beside(state: &mut proto::State) -> Beside {
+    let mut beside = Beside::default();
+    stuck_images(state, &mut beside, &["a", "b", "c"]);
     state.image_names = 3;
     for (id, domain) in [
         ("zone-outer", "zone2.example"),
@@ -2153,6 +2181,7 @@ fn seeded_beside(state: &mut proto::State) {
             ..Default::default()
         });
     }
+    beside
 }
 
 /// The kinds of change the generator cannot make, each with why: none
