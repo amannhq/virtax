@@ -156,16 +156,25 @@ const notReachable: Record<string, string[]> = {
   "Host.Create": ["certificate.choice"],
 };
 
-const requests: Record<string, string> = {
-  "Port.Allocate": "port::AllocateRequest",
-  "Port.Point": "port::PointRequest",
-  "Gateway.Create": "gateway::CreateRequest",
-  "Gateway.List": "gateway::ListRequest",
-  "Gateway.Authorize": "gateway::AuthorizeRequest",
-  "Host.Create": "host::CreateRequest",
-  "Host.Point": "host::PointRequest",
-  "Zone.Set": "zone::SetRequest",
-};
+const givenSource = readFileSync(join(import.meta.dir, "../../../control/bin/src/given.rs"), "utf8");
+const operationOf = (module: string, request: string) => `${module.split("_").map((part) => part[0]!.toUpperCase() + part.slice(1)).join("")}.${request}`;
+
+/** Every request given.rs checks, by the operation that takes it: an impl of its own, or one of the ids! or fs_paths! lines. */
+const requests: Record<string, { impl: string } | { fields: string[] }> = Object.fromEntries([
+  ...[...givenSource.matchAll(/impl Given for (\w+)::(\w+)Request \{/g)].map((found) => [operationOf(found[1]!, found[2]!), { impl: `impl Given for ${found[1]}::${found[2]}Request {` }]),
+  ...[...givenSource.slice(givenSource.indexOf("ids! {")).split("\n}")[0]!.matchAll(/(\w+)::(\w+)Request => ([\w.]+);/g)].map((found) => [operationOf(found[1]!, found[2]!), { fields: [found[3]!] }]),
+  ...[...givenSource.slice(givenSource.indexOf("fs_paths!(")).split(");")[0]!.matchAll(/(\w+)::(\w+)Request/g)].map((found) => [operationOf(found[1]!, found[2]!), { fields: ["machine", "path", "user"] }]),
+]);
+
+/** What the fake serves and does not yet check field by field as control does: each is named here, so that a request given.rs starts to check is never left unseen. */
+const notModelled = new Set([
+  "Machine.Create", "Machine.List", "Machine.Move", "Machine.Resize", "Machine.Plug", "Machine.Unplug", "Machine.Names", "Machine.Egress",
+  "Inside.Environment", "Inside.Services", "Fs.Rename", "Host.List", "Host.Certify", "Port.List", "Zone.Unset",
+  "Certificate.Given", "Certificate.Issue", "Certificate.List", "Network.Create", "Point.List", "Disk.Create", "Disk.FromImage", "Disk.Grow",
+  "Secret.CreateStore", "Secret.Set", "Secret.SetAll", "Secret.Remove", "Secret.Get", "Cluster.Join", "Cluster.Events",
+]);
+
+const served = new Set([...readFileSync(join(import.meta.dir, "../src/testing/control.ts"), "utf8").matchAll(/^    "([A-Z]\w+\.[A-Z]\w+)": /gm)].map((found) => found[1]!));
 
 const leaves: Record<string, string> = { filled: "", some_filled: "", more_than_nothing: "", bytes_filled: "", given: "", not_given: "", each_filled: "[]" };
 const plumbing = new Set(["of", "Ok", "Some", "Err"]);
@@ -219,13 +228,19 @@ function namedByControl(): Record<string, string[]> {
     }
     return fields;
   };
-  return Object.fromEntries(Object.entries(requests).map(([method, request]) => [method, fieldsOf(block(`impl Given for ${request} {`), "", request)]));
+  return Object.fromEntries(
+    Object.entries(requests)
+      .filter(([method]) => givenOrder[method] !== undefined)
+      .map(([method, request]) => [method, "fields" in request ? request.fields : fieldsOf(block(request.impl), "", request.impl)]),
+  );
 }
 
-test("the fake's table of what each request must give is given.rs's, in given.rs's order", () => {
+test("the fake's table of what each request must give is given.rs's, in given.rs's order, for every request given.rs checks that the fake serves", () => {
   const control = namedByControl();
-  for (const method of Object.keys(requests)) expect([method, givenOrder[method]]).toEqual([method, control[method]]);
-  expect(Object.keys(givenOrder).sort()).toEqual(Object.keys(requests).sort());
+  for (const method of Object.keys(givenOrder)) expect([method, givenOrder[method]]).toEqual([method, control[method]]);
+  const unseen = Object.keys(requests).filter((method) => served.has(method) && givenOrder[method] === undefined && !notModelled.has(method));
+  expect(unseen).toEqual([]);
+  expect([...notModelled].filter((method) => givenOrder[method] !== undefined || !served.has(method) || requests[method] === undefined)).toEqual([]);
 });
 
 test("the fake names what a request leaves out field by field in control's order, before anything is looked up, and every field it checks is walked", async () => {
@@ -289,6 +304,35 @@ function leaveOut(type: protobuf.Type, message: Record<string, unknown>, path: s
   leaveOut(innerType, inner, rest);
 }
 
+/** A request with every field the table names given: a string, bytes, a number, the first member of a choice. */
+function filledFor(type: protobuf.Type, order: readonly string[]): Record<string, unknown> {
+  const request: Record<string, unknown> = {};
+  const fill = (at: protobuf.Type, message: Record<string, unknown>, path: string[]) => {
+    const [head, ...rest] = path as [string, ...string[]];
+    const name = head.replace("[]", "");
+    const choice = at.oneofs?.[name];
+    if (choice && !name.startsWith("_")) {
+      if (!choice.oneof.some((member) => message[member] !== undefined)) fill(at, message, [choice.oneof[0]!]);
+      return;
+    }
+    const field = at.fields[name]!;
+    const value = (inner: protobuf.Type | null) => {
+      if (inner) {
+        const made: Record<string, unknown> = {};
+        if (rest.length > 0) fill(inner, made, rest);
+        return made;
+      }
+      return field.type === "string" ? "x" : field.type === "bytes" ? new Uint8Array([47]) : 1;
+    };
+    const inner = field.resolvedType instanceof protobuf.Type ? field.resolvedType : null;
+    if (head.endsWith("[]")) message[name] ??= [value(inner)];
+    else if (inner && message[name] !== undefined && rest.length > 0) fill(inner, message[name] as Record<string, unknown>, rest);
+    else message[name] ??= value(inner);
+  };
+  for (const path of order) fill(type, request, path.split("."));
+  return request;
+}
+
 function sameChoice(type: protobuf.Type, one: string, other: string): boolean {
   const parts = (path: string) => path.split(".").map((part) => part.replace("[]", ""));
   const [a, b] = [parts(one), parts(other)];
@@ -311,11 +355,17 @@ test("with two fields that sit side by side in the fake's table both left out, t
       for (let at = 0; at + 1 < order.length; at++) {
         const [first, second] = [order[at]!, order[at + 1]!];
         if (sameChoice(type, first, second)) continue;
-        const request = structuredClone(bases[method]!);
+        const request = structuredClone(bases[method] ?? filledFor(type, order));
         leaveOut(type, request, second.split("."));
         leaveOut(type, request, first.split("."));
         const [service, name] = method.split(".") as [string, string];
-        const answer = await wire.unary(service, name, request).then(
+        const streams = protos().root.lookupService(`virtax.control.${service.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase()}.${service}`).methods[name]!.responseStream;
+        const answer = await (streams
+          ? (async () => {
+              for await (const _ of wire.stream(service, name, request)) break;
+            })()
+          : wire.unary(service, name, request)
+        ).then(
           () => undefined,
           (caught: unknown) => (caught as VirtaxError).failure,
         );
@@ -450,6 +500,8 @@ test("a key is judged as control reads it: one line, one space, strict padded ba
     ["base64 without its padding", unpadded, false],
     ["base64 with one = too many", `${EC}=`, false],
     ["an ecdsa blob naming another curve", otherCurve(EC), false],
+    ["a tab inside the comment", `${ED} person\tat laptop`, true],
+    ["a byte-order mark before the key", `\ufeff${ED}`, false],
   ];
   for (const [row, key, good] of rows) {
     const answer = await failure(client.gateway.create({ range: "public", to: "mch_none", keys: [{ key }] }));
@@ -470,4 +522,60 @@ test("more than 16 blocks in from is over the limit at the door, after what is n
   expect(await failure(client.host.create({ hostname: "a.example.com", to: { machine: "mch_none", port: 80 }, from }))).toMatchObject(over);
   expect(await failure(client.port.allocate({ range: "", protocol: "tcp", from }))).toMatchObject({ code: "not-given", field: "range" });
   expect((await client.port.allocate({ range: "public", protocol: "tcp", from: from.slice(1) })).from).toHaveLength(16);
+});
+
+test("a net's rules and names are read before they are counted, net by net, as control's door reads them", async () => {
+  const machine = await aMachine();
+  const network = await client.network.create({});
+  const names = (count: number) => Array.from({ length: count }, (_, at) => `n${at}.internal`);
+  const rules = (count: number) => Array.from({ length: count }, (_, at) => ({ action: "allow" as const, to: "10.0.0.0/8", ports: [1000 + at] }));
+  const unreadable = [{ action: "allow" as const, to: "10.8.0.0/16" }, { action: "allow" as const, to: "nope" }];
+  const image = await client.image.oci("docker.io/library/alpine:3");
+  const create = (net: { names?: string[]; egress?: readonly { action: "allow"; to: string; ports?: number[] }[] }, name?: string) =>
+    client.machine.create({ cpus: 1, memory: GiB(1), from: image, devices: [client.machine.device.net({ network, ...net })], ...(name === undefined ? {} : { name }) });
+  const ruleNotRead = (rule: number, what: string) => ({ code: "rule-not-read", rule, what });
+  const badNames = [...names(15), "a_b"];
+  const pairs: [string, () => Promise<unknown>, Record<string, unknown>][] = [
+    ["create: a rule that is no rule × 17 names", () => create({ egress: unreadable, names: names(17) }), ruleNotRead(1, "to")],
+    ["plug: a rule that is no rule × 17 names", () => client.machine.addDevice(machine, client.machine.device.net({ network, name: "eth9", egress: unreadable, names: names(17) })), ruleNotRead(1, "to")],
+    ["plug on no machine: a rule that is no rule", () => client.machine.addDevice("mch_none", client.machine.device.net({ network, name: "eth9", egress: unreadable })), ruleNotRead(1, "to")],
+    ["create: a port past 65535 × 33 rules", () => create({ egress: [...rules(32), { action: "allow", to: "10.0.0.0/8", ports: [70000] }] }), ruleNotRead(32, "ports")],
+    ["create: 16 names with one that is no name × a 129-long machine name", () => create({ names: badNames }, "n".repeat(129)), { code: "not-a-name", name: "a_b" }],
+    ["create: 17 names with one that is no name", () => create({ names: [...badNames, "x.internal"] }), { code: "over-limit", what: "names" }],
+    ["names on no machine: one that is no name", () => client.machine.setNames("mch_none", "eth0", badNames), { code: "not-a-name", name: "a_b" }],
+    ["egress: 33 rules", () => client.machine.setEgress(machine, machine.devices.find((device) => device.kind === "net")!.name, rules(33)), { code: "over-limit", what: "rules" }],
+    ["egress on no machine: a rule that is no rule × 33 rules", () => client.machine.setEgress("mch_none", "eth0", [...unreadable, ...rules(33)]), ruleNotRead(1, "to")],
+  ];
+  for (const [pair, call, answer] of pairs) {
+    expect([pair, await failure(call())]).toMatchObject([pair, answer]);
+  }
+  const net = machine.devices.find((device) => device.kind === "net")!.name;
+  const set = await client.machine.setNames(machine, net, ["Web.Internal."]);
+  expect(set.devices.find((device) => device.kind === "net" && device.name === net)).toMatchObject({ names: ["web.internal"] });
+});
+
+test("a given certificate is read from its two secrets and refused when they are no certificate and key, as control's public.rs test has it", async () => {
+  const fixture = (name: string) => readFileSync(join(import.meta.dir, `../../../control/bin/tests/fixtures/${name}.pem`), "utf8");
+  const store = await client.secret.createStore({ secrets: { cert: fixture("certificate"), key: fixture("key"), nonsense: "nonsense" } });
+  const reference = (store: string, name: string) => ({ store, name }) as never;
+  const given = (certificate: string, key: string, from = store.id) => client.certificate.given({ certificate: reference(from, certificate), key: reference(store.id, key) });
+  const made = await given("cert", "key");
+  expect(made.hostnames).toEqual(["app.example.com", "*.preview.example.com"]);
+  expect(made.expires?.getTime()).toBe(2_111_447_210_000);
+  for (const [certificate, key] of [["key", "key"], ["cert", "cert"], ["nonsense", "key"]] as const) {
+    expect(await failure(given(certificate, key))).toEqual({
+      class: "invalid",
+      code: "not-a-certificate",
+      certificate: { store: store.id, name: certificate },
+      key: { store: store.id, name: key },
+      message: "the secrets do not hold a certificate and the key that goes with it",
+    });
+  }
+  for (const [call, missing] of [
+    [() => given("cert", "none"), { store: store.id, name: "none" }],
+    [() => given("cert", "key", "sto_none"), { store: "sto_none", name: "cert" }],
+    [() => given("nonsense", "none"), { store: store.id, name: "none" }],
+  ] as const) {
+    expect(await failure(call())).toEqual({ class: "missing", code: "no-such-secret", ...missing, message: "no such secret" });
+  }
 });

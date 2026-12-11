@@ -1,0 +1,340 @@
+//! Reaching inside an oci machine: running a command, a tunnel to a port or a socket, its command's logs, and a call
+//! to one of its guest services. Each goes to init in the machine through its worker; nothing of it is kept in the
+//! cluster.
+
+use std::collections::BTreeMap;
+use std::pin::Pin;
+use std::time::{Duration, SystemTime};
+
+use tokio_stream::{Stream, StreamExt};
+use virtax_client::api::inside as api;
+
+use crate::Error;
+use crate::client::Client;
+use crate::ids::MachineId;
+use crate::machine::Ended;
+use crate::wire::{self, Carried};
+use crate::words::words;
+
+type Answers<T> = Pin<Box<dyn Stream<Item = Result<T, Error>> + Send>>;
+
+words! {
+    /// A signal a caller can send a command it runs.
+    Signal, "signal" {
+        /// SIGINT, as Ctrl-C sends it.
+        Int => "int",
+        /// SIGTERM.
+        Term => "term",
+        /// SIGKILL.
+        Kill => "kill",
+        /// SIGHUP.
+        Hup => "hup",
+    }
+}
+
+words! {
+    /// Which of a command's streams a line of its logs was written to.
+    LineStream, "line stream" {
+        /// What it wrote as output.
+        Output => "output",
+        /// What it wrote as errors.
+        Errors => "errors",
+    }
+}
+
+/// A terminal's size, in characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Terminal {
+    /// How many columns.
+    pub columns: u32,
+    /// How many rows.
+    pub rows: u32,
+}
+
+impl Terminal {
+    /// A terminal this many columns wide and rows high.
+    #[must_use]
+    pub const fn new(columns: u32, rows: u32) -> Self {
+        Self { columns, rows }
+    }
+}
+
+/// A command to run inside a machine: [`MachineHandle::exec`](crate::MachineHandle::exec).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct Exec {
+    command: Vec<String>,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+    user: Option<String>,
+    terminal: Option<Terminal>,
+    timeout: Option<Duration>,
+}
+
+impl Exec {
+    /// This command, its program first.
+    pub fn new<S: Into<String>>(command: impl IntoIterator<Item = S>) -> Self {
+        Self {
+            command: command.into_iter().map(Into::into).collect(),
+            cwd: None,
+            env: BTreeMap::new(),
+            user: None,
+            terminal: None,
+            timeout: None,
+        }
+    }
+
+    /// Runs it in this directory.
+    pub fn cwd(mut self, cwd: impl Into<String>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    /// Sets this variable for it, over the machine's own.
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(name.into(), value.into());
+        self
+    }
+
+    /// Runs it as this user: a name or a number, and after a colon a group.
+    pub fn user(mut self, user: impl Into<String>) -> Self {
+        self.user = Some(user.into());
+        self
+    }
+
+    /// Gives it a terminal of this size; what it writes as errors then comes with its output.
+    pub fn terminal(mut self, terminal: Terminal) -> Self {
+        self.terminal = Some(terminal);
+        self
+    }
+
+    /// Kills it when it has not ended by then, a span of whole seconds.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    fn wire(self) -> Result<api::Exec, Error> {
+        Ok(api::Exec {
+            command: self.command,
+            cwd: self.cwd,
+            env: self.env.into_iter().collect(),
+            user: self.user,
+            terminal: self.terminal.map(|terminal| api::Terminal {
+                columns: terminal.columns,
+                rows: terminal.rows,
+            }),
+            timeout: self
+                .timeout
+                .map(|timeout| wire::as_given("timeout", Carried::Seconds(timeout)))
+                .transpose()?,
+        })
+    }
+}
+
+/// What a caller sends a command it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Typed {
+    /// Bytes for its input.
+    Chunk(Vec<u8>),
+    /// Its terminal's new size.
+    Resize(Terminal),
+    /// A signal.
+    Signal(Signal),
+    /// Nothing more will be typed.
+    End,
+}
+
+impl Typed {
+    fn wire(self) -> api::Typed {
+        api::Typed {
+            typed: Some(match self {
+                Self::Chunk(bytes) => api::typed::Typed::Bytes(bytes),
+                Self::Resize(terminal) => api::typed::Typed::Resize(api::Resize {
+                    columns: terminal.columns,
+                    rows: terminal.rows,
+                }),
+                Self::Signal(signal) => api::typed::Typed::Signal(
+                    match signal {
+                        Signal::Int => api::Signal::Int,
+                        Signal::Term => api::Signal::Term,
+                        Signal::Kill => api::Signal::Kill,
+                        Signal::Hup => api::Signal::Hup,
+                    }
+                    .into(),
+                ),
+                Self::End => api::typed::Typed::End(true),
+            }),
+        }
+    }
+}
+
+/// What a command writes, as it writes it, ending with how it ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Written {
+    /// Bytes of its output.
+    Output(Vec<u8>),
+    /// Bytes it wrote as errors.
+    Errors(Vec<u8>),
+    /// How it ended: the last thing said.
+    Exited(Ended),
+}
+
+impl Written {
+    fn from_wire(written: api::Written) -> Option<Self> {
+        Some(match written.written? {
+            api::written::Written::Output(bytes) => Self::Output(bytes),
+            api::written::Written::Errors(bytes) => Self::Errors(bytes),
+            api::written::Written::Exited(exited) => Self::Exited(match exited.exited? {
+                api::exited::Exited::Code(code) => Ended::Code(code),
+                api::exited::Exited::Signal(signal) => Ended::Signal(signal),
+            }),
+        })
+    }
+}
+
+/// One line a machine's command wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Line {
+    /// When it was written.
+    pub at: Option<SystemTime>,
+    /// Which of its streams it was written to.
+    pub stream: LineStream,
+    /// The line.
+    pub line: String,
+}
+
+/// Where a tunnel goes inside a machine: [`MachineHandle::tunnel`](crate::MachineHandle::tunnel).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TunnelTo {
+    /// A port, on this address inside the machine or on its loopback when none is given.
+    Port {
+        /// The port.
+        port: u16,
+        /// The address inside the machine.
+        address: Option<String>,
+    },
+    /// A Unix socket, by its path inside the machine.
+    Socket(String),
+}
+
+impl Client {
+    pub(crate) async fn exec(
+        &self,
+        machine: MachineId,
+        exec: Exec,
+        typed: impl Stream<Item = Typed> + Send + 'static,
+    ) -> Result<Answers<Written>, Error> {
+        let start = api::ExecRequest {
+            request: Some(api::exec_request::Request::Start(api::ExecStart {
+                machine: machine.into(),
+                exec: Some(exec.wire()?),
+            })),
+        };
+        let typed = typed.map(|typed| api::ExecRequest {
+            request: Some(api::exec_request::Request::Typed(typed.wire())),
+        });
+        let written = self
+            .services
+            .inside
+            .clone()
+            .exec(tokio_stream::once(start).chain(typed))
+            .await?;
+        Ok(Box::pin(written.into_inner().filter_map(
+            |written| match written {
+                Ok(written) => Written::from_wire(written).map(Ok),
+                Err(status) => Some(Err(Error::from(status))),
+            },
+        )))
+    }
+
+    pub(crate) async fn tunnel(
+        &self,
+        machine: MachineId,
+        to: TunnelTo,
+        sent: impl Stream<Item = Vec<u8>> + Send + 'static,
+    ) -> Result<Answers<Vec<u8>>, Error> {
+        let start = api::TunnelRequest {
+            request: Some(api::tunnel_request::Request::Start(api::TunnelStart {
+                machine: machine.into(),
+                to: Some(match to {
+                    TunnelTo::Port { port, address } => api::tunnel_start::To::Port(api::Port {
+                        port: u32::from(port),
+                        address,
+                    }),
+                    TunnelTo::Socket(socket) => api::tunnel_start::To::Socket(socket),
+                }),
+            })),
+        };
+        let sent = sent.map(|bytes| api::TunnelRequest {
+            request: Some(api::tunnel_request::Request::Chunk(api::Chunk { bytes })),
+        });
+        let back = self
+            .services
+            .inside
+            .clone()
+            .tunnel(tokio_stream::once(start).chain(sent))
+            .await?;
+        Ok(Box::pin(back.into_inner().map(|chunk| {
+            chunk.map(|chunk| chunk.bytes).map_err(Error::from)
+        })))
+    }
+
+    pub(crate) async fn logs(
+        &self,
+        machine: MachineId,
+        follow: bool,
+        tail: Option<u32>,
+    ) -> Result<Answers<Line>, Error> {
+        let request = api::LogsRequest {
+            machine: machine.into(),
+            follow: Some(follow),
+            tail,
+        };
+        let lines = self.services.inside.clone().logs(request).await?;
+        Ok(Box::pin(lines.into_inner().map(|line| {
+            line.map(|line| Line {
+                at: wire::time(line.at.as_ref()),
+                stream: match line.stream() {
+                    api::line::Stream::Output => LineStream::Output,
+                    api::line::Stream::Errors => LineStream::Errors,
+                },
+                line: line.line,
+            })
+            .map_err(Error::from)
+        })))
+    }
+
+    pub(crate) async fn call(
+        &self,
+        machine: MachineId,
+        service: String,
+        method: String,
+        said: impl Stream<Item = Vec<u8>> + Send + 'static,
+    ) -> Result<Answers<Vec<u8>>, Error> {
+        let start = api::CallRequest {
+            request: Some(api::call_request::Request::Start(api::CallStart {
+                machine: machine.into(),
+                service,
+                method,
+            })),
+        };
+        let said = said.map(|bytes| api::CallRequest {
+            request: Some(api::call_request::Request::Chunk(api::Chunk { bytes })),
+        });
+        let back = self
+            .services
+            .inside
+            .clone()
+            .call(tokio_stream::once(start).chain(said))
+            .await?;
+        Ok(Box::pin(back.into_inner().map(|chunk| {
+            chunk.map(|chunk| chunk.bytes).map_err(Error::from)
+        })))
+    }
+}

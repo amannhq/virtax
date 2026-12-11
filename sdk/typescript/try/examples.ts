@@ -196,7 +196,10 @@ if (needs("ingress.website", source)) {
   const hostname = process.env["VIRTAX_TRY_HOSTNAME"] ?? "www.try.virtax.example";
   await attempt("ingress.website", () => ingress.website(sdk, source!, hostname, { issuer: process.env["VIRTAX_TRY_ISSUER"] ?? "letsencrypt-http" }));
 }
-await attempt("ingress.certificates", () => ingress.certificates(sdk));
+const fixtures = `${import.meta.dir}/../../../control/bin/tests/fixtures`;
+await attempt("ingress.certificates", () =>
+  ingress.certificates(sdk, { certificate: process.env["VIRTAX_TRY_CERTIFICATE"] ?? `${fixtures}/certificate.pem`, key: process.env["VIRTAX_TRY_KEY"] ?? `${fixtures}/key.pem` }),
+);
 
 const { lookInside } = await import("../examples/inside.js");
 if (needs("inside.lookInside", source)) await attempt("inside.lookInside", () => lookInside(sdk, source!));

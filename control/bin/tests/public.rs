@@ -710,3 +710,641 @@ async fn a_number_that_is_not_a_port_is_refused_where_it_arrives_and_nothing_is_
     .await
     .expect("the test ends in time");
 }
+
+fn over(
+    answered: Result<impl std::fmt::Debug, tonic::Status>,
+    what: virtax_machine::proto::over_limit::What,
+    operation: &str,
+) {
+    let refused = answered.expect_err(operation);
+    let detail: virtax_machine::proto::OverLimit =
+        virtax_program::failure_detail(&refused, "virtax.machine.OverLimit")
+            .unwrap_or_else(|| panic!("{operation}: {refused:?}"));
+    assert_eq!(detail.what(), what, "{operation}");
+}
+
+#[tokio::test]
+async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_is_over_the_limit() {
+    use virtax_control_api::point::point_client::PointClient;
+    use virtax_control_api::registry::registry_credential_client::RegistryCredentialClient as RegistryClient;
+    use virtax_control_api::secret::secret_client::SecretClient;
+    use virtax_control_api::{point, registry, secret};
+    use virtax_machine::proto::over_limit::What;
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-control"),
+            &["--config", config.to_str().unwrap()],
+        );
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let app = machine(&api, &proof, &mut running, address).await;
+        let long = || named(&"n".repeat(129));
+        let blocks = || {
+            Some(AddressBlocks {
+                blocks: (0..17).map(|at| format!("192.0.2.{at}")).collect(),
+            })
+        };
+
+        let mut networks = NetworkClient::with_interceptor(api.clone(), proof.clone());
+        let network = networks
+            .create(network::CreateRequest {
+                described: named("ok"),
+                range: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            networks
+                .create(network::CreateRequest {
+                    described: long(),
+                    range: None,
+                })
+                .await,
+            What::Name,
+            "network.create",
+        );
+        over(
+            networks
+                .update(network::UpdateRequest {
+                    network: network.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "network.update",
+        );
+
+        let mut disks = DiskClient::with_interceptor(api.clone(), proof.clone());
+        let mut machines = MachineClient::with_interceptor(api.clone(), proof.clone());
+        let placed = machines
+            .get(machine::GetRequest {
+                machine: app.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let boot = placed
+            .shape
+            .unwrap()
+            .devices
+            .into_iter()
+            .find_map(|device| match device.kind {
+                Some(device::Kind::Block(block)) => Some(block.disk),
+                _ => None,
+            })
+            .unwrap();
+        over(
+            disks
+                .create(disk::CreateRequest {
+                    size: 1 << 30,
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "disk.create",
+        );
+        over(
+            disks
+                .from_image(disk::FromImageRequest {
+                    image: "docker.io/library/alpine:3".into(),
+                    described: long(),
+                    ..Default::default()
+                })
+                .await,
+            What::Name,
+            "disk.fromImage",
+        );
+        over(
+            disks
+                .from_url(disk::FromUrlRequest {
+                    url: "https://example.com/disk.raw".into(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "disk.fromUrl",
+        );
+        over(
+            disks
+                .copy(disk::CopyRequest {
+                    disk: boot.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "disk.copy",
+        );
+        over(
+            disks
+                .update(disk::UpdateRequest {
+                    disk: boot.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "disk.update",
+        );
+
+        over(
+            machines
+                .update(machine::UpdateRequest {
+                    machine: app.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "machine.update",
+        );
+        over(
+            machines
+                .capture(machine::CaptureRequest {
+                    machine: app.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "machine.capture",
+        );
+        let key: NodeKey = toml::Value::String("node-key".to_owned())
+            .try_into()
+            .unwrap();
+        let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
+        NodesClient::with_interceptor(nodes_at, NodeProof::new(Some(&key)).carry())
+            .propose(ProposeRequest {
+                from: "worker-0".to_owned(),
+                change: Some(Change {
+                    change: Some(change::Change::Reported(Reported {
+                        reported: Some(reported::Reported::Transition(
+                            virtax_cluster::proto::Transition {
+                                machine: app.clone(),
+                                to: virtax_machine::proto::Phase::Running as i32,
+                                on: String::new(),
+                            },
+                        )),
+                        ..Default::default()
+                    })),
+                }),
+                trace: None,
+            })
+            .await
+            .unwrap();
+        let point = machines
+            .capture(machine::CaptureRequest {
+                machine: app.clone(),
+                described: named("ok"),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            PointClient::with_interceptor(api.clone(), proof.clone())
+                .update(point::UpdateRequest {
+                    point: point.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "point.update",
+        );
+
+        let mut ports = PortClient::with_interceptor(api.clone(), proof.clone());
+        let asking =
+            |described: Option<Described>, from: Option<AddressBlocks>| port::AllocateRequest {
+                range: "edge".to_owned(),
+                protocol: Protocol::Tcp as i32,
+                described,
+                from,
+                ..Default::default()
+            };
+        over(
+            ports.allocate(asking(long(), None)).await,
+            What::Name,
+            "port.allocate",
+        );
+        over(
+            ports.allocate(asking(None, blocks())).await,
+            What::From,
+            "port.allocate",
+        );
+        let port = ports
+            .allocate(asking(named("ok"), None))
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            ports
+                .update(port::UpdateRequest {
+                    port: port.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "port.update",
+        );
+        over(
+            ports
+                .allow(port::AllowRequest {
+                    port: port.id.clone(),
+                    from: blocks(),
+                })
+                .await,
+            What::From,
+            "port.allow",
+        );
+
+        let mut gateways = GatewayClient::with_interceptor(api.clone(), proof.clone());
+        let opening =
+            |described: Option<Described>, from: Option<AddressBlocks>| gateway::CreateRequest {
+                range: "edge".to_owned(),
+                port: one(2222),
+                described,
+                from,
+                ..Default::default()
+            };
+        over(
+            gateways.create(opening(long(), None)).await,
+            What::Name,
+            "gateway.create",
+        );
+        over(
+            gateways.create(opening(None, blocks())).await,
+            What::From,
+            "gateway.create",
+        );
+        over(
+            gateways
+                .create(gateway::CreateRequest {
+                    keys: vec![gateway::GatewayKey {
+                        key: KEY.to_owned(),
+                        name: Some("n".repeat(129)),
+                        ..Default::default()
+                    }],
+                    ..opening(None, None)
+                })
+                .await,
+            What::Name,
+            "gateway.create keys",
+        );
+        let made = gateways
+            .create(opening(named("ok"), None))
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            gateways
+                .update(gateway::UpdateRequest {
+                    gateway: made.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "gateway.update",
+        );
+        over(
+            gateways
+                .allow(gateway::AllowRequest {
+                    gateway: made.id.clone(),
+                    from: blocks(),
+                })
+                .await,
+            What::From,
+            "gateway.allow",
+        );
+        over(
+            gateways
+                .authorize(gateway::AuthorizeRequest {
+                    gateway: made.id.clone(),
+                    key: KEY.to_owned(),
+                    users: Vec::new(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "gateway.authorize",
+        );
+
+        let mut zones = ZoneClient::with_interceptor(api.clone(), proof.clone());
+        over(
+            zones
+                .create(zone::CreateRequest {
+                    domain: "limits.example".into(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "zone.create",
+        );
+        let zone = zones
+            .create(zone::CreateRequest {
+                domain: "limits.example".into(),
+                described: named("ok"),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            zones
+                .update(zone::UpdateRequest {
+                    zone: zone.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "zone.update",
+        );
+
+        let mut hosts = HostClient::with_interceptor(api.clone(), proof.clone());
+        let hosting =
+            |described: Option<Described>, from: Option<AddressBlocks>| host::CreateRequest {
+                hostname: "h.limits.example".to_owned(),
+                to: Some(HostTarget {
+                    machine: app.clone(),
+                    port: 80,
+                }),
+                described,
+                from,
+                ..Default::default()
+            };
+        over(
+            hosts.create(hosting(long(), None)).await,
+            What::Name,
+            "host.create",
+        );
+        over(
+            hosts.create(hosting(None, blocks())).await,
+            What::From,
+            "host.create",
+        );
+        let host = hosts
+            .create(hosting(named("ok"), None))
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            hosts
+                .update(host::UpdateRequest {
+                    host: host.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "host.update",
+        );
+        over(
+            hosts
+                .allow(host::AllowRequest {
+                    host: host.id.clone(),
+                    from: blocks(),
+                })
+                .await,
+            What::From,
+            "host.allow",
+        );
+
+        let mut certificates = CertificateClient::with_interceptor(api.clone(), proof.clone());
+        over(
+            certificates
+                .issue(certificate::IssueRequest {
+                    hostnames: vec!["c.limits.example".into()],
+                    issuer: "own".into(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "certificate.issue",
+        );
+        let issued = certificates
+            .issue(certificate::IssueRequest {
+                hostnames: vec!["c.limits.example".into()],
+                issuer: "own".into(),
+                described: named("ok"),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            certificates
+                .update(certificate::UpdateRequest {
+                    certificate: issued.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "certificate.update",
+        );
+
+        let mut secrets = SecretClient::with_interceptor(api.clone(), proof.clone());
+        over(
+            secrets
+                .create_store(secret::CreateStoreRequest {
+                    secrets: Default::default(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "secret.createStore",
+        );
+        let store = secrets
+            .create_store(secret::CreateStoreRequest {
+                secrets: [
+                    (
+                        "cert".to_owned(),
+                        include_bytes!("fixtures/certificate.pem").to_vec(),
+                    ),
+                    (
+                        "key".to_owned(),
+                        include_bytes!("fixtures/key.pem").to_vec(),
+                    ),
+                    ("password".to_owned(), b"p".to_vec()),
+                ]
+                .into(),
+                described: named("ok"),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            secrets
+                .update_store(secret::UpdateStoreRequest {
+                    store: store.id.clone(),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "secret.updateStore",
+        );
+        let reference = |name: &str| {
+            Some(virtax_machine::proto::SecretRef {
+                store: store.id.clone(),
+                name: name.to_owned(),
+            })
+        };
+        over(
+            certificates
+                .given(certificate::GivenRequest {
+                    certificate: reference("cert"),
+                    key: reference("key"),
+                    described: long(),
+                })
+                .await,
+            What::Name,
+            "certificate.given",
+        );
+
+        let mut registries = RegistryClient::with_interceptor(api.clone(), proof.clone());
+        let crediting = |described: Option<Described>| registry::CreateRequest {
+            registry: "registry.example.com".into(),
+            username: "u".into(),
+            password: Some(registry::create_request::Password::Secret(
+                virtax_machine::proto::SecretRef {
+                    store: store.id.clone(),
+                    name: "password".into(),
+                },
+            )),
+            described,
+        };
+        over(
+            registries.create(crediting(long())).await,
+            What::Name,
+            "registryCredential.create",
+        );
+        let credential = registries
+            .create(crediting(named("ok")))
+            .await
+            .unwrap()
+            .into_inner();
+        over(
+            registries
+                .update(registry::UpdateRequest {
+                    credential: credential.id.clone(),
+                    described: long(),
+                    ..Default::default()
+                })
+                .await,
+            What::Name,
+            "registryCredential.update",
+        );
+    })
+    .await
+    .expect("the test ends in time");
+}
+
+#[tokio::test]
+async fn a_given_certificate_is_read_from_its_two_secrets_and_refused_when_they_are_no_certificate_and_key()
+ {
+    use virtax_cluster::proto::NotACertificate;
+    use virtax_control_api::secret;
+    use virtax_control_api::secret::secret_client::SecretClient;
+    use virtax_machine::proto::{NoSuchSecret, SecretRef};
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-control"),
+            &["--config", config.to_str().unwrap()],
+        );
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let store = SecretClient::with_interceptor(api.clone(), proof.clone())
+            .create_store(secret::CreateStoreRequest {
+                secrets: [
+                    (
+                        "cert".to_owned(),
+                        include_bytes!("fixtures/certificate.pem").to_vec(),
+                    ),
+                    (
+                        "key".to_owned(),
+                        include_bytes!("fixtures/key.pem").to_vec(),
+                    ),
+                    ("nonsense".to_owned(), b"nonsense".to_vec()),
+                ]
+                .into(),
+                described: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let reference = |store: &str, name: &str| SecretRef {
+            store: store.to_owned(),
+            name: name.to_owned(),
+        };
+        let mut certificates = CertificateClient::with_interceptor(api.clone(), proof.clone());
+        let mut given = async |certificate: SecretRef, key: SecretRef| {
+            certificates
+                .given(certificate::GivenRequest {
+                    certificate: Some(certificate),
+                    key: Some(key),
+                    described: None,
+                })
+                .await
+        };
+
+        let made = given(reference(&store.id, "cert"), reference(&store.id, "key"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(made.hostnames, ["app.example.com", "*.preview.example.com"]);
+        assert_eq!(made.expires.unwrap().seconds, 2_111_447_210);
+
+        for (certificate, key) in [("key", "key"), ("cert", "cert"), ("nonsense", "key")] {
+            let refused = given(reference(&store.id, certificate), reference(&store.id, key))
+                .await
+                .expect_err("no certificate and key");
+            assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+            assert_eq!(
+                refused.message(),
+                "the secrets do not hold a certificate and the key that goes with it"
+            );
+            assert_eq!(
+                virtax_program::failure_detail::<NotACertificate>(
+                    &refused,
+                    "virtax.cluster.NotACertificate"
+                ),
+                Some(NotACertificate {
+                    certificate: Some(reference(&store.id, certificate)),
+                    key: Some(reference(&store.id, key)),
+                })
+            );
+        }
+
+        for (certificate, key, missing) in [
+            (
+                reference(&store.id, "cert"),
+                reference(&store.id, "none"),
+                reference(&store.id, "none"),
+            ),
+            (
+                reference("sto_none", "cert"),
+                reference(&store.id, "key"),
+                reference("sto_none", "cert"),
+            ),
+            (
+                reference(&store.id, "nonsense"),
+                reference(&store.id, "none"),
+                reference(&store.id, "none"),
+            ),
+        ] {
+            let refused = given(certificate, key).await.expect_err("no such secret");
+            assert_eq!(refused.code(), Code::NotFound, "{refused:?}");
+            assert_eq!(refused.message(), "no such secret");
+            assert_eq!(
+                virtax_program::failure_detail::<NoSuchSecret>(
+                    &refused,
+                    "virtax.machine.NoSuchSecret"
+                ),
+                Some(NoSuchSecret {
+                    secret: Some(missing),
+                })
+            );
+        }
+    })
+    .await
+    .unwrap();
+}

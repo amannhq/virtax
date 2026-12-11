@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
+import { InFold, useWrongFields } from "@/ui/form";
 import { cn } from "@/ui/lib/utils";
 import { motion } from "@/ui/tokens";
 
@@ -8,6 +9,24 @@ export function Fold({ title, now, changed = false, problem, children }: { title
   const inside = useRef<HTMLDivElement>(null);
   const id = useId();
   const turnedByPerson = useRef(false);
+  const around = useContext(InFold);
+  const { first, tell } = useWrongFields();
+  const wrong = first?.wrong;
+  const show = useCallback(() => {
+    around?.open();
+    setOpen(true);
+  }, [around]);
+  const held = useMemo(
+    () => ({
+      tell: ((id, at, said, opens) => {
+        tell(id, at, said, opens);
+        around?.tell(id, at, said);
+      }) as typeof tell,
+      open: show,
+    }),
+    [tell, around, show],
+  );
+  const says = problem ?? (wrong ? `${wrong.label}: ${wrong.says}` : undefined);
 
   useEffect(() => {
     if (problem) setOpen(true);
@@ -35,14 +54,14 @@ export function Fold({ title, now, changed = false, problem, children }: { title
         <ChevronRight aria-hidden className={cn("size-4 shrink-0 text-muted transition-transform", open && "rotate-90")} style={{ transitionDuration: `${motion.base}ms` }} />
         <span className="shrink-0 text-body font-medium text-text">{title}</span>
         {!open && (
-          <span className={cn("ml-auto flex min-w-0 items-center gap-xs text-body", problem ? "text-danger" : changed ? "text-text" : "text-muted")}>
-            {changed && !problem && <span aria-hidden className="size-[6px] shrink-0 rounded-round bg-accent" />}
-            <span className="truncate">{problem ?? now}</span>
+          <span className={cn("ml-auto flex min-w-0 items-center gap-xs text-body", says ? "text-danger" : changed ? "text-text" : "text-muted")}>
+            {changed && !says && <span aria-hidden className="size-[6px] shrink-0 rounded-round bg-accent" />}
+            <span className="truncate">{says ?? now}</span>
           </span>
         )}
       </button>
       <div id={id} ref={inside} hidden={!open} className={cn("pt-s pb-l pl-l", open && "animate-in fade-in-0")} style={{ animationDuration: `${motion.base}ms` }}>
-        {children}
+        <InFold.Provider value={held}>{children}</InFold.Provider>
       </div>
     </div>
   );

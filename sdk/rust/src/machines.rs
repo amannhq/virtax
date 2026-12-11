@@ -108,7 +108,7 @@ impl Machines {
             machine: id.into().into(),
         };
         let placed = self.client.services.machine.clone().get(request).await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// Every machine, or fewer when the list is narrowed.
@@ -133,6 +133,169 @@ impl MachineHandle {
     #[must_use]
     pub fn id(&self) -> &MachineId {
         &self.id
+    }
+
+    /// The serial port of a running machine: what arrives from `typed` is typed into it, and the answer is what it
+    /// writes, as it writes it. It works whatever runs inside, and for an efi machine it is the only way in beside
+    /// its nets.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchMachine`](crate::Missing::NoSuchMachine), [`Conflict::WrongPhase`](crate::Conflict::WrongPhase)
+    /// when it does not run, and [`Unavailable::Unreachable`](crate::Unavailable::Unreachable) when its worker does
+    /// not answer, at once or in the stream.
+    pub async fn console<S>(
+        &self,
+        typed: S,
+    ) -> Result<
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Vec<u8>, Error>> + Send>>,
+        Error,
+    >
+    where
+        S: tokio_stream::Stream<Item = Vec<u8>> + Send + 'static,
+    {
+        use tokio_stream::StreamExt;
+        let start = api::ConsoleRequest {
+            request: Some(api::console_request::Request::Machine(
+                self.id.clone().into(),
+            )),
+        };
+        let typed = typed.map(|bytes| api::ConsoleRequest {
+            request: Some(api::console_request::Request::Typed(api::Chunk { bytes })),
+        });
+        let written = self
+            .client
+            .services
+            .machine
+            .clone()
+            .console(tokio_stream::once(start).chain(typed))
+            .await?;
+        Ok(Box::pin(written.into_inner().map(|chunk| {
+            chunk.map(|chunk| chunk.bytes).map_err(Error::from)
+        })))
+    }
+
+    /// Runs a command inside the running machine: what `typed` gives is its input (bytes, a terminal's new size, a
+    /// signal, or the end of it), and the answer is what it writes as it writes it, ending with how it ended. A shell
+    /// with a terminal is one such command.
+    ///
+    /// # Errors
+    ///
+    /// [`Invalid::NotAsGiven`](crate::Invalid::NotAsGiven) for a timeout finer than a second, before anything is
+    /// sent; [`Invalid::NoSuchUser`](crate::Invalid::NoSuchUser); and
+    /// [`Missing::NoSuchMachine`](crate::Missing::NoSuchMachine), [`Conflict::NoInit`](crate::Conflict::NoInit),
+    /// [`Conflict::WrongPhase`](crate::Conflict::WrongPhase) or
+    /// [`Unavailable::Unreachable`](crate::Unavailable::Unreachable), at once or in the stream.
+    pub async fn exec<S>(
+        &self,
+        exec: crate::Exec,
+        typed: S,
+    ) -> Result<
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<crate::Written, Error>> + Send>>,
+        Error,
+    >
+    where
+        S: tokio_stream::Stream<Item = crate::Typed> + Send + 'static,
+    {
+        self.client.exec(self.id.clone(), exec, typed).await
+    }
+
+    /// A connection to a port or a socket inside the machine that travels over the machine's own channel: it works
+    /// for a machine with no net at all. What `sent` gives arrives there; the answer is what comes back.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NothingListens`](crate::Missing::NothingListens), and the machine's own refusals as
+    /// [`MachineHandle::exec`] has them.
+    pub async fn tunnel<S>(
+        &self,
+        to: crate::TunnelTo,
+        sent: S,
+    ) -> Result<
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Vec<u8>, Error>> + Send>>,
+        Error,
+    >
+    where
+        S: tokio_stream::Stream<Item = Vec<u8>> + Send + 'static,
+    {
+        self.client.tunnel(self.id.clone(), to, sent).await
+    }
+
+    /// What the machine's command has written since the machine started, or only its last `tail` lines, and then,
+    /// with `follow`, each line as it is written.
+    ///
+    /// # Errors
+    ///
+    /// The machine's own refusals as [`MachineHandle::exec`] has them.
+    pub async fn logs(
+        &self,
+        follow: bool,
+        tail: Option<u32>,
+    ) -> Result<
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<crate::Line, Error>> + Send>>,
+        Error,
+    > {
+        self.client.logs(self.id.clone(), follow, tail).await
+    }
+
+    /// One call to an operation of a guest service the machine has, its method named as gRPC names it: what `said`
+    /// gives is the request's messages, encoded, and the answer is the service's. The service opens no network port
+    /// for it.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchService`](crate::Missing::NoSuchService), and the machine's own refusals as
+    /// [`MachineHandle::exec`] has them.
+    pub async fn call<S>(
+        &self,
+        service: impl Into<String>,
+        method: impl Into<String>,
+        said: S,
+    ) -> Result<
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Vec<u8>, Error>> + Send>>,
+        Error,
+    >
+    where
+        S: tokio_stream::Stream<Item = Vec<u8>> + Send + 'static,
+    {
+        self.client
+            .call(self.id.clone(), service.into(), method.into(), said)
+            .await
+    }
+
+    /// How the machine's move goes, as the worker it is leaving tells it: where it stands now, then each step and
+    /// each round of its memory as it ends, with how much is left to send, and at the end how long the machine was
+    /// held still, or why the move was called off.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchMachine`](crate::Missing::NoSuchMachine), [`Conflict::NotMoving`](crate::Conflict::NotMoving)
+    /// when it is not moving, and [`Unavailable::Unreachable`](crate::Unavailable::Unreachable) when the worker does
+    /// not answer, at once or in the stream.
+    pub async fn moving(
+        &self,
+    ) -> Result<
+        std::pin::Pin<
+            Box<dyn tokio_stream::Stream<Item = Result<crate::MoveProgress, Error>> + Send>,
+        >,
+        Error,
+    > {
+        use tokio_stream::StreamExt;
+        let request = api::MovingRequest {
+            machine: self.id.clone().into(),
+        };
+        let progress = self.client.services.machine.clone().moving(request).await?;
+        Ok(Box::pin(progress.into_inner().map(|progress| {
+            progress
+                .map(crate::moving::MoveProgress::from_wire)
+                .map_err(Error::from)
+        })))
+    }
+
+    /// The files inside the machine, an oci machine, as its user sees them.
+    #[must_use]
+    pub fn fs(&self) -> crate::Fs {
+        crate::Fs::new(self.client.clone(), self.id.clone())
     }
 
     /// The machine as the cluster has it now.
@@ -261,7 +424,7 @@ impl MachineHandle {
             device: Some(device.into().wire()),
         };
         let placed = self.client.services.machine.clone().plug(request).await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// Takes the block or the net of this name away; a running machine sees it go. The disk stays.
@@ -276,7 +439,7 @@ impl MachineHandle {
             name: name.to_owned(),
         };
         let placed = self.client.services.machine.clone().unplug(request).await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// What the machine may send to the outside through the net of this name from now on.
@@ -291,7 +454,7 @@ impl MachineHandle {
             egress: Some(egress.wire()),
         };
         let placed = self.client.services.machine.clone().egress(request).await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// The names the net is found by on its network from now on, in place of the ones it had.
@@ -310,7 +473,7 @@ impl MachineHandle {
             names: names.into_iter().map(Into::into).collect(),
         };
         let placed = self.client.services.machine.clone().names(request).await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// What an oci machine's command is given from now on, in place of what it had.
@@ -330,7 +493,7 @@ impl MachineHandle {
             .clone()
             .environment(request)
             .await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// The guest services an oci machine uses from now on, in place of the ones it had.
@@ -353,7 +516,7 @@ impl MachineHandle {
             .clone()
             .services(request)
             .await?;
-        Ok(Machine::from_wire(placed.into_inner()))
+        Machine::from_wire(placed.into_inner())
     }
 
     /// The machine as it is now, then again each time something of it has changed, until it is removed.
@@ -576,7 +739,11 @@ sends!(ListMachines => Vec<Machine>, |this| {
     let mut request = this.request;
     request.matching = this.matching.wire();
     let list = this.client.services.machine.clone().list(request).await?;
-    Ok(list.into_inner().machines.into_iter().map(Machine::from_wire).collect())
+    list.into_inner()
+        .machines
+        .into_iter()
+        .map(Machine::from_wire)
+        .collect()
 });
 
 #[derive(Clone, Debug)]
@@ -823,7 +990,7 @@ macro_rules! created {
         sends!($builder => Machine, |this| {
             let (client, request) = this.into_request()?;
             let placed = client.services.machine.clone().create(request).await?;
-            Ok(Machine::from_wire(placed.into_inner()))
+            Machine::from_wire(placed.into_inner())
         });
     };
 }
@@ -852,7 +1019,7 @@ sends!(UpdateMachine => Machine, |this| {
         described: this.described.wire(),
     };
     let placed = this.client.services.machine.clone().update(request).await?;
-    Ok(Machine::from_wire(placed.into_inner()))
+    Machine::from_wire(placed.into_inner())
 });
 
 #[derive(Clone, Copy, Debug)]
@@ -1048,7 +1215,7 @@ sends!(Capture => Point, |this| {
         described: this.described.wire(),
     };
     let point = this.client.services.machine.clone().capture(request).await?;
-    Ok(Point::from_wire(point.into_inner()))
+    Point::from_wire(point.into_inner())
 });
 
 /// Moves a machine to another worker: [`MachineHandle::move_`]. `.await` it for the answer, or
@@ -1113,7 +1280,7 @@ impl Move {
 sends!(Move => Machine, |this| {
     let request = this.request()?;
     let placed = this.client.services.machine.clone().r#move(request).await?;
-    Ok(Machine::from_wire(placed.into_inner()))
+    Machine::from_wire(placed.into_inner())
 });
 
 /// Brings back a machine moved to a worker which has not run it: [`MachineHandle::back`].
@@ -1139,7 +1306,7 @@ sends!(Back => Machine, |this| {
         silent: this.silent.then_some(true),
     };
     let placed = this.client.services.machine.clone().back(request).await?;
-    Ok(Machine::from_wire(placed.into_inner()))
+    Machine::from_wire(placed.into_inner())
 });
 
 /// Changes a running machine's processors and memory to the totals given: [`MachineHandle::resize`].
@@ -1173,7 +1340,7 @@ sends!(Resize => Machine, |this| {
         memory: this.memory.map(|memory| memory.sent("memory")).transpose()?,
     };
     let placed = this.client.services.machine.clone().resize(request).await?;
-    Ok(Machine::from_wire(placed.into_inner()))
+    Machine::from_wire(placed.into_inner())
 });
 
 /// Gives a machine a disk under the next free name: [`MachineHandle::add_block`].
