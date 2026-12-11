@@ -520,7 +520,7 @@ impl Service for Api {
         if !virtax_cluster::rules::second(&state) {
             return Err(self.rules_not_agreed(&state, 2));
         }
-        let (Some(_), Some(on)) = (machine.arriving.as_ref(), machine.on.clone()) else {
+        let (Some(arriving), Some(on)) = (machine.arriving.clone(), machine.on.clone()) else {
             return Err(not_arriving(request.machine));
         };
         let silent = request.silent.unwrap_or(false);
@@ -574,6 +574,8 @@ impl Service for Api {
         }
         self.propose(Change::BringBack(virtax_cluster::proto::BringBack {
             machine: request.machine,
+            from: arriving.from,
+            to: on,
         }))
         .await
         .map_err(as_back_answers)

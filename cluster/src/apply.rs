@@ -1691,6 +1691,7 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
     if !crate::rules::second(state) {
         return Err(malformed("a change the agreed rules know"));
     }
+    let fifth = crate::rules::fifth(state);
     let (to, from, answer, disks) = change_machine(state, &back.machine, |machine| {
         let to = match (machine.arriving.is_some(), machine.on.clone()) {
             (true, Some(to)) => to,
@@ -1707,6 +1708,12 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
                 .into());
             }
         };
+        if fifth && !names_the_arrival(back, machine, &to) {
+            return Err(proto::NotArriving {
+                machine: back.machine.clone(),
+            }
+            .into());
+        }
         let Some(arriving) = machine.arriving.take() else {
             return Err(control_runs_there(&back.machine, &to));
         };
@@ -1732,6 +1739,16 @@ fn bring_back(state: &mut State, back: &proto::BringBack) -> Applied {
     }
     state.hand_over(&to, &from, &live);
     Ok(answer)
+}
+
+/// Whether `back` names the arrival `machine` is on: the worker it comes
+/// from and `to`, the one it arrives on.
+fn names_the_arrival(back: &proto::BringBack, machine: &proto::Placed, to: &str) -> bool {
+    machine
+        .arriving
+        .as_ref()
+        .is_some_and(|arriving| arriving.from == back.from)
+        && back.to == to
 }
 
 fn control_runs_there(machine: &str, on: &str) -> Refusal {

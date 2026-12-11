@@ -2316,11 +2316,17 @@ impl Cluster for Real {
         }
     }
 
-    async fn bring_back(&self, machine: &MachineId) -> Result<(), crate::cluster::Unbrought> {
+    async fn bring_back(
+        &self,
+        machine: &MachineId,
+        to: &NodeName,
+    ) -> Result<(), crate::cluster::Unbrought> {
         use crate::cluster::Unbrought;
         let change = cluster::Change {
             change: Some(cluster::change::Change::BringBack(cluster::BringBack {
                 machine: machine.0.clone(),
+                from: self.node().0.clone(),
+                to: to.0.clone(),
             })),
         };
         let proposer = Arc::clone(self.cluster.proposer());

@@ -355,6 +355,7 @@ impl Log {
             match self.dice.roll(3) {
                 0 => self.push(C::BringBack(proto::BringBack {
                     machine: machine.clone(),
+                    ..Default::default()
                 })),
                 _ => {
                     self.transition(&machine, model::Phase::Running, &to);
@@ -581,7 +582,10 @@ impl Log {
                             sequence: 0,
                         }));
                     }
-                    _ => self.push(C::BringBack(proto::BringBack { machine })),
+                    _ => self.push(C::BringBack(proto::BringBack {
+                        machine,
+                        ..Default::default()
+                    })),
                 }
             }
             15 => {
