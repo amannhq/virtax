@@ -64,24 +64,22 @@ fn block(name: &str, disk: &str) -> model::Device {
 /// A state shaped like staging's during the walk, `history` times what
 /// history leaves and `pool` times the segments.
 fn generated(history: usize, pool: usize) -> State {
-    let mut state = State::from(proto::State {
-        members: WORKERS
-            .iter()
-            .map(|name| {
-                member(proto::learner::Kind::Worker(proto::Worker {
-                    name: String::from(*name),
-                    ..Default::default()
-                }))
-            })
-            .chain(std::iter::once(member(proto::learner::Kind::Ingress(
-                proto::Ingress {
-                    name: String::from("virtax-ingress-0"),
-                    ..Default::default()
-                },
-            ))))
-            .collect(),
-        ..Default::default()
-    });
+    let members: Vec<proto::Member> = WORKERS
+        .iter()
+        .map(|name| {
+            member(proto::learner::Kind::Worker(proto::Worker {
+                name: String::from(*name),
+                ..Default::default()
+            }))
+        })
+        .chain(std::iter::once(member(proto::learner::Kind::Ingress(
+            proto::Ingress {
+                name: String::from("virtax-ingress-0"),
+                ..Default::default()
+            },
+        ))))
+        .collect();
+    let mut state = State::from(proto::State::default());
     let mut disk_layers: Vec<String> = Vec::new();
     let mut memory_layers: Vec<String> = Vec::new();
     for image in 0..IMAGES {
@@ -267,6 +265,10 @@ fn generated(history: usize, pool: usize) -> State {
             r#use: Some(r#use),
         });
     }
+    for member in members {
+        assert!(state.put::<crate::state::Members>(member).is_ok());
+    }
+    drop(state.take_touched());
     state
 }
 

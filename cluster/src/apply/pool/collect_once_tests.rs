@@ -8,7 +8,7 @@ use virtax_machine::proto::Phase;
 
 /// The collection as it was at f18a98c6, before it skipped what is empty and
 /// asked each layer once: the reference the cheaper one is compared against.
-fn collected_at_f18a98c6(state: &mut State) -> Vec<LayerWrite> {
+fn collected_at_f18a98c6(state: &mut State, members: &HashSet<String>) -> Vec<LayerWrite> {
     {
         let state = state.agreed_mut();
         let points: HashSet<&str, Quickly> = state
@@ -60,14 +60,6 @@ fn collected_at_f18a98c6(state: &mut State) -> Vec<LayerWrite> {
         points: &state.points,
         carried: &state.carried,
     });
-    let members: HashSet<&str, Quickly> = state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
-        .collect();
     let mut last: Option<(proto::StoredLayerName, bool)> = None;
     let mut holds = |layer: &proto::StoredLayerName| match &last {
         Some((seen, held)) if seen == layer => *held,
@@ -110,8 +102,8 @@ fn collected_at_f18a98c6(state: &mut State) -> Vec<LayerWrite> {
 }
 
 /// [`collected_at_f18a98c6`], its writes to the stored layers made.
-fn collect_at_f18a98c6(state: &mut State) {
-    let written = collected_at_f18a98c6(state);
+fn collect_at_f18a98c6(state: &mut State, members: &HashSet<String>) {
+    let written = collected_at_f18a98c6(state, members);
     for write in written {
         match write {
             LayerWrite::Delete(key) => {
@@ -192,8 +184,14 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
     for (_, pass) in passes {
         pass(state);
     }
+    let members: HashSet<String> = state
+        .table::<crate::state::Members>()
+        .in_order()
+        .filter_map(crate::state::member_name)
+        .map(String::from)
+        .collect();
     let mut before = state.clone();
-    collect_at_f18a98c6(&mut before);
+    collect_at_f18a98c6(&mut before, &members);
     let start = state.clone();
     let mut now = state.clone();
     collect(&mut now);

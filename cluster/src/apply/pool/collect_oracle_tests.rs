@@ -5,6 +5,7 @@ use super::*;
 /// functions and the references of 0d586ddf: the oracle every state is
 /// compared against.
 fn before(state: &mut State) {
+    let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
     {
         let state = state.agreed_mut();
         let points: HashSet<String> = state
@@ -41,7 +42,7 @@ fn before(state: &mut State) {
     }
     old_images::settle(state);
     old_images::forget_unmade(state);
-    let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
+
     let referenced = OldReferenced::of(state);
     for segment in &mut state.agreed_mut().segments {
         let free = match &segment.r#use {
@@ -100,12 +101,9 @@ fn before(state: &mut State) {
 
 fn members(state: &State) -> HashSet<&str> {
     state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
+        .table::<crate::state::Members>()
+        .in_order()
+        .filter_map(crate::state::member_name)
         .collect()
 }
 
@@ -425,10 +423,8 @@ fn held_once<K: crate::state::Held>(state: &mut State, row: K::Row) {
 }
 
 fn state(dice: &mut Dice) -> State {
-    let mut state = State::from(proto::State {
-        members: vec![worker("w1"), worker("w2")],
-        ..Default::default()
-    });
+    let mut state =
+        crate::state::members::with_members(proto::State::default(), [worker("w1"), worker("w2")]);
     for at in 0..dice.roll(40) {
         let r#use = match dice.roll(4) {
             0 => None,

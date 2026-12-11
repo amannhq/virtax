@@ -96,7 +96,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         vec![T::default()]
     }
     let mut rest = proto::State {
-        members: one(),
         machines: one(),
         networks: one(),
         disks: one(),
@@ -152,6 +151,10 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         account("c", "x", 3),
     ];
     let others = [
+        (
+            "members",
+            vec![super::members::worker("w1").encode_to_vec()],
+        ),
         ("volumes", vec![proto::Volume::default().encode_to_vec()]),
         (
             "layers",

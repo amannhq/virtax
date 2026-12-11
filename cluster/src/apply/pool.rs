@@ -272,7 +272,8 @@ pub fn collect(state: &mut State) -> Collected {
     super::images::forget_unmade(state);
     let volumes = state.table::<Volumes>().clone();
     let layers = state.table::<Layers>().clone();
-    let (changed, written) = collect_agreed(state.agreed_mut(), &volumes, &layers);
+    let members = state.table::<crate::state::Members>().clone();
+    let (changed, written) = collect_agreed(state.agreed_mut(), &volumes, &layers, &members);
     for write in written {
         match write {
             LayerWrite::Delete(key) => {
@@ -310,6 +311,7 @@ fn collect_agreed(
     state: &mut proto::State,
     volumes: &Table<Volumes>,
     layers: &Table<Layers>,
+    members: &Table<crate::state::Members>,
 ) -> (bool, Vec<LayerWrite>) {
     let mut changed = false;
     let referenced = Referenced::of(Referrers {
@@ -320,14 +322,6 @@ fn collect_agreed(
         points: &state.points,
         carried: &state.carried,
     });
-    let members: HashSet<&str, Quickly> = state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
-        .collect();
     let mut last: Option<(proto::StoredLayerName, bool)> = None;
     let mut holds = |layer: &proto::StoredLayerName| match &last {
         Some((seen, held)) if seen == layer => *held,
@@ -341,7 +335,7 @@ fn collect_agreed(
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed.layer.as_ref().is_some_and(|layer| !holds(layer)),
             Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
-                !holds(layer) && (!members.contains(held.by.as_str()) || named_first(layer))
+                !holds(layer) && (members.get(&held.by).is_none() || named_first(layer))
             }),
             Some(Use::Free(_)) | None => false,
         };
