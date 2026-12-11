@@ -222,7 +222,11 @@ impl<L: Listing> Listed<L> {
 
     /// The indexes of every row, each made in one go.
     fn indexed(&self) -> L::Indexes {
-        match L::Indexes::of(|| (0_u64..).zip(self.chunks.iter().flat_map(|chunk| chunk.iter()))) {
+        match L::Indexes::of(|| {
+            (0_u64..)
+                .zip(self.chunks.iter().flat_map(|chunk| chunk.iter()))
+                .map(|(position, row)| (position, row, position))
+        }) {
             Ok(indexes) => indexes,
             Err((_, never)) => match never {},
         }
