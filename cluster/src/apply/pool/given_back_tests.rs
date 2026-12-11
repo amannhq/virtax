@@ -4,6 +4,10 @@ use super::*;
 use proto::change::Change;
 use proto::reported::Reported;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn layer(name: &str) -> proto::StoredLayerName {
     proto::StoredLayerName {
         name: Some(Name::Disk(String::from(name))),
@@ -23,7 +27,7 @@ fn held(at: u64, by: &str, name: &str) -> proto::Segment {
 }
 
 fn give_back(state: &mut State, ats: &[u64]) {
-    let outcome = apply_to(
+    let outcome = apply(
         state,
         proto::Change {
             change: Some(Change::Reported(proto::Reported {

@@ -1,6 +1,10 @@
 use super::*;
 use prost::Message;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -15,7 +19,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
 }
 
 fn report(state: &mut State, reported: Reported) -> Outcome {
-    apply_to(
+    apply(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -26,7 +30,7 @@ fn report(state: &mut State, reported: Reported) -> Outcome {
 
 fn cluster() -> State {
     let mut state = State::default();
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -35,7 +39,7 @@ fn cluster() -> State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply_to(
+    done::<model::Network>(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -48,7 +52,7 @@ fn cluster() -> State {
 }
 
 fn disk(state: &mut State, id: &str) {
-    done::<model::Disk>(apply_to(
+    done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -102,7 +106,7 @@ fn create(id: &str, disk: &str, network: &str) -> proto::Change {
 #[test]
 fn creates_proposed_together_get_addresses_of_their_own() {
     let mut state = cluster();
-    done::<model::Network>(apply_to(
+    done::<model::Network>(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n2"),
@@ -123,7 +127,7 @@ fn creates_proposed_together_get_addresses_of_their_own() {
         .collect();
     let mut seen = std::collections::HashSet::new();
     for create in creates {
-        let placed: proto::Placed = done(apply_to(&mut state, create));
+        let placed: proto::Placed = done(apply(&mut state, create));
         let address = placed
             .shape
             .iter()
@@ -156,7 +160,7 @@ fn no_net_is_given_a_host_service_s_address() {
     let mut state = cluster();
     disk(&mut state, "d1");
     disk(&mut state, "d2");
-    let placed: proto::Placed = done(apply_to(
+    let placed: proto::Placed = done(apply(
         &mut state,
         with_kept(create("m1", "d1", "n1"), "", "10.64.0.2"),
     ));
@@ -164,7 +168,7 @@ fn no_net_is_given_a_host_service_s_address() {
         .find_map(|net| net.address.clone())
         .unwrap();
     assert_eq!(address, "10.64.0.3");
-    match apply_to(
+    match apply(
         &mut state,
         with_kept(create("m2", "d2", "n1"), "10.64.0.2", "10.64.0.2"),
     ) {

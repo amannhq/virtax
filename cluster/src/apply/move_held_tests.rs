@@ -2,6 +2,10 @@
 use super::*;
 use prost::Message;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -16,7 +20,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
 }
 
 fn report(state: &mut State, reported: Reported) -> Outcome {
-    apply_to(
+    apply(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -38,7 +42,7 @@ fn transition(state: &mut State, machine: &str, to: Phase) {
 
 fn cluster() -> State {
     let mut state = State::default();
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -47,7 +51,7 @@ fn cluster() -> State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply_to(
+    done::<model::Network>(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -89,7 +93,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
 }
 
 fn disk(state: &mut State, id: &str) {
-    done::<model::Disk>(apply_to(
+    done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -140,7 +144,7 @@ fn holder(state: &State, at: u64) -> Option<String> {
 #[test]
 fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker_it_moved_to() {
     let mut state = cluster();
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w2"),
@@ -151,11 +155,11 @@ fn the_segments_the_old_worker_holds_for_a_moved_machines_disks_go_to_the_worker
     ));
     disk(&mut state, "d1");
     disk(&mut state, "d2");
-    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     grant(&mut state, 0, "d1-live", "w1");
     grant(&mut state, 1 << 26, "d2-live", "w1");
-    done::<proto::Placed>(apply_to(
+    done::<proto::Placed>(apply(
         &mut state,
         change(Change::MoveMachine(proto::MoveMachine {
             machine: String::from("m1"),

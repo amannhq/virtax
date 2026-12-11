@@ -4,6 +4,10 @@
 
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 /// Settles drains as the build before did.
 fn settle_drains_before(state: &mut State) {
     let busy: HashSet<String> = state
@@ -256,7 +260,7 @@ fn a_free_address_is_the_one_picked_before_over_random_states() {
 }
 
 fn applied(state: &mut State, change: Change) -> Outcome {
-    apply_to(
+    apply(
         state,
         proto::Change {
             change: Some(change),

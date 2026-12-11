@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 const PHASES: [Phase; 4] = [
     Phase::Stopped,
     Phase::Running,
@@ -18,7 +22,7 @@ fn ok(outcome: Outcome) {
 }
 
 fn settled(mut state: State) -> State {
-    ok(apply_to(
+    ok(apply(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected {
             node: String::from("ctl-0"),
@@ -57,7 +61,7 @@ fn machine(id: &str, disk: &str, address: &str) -> proto::Change {
 fn base() -> State {
     let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
-        ok(apply_to(
+        ok(apply(
             &mut state,
             change(Change::Join(proto::JoinNode {
                 name: String::from(name),
@@ -67,7 +71,7 @@ fn base() -> State {
             })),
         ));
     }
-    ok(apply_to(
+    ok(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -77,7 +81,7 @@ fn base() -> State {
         })),
     ));
     for disk in ["d1", "d2"] {
-        ok(apply_to(
+        ok(apply(
             &mut state,
             change(Change::CreateDisk(proto::CreateDisk {
                 id: String::from(disk),
@@ -88,7 +92,7 @@ fn base() -> State {
                 base: format!("{disk}-base"),
             })),
         ));
-        ok(apply_to(
+        ok(apply(
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
@@ -100,8 +104,8 @@ fn base() -> State {
             })),
         ));
     }
-    ok(apply_to(&mut state, machine("m1", "d1", "10.1.0.2")));
-    ok(apply_to(&mut state, machine("m2", "d2", "10.1.0.3")));
+    ok(apply(&mut state, machine("m1", "d1", "10.1.0.2")));
+    ok(apply(&mut state, machine("m2", "d2", "10.1.0.3")));
     state
 }
 
@@ -120,7 +124,7 @@ fn report(by: &str, reported: Reported) -> proto::Reported {
 fn agrees(state: &State, reported: &proto::Reported) -> bool {
     let cheap = unchanged::by(state, reported);
     let mut after = state.clone();
-    let full = apply_to(&mut after, change(Change::Reported(reported.clone())));
+    let full = apply(&mut after, change(Change::Reported(reported.clone())));
     after.reported.clone_from(&state.reported);
     if let Some(cheap) = &cheap {
         assert_eq!(*cheap, full, "{reported:?} on {state:?}");
@@ -199,7 +203,7 @@ fn a_transition_is_skipped_only_when_applying_it_changes_nothing() {
 #[test]
 fn a_machine_that_runs_where_it_says_is_skipped_and_one_that_arrives_is_not() {
     let mut state = base();
-    ok(apply_to(
+    ok(apply(
         &mut state,
         change(Change::Reported(transition("", "m1", Phase::Running, "w1"))),
     ));
@@ -234,7 +238,7 @@ fn a_machine_that_runs_where_it_says_is_skipped_and_one_that_arrives_is_not() {
 #[test]
 fn a_report_from_a_worker_the_machine_is_not_on_is_refused_without_the_log() {
     let mut state = base();
-    ok(apply_to(
+    ok(apply(
         &mut state,
         change(Change::Reported(transition("", "m1", Phase::Running, "w1"))),
     ));

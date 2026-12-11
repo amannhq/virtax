@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -37,7 +41,7 @@ fn chain(state: &State, volume: &str) -> Vec<(String, bool)> {
 fn cluster() -> State {
     let mut state = State::default();
     for (name, at) in [("w0", "10.0.0.1"), ("w1", "10.0.0.2")] {
-        done(apply_to(
+        done(apply(
             &mut state,
             change(Change::Join(proto::JoinNode {
                 name: String::from(name),
@@ -46,7 +50,7 @@ fn cluster() -> State {
                 applies: None,
             })),
         ));
-        done(apply_to(
+        done(apply(
             &mut state,
             change(Change::Health(proto::FoundHealth {
                 node: String::from(name),
@@ -55,7 +59,7 @@ fn cluster() -> State {
         ));
     }
     for disk in ["d1", "d2"] {
-        done(apply_to(
+        done(apply(
             &mut state,
             change(Change::CreateDisk(proto::CreateDisk {
                 id: String::from(disk),
@@ -65,7 +69,7 @@ fn cluster() -> State {
                 ..Default::default()
             })),
         ));
-        done(apply_to(
+        done(apply(
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Ready(proto::ReadyDisk {
@@ -77,7 +81,7 @@ fn cluster() -> State {
             })),
         ));
     }
-    done(apply_to(
+    done(apply(
         &mut state,
         change(Change::CreateMachine(proto::CreateMachine {
             id: String::from("m1"),
@@ -95,7 +99,7 @@ fn cluster() -> State {
             ..Default::default()
         })),
     ));
-    done(apply_to(
+    done(apply(
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Transition(proto::Transition {
@@ -116,11 +120,11 @@ fn cluster() -> State {
 #[test]
 fn a_freeze_told_again_by_the_other_worker_after_a_capture_changes_nothing() {
     let mut state = cluster();
-    done(apply_to(&mut state, frozen("w0", 1, 1, "d1", "d1-2")));
+    done(apply(&mut state, frozen("w0", 1, 1, "d1", "d1-2")));
     let captured = chain(&state, "d1");
     assert_eq!(captured.last(), Some(&(String::from("d1-2"), true)));
     let before = state.clone();
-    let outcome = apply_to(&mut state, frozen("w1", 7, 1, "d1", "d1-1"));
+    let outcome = apply(&mut state, frozen("w1", 7, 1, "d1", "d1-1"));
     assert!(
         matches!(&outcome, Outcome::Refused(refusal) if refusal.detail_type == "virtax.cluster.NotItsVolume"),
         "{outcome:?}"
@@ -135,11 +139,11 @@ fn a_freeze_told_again_by_the_other_worker_after_a_capture_changes_nothing() {
 #[test]
 fn the_volume_s_own_worker_telling_an_old_freeze_again_changes_nothing() {
     let mut state = cluster();
-    done(apply_to(&mut state, frozen("w0", 1, 1, "d1", "d1-2")));
-    done(apply_to(&mut state, frozen("w0", 1, 2, "d1", "d1-3")));
+    done(apply(&mut state, frozen("w0", 1, 1, "d1", "d1-2")));
+    done(apply(&mut state, frozen("w0", 1, 2, "d1", "d1-3")));
     let current = chain(&state, "d1");
     for (sequence, live) in [(1, "d1-2"), (2, "d1-1"), (3, "d1-3")] {
-        done(apply_to(&mut state, frozen("w0", 2, sequence, "d1", live)));
+        done(apply(&mut state, frozen("w0", 2, sequence, "d1", live)));
         assert_eq!(
             chain(&state, "d1"),
             current,
@@ -152,17 +156,17 @@ fn the_volume_s_own_worker_telling_an_old_freeze_again_changes_nothing() {
 fn a_new_freeze_is_taken_from_the_volume_s_worker_from_the_worker_it_moves_to_and_for_a_volume_nobody_has()
  {
     let mut state = cluster();
-    done(apply_to(&mut state, frozen("w0", 1, 1, "d1", "d1-2")));
+    done(apply(&mut state, frozen("w0", 1, 1, "d1", "d1-2")));
     assert_eq!(
         chain(&state, "d1").last(),
         Some(&(String::from("d1-2"), true))
     );
-    done(apply_to(&mut state, frozen("w1", 1, 1, "d2", "d2-2")));
+    done(apply(&mut state, frozen("w1", 1, 1, "d2", "d2-2")));
     assert_eq!(
         chain(&state, "d2").last(),
         Some(&(String::from("d2-2"), true))
     );
-    done(apply_to(
+    done(apply(
         &mut state,
         change(Change::MoveMachine(proto::MoveMachine {
             machine: String::from("m1"),
@@ -170,7 +174,7 @@ fn a_new_freeze_is_taken_from_the_volume_s_worker_from_the_worker_it_moves_to_an
             ..Default::default()
         })),
     ));
-    done(apply_to(&mut state, frozen("w1", 1, 2, "d1", "d1-3")));
+    done(apply(&mut state, frozen("w1", 1, 2, "d1", "d1-3")));
     assert_eq!(
         chain(&state, "d1").last(),
         Some(&(String::from("d1-3"), true))

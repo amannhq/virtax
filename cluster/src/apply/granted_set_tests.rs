@@ -1,6 +1,10 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -62,7 +66,7 @@ fn state(taken: &[u64]) -> State {
             .is_ok_and(|before| before.is_none())
     );
     if !taken.is_empty() {
-        let held = apply_to(&mut state, granted("other", taken));
+        let held = apply(&mut state, granted("other", taken));
         assert!(matches!(held, Outcome::Done(_)), "{held:?}");
     }
     state
@@ -83,7 +87,7 @@ fn a_set_of_free_places_is_agreed_as_its_grants_one_by_one_and_any_other_set_cha
             &[6, 7, 0],
         ] {
             let mut whole = start.clone();
-            let outcome = apply_to(&mut whole, granted("live", set));
+            let outcome = apply(&mut whole, granted("live", set));
             let free = set.iter().all(|at| !taken.contains(at))
                 && set
                     .iter()
@@ -92,7 +96,7 @@ fn a_set_of_free_places_is_agreed_as_its_grants_one_by_one_and_any_other_set_cha
             if free {
                 let mut one_by_one = start.clone();
                 for at in set {
-                    let single = apply_to(&mut one_by_one, granted("live", &[*at]));
+                    let single = apply(&mut one_by_one, granted("live", &[*at]));
                     assert_eq!(single, outcome, "{set:?} after {taken:?}");
                 }
                 assert!(one_by_one == whole, "{set:?} after {taken:?}");
@@ -116,7 +120,7 @@ fn a_set_of_free_places_is_agreed_as_its_grants_one_by_one_and_any_other_set_cha
 #[test]
 fn a_single_grant_is_what_it_was() {
     let mut state = state(&[]);
-    let outcome = apply_to(&mut state, granted("live", &[3]));
+    let outcome = apply(&mut state, granted("live", &[3]));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     let held: Vec<u64> = state
         .segments

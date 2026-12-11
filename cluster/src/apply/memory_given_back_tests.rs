@@ -2,6 +2,10 @@
 use super::*;
 use prost::Message;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -16,7 +20,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
 }
 
 fn report(state: &mut State, reported: Reported) -> Outcome {
-    apply_to(
+    apply(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -38,7 +42,7 @@ fn transition(state: &mut State, machine: &str, to: Phase) {
 
 fn cluster() -> State {
     let mut state = State::default();
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -47,7 +51,7 @@ fn cluster() -> State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply_to(
+    done::<model::Network>(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -89,7 +93,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
 }
 
 fn disk(state: &mut State, id: &str) {
-    done::<model::Disk>(apply_to(
+    done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -167,7 +171,7 @@ fn running_with_layers(
     layers: &[(&str, u64)],
 ) {
     disk(state, disk_id);
-    done::<proto::Placed>(apply_to(state, efi_machine(machine, disk_id, address)));
+    done::<proto::Placed>(apply(state, efi_machine(machine, disk_id, address)));
     transition(state, machine, Phase::Running);
     let names: Vec<&str> = layers.iter().map(|(layer, _)| *layer).collect();
     regions(state, machine, &names);
@@ -234,7 +238,7 @@ fn a_replaced_layer_a_point_or_another_machine_has_under_it_stays() {
             live: String::from("p1-live"),
         })
         .collect();
-    let _ = apply_to(
+    let _ = apply(
         &mut state,
         change(Change::CaptureMachine(proto::CaptureMachine {
             machine: String::from("m1"),
@@ -263,7 +267,7 @@ fn a_replaced_layer_a_point_or_another_machine_has_under_it_stays() {
         }),
     ));
     disk(&mut state, "d2");
-    done::<proto::Placed>(apply_to(&mut state, efi_machine("m2", "d2", "10.1.0.3")));
+    done::<proto::Placed>(apply(&mut state, efi_machine("m2", "d2", "10.1.0.3")));
     transition(&mut state, "m2", Phase::Running);
     regions(&mut state, "m2", &["m1.b"]);
     grant(&mut state, 2 * SEGMENT, "m1.merged");

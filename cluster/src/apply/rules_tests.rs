@@ -7,6 +7,10 @@
 
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 struct Dice(u64);
 
 impl Dice {
@@ -196,8 +200,8 @@ fn a_run_of_changes_ends_in_the_same_state_under_rules_two_and_three() {
                 change: Some(change),
             };
             let (a, b) = (
-                apply_to(&mut second, change.clone()),
-                apply_to(&mut third, change),
+                apply(&mut second, change.clone()),
+                apply(&mut third, change),
             );
             assert_eq!(a, b, "seed {seed}, change {n}: the same answer");
             refused += usize::from(matches!(a, Outcome::Refused(_)));

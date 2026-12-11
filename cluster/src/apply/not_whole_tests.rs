@@ -5,6 +5,10 @@
 
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn held(by: &str, layer: &str) -> proto::Segment {
     proto::Segment {
         on: String::from("pool-a"),
@@ -156,7 +160,7 @@ fn a_layer_reported_whole_seals_every_place_held_for_it_whoever_holds_it() {
         None,
         vec![held("w1", "l0"), held("w3", "l0")],
     );
-    let outcome = apply_to(
+    let outcome = apply(
         &mut state,
         proto::Change {
             change: Some(Change::Reported(proto::Reported {

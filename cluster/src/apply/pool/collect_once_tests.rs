@@ -183,8 +183,7 @@ struct Seen {
 /// collections on the state the passes before the collection leave, and
 /// fails when they differ.
 fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
-    let applied = applied(state, change);
-    if applied.is_err() {
+    if applied(state, change).is_err() {
         return;
     }
     let (_, passes) = SETTLE
@@ -195,8 +194,8 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
     }
     let mut before = state.clone();
     collect_at_f18a98c6(&mut before);
-    let start = std::mem::take(state);
-    let mut now = start.clone();
+    let start = state.clone();
+    let mut now = state.clone();
     collect(&mut now);
     assert!(
         now == before,

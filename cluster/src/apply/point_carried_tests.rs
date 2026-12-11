@@ -2,6 +2,10 @@
 use super::*;
 use prost::Message;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -16,7 +20,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
 }
 
 fn report(state: &mut State, reported: Reported) -> Outcome {
-    apply_to(
+    apply(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -50,7 +54,7 @@ fn lets_go(state: &mut State, disk: &str) {
 
 fn cluster() -> State {
     let mut state = State::default();
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -59,7 +63,7 @@ fn cluster() -> State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply_to(
+    done::<model::Network>(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -101,7 +105,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
 }
 
 fn disk(state: &mut State, id: &str) {
-    done::<model::Disk>(apply_to(
+    done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -123,7 +127,7 @@ fn disk(state: &mut State, id: &str) {
 }
 
 fn ask(state: &mut State, asked: Change) {
-    match apply_to(state, change(asked)) {
+    match apply(state, change(asked)) {
         Outcome::Done(_) => {}
         Outcome::Refused(refusal) => panic!("refused: {refusal:?}"),
     }
@@ -191,7 +195,7 @@ fn state_at(state: &State, at: u64) -> &'static str {
 fn captured_while_hibernated() -> State {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     hibernated_again(&mut state, "m1.h1", 0);
     let disks = blocks(state.machines[0].shape.as_ref())
@@ -257,7 +261,7 @@ fn a_point_carried_on_a_hibernation_keeps_all_it_needs_whatever_its_machine_does
             .any(|point| point.id == "p1" && point.ready)
     );
     disk(&mut state, "p1-copy");
-    let made: proto::Placed = done(apply_to(
+    let made: proto::Placed = done(apply(
         &mut state,
         change(Change::CreateMachine(proto::CreateMachine {
             id: String::from("m2"),
@@ -287,7 +291,7 @@ fn a_point_carried_on_a_hibernation_keeps_all_it_needs_whatever_its_machine_does
 fn a_machine_waiting_to_start_from_a_point_that_is_gone_rests_stopped_and_says_why() {
     let mut state = captured_while_hibernated();
     disk(&mut state, "p1-copy");
-    done::<proto::Placed>(apply_to(
+    done::<proto::Placed>(apply(
         &mut state,
         change(Change::CreateMachine(proto::CreateMachine {
             id: String::from("m2"),
@@ -320,7 +324,7 @@ fn a_machine_waiting_to_start_from_a_point_that_is_gone_rests_stopped_and_says_w
     state.carried.clear();
     state.taken.retain(|taken| taken.point != "m1.h1");
     state.machines.retain(|machine| machine.id != "m1");
-    done::<proto::Noted>(apply_to(
+    done::<proto::Noted>(apply(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected::default())),
     ));

@@ -3,6 +3,10 @@ use super::*;
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn layer(name: Name) -> proto::StoredLayerName {
     proto::StoredLayerName { name: Some(name) }
 }
@@ -44,7 +48,7 @@ fn collected(mut state: State) -> State {
     let noop = proto::Change {
         change: Some(Change::LeaderElected(Default::default())),
     };
-    assert!(matches!(apply_to(&mut state, noop), Outcome::Done(_)));
+    assert!(matches!(apply(&mut state, noop), Outcome::Done(_)));
     state
 }
 

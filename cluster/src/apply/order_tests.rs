@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn waiting(by: &str, incarnation: u64, sequence: u64, why: &str) -> proto::Change {
     proto::Change {
         change: Some(Change::Reported(proto::Reported {
@@ -15,18 +19,18 @@ fn waiting(by: &str, incarnation: u64, sequence: u64, why: &str) -> proto::Chang
     }
 }
 
-fn machine() -> proto::State {
-    proto::State {
+fn machine() -> State {
+    State::from(proto::State {
         machines: vec![proto::Placed {
             id: String::from("m1"),
             on: Some(String::from("w1")),
             ..Default::default()
         }],
         ..Default::default()
-    }
+    })
 }
 
-fn why(state: &proto::State) -> Option<&str> {
+fn why(state: &State) -> Option<&str> {
     state.machines[0].waiting.as_deref()
 }
 

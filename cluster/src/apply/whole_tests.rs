@@ -8,6 +8,15 @@
 use super::*;
 use proto::segment::Use;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
+fn ruled(rules: u32, mut state: State) -> State {
+    state.rules = rules;
+    state
+}
+
 const LAYER: &str = "l0";
 
 fn change(change: Change) -> proto::Change {
@@ -94,7 +103,7 @@ fn uses(state: &State) -> Vec<(u64, Option<Use>)> {
 }
 
 fn is_whole(state: &State) -> bool {
-    crate::apply::listed_layers(state)
+    crate::apply::listed_layers(&state)
         .into_iter()
         .any(|known| known.whole && known.layer == Some(disk_layer(LAYER)))
 }
@@ -102,21 +111,13 @@ fn is_whole(state: &State) -> bool {
 /// Applies `report` at the third rules and at the fourth, both done and the
 /// layer whole by both, and answers the two states.
 fn third_and_fourth(state: &State, report: &proto::Change) -> (State, State) {
-    let mut third = {
-        let mut copy = state.clone();
-        copy.rules = 3;
-        copy
-    };
+    let mut third = ruled(3, state.clone());
     assert!(matches!(
-        apply_to(&mut third, report.clone()),
+        apply(&mut third, report.clone()),
         Outcome::Done(_)
     ));
-    let mut fourth = {
-        let mut copy = state.clone();
-        copy.rules = 4;
-        copy
-    };
-    let outcome = apply_to(&mut fourth, report.clone());
+    let mut fourth = ruled(4, state.clone());
+    let outcome = apply(&mut fourth, report.clone());
     assert!(
         matches!(outcome, Outcome::Done(_)),
         "never refused: {outcome:?}"
@@ -131,14 +132,10 @@ fn under_the_third_rules_the_places_change_nothing() {
         "w1",
         vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
     );
-    let mut named = {
-        let mut copy = state.clone();
-        copy.rules = 3;
-        copy
-    };
+    let mut named = ruled(3, state.clone());
     let mut plain = named.clone();
-    apply_to(&mut named, whole("w1", Some(&[1])));
-    apply_to(&mut plain, whole("w1", None));
+    apply(&mut named, whole("w1", Some(&[1])));
+    apply(&mut plain, whole("w1", None));
     assert!(named == plain);
     assert_eq!(uses(&named), [(1, sealed(LAYER)), (2, sealed(LAYER))]);
 }
@@ -244,13 +241,7 @@ fn a_named_place_of_another_layer_stays_that_layers_and_the_report_frees_nothing
             .is_ok_and(|before| before.is_none())
     );
     let (third, fourth) = third_and_fourth(&state, &whole("w1", Some(&[1, 2, 3])));
-    assert!(
-        third == {
-            let mut copy = fourth.clone();
-            copy.rules = 3;
-            copy
-        }
-    );
+    assert!(third == ruled(3, fourth.clone()));
     assert_eq!(
         uses(&fourth),
         [
@@ -274,13 +265,7 @@ fn no_places_named_or_none_said_or_no_reporter_seal_as_before() {
         whole("", Some(&[1])),
     ] {
         let (third, fourth) = third_and_fourth(&state, &report);
-        assert!(
-            third == {
-                let mut copy = fourth;
-                copy.rules = 3;
-                copy
-            }
-        );
+        assert!(third == ruled(3, fourth));
     }
 }
 
@@ -290,12 +275,8 @@ fn a_whole_told_twice_frees_only_what_was_granted_since_and_unnamed() {
         "w1",
         vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
     );
-    let mut fourth = {
-        let mut copy = state;
-        copy.rules = 4;
-        copy
-    };
-    apply_to(&mut fourth, whole("w1", Some(&[1, 2])));
+    let mut fourth = ruled(4, state);
+    apply(&mut fourth, whole("w1", Some(&[1, 2])));
     fourth.segments.push(place(3, held("w1", LAYER)));
     let again = change(Change::Reported(proto::Reported {
         sequence: 2,
@@ -304,7 +285,7 @@ fn a_whole_told_twice_frees_only_what_was_granted_since_and_unnamed() {
             _ => unreachable!(),
         }
     }));
-    assert!(matches!(apply_to(&mut fourth, again), Outcome::Done(_)));
+    assert!(matches!(apply(&mut fourth, again), Outcome::Done(_)));
     assert_eq!(
         uses(&fourth),
         [(1, sealed(LAYER)), (2, sealed(LAYER)), (3, free())],
@@ -343,7 +324,7 @@ fn a_live_layer_written_by_two_workers_in_turn_is_sealed_whole_when_the_second_n
     state.segments.push(place(3, held("w2", LAYER)));
     done_whole(&mut state, "w2", "d1-next");
     assert!(matches!(
-        apply_to(&mut state, whole("w2", Some(&[1, 2, 3]))),
+        apply(&mut state, whole("w2", Some(&[1, 2, 3]))),
         Outcome::Done(_)
     ));
     assert_eq!(
@@ -363,7 +344,7 @@ fn done_whole(state: &mut State, by: &str, live: &str) {
         sequence: 0,
         made_of: None,
     }));
-    assert!(matches!(apply_to(state, frozen), Outcome::Done(_)));
+    assert!(matches!(apply(state, frozen), Outcome::Done(_)));
 }
 
 #[test]
@@ -417,7 +398,7 @@ fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones(
             }],
         }),
     }));
-    assert!(matches!(apply_to(&mut state, report), Outcome::Done(_)));
+    assert!(matches!(apply(&mut state, report), Outcome::Done(_)));
     assert_eq!(
         uses(&state),
         [
@@ -495,21 +476,13 @@ fn point_with(segments: Vec<proto::Segment>) -> State {
 }
 
 fn kept_both(state: &State, report: &proto::Change) -> (State, State) {
-    let mut third = {
-        let mut copy = state.clone();
-        copy.rules = 3;
-        copy
-    };
+    let mut third = ruled(3, state.clone());
     assert!(matches!(
-        apply_to(&mut third, report.clone()),
+        apply(&mut third, report.clone()),
         Outcome::Done(_)
     ));
-    let mut fourth = {
-        let mut copy = state.clone();
-        copy.rules = 4;
-        copy
-    };
-    let outcome = apply_to(&mut fourth, report.clone());
+    let mut fourth = ruled(4, state.clone());
+    let outcome = apply(&mut fourth, report.clone());
     assert!(
         matches!(outcome, Outcome::Done(_)),
         "never refused: {outcome:?}"
@@ -526,11 +499,7 @@ fn a_points_kept_state_names_its_places_as_a_whole_layer_does() {
     let agree = point_with(vec![of_state("w1", held(), 1), of_state("w1", held(), 2)]);
     let (third, fourth) = kept_both(&agree, &kept_state(Some(&[1, 2])));
     assert!(
-        third == {
-            let mut copy = fourth.clone();
-            copy.rules = 3;
-            copy
-        },
+        third == ruled(3, fourth.clone()),
         "agreeing places: the same as before"
     );
     assert_eq!(uses(&fourth), [(1, sealed_state()), (2, sealed_state())]);
@@ -577,13 +546,7 @@ fn a_points_kept_state_names_its_places_as_a_whole_layer_does() {
         of_state("w1", held(), 3),
     ]);
     let (third, fourth) = kept_both(&others, &kept_state(Some(&[1, 2])));
-    assert!(
-        third == {
-            let mut copy = fourth.clone();
-            copy.rules = 3;
-            copy
-        }
-    );
+    assert!(third == ruled(3, fourth.clone()));
     assert_eq!(
         uses(&fourth),
         [
@@ -596,11 +559,7 @@ fn a_points_kept_state_names_its_places_as_a_whole_layer_does() {
 
     let (third, fourth) = kept_both(&unwritten, &kept_state(None));
     assert!(
-        third == {
-            let mut copy = fourth;
-            copy.rules = 3;
-            copy
-        },
+        third == ruled(3, fourth),
         "none named, as after a restart: sealed as before"
     );
 }

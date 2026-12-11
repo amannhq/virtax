@@ -1,6 +1,10 @@
 use super::*;
 use prost::Message;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -15,7 +19,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
 }
 
 fn report(state: &mut State, reported: Reported) -> Outcome {
-    apply_to(
+    apply(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -37,7 +41,7 @@ fn transition(state: &mut State, machine: &str, to: Phase) {
 
 fn cluster() -> State {
     let mut state = State::default();
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -46,7 +50,7 @@ fn cluster() -> State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply_to(
+    done::<model::Network>(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -88,7 +92,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
 }
 
 fn disk(state: &mut State, id: &str) {
-    done::<model::Disk>(apply_to(
+    done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -113,20 +117,20 @@ fn disk(state: &mut State, id: &str) {
 fn removing_a_machine_whose_worker_is_dead_leaves_its_disks_open_nowhere() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     assert_eq!(
         crate::apply::listed_volumes(&state)[0].open.as_deref(),
         Some("w1")
     );
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Health(proto::FoundHealth {
             node: String::from("w1"),
             found: proto::Found::Dead as i32,
         })),
     ));
-    done::<proto::Wanted>(apply_to(
+    done::<proto::Wanted>(apply(
         &mut state,
         change(Change::StopMachine(proto::StopMachine {
             machine: String::from("m1"),
@@ -134,7 +138,7 @@ fn removing_a_machine_whose_worker_is_dead_leaves_its_disks_open_nowhere() {
             grace: 0,
         })),
     ));
-    done::<proto::Removed>(apply_to(
+    done::<proto::Removed>(apply(
         &mut state,
         change(Change::RemoveMachine(proto::RemoveMachine {
             machine: String::from("m1"),

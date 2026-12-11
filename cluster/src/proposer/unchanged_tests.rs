@@ -1,7 +1,11 @@
 use super::*;
-use crate::apply::apply_to as apply;
+use crate::apply::{Outcome, apply_to};
 use crate::proto::{self, change, reported};
 use crate::state::State;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 
 fn waiting(sequence: u64, why: &str) -> Change {
     Change {
@@ -50,14 +54,14 @@ fn the_same_reason_said_a_hundred_times_is_one_entry_in_the_log() {
 #[test]
 fn a_report_says_its_kind_and_whether_it_is_newer_than_what_was_applied() {
     assert_eq!(report_kind(&waiting(1, "x")), Some("Waiting"));
-    let state = State::from(proto::State {
+    let state = proto::State {
         reported: vec![proto::ReportsUpTo {
             node: String::from("worker-0"),
             incarnation: 1,
             sequence: 5,
         }],
         ..Default::default()
-    });
+    };
     assert_eq!(crate::told::repeats(&state, &waiting(5, "x")), vec![true]);
     assert_eq!(crate::told::repeats(&state, &waiting(6, "x")), vec![false]);
 }

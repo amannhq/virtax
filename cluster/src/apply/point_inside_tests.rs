@@ -1,6 +1,10 @@
 use super::*;
 use prost::Message;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -15,7 +19,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
 }
 
 fn report(state: &mut State, reported: Reported) -> Outcome {
-    apply_to(
+    apply(
         state,
         change(Change::Reported(proto::Reported {
             reported: Some(reported),
@@ -37,7 +41,7 @@ fn transition(state: &mut State, machine: &str, to: Phase) {
 
 fn cluster() -> State {
     let mut state = State::default();
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w1"),
@@ -46,7 +50,7 @@ fn cluster() -> State {
             applies: None,
         })),
     ));
-    done::<model::Network>(apply_to(
+    done::<model::Network>(apply(
         &mut state,
         change(Change::CreateNetwork(proto::CreateNetwork {
             id: String::from("n1"),
@@ -88,7 +92,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
 }
 
 fn disk(state: &mut State, id: &str) {
-    done::<model::Disk>(apply_to(
+    done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
             id: String::from(id),
@@ -110,7 +114,7 @@ fn disk(state: &mut State, id: &str) {
 }
 
 fn capture(state: &mut State, point: &str) -> model::Point {
-    done(apply_to(
+    done(apply(
         state,
         change(Change::CaptureMachine(proto::CaptureMachine {
             machine: String::from("m1"),
@@ -159,7 +163,7 @@ fn ran() -> model::Inside {
 }
 
 fn remove(state: &mut State, machine: &str) {
-    done::<proto::Wanted>(apply_to(
+    done::<proto::Wanted>(apply(
         state,
         change(Change::StopMachine(proto::StopMachine {
             machine: String::from(machine),
@@ -168,7 +172,7 @@ fn remove(state: &mut State, machine: &str) {
         })),
     ));
     transition(state, machine, Phase::Stopped);
-    done::<proto::Removed>(apply_to(
+    done::<proto::Removed>(apply(
         state,
         change(Change::RemoveMachine(proto::RemoveMachine {
             machine: String::from(machine),
@@ -179,7 +183,7 @@ fn remove(state: &mut State, machine: &str) {
 fn template() -> State {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     state.machines[0].inside = Some(ran());
     transition(&mut state, "m1", Phase::Running);
     let point = capture(&mut state, "p1");
@@ -221,20 +225,14 @@ fn template() -> State {
 fn a_machine_from_a_point_whose_machine_is_gone_is_told_what_the_point_kept() {
     let mut state = template();
     remove(&mut state, "m1");
-    let made: proto::Placed = done(apply_to(
-        &mut state,
-        from_point("m2", "p1", "d2", "10.1.0.3"),
-    ));
+    let made: proto::Placed = done(apply(&mut state, from_point("m2", "p1", "d2", "10.1.0.3")));
     assert_eq!(made.inside, Some(ran()));
 }
 
 #[test]
 fn a_machine_from_a_point_keeps_what_it_was_told_when_the_point_s_machine_goes_after() {
     let mut state = template();
-    let made: proto::Placed = done(apply_to(
-        &mut state,
-        from_point("m2", "p1", "d2", "10.1.0.3"),
-    ));
+    let made: proto::Placed = done(apply(&mut state, from_point("m2", "p1", "d2", "10.1.0.3")));
     assert_eq!(made.inside, Some(ran()));
     remove(&mut state, "m1");
     let kept = state
@@ -248,7 +246,7 @@ fn a_machine_from_a_point_keeps_what_it_was_told_when_the_point_s_machine_goes_a
 #[test]
 fn a_machine_from_a_point_not_ready_yet_goes_on_the_worker_the_point_was_taken_on() {
     let mut state = template();
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
             name: String::from("w2"),
@@ -257,7 +255,7 @@ fn a_machine_from_a_point_not_ready_yet_goes_on_the_worker_the_point_was_taken_o
             applies: None,
         })),
     ));
-    done::<proto::Member>(apply_to(
+    done::<proto::Member>(apply(
         &mut state,
         change(Change::Capacity(proto::Capacity {
             node: String::from("w2"),
@@ -272,7 +270,7 @@ fn a_machine_from_a_point_not_ready_yet_goes_on_the_worker_the_point_was_taken_o
     if let Some(Change::CreateMachine(create)) = &mut elsewhere.change {
         create.on.clear();
     }
-    let other: proto::Placed = done(apply_to(&mut state, elsewhere));
+    let other: proto::Placed = done(apply(&mut state, elsewhere));
     assert_eq!(
         other.on.as_deref(),
         Some("w2"),
@@ -282,7 +280,7 @@ fn a_machine_from_a_point_not_ready_yet_goes_on_the_worker_the_point_was_taken_o
     if let Some(Change::CreateMachine(create)) = &mut made.change {
         create.on.clear();
     }
-    let placed: proto::Placed = done(apply_to(&mut state, made));
+    let placed: proto::Placed = done(apply(&mut state, made));
     assert_eq!(
         placed.on.as_deref(),
         Some("w1"),

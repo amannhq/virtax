@@ -1,5 +1,9 @@
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 const MIB: u64 = 1 << 20;
 
 fn not_a_step(now: u64, asked: u64, most: u64) -> model::NotAStep {
@@ -61,7 +65,7 @@ fn most_from_an_older_build(cpus: u32, memory: u64) -> model::MostGiven {
 
 fn shaped_from(most: model::MostGiven) -> Option<model::Most> {
     let mut state = State::default();
-    let joined = apply_to(
+    let joined = apply(
         &mut state,
         proto::Change {
             change: Some(Change::Join(proto::JoinNode {
@@ -108,7 +112,7 @@ fn shaped_from(most: model::MostGiven) -> Option<model::Most> {
             on: String::from("w1"),
         }),
     ] {
-        let outcome = apply_to(
+        let outcome = apply(
             &mut state,
             proto::Change {
                 change: Some(change),

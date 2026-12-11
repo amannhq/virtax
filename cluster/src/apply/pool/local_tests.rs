@@ -4,6 +4,10 @@ use super::*;
 use proto::change::Change;
 use proto::reported::Reported;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -56,7 +60,7 @@ fn held(at: u64, by: &str, layer: proto::StoredLayerName) -> proto::Segment {
 fn state() -> State {
     let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
-        let joined = apply_to(
+        let joined = apply(
             &mut state,
             change(Change::Join(proto::JoinNode {
                 name: String::from(name),
@@ -99,7 +103,7 @@ fn holders(state: &State) -> Vec<u64> {
 }
 
 fn local(state: &mut State, kept: &[proto::StoredLayerName]) -> Outcome {
-    apply_to(
+    apply(
         state,
         report(
             "w1",
@@ -131,11 +135,11 @@ fn a_memory_layer_s_place_is_given_back_by_the_worker_that_holds_it_and_only_by_
         )
     };
     assert!(matches!(
-        apply_to(&mut state, given("w1", 1)),
+        apply(&mut state, given("w1", 1)),
         Outcome::Done(_)
     ));
     assert!(matches!(
-        apply_to(&mut state, given("w1", 5)),
+        apply(&mut state, given("w1", 5)),
         Outcome::Done(_)
     ));
     assert_eq!(
@@ -206,7 +210,7 @@ fn a_layer_a_taken_entry_a_region_or_a_point_names_is_never_let_go() {
 #[test]
 fn a_local_report_names_its_worker() {
     let mut state = state();
-    let outcome = apply_to(
+    let outcome = apply(
         &mut state,
         change(Change::Reported(proto::Reported {
             reported: Some(Reported::Local(proto::reported::Local {
@@ -252,7 +256,7 @@ fn local_at(sequence: u64, agreed: u64, kept: &[proto::StoredLayerName]) -> prot
 #[test]
 fn a_grant_keeps_where_it_stands_among_its_worker_s_reports() {
     let mut state = state();
-    let outcome = apply_to(&mut state, granted("w1", 20, 6, memory("m-new")));
+    let outcome = apply(&mut state, granted("w1", 20, 6, memory("m-new")));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     let held = state
         .segments
@@ -268,16 +272,16 @@ fn a_grant_keeps_where_it_stands_among_its_worker_s_reports() {
 #[test]
 fn a_place_granted_after_the_reports_a_local_was_told_at_stays_held_whatever_the_local_names() {
     let mut state = state();
-    let outcome = apply_to(&mut state, granted("w1", 20, 6, memory("m-new")));
+    let outcome = apply(&mut state, granted("w1", 20, 6, memory("m-new")));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
-    let outcome = apply_to(&mut state, local_at(21, 19, &[]));
+    let outcome = apply(&mut state, local_at(21, 19, &[]));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     assert_eq!(
         holders(&state),
         [4, 5, 6],
         "the grant agreed after the storage told what it keeps stays held, the older half-saved places of w1 are let go"
     );
-    let outcome = apply_to(&mut state, local_at(22, 21, &[]));
+    let outcome = apply(&mut state, local_at(22, 21, &[]));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     assert_eq!(
         holders(&state),
@@ -289,9 +293,9 @@ fn a_place_granted_after_the_reports_a_local_was_told_at_stays_held_whatever_the
 #[test]
 fn a_grant_another_node_reported_for_a_worker_is_never_let_go_by_its_local() {
     let mut state = state();
-    let outcome = apply_to(&mut state, granted("ctl", 1, 6, memory("m-other")));
+    let outcome = apply(&mut state, granted("ctl", 1, 6, memory("m-other")));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
-    let outcome = apply_to(&mut state, local_at(30, 29, &[]));
+    let outcome = apply(&mut state, local_at(30, 29, &[]));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     assert_eq!(holders(&state), [4, 5, 6]);
 }
