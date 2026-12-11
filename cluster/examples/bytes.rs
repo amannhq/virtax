@@ -93,10 +93,11 @@ fn filled(
     }
     let mut oneofs = std::collections::BTreeSet::new();
     for field in descriptor.fields() {
-        if let Some(oneof) = field.containing_oneof() {
-            if !field.is_proto3_optional_kind() && !oneofs.insert(oneof.name().to_owned()) {
-                continue;
-            }
+        if let Some(oneof) = field.containing_oneof()
+            && !field.is_proto3_optional_kind()
+            && !oneofs.insert(oneof.name().to_owned())
+        {
+            continue;
         }
         let tag = format!("{tag}.{}", field.name());
         if field.is_map() {
@@ -249,10 +250,10 @@ fn main() {
                         list.push(one(&kind, &tag, 900 + i, maps, 0));
                         i += 1;
                     }
-                } else if let Kind::Message(m) = field.kind() {
-                    if !state.has_field(&field) {
-                        state.set_field(&field, Value::Message(filled(&m, &tag, 900, maps, 1)));
-                    }
+                } else if let Kind::Message(m) = field.kind()
+                    && !state.has_field(&field)
+                {
+                    state.set_field(&field, Value::Message(filled(&m, &tag, 900, maps, 1)));
                 }
             }
             cut(&mut state, maps);
