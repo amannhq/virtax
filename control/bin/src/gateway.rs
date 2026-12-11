@@ -75,6 +75,7 @@ impl Service for Api {
         crate::given::Given::given(&request)?;
         crate::limits::asked(request.port.as_ref())?;
         crate::limits::from(request.from.as_ref())?;
+        crate::limits::blocks(request.from.as_ref())?;
         let range = config(self.range(&request.range)?);
         let keys = request
             .keys
@@ -161,6 +162,7 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         crate::limits::from(request.from.as_ref())?;
+        crate::limits::blocks(request.from.as_ref())?;
         self.propose(Change::AllowGateway(AllowGateway {
             gateway: request.gateway,
             from: request.from,
@@ -222,9 +224,15 @@ impl Service for Api {
 
 /// The gateways a list answers, in the order they were made.
 fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Gateway> {
-    state
-        .table::<virtax_cluster::state::Gateways>()
-        .in_order()
+    use virtax_cluster::proto::KeptGateway;
+    use virtax_cluster::state::{GatewayByMachine, GatewayByRange, Gateways};
+    let gateways = state.table::<Gateways>();
+    let found: Box<dyn Iterator<Item = &KeptGateway>> = match (&request.machine, &request.range) {
+        (Some(machine), _) => Box::new(gateways.by_in_order::<GatewayByMachine>(machine..=machine)),
+        (None, Some(range)) => Box::new(gateways.by_in_order::<GatewayByRange>(range..=range)),
+        (None, None) => Box::new(gateways.in_order()),
+    };
+    found
         .filter_map(|kept| kept.gateway.clone())
         .filter(|gateway| {
             request

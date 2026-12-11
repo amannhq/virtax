@@ -10,8 +10,8 @@ use super::super::{Outcome, apply_noting};
 use super::*;
 use crate::state::table::{Field, Has, Index};
 use crate::state::{
-    GatewayByKey, GatewayByMachine, Gateways, Held, Kind, Listeners, Networks, PortByMachine,
-    Ports, Ranges, Rows, State, Table, Touched,
+    GatewayByKey, GatewayByMachine, GatewayByRange, Gateways, Held, Kind, Listeners, Networks,
+    PortByMachine, PortByRange, Ports, RangeByHolder, Ranges, Rows, State, Table, Touched,
 };
 use proto::change::Change;
 
@@ -95,6 +95,15 @@ fn holds(before: &State, after: &State, touched: &Touched, what: &str) {
     agrees::<Ports, PortByMachine>(after.table::<Ports>(), what);
     agrees::<Gateways, GatewayByMachine>(after.table::<Gateways>(), what);
     agrees::<Gateways, GatewayByKey>(after.table::<Gateways>(), what);
+    agrees::<Ports, PortByAddress>(after.table::<Ports>(), what);
+    agrees::<Gateways, GatewayByAddress>(after.table::<Gateways>(), what);
+    agrees::<Ranges, RangeByAddress>(after.table::<Ranges>(), what);
+    agrees::<Ranges, RangeByHolder>(after.table::<Ranges>(), what);
+    agrees::<Ranges, RangeByUse>(after.table::<Ranges>(), what);
+    agrees::<Ports, PortByRange>(after.table::<Ports>(), what);
+    agrees::<Gateways, GatewayByRange>(after.table::<Gateways>(), what);
+    agrees::<Listeners, ListenerByName>(after.table::<Listeners>(), what);
+    agrees::<Listeners, ListenerByAddress>(after.table::<Listeners>(), what);
     follows::<Networks>(before, after, touched, what);
     follows::<Ranges>(before, after, touched, what);
     follows::<Ports>(before, after, touched, what);
@@ -786,5 +795,42 @@ fn a_write_in_place_answers_the_row_it_wrote() {
         let outcome = applied(&mut state, change);
         eprintln!("checking {name}");
         check(&state, outcome);
+    }
+}
+
+/// A write in place of a port or a gateway that is not there is refused as
+/// no such port or no such gateway, naming the id asked for, and writes
+/// nothing.
+#[test]
+fn a_write_in_place_of_a_missing_port_or_gateway_is_refused_as_no_such_one() {
+    let cases = [
+        (
+            Change::UpdatePort(proto::UpdatePort {
+                port: String::from("p-9"),
+                described: named("web"),
+            }),
+            no_such_port("p-9"),
+        ),
+        (
+            Change::UpdateGateway(proto::UpdateGateway {
+                gateway: String::from("g-9"),
+                described: named("shell"),
+            }),
+            no_such_gateway("g-9"),
+        ),
+        (
+            Change::RevokeSshKey(proto::RevokeSshKey {
+                gateway: String::from("g-9"),
+                key: String::from("k-1"),
+            }),
+            no_such_gateway("g-9"),
+        ),
+    ];
+    for (change, refusal) in cases {
+        let mut state = to_change();
+        let kept = state.encode();
+        let said = refused(applied(&mut state, change));
+        assert_eq!(said, refusal);
+        assert_eq!(state.encode(), kept, "nothing is written");
     }
 }

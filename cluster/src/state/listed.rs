@@ -387,6 +387,10 @@ impl<L: Listing> Holding for Listed<L> {
             })
     }
 
+    /// A listing's key is its position, so its rows stand in the order of
+    /// their keys already: nothing to do at the raise to the fifth rules.
+    fn stand_by_key(&mut self) {}
+
     #[cfg(any(test, feature = "from-rest"))]
     /// The rows listed anew in the order `order` gives by their positions,
     /// each at its new position: a list's writes never take a row out, so

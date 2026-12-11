@@ -59,6 +59,7 @@ impl Service for Api {
         crate::given::Given::given(&request)?;
         crate::limits::pointed(request.to.as_ref().map(|to| to.port))?;
         crate::limits::from(request.from.as_ref())?;
+        crate::limits::blocks(request.from.as_ref())?;
         let state = self.state();
         if request.to.is_none() && !virtax_cluster::rules::second(&state) {
             return Err(self.rules_not_agreed(&state, 2));
@@ -101,11 +102,26 @@ impl Service for Api {
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        let state = self.state();
+        let table = state.table::<virtax_cluster::state::Hosts>();
+        let hosts: Vec<&virtax_cluster::proto::Host> =
+            match (&request.machine, &request.certificate) {
+                (Some(machine), _) => table
+                    .by_in_order::<virtax_cluster::state::HostByMachine>(
+                        machine.clone()..=machine.clone(),
+                    )
+                    .collect(),
+                (None, Some(certificate)) => table
+                    .by_in_order::<virtax_cluster::state::HostByCertificate>(
+                        certificate.clone()..=certificate.clone(),
+                    )
+                    .collect(),
+                (None, None) => table.in_order().collect(),
+            };
+        let hosts = state.in_taken_order::<virtax_cluster::state::Hosts>(hosts.into_iter());
         Ok(Response::new(ListAnswer {
-            hosts: self
-                .state()
-                .table::<virtax_cluster::state::Hosts>()
-                .in_order()
+            hosts: hosts
+                .into_iter()
                 .filter(|&host| {
                     request.machine.as_ref().is_none_or(|machine| {
                         host.to.as_ref().is_some_and(|to| to.machine == *machine)
@@ -166,6 +182,7 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         crate::limits::from(request.from.as_ref())?;
+        crate::limits::blocks(request.from.as_ref())?;
         self.propose(Change::AllowHost(AllowHost {
             host: request.host,
             from: request.from,

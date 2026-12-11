@@ -168,7 +168,7 @@ const requests: Record<string, { impl: string } | { fields: string[] }> = Object
 
 /** What the fake serves and does not yet check field by field as control does: each is named here, so that a request given.rs starts to check is never left unseen. */
 const notModelled = new Set([
-  "Machine.Create", "Machine.List", "Machine.Move", "Machine.Resize", "Machine.Plug", "Machine.Unplug", "Machine.Names", "Machine.Egress",
+  "Machine.Create", "Machine.List", "Machine.Move", "Machine.Resize", "Machine.Plug", "Machine.Unplug", "Machine.Egress",
   "Inside.Environment", "Inside.Services", "Fs.Rename", "Host.List", "Host.Certify", "Port.List", "Zone.Unset",
   "Certificate.Given", "Certificate.Issue", "Certificate.List", "Network.Create", "Point.List", "Disk.Create", "Disk.FromImage", "Disk.Grow",
   "Secret.CreateStore", "Secret.Set", "Secret.SetAll", "Secret.Remove", "Secret.Get", "Cluster.Join", "Cluster.Events",
@@ -378,16 +378,16 @@ test("with two fields that sit side by side in the fake's table both left out, t
   }
 });
 
-test("a from that is no address block is refused where control's apply judges it: after the target, before the port, the certificate or the range's port", async () => {
-  const machine = await aMachine();
-  const net = machine.devices.find((device) => device.kind === "net")!.name;
-  const malformed = { class: "invalid", code: "malformed", what: "address blocks such as 203.0.113.0/28" };
-  expect(await failure(client.port.allocate({ range: "public", protocol: "tcp", port: 50000, from: ["x"] }))).toMatchObject(malformed);
-  expect(await failure(client.port.allocate({ range: "web", protocol: "tcp", to: { machine, net, port: 80 }, from: ["10.0.0.0/33"] }))).toMatchObject(malformed);
-  expect(await failure(client.port.allocate({ range: "web", protocol: "tcp", to: { machine: "mch_none", net, port: 80 }, from: ["x"] }))).toMatchObject({ code: "no-such-machine" });
-  expect(await failure(client.host.create({ hostname: "a.example.com", to: { machine, port: 80 }, certificate: "crt_none", from: ["x"] }))).toMatchObject(malformed);
-  expect(await failure(client.host.create({ hostname: "a.example.com", to: { machine: "mch_none", port: 80 }, from: ["x"] }))).toMatchObject({ code: "no-such-machine" });
-  expect(await failure(client.gateway.create({ range: "public", port: 50000, to: machine, from: ["x"] }))).toMatchObject(malformed);
+test("a from that is no address block is refused at the door as NotABlock, naming the first, before anything is looked up, by every operation that takes blocks", async () => {
+  const from = ["198.51.100.7", "203.0.113.0/28", "203.0.113.0/33", "x"];
+  const notABlock = { class: "invalid", code: "not-a-block", block: "203.0.113.0/33", message: "this is not a block of addresses" };
+  expect(await failure(client.port.allocate({ range: "nowhere", protocol: "tcp", from }))).toEqual(notABlock);
+  expect(await failure(client.port.allow("prt_none", from))).toEqual(notABlock);
+  expect(await failure(client.gateway.create({ range: "nowhere", to: "mch_none", from }))).toEqual(notABlock);
+  expect(await failure(client.gateway.allow("gtw_none", from))).toEqual(notABlock);
+  expect(await failure(client.host.create({ hostname: "a.example.com", to: { machine: "mch_none", port: 80 }, certificate: "crt_none", from }))).toEqual(notABlock);
+  expect(await failure(client.host.allow("hst_none", from))).toEqual(notABlock);
+  expect(await failure(client.port.allow("prt_none", ["192.0.2.0/24", "192.0.2.7/24"]))).toMatchObject({ code: "no-such-port" });
   expect((await client.port.allocate({ range: "public", protocol: "tcp", from: ["192.0.2.0/24", "2001:db8::/32", "192.0.2.7"] })).from).toEqual(["192.0.2.0/24", "2001:db8::/32", "192.0.2.7"]);
 });
 
@@ -758,5 +758,28 @@ test("the fake takes a given certificate only with its own key, of a kind the in
   }
   for (const [certificate, key] of [["rsa", "rsa2.key"], ["ed25519", "ed25519b.key"], ["rsa", "p256.key"], ["p384", "ed25519.key"], ["ed25519", "rsa.key"], ["p521", "p521.key"], ["rsa1024", "rsa1024.key"]]) {
     expect([certificate, key, ((await failure(pair(certificate!, key!))) as { code: string }).code]).toEqual([certificate, key, "not-a-certificate"]);
+  }
+});
+
+test("a net's given address no net may have is refused at the door, on a network with a range and on one without", async () => {
+  const from = await client.image.oci("docker.io/library/alpine:3");
+  const ranged = await client.network.create({ range: "10.232.100.0/24" });
+  const plain = await client.network.create({});
+  const cases: [typeof ranged, string, string[], string][] = [
+    [ranged, "10.232.100.0/24", ["10.232.100.0", "10.232.100.1", "10.232.100.255", "10.232.101.7"], "10.232.100.7"],
+    [plain, "10.232.0.0/16", ["10.232.0.0", "10.232.0.1", "10.232.255.255", "192.0.2.1"], "10.232.200.7"],
+  ];
+  for (const [network, range, refused, fits] of cases) {
+    for (const ip of refused) {
+      expect(await failure(client.machine.create({ cpus: 1, memory: GiB(1), from, devices: [client.machine.device.net({ network, ip })] }))).toEqual({
+        class: "invalid",
+        code: "not-of-the-network",
+        address: ip,
+        range,
+        message: "the address is not one of the network's range",
+      });
+    }
+    const machine = await client.machine.create({ cpus: 1, memory: GiB(1), from, devices: [client.machine.device.net({ network, ip: fits })] });
+    expect(machine.devices.find((device) => device.kind === "net")).toMatchObject({ ip: fits });
   }
 });
