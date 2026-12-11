@@ -523,6 +523,7 @@ const OTHER_THINGS: &[(&str, &str)] = &[
     ("worker/network/try/src/main.rs", "ports"),
     ("worker/network/src/entries.rs", "ports"),
     ("control/bin/src/limits.rs", "ports"),
+    ("control/bin/tests/not_given.rs", "ports"),
     ("sdk/rust/tests/requests.rs", "ports"),
     ("sdk/rust/src/machine.rs", "ports"),
     // what the API answers of networks, ranges, ports and gateways, and the SDK's fake of it
