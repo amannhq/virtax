@@ -460,7 +460,10 @@ fn a_write_under_a_key_other_than_the_place_it_writes_is_refused() {
 }
 
 #[test]
-fn one_write_of_a_place_allocates_the_same_however_many_places_are_listed() {
+fn one_write_of_a_place_allocates_no_more_than_a_path_through_each_index() {
+    // A set changes the old and the new value's entry in each of the two
+    // indexes, each through an outer and an inner tree: 8 paths.
+    const PATHS: u64 = 8;
     use crate::state::tests::allocations::counted;
     let mut made = Vec::new();
     for listed in [1_000_u64, 20_000, 400_000] {
@@ -473,10 +476,15 @@ fn one_write_of_a_place_allocates_the_same_however_many_places_are_listed() {
         });
         made.push((set, pushed));
     }
+    let doublings = [0_u64, 5, 5];
     assert!(
         made.windows(2)
-            .all(|pair| pair[1].0 <= pair[0].0 + 2 && pair[1].1 <= pair[0].1 + 2),
-        "a write's allocations do not grow with the places listed (set, push at 1,000 / 20,000 / 400,000): {made:?}"
+            .zip(&doublings[1..])
+            .all(|(pair, doublings)| {
+                let most = PATHS * 2 * doublings;
+                pair[1].0 <= pair[0].0 + most && pair[1].1 <= pair[0].1 + most
+            }),
+        "a write's allocations grow at most by a red-black path through each index a write changes, two nodes a doubling, never with the places listed (set, push at 1,000 / 20,000 / 400,000): {made:?}"
     );
 }
 
@@ -721,5 +729,202 @@ fn a_chunk_filled_past_a_few_places_is_found_as_a_scan_finds_it_in_every_copy() 
                 "a copy taken before the chunk changed form"
             );
         }
+    }
+}
+
+type Scanned = (
+    Vec<(super::LayerKey, Vec<u64>)>,
+    Vec<((String, Option<super::LayerKey>), Vec<u64>)>,
+);
+
+/// The places' indexes as a scan of every place works them out.
+fn scanned(places: &Places) -> Scanned {
+    let mut by_layer = std::collections::BTreeMap::<super::LayerKey, Vec<u64>>::new();
+    let mut by_holder =
+        std::collections::BTreeMap::<(String, Option<super::LayerKey>), Vec<u64>>::new();
+    for (position, place) in places.positioned() {
+        match &place.r#use {
+            Some(Use::Held(held)) => {
+                let layer = held.layer.as_ref().map(super::LayerKey::of);
+                if let Some(layer) = layer.clone() {
+                    by_layer.entry(layer).or_default().push(position);
+                }
+                by_holder
+                    .entry((held.by.clone(), layer))
+                    .or_default()
+                    .push(position);
+            }
+            Some(Use::Sealed(sealed)) => {
+                if let Some(layer) = sealed.layer.as_ref() {
+                    by_layer
+                        .entry(super::LayerKey::of(layer))
+                        .or_default()
+                        .push(position);
+                }
+            }
+            Some(Use::Free(_)) | None => {}
+        }
+    }
+    (
+        by_layer.into_iter().collect(),
+        by_holder.into_iter().collect(),
+    )
+}
+
+fn drawn_use(dice: &mut Dice) -> Option<Use> {
+    let layer = |dice: &mut Dice| match dice.roll(5) {
+        0 => None,
+        1 => Some(proto::StoredLayerName { name: None }),
+        2 => Some(proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::Memory(format!(
+                "m{}",
+                dice.roll(3)
+            ))),
+        }),
+        3 => Some(proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::State(format!(
+                "p{}",
+                dice.roll(3)
+            ))),
+        }),
+        _ => Some(proto::StoredLayerName {
+            name: Some(proto::stored_layer_name::Name::Disk(format!(
+                "d{}",
+                dice.roll(4)
+            ))),
+        }),
+    };
+    match dice.roll(5) {
+        0 => None,
+        1 => free(),
+        2 => Some(Use::Sealed(proto::segment::Sealed { layer: layer(dice) })),
+        _ => Some(Use::Held(proto::segment::Held {
+            by: format!("w{}", dice.roll(3)),
+            layer: layer(dice),
+            incarnation: dice.roll(3),
+            sequence: dice.roll(9),
+        })),
+    }
+}
+
+#[test]
+fn the_places_indexes_agree_with_a_scan_after_every_write_and_in_every_copy() {
+    for seed in 1..=16_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let rows: Vec<proto::Segment> = (0..dice.roll(80))
+            .map(|n| {
+                let r#use = drawn_use(&mut dice);
+                place("storage-1", n * GRID, r#use)
+            })
+            .collect();
+        let mut places: Places = rows.into_iter().collect();
+        let mut copies = Vec::new();
+        for step in 0..300 {
+            match dice.roll(4) {
+                0 => {
+                    let at = dice.roll(200) * GRID;
+                    let r#use = drawn_use(&mut dice);
+                    places.push(place("storage-2", at, r#use));
+                }
+                1 => copies.push((places.clone(), scanned(&places))),
+                _ if places.listed() > 0 => {
+                    let position = dice.roll(places.listed());
+                    let r#use = drawn_use(&mut dice);
+                    set_use(&mut places, position, r#use);
+                }
+                _ => {}
+            }
+            let (by_layer, by_holder) = scanned(&places);
+            assert_eq!(
+                places.entries::<super::ByLayer>(),
+                by_layer,
+                "seed {seed} step {step}"
+            );
+            assert_eq!(
+                places.entries::<super::ByHolder>(),
+                by_holder,
+                "seed {seed} step {step}"
+            );
+        }
+        for (copy, (by_layer, by_holder)) in copies {
+            assert_eq!(copy.entries::<super::ByLayer>(), by_layer);
+            assert_eq!(copy.entries::<super::ByHolder>(), by_holder);
+        }
+    }
+}
+
+#[test]
+fn places_written_together_are_what_writing_them_one_at_a_time_makes() {
+    for seed in 1..=32_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let listed = 1 + dice.roll(300);
+        let mut together = State::from_ordered(around(), some_places(listed));
+        let _ = together.take_touched();
+        let mut one_by_one = together.clone();
+        let uses: Vec<(u64, Option<Use>)> = (0..dice.roll(200))
+            .map(|_| {
+                let position = dice.roll(listed + 5);
+                let r#use = match dice.roll(4) {
+                    0 => free(),
+                    1 => held("w2", &format!("d{}", dice.roll(3))),
+                    2 => None,
+                    _ => Some(Use::Sealed(proto::segment::Sealed {
+                        layer: Some(proto::StoredLayerName {
+                            name: Some(proto::stored_layer_name::Name::Disk(String::from("d1"))),
+                        }),
+                    })),
+                };
+                (position, r#use)
+            })
+            .collect();
+        together.use_places(uses.clone());
+        for (position, r#use) in uses {
+            one_by_one.use_place(position, r#use);
+        }
+        assert_eq!(together.encode(), one_by_one.encode(), "seed {seed}");
+        assert_eq!(together.derived(), one_by_one.derived(), "seed {seed}");
+        assert_eq!(
+            together.take_touched().of::<PoolPlaces>(),
+            one_by_one.take_touched().of::<PoolPlaces>(),
+            "seed {seed}"
+        );
+    }
+}
+
+#[test]
+fn a_layer_s_places_written_in_one_change_copy_each_chunk_of_them_once() {
+    use crate::state::tests::allocations::counted;
+    let places: u64 = 640;
+    let layer = proto::StoredLayerName {
+        name: Some(proto::stored_layer_name::Name::Disk(String::from("d1"))),
+    };
+    let mut state = State::from_ordered(
+        around(),
+        (0..places)
+            .map(|n| place("storage-1", n * GRID, held("w1", "d1")))
+            .collect::<Vec<_>>(),
+    );
+    let _ = state.take_touched();
+    let handed: std::collections::HashSet<proto::StoredLayerName> =
+        [layer.clone()].into_iter().collect();
+    let writes: [(&str, Box<dyn Fn(&mut State)>); 3] = [
+        (
+            "hand_over",
+            Box::new(|state| state.hand_over("w1", "w2", &handed)),
+        ),
+        ("seal_layer", Box::new(|state| state.seal_layer(&layer))),
+        (
+            "free_layer",
+            Box::new(|state| state.free_layer(&layer, true)),
+        ),
+    ];
+    for (name, write) in writes {
+        let mut written = state.clone();
+        let made = counted(|| write(&mut written));
+        println!("{name}: {made} allocations for {places} places");
+        assert!(
+            made <= 32 * places,
+            "{name} of {places} places made {made} allocations: a chunk of 64 places is copied for each place it writes"
+        );
     }
 }

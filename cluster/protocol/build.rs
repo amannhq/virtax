@@ -65,6 +65,7 @@ const HELD: &[&str] = &[
     "segments",
     "layers",
     "taken",
+    "regions",
     "sessions",
     "attempts",
     "pairings",

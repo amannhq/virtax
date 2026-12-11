@@ -9,8 +9,8 @@ use crate::state::{
     AskOn, AskedOn, ByDisk, ByHidden, ByMachine, CallOff, CallsOff, Carried, CarriedPoint,
     Certificates, ControlApplied, ControlApplies, ControlBuild, ControlBuilds, Credentials, Disks,
     Keys, LayerKey, Layers, Listeners, Machines, Members, Networks, PointOn, Points, PointsOn,
-    Pools, Ranges, State, Stores, Taken, VolumeByHolder, VolumeByLayer, Volumes, is_worker,
-    member_name,
+    Pools, Ranges, Region, Regions, State, Stores, Taken, VolumeByHolder, VolumeByLayer, Volumes,
+    is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -560,8 +560,7 @@ fn forget_called_off(state: &mut State) {
 fn forget_disks_waiting(state: &mut State) {
     let waiting: Vec<String> = state
         .table::<Disks>()
-        .in_order()
-        .filter(|disk| disk.ready && disk.waiting.is_some())
+        .waiting()
         .map(|disk| disk.id.clone())
         .collect();
     for id in waiting {
@@ -1142,6 +1141,19 @@ fn settle_drains(state: &mut State) {
 /// servers takes out before it writes them again.
 fn listeners(state: &State) -> Vec<proto::Listener> {
     state.table::<Listeners>().in_order().cloned().collect()
+}
+
+/// Takes every region of `machine` out, as a retain of the list did: every
+/// row under the machine's keys, whatever their ordinals.
+pub(crate) fn forget_regions(state: &mut State, machine: &str) {
+    let keys: Vec<(String, u64)> = state
+        .table::<Regions>()
+        .scan((machine.to_owned(), 0)..=(machine.to_owned(), u64::MAX))
+        .map(<Regions as crate::state::Kind>::key)
+        .collect();
+    for key in keys {
+        state.delete::<Regions>(&key);
+    }
 }
 
 fn fresh_id(state: &State, id: &str) -> Result<(), Refusal> {
@@ -1974,8 +1986,8 @@ fn settle_copies(state: &mut State) {
     let making = state.table::<crate::state::Makings>();
     let waiting: Vec<&model::Disk> = state
         .table::<Disks>()
-        .in_order()
-        .filter(|disk| !disk.ready && disk.failed.is_none() && making.get(&disk.id).is_none())
+        .settling()
+        .filter(|disk| making.get(&disk.id).is_none())
         .collect();
     if waiting.is_empty() {
         return;
@@ -2769,9 +2781,7 @@ fn remove_machine(state: &mut State, change: proto::RemoveMachine) -> Applied {
     for disk in &disks {
         state.update::<Volumes, _>(&String::from(disk), |volume| volume.open = None);
     }
-    state
-        .regions
-        .retain(|region| region.machine != change.machine);
+    forget_regions(state, &change.machine);
     let carried: HashSet<String> = state
         .table::<Carried>()
         .in_order()
@@ -3090,9 +3100,7 @@ fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
     state.update::<Taken, _>(&moved.from, |taken| {
         taken.machine.clone_from(&moved.machine);
     });
-    state
-        .regions
-        .retain(|region| region.machine != moved.machine);
+    forget_regions(state, &moved.machine);
     Ok(answer)
 }
 
@@ -3953,17 +3961,18 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         }
         Some(Reported::Regions(regions)) => {
             machine_at(state, &regions.machine)?;
-            state
-                .regions
-                .retain(|region| region.machine != regions.machine);
-            state
-                .regions
-                .extend(regions.are.into_iter().map(|region| proto::MachineRegion {
-                    machine: regions.machine.clone(),
-                    at: region.at,
-                    size: region.size,
-                    layers: region.layers,
-                }));
+            forget_regions(state, &regions.machine);
+            for (ordinal, region) in (0u64..).zip(regions.are) {
+                let Ok(_) = state.put::<Regions>(Region {
+                    ordinal,
+                    region: proto::MachineRegion {
+                        machine: regions.machine.clone(),
+                        at: region.at,
+                        size: region.size,
+                        layers: region.layers,
+                    },
+                });
+            }
             noted()
         }
         Some(Reported::Ended(ended)) => change_machine(state, &ended.machine, |machine| {
@@ -4395,9 +4404,7 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
         ));
     }
     if matches!(to, Phase::Stopped | Phase::Hibernated) {
-        state
-            .regions
-            .retain(|region| region.machine != transition.machine);
+        forget_regions(state, &transition.machine);
     }
     if to == Phase::Stopped {
         let carried: HashSet<String> = state
@@ -4430,7 +4437,7 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
 mod collect_tests;
 #[cfg(test)]
 mod granted_set_tests;
-mod images;
+pub(crate) mod images;
 mod order;
 #[cfg(test)]
 mod order_tests;
@@ -6375,7 +6382,7 @@ mod tests {
                 }],
             }),
         ));
-        assert_eq!(state.regions.len(), 1);
+        assert_eq!(state.table::<Regions>().len(), 1);
         let ended = done::<proto::Placed>(report(
             &mut state,
             Reported::Ended(proto::Ended {

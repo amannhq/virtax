@@ -294,6 +294,9 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
         println!("virtax-try: DIFFERS {line}");
     }
     assert!(differ.is_empty(), "{}", differ.join("\n"));
+    if writing.is_some() {
+        return;
+    }
     let never_done: Vec<&String> = tally
         .iter()
         .filter(|(_, (done, _))| *done == 0)
@@ -616,10 +619,18 @@ fn every_part_of_the_state_is_written_changed_and_taken_out_by_the_fixtures() {
                         let mut moved: std::collections::BTreeMap<String, (Part, Moved)> =
                             Default::default();
                         let mut state = adapter::hold_whole(&generator::start(rules, seed));
-                        let mut before = parts(pool, shape, &state.encode());
+                        let mut before = parts(
+                            pool,
+                            shape,
+                            &prost::Message::encode_to_vec(&adapter::whole(&state)),
+                        );
                         for change in generator::generated(seed, steps(seed), rules) {
                             adapter::apply(&mut state, change);
-                            let after = parts(pool, shape, &state.encode());
+                            let after = parts(
+                                pool,
+                                shape,
+                                &prost::Message::encode_to_vec(&adapter::whole(&state)),
+                            );
                             for (name, (part, rows, entries)) in &after {
                                 let (_, was_rows, was_entries) = &before[name];
                                 let (_, tally) = moved
@@ -867,4 +878,92 @@ fn the_canonical_form_tells_apart_two_answers_inside_a_reported_many() {
         ),
         "an inner answer left out is not the same"
     );
+}
+
+/// A whole agreed state that lists two ACME accounts of one issuer: the one
+/// state that a build before any kind was held as a table takes in and a
+/// build with tables refuses (cluster/tests/same-state/expected-differences).
+fn two_accounts_of_one_issuer() -> Vec<u8> {
+    let mut whole = prost::Message::encode_to_vec(&proto::State {
+        rules: 4,
+        ..Default::default()
+    });
+    let accounts_field = canonical::descriptors()
+        .get_message_by_name("virtax.cluster.State")
+        .and_then(|state| state.get_field_by_name("accounts"))
+        .expect("the state lists accounts")
+        .number();
+    for credential in [1u8, 2] {
+        prost::encoding::message::encode(
+            accounts_field,
+            &proto::AcmeAccount {
+                issuer: String::from("le"),
+                directory: String::from("https://acme.example/directory"),
+                credentials: vec![credential],
+            },
+            &mut whole,
+        );
+    }
+    whole
+}
+
+/// How many records of `field` a state written whole lists.
+fn records(whole: &[u8], field: &str) -> usize {
+    use prost_reflect::{DynamicMessage, Value};
+    let state = canonical::descriptors()
+        .get_message_by_name("virtax.cluster.State")
+        .expect("the state");
+    let read = DynamicMessage::decode(state.clone(), whole).expect("the state reads");
+    match read.get_field_by_name(field).as_deref() {
+        Some(Value::List(rows)) => rows.len(),
+        _ => 0,
+    }
+}
+
+/// The one named difference at load between a build before any kind was
+/// held as a table and a build with tables: a state listing two rows of one
+/// key in a table kind. A build with tables refuses it, in these words; a
+/// build before takes both rows in, and the next account set for that
+/// issuer leaves one. Run at both builds (cluster/tests/same-state/fit).
+#[test]
+fn two_rows_of_one_key_are_refused_at_load_where_a_build_before_tables_took_them_in() {
+    let whole = two_accounts_of_one_issuer();
+    match adapter::taken_in(&whole) {
+        Err(said) => {
+            assert_eq!(
+                said,
+                "the state lists rows no table holds: accounts: two rows of key \"le\": the kind's key is not what tells its things apart",
+                "a build with tables refuses it in its words"
+            );
+            println!("virtax-try: refused at load: {said}");
+        }
+        Ok(mut held) => {
+            let kept = prost::Message::encode_to_vec(&adapter::whole(&held));
+            assert_eq!(
+                records(&kept, "accounts"),
+                2,
+                "a build before tables keeps both rows"
+            );
+            let outcome = adapter::apply(
+                &mut held,
+                proto::Change {
+                    change: Some(proto::change::Change::AcmeAccount(proto::AcmeAccount {
+                        issuer: String::from("le"),
+                        directory: String::from("https://acme.example/directory"),
+                        credentials: vec![3],
+                    })),
+                },
+            );
+            assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+            let after = prost::Message::encode_to_vec(&adapter::whole(&held));
+            assert_eq!(
+                records(&after, "accounts"),
+                1,
+                "the next account of that issuer takes out both and is put alone"
+            );
+            println!(
+                "virtax-try: taken in with both rows; the next account of the issuer leaves one"
+            );
+        }
+    }
 }

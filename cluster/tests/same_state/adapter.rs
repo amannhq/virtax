@@ -17,6 +17,12 @@ pub fn hold_whole(whole: &[u8]) -> Held {
     State::decode(whole).expect("a start the harness wrote reads")
 }
 
+/// The state a node holds, taken in from the agreed state written whole, or
+/// the words in which the build refuses it.
+pub fn taken_in(whole: &[u8]) -> Result<Held, String> {
+    State::decode(whole).map_err(|unread| unread.to_string())
+}
+
 /// `change` applied as a node applies it.
 pub fn apply(held: &mut Held, change: proto::Change) -> Outcome {
     apply_to(held, change)
