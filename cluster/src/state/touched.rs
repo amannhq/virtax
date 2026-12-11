@@ -93,8 +93,8 @@ impl Touched {
             self.accounts.is_some().then_some(Accounts::FIELD),
             self.taken.is_some().then_some(Taken::FIELD),
         ]
-            .into_iter()
-            .flatten()
+        .into_iter()
+        .flatten()
     }
 
     pub fn is_empty(&self) -> bool {

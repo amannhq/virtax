@@ -470,7 +470,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                observer.observe(state.points.len() as u64, &[]);
+                observer.observe(state.table::<crate::state::Points>().len() as u64, &[]);
             })
             .build()
     };

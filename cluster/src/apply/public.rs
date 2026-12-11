@@ -423,7 +423,10 @@ fn port_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
         })
 }
 
-pub(super) fn allocate_port(state: &mut crate::state::State, change: proto::AllocatePort) -> Applied {
+pub(super) fn allocate_port(
+    state: &mut crate::state::State,
+    change: proto::AllocatePort,
+) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -526,7 +529,10 @@ fn ssh_key(key: proto::NewSshKey) -> Result<proto::SshKey, Refusal> {
     Ok(kept)
 }
 
-pub(super) fn create_gateway(state: &mut crate::state::State, change: proto::CreateGateway) -> Applied {
+pub(super) fn create_gateway(
+    state: &mut crate::state::State,
+    change: proto::CreateGateway,
+) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -593,7 +599,10 @@ pub(super) fn allow_gateway(state: &mut proto::State, change: proto::AllowGatewa
     Ok(gateway_answer(state, at))
 }
 
-pub(super) fn authorize(state: &mut crate::state::State, change: proto::AuthorizeSshKey) -> Applied {
+pub(super) fn authorize(
+    state: &mut crate::state::State,
+    change: proto::AuthorizeSshKey,
+) -> Applied {
     let at = gateway_at(state, &change.gateway)?;
     let key = change
         .key
@@ -821,7 +830,10 @@ fn refresh_own_names(state: &mut proto::State, before: &[proto::OwnName]) {
     }
 }
 
-pub(super) fn set_own_names(state: &mut crate::state::State, change: proto::SetOwnNames) -> Applied {
+pub(super) fn set_own_names(
+    state: &mut crate::state::State,
+    change: proto::SetOwnNames,
+) -> Applied {
     let mut names = Vec::with_capacity(change.names.len());
     let mut new: Vec<proto::KeptCertificate> = Vec::new();
     for named in change.names {

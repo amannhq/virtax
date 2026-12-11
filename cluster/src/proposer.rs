@@ -484,7 +484,7 @@ fn stamped(mut change: Change) -> Change {
 /// such reports out of `change`, alone or in a batch, and says where each
 /// stood with its refusal, and what is left to propose, if anything.
 fn without_taken_of_failed(
-    state: &crate::proto::State,
+    state: &crate::state::State,
     change: Change,
 ) -> (Option<Change>, Vec<(usize, crate::apply::Refusal)>) {
     use crate::proto::change::Change as C;
