@@ -2,6 +2,7 @@
 //! secrets it keeps (stores, API keys and registry credentials), held as
 //! tables.
 
+use super::kinds::Feeds;
 use super::table::{Kind, NoIndexes, Table};
 use crate::proto;
 
@@ -36,6 +37,8 @@ impl Kind for Hosts {
     }
 }
 
+impl Feeds for Hosts {}
+
 impl Table<Hosts> {
     /// The host of `hostname`, if any.
     pub fn named(&self, hostname: &str) -> Option<&proto::Host> {
@@ -59,6 +62,8 @@ impl Kind for Zones {
         row.id.clone()
     }
 }
+
+impl Feeds for Zones {}
 
 /// The certificates the cluster shows, by id, with their sealed keys: each
 /// is put last when made and written in place after.
@@ -90,6 +95,8 @@ impl Kind for Certificates {
     }
 }
 
+impl Feeds for Certificates {}
+
 /// The stores of secrets, by id, with their sealed values: each is put last
 /// when made and written in place after.
 pub struct Stores;
@@ -111,6 +118,8 @@ impl Kind for Stores {
         row.store.is_some()
     }
 }
+
+impl Feeds for Stores {}
 
 /// The API keys, by id, with the hash of each one's secret: each is put
 /// last when made and written in place after.
@@ -149,6 +158,8 @@ impl Kind for Keys {
     }
 }
 
+impl Feeds for Keys {}
+
 impl Table<Keys> {
     /// The keys whose secret hashes to `hash`, in blob order.
     pub fn hashed(&self, hash: &[u8]) -> impl Iterator<Item = &proto::KeptKey> {
@@ -184,3 +195,5 @@ impl Kind for Credentials {
         row.credential.is_some()
     }
 }
+
+impl Feeds for Credentials {}
