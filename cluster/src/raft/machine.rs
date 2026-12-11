@@ -1204,6 +1204,9 @@ impl RaftStateMachine<Types> for Machine {
             true => {
                 self.kept.touched = Touched::default();
                 self.kept_on_disk();
+                if self.store.is_some() && self.held.is_none() {
+                    self.start_keeping()?;
+                }
             }
             false => self.keep()?,
         }
