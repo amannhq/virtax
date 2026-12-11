@@ -403,6 +403,11 @@ struct Module {
     /// takes, as freeing a large layer's pages does; slept outside the
     /// module's own lock.
     gives_up_takes: Option<Duration>,
+    /// Removing a region, forgetting a layer or merging layers waits, at
+    /// most ten seconds, for this gate to open, and says whether it found it
+    /// open.
+    gives_up_gated: Option<Gate>,
+    gives_up_found_open: Option<bool>,
     /// How long `held` takes after it has read its answer, as listing a big
     /// layer's runs does.
     held_takes: Option<Duration>,
@@ -473,7 +478,18 @@ impl crate::memory::PagesOut for WritesWhileRead {
 impl FakeMemory {
     /// Takes as long as giving up is set to take, with no lock held.
     fn giving_up(&self) {
-        let takes = self.0.lock().unwrap().gives_up_takes;
+        let (takes, gate) = {
+            let module = self.0.lock().unwrap();
+            (module.gives_up_takes, module.gives_up_gated.clone())
+        };
+        if let Some(gate) = gate {
+            let (open, opened) = &*gate;
+            let found_open = *opened
+                .wait_timeout_while(open.lock().unwrap(), Duration::from_secs(10), |open| !*open)
+                .unwrap()
+                .0;
+            self.0.lock().unwrap().gives_up_found_open = Some(found_open);
+        }
         if let Some(takes) = takes {
             std::thread::sleep(takes);
         }
@@ -5999,11 +6015,16 @@ async fn a_start_waiting_for_its_disk_holds_up_no_other_machine_and_what_is_want
     })
     .await
     .expect("m's start is left as soon as it is wanted stopped, and its disk is let go");
-    assert_eq!(
-        bench.local.state().machines[&MachineId::from("m")].on,
-        None,
-        "m is on no worker"
-    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while bench.local.state().machines[&MachineId::from("m")]
+            .on
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("m is on no worker once its storage server says its disk is let go");
     bench.here.lock().unwrap().warming_slowly.clear();
     assert_eq!(bench.phase("n"), Phase::Running);
     bench.end().await;
