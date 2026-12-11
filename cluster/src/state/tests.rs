@@ -1303,9 +1303,9 @@ pub(crate) mod allocations {
     }
 }
 
+mod access;
 mod bytes;
 mod derived;
 mod indexes;
-mod kinds;
 mod walk;
 mod writes;

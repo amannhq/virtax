@@ -84,11 +84,11 @@ pub fn pair(state: &mut State, change: proto::Pair) -> Applied {
 
 pub fn approve_pairing(state: &mut State, change: proto::ApprovePairing) -> Applied {
     prune(state, change.made.as_ref());
-    let Some(mut pairing) = state
+    let Some(id) = state
         .table::<Pairings>()
         .on::<PairingByCode>(&change.code)
         .find(|pairing| pairing.approved.is_none())
-        .cloned()
+        .map(|pairing| pairing.id.clone())
     else {
         return not_waiting();
     };
@@ -100,15 +100,16 @@ pub fn approve_pairing(state: &mut State, change: proto::ApprovePairing) -> Appl
         .ok_or_else(|| malformed("the session the program gets"))?;
     let (person, until) = (session.person.clone(), session.until);
     let answer = start_session(state, session)?;
-    pairing.approved = Some(proto::ApprovedPairing {
+    let approved = Some(proto::ApprovedPairing {
         person,
         until,
         token: change.token,
     });
-    state
-        .put::<Pairings>(pairing)
-        .map_err(|_| taken_pairing())?;
-    Ok(answer)
+    match state.update::<Pairings, _>(&id, |pairing| pairing.approved = approved) {
+        Some(Ok(())) => Ok(answer),
+        Some(Err(_)) => Err(taken_pairing()),
+        None => not_waiting(),
+    }
 }
 
 pub fn take_pairing(state: &mut State, change: proto::TakePairing) -> Applied {

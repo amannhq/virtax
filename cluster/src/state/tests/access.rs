@@ -1,5 +1,5 @@
-//! The kinds held as tables beyond the accounts, through the changes that
-//! write them: after every change each index agrees with a scan, what the
+//! The sessions, sign-ins, pairings, challenges and own names held as
+//! tables, through the changes that write them: after every change each index agrees with a scan, what the
 //! change touched turns a copy of the rows before into the rows after, a
 //! copy taken before the change is left as it was, and every read that
 //! became a key or index read finds the row the walk of the list found.
@@ -135,8 +135,7 @@ fn start(hash: u8, who: &str, until: i64) -> Change {
 /// The newest session of `who` as control found it when the sessions were
 /// a list: walked from the end, the first of theirs.
 fn walked<'a>(state: &'a State, who: &str) -> Option<&'a proto::KeptSession> {
-    let all: Vec<&proto::KeptSession> = state.table::<Sessions>().in_order().collect();
-    all.into_iter().rev().find(|session| {
+    state.table::<Sessions>().in_order().rev().find(|session| {
         session
             .person
             .as_ref()
@@ -903,4 +902,81 @@ fn a_pairing_refused_for_its_code_leaves_the_pairings_the_sessions_and_touched_a
         "the code is still the first pairing's"
     );
     assert_eq!(state.encode(), before.encode(), "the same bytes");
+}
+
+#[test]
+fn a_second_pairing_of_a_code_another_holds_is_refused_by_the_table_itself() {
+    use crate::state::{PairingByCode, Pairings};
+    let pairing = |id: &str, code: &str| proto::WaitingPairing {
+        id: id.into(),
+        code: code.into(),
+        until: at(100),
+        ..Default::default()
+    };
+    let mut state = State::default();
+    state
+        .put::<Pairings>(pairing("p1", "AB"))
+        .expect("a code of its own");
+    state
+        .put::<Pairings>(pairing("p2", "CD"))
+        .expect("a code of its own");
+    let _ = state.take_touched();
+    let before = state.clone();
+    let refused = state.put::<Pairings>(pairing("p3", "AB"));
+    assert!(refused.is_err(), "the table refuses the put");
+    assert_eq!(
+        state
+            .table::<Pairings>()
+            .clashes::<PairingByCode>(&"p3".into(), &pairing("p3", "AB"))
+            .map(|holder| holder.id.clone()),
+        Some(String::from("p1")),
+        "for the code the first pairing holds"
+    );
+    let touched = state.take_touched();
+    assert!(touched.is_empty(), "nothing touched: {touched:?}");
+    assert_eq!(state.table::<Pairings>(), before.table::<Pairings>());
+    agrees::<Pairings, PairingByCode>(state.table::<Pairings>(), "pairings");
+    assert_eq!(state.encode(), before.encode(), "the same bytes");
+    let moved = state.update::<Pairings, _>(&"p2".into(), |row| row.code = "AB".into());
+    assert!(
+        matches!(moved, Some(Err(_))),
+        "nor can a row change to a code another holds"
+    );
+    assert_eq!(state.encode(), before.encode(), "the same bytes still");
+}
+
+#[test]
+fn a_state_whose_bytes_hold_two_pairings_of_one_code_is_refused_at_load_in_words() {
+    use crate::state::{Pairings, Unreadable, Untaken};
+    let mut state = State::default();
+    state
+        .put::<Pairings>(proto::WaitingPairing {
+            id: "p1".into(),
+            code: "AB".into(),
+            ..Default::default()
+        })
+        .expect("a code of its own");
+    let mut whole = state.encode();
+    prost::encoding::message::encode(
+        27,
+        &proto::WaitingPairing {
+            id: "p2".into(),
+            code: "AB".into(),
+            ..Default::default()
+        },
+        &mut whole,
+    );
+    let refused = State::decode(&whole).expect_err("two pairings of one code");
+    assert!(matches!(
+        &refused,
+        Unreadable::Rows(Untaken::Clash {
+            field: "pairings",
+            index: "PairingByCode",
+            ..
+        })
+    ));
+    assert_eq!(
+        refused.to_string(),
+        "the state lists rows no table holds: pairings: the row of key \"p2\" holds a value of the unique index PairingByCode that the row of key \"p1\" holds"
+    );
 }
