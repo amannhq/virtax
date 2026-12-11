@@ -13,7 +13,7 @@ fn reported(reported: Reported) -> proto::Change {
     }
 }
 
-fn held_volume(rules: u32) -> proto::State {
+fn held_volume(rules: u32) -> State {
     crate::apply::state_of(proto::State {
         rules,
         ..Default::default()
@@ -33,7 +33,7 @@ fn held_volume(rules: u32) -> proto::State {
 fn a_layer_of_a_volume_a_worker_still_holds_is_recorded_empty_under_the_first_rules_only() {
     let empty = || reported(Reported::Empty(String::from("never-written")));
     let mut first = held_volume(1);
-    assert!(matches!(apply(&mut first, empty()), Outcome::Done(_)));
+    assert!(matches!(apply_to(&mut first, empty()), Outcome::Done(_)));
     assert!(
         first
             .layers
@@ -42,7 +42,7 @@ fn a_layer_of_a_volume_a_worker_still_holds_is_recorded_empty_under_the_first_ru
     );
     let mut second = held_volume(2);
     let before = second.clone();
-    let outcome = apply(&mut second, empty());
+    let outcome = apply_to(&mut second, empty());
     assert!(
         matches!(&outcome, Outcome::Refused(refusal) if String::from_utf8_lossy(&refusal.detail).contains("still holds")),
         "{outcome:?}"
@@ -50,7 +50,7 @@ fn a_layer_of_a_volume_a_worker_still_holds_is_recorded_empty_under_the_first_ru
     assert!(second == before, "a refused empty changes nothing");
 }
 
-fn host_pointing(rules: u32) -> proto::State {
+fn host_pointing(rules: u32) -> State {
     proto::State {
         rules,
         hosts: vec![proto::Host {
@@ -77,12 +77,12 @@ fn a_host_is_pointed_nowhere_under_the_second_rules_only() {
     let mut first = host_pointing(1);
     let before = first.clone();
     assert!(
-        matches!(apply(&mut first, nowhere()), Outcome::Refused(_)),
+        matches!(apply_to(&mut first, nowhere()), Outcome::Refused(_)),
         "the first rules refuse a host with no target, as every build before them did"
     );
     assert!(first == before);
     let mut second = host_pointing(2);
-    assert!(matches!(apply(&mut second, nowhere()), Outcome::Done(_)));
+    assert!(matches!(apply_to(&mut second, nowhere()), Outcome::Done(_)));
     assert_eq!(second.hosts[0].to, None, "it points at nothing");
 }
 
@@ -96,9 +96,9 @@ fn a_node_whose_build_cannot_apply_the_agreed_rules_is_let_in_under_the_first_ru
             applies: applies.map(|(from, to)| proto::Applies { from, to }),
         })),
     };
-    let mut first = proto::State::default();
+    let mut first = State::default();
     assert!(matches!(
-        apply(&mut first, join("w1", None)),
+        apply_to(&mut first, join("w1", None)),
         Outcome::Done(_)
     ));
     let mut second = proto::State {
@@ -106,14 +106,14 @@ fn a_node_whose_build_cannot_apply_the_agreed_rules_is_let_in_under_the_first_ru
         ..Default::default()
     };
     let before = second.clone();
-    let outcome = apply(&mut second, join("w1", None));
+    let outcome = apply_to(&mut second, join("w1", None));
     assert!(
         matches!(&outcome, Outcome::Refused(refusal) if refusal.detail_type == "virtax.cluster.CannotFollow"),
         "a node that says nothing is taken to apply the first rules only: {outcome:?}"
     );
     assert!(second == before);
     assert!(matches!(
-        apply(&mut second, join("w2", Some((1, 2)))),
+        apply_to(&mut second, join("w2", Some((1, 2)))),
         Outcome::Done(_)
     ));
 }
@@ -150,13 +150,13 @@ fn a_member_held_up_is_recorded_and_takes_no_machines_under_the_second_rules_onl
     let mut first = joined(1);
     let before = first.clone();
     assert!(
-        matches!(apply(&mut first, held()), Outcome::Refused(_)),
+        matches!(apply_to(&mut first, held()), Outcome::Refused(_)),
         "refused as every build before did"
     );
     assert!(first == before);
     let mut second = joined(2);
     assert!(place::takes_machines(&second.members[0]));
-    assert!(matches!(apply(&mut second, held()), Outcome::Done(_)));
+    assert!(matches!(apply_to(&mut second, held()), Outcome::Done(_)));
     assert!(second.members[0].held.is_some());
     assert!(
         !place::takes_machines(&second.members[0]),

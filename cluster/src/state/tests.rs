@@ -403,7 +403,7 @@ fn around() -> proto::State {
     };
     rest.members.push(proto::Member::default());
     rest.challenges.push(proto::Http01::default());
-    rest.volumes.push(proto::Volume::default());
+    assert!(rest.put::<crate::state::Volumes>(proto::Volume::default()).is_ok());
     rest.own_names.push(proto::OwnName::default());
     rest.stores.push(proto::KeptStore::default());
     rest.control_builds.insert("ctl-0".into(), "b".into());

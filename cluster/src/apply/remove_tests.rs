@@ -14,7 +14,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+fn report(state: &mut State, reported: Reported) -> Outcome {
     apply(
         state,
         change(Change::Reported(proto::Reported {
@@ -24,7 +24,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -35,8 +35,8 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -87,7 +87,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
+fn disk(state: &mut State, id: &str) {
     done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -113,7 +113,7 @@ fn disk(state: &mut proto::State, id: &str) {
 fn removing_a_machine_whose_worker_is_dead_leaves_its_disks_open_nowhere() {
     let mut state = cluster();
     disk(&mut state, "d1");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     assert_eq!(state.volumes[0].open.as_deref(), Some("w1"));
     done::<proto::Member>(apply(

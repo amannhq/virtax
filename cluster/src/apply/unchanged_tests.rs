@@ -17,7 +17,7 @@ fn ok(outcome: Outcome) {
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
 }
 
-fn settled(mut state: proto::State) -> proto::State {
+fn settled(mut state: State) -> State {
     ok(apply(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected {
@@ -54,8 +54,8 @@ fn machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn base() -> proto::State {
-    let mut state = proto::State::default();
+fn base() -> State {
+    let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
         ok(apply(
             &mut state,
@@ -100,8 +100,8 @@ fn base() -> proto::State {
             })),
         ));
     }
-    ok(apply(&mut state, machine("m1", "d1", "10.1.0.2")));
-    ok(apply(&mut state, machine("m2", "d2", "10.1.0.3")));
+    ok(apply_to(&mut state, machine("m1", "d1", "10.1.0.2")));
+    ok(apply_to(&mut state, machine("m2", "d2", "10.1.0.3")));
     state
 }
 
@@ -117,10 +117,10 @@ fn report(by: &str, reported: Reported) -> proto::Reported {
 
 /// Whether the cheap test skips the report; whenever it does, applying the
 /// report answers the same and leaves the state as it was.
-fn agrees(state: &proto::State, reported: &proto::Reported) -> bool {
+fn agrees(state: &State, reported: &proto::Reported) -> bool {
     let cheap = unchanged::by(state, reported);
     let mut after = state.clone();
-    let full = apply(&mut after, change(Change::Reported(reported.clone())));
+    let full = apply_to(&mut after, change(Change::Reported(reported.clone())));
     after.reported.clone_from(&state.reported);
     if let Some(cheap) = &cheap {
         assert_eq!(*cheap, full, "{reported:?} on {state:?}");
@@ -319,11 +319,11 @@ fn a_memory_layer_here_or_gone_is_skipped_only_when_the_record_says_so_already()
     for kept in [None, Some(vec![]), Some(vec!["w1"]), Some(vec!["w1", "w2"])] {
         let mut state = base.clone();
         if let Some(here) = kept {
-            state.layers.push(proto::StoredLayer {
+            assert!(state.put::<crate::state::Layers>(proto::StoredLayer {
                 layer: Some(memory_layer("m1.mem")),
                 whole: false,
                 here: here.into_iter().map(String::from).collect(),
-            });
+            }).is_ok());
         }
         let state = settled(state);
         for name in ["m1.mem", "other"] {

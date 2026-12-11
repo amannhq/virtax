@@ -4,7 +4,7 @@ use super::*;
 /// The collection as it was before it was made cheap, with the images'
 /// functions and the references of 0d586ddf: the oracle every state is
 /// compared against.
-fn before(state: &mut proto::State) {
+fn before(state: &mut State) {
     let points: HashSet<String> = state
         .points
         .iter()
@@ -73,7 +73,7 @@ fn before(state: &mut proto::State) {
     });
 }
 
-fn members(state: &proto::State) -> HashSet<&str> {
+fn members(state: &State) -> HashSet<&str> {
     state
         .members
         .iter()
@@ -124,10 +124,9 @@ mod old_images {
         })
     }
 
-    pub fn settle(state: &mut proto::State) {
-        let chains: Vec<(String, String)> = state
-            .volumes
-            .iter()
+    pub fn settle(state: &mut State) {
+        let chains: Vec<(String, String)> = crate::apply::listed_volumes(&state)
+            .into_iter()
             .flat_map(|volume| {
                 volume
                     .chain
@@ -183,10 +182,9 @@ mod old_images {
         }
     }
 
-    pub fn forget_unmade(state: &mut proto::State) {
-        let named: std::collections::HashSet<&str> = state
-            .volumes
-            .iter()
+    pub fn forget_unmade(state: &mut State) {
+        let named: std::collections::HashSet<&str> = crate::apply::listed_volumes(&state)
+            .into_iter()
             .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
             .collect();
         let making: std::collections::HashSet<&str> = state
@@ -214,10 +212,9 @@ mod old_copies {
 
     use crate::proto;
 
-    pub(super) fn settle_copies(state: &mut proto::State) {
-        let whole: HashSet<String> = state
-            .layers
-            .iter()
+    pub(super) fn settle_copies(state: &mut State) {
+        let whole: HashSet<String> = crate::apply::listed_layers(&state)
+            .into_iter()
             .filter(|known| known.whole)
             .filter_map(|known| match known.layer.as_ref()?.name.as_ref()? {
                 proto::stored_layer_name::Name::Disk(name) => Some(name.clone()),
@@ -261,10 +258,9 @@ struct OldReferenced {
 }
 
 impl OldReferenced {
-    fn of(state: &proto::State) -> Self {
-        let disks = state
-            .volumes
-            .iter()
+    fn of(state: &State) -> Self {
+        let disks = crate::apply::listed_volumes(&state)
+            .into_iter()
             .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.clone()))
             .chain(state.images.iter().map(|image| image.layer.clone()))
             .collect();
@@ -307,7 +303,7 @@ impl OldReferenced {
 
 /// What followed every applied change at 0d586ddf, pass by pass; the passes
 /// that have not changed since are called as they are.
-fn settled_before(state: &mut proto::State) {
+fn settled_before(state: &mut State) {
     crate::apply::public::settle_hosts(state);
     old_copies::settle_copies(state);
     on_state(state, crate::apply::settle_unplaced);
@@ -320,7 +316,7 @@ fn settled_before(state: &mut proto::State) {
 }
 
 /// Runs a pass that takes the node's [`State`] on a bare agreed state.
-fn on_state(state: &mut proto::State, pass: impl FnOnce(&mut State)) {
+fn on_state(state: &mut State, pass: impl FnOnce(&mut State)) {
     let mut held = State::from(std::mem::take(state));
     pass(&mut held);
     *state = held.into_rest();
@@ -387,7 +383,7 @@ fn worker(name: &str) -> proto::Member {
     }
 }
 
-fn state(dice: &mut Dice) -> proto::State {
+fn state(dice: &mut Dice) -> State {
     let mut state = proto::State {
         members: vec![worker("w1"), worker("w2")],
         ..Default::default()
@@ -410,17 +406,17 @@ fn state(dice: &mut Dice) -> proto::State {
         });
     }
     for _ in 0..dice.roll(10) {
-        state.layers.push(proto::StoredLayer {
+        assert!(state.put::<crate::state::Layers>(proto::StoredLayer {
             layer: layer(dice),
             whole: dice.chance(50),
             here: match dice.chance(50) {
                 true => vec![String::from(dice.of(&NODES))],
                 false => Vec::new(),
             },
-        });
+        }).is_ok());
     }
     for _ in 0..dice.roll(3) {
-        state.volumes.push(proto::Volume {
+        assert!(state.put::<crate::state::Volumes>(proto::Volume {
             name: String::from(dice.of(&VOLUMES)),
             chain: (0..dice.roll(4))
                 .map(|_| proto::ChainLayer {
@@ -429,7 +425,7 @@ fn state(dice: &mut Dice) -> proto::State {
                 })
                 .collect(),
             ..Default::default()
-        });
+        }).is_ok());
     }
     for disk in VOLUMES {
         if dice.chance(30) {
@@ -553,7 +549,7 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
 
 /// Whether a collection changed the state, as it says, and the state it
 /// was given and left.
-fn said_and_did(start: &proto::State) -> (bool, proto::State) {
+fn said_and_did(start: &State) -> (bool, proto::State) {
     let mut state = State::from(start.clone());
     let said = collect(&mut state);
     let state = state.into_rest();

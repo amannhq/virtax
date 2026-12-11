@@ -53,8 +53,8 @@ fn held(at: u64, by: &str, layer: proto::StoredLayerName) -> proto::Segment {
 /// Two workers; w1 holds places of a half-saved memory layer, of a half-saved
 /// point's state, and of a volume's disk layer; w2 holds one of the same
 /// memory layer.
-fn state() -> proto::State {
-    let mut state = proto::State::default();
+fn state() -> State {
+    let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
         let joined = apply(
             &mut state,
@@ -67,14 +67,14 @@ fn state() -> proto::State {
         );
         assert!(matches!(joined, Outcome::Done(_)), "{joined:?}");
     }
-    state.volumes.push(proto::Volume {
+    assert!(state.put::<crate::state::Volumes>(proto::Volume {
         name: String::from("v"),
         chain: vec![proto::ChainLayer {
             layer: String::from("d-live"),
             ..Default::default()
         }],
         ..Default::default()
-    });
+    }).is_ok());
     state.segments = vec![
         held(1, "w1", memory("m-half")),
         held(2, "w1", memory("m-half")),
@@ -85,7 +85,7 @@ fn state() -> proto::State {
     state
 }
 
-fn holders(state: &proto::State) -> Vec<u64> {
+fn holders(state: &State) -> Vec<u64> {
     state
         .segments
         .iter()
@@ -94,7 +94,7 @@ fn holders(state: &proto::State) -> Vec<u64> {
         .collect()
 }
 
-fn local(state: &mut proto::State, kept: &[proto::StoredLayerName]) -> Outcome {
+fn local(state: &mut State, kept: &[proto::StoredLayerName]) -> Outcome {
     apply(
         state,
         report(
@@ -127,11 +127,11 @@ fn a_memory_layer_s_place_is_given_back_by_the_worker_that_holds_it_and_only_by_
         )
     };
     assert!(matches!(
-        apply(&mut state, given("w1", 1)),
+        apply_to(&mut state, given("w1", 1)),
         Outcome::Done(_)
     ));
     assert!(matches!(
-        apply(&mut state, given("w1", 5)),
+        apply_to(&mut state, given("w1", 5)),
         Outcome::Done(_)
     ));
     assert_eq!(
@@ -248,7 +248,7 @@ fn local_at(sequence: u64, agreed: u64, kept: &[proto::StoredLayerName]) -> prot
 #[test]
 fn a_grant_keeps_where_it_stands_among_its_worker_s_reports() {
     let mut state = state();
-    let outcome = apply(&mut state, granted("w1", 20, 6, memory("m-new")));
+    let outcome = apply_to(&mut state, granted("w1", 20, 6, memory("m-new")));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     let held = state
         .segments
@@ -264,16 +264,16 @@ fn a_grant_keeps_where_it_stands_among_its_worker_s_reports() {
 #[test]
 fn a_place_granted_after_the_reports_a_local_was_told_at_stays_held_whatever_the_local_names() {
     let mut state = state();
-    let outcome = apply(&mut state, granted("w1", 20, 6, memory("m-new")));
+    let outcome = apply_to(&mut state, granted("w1", 20, 6, memory("m-new")));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
-    let outcome = apply(&mut state, local_at(21, 19, &[]));
+    let outcome = apply_to(&mut state, local_at(21, 19, &[]));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     assert_eq!(
         holders(&state),
         [4, 5, 6],
         "the grant agreed after the storage told what it keeps stays held, the older half-saved places of w1 are let go"
     );
-    let outcome = apply(&mut state, local_at(22, 21, &[]));
+    let outcome = apply_to(&mut state, local_at(22, 21, &[]));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     assert_eq!(
         holders(&state),
@@ -285,9 +285,9 @@ fn a_place_granted_after_the_reports_a_local_was_told_at_stays_held_whatever_the
 #[test]
 fn a_grant_another_node_reported_for_a_worker_is_never_let_go_by_its_local() {
     let mut state = state();
-    let outcome = apply(&mut state, granted("ctl", 1, 6, memory("m-other")));
+    let outcome = apply_to(&mut state, granted("ctl", 1, 6, memory("m-other")));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
-    let outcome = apply(&mut state, local_at(30, 29, &[]));
+    let outcome = apply_to(&mut state, local_at(30, 29, &[]));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     assert_eq!(holders(&state), [4, 5, 6]);
 }

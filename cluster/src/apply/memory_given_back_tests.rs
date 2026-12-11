@@ -15,7 +15,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+fn report(state: &mut State, reported: Reported) -> Outcome {
     apply(
         state,
         change(Change::Reported(proto::Reported {
@@ -25,7 +25,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -36,8 +36,8 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -88,7 +88,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
+fn disk(state: &mut State, id: &str) {
     done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -110,7 +110,7 @@ fn disk(state: &mut proto::State, id: &str) {
     ));
 }
 
-fn grant(state: &mut proto::State, at: u64, layer: &str) {
+fn grant(state: &mut State, at: u64, layer: &str) {
     done::<proto::Noted>(report(
         state,
         Reported::Granted(proto::reported::Granted {
@@ -126,11 +126,11 @@ fn grant(state: &mut proto::State, at: u64, layer: &str) {
     ));
 }
 
-fn whole(state: &mut proto::State, layer: &str) {
+fn whole(state: &mut State, layer: &str) {
     done::<proto::Noted>(report(state, Reported::Whole(memory_layer(layer))));
 }
 
-fn regions(state: &mut proto::State, machine: &str, layers: &[&str]) {
+fn regions(state: &mut State, machine: &str, layers: &[&str]) {
     done::<proto::Noted>(report(
         state,
         Reported::Regions(proto::Regions {
@@ -144,7 +144,7 @@ fn regions(state: &mut proto::State, machine: &str, layers: &[&str]) {
     ));
 }
 
-fn use_at(state: &proto::State, at: u64) -> &'static str {
+fn use_at(state: &State, at: u64) -> &'static str {
     match state
         .segments
         .iter()
@@ -160,7 +160,7 @@ fn use_at(state: &proto::State, at: u64) -> &'static str {
 const SEGMENT: u64 = 1 << 26;
 
 fn running_with_layers(
-    state: &mut proto::State,
+    state: &mut State,
     machine: &str,
     disk_id: &str,
     address: &str,
@@ -210,9 +210,8 @@ fn the_layers_a_merge_replaces_are_given_back_once_nothing_has_them() {
         "the merged layer is kept"
     );
     assert!(
-        state
-            .layers
-            .iter()
+        crate::apply::listed_layers(&state)
+            .into_iter()
             .all(|known| known.layer != Some(memory_layer("m1.a"))),
         "the cluster forgets a layer it gave back"
     );
@@ -264,7 +263,7 @@ fn a_replaced_layer_a_point_or_another_machine_has_under_it_stays() {
         }),
     ));
     disk(&mut state, "d2");
-    done::<proto::Placed>(apply(&mut state, efi_machine("m2", "d2", "10.1.0.3")));
+    done::<proto::Placed>(apply_to(&mut state, efi_machine("m2", "d2", "10.1.0.3")));
     transition(&mut state, "m2", Phase::Running);
     regions(&mut state, "m2", &["m1.b"]);
     grant(&mut state, 2 * SEGMENT, "m1.merged");

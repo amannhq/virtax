@@ -40,15 +40,15 @@ fn image(digest: &str, layer: &str, made: bool) -> proto::ImageLayer {
     }
 }
 
-fn collected(mut state: proto::State) -> proto::State {
+fn collected(mut state: State) -> State {
     let noop = proto::Change {
         change: Some(Change::LeaderElected(Default::default())),
     };
-    assert!(matches!(apply(&mut state, noop), Outcome::Done(_)));
+    assert!(matches!(apply_to(&mut state, noop), Outcome::Done(_)));
     state
 }
 
-fn is_free(state: &proto::State, at: u64) -> bool {
+fn is_free(state: &State, at: u64) -> bool {
     state
         .segments
         .iter()

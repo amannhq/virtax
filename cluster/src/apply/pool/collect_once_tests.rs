@@ -8,7 +8,7 @@ use virtax_machine::proto::Phase;
 
 /// The collection as it was at f18a98c6, before it skipped what is empty and
 /// asked each layer once: the reference the cheaper one is compared against.
-fn collect_at_f18a98c6(state: &mut proto::State) {
+fn collect_at_f18a98c6(state: &mut State) {
     let points: HashSet<&str, Quickly> = state
         .points
         .iter()
@@ -103,10 +103,9 @@ fn collect_at_f18a98c6(state: &mut proto::State) {
     });
 }
 
-fn used_at_f18a98c6(state: &proto::State, referenced: &Referenced) -> Vec<bool> {
-    let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = state
-        .layers
-        .iter()
+fn used_at_f18a98c6(state: &State, referenced: &Referenced) -> Vec<bool> {
+    let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = crate::apply::listed_layers(&state)
+        .into_iter()
         .filter_map(|known| known.layer.as_ref())
         .filter(|layer| !referenced.holds(layer))
         .map(|layer| (layer, false))
@@ -118,9 +117,8 @@ fn used_at_f18a98c6(state: &proto::State, referenced: &Referenced) -> Vec<bool> 
             }
         }
     }
-    state
-        .layers
-        .iter()
+    crate::apply::listed_layers(&state)
+        .into_iter()
         .map(|known| {
             known
                 .layer
@@ -159,7 +157,7 @@ struct Seen {
 /// Applies `change` as [`crate::apply::apply`] does, but runs both
 /// collections on the state the passes before the collection leave, and
 /// fails when they differ.
-fn step(state: &mut proto::State, change: Change, seen: &mut Seen, case: &str) {
+fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
     let mut held = State::from(std::mem::take(state));
     let applied = applied(&mut held, change);
     *state = held.into_rest();
@@ -291,7 +289,7 @@ fn made(n: u64) -> [Change; 4] {
     ]
 }
 
-fn joined(state: &mut proto::State, seen: &mut Seen) {
+fn joined(state: &mut State, seen: &mut Seen) {
     step(
         state,
         Change::Join(proto::JoinNode {
@@ -318,7 +316,7 @@ fn joined(state: &mut proto::State, seen: &mut Seen) {
 
 /// One change of the run, picked at random among making, granting, regions,
 /// points taken, hibernating and waking, stopping and removing.
-fn next(state: &proto::State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
+fn next(state: &State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
     let machine = (!state.machines.is_empty())
         .then(|| state.machines[dice.below(state.machines.len())].id.clone());
     let memory_name = format!("mem{}", dice.roll(12));
@@ -389,7 +387,7 @@ fn next(state: &proto::State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Cha
 fn over_a_random_run_of_changes_the_collection_leaves_every_state_as_f18a98c6_did() {
     for seed in 1..=3 {
         let mut dice = Dice(seed);
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let mut seen = Seen::default();
         joined(&mut state, &mut seen);
         let mut made_so_far = 0;
@@ -416,7 +414,7 @@ fn over_a_random_run_of_changes_the_collection_leaves_every_state_as_f18a98c6_di
 
 #[test]
 fn a_state_with_nothing_taken_and_every_layer_referenced_is_collected_as_before() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     let mut seen = Seen::default();
     joined(&mut state, &mut seen);
     for n in 0..20 {

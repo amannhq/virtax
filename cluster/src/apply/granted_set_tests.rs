@@ -34,8 +34,8 @@ fn granted(to: &str, places: &[u64]) -> proto::Change {
 
 /// A worker, a volume whose chain names the layers `live` and `other`, and
 /// the places `taken` held for `other`.
-fn state(taken: &[u64]) -> proto::State {
-    let mut state = proto::State::default();
+fn state(taken: &[u64]) -> State {
+    let mut state = State::default();
     let joined = apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -46,7 +46,7 @@ fn state(taken: &[u64]) -> proto::State {
         })),
     );
     assert!(matches!(joined, Outcome::Done(_)), "{joined:?}");
-    state.volumes.push(proto::Volume {
+    assert!(state.put::<crate::state::Volumes>(proto::Volume {
         name: String::from("v"),
         chain: ["other", "live"]
             .into_iter()
@@ -56,9 +56,9 @@ fn state(taken: &[u64]) -> proto::State {
             })
             .collect(),
         ..Default::default()
-    });
+    }).is_ok());
     if !taken.is_empty() {
-        let held = apply(&mut state, granted("other", taken));
+        let held = apply_to(&mut state, granted("other", taken));
         assert!(matches!(held, Outcome::Done(_)), "{held:?}");
     }
     state
@@ -79,7 +79,7 @@ fn a_set_of_free_places_is_agreed_as_its_grants_one_by_one_and_any_other_set_cha
             &[6, 7, 0],
         ] {
             let mut whole = start.clone();
-            let outcome = apply(&mut whole, granted("live", set));
+            let outcome = apply_to(&mut whole, granted("live", set));
             let free = set.iter().all(|at| !taken.contains(at))
                 && set
                     .iter()
@@ -88,7 +88,7 @@ fn a_set_of_free_places_is_agreed_as_its_grants_one_by_one_and_any_other_set_cha
             if free {
                 let mut one_by_one = start.clone();
                 for at in set {
-                    let single = apply(&mut one_by_one, granted("live", &[*at]));
+                    let single = apply_to(&mut one_by_one, granted("live", &[*at]));
                     assert_eq!(single, outcome, "{set:?} after {taken:?}");
                 }
                 assert!(one_by_one == whole, "{set:?} after {taken:?}");
@@ -112,7 +112,7 @@ fn a_set_of_free_places_is_agreed_as_its_grants_one_by_one_and_any_other_set_cha
 #[test]
 fn a_single_grant_is_what_it_was() {
     let mut state = state(&[]);
-    let outcome = apply(&mut state, granted("live", &[3]));
+    let outcome = apply_to(&mut state, granted("live", &[3]));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     let held: Vec<u64> = state
         .segments

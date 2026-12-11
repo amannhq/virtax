@@ -1234,13 +1234,13 @@ pub(crate) fn state_of(
 
 /// Every volume, in the order the state lists them, for the tests.
 #[cfg(test)]
-fn listed_volumes(state: &State) -> Vec<&proto::Volume> {
+pub(crate) fn listed_volumes(state: &State) -> Vec<&proto::Volume> {
     state.table::<Volumes>().in_order().collect()
 }
 
 /// Every stored layer, in the order the state lists them, for the tests.
 #[cfg(test)]
-fn listed_layers(state: &State) -> Vec<&proto::StoredLayer> {
+pub(crate) fn listed_layers(state: &State) -> Vec<&proto::StoredLayer> {
     state.table::<Layers>().in_order().collect()
 }
 
