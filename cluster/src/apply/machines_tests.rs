@@ -368,3 +368,321 @@ fn transition_on(machine: &str, to: model::Phase, worker: &str) -> Reported {
         on: String::from(worker),
     })
 }
+
+/// The machine `id` as the state holds it now.
+fn row(state: &State, id: &str) -> proto::Placed {
+    machine_of(state, id).expect("the machine").clone()
+}
+
+/// Applies `change` to the machine `id` and holds its answer to the row the
+/// change wrote: the machine whole, or what it wants (and how gently) when
+/// that is all the change answers.
+fn answers_as_written(state: &mut State, id: &str, what: &str, change_of: Change) {
+    let before = row(state, id);
+    let answer = done(apply_to(state, change(change_of)));
+    let after = row(state, id);
+    assert_ne!(before, after, "{what} writes the machine");
+    if answer.type_name == <proto::Wanted as Named>::NAME {
+        let answered: proto::Wanted = answer.decode().expect("what it wants");
+        assert_eq!(
+            (answered.machine, answered.wanted, answered.gently),
+            (after.id, after.wanted, after.gently),
+            "{what} answers what the machine wants after the write"
+        );
+    } else {
+        assert_eq!(answer.type_name, <proto::Placed as Named>::NAME, "{what}");
+        let answered: proto::Placed = answer.decode().expect("the machine");
+        assert_eq!(answered, after, "{what} answers the machine as it wrote it");
+    }
+}
+
+/// `worker` joined, alive, with room for many machines.
+fn roomy(state: &mut State, worker: &str, at: &str) {
+    done(apply_to(
+        state,
+        change(Change::Join(proto::JoinNode {
+            name: String::from(worker),
+            at: String::from(at),
+            kind: proto::NodeKind::Worker as i32,
+            applies: None,
+        })),
+    ));
+    done(apply_to(
+        state,
+        change(Change::Health(proto::FoundHealth {
+            node: String::from(worker),
+            found: proto::Found::Alive as i32,
+        })),
+    ));
+    done(apply_to(
+        state,
+        change(Change::Capacity(proto::Capacity {
+            node: String::from(worker),
+            cpus: 64,
+            memory_total: 1 << 34,
+            ..Default::default()
+        })),
+    ));
+}
+
+fn ready_disk(state: &mut State, disk: &str) {
+    done(apply_to(
+        state,
+        change(Change::CreateDisk(proto::CreateDisk {
+            id: String::from(disk),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: format!("{disk}-live"),
+            base: format!("{disk}-base"),
+        })),
+    ));
+    done(apply_to(
+        state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(Reported::Ready(proto::ReadyDisk {
+                disk: String::from(disk),
+                size: 0,
+                says: None,
+            })),
+            ..Default::default()
+        })),
+    ));
+}
+
+#[test]
+fn a_change_that_writes_a_machine_in_place_answers_the_machine_as_it_wrote_it() {
+    let mut state = State::default();
+    roomy(&mut state, "w1", "10.0.0.1");
+    roomy(&mut state, "w2", "10.0.0.2");
+    done(apply_to(
+        &mut state,
+        change(Change::CreateNetwork(proto::CreateNetwork {
+            id: String::from("n-open"),
+            made: None,
+            described: None,
+            range: None,
+        })),
+    ));
+    ready_disk(&mut state, "mch_e-disk");
+    ready_disk(&mut state, "mch_o-disk");
+    let size = || model::Size {
+        cpus: 1,
+        memory: 1 << 28,
+        most: Some(model::MostGiven {
+            cpus: Some(4),
+            memory: Some(1 << 28),
+        }),
+    };
+    let net = |name: &str, address: &str| proto::NewDevice {
+        kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+            name: String::from(name),
+            network: String::from("n-open"),
+            address: String::from(address),
+            pick_from: String::from("10.1.0.0/16"),
+            ..Default::default()
+        })),
+    };
+    done(apply_to(
+        &mut state,
+        change(Change::CreateMachine(proto::CreateMachine {
+            id: String::from("mch_e"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    disk: String::from("mch_e-disk"),
+                    size: Some(size()),
+                })),
+            }),
+            described: None,
+            devices: vec![net("eth0", "10.1.0.5")],
+            on: String::from("w1"),
+        })),
+    ));
+    done(apply_to(
+        &mut state,
+        change(Change::CreateMachine(proto::CreateMachine {
+            id: String::from("mch_o"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Oci(Box::new(model::FromOci {
+                    disk: String::from("mch_o-disk"),
+                    size: Some(size()),
+                    inside: Some(model::Inside {
+                        run: Some(model::Run {
+                            command: vec![String::from("true")],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                }))),
+            }),
+            described: None,
+            devices: Vec::new(),
+            on: String::from("w1"),
+        })),
+    ));
+    let mut sequence = 0;
+    let mut reports = |state: &mut State, id: &str, to: model::Phase| {
+        let worker = row(state, id).on.expect("on a worker");
+        sequence += 1;
+        by(state, &worker, sequence, transition_on(id, to, &worker));
+    };
+    reports(&mut state, "mch_e", model::Phase::Running);
+    reports(&mut state, "mch_o", model::Phase::Running);
+    let machine = || String::from("mch_e");
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "update",
+        Change::UpdateMachine(proto::UpdateMachine {
+            machine: machine(),
+            described: Some(model::Described {
+                name: Some(String::from("renamed")),
+                ..Default::default()
+            }),
+        }),
+    );
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "plug",
+        Change::PlugDevice(proto::PlugDevice {
+            machine: machine(),
+            device: Some(net("eth1", "10.1.0.6")),
+        }),
+    );
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "unplug",
+        Change::UnplugDevice(proto::UnplugDevice {
+            machine: machine(),
+            name: String::from("eth1"),
+        }),
+    );
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "egress",
+        Change::SetEgress(proto::SetEgress {
+            machine: machine(),
+            net: String::from("eth0"),
+            egress: Some(model::Egress {
+                egress: Some(model::egress::Egress::Everything(false)),
+            }),
+        }),
+    );
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "set names",
+        Change::SetNames(proto::SetNames {
+            machine: machine(),
+            net: String::from("eth0"),
+            names: vec![String::from("named")],
+        }),
+    );
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "resize",
+        Change::ResizeMachine(proto::ResizeMachine {
+            machine: machine(),
+            cpus: Some(2),
+            memory: None,
+        }),
+    );
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "pause",
+        Change::PauseMachine(proto::PauseMachine { machine: machine() }),
+    );
+    reports(&mut state, "mch_e", model::Phase::Paused);
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "resume",
+        Change::ResumeMachine(proto::ResumeMachine { machine: machine() }),
+    );
+    reports(&mut state, "mch_e", model::Phase::Running);
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "hibernate",
+        Change::HibernateMachine(proto::HibernateMachine { machine: machine() }),
+    );
+    reports(&mut state, "mch_e", model::Phase::Hibernated);
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "wake",
+        Change::WakeMachine(proto::WakeMachine {
+            machine: machine(),
+            on: String::new(),
+        }),
+    );
+    reports(&mut state, "mch_e", model::Phase::Running);
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "a gentle stop",
+        Change::StopMachine(proto::StopMachine {
+            machine: machine(),
+            force: false,
+            grace: 7,
+        }),
+    );
+    reports(&mut state, "mch_e", model::Phase::Stopped);
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "start",
+        Change::StartMachine(proto::StartMachine {
+            machine: machine(),
+            on: String::from("w1"),
+        }),
+    );
+    reports(&mut state, "mch_e", model::Phase::Running);
+    answers_as_written(
+        &mut state,
+        "mch_e",
+        "move",
+        Change::MoveMachine(proto::MoveMachine {
+            machine: machine(),
+            to: String::from("w2"),
+            held_still_at_most: Some(5),
+        }),
+    );
+    answers_as_written(
+        &mut state,
+        "mch_o",
+        "environment",
+        Change::SetEnvironment(proto::SetEnvironment {
+            machine: String::from("mch_o"),
+            environment: Some(model::Environment {
+                env: [(
+                    String::from("A"),
+                    model::EnvValue {
+                        env_value: Some(model::env_value::EnvValue::Value(String::from("1"))),
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            }),
+        }),
+    );
+    answers_as_written(
+        &mut state,
+        "mch_o",
+        "services",
+        Change::SetServices(proto::SetServices {
+            machine: String::from("mch_o"),
+            services: vec![model::UsesService {
+                service: String::from("svc"),
+                config: None,
+            }],
+        }),
+    );
+}
