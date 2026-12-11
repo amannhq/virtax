@@ -1,4 +1,5 @@
 import * as grpc from "@grpc/grpc-js";
+import { X509Certificate } from "node:crypto";
 import { isIP } from "node:net";
 import protobuf from "protobufjs";
 import { protos } from "../internal/wire.js";
@@ -35,6 +36,32 @@ function limited(described: W | null | undefined): void {
     if (new Set(tags).size > limits.tags) throw over("WHAT_TAGS");
     if (tags.some((tag) => long(tag, limits.tag))) throw over("WHAT_TAG");
   }
+}
+
+function pem(bytes: Uint8Array): { label: string; der: Buffer } | undefined {
+  const lines = new TextDecoder().decode(bytes).split(/\r?\n/);
+  const begin = lines.findIndex((line) => line.startsWith("-----BEGIN "));
+  if (begin < 0) return undefined;
+  const end = lines.findIndex((line, at) => at > begin && line.startsWith("-----END "));
+  if (end < 0) return undefined;
+  const body = lines.slice(begin + 1, end).join("").trim();
+  if (body.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(body)) return undefined;
+  return { label: lines[begin]!.slice("-----BEGIN ".length).replace(/-+$/, ""), der: Buffer.from(body, "base64") };
+}
+
+function readCertificate(certificate: Uint8Array, key: Uint8Array): { hostnames: string[]; expires: number } | undefined {
+  if (!pem(key)?.label.endsWith("PRIVATE KEY")) return undefined;
+  const der = pem(certificate)?.der;
+  if (der === undefined) return undefined;
+  let parsed: X509Certificate;
+  try {
+    parsed = new X509Certificate(der);
+  } catch {
+    return undefined;
+  }
+  const named = (parsed.subjectAltName ?? "").split(", ").filter((name) => name.startsWith("DNS:")).map((name) => name.slice(4).toLowerCase());
+  const hostnames = named.length > 0 ? named : parsed.subject.split("\n").filter((line) => line.startsWith("CN=")).map((line) => line.slice(3).toLowerCase());
+  return hostnames.length === 0 ? undefined : { hostnames, expires: Math.floor(Date.parse(parsed.validTo) / 1000) };
 }
 
 function describedOf(request: W): W {
@@ -386,6 +413,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     const found = state.credentials.get(id);
     if (!found) throw new Failed("missing", "no such registry credential", { credential: id });
     return found;
+  };
+  const secretValue = (ref: W): Uint8Array => {
+    const value = state.stores.get(ref["store"])?.["secrets"].includes(ref["name"]) ? state.values.get(`${ref["store"]}/${ref["name"]}`) : undefined;
+    if (value === undefined) throw new Failed("missing", "no such secret", { secret: ref });
+    return value;
   };
   const secretOf = (ref: W) => {
     const s = store(ref["store"]);
@@ -1492,8 +1524,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Certificate.Given": ({ request }) => {
-      store(request["certificate"]["store"]);
-      const made = { id: newId("crt"), hostnames: ["example.com", "www.example.com"], secrets: { certificate: request["certificate"], key: request["key"] }, state: "STATE_ISSUED", ...describedOf(request), made: now() };
+      const read = readCertificate(secretValue(request["certificate"]), secretValue(request["key"]));
+      if (read === undefined) throw new Failed("invalid", "the secrets do not hold a certificate and the key that goes with it", { certificate: request["certificate"], key: request["key"] });
+      const made = { id: newId("crt"), hostnames: read.hostnames, secrets: { certificate: request["certificate"], key: request["key"] }, state: "STATE_ISSUED", expires: { seconds: read.expires, nanos: 0 }, ...describedOf(request), made: now() };
       state.certificates.set(made.id, made);
       return made;
     },

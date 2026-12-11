@@ -523,3 +523,29 @@ test("more than 16 blocks in from is over the limit at the door, after what is n
   expect(await failure(client.port.allocate({ range: "", protocol: "tcp", from }))).toMatchObject({ code: "not-given", field: "range" });
   expect((await client.port.allocate({ range: "public", protocol: "tcp", from: from.slice(1) })).from).toHaveLength(16);
 });
+
+test("a given certificate is read from its two secrets and refused when they are no certificate and key, as control's public.rs test has it", async () => {
+  const fixture = (name: string) => readFileSync(join(import.meta.dir, `../../../control/bin/tests/fixtures/${name}.pem`), "utf8");
+  const store = await client.secret.createStore({ secrets: { cert: fixture("certificate"), key: fixture("key"), nonsense: "nonsense" } });
+  const reference = (store: string, name: string) => ({ store, name }) as never;
+  const given = (certificate: string, key: string, from = store.id) => client.certificate.given({ certificate: reference(from, certificate), key: reference(store.id, key) });
+  const made = await given("cert", "key");
+  expect(made.hostnames).toEqual(["app.example.com", "*.preview.example.com"]);
+  expect(made.expires?.getTime()).toBe(2_111_447_210_000);
+  for (const [certificate, key] of [["key", "key"], ["cert", "cert"], ["nonsense", "key"]] as const) {
+    expect(await failure(given(certificate, key))).toEqual({
+      class: "invalid",
+      code: "not-a-certificate",
+      certificate: { store: store.id, name: certificate },
+      key: { store: store.id, name: key },
+      message: "the secrets do not hold a certificate and the key that goes with it",
+    });
+  }
+  for (const [call, missing] of [
+    [() => given("cert", "none"), { store: store.id, name: "none" }],
+    [() => given("cert", "key", "sto_none"), { store: "sto_none", name: "cert" }],
+    [() => given("nonsense", "none"), { store: store.id, name: "none" }],
+  ] as const) {
+    expect(await failure(call())).toEqual({ class: "missing", code: "no-such-secret", ...missing, message: "no such secret" });
+  }
+});

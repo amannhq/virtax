@@ -1233,3 +1233,118 @@ async fn every_operation_that_takes_a_name_or_blocks_of_addresses_refuses_what_i
     .await
     .expect("the test ends in time");
 }
+
+#[tokio::test]
+async fn a_given_certificate_is_read_from_its_two_secrets_and_refused_when_they_are_no_certificate_and_key()
+ {
+    use virtax_cluster::proto::NotACertificate;
+    use virtax_control_api::secret;
+    use virtax_control_api::secret::secret_client::SecretClient;
+    use virtax_machine::proto::{NoSuchSecret, SecretRef};
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = Running::start(
+            env!("CARGO_BIN_EXE_virtax-control"),
+            &["--config", config.to_str().unwrap()],
+        );
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let store = SecretClient::with_interceptor(api.clone(), proof.clone())
+            .create_store(secret::CreateStoreRequest {
+                secrets: [
+                    (
+                        "cert".to_owned(),
+                        include_bytes!("fixtures/certificate.pem").to_vec(),
+                    ),
+                    (
+                        "key".to_owned(),
+                        include_bytes!("fixtures/key.pem").to_vec(),
+                    ),
+                    ("nonsense".to_owned(), b"nonsense".to_vec()),
+                ]
+                .into(),
+                described: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let reference = |store: &str, name: &str| SecretRef {
+            store: store.to_owned(),
+            name: name.to_owned(),
+        };
+        let mut certificates = CertificateClient::with_interceptor(api.clone(), proof.clone());
+        let mut given = async |certificate: SecretRef, key: SecretRef| {
+            certificates
+                .given(certificate::GivenRequest {
+                    certificate: Some(certificate),
+                    key: Some(key),
+                    described: None,
+                })
+                .await
+        };
+
+        let made = given(reference(&store.id, "cert"), reference(&store.id, "key"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(made.hostnames, ["app.example.com", "*.preview.example.com"]);
+        assert_eq!(made.expires.unwrap().seconds, 2_111_447_210);
+
+        for (certificate, key) in [("key", "key"), ("cert", "cert"), ("nonsense", "key")] {
+            let refused = given(reference(&store.id, certificate), reference(&store.id, key))
+                .await
+                .expect_err("no certificate and key");
+            assert_eq!(refused.code(), Code::InvalidArgument, "{refused:?}");
+            assert_eq!(
+                refused.message(),
+                "the secrets do not hold a certificate and the key that goes with it"
+            );
+            assert_eq!(
+                virtax_program::failure_detail::<NotACertificate>(
+                    &refused,
+                    "virtax.cluster.NotACertificate"
+                ),
+                Some(NotACertificate {
+                    certificate: Some(reference(&store.id, certificate)),
+                    key: Some(reference(&store.id, key)),
+                })
+            );
+        }
+
+        for (certificate, key, missing) in [
+            (
+                reference(&store.id, "cert"),
+                reference(&store.id, "none"),
+                reference(&store.id, "none"),
+            ),
+            (
+                reference("sto_none", "cert"),
+                reference(&store.id, "key"),
+                reference("sto_none", "cert"),
+            ),
+            (
+                reference(&store.id, "nonsense"),
+                reference(&store.id, "none"),
+                reference(&store.id, "none"),
+            ),
+        ] {
+            let refused = given(certificate, key).await.expect_err("no such secret");
+            assert_eq!(refused.code(), Code::NotFound, "{refused:?}");
+            assert_eq!(refused.message(), "no such secret");
+            assert_eq!(
+                virtax_program::failure_detail::<NoSuchSecret>(
+                    &refused,
+                    "virtax.machine.NoSuchSecret"
+                ),
+                Some(NoSuchSecret {
+                    secret: Some(missing),
+                })
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
