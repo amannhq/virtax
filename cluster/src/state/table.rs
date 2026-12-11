@@ -494,18 +494,24 @@ pub struct Table<K: Kind> {
     trace: Trace<K::Key>,
 }
 
-/// What a table has written since it was copied, and the table it is a
-/// copy of, for [`Table::alike_but_at`] in a build with debug assertions.
+/// What a table holds and has written since it was marked for a write,
+/// for [`Table::alike_but_at`] in a build with debug assertions. A copy
+/// keeps all of it.
 #[cfg(debug_assertions)]
+#[derive(Clone)]
 struct Trace<Key> {
-    /// Made anew for each table not copied from another, and kept by its
-    /// copies.
-    lineage: u64,
+    /// Given anew by every write and to every table made, so two tables
+    /// with the same stamp hold the same rows: one is an unwritten copy of
+    /// the other.
+    stamp: u64,
+    /// The stamp when the table was made or last marked for a write.
+    since: u64,
     written: Written<Key>,
 }
 
-/// The keys a table wrote since it was copied.
+/// The keys a table wrote since it was made or last marked for a write.
 #[cfg(debug_assertions)]
+#[derive(Clone)]
 enum Written<Key> {
     None,
     One(Key),
@@ -513,23 +519,29 @@ enum Written<Key> {
 }
 
 #[cfg(debug_assertions)]
+fn stamp() -> u64 {
+    static STAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    STAMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(debug_assertions)]
 impl<Key: PartialEq + Clone> Trace<Key> {
     fn new() -> Self {
-        static LINEAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let made = stamp();
         Self {
-            lineage: LINEAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            stamp: made,
+            since: made,
             written: Written::None,
         }
     }
 
-    fn copied(&self) -> Self {
-        Self {
-            lineage: self.lineage,
-            written: Written::None,
-        }
+    fn marked(&mut self) {
+        self.since = self.stamp;
+        self.written = Written::None;
     }
 
     fn wrote(&mut self, key: &Key) {
+        self.stamp = stamp();
         self.written = match std::mem::replace(&mut self.written, Written::Several) {
             Written::None => Written::One(key.clone()),
             Written::One(held) if held == *key => Written::One(held),
@@ -537,15 +549,16 @@ impl<Key: PartialEq + Clone> Trace<Key> {
         };
     }
 
-    /// Whether `self`, the trace of a copy of `other`'s table, wrote at
-    /// `key` alone since it was copied.
+    /// Whether `self` holds what `other` holds, or was marked while it
+    /// held what `other` holds and wrote at `key` alone since.
     fn wrote_only(&self, other: &Self, key: &Key) -> bool {
-        self.lineage == other.lineage
-            && match &self.written {
-                Written::None => true,
-                Written::One(held) => held == key,
-                Written::Several => false,
-            }
+        self.stamp == other.stamp
+            || self.since == other.stamp
+                && match &self.written {
+                    Written::None => true,
+                    Written::One(held) => held == key,
+                    Written::Several => false,
+                }
     }
 }
 
@@ -570,7 +583,7 @@ impl<K: Kind> Clone for Table<K> {
             next: self.next,
             indexes: self.indexes.clone(),
             #[cfg(debug_assertions)]
-            trace: self.trace.copied(),
+            trace: self.trace.clone(),
         }
     }
 }
@@ -935,6 +948,14 @@ impl<K: Kind> Table<K> {
         self.rows.get(key).map(|(_, row)| &**row)
     }
 
+    /// Marks the table as the copy a write is made on: above
+    /// [`WALKED_UP_TO`] rows, [`Table::alike_but_at`] holds it to what it
+    /// writes from here.
+    pub(super) fn mark_for_a_write(&mut self) {
+        #[cfg(debug_assertions)]
+        self.trace.marked();
+    }
+
     /// The number of the place in blob order of `key`'s row, uncounted.
     pub(super) fn place(&self, key: &K::Key) -> Option<u64> {
         self.rows.get(key).map(|(number, _)| *number)
@@ -944,18 +965,25 @@ impl<K: Kind> Table<K> {
     /// the same places, both walked side by side and a row that is the very
     /// row in both passed over unread; uncounted.
     ///
-    /// Up to [`WALKED_UP_TO`] rows both are walked. A larger table that is a
-    /// copy of `other`, made since `other` last changed, is held to its own
-    /// record of what it wrote since it was copied instead (every write
-    /// goes through [`Table::put`] or [`Table::delete`]): it wrote at `key`
-    /// alone. That record does not see a copy put back in its place that
-    /// was made of the same table before.
+    /// Up to [`WALKED_UP_TO`] rows both are walked. Above it, in a build
+    /// with debug assertions, `self` is held to the record of its writes
+    /// instead (every write goes through [`Table::put`] or
+    /// [`Table::delete`], and a copy keeps the record): it is alike when it
+    /// is `other` or an unwritten copy of it, or when it was marked for a
+    /// write ([`Table::mark_for_a_write`]) holding what `other` holds and wrote
+    /// at `key` alone since, through every copy made on the way. So a write
+    /// at another key followed by a copy and the write at `key`, writes
+    /// through copies of copies, and a copy kept from before `other` last
+    /// changed and put back are each refused, and so is a table rebuilt
+    /// from rows, or a copy marked or written before, even where it is
+    /// alike.
     pub(super) fn alike_but_at(&self, other: &Self, key: &K::Key) -> bool {
         #[cfg(debug_assertions)]
         if self.rows.size().max(other.rows.size()) > WALKED_UP_TO {
-            return self.trace.wrote_only(&other.trace, key)
-                && self.rows.size().abs_diff(other.rows.size()) <= 1;
+            return self.trace.wrote_only(&other.trace, key);
         }
+        #[cfg(test)]
+        WALKS.set(WALKS.get() + 1);
         let numbers = [self.place(key), other.place(key)];
         let same = |one: &Arc<K::Row>, two: &Arc<K::Row>| Arc::ptr_eq(one, two) || one == two;
         alike(self.keyed_but(key), other.keyed_but(key), |one, two| {
@@ -1033,6 +1061,13 @@ impl<K: Kind> Table<K> {
 
 /// The most rows [`Table::alike_but_at`] walks.
 const WALKED_UP_TO: usize = 4_096;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`Table::alike_but_at`] walked both tables on this
+    /// thread.
+    pub(super) static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Whether two walks give items alike, one by one, and end together.
 fn alike<T>(

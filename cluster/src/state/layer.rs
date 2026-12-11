@@ -287,6 +287,7 @@ impl State {
         let held = K::holding(&self.tables);
         let derived = self.fed::<K>(held.held(&key), row.as_ref());
         let mut holding = held.clone();
+        holding.mark_for_a_write();
         let (at, before) = write(&mut holding, row.clone())?;
         assert!(
             before.as_ref() == held.held(&key) && holding.held(&key) == row.as_ref(),

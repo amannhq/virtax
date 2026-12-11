@@ -1889,79 +1889,149 @@ const DEV_ONLY_FEATURES: &[(&str, &str)] = &[(
     "a State made from a rest, its tables left empty",
 )];
 
-/// The features cargo turns on for `package` when it builds every package
-/// of the workspace at `root` for every target, dev-dependencies left out,
-/// as cargo reads the manifests (`cargo tree`, offline).
-fn resolved_features(root: &Path, package: &str) -> Vec<String> {
+/// The features of this crate a build may turn on, each with the build
+/// that does: the gate is judged with every one of them on.
+const BUILD_FEATURES: &[(&str, &str)] = &[
+    ("telemetry", "the programs, which send their traces out"),
+    (
+        "counted",
+        "check's clippy of this crate, which counts its reads",
+    ),
+];
+
+/// What cargo prints in the workspace at `root` for `args`, offline and
+/// held to the lock file, which it never writes; when the lock does not
+/// hold what the manifests ask, the failure says so.
+fn cargo(root: &Path, args: &[&str]) -> Result<String, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| String::from("cargo"));
     let output = std::process::Command::new(cargo)
         .current_dir(root)
-        .args([
+        .args(args)
+        .args(["--offline", "--locked"])
+        .output()
+        .expect("cargo runs");
+    match output.status.success() {
+        true => Ok(String::from_utf8(output.stdout).expect("text")),
+        false => Err(format!(
+            "cargo {} in {}: Cargo.lock does not hold what the manifests ask, or a crate is not fetched: run cargo fetch, and commit Cargo.lock if it changed. Cargo said: {}",
+            args.join(" "),
+            root.display(),
+            String::from_utf8_lossy(&output.stderr)
+        )),
+    }
+}
+
+/// The dev-only features of [`DEV_ONLY_FEATURES`] that cargo turns on for
+/// this crate when it builds every package of the workspace at `root` for
+/// every target with every feature of [`BUILD_FEATURES`] on,
+/// dev-dependencies left out (`cargo tree`).
+fn dev_only_features_resolved(root: &Path) -> Result<Vec<String>, String> {
+    let on = BUILD_FEATURES
+        .iter()
+        .map(|(name, _)| format!("virtax-cluster/{name}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let tree = cargo(
+        root,
+        &[
             "tree",
-            "--offline",
             "--workspace",
             "--target",
             "all",
             "--edges",
             "no-dev",
+            "--features",
+            &on,
             "--invert",
-            package,
+            "virtax-cluster",
             "--prefix",
             "none",
             "--format",
             "{p} {f}",
-        ])
-        .output()
-        .expect("cargo runs");
-    assert!(
-        output.status.success(),
-        "cargo tree in {}: {}",
-        root.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let tree = String::from_utf8(output.stdout).expect("text");
+        ],
+    )?;
     let line = tree
         .lines()
-        .find(|line| line.starts_with(&format!("{package} ")))
-        .unwrap_or_else(|| panic!("{package} is in the tree: {tree}"));
+        .find(|line| line.starts_with("virtax-cluster "))
+        .ok_or_else(|| format!("virtax-cluster is not in the tree: {tree}"))?;
     let features = line.rsplit_once(' ').map_or("", |(_, features)| features);
-    features
+    Ok(features
         .split(',')
-        .filter(|feature| !feature.is_empty() && !feature.starts_with('('))
+        .filter(|feature| DEV_ONLY_FEATURES.iter().any(|(name, _)| name == feature))
         .map(String::from)
-        .collect()
+        .collect())
 }
 
-/// The dev-only features of [`DEV_ONLY_FEATURES`] that cargo turns on for
-/// this crate in a plain build of the workspace at `root`.
-fn dev_only_features_resolved(root: &Path) -> Vec<String> {
-    resolved_features(root, "virtax-cluster")
-        .into_iter()
-        .filter(|feature| DEV_ONLY_FEATURES.iter().any(|(name, _)| name == feature))
-        .collect()
+/// The features this crate declares in the workspace at `root`, as
+/// `cargo metadata` reads them, that neither [`DEV_ONLY_FEATURES`] nor
+/// [`BUILD_FEATURES`] lists.
+fn unlisted_features(root: &Path) -> Result<Vec<String>, String> {
+    let metadata: serde_json::Value = serde_json::from_str(&cargo(
+        root,
+        &["metadata", "--no-deps", "--format-version", "1"],
+    )?)
+    .expect("json");
+    let features = metadata["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .find(|package| package["name"] == "virtax-cluster")
+        .ok_or("virtax-cluster is no package of the workspace")?["features"]
+        .as_object()
+        .expect("features");
+    Ok(features
+        .keys()
+        .filter(|feature| {
+            !DEV_ONLY_FEATURES
+                .iter()
+                .chain(BUILD_FEATURES)
+                .any(|(name, _)| name == feature)
+        })
+        .cloned()
+        .collect())
 }
 
 /// No program's build turns on a dev-only feature of this crate, judged
 /// from what cargo resolves for a plain build of the whole workspace for
-/// every target, however the manifests spell it; named under any other table
-/// it would be unified into every program's build, and the gate would stand
-/// open without a word.
+/// every target, every build feature on, however the manifests spell it;
+/// named under any other table it would be unified into every program's
+/// build, and the gate would stand open without a word. Cargo is held to
+/// the lock and writes nothing into the tree.
 #[test]
 fn no_dev_only_feature_is_turned_on_but_by_dev_dependencies() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the workspace");
+    let lock = std::fs::read(workspace.join("Cargo.lock")).expect("the lock");
     assert_eq!(
-        dev_only_features_resolved(workspace),
+        dev_only_features_resolved(workspace).unwrap_or_else(|failed| panic!("{failed}")),
         Vec::<String>::new(),
         "turned on in a plain build of the workspace"
+    );
+    assert!(
+        std::fs::read(workspace.join("Cargo.lock")).expect("the lock") == lock,
+        "the lock was written"
+    );
+}
+
+/// Every feature this crate declares is listed as dev-only or as one a
+/// build turns on, so that a new one is judged by the gate as one or the
+/// other.
+#[test]
+fn every_feature_of_this_crate_is_listed_as_dev_only_or_as_one_a_build_turns_on() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    assert_eq!(
+        unlisted_features(workspace).unwrap_or_else(|failed| panic!("{failed}")),
+        Vec::<String>::new(),
+        "list each in DEV_ONLY_FEATURES or BUILD_FEATURES"
     );
 }
 
 /// A workspace of two packages, `virtax-cluster` with the manifest's
-/// `cluster` part and `control` with its `control` part, and what cargo
-/// turns on for the first.
-fn planted(cluster: &str, control: &str, workspace: &str) -> Vec<String> {
+/// `cluster` part and `control` with its `control` part, and its lock.
+fn planted(cluster: &str, control: &str, workspace: &str) -> tempfile::TempDir {
     let tree = tempfile::tempdir().expect("a directory");
     let root = tree.path();
     let write = |path: &str, text: &str| {
@@ -1989,22 +2059,46 @@ fn planted(cluster: &str, control: &str, workspace: &str) -> Vec<String> {
         ),
     );
     write("control/src/lib.rs", "");
-    dev_only_features_resolved(root)
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| String::from("cargo"));
+    let made = std::process::Command::new(cargo)
+        .current_dir(root)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .expect("cargo runs");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    tree
 }
+
+/// What cargo turns on of the dev-only features in a [`planted`] workspace.
+fn planted_on(cluster: &str, control: &str, workspace: &str) -> Vec<String> {
+    dev_only_features_resolved(planted(cluster, control, workspace).path())
+        .unwrap_or_else(|failed| panic!("{failed}"))
+}
+
+const PLANTED_FEATURES: &str = "[features]\nfrom-rest = []\ntelemetry = []\ncounted = []\n";
 
 #[test]
 fn a_dev_only_feature_is_found_however_a_manifest_turns_it_on() {
-    let features = "[features]\nfrom-rest = []\ntelemetry = []\n";
+    let features = PLANTED_FEATURES;
     let depends = "[dependencies]\nvirtax-cluster = { path = \"../cluster\" }\n";
     let on = [
         (
-            "[features]\nfrom-rest = []\ndefault = [\"from-rest\"]\n",
+            "[features]\nfrom-rest = []\ntelemetry = []\ncounted = []\ndefault = [\"from-rest\"]\n",
             depends,
             "",
         ),
         (
-            "[features]\nfrom-rest = []\ntelemetry = [\"from-rest\"]\n",
+            "[features]\nfrom-rest = []\ncounted = []\ntelemetry = [\"from-rest\"]\n",
             "[dependencies]\nvirtax-cluster = { path = \"../cluster\", features = [\"telemetry\"] }\n",
+            "",
+        ),
+        (
+            "[features]\nfrom-rest = []\ntelemetry = []\ncounted = [\"from-rest\"]\n",
+            depends,
             "",
         ),
         (
@@ -2028,7 +2122,7 @@ fn a_dev_only_feature_is_found_however_a_manifest_turns_it_on() {
             "\n[workspace.dependencies]\nvirtax-cluster = { path = \"cluster\", features = [\"from-rest\"] }\n",
         ),
         (
-            "[features]\nfrom-rest = []\ndefault = [\"from\\u002drest\"]\n",
+            "[features]\nfrom-rest = []\ntelemetry = []\ncounted = []\ndefault = [\"from\\u002drest\"]\n",
             depends,
             "",
         ),
@@ -2050,7 +2144,7 @@ fn a_dev_only_feature_is_found_however_a_manifest_turns_it_on() {
     ];
     for (at, (cluster, control, workspace)) in on.into_iter().enumerate() {
         assert_eq!(
-            planted(cluster, control, workspace),
+            planted_on(cluster, control, workspace),
             ["from-rest"],
             "case {at}: {cluster}\n{control}\n{workspace}"
         );
@@ -2080,9 +2174,45 @@ fn a_dev_only_feature_is_found_however_a_manifest_turns_it_on() {
     ];
     for (at, (cluster, control, workspace)) in off.into_iter().enumerate() {
         assert_eq!(
-            planted(cluster, control, workspace),
+            planted_on(cluster, control, workspace),
             Vec::<String>::new(),
             "case {at}: {cluster}\n{control}\n{workspace}"
         );
     }
+}
+
+#[test]
+fn a_feature_listed_neither_as_dev_only_nor_as_one_a_build_turns_on_is_found() {
+    let listed = planted(PLANTED_FEATURES, "", "");
+    assert_eq!(
+        unlisted_features(listed.path()).unwrap_or_else(|failed| panic!("{failed}")),
+        Vec::<String>::new()
+    );
+    let unlisted = planted(&format!("{PLANTED_FEATURES}extra = []\n"), "", "");
+    assert_eq!(
+        unlisted_features(unlisted.path()).unwrap_or_else(|failed| panic!("{failed}")),
+        ["extra"]
+    );
+}
+
+#[test]
+fn a_lock_that_does_not_hold_what_the_manifests_ask_fails_the_gate_in_words_and_is_left_as_it_was()
+{
+    let tree = planted(PLANTED_FEATURES, "", "");
+    let root = tree.path();
+    std::fs::write(
+        root.join("control/Cargo.toml"),
+        "[package]\nname = \"control\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nvirtax-cluster = { path = \"../cluster\" }\n",
+    )
+    .expect("written");
+    let lock = std::fs::read(root.join("Cargo.lock")).expect("the lock");
+    let failed = dev_only_features_resolved(root).expect_err("refused");
+    assert!(
+        failed.contains("Cargo.lock does not hold what the manifests ask"),
+        "{failed}"
+    );
+    assert!(
+        std::fs::read(root.join("Cargo.lock")).expect("the lock") == lock,
+        "the lock was written"
+    );
 }

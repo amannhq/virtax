@@ -10,3 +10,9 @@ test-kinds-in-taking-in@state::tests::holdings|cluster/src/state/kinds.rs|taking
 write-at-another-key-unchecked@state::tests::holdings|cluster/src/state/layer.rs|a write that left another row at its key than the one given is kept|s/before\.as_ref\(\) == held\.held\(&key\) && holding\.held\(&key\) == row\.as_ref\(\),/before.as_ref() == held.held(\&key),/
 debug-check-off@state::tests::holdings|cluster/src/state/layer.rs|the write check of a build with debug assertions is off|s/if cfg!\(debug_assertions\) \{/if false {/
 trace-misses-another-key@state::tests::holdings|cluster/src/state/table.rs|a large table's record of its writes takes a write at another key for one at its key|s/Written::One\(held\) => held == key,/Written::One(held) => held == key || held != key,/
+copy-forgets-its-writes@state::tests::holdings|cluster/src/state/table.rs|a copy of a large table forgets what the table wrote before it|s/trace: self\.trace\.clone\(\),/trace: Trace { written: Written::None, ..self.trace.clone() },/
+write-keeps-its-stamp@state::tests::holdings|cluster/src/state/table.rs|a write leaves a large table the stamp of what it held before|s/        self\.stamp = stamp\(\);\n//
+stamp-not-compared@state::tests::holdings|cluster/src/state/table.rs|a large table marked for a write is not held to what the other holds|s/\|\| self\.since == other\.stamp/|| true/
+walked-at-every-size@state::tests::holdings|cluster/src/state/table.rs|the write check walks a table of any size|s/WALKED_UP_TO: usize = 4_096;/WALKED_UP_TO: usize = 1_000_000;/
+counted-turns-on-from-rest@state::tests|cluster/Cargo.toml|the counted feature, which check's clippy turns on, turns on from-rest|s/\ncounted = \[\]\n/\ncounted = ["from-rest"]\n/
+feature-listed-nowhere@state::tests|cluster/Cargo.toml|the crate declares a feature listed neither as dev-only nor as one a build turns on|s/\ncounted = \[\]\n/\ncounted = []\nextra = []\n/

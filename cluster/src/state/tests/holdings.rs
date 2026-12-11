@@ -479,24 +479,41 @@ fn alike_by_model(
         .eq(base.placed().filter(|(_, row)| row.issuer != key))
 }
 
+/// `table` copied, with `row` put on the copy.
+fn with(
+    table: &crate::state::Table<crate::state::Accounts>,
+    row: crate::proto::AcmeAccount,
+) -> crate::state::Table<crate::state::Accounts> {
+    let mut copy = table.clone();
+    assert!(copy.put(row).is_ok());
+    copy
+}
+
 #[test]
 fn a_table_is_alike_but_at_a_key_as_a_model_says_below_and_above_the_walked_size() {
+    use crate::state::table::WALKS;
     use crate::state::{Accounts, Table};
     let mut dice = super::derived::Dice(0x9e37_79b9_7f4a_7c15);
     let mut wrong = Vec::new();
+    let mut walks_wrong = Vec::new();
     let mut seen = [0usize; 2];
-    for (rows, cases) in [(100u64, 2_000), (5_000, 800)] {
-        let base = Table::<Accounts>::of(
-            (0..rows)
+    for (rows, cases) in [(10u64, 2_000), (4_096, 600), (4_097, 600), (100_000, 120)] {
+        let before = Table::<Accounts>::of(
+            (0..rows - 1)
                 .map(|n| account(&format!("i{n}"), "d", 1))
                 .collect(),
         )
         .expect("taken in");
+        let mut base = before.clone();
+        base.mark_for_a_write();
+        assert!(base.put(account("p", "d", 1)).is_ok());
+        assert_eq!(base.len(), usize::try_from(rows).expect("small"));
         for case in 0..cases {
-            let key = format!("i{}", dice.roll(rows + 2));
-            let other = format!("i{}", dice.roll(rows));
+            let key = format!("i{}", dice.roll(rows + 1));
+            let other = format!("i{}", dice.roll(rows - 1));
             let mut copy = base.clone();
-            match dice.roll(7) {
+            copy.mark_for_a_write();
+            match dice.roll(10) {
                 0 => {}
                 1 => {
                     assert!(copy.put(account(&key, "d", 2)).is_ok());
@@ -512,25 +529,42 @@ fn a_table_is_alike_but_at_a_key_as_a_model_says_below_and_above_the_walked_size
                     let _ = copy.delete(&other);
                 }
                 5 => {
+                    let other = if other == key { "p" } else { other.as_str() };
                     copy = Table::<Accounts>::of(
                         base.placed()
                             .map(|(_, row)| match row.issuer == other {
-                                true => account(&other, "y", 7),
+                                true => account(other, "y", 7),
                                 false => row.clone(),
                             })
                             .collect(),
                     )
                     .expect("taken in");
                 }
-                _ => {
+                6 => {
                     assert!(copy.put(account(&other, "x", 9)).is_ok());
                     copy = base.clone();
+                }
+                7 => {
+                    assert!(copy.put(account(&other, "x", 9)).is_ok());
+                    copy = copy.clone();
+                    assert!(copy.put(account(&key, "d", 4)).is_ok());
+                }
+                8 => {
+                    copy = with(&with(&copy, account(&other, "x", 9)), account(&key, "d", 5));
+                }
+                _ => {
+                    copy = with(&before, account(&key, "d", 6));
                 }
             }
             let model = alike_by_model(&copy, &base, &key);
             seen[usize::from(model)] += 1;
+            let walks = WALKS.get();
             if copy.alike_but_at(&base, &key) != model {
-                wrong.push((rows, case, key, other, model));
+                wrong.push((rows, case, key.clone(), other, model));
+            }
+            let walked = !cfg!(debug_assertions) || copy.len().max(base.len()) <= 4_096;
+            if WALKS.get() - walks != usize::from(walked) {
+                walks_wrong.push((rows, case, key, walked));
             }
         }
     }
@@ -541,9 +575,97 @@ fn a_table_is_alike_but_at_a_key_as_a_model_says_below_and_above_the_walked_size
         &wrong[..wrong.len().min(5)]
     );
     assert!(
+        walks_wrong.is_empty(),
+        "{} walked or not against the bound: {:?}",
+        walks_wrong.len(),
+        &walks_wrong[..walks_wrong.len().min(5)]
+    );
+    assert!(
         seen[0] > 1_000 && seen[1] > 1_000,
         "alike and not: {seen:?}"
     );
+}
+
+/// A write of `i0` through `write` on a state with `rows` accounts, after a
+/// write of `i1` that keeps a copy of the table it wrote on: whether it
+/// panicked, and whether the state, what is derived and what is touched
+/// are as they were.
+fn refused_at(
+    rows: u32,
+    write: impl FnOnce(
+        &mut crate::state::Table<crate::state::Accounts>,
+        crate::proto::AcmeAccount,
+        crate::state::Table<crate::state::Accounts>,
+    ) -> Option<(u64, Option<crate::proto::AcmeAccount>)>,
+) -> (bool, bool) {
+    use crate::state::Accounts;
+    let mut state = State::from(proto::State::default());
+    for n in 0..rows {
+        let Ok(_) = state.put::<Accounts>(account(&format!("i{n}"), "d", 1));
+    }
+    let mut kept = None;
+    state.write::<Accounts>(
+        String::from("i1"),
+        Some(account("i1", "e", 2)),
+        |table, row| {
+            kept = Some(table.clone());
+            table.put(row?).ok()
+        },
+    );
+    let kept = kept.expect("kept");
+    let _ = state.take_touched();
+    let before = state.clone();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.write::<Accounts>(
+            String::from("i0"),
+            Some(account("i0", "e", 3)),
+            |table, row| write(table, row?, kept),
+        );
+    }))
+    .is_err();
+    let unchanged =
+        state == before && state.derived() == before.derived() && state.take_touched().is_empty();
+    (panicked, unchanged)
+}
+
+#[test]
+fn a_write_that_writes_another_key_through_copies_or_puts_back_a_kept_copy_is_refused_in_a_build_with_debug_assertions()
+ {
+    let another = || account("i5", "x", 9);
+    for rows in [10, 4_096, 4_097, 100_000] {
+        let copied_between = refused_at(rows, |table, row, _| {
+            assert!(table.put(another()).is_ok());
+            *table = table.clone();
+            table.put(row).ok()
+        });
+        let copies_of_copies = refused_at(rows, |table, row, _| {
+            *table = with(&with(table, another()), row);
+            table
+                .place(&String::from("i0"))
+                .map(|at| (at, Some(account("i0", "d", 1))))
+        });
+        let kept_put_back = refused_at(rows, |table, row, kept| {
+            *table = kept;
+            table.put(row).ok()
+        });
+        let through_a_copy = refused_at(rows, |table, row, _| {
+            *table = with(table, row);
+            table
+                .place(&String::from("i0"))
+                .map(|at| (at, Some(account("i0", "d", 1))))
+        });
+        let on = cfg!(debug_assertions);
+        assert_eq!(
+            [
+                copied_between,
+                copies_of_copies,
+                kept_put_back,
+                through_a_copy
+            ],
+            [(on, on), (on, on), (on, on), (false, false)],
+            "{rows} rows: (panicked, left as it was)"
+        );
+    }
 }
 
 #[test]
