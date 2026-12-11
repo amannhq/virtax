@@ -179,8 +179,8 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
     }
     let mut before = state.clone();
     collect_at_f18a98c6(&mut before);
-    let start = std::mem::take(state);
-    let mut now = start.clone();
+    let start = state.clone();
+    let mut now = state.clone();
     collect(&mut now);
     assert!(
         now == before,

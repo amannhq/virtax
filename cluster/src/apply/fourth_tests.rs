@@ -50,9 +50,9 @@ fn by(by: &str, sequence: u64, reported: Reported) -> proto::Change {
 }
 
 fn at(rules: u32, state: &State) -> State {
-    let mut at = state.clone();
-    at.rules = rules;
-    at
+    let mut state = state.clone();
+    state.rules = rules;
+    state
 }
 
 /// Raises `state` to the fourth rules by the change that does it, every node

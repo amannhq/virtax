@@ -1,8 +1,12 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
-use super::super::{Outcome, apply_to as apply};
+use super::super::{Outcome, apply_to};
 use super::*;
 use proto::change::Change;
 use proto::reported::Reported;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 
 fn change(change: Change) -> proto::Change {
     proto::Change {
