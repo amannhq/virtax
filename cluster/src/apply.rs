@@ -4416,6 +4416,10 @@ pub use public::{Block, covers, dns_name, under};
 mod tests {
     use super::*;
 
+    fn apply(state: &mut State, change: proto::Change) -> Outcome {
+        apply_to(state, change)
+    }
+
     fn change(change: Change) -> proto::Change {
         proto::Change {
             change: Some(change),
@@ -4443,8 +4447,8 @@ mod tests {
         })
     }
 
-    fn cluster() -> proto::State {
-        let mut state = proto::State::default();
+    fn cluster() -> State {
+        let mut state = State::default();
         done::<proto::Member>(apply(
             &mut state,
             change(Change::Join(proto::JoinNode {
@@ -4518,7 +4522,7 @@ mod tests {
         }))
     }
 
-    fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+    fn transition(state: &mut State, machine: &str, to: Phase) {
         done::<proto::Placed>(apply(
             state,
             change(Change::Reported(proto::Reported {
@@ -4618,7 +4622,7 @@ mod tests {
         done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
         transition(&mut state, "m1", Phase::Running);
         let machine = || String::from("m1");
-        let pause = |state: &mut proto::State| {
+        let pause = |state: &mut State| {
             apply(
                 state,
                 change(Change::PauseMachine(proto::PauseMachine {
@@ -4674,7 +4678,7 @@ mod tests {
     fn a_machine_is_removed_once_stopped_and_its_disk_stays() {
         let mut state = cluster();
         done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
-        let remove = |state: &mut proto::State| {
+        let remove = |state: &mut State| {
             apply(
                 state,
                 change(Change::RemoveMachine(proto::RemoveMachine {
@@ -4897,7 +4901,7 @@ mod tests {
         }
     }
 
-    fn grant(state: &mut proto::State, at: u64, to: &proto::StoredLayerName) {
+    fn grant(state: &mut State, at: u64, to: &proto::StoredLayerName) {
         done::<proto::Noted>(report(
             state,
             Reported::Granted(proto::reported::Granted {
@@ -4909,7 +4913,7 @@ mod tests {
         ));
     }
 
-    fn use_of(state: &proto::State, at: u64) -> Option<proto::segment::Use> {
+    fn use_of(state: &State, at: u64) -> Option<proto::segment::Use> {
         state
             .segments
             .iter()
@@ -4917,7 +4921,7 @@ mod tests {
             .and_then(|known| known.r#use.clone())
     }
 
-    fn is_free(state: &proto::State, at: u64) -> bool {
+    fn is_free(state: &State, at: u64) -> bool {
         matches!(use_of(state, at), Some(proto::segment::Use::Free(_)))
     }
 
@@ -5018,7 +5022,7 @@ mod tests {
         assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
     }
 
-    fn hold(state: &mut proto::State, node: &str, dns: Option<(&str, &str)>) {
+    fn hold(state: &mut State, node: &str, dns: Option<(&str, &str)>) {
         done::<proto::Noted>(apply(
             state,
             change(Change::HoldAddresses(proto::HoldAddresses {
@@ -5041,7 +5045,7 @@ mod tests {
 
     #[test]
     fn a_zones_name_servers_are_the_ingress_nodes_listeners() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         hold(
             &mut state,
             "ingress-0",
@@ -5106,13 +5110,13 @@ mod tests {
         assert!(state.zones[0].name_servers.is_empty());
     }
 
-    fn written(state: &mut proto::State, at: &mut u64, layer: &proto::StoredLayerName) {
+    fn written(state: &mut State, at: &mut u64, layer: &proto::StoredLayerName) {
         grant(state, *at, layer);
         *at += 1;
         done::<proto::Noted>(report(state, Reported::Whole(layer.clone())));
     }
 
-    fn taken(state: &mut proto::State, point: &str, memory: &str) {
+    fn taken(state: &mut State, point: &str, memory: &str) {
         done::<proto::Noted>(report(
             state,
             Reported::Taken(proto::TakenHere {
@@ -5136,7 +5140,7 @@ mod tests {
         }
     }
 
-    fn captured(state: &mut proto::State, machine: &str, point: &str, disk: &str, live: &str) {
+    fn captured(state: &mut State, machine: &str, point: &str, disk: &str, live: &str) {
         done::<model::Point>(apply(
             state,
             change(Change::CaptureMachine(proto::CaptureMachine {
@@ -5153,7 +5157,7 @@ mod tests {
         ));
     }
 
-    fn held(state: &proto::State) -> Vec<String> {
+    fn held(state: &State) -> Vec<String> {
         state
             .segments
             .iter()
@@ -5339,7 +5343,7 @@ mod tests {
         assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
     }
 
-    fn whole(state: &proto::State, layer: &str) -> bool {
+    fn whole(state: &State, layer: &str) -> bool {
         state
             .layers
             .iter()
@@ -5565,7 +5569,7 @@ mod tests {
     fn a_nets_names_are_kept_in_its_shape_and_replaced_whole() {
         let mut state = cluster();
         done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
-        let names_of = |state: &proto::State| -> Vec<String> {
+        let names_of = |state: &State| -> Vec<String> {
             nets(state.machines[0].shape.as_ref())
                 .flat_map(|net| net.names.clone())
                 .collect()
@@ -5643,7 +5647,7 @@ mod tests {
 
     #[test]
     fn too_long_a_name_is_over_the_limit() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let refusal = refused(apply(
             &mut state,
             change(Change::CreateNetwork(proto::CreateNetwork {
@@ -5670,7 +5674,7 @@ mod tests {
             })),
         ));
         assert_eq!(member.membership(), proto::Membership::Draining);
-        let leave = |state: &mut proto::State| {
+        let leave = |state: &mut State| {
             apply(
                 state,
                 change(Change::Leave(proto::LeaveNode {
@@ -5697,7 +5701,7 @@ mod tests {
 
     #[test]
     fn a_secret_in_use_stays() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         done::<model::SecretStore>(apply(
             &mut state,
             change(Change::CreateStore(proto::CreateStore {
@@ -5753,7 +5757,7 @@ mod tests {
 
     #[test]
     fn a_key_is_seen_only_by_its_person() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         done::<proto::ApiKey>(apply(
             &mut state,
             change(Change::CreateKey(proto::CreateKey {
@@ -5765,7 +5769,7 @@ mod tests {
                 hash: vec![9],
             })),
         ));
-        let revoke = |state: &mut proto::State, of: &str| {
+        let revoke = |state: &mut State, of: &str| {
             apply(
                 state,
                 change(Change::RevokeKey(proto::RevokeKey {
@@ -5786,7 +5790,7 @@ mod tests {
 
     #[test]
     fn a_disk_from_an_image_is_made_then_ready_and_its_copies_keep_what_it_says() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let disk: model::Disk = done(apply(
             &mut state,
             change(Change::DiskFromImage(proto::DiskFromImage {
@@ -5838,7 +5842,7 @@ mod tests {
     const ALPINE: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const ALPINE_LAYER: &str = "image-0123456789abcdef01234567-n1";
 
-    fn from_image(state: &mut proto::State, id: &str) -> model::Disk {
+    fn from_image(state: &mut State, id: &str) -> model::Disk {
         done(apply(
             state,
             change(Change::DiskFromImage(proto::DiskFromImage {
@@ -5853,7 +5857,7 @@ mod tests {
         ))
     }
 
-    fn resolve(state: &mut proto::State, disk: &str, digest: &str) -> Outcome {
+    fn resolve(state: &mut State, disk: &str, digest: &str) -> Outcome {
         report(
             state,
             Reported::Resolved(proto::reported::Resolved {
@@ -5863,7 +5867,7 @@ mod tests {
         )
     }
 
-    fn made(state: &mut proto::State, disk: &str, says: &model::ImageSays) -> model::Disk {
+    fn made(state: &mut State, disk: &str, says: &model::ImageSays) -> model::Disk {
         done(report(
             state,
             Reported::Ready(proto::ReadyDisk {
@@ -5874,7 +5878,7 @@ mod tests {
         ))
     }
 
-    fn failed_to_make(state: &mut proto::State, disk: &str) -> model::Disk {
+    fn failed_to_make(state: &mut State, disk: &str) -> model::Disk {
         done(report(
             state,
             Reported::Failed(proto::reported::Failed {
@@ -5884,11 +5888,11 @@ mod tests {
         ))
     }
 
-    fn disk<'a>(state: &'a proto::State, id: &str) -> &'a model::Disk {
+    fn disk<'a>(state: &'a State, id: &str) -> &'a model::Disk {
         &state.disks[disk_at(state, id).unwrap()]
     }
 
-    fn chain(state: &proto::State, id: &str) -> Vec<(String, Is)> {
+    fn chain(state: &State, id: &str) -> Vec<(String, Is)> {
         state.volumes[volume_at(state, id).unwrap()]
             .chain
             .iter()
@@ -5906,7 +5910,7 @@ mod tests {
 
     #[test]
     fn an_image_layer_is_named_by_the_digest_and_made_once_for_every_disk_of_it() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let first = from_image(&mut state, "d1");
         assert!(!first.ready);
         assert_eq!(chain(&state, "d1"), [(String::from("d1-live"), Is::Live)]);
@@ -5946,7 +5950,7 @@ mod tests {
 
     #[test]
     fn a_resolved_report_is_taken_once_and_a_bad_or_other_digest_is_refused() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         from_image(&mut state, "d1");
         let refusal = refused(resolve(&mut state, "d1", "sha256:abc"));
         assert_eq!(refusal.detail_type, "virtax.cluster.Malformed");
@@ -5968,7 +5972,7 @@ mod tests {
 
     #[test]
     fn a_maker_that_fails_gives_the_layer_up_and_the_next_disk_makes_a_new_one() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         from_image(&mut state, "d1");
         from_image(&mut state, "d2");
         done::<model::Disk>(resolve(&mut state, "d1", ALPINE));
@@ -6055,7 +6059,7 @@ mod tests {
 
     #[test]
     fn removing_the_disk_that_makes_a_layer_hands_the_making_to_one_that_waits() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         from_image(&mut state, "d1");
         from_image(&mut state, "d2");
         done::<model::Disk>(resolve(&mut state, "d1", ALPINE));
@@ -6074,7 +6078,7 @@ mod tests {
 
     #[test]
     fn a_session_is_kept_until_it_signs_out() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         done::<proto::Started>(apply(
             &mut state,
             change(Change::StartSession(proto::StartSession {
@@ -6099,7 +6103,7 @@ mod tests {
         assert!(state.sessions.is_empty());
     }
 
-    fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+    fn report(state: &mut State, reported: Reported) -> Outcome {
         apply(
             state,
             change(Change::Reported(proto::Reported {
