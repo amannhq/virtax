@@ -265,6 +265,19 @@ pub(crate) trait KeptRows: Holding {
     /// Every row with its key: a walk of the whole kind.
     fn keyed(&self) -> impl Iterator<Item = (KeyOf<Self>, &RowOf<Self>)>;
 
+    /// The rows with their keys after `after` (from the first when none),
+    /// in key order, each read as it is asked for: for the check of a store
+    /// a part at a time ([`super::keeper`]), which reads no more of a kind
+    /// than a part. A walk up to `after` but where a holding says better.
+    fn keyed_after(
+        &self,
+        after: Option<&KeyOf<Self>>,
+    ) -> impl Iterator<Item = (KeyOf<Self>, &RowOf<Self>)> {
+        let after = after.cloned();
+        self.keyed()
+            .filter(move |(key, _)| after.as_ref().is_none_or(|after| key > after))
+    }
+
     /// The holding of `rows`, each under the key a store kept it under, in
     /// key order; refused when a row is not one the holding can have under
     /// its key.
@@ -287,6 +300,14 @@ pub(crate) enum NotHeld {
 impl<K: Kind + Feeds> KeptRows for Table<K> {
     fn keyed(&self) -> impl Iterator<Item = (K::Key, &K::Row)> {
         self.ordered_rows().map(|row| (K::key(row), row))
+    }
+
+    fn keyed_after(&self, after: Option<&K::Key>) -> impl Iterator<Item = (K::Key, &K::Row)> {
+        let from = after.map_or(std::ops::Bound::Unbounded, |after| {
+            std::ops::Bound::Excluded(after.clone())
+        });
+        self.scan((from, std::ops::Bound::Unbounded))
+            .map(|row| (K::key(row), row))
     }
 
     fn from_keyed(rows: Vec<(K::Key, K::Row)>) -> Result<Self, NotHeld> {
