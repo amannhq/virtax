@@ -1291,8 +1291,8 @@ fn a_kind_is_reached_by_its_field_for_its_length_its_order_and_how_two_states_di
     assert_eq!(state.rows_of("machines"), None, "a field of the rest");
     let before = state.clone();
     let _ = state.take_touched();
-    assert!(state.put_again("accounts", &[2, 0, 1]));
-    assert!(!state.put_again("machines", &[0]));
+    assert_eq!(state.put_again("accounts", &[2, 0, 1]), Some(true));
+    assert_eq!(state.put_again("machines", &[0]), None);
     assert_eq!(
         issuers(state.table::<Accounts>()),
         ["c", "a", "b"],
@@ -1304,5 +1304,64 @@ fn a_kind_is_reached_by_its_field_for_its_length_its_order_and_how_two_states_di
         state.take_touched().kinds().collect::<Vec<_>>(),
         ["accounts"],
         "put again by its own writes, which are noted"
+    );
+}
+
+#[test]
+fn the_held_list_names_each_kind_by_its_field_in_the_order_the_state_declares_them() {
+    let mut at = Vec::new();
+    for (named, field) in super::Tables::LINES {
+        assert_eq!(
+            named, field,
+            "a line of held! names its field as its kind does"
+        );
+        at.push(
+            proto::STATE_FIELDS
+                .iter()
+                .position(|(name, _)| name == field)
+                .expect("a field of the state"),
+        );
+    }
+    assert!(
+        at.is_sorted(),
+        "held! lists its kinds in the order the agreed state declares their fields: {:?}",
+        super::Tables::LINES
+    );
+}
+
+#[test]
+fn a_panic_inside_an_uncounted_call_leaves_counting_on() {
+    let table = {
+        let mut table = Table::<ByDirectoryKind>::default();
+        table.put(account("a", "x", 1)).expect("put");
+        table
+    };
+    let cost = cost_of(|| {
+        let panicked = std::panic::catch_unwind(|| {
+            super::table::untallied::<()>(|| panic!("inside an uncounted call"));
+        });
+        assert!(panicked.is_err());
+        let _ = table.get(&"a".into());
+    });
+    assert_eq!(
+        cost.read, 1,
+        "the read after the panic is counted: {cost:?}"
+    );
+}
+
+#[test]
+fn a_row_that_cannot_be_read_among_others_refuses_the_whole_state() {
+    let number = proto::STATE_FIELDS
+        .iter()
+        .find(|(name, _)| *name == "accounts")
+        .map(|(_, number)| *number)
+        .expect("the field");
+    let mut whole = Vec::new();
+    prost::encoding::message::encode(number, &account("a", "x", 1), &mut whole);
+    prost::encoding::bytes::encode(number, &vec![0xff, 0xff, 0xff], &mut whole);
+    prost::encoding::message::encode(number, &account("b", "x", 2), &mut whole);
+    assert!(
+        matches!(State::decode(&whole), Err(super::Unreadable::Bytes(_))),
+        "a row that cannot be read is not the end of the rows"
     );
 }

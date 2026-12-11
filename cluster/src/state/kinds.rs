@@ -21,11 +21,19 @@ macro_rules! held {
         $($field:ident: $holding:ident<$kind:ty>),+ $(,)?
         $(; #[cfg(test)] tests: $($test:ident: $test_holding:ident<$test_kind:ty>),+ $(,)?)?
     ) => {
-        /// Every kind held as a table.
-        #[derive(Debug, Clone, Default, PartialEq)]
+        /// Every kind held as a table. Two are the same when every kind of
+        /// the list holds the same rows in the same order; the test kinds,
+        /// held in memory only, are no part of it.
+        #[derive(Debug, Clone, Default)]
         pub struct Tables {
             $($field: $holding<$kind>,)+
             $($(#[cfg(test)] $test: $test_holding<$test_kind>,)+)?
+        }
+
+        impl PartialEq for Tables {
+            fn eq(&self, other: &Self) -> bool {
+                true $(&& self.$field == other.$field)+
+            }
         }
 
         /// What each kind's rows came to since the last take, by kind.
@@ -48,6 +56,14 @@ macro_rules! held {
                 })+)?
                 kinds.into_iter()
             }
+
+            /// Whether no kind was touched.
+            pub(super) fn is_empty(&self) -> bool {
+                let empty = true $(&& self.$field.is_none())+;
+                $($(#[cfg(test)]
+                let empty = empty && self.$test.is_none();)+)?
+                empty
+            }
         }
 
         held!(@registered $($field: $holding<$kind>),+);
@@ -61,6 +77,12 @@ macro_rules! held {
             /// The fields of the kinds held, in the order of the list: the
             /// protocol's `HELD_FIELDS`, which a test holds it to.
             pub const FIELDS: &'static [&'static str] = &[$(<$kind as Field>::FIELD,)+];
+
+            /// Each line of the list: the name it gives the field, and its
+            /// kind's field.
+            #[cfg(test)]
+            pub(super) const LINES: &'static [(&'static str, &'static str)] =
+                &[$((stringify!($field), <$kind as Field>::FIELD),)+];
 
             /// Every kind held as a table, read from a whole agreed state
             /// written out, in the order it lists them.
@@ -77,8 +99,6 @@ macro_rules! held {
             /// of an agreed state given without them.
             pub(super) fn none(touched: &mut Touched) -> Self {
                 $(touched.whole::<$kind>();)+
-                $($(#[cfg(test)]
-                touched.whole::<$test_kind>();)+)?
                 Self::default()
             }
 
@@ -117,10 +137,6 @@ macro_rules! held {
                 $(if self.$field != other.$field {
                     differing.push(<$kind as Field>::FIELD);
                 })+
-                $($(#[cfg(test)]
-                if self.$test != other.$test {
-                    differing.push(<$test_kind as Field>::FIELD);
-                })+)?
                 differing
             }
 
@@ -136,13 +152,13 @@ macro_rules! held {
 
         /// The rows of the kind held under `field` put again by its own
         /// writes, taken in the order `order` gives by their places in the
-        /// blob; `false` when no kind is held under it.
-        pub(super) fn put_again(state: &mut State, field: &str, order: &[usize]) -> bool {
+        /// blob: whether its holding did, or `None` when no kind is held
+        /// under it.
+        pub(super) fn put_again(state: &mut State, field: &str, order: &[usize]) -> Option<bool> {
             $(if field == <$kind as Field>::FIELD {
-                <$holding<$kind> as Holding>::put_again(state, order);
-                return true;
+                return Some(<$holding<$kind> as Holding>::put_again(state, order));
             })+
-            false
+            None
         }
     };
     (@registered $($field:ident: $holding:ident<$kind:ty>),+) => {
@@ -208,11 +224,15 @@ pub trait Registered: Feeds {
 /// What holds a kind's rows in [`Tables`]. A [`Table`] is one; any other
 /// holding that is made from the rows a whole agreed state lists and gives
 /// them back in the order they are written joins [`held!`]'s list the same
-/// way. The test holding (`Positions`) shows such a holding fed, noted and
-/// written through [`State::write`] only, in memory; being read from a
-/// whole state's bytes and written back into them is first shown by the
-/// first real one, the pool's places.
-pub trait Holding: Default + PartialEq {
+/// way. A holding copies in O(1) (its parts shared, as a table's are):
+/// [`State::write`] writes a copy and keeps it only once the write is made.
+/// A holding that is not a table has no [`Kind::taken_in`]: what it works
+/// out from the rows as a whole state lists them, it works out in
+/// [`Holding::of`]. The test holding (`Positions`) shows such a holding
+/// fed, noted and written through [`State::write`] only, in memory; being
+/// read from a whole state's bytes and written back into them is first
+/// shown by the first real one, the pool's places.
+pub trait Holding: Default + PartialEq + Clone {
     type Kind: Feeds;
 
     /// The holding of `rows`, as a whole agreed state lists them, each read
@@ -237,13 +257,11 @@ pub trait Holding: Default + PartialEq {
 
     /// Its rows put again by their own writes, in the order `order` gives by
     /// their places in the blob, for the tools that show an order decides
-    /// nothing. A holding whose writes do not decide its order leaves it.
-    fn put_again(state: &mut State, order: &[usize])
+    /// nothing; whether it did, as a holding whose writes do not decide its
+    /// order leaves it and says so.
+    fn put_again(state: &mut State, order: &[usize]) -> bool
     where
-        Self::Kind: Registered<Holding = Self>,
-    {
-        let _ = (state, order);
-    }
+        Self::Kind: Registered<Holding = Self>;
 }
 
 impl<K: Kind + Feeds> Holding for Table<K> {
@@ -266,7 +284,7 @@ impl<K: Kind + Feeds> Holding for Table<K> {
         Table::held(self, key)
     }
 
-    fn put_again(state: &mut State, order: &[usize])
+    fn put_again(state: &mut State, order: &[usize]) -> bool
     where
         K: Registered<Holding = Self>,
     {
@@ -279,6 +297,7 @@ impl<K: Kind + Feeds> Holding for Table<K> {
                 panic!("a row taken out is put back without a clash");
             }
         }
+        true
     }
 }
 

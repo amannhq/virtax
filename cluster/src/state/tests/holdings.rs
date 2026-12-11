@@ -22,6 +22,16 @@ impl Kind for Clashing {
     fn key(row: &proto::AcmeAccount) -> String {
         row.issuer.clone()
     }
+
+    /// Of two rows of an issuer the later is taken in, as a map's entries
+    /// are, in issuer order.
+    fn taken_in(rows: Vec<proto::AcmeAccount>) -> Vec<proto::AcmeAccount> {
+        let mut last = std::collections::BTreeMap::new();
+        for row in rows {
+            last.insert(row.issuer.clone(), row);
+        }
+        last.into_values().collect()
+    }
 }
 
 crate::index!(pub(in crate::state) unique ClashingDirectory on Clashing: String = |row| Some(row.directory.clone()));
@@ -85,6 +95,10 @@ impl Holding for Positions<Numbered> {
     fn held(&self, key: &u64) -> Option<&proto::Segment> {
         self.rows.get(usize::try_from(*key).ok()?)
     }
+
+    fn put_again(_: &mut State, _: &[usize]) -> bool {
+        false
+    }
 }
 
 fn place(at: u64, on: &str) -> proto::Segment {
@@ -97,7 +111,7 @@ fn place(at: u64, on: &str) -> proto::Segment {
 
 /// A row put on at the end, through the state's write.
 fn append(state: &mut State, on: &str) {
-    let at = Numbered::holding(&state.tables).len() as u64;
+    let at = Numbered::holding(state.test_tables()).len() as u64;
     state.write::<Numbered>(at, Some(place(at, on)), |holding, row| {
         holding.rows.push(row?);
         Some((at, None))
@@ -132,7 +146,10 @@ fn a_put_the_table_refuses_leaves_the_rows_what_is_derived_and_touched_as_they_w
         state.put::<Clashing>(account("b", "d", 2)).is_err(),
         "another issuer with the same directory"
     );
-    assert!(state.tables == before.tables, "the rows");
+    assert!(
+        state.table::<Clashing>() == before.table::<Clashing>(),
+        "the rows"
+    );
     assert_eq!(*state.derived(), derived, "what is derived");
     assert!(state.take_touched().is_empty(), "nothing touched");
     assert_eq!(directories(&state), [(String::from("d"), 1)]);
@@ -145,7 +162,7 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
         append(&mut state, on);
         assert_eq!(
             *state.derived(),
-            state.tables.derived(),
+            state.test_tables().derived(),
             "fed as built again"
         );
     }
@@ -157,7 +174,7 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
     assert_eq!(set(&mut state, 1, "z"), Some(place(1, "y")));
     assert_eq!(
         *state.derived(),
-        state.tables.derived(),
+        state.test_tables().derived(),
         "fed as built again"
     );
     assert_eq!(
@@ -184,8 +201,8 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
         "a test kind has no field of the state"
     );
     let before = state.clone();
-    state.derived.directories = Counted::default();
-    let emptied = state.derived.clone();
+    state.test_derived_mut().directories = Counted::default();
+    let emptied = state.derived().clone();
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         set(&mut state, 0, "v");
     }));
@@ -193,7 +210,85 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
         panicked.is_err(),
         "feeding takes from a value it never added"
     );
-    assert!(state.tables == before.tables, "the rows");
-    assert_eq!(state.derived, emptied, "what is derived");
+    assert!(
+        Numbered::holding(state.test_tables()) == Numbered::holding(before.test_tables()),
+        "the rows"
+    );
+    assert_eq!(*state.derived(), emptied, "what is derived");
     assert!(state.take_touched().is_empty(), "nothing touched");
+}
+
+/// A write whose closure writes its copy and then answers that it wrote
+/// nothing, or panics, leaves the holding, what is derived and what is
+/// touched as they were.
+#[test]
+fn a_write_that_says_it_wrote_nothing_or_panics_changes_nothing() {
+    let mut state = State::from(proto::State::default());
+    append(&mut state, "x");
+    let _ = state.take_touched();
+    let before = state.clone();
+    let derived = state.derived().clone();
+    let unchanged = |state: &mut State, what: &str| {
+        assert!(
+            Numbered::holding(state.test_tables()) == Numbered::holding(before.test_tables()),
+            "{what}: the rows"
+        );
+        assert_eq!(*state.derived(), derived, "{what}: what is derived");
+        assert!(state.take_touched().is_empty(), "{what}: nothing touched");
+    };
+    let said_nothing = state.write::<Numbered>(0, Some(place(0, "y")), |holding, row| {
+        holding.rows[0] = row?;
+        None
+    });
+    assert_eq!(said_nothing, None);
+    unchanged(&mut state, "answered None");
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.write::<Numbered>(0, Some(place(0, "z")), |holding, row| {
+            holding.rows[0] = row.expect("a row");
+            panic!("after writing");
+        });
+    }));
+    assert!(panicked.is_err());
+    unchanged(&mut state, "panicked");
+}
+
+#[test]
+fn a_table_takes_its_rows_in_as_its_kind_works_them_out() {
+    let rows = [
+        account("b", "d1", 1),
+        account("a", "d2", 2),
+        account("b", "d3", 3),
+    ];
+    let table =
+        <crate::state::Table<Clashing> as Holding>::of(rows.into_iter().map(Ok)).expect("taken in");
+    let issuers: Vec<(String, String)> = table
+        .in_order()
+        .map(|row| (row.issuer.clone(), row.directory.clone()))
+        .collect();
+    assert_eq!(
+        issuers,
+        [
+            (String::from("a"), String::from("d2")),
+            (String::from("b"), String::from("d3"))
+        ],
+        "the later of two rows of an issuer, in issuer order"
+    );
+}
+
+#[test]
+fn the_test_kinds_are_no_part_of_a_state_s_equality_its_differences_or_its_taking_in() {
+    let plain = State::from(proto::State::default());
+    let mut held = plain.clone();
+    append(&mut held, "x");
+    assert!(held.put::<Clashing>(account("a", "d", 1)).is_ok());
+    assert!(held == plain, "the test kinds' rows are no part of ==");
+    assert_eq!(held.differing_tables(&plain), Vec::<&str>::new());
+    assert_eq!(held.encode(), plain.encode(), "nor of the bytes");
+    let mut taken_in = State::decode(&held.encode()).expect("read");
+    assert!(taken_in == held, "a state is its own round trip");
+    assert_eq!(
+        taken_in.take_touched().kinds().collect::<Vec<_>>(),
+        ["accounts"],
+        "taking a state in marks the kinds of the list whole, no test kind"
+    );
 }

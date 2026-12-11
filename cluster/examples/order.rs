@@ -73,7 +73,11 @@ macro_rules! lists {
             if let Some(rows) = state.rows_of(list) {
                 let mut order: Vec<usize> = (0..rows).collect();
                 reordered(&mut order, how, dice);
-                state.put_again(list, &order);
+                assert_eq!(
+                    state.put_again(list, &order),
+                    Some(true),
+                    "the kind held under {list} cannot be put in another order by its own writes"
+                );
                 return;
             }
             match list {

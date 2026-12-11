@@ -89,7 +89,7 @@ impl Touched {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.kinds().next().is_none()
+        self.slots.is_empty()
     }
 
     pub(super) fn whole<K: Registered>(&mut self) {

@@ -185,8 +185,8 @@ fn a_write_whose_feeding_panics_leaves_the_state_as_it_was() {
     }
     let _ = state.take_touched();
     let before = state.clone();
-    state.derived.directories = Counted::default();
-    let emptied = state.derived.clone();
+    state.test_derived_mut().directories = Counted::default();
+    let emptied = state.derived().clone();
     for write in [
         (|state: &mut State| {
             state.delete::<Accounts>(&"a".into());
@@ -201,7 +201,7 @@ fn a_write_whose_feeding_panics_leaves_the_state_as_it_was() {
             "feeding takes from a value it never added"
         );
         assert_eq!(state, before, "the rows");
-        assert_eq!(state.derived, emptied, "what is derived");
+        assert_eq!(*state.derived(), emptied, "what is derived");
         assert!(state.take_touched().is_empty(), "nothing touched");
     }
 }
