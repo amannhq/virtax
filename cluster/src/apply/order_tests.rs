@@ -20,18 +20,25 @@ fn waiting(by: &str, incarnation: u64, sequence: u64, why: &str) -> proto::Chang
 }
 
 fn machine() -> State {
-    State::from(proto::State {
-        machines: vec![proto::Placed {
+    held::with(
+        proto::State {
+            ..Default::default()
+        },
+        vec![proto::Placed {
             id: String::from("m1"),
             on: Some(String::from("w1")),
             ..Default::default()
         }],
-        ..Default::default()
-    })
+    )
 }
 
 fn why(state: &State) -> Option<&str> {
-    state.machines[0].waiting.as_deref()
+    state
+        .table::<Machines>()
+        .in_order()
+        .next()?
+        .waiting
+        .as_deref()
 }
 
 fn noted(outcome: Outcome) -> bool {
@@ -48,7 +55,9 @@ fn a_report_older_than_what_its_worker_has_had_applied_is_ignored() {
     assert_eq!(why(&state), Some("second"));
     apply(&mut state, waiting("w1", 2, 1, "restarted"));
     assert_eq!(why(&state), Some("restarted"));
-    state.machines[0].moving = Some(String::from("w2"));
+    held::change(&mut state, 0, |machine| {
+        machine.moving = Some(String::from("w2"))
+    });
     apply(&mut state, waiting("w2", 1, 1, "other worker"));
     assert_eq!(why(&state), Some("other worker"));
 }
@@ -92,7 +101,9 @@ fn a_report_of_a_machine_is_taken_only_from_its_worker_or_where_it_is_moving() {
         Outcome::Done(answer) => panic!("another worker's report was applied: {answer:?}"),
     }
     assert_eq!(why(&state), None);
-    state.machines[0].moving = Some(String::from("w9"));
+    held::change(&mut state, 0, |machine| {
+        machine.moving = Some(String::from("w9"))
+    });
     apply(&mut state, waiting("w9", 1, 2, "arriving"));
     assert_eq!(why(&state), Some("arriving"));
 }

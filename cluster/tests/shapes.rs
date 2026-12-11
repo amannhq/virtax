@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use virtax_cluster::apply::apply_to;
 use virtax_cluster::proto::{self, Change, change, reported};
-use virtax_cluster::state::State;
+use virtax_cluster::state::{Machines, State};
 use virtax_machine::proto as model;
 
 /// The shapes, by name, machines and the pool's places listed beyond the
@@ -149,7 +149,7 @@ fn what_holding_the_state_costs_at_each_shape() {
         });
         println!(
             "virtax-try: shape {name}: {} machines, {} places, {} bytes; made in {made:?}; a copy {cloned:?}; written whole {encoded:?}; one more machine's six changes {applied:?}",
-            state.machines.len(),
+            state.table::<Machines>().len(),
             state.segments().len(),
             bytes.len()
         );
@@ -160,6 +160,6 @@ fn what_holding_the_state_costs_at_each_shape() {
 fn the_staging_shape_has_its_machines() {
     let (_, machines, listed) = SHAPES[0];
     let state = shaped(machines, listed);
-    assert_eq!(state.machines.len(), machines);
+    assert_eq!(state.table::<Machines>().len(), machines);
     assert_eq!(state.segments().len(), listed + 4 * machines);
 }

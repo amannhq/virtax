@@ -198,7 +198,7 @@ fn captured_while_hibernated() -> State {
     done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
     transition(&mut state, "m1", Phase::Running);
     hibernated_again(&mut state, "m1.h1", 0);
-    let disks = blocks(state.machines[0].shape.as_ref())
+    let disks = blocks(held::machine(&state, 0).shape.as_ref())
         .map(|block| proto::CapturedDisk {
             name: block.name.clone(),
             disk: String::from("p1-disk"),
@@ -312,18 +312,11 @@ fn a_machine_waiting_to_start_from_a_point_that_is_gone_rests_stopped_and_says_w
             ..Default::default()
         })),
     ));
-    let m2 = |state: &State| {
-        state
-            .machines
-            .iter()
-            .find(|machine| machine.id == "m2")
-            .cloned()
-            .unwrap()
-    };
+    let m2 = |state: &State| machine_of(state, "m2").cloned().unwrap();
     assert_eq!(m2(&state).wanted(), Phase::Running);
     state.carried.clear();
     state.taken.retain(|taken| taken.point != "m1.h1");
-    state.machines.retain(|machine| machine.id != "m1");
+    state.delete::<Machines>(&String::from("m1"));
     done::<proto::Noted>(apply(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected::default())),

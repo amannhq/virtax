@@ -844,9 +844,8 @@ impl Staged {
             .repository()
             .agreed()
             .1
-            .machines
-            .iter()
-            .find(|placed| placed.id == machine)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&String::from(machine))
             .cloned()
     }
 
@@ -880,9 +879,8 @@ impl Staged {
     fn called_off(&self, machine: &str) -> bool {
         let (_, agreed) = self.control.repository().agreed();
         let wanted = agreed
-            .machines
-            .iter()
-            .find(|placed| placed.id == machine)
+            .table::<virtax_cluster::state::Machines>()
+            .get(&String::from(machine))
             .map(cluster::Placed::wanted);
         wanted == Some(model::Phase::Running)
             && !agreed.taken.iter().any(|taken| taken.machine == machine)

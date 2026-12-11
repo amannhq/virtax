@@ -503,8 +503,11 @@ mod tests {
 
     fn directory() -> Directory {
         use model::Phase::{Paused, Running, Stopped};
-        Directory::new(&cluster::State {
-            machines: vec![
+        Directory::new(&crate::machines_held::with(
+            cluster::State {
+                ..Default::default()
+            },
+            vec![
                 machine(
                     "mch_a",
                     Running,
@@ -517,8 +520,7 @@ mod tests {
                 machine("mch_d", Running, "net_b", "10.64.0.5", &["db", "only.b."]),
                 machine("mch_e", Running, "net_a", "10.64.0.6", &[]),
             ],
-            ..Default::default()
-        })
+        ))
     }
 
     fn looked_up(from: Ipv4Addr, asked: &str) -> Option<Vec<Ipv4Addr>> {
@@ -679,11 +681,13 @@ mod tests {
                     &["many"],
                 )
             })
-            .collect();
-        let directory = Directory::new(&cluster::State {
+            .collect::<Vec<_>>();
+        let directory = Directory::new(&crate::machines_held::with(
+            cluster::State {
+                ..Default::default()
+            },
             machines,
-            ..Default::default()
-        });
+        ));
         let asker = Ipv4Addr::new(10, 64, 1, 2);
         let cut = answered(respond(
             &directory,
@@ -793,8 +797,11 @@ mod tests {
     #[tokio::test]
     async fn a_machine_asking_over_udp_hears_our_names_and_the_world_s() {
         let (upstream, serving) = fake_upstream().await;
-        let directory = Directory::new(&cluster::State {
-            machines: vec![
+        let directory = Directory::new(&crate::machines_held::with(
+            cluster::State {
+                ..Default::default()
+            },
+            vec![
                 machine(
                     "mch_a",
                     model::Phase::Running,
@@ -804,8 +811,7 @@ mod tests {
                 ),
                 machine("mch_e", model::Phase::Running, "net_a", "127.0.0.1", &[]),
             ],
-            ..Default::default()
-        });
+        ));
         let (_keep, current) = watch::channel(Arc::new(directory));
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let at = socket.local_addr().unwrap();

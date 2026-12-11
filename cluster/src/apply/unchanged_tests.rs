@@ -164,15 +164,15 @@ fn a_transition_is_skipped_only_when_applying_it_changes_nothing() {
                     (None, false, Some("w2")),
                 ] {
                     let mut state = base.clone();
-                    let at = machine_at(&state, "m1").unwrap();
-                    let placed = &mut state.machines[at];
-                    placed.set_phase(phase);
-                    placed.set_wanted(wanted);
-                    placed.on = named(on);
-                    placed.moving = named(moving);
-                    placed.from = named(from);
-                    placed.arriving = arriving.map(|from| proto::Arriving {
-                        from: String::from(from),
+                    held::change_of(&mut state, "m1", |placed| {
+                        placed.set_phase(phase);
+                        placed.set_wanted(wanted);
+                        placed.on = named(on);
+                        placed.moving = named(moving);
+                        placed.from = named(from);
+                        placed.arriving = arriving.map(|from| proto::Arriving {
+                            from: String::from(from),
+                        });
                     });
                     let at = volume_at(&state, "d1").unwrap();
                     state.volumes[at].open = named(open);
@@ -219,13 +219,14 @@ fn a_machine_that_runs_where_it_says_is_skipped_and_one_that_arrives_is_not() {
         &state,
         &transition("w1", "m1", Phase::Running, "w2")
     ));
-    let at = machine_at(&state, "m1").unwrap();
-    state.machines[at].moving = Some(String::from("w1"));
+    held::change_of(&mut state, "m1", |machine| {
+        machine.moving = Some(String::from("w1"))
+    });
     assert!(!agrees(
         &state,
         &transition("w1", "m1", Phase::Running, "w1")
     ));
-    state.machines[at].moving = None;
+    held::change_of(&mut state, "m1", |machine| machine.moving = None);
     let at = worker_at(&state, "w2").unwrap();
     state.members[at].set_membership(proto::Membership::Draining);
     assert!(
@@ -275,9 +276,8 @@ fn a_reason_to_wait_is_skipped_only_when_it_is_the_one_kept() {
         for on in [None, Some("w1")] {
             for ready in [true, false] {
                 let mut state = base.clone();
-                let at = machine_at(&state, "m1").unwrap();
-                state.machines[at].waiting = named(kept);
-                state.machines[at].on = named(on);
+                held::change_of(&mut state, "m1", |machine| machine.waiting = named(kept));
+                held::change_of(&mut state, "m1", |machine| machine.on = named(on));
                 let at = disk_at(&state, "d1").unwrap();
                 state.disks[at].ready = ready;
                 state.disks[at].waiting = named(kept);

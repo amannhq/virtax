@@ -1,5 +1,6 @@
 use super::*;
 use virtax_cluster::proto::Worker;
+use virtax_cluster::state::State;
 
 fn worker(name: &str, membership: Membership) -> Member {
     let mut member = Member {
@@ -36,14 +37,16 @@ fn stuck(id: &str) -> Placed {
 }
 
 fn cluster(machines: Vec<Placed>) -> State {
-    State {
-        members: vec![
-            worker("w1", Membership::Draining),
-            worker("w2", Membership::Serving),
-        ],
+    crate::machines_held::with(
+        virtax_cluster::proto::State {
+            members: vec![
+                worker("w1", Membership::Draining),
+                worker("w2", Membership::Serving),
+            ],
+            ..Default::default()
+        },
         machines,
-        ..Default::default()
-    }
+    )
 }
 
 async fn moving(state: &mut State, refused: &[&str]) -> Vec<String> {
@@ -52,21 +55,21 @@ async fn moving(state: &mut State, refused: &[&str]) -> Vec<String> {
         async move { !refused }
     })
     .await;
-    for placed in &mut state.machines {
+    crate::machines_held::change_each(state, |placed| {
         if moved.contains(&placed.id) {
             placed.moving = Some(String::from("w2"));
         }
-    }
+    });
     moved
 }
 
 fn arrive(state: &mut State) {
-    for placed in &mut state.machines {
+    crate::machines_held::change_each(state, |placed| {
         if placed.moving.as_deref() == Some("w2") {
             placed.on = Some(String::from("w2"));
             placed.moving = None;
         }
-    }
+    });
 }
 
 #[tokio::test]

@@ -23,6 +23,7 @@ mod generator;
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::Outcome;
 use virtax_cluster::proto;
+use virtax_cluster::state::{Machines, State};
 use virtax_machine::proto as model;
 
 const STEPS: usize = 1_500;
@@ -204,20 +205,20 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
 #[test]
 fn the_canonical_form_is_the_same_however_the_maps_were_filled() {
     let shape = canonical::Shape::of(&canonical::descriptors());
-    let mut one = proto::State::default();
-    let mut two = proto::State::default();
+    let mut one = State::default();
+    let mut two = State::default();
     for at in 0..50 {
         one.carried.insert(format!("m{at}"), format!("p{at}"));
         two.carried
             .insert(format!("m{}", 49 - at), format!("p{}", 49 - at));
     }
-    one.machines.push(proto::Placed {
+    let Ok(_) = one.put::<Machines>(proto::Placed {
         labels: (0..20)
             .map(|at| (format!("k{at}"), format!("v{at}")))
             .collect(),
         ..Default::default()
     });
-    two.machines.push(proto::Placed {
+    let Ok(_) = two.put::<Machines>(proto::Placed {
         labels: (0..20)
             .rev()
             .map(|at| (format!("k{at}"), format!("v{at}")))
@@ -225,13 +226,13 @@ fn the_canonical_form_is_the_same_however_the_maps_were_filled() {
         ..Default::default()
     });
     assert_eq!(
-        canonical::canonical(&shape, &one),
-        canonical::canonical(&shape, &two)
+        canonical::canonical(&shape, &adapter::whole(&one)),
+        canonical::canonical(&shape, &adapter::whole(&two))
     );
     two.carried
         .insert(String::from("m0"), String::from("other"));
     assert_ne!(
-        canonical::canonical(&shape, &one),
-        canonical::canonical(&shape, &two)
+        canonical::canonical(&shape, &adapter::whole(&one)),
+        canonical::canonical(&shape, &adapter::whole(&two))
     );
 }

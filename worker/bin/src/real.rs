@@ -3186,8 +3186,8 @@ mod tests {
 
     /// A cluster as large as a busy worker sees: `machines` machines with a
     /// disk of three layers each, and `segments` segments spread over them.
-    pub(crate) fn busy_cluster(machines: usize, segments: usize) -> cluster::State {
-        let mut state = cluster::State::default();
+    pub(crate) fn busy_cluster(machines: usize, segments: usize) -> Agreed {
+        let mut state = Agreed::default();
         for index in 0..machines {
             let disk = format!("dsk_{index:04}");
             let layers = [
@@ -3222,33 +3222,36 @@ mod tests {
                     here: Vec::new(),
                 });
             }
-            state.machines.push(cluster::Placed {
-                id: format!("mch_{index:04}"),
-                on: Some(format!("worker-{}", index % 2)),
-                phase: model::Phase::Running.into(),
-                wanted: model::Phase::Running.into(),
-                shape: Some(model::Shape {
-                    cpus: 2,
-                    memory: 2 << 30,
-                    kind: model::Kind::Oci.into(),
-                    devices: vec![model::Device {
-                        kind: Some(device::Kind::Block(model::BlockDevice {
-                            name: "root".into(),
-                            disk: disk.clone(),
-                            mount_at: None,
-                        })),
-                    }],
-                    ..Default::default()
-                }),
-                inside: Some(model::Inside {
-                    run: Some(model::Run {
-                        command: vec!["/bin/true".into()],
+            crate::machines_held::put(
+                &mut state,
+                cluster::Placed {
+                    id: format!("mch_{index:04}"),
+                    on: Some(format!("worker-{}", index % 2)),
+                    phase: model::Phase::Running.into(),
+                    wanted: model::Phase::Running.into(),
+                    shape: Some(model::Shape {
+                        cpus: 2,
+                        memory: 2 << 30,
+                        kind: model::Kind::Oci.into(),
+                        devices: vec![model::Device {
+                            kind: Some(device::Kind::Block(model::BlockDevice {
+                                name: "root".into(),
+                                disk: disk.clone(),
+                                mount_at: None,
+                            })),
+                        }],
+                        ..Default::default()
+                    }),
+                    inside: Some(model::Inside {
+                        run: Some(model::Run {
+                            command: vec!["/bin/true".into()],
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            });
+                },
+            );
         }
         for index in 0..segments {
             let machine = index % machines.max(1);
@@ -3365,37 +3368,46 @@ mod tests {
 
     #[test]
     fn the_cluster_state_reads_as_the_worker_state() {
-        let agreed = Agreed::from(cluster::State {
-            volumes: vec![cluster::Volume {
-                name: "dsk_a".into(),
-                size: 64 << 20,
-                chain: vec![
-                    ChainLayer {
-                        layer: "image".into(),
-                        is: chain_layer::Is::Frozen.into(),
-                    },
-                    ChainLayer {
-                        layer: "live".into(),
-                        is: chain_layer::Is::Live.into(),
-                    },
-                ],
-                open: None,
-                held: None,
-                left: None,
-            }],
-            segments: vec![cluster::Segment {
-                on: "storage-1".into(),
-                at: 0,
-                r#use: Some(segment::Use::Sealed(segment::Sealed {
+        let agreed = Agreed::from(crate::machines_held::with(
+            cluster::State {
+                volumes: vec![cluster::Volume {
+                    name: "dsk_a".into(),
+                    size: 64 << 20,
+                    chain: vec![
+                        ChainLayer {
+                            layer: "image".into(),
+                            is: chain_layer::Is::Frozen.into(),
+                        },
+                        ChainLayer {
+                            layer: "live".into(),
+                            is: chain_layer::Is::Live.into(),
+                        },
+                    ],
+                    open: None,
+                    held: None,
+                    left: None,
+                }],
+                segments: vec![cluster::Segment {
+                    on: "storage-1".into(),
+                    at: 0,
+                    r#use: Some(segment::Use::Sealed(segment::Sealed {
+                        layer: disk_name("image"),
+                    })),
+                }],
+                layers: vec![cluster::StoredLayer {
                     layer: disk_name("image"),
-                })),
-            }],
-            layers: vec![cluster::StoredLayer {
-                layer: disk_name("image"),
-                whole: true,
-                here: Vec::new(),
-            }],
-            machines: vec![cluster::Placed {
+                    whole: true,
+                    here: Vec::new(),
+                }],
+                making: vec![cluster::Making {
+                    disk: "dsk_a".into(),
+                    from: Some(cluster::making::From::Image("alpine".into())),
+                    credentials: None,
+                    digest: String::new(),
+                }],
+                ..Default::default()
+            },
+            vec![cluster::Placed {
                 id: "mch_a".into(),
                 on: Some("worker-0".into()),
                 phase: model::Phase::Stopped.into(),
@@ -3433,14 +3445,7 @@ mod tests {
                 }),
                 ..Default::default()
             }],
-            making: vec![cluster::Making {
-                disk: "dsk_a".into(),
-                from: Some(cluster::making::From::Image("alpine".into())),
-                credentials: None,
-                digest: String::new(),
-            }],
-            ..Default::default()
-        });
+        ));
         let fitted = Fitted {
             kernel: "/kernel".into(),
             command_line: "plain".into(),
@@ -3609,26 +3614,28 @@ mod tests {
                 name: Some(stored_layer_name::Name::State(point.into())),
             })
         };
-        let agreed = Agreed::from(cluster::State {
-            machines: vec![cluster::Placed {
+        let agreed = Agreed::from(crate::machines_held::with(
+            cluster::State {
+                taken: vec![cluster::PointTaken {
+                    point: "pnt_a".into(),
+                    kept: true,
+                    ..Default::default()
+                }],
+                segments: vec![cluster::Segment {
+                    on: "storage-1".into(),
+                    at: 0,
+                    r#use: Some(segment::Use::Sealed(segment::Sealed {
+                        layer: state_of("pnt_a"),
+                    })),
+                }],
+                ..Default::default()
+            },
+            vec![cluster::Placed {
                 id: "mch_a".into(),
                 from: Some("pnt_a".into()),
                 ..Default::default()
             }],
-            taken: vec![cluster::PointTaken {
-                point: "pnt_a".into(),
-                kept: true,
-                ..Default::default()
-            }],
-            segments: vec![cluster::Segment {
-                on: "storage-1".into(),
-                at: 0,
-                r#use: Some(segment::Use::Sealed(segment::Sealed {
-                    layer: state_of("pnt_a"),
-                })),
-            }],
-            ..Default::default()
-        });
+        ));
         let mut state = from_cluster(&agreed, &fitted());
         let point = PointId::from("pnt_a");
         assert_eq!(state.state_segments(&point).unwrap().len(), 1);
@@ -3646,23 +3653,25 @@ mod tests {
 
     #[test]
     fn a_point_a_move_took_is_known_here_so_that_its_state_can_be_kept() {
-        let agreed = Agreed::from(cluster::State {
-            machines: vec![cluster::Placed {
+        let agreed = Agreed::from(crate::machines_held::with(
+            cluster::State {
+                taken: vec![
+                    cluster::PointTaken {
+                        point: "mch_a.18ed".into(),
+                        ..Default::default()
+                    },
+                    cluster::PointTaken {
+                        point: "mch_gone.18ed".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            vec![cluster::Placed {
                 id: "mch_a".into(),
                 ..Default::default()
             }],
-            taken: vec![
-                cluster::PointTaken {
-                    point: "mch_a.18ed".into(),
-                    ..Default::default()
-                },
-                cluster::PointTaken {
-                    point: "mch_gone.18ed".into(),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
+        ));
         let state = from_cluster(&agreed, &fitted());
         let moving = &state.points[&PointId::from("mch_a.18ed")];
         assert_eq!(moving.of, MachineId::from("mch_a"));
@@ -3687,23 +3696,27 @@ mod tests {
                 ..Default::default()
             })),
         };
-        let agreed = Agreed::from(cluster::State {
-            machines: vec![cluster::Placed {
-                id: "mch_a".into(),
-                from: Some("pnt_a".into()),
-                ..Default::default()
-            }],
+        let rest = cluster::State {
             taken: vec![cluster::PointTaken {
                 point: "pnt_a".into(),
                 ..Default::default()
             }],
             ..Default::default()
-        });
+        };
+        let machines = vec![cluster::Placed {
+            id: "mch_a".into(),
+            from: Some("pnt_a".into()),
+            ..Default::default()
+        }];
+        let agreed = crate::machines_held::with(rest.clone(), machines.clone());
         let segment = from_cluster(&agreed, &fitted()).segment;
-        let agreed = Agreed::from(cluster::State {
-            segments: vec![held(0, "pnt_gone"), held(segment, "pnt_a")],
-            ..agreed.into_rest()
-        });
+        let agreed = crate::machines_held::with(
+            cluster::State {
+                segments: vec![held(0, "pnt_gone"), held(segment, "pnt_a")],
+                ..rest
+            },
+            machines,
+        );
         let mut state = from_cluster(&agreed, &fitted());
         state.pools = vec![Stretch {
             on: "storage-1".into(),

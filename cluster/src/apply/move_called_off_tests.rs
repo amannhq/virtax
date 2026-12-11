@@ -190,7 +190,7 @@ fn a_move_called_off_at_the_switch_gives_back_what_was_taken_for_it() {
     let mut state = moving();
     assert!(!free_at(&state, 0));
     called_off(&mut state);
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(machine.moving, None);
     assert_eq!(
         machine.on.as_deref(),

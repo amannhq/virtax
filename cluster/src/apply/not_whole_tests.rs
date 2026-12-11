@@ -249,7 +249,7 @@ fn a_disk_whose_machine_is_arriving_or_whose_let_go_is_under_way_is_not_let_go()
         Some("w2"),
         vec![held("w2", "l0")],
     );
-    arriving.machines.push(arriving_machine("d", "w1"));
+    held::put(&mut arriving, arriving_machine("d", "w1"));
     assert_eq!(
         not_let_go(&arriving.clone(), "d"),
         Some(model::DiskNotLetGo {
@@ -323,7 +323,7 @@ fn a_disk_whose_machine_is_being_stopped_or_hibernated_is_not_let_go_yet() {
         machine.set_wanted(wanted);
         machine.set_phase(phase);
         machine.arriving = None;
-        state.machines.push(machine);
+        held::put(&mut state, machine);
         state
     };
     let refused = Some(model::DiskNotLetGo {

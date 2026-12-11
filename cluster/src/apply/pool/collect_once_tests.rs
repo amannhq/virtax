@@ -1,6 +1,8 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+use crate::apply::held;
 use crate::apply::{SETTLE, applied};
+use crate::state::Machines;
 use proto::change::Change;
 use proto::reported::Reported;
 use virtax_machine::proto as model;
@@ -8,27 +10,22 @@ use virtax_machine::proto::Phase;
 
 /// The collection as it was at f18a98c6, before it skipped what is empty and
 /// asked each layer once: the reference the cheaper one is compared against.
-fn collect_at_f18a98c6(state: &mut proto::State) {
+fn collect_at_f18a98c6(state: &mut State) {
+    let made = state.table::<Machines>().clone();
+    let state: &mut proto::State = state;
     let points: HashSet<&str, Quickly> = state
         .points
         .iter()
         .map(|point| point.id.as_str())
         .chain(state.carried.values().map(String::as_str))
         .collect();
-    let machines: HashSet<&str, Quickly> = state
-        .machines
-        .iter()
-        .map(|machine| machine.id.as_str())
-        .collect();
-    let carried_on: HashSet<&str, Quickly> = state
-        .machines
-        .iter()
+    let machines: HashSet<&str, Quickly> =
+        made.in_order().map(|machine| machine.id.as_str()).collect();
+    let carried_on: HashSet<&str, Quickly> = made
+        .in_order()
         .filter_map(|machine| machine.from.as_deref())
         .collect();
-    let moving = state
-        .machines
-        .iter()
-        .any(|machine| machine.moving.is_some());
+    let moving = made.in_order().any(|machine| machine.moving.is_some());
     state.taken.retain(|taken| {
         points.contains(taken.point.as_str())
             || (moving && taken.machine.is_empty())
@@ -313,8 +310,8 @@ fn joined(state: &mut State, seen: &mut Seen) {
 /// One change of the run, picked at random among making, granting, regions,
 /// points taken, hibernating and waking, stopping and removing.
 fn next(state: &State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
-    let machine = (!state.machines.is_empty())
-        .then(|| state.machines[dice.below(state.machines.len())].id.clone());
+    let machine = (!state.table::<Machines>().is_empty())
+        .then(|| held::machine(state, dice.below(state.table::<Machines>().len())).id);
     let memory_name = format!("mem{}", dice.roll(12));
     let at = dice.roll(4_096) << 26;
     match (dice.roll(12), machine) {

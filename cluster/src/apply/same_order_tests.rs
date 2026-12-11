@@ -48,12 +48,14 @@ fn waiting_on_a_failed_point(carried: HashMap<String, String>) -> State {
         ready: false,
         ..point("h")
     });
-    State::from(proto::State {
-        machines: vec![machine],
-        points,
-        carried,
-        ..Default::default()
-    })
+    held::with(
+        proto::State {
+            points,
+            carried,
+            ..Default::default()
+        },
+        vec![machine],
+    )
 }
 
 fn leader_elected() -> proto::Change {
@@ -80,7 +82,7 @@ fn a_machine_whose_failed_point_several_points_carry_is_stopped_with_the_same_wo
         first, second,
         "the same change makes the same state of two equal states, whatever order their maps were filled in"
     );
-    let why = first.machines[0]
+    let why = held::machine(&first, 0)
         .called_off
         .as_ref()
         .map(|called_off| called_off.why.clone());

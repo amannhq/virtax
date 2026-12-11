@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use virtax_cluster::proto::{self, Placed};
+use virtax_cluster::state::State;
 use virtax_control_api::machine::CaptureRequest;
 use virtax_machine::proto::{BlockDevice, Device, Phase, Shape, device};
 
@@ -18,10 +19,13 @@ fn block(name: &str) -> Device {
     }
 }
 
-fn running(blocks: &[&str]) -> proto::State {
-    proto::State {
-        rules: 4,
-        machines: vec![Placed {
+fn running(blocks: &[&str]) -> State {
+    crate::machines_held::with(
+        proto::State {
+            rules: 4,
+            ..Default::default()
+        },
+        vec![Placed {
             id: "mch_m".to_owned(),
             shape: Some(Shape {
                 devices: blocks.iter().map(|name| block(name)).collect(),
@@ -32,8 +36,7 @@ fn running(blocks: &[&str]) -> proto::State {
             wanted: Phase::Running as i32,
             ..Default::default()
         }],
-        ..Default::default()
-    }
+    )
 }
 
 fn capture() -> CaptureRequest {
@@ -43,18 +46,22 @@ fn capture() -> CaptureRequest {
     }
 }
 
-fn plugged(state: &mut proto::State, name: &str) {
-    if let Some(shape) = state.machines[0].shape.as_mut() {
-        shape.devices.push(block(name));
-    }
+fn plugged(state: &mut State, name: &str) {
+    crate::machines_held::change(state, 0, |machine| {
+        if let Some(shape) = machine.shape.as_mut() {
+            shape.devices.push(block(name));
+        }
+    });
 }
 
-fn unplugged(state: &mut proto::State, name: &str) {
-    if let Some(shape) = state.machines[0].shape.as_mut() {
-        shape.devices.retain(|device| {
-            !matches!(&device.kind, Some(device::Kind::Block(block)) if block.name == name)
-        });
-    }
+fn unplugged(state: &mut State, name: &str) {
+    crate::machines_held::change(state, 0, |machine| {
+        if let Some(shape) = machine.shape.as_mut() {
+            shape.devices.retain(|device| {
+                !matches!(&device.kind, Some(device::Kind::Block(block)) if block.name == name)
+            });
+        }
+    });
 }
 
 fn points(follower: &Lagging) -> usize {
@@ -115,8 +122,12 @@ async fn an_unplug_agreed_just_before_the_capture_leaves_its_block_out() {
 #[tokio::test]
 async fn any_other_refusal_is_the_callers_at_once() {
     let mut stopped = running(&["root"]);
-    stopped.machines[0].wanted = Phase::Stopped as i32;
-    stopped.machines[0].phase = Phase::Stopped as i32;
+    crate::machines_held::change(&mut stopped, 0, |machine| {
+        machine.wanted = Phase::Stopped as i32
+    });
+    crate::machines_held::change(&mut stopped, 0, |machine| {
+        machine.phase = Phase::Stopped as i32
+    });
     let follower = Lagging::level(stopped);
     let mut plugs = 0;
     *follower.crossing.lock().expect("crossing") = Box::new(move |leader| {
@@ -153,17 +164,19 @@ async fn a_caller_that_gives_up_while_plugs_keep_crossing_ends_the_call_with_not
     assert!(leader.disks.is_empty(), "no disk of a capture is left");
 }
 
-fn nothing() -> proto::State {
-    proto::State {
+fn nothing() -> State {
+    State::from(proto::State {
         rules: 4,
         ..Default::default()
-    }
+    })
 }
 
-fn arriving(blocks: &[&str]) -> proto::State {
+fn arriving(blocks: &[&str]) -> State {
     let mut state = running(blocks);
-    state.machines[0].arriving = Some(proto::Arriving {
-        from: "w0".to_owned(),
+    crate::machines_held::change(&mut state, 0, |machine| {
+        machine.arriving = Some(proto::Arriving {
+            from: "w0".to_owned(),
+        });
     });
     state
 }
@@ -212,7 +225,7 @@ async fn a_follower_that_still_sees_the_machine_arriving_leaves_the_capture_to_t
 async fn a_capture_the_cluster_refuses_for_disks_not_let_go_is_answered_as_before() {
     let held = arriving(&["root"]);
     let before = failure::of_refusal(
-        virtax_cluster::apply::capture_refused(&held.clone().into(), "mch_m").expect("refused"),
+        virtax_cluster::apply::capture_refused(&held.clone(), "mch_m").expect("refused"),
     );
     let refused = captured(&Lagging::level(held), capture())
         .await

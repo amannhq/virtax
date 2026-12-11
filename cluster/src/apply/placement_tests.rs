@@ -304,9 +304,11 @@ fn a_running_machine_grows_only_into_the_room_its_worker_has_left() {
             on: String::from("small"),
         }),
     ));
-    state.machines[0].shape.as_mut().unwrap().most = Some(model::Most {
-        cpus: 16,
-        memory: 4 << 30,
+    held::change(&mut state, 0, |machine| {
+        machine.shape.as_mut().unwrap().most = Some(model::Most {
+            cpus: 16,
+            memory: 4 << 30,
+        });
     });
     let resize = |cpus: u32, memory: u64| {
         change(Change::ResizeMachine(proto::ResizeMachine {
@@ -358,7 +360,7 @@ fn in_use(state: &mut State, name: &str, cpus: u32, memory_total: u64, in_use: u
 }
 
 fn make(state: &mut State, count: usize) -> Vec<Outcome> {
-    let start = state.machines.len();
+    let start = state.table::<Machines>().len();
     (start..start + count)
         .map(|at| {
             disk(state, &format!("d{at}"));
@@ -440,9 +442,9 @@ fn a_changed_ratio_moves_and_stops_nothing() {
         made.iter()
             .all(|outcome| matches!(outcome, Outcome::Done(_)))
     );
-    let before = state.machines.clone();
+    let before = held::machines(&state);
     strict(&mut state);
-    assert_eq!(state.machines, before);
+    assert_eq!(held::machines(&state), before);
     no_room(make(&mut state, 1).remove(0));
 }
 
@@ -501,9 +503,9 @@ fn a_start_goes_to_the_worker_that_still_has_a_disk_of_the_machine_open() {
     disk(&mut state, "d0");
     let placed: proto::Placed = done(apply(&mut state, bare_machine("m0", "d0", "roomy")));
     assert_eq!(placed.on.as_deref(), Some("roomy"));
-    state.machines[0].set_wanted(Phase::Stopped);
-    state.machines[0].set_phase(Phase::Stopped);
-    state.machines[0].on = None;
+    held::change(&mut state, 0, |machine| machine.set_wanted(Phase::Stopped));
+    held::change(&mut state, 0, |machine| machine.set_phase(Phase::Stopped));
+    held::change(&mut state, 0, |machine| machine.on = None);
     state
         .volumes
         .iter_mut()
@@ -519,12 +521,12 @@ fn a_start_goes_to_the_worker_that_still_has_a_disk_of_the_machine_open() {
     ));
     assert_eq!(started.wanted(), Phase::Running);
     assert_eq!(
-        state.machines[0].on.as_deref(),
+        held::machine(&state, 0).on.as_deref(),
         Some("near"),
         "where its disk still is"
     );
-    state.machines[0].set_wanted(Phase::Stopped);
-    state.machines[0].on = None;
+    held::change(&mut state, 0, |machine| machine.set_wanted(Phase::Stopped));
+    held::change(&mut state, 0, |machine| machine.on = None);
     in_use(&mut state, "near", 64, 10 << 30, 10 << 30);
     done::<proto::Wanted>(apply(
         &mut state,
@@ -534,7 +536,7 @@ fn a_start_goes_to_the_worker_that_still_has_a_disk_of_the_machine_open() {
         })),
     ));
     assert_eq!(
-        state.machines[0].on.as_deref(),
+        held::machine(&state, 0).on.as_deref(),
         Some("roomy"),
         "elsewhere when that worker cannot take it"
     );

@@ -35,16 +35,18 @@ fn machine(on: Option<&str>, moving: Option<&str>, from: Option<&str>) -> cluste
     machine
 }
 
-fn with(machines: Vec<cluster::Placed>) -> cluster::State {
-    cluster::State {
+fn with(machines: Vec<cluster::Placed>) -> virtax_cluster::state::State {
+    crate::machines_held::with(
+        cluster::State {
+            ..Default::default()
+        },
         machines,
-        ..Default::default()
-    }
+    )
 }
 
-fn judged_move(agreed: &cluster::State) -> Outcome {
+fn judged_move(agreed: &virtax_cluster::state::State) -> Outcome {
     judged(
-        &virtax_cluster::state::State::from(agreed.clone()),
+        &agreed.clone(),
         ME,
         &moved(),
         virtax_cluster::told::repeated(),
@@ -69,9 +71,14 @@ fn a_repeated_move_arriving_on_its_destination_was_agreed() {
 
 #[test]
 fn a_repeated_move_whose_destination_already_reported_it_running_was_agreed() {
-    let mut agreed =
-        virtax_cluster::state::State::from(with(vec![machine(Some(TO), Some(TO), Some("pnt_x"))]));
-    agreed.machines[0].set_phase(Phase::Stopped);
+    let mut agreed = with(vec![machine(Some(TO), Some(TO), Some("pnt_x"))]);
+    let Some(Ok(())) = agreed
+        .update::<virtax_cluster::state::Machines, ()>(&String::from("mch_a"), |machine| {
+            machine.set_phase(Phase::Stopped)
+        })
+    else {
+        panic!("mch_a is there");
+    };
     let ran = virtax_cluster::apply::apply_to(
         &mut agreed,
         cluster::Change {
@@ -88,7 +95,11 @@ fn a_repeated_move_whose_destination_already_reported_it_running_was_agreed() {
         },
     );
     assert!(matches!(ran, Outcome::Done(_)), "{ran:?}");
-    let arrived = &agreed.machines[0];
+    let arrived = agreed
+        .table::<virtax_cluster::state::Machines>()
+        .in_order()
+        .next()
+        .expect("a machine");
     assert_eq!(
         (
             arrived.on.as_deref(),
@@ -157,10 +168,7 @@ fn an_answer_that_is_not_repeated_is_taken_as_it_is() {
         detail_type: String::new(),
         detail: Vec::new(),
     });
-    assert_eq!(
-        judged(&agreed.into(), ME, &moved(), refusal.clone()),
-        refusal
-    );
+    assert_eq!(judged(&agreed, ME, &moved(), refusal.clone()), refusal);
 }
 
 fn resolved() -> cluster::Reported {

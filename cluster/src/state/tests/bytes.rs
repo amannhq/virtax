@@ -1,6 +1,6 @@
 use prost::Message;
 
-use super::{Accounts, State, account, around, issuers, prost_whole, written};
+use super::{Accounts, State, account, around, issuers, prost_whole_with, written};
 use crate::proto;
 
 fn read(rest: proto::State, accounts: Vec<proto::AcmeAccount>) -> State {
@@ -63,7 +63,8 @@ fn every_shape_of_rows_is_written_as_prost_writes_it() {
     ];
     for (shape, accounts) in shapes.into_iter().enumerate() {
         for (named, rest) in [("no rest", proto::State::default()), ("around", around())] {
-            let reference = prost_whole(&rest, &accounts);
+            let machines = vec![proto::Placed::default().encode_to_vec()];
+            let reference = prost_whole_with(&rest, &accounts, &[("machines", machines)]);
             let state = State::decode(&reference).expect("read");
             assert_eq!(state.encode(), reference, "shape {shape}, {named}");
             assert_eq!(
@@ -97,7 +98,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     }
     let mut rest = proto::State {
         members: one(),
-        machines: one(),
         networks: one(),
         disks: one(),
         points: one(),
@@ -153,7 +153,8 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         account("a", "x", 2),
         account("c", "x", 3),
     ];
-    let reference = prost_whole(&rest, &accounts);
+    let machines = vec![proto::Placed::default().encode_to_vec()];
+    let reference = prost_whole_with(&rest, &accounts, &[("machines", machines)]);
     let state = State::decode(&reference).expect("read");
     let bytes = state.encode();
     assert_eq!(bytes, reference, "exactly prost's bytes");

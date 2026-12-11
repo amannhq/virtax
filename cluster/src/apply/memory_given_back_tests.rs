@@ -232,7 +232,7 @@ fn a_replaced_layer_a_point_or_another_machine_has_under_it_stays() {
         "10.1.0.2",
         &[("m1.a", 0), ("m1.b", SEGMENT)],
     );
-    let captured: Vec<proto::CapturedDisk> = blocks(state.machines[0].shape.as_ref())
+    let captured: Vec<proto::CapturedDisk> = blocks(held::machine(&state, 0).shape.as_ref())
         .map(|block| proto::CapturedDisk {
             name: block.name.clone(),
             disk: String::from("p1-disk"),

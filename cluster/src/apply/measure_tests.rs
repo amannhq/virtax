@@ -63,8 +63,8 @@ fn block(name: &str, disk: &str) -> model::Device {
 
 /// A state shaped like staging's during the walk, `history` times what
 /// history leaves and `pool` times the segments.
-fn generated(history: usize, pool: usize) -> proto::State {
-    let mut state = proto::State {
+fn generated(history: usize, pool: usize) -> State {
+    let mut state = State::from(proto::State {
         members: WORKERS
             .iter()
             .map(|name| {
@@ -81,7 +81,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
             ))))
             .collect(),
         ..Default::default()
-    };
+    });
     let mut disk_layers: Vec<String> = Vec::new();
     let mut memory_layers: Vec<String> = Vec::new();
     for image in 0..IMAGES {
@@ -161,7 +161,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
         };
         machine.set_phase(Phase::Running);
         machine.set_wanted(Phase::Running);
-        state.machines.push(machine);
+        held::put(&mut state, machine);
         let layers: Vec<String> = (0..MACHINE_REGION_LAYERS)
             .map(|step| format!("mem_{at:012x}{step:08x}"))
             .collect();
@@ -176,7 +176,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
     let points = POINTS * history;
     for at in 0..points {
         let id = format!("pnt_{at:020x}");
-        let of = &state.machines[at % machines];
+        let of = &held::machine(&state, at % machines);
         let disks: Vec<String> = blocks(of.shape.as_ref())
             .map(|block| block.disk.clone())
             .collect();
@@ -303,7 +303,7 @@ fn measure_apply_against_the_state_s_size() {
         "shape (history x pool): encoded bytes, volumes, layers over all chains, layers, points, taken, segments; then microseconds, fastest and median"
     );
     for (history, pool) in shapes() {
-        let mut state = State::from(generated(history, pool));
+        let mut state = generated(history, pool);
         assert!(matches!(apply_to(&mut state, noop()), Outcome::Done(_)));
         let encoded = state.encode_to_vec();
         let chains: usize = state.volumes.iter().map(|volume| volume.chain.len()).sum();

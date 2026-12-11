@@ -273,7 +273,7 @@ fn a_point_of_a_hibernated_machine_has_its_own_id_carries_what_the_hibernation_k
     assert!(point.ready, "and is ready at once");
     assert!(disk_of(&state, "p9-disk").ready);
     assert_eq!(
-        state.machines[0].wanted(),
+        held::machine(&state, 0).wanted(),
         Phase::Hibernated,
         "it is not woken for it"
     );

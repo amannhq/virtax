@@ -35,7 +35,7 @@ fn a_kept_state_what_it_holds_and_what_its_view_costs() {
     println!("virtax-try: state {} bytes encoded", bytes.len());
     for (what, (count, size)) in [
         ("members", each(&state.members)),
-        ("machines", each(&state.machines)),
+        ("machines", each(&state.table::<virtax_cluster::state::Machines>().in_order().cloned().collect::<Vec<_>>())),
         ("disks", each(&state.disks)),
         ("points", each(&state.points)),
         ("volumes", each(&state.volumes)),

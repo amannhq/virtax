@@ -176,7 +176,7 @@ fn a_hibernated_machine_that_is_stopped_is_stopped_at_once_and_forgets_its_memor
         })),
     ));
     assert_eq!(stopped.wanted(), Phase::Stopped);
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(machine.phase(), Phase::Stopped);
     assert_eq!(machine.on, None);
     assert_eq!(

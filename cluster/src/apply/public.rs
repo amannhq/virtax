@@ -1744,6 +1744,7 @@ pub(super) fn forget_machine(state: &mut proto::State, machine: &str) {
 mod tests {
     use super::super::{Outcome, apply_to};
     use super::*;
+    use crate::apply::held;
     use crate::state::State;
     use proto::change::Change;
 
@@ -1802,8 +1803,8 @@ mod tests {
 
     fn cluster() -> State {
         let mut state = State::default();
-        state.machines.push(machine("m-1", model::Kind::Oci));
-        state.machines.push(machine("m-efi", model::Kind::Efi));
+        held::put(&mut state, machine("m-1", model::Kind::Oci));
+        held::put(&mut state, machine("m-efi", model::Kind::Efi));
         state.ranges.push(proto::Range {
             name: String::from("web"),
             r#use: proto::RangeUse::Hosts as i32,

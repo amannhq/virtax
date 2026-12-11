@@ -461,7 +461,29 @@ mod tests {
         toml::Value::String("kek".to_owned()).try_into().unwrap()
     }
 
-    fn state() -> proto::State {
+    fn state() -> virtax_cluster::state::State {
+        let mut state = virtax_cluster::state::State::from(rest());
+        let Ok(_) = state.put::<virtax_cluster::state::Machines>(proto::Placed {
+            id: "m1".to_owned(),
+            shape: Some(Shape {
+                devices: vec![Device {
+                    kind: Some(device::Kind::Net(NetDevice {
+                        name: "eth0".to_owned(),
+                        address: Some("10.1.0.2".to_owned()),
+                        ..Default::default()
+                    })),
+                }],
+                ..Default::default()
+            }),
+            on: Some("worker-0".to_owned()),
+            phase: virtax_machine::proto::Phase::Running.into(),
+            ..Default::default()
+        });
+        state
+    }
+
+    /// The state but its kinds held as tables.
+    fn rest() -> proto::State {
         let kek = kek();
         proto::State {
             ranges: vec![proto::Range {
@@ -481,22 +503,6 @@ mod tests {
                         at: "10.0.0.7".to_owned(),
                     })),
                 }),
-                ..Default::default()
-            }],
-            machines: vec![proto::Placed {
-                id: "m1".to_owned(),
-                shape: Some(Shape {
-                    devices: vec![Device {
-                        kind: Some(device::Kind::Net(NetDevice {
-                            name: "eth0".to_owned(),
-                            address: Some("10.1.0.2".to_owned()),
-                            ..Default::default()
-                        })),
-                    }],
-                    ..Default::default()
-                }),
-                on: Some("worker-0".to_owned()),
-                phase: virtax_machine::proto::Phase::Running.into(),
                 ..Default::default()
             }],
             hosts: vec![
