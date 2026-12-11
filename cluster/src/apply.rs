@@ -216,6 +216,7 @@ failures! {
     proto::NoSuchGateway => "virtax.cluster.NoSuchGateway", Missing, "no such gateway";
     proto::NoSuchSshKey => "virtax.cluster.NoSuchSshKey", Missing, "the gateway has no such key";
     proto::NotAKey => "virtax.cluster.NotAKey", Invalid, "this is not a public key in OpenSSH's form";
+    proto::NotABlock => "virtax.cluster.NotABlock", Invalid, "this is not a block of addresses";
     proto::KeyTwice => "virtax.cluster.KeyTwice", Conflict, "the gateway has this key already";
     proto::NoSuchHost => "virtax.cluster.NoSuchHost", Missing, "no such host";
     proto::NotHibernated => "virtax.cluster.NotHibernated", Conflict, "the machine is not hibernated, or it is waking already";

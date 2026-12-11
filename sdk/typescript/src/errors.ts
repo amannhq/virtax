@@ -80,6 +80,7 @@ export type Failure = { readonly message: string } & (
   | { class: "invalid"; code: "not-a-key" }
   | { class: "invalid"; code: "over-limit"; what: "name" | "labels" | "key" | "value" | "tags" | "tag" | "rules" | "from" | "names" }
   | { class: "missing"; code: "no-such-gateway"; gateway: GatewayId }
+  | { class: "invalid"; code: "not-a-block"; block: string }
   | { class: "unavailable"; code: "rules-not-agreed"; needs: number; agreed: number; waitsFor: NodeName[] }
   | { class: "invalid"; code: "not-in-zone"; name: string; zone: ZoneId }
   | { class: "invalid"; code: "no-issuer" }

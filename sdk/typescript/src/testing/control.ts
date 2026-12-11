@@ -644,6 +644,17 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     }
   };
 
+  const givenAddressesFit = (devices: W[]) => {
+    for (const device of devices) {
+      const given: string | undefined = device?.["net"]?.["address"];
+      if (!given) continue;
+      const range: string = state.networks.get(device["net"]["network"])?.["range"] ?? ADDRESSES;
+      const [first, last] = block(range);
+      const at = isIP(given) === 4 ? given.split(".").reduce((all, part) => all * 256 + Number(part), 0) : -1;
+      if (at < first + 2 || at >= last) throw new Failed("invalid", "the address is not one of the network's range", { address: given, range }, "virtax.machine.NotOfTheNetwork");
+    }
+  };
+
   const setPhase = (m: W, phase: string) => {
     if (m["phase"] !== phase) happen({ machine_phase: { machine: m["id"], from: m["phase"], to: phase } });
     m["phase"] = phase;
@@ -722,7 +733,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   };
   const blocksOf = (request: W): string[] => {
     const blocks: string[] = request["from"]?.["blocks"] ?? [];
-    if (!blocks.every(aBlock)) throw new Failed("invalid", "the change does not carry what applying it needs", { what: "address blocks such as 203.0.113.0/28" }, "virtax.cluster.Malformed");
+    const wrong = blocks.find((block) => !aBlock(block));
+    if (wrong !== undefined) throw new Failed("invalid", "this is not a block of addresses", { block: wrong }, "virtax.cluster.NotABlock");
     return blocks;
   };
   const notAKey = () => new Failed("invalid", "this is not a public key in OpenSSH's form", {}, "virtax.cluster.NotAKey");
@@ -1050,6 +1062,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       if (!request["start"]?.["from"]) throw new Failed("invalid", "the request leaves out start", { field: "start" }, "virtax.NotGiven");
       devicesWithin(request["devices"], (index) => `devices[${index}]`);
       limited(request["described"]);
+      givenAddressesFit(request["devices"] ?? []);
       const start: W = request["start"];
       const m: W = {
         id: newId("mch"),
@@ -1186,6 +1199,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Machine.Plug": ({ request }) => {
       devicesWithin([request["device"]], () => "device");
+      givenAddressesFit([request["device"]]);
       const m = machine(request["machine"]);
       plugDevice(m, request["device"]);
       return m;
@@ -1518,11 +1532,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       askedAPort(request);
       pointedAPort(request["to"]);
       fromWithin(request);
+      const from = blocksOf(request);
       const protocol = request["protocol"];
       const range = rangeOf(request);
       limited(request["described"]);
       const to = target(request["to"]);
-      const from = blocksOf(request);
       const { address, port } = allocate(range, request, protocol);
       const made = { id: newId("prt"), range: request["range"], address, port, protocol, to, from, ...describedOf(request), made: now() };
       state.ports.set(made.id, made);
@@ -1541,8 +1555,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Port.Allow": ({ request }) => {
       fromWithin(request);
+      const from = blocksOf(request);
       const p = get("port", state.ports, request["port"]);
-      p["from"] = request["from"]?.["blocks"] ?? [];
+      p["from"] = from;
       return p;
     },
     "Port.Release": ({ request }) => {
@@ -1554,11 +1569,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Gateway.Create": ({ request }) => {
       askedAPort(request);
       fromWithin(request);
+      blocksOf(request);
       const range = rangeOf(request);
       if ((request["keys"] ?? []).some((key: W) => !aKey(key["key"]))) throw notAKey();
       limited(request["described"]);
       if (request["to"]) oci(machine(request["to"]));
-      blocksOf(request);
       for (const key of request["keys"] ?? []) limited(key["name"] === undefined || key["name"] === null ? undefined : { name: key["name"] });
       const { address, port } = allocate(range, request, "PROTOCOL_TCP");
       const made = {
@@ -1604,8 +1619,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Gateway.Update": ({ request }) => redescribe(get("gateway", state.gateways, request["gateway"]), request),
     "Gateway.Allow": ({ request }) => {
       fromWithin(request);
+      const from = blocksOf(request);
       const g = get("gateway", state.gateways, request["gateway"]);
-      g["from"] = request["from"]?.["blocks"] ?? [];
+      g["from"] = from;
       return g;
     },
     "Gateway.Remove": ({ request }) => {
@@ -1617,6 +1633,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     "Host.Create": ({ request }) => {
       pointedAPort(request["to"]);
       fromWithin(request);
+      const from = blocksOf(request);
       const mode = request["mode"] ?? "MODE_HTTP";
       const choice: W | null = request["certificate"];
       if (mode === "MODE_PASS" && choice) throw new Failed("invalid", "a host that passes TLS through has no certificate", {});
@@ -1628,7 +1645,6 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
         machine(request["to"]["machine"]);
         portNumber(request["to"]["port"]);
       }
-      const from = blocksOf(request);
       let certificate: string | undefined;
       if (issuer === undefined && choice?.["choice"] === "certificate") {
         const found = get("certificate", state.certificates, choice["certificate"]);
@@ -1674,8 +1690,9 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Host.Allow": ({ request }) => {
       fromWithin(request);
+      const from = blocksOf(request);
       const h = get("host", state.hosts, request["host"]);
-      h["from"] = request["from"]?.["blocks"] ?? [];
+      h["from"] = from;
       return h;
     },
     "Host.ProxyProtocol": ({ request }) => {
@@ -1858,6 +1875,9 @@ function entryOf(path: string, entry: W): W {
     gid: 1000,
   };
 }
+
+/** The addresses the fake gives machines, as control's configuration names them. */
+const ADDRESSES = "10.232.0.0/16";
 
 function block(range: string): [number, number] {
   const [address = "", bits = "32"] = range.split("/");
