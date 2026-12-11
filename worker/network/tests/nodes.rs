@@ -108,7 +108,12 @@ fn a_machine_opens_nothing_to_an_address_of_the_host_it_is_on() {
     ip(&["route", "add", "default", "via", "198.51.100.9"]);
     dropped_as_node(&bench.sent_by_the_machine(&opening(CARD_ADDRESS, 22)));
     dropped_as_node(&bench.sent_by_the_machine(&datagram(CARD_ADDRESS, 53)));
-    for many in [[255, 255, 255, 255], [224, 0, 0, 251], [239, 1, 2, 3]] {
+    for many in [
+        [255, 255, 255, 255],
+        [10, 255, 255, 255],
+        [224, 0, 0, 251],
+        [239, 1, 2, 3],
+    ] {
         dropped_as_node(&bench.sent_by_the_machine(&datagram(many, 9997)));
         dropped_as_node(&bench.sent_by_the_machine(&opening(many, 22)));
         dropped_as_node(&bench.sent_by_the_machine(&echo(many)));

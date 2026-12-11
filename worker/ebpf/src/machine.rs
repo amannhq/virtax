@@ -71,7 +71,7 @@ fn route(
     if !same(&source, &own) || !same(&sender_hardware, &hardware(own)) {
         return Decision::Drop(Reason::Spoofed);
     }
-    if nodes::reaches_many(packet.ip.destination) {
+    if nodes::reaches_many(packet.ip.destination, config) {
         return Decision::Drop(Reason::Node);
     }
     maps::seen(source);

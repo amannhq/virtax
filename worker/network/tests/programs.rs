@@ -1679,7 +1679,12 @@ fn ip(arguments: &[&str]) {
     assert!(status.success(), "ip {arguments:?}");
 }
 
-const MANY: [Address; 3] = [[255, 255, 255, 255], [224, 0, 0, 251], [239, 1, 2, 3]];
+const MANY: [Address; 4] = [
+    [255, 255, 255, 255],
+    [10, 255, 255, 255],
+    [224, 0, 0, 251],
+    [239, 1, 2, 3],
+];
 
 #[test]
 #[ignore = "needs CAP_BPF and CAP_NET_ADMIN: ./check runs it with sudo"]

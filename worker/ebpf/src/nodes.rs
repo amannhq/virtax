@@ -18,11 +18,15 @@ pub fn opens(packet: &Packet) -> bool {
     packet.ip.protocol != protocol::TCP || packet.tcp_flags() & ACK == 0
 }
 
-/// Whether `address` is every address at once (the limited broadcast) or a
-/// group of addresses (multicast): what a machine sends there reaches
-/// nobody, its question for its settings aside.
-pub fn reaches_many(address: [u8; 4]) -> bool {
-    address == [255; 4] || matches!(address[0], 224..=239)
+/// Whether `address` is every address at once (the limited broadcast), every
+/// address of the machines' network (its broadcast) or a group of addresses
+/// (multicast): what a machine sends there reaches nobody, its question for
+/// its settings aside.
+pub fn reaches_many(address: [u8; 4], config: &Config) -> bool {
+    let broadcast = u32::from_ne_bytes(config.gateway) | !u32::from_ne_bytes(config.mask);
+    address == [255; 4]
+        || u32::from_ne_bytes(address) == broadcast
+        || matches!(address[0], 224..=239)
 }
 
 /// Whether `packet` asks the names the worker answers at the gateway.

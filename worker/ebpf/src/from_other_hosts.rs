@@ -50,7 +50,7 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
         return Decision::Drop(Reason::Short).into();
     };
     let destination = packet.ip.destination;
-    if nodes::reaches_many(destination) {
+    if nodes::reaches_many(destination, config) {
         return Decision::Drop(Reason::Node).into();
     }
     if wrapping.wrapped == wrapped::LEFT {
