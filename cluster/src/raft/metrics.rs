@@ -84,6 +84,32 @@ pub struct MetricsGuard {
     _range_addresses: ObservableGauge<u64>,
 }
 
+/// How many disks `state` holds in each state the disks gauge says: being
+/// made, ready, failed and frozen.
+fn disks_by_state(state: &crate::state::State) -> [(&'static str, u64); 4] {
+    let (mut making, mut ready, mut failed, mut frozen) = (0u64, 0u64, 0u64, 0u64);
+    for disk in state.table::<crate::state::Disks>().in_order() {
+        if disk.failed.is_some() {
+            failed += 1;
+        } else if disk.frozen {
+            frozen += 1;
+        } else if disk.ready {
+            ready += 1;
+        } else {
+            making += 1;
+        }
+    }
+    [
+        ("making", making),
+        ("ready", ready),
+        ("failed", failed),
+        ("frozen", frozen),
+    ]
+}
+
+#[cfg(test)]
+mod disks_by_state_tests;
+
 fn phase_name(phase: Phase) -> &'static str {
     match phase {
         Phase::Stopped => "stopped",
@@ -440,24 +466,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     return;
                 }
                 let (_, state) = repository.agreed();
-                let (mut making, mut ready, mut failed, mut frozen) = (0u64, 0u64, 0u64, 0u64);
-                for disk in &state.disks {
-                    if disk.failed.is_some() {
-                        failed += 1;
-                    } else if disk.frozen {
-                        frozen += 1;
-                    } else if disk.ready {
-                        ready += 1;
-                    } else {
-                        making += 1;
-                    }
-                }
-                for (label, count) in [
-                    ("making", making),
-                    ("ready", ready),
-                    ("failed", failed),
-                    ("frozen", frozen),
-                ] {
+                for (label, count) in disks_by_state(&state) {
                     observer.observe(count, &[KeyValue::new("virtax.disk.state", label)]);
                 }
             })

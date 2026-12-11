@@ -206,12 +206,7 @@ fn point_machine(id: &str, point: &str, disk: &str) -> proto::Change {
 }
 
 fn disk_of(state: &State, id: &str) -> model::Disk {
-    state
-        .disks
-        .iter()
-        .find(|disk| disk.id == id)
-        .cloned()
-        .unwrap()
+    disk_at(state, id).unwrap().clone()
 }
 
 use proto::stored_layer_name::Name;

@@ -3019,9 +3019,8 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
                 state::Image {
                     image: image.clone(),
                     size: agreed
-                        .disks
-                        .iter()
-                        .find(|disk| disk.id == making.disk)
+                        .table::<virtax_cluster::state::Disks>()
+                        .get(&making.disk)
                         .map_or(0, |disk| disk.size),
                     credentials: making
                         .credentials
@@ -3495,6 +3494,14 @@ mod tests {
                 here: Vec::new(),
             }],
         );
+        let mut agreed = agreed;
+        for (id, size) in [("dsk_z", 1 << 20), ("dsk_a", 3 << 30)] {
+            let Ok(_) = agreed.put::<virtax_cluster::state::Disks>(model::Disk {
+                id: id.into(),
+                size,
+                ..Default::default()
+            });
+        }
         let fitted = Fitted {
             kernel: "/kernel".into(),
             command_line: "plain".into(),
@@ -3530,7 +3537,7 @@ mod tests {
             state.making[&VolumeName::from("dsk_a")].step,
             Step::Resolve(state::Image {
                 image: "alpine".into(),
-                size: 0,
+                size: 3 << 30,
                 credentials: None,
             })
         );

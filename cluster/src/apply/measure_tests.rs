@@ -79,7 +79,7 @@ fn generated(history: usize, pool: usize) -> State {
             },
         ))))
         .collect();
-    let mut state = State::from(proto::State::default());
+    let mut state = crate::state::members::with_members(proto::State::default(), members);
     let mut disk_layers: Vec<String> = Vec::new();
     let mut memory_layers: Vec<String> = Vec::new();
     let mut images = Vec::new();
@@ -135,13 +135,16 @@ fn generated(history: usize, pool: usize) -> State {
                     })
                     .is_ok_and(|before| before.is_none())
             );
-            state.disks.push(model::Disk {
-                id: disk,
-                size: 10 << 30,
-                ready: true,
-                name: format!("disk-{at}"),
-                ..Default::default()
-            });
+            put_disk(
+                &mut state,
+                model::Disk {
+                    id: disk,
+                    size: 10 << 30,
+                    ready: true,
+                    name: format!("disk-{at}"),
+                    ..Default::default()
+                },
+            );
         }
     }
     let machines = MACHINES * history;
@@ -155,8 +158,8 @@ fn generated(history: usize, pool: usize) -> State {
                 cpus: 2,
                 memory: 4 << 30,
                 devices: vec![
-                    block("boot", &state.disks[2 * at].id),
-                    block("data", &state.disks[2 * at + 1].id),
+                    block("boot", &format!("dsk_{:020x}", 2 * at)),
+                    block("data", &format!("dsk_{:020x}", 2 * at + 1)),
                 ],
                 ..Default::default()
             }),
@@ -265,9 +268,6 @@ fn generated(history: usize, pool: usize) -> State {
             at: (at / POOLS.len()) as u64 * SEGMENT,
             r#use: Some(r#use),
         });
-    }
-    for member in members {
-        assert!(state.put::<crate::state::Members>(member).is_ok());
     }
     let mut state = crate::state::points::holding_in(state, points, taken).with_places(places);
     drop(state.take_touched());

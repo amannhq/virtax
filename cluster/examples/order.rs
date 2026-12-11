@@ -125,7 +125,6 @@ const MAPS: &[&str] = &[
 lists!(
     rest:
     machines,
-    disks,
     regions,
 );
 

@@ -454,7 +454,7 @@ fn around() -> proto::State {
         ..Default::default()
     };
     rest.machines.push(proto::Placed::default());
-    rest.disks.push(virtax_machine::proto::Disk::default());
+    rest.regions.push(proto::MachineRegion::default());
     rest
 }
 
@@ -462,7 +462,7 @@ fn around() -> proto::State {
 fn below() -> proto::State {
     let mut rest = proto::State::default();
     rest.machines.push(proto::Placed::default());
-    rest.disks.push(virtax_machine::proto::Disk::default());
+    rest.regions.push(proto::MachineRegion::default());
     rest
 }
 

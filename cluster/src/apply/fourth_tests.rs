@@ -280,7 +280,7 @@ fn a_copy_the_door_let_through_is_refused_under_the_fourth_rules_when_a_switch_l
     let (third, refusal) = third_and_fourth(&state, &copy("d1"), |state| copy_refused(state, "d1"));
     not_let_go_by(&refusal, "w1");
     assert!(
-        third.disks.iter().any(|disk| disk.id == "d1-copy"),
+        disk_at(&third, "d1-copy").is_ok(),
         "the third rules copy it, as every build before did"
     );
 }
@@ -375,20 +375,14 @@ fn frozen_unfinished(machine: bool) -> State {
     };
     placed.set_phase(Phase::Hibernated);
     placed.set_wanted(Phase::Hibernated);
-    crate::apply::state_of(
+    let mut state = crate::apply::state_of(
         State::from_ordered(
             proto::State {
-            rules: 3,
-            disks: vec![model::Disk {
-                id: String::from("d1"),
-                size: 1 << 30,
-                ready: true,
+                rules: 3,
+                machines: if machine { vec![placed] } else { Vec::new() },
                 ..Default::default()
-            }],
-            machines: if machine { vec![placed] } else { Vec::new() },
-            ..Default::default()
-        },
-        vec![held("w1", "l0", 0), held("w1", "l0", 1)],
+            },
+            vec![held("w1", "l0", 0), held("w1", "l0", 1)],
         ),
         vec![proto::Volume {
             name: String::from("d1"),
@@ -408,7 +402,17 @@ fn frozen_unfinished(machine: bool) -> State {
                 ..Default::default()
             },
         ],
-    )
+    );
+    put_disk(
+        &mut state,
+        model::Disk {
+            id: String::from("d1"),
+            size: 1 << 30,
+            ready: true,
+            ..Default::default()
+        },
+    );
+    state
 }
 
 fn let_go_unwhole() -> proto::Change {

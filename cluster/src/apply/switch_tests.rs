@@ -1049,11 +1049,7 @@ fn a_second_copy_right_after_the_first_while_its_worker_still_holds_the_disk_wai
         &mut state,
         report("w1", 5, Reported::Whole(disk_layer("d2-live"))),
     ));
-    let first = state
-        .disks
-        .iter()
-        .find(|disk| disk.id == "c1")
-        .expect("the first copy");
+    let first = disk_at(&state, "c1").expect("the first copy");
     assert!(first.ready, "ready once the layer it copies is whole");
     dropped(&mut state, "w1", 6, "d2");
     let second = copied(apply(&mut state, copy_of("c2", "d2")));

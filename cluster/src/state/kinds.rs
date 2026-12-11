@@ -8,6 +8,7 @@ use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 use super::State;
 use super::access::{Attempts, Challenges, OwnNames, Pairings, Sessions};
 use super::derived::{Derived, LayerRef};
+use super::disks::Disks;
 use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
 use super::images::{Images, Makings, ReportedUpTo};
 use super::maps::{
@@ -201,6 +202,7 @@ macro_rules! held {
 held!(
     members: Table<Members>,
     networks: Table<Networks>,
+    disks: Table<Disks>,
     points: Table<Points>,
     ranges: Table<Ranges>,
     ports: Table<Ports>,

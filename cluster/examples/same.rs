@@ -98,7 +98,6 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
     part!(
         rules,
         machines,
-        disks,
         regions,
         image_names
     );

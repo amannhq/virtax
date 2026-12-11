@@ -66,15 +66,6 @@ fn agreed() -> State {
         State::from(proto::State {
             rules: 4,
             machines: vec![machine],
-            disks: ["d1", "c1"]
-                .into_iter()
-                .map(|id| model::Disk {
-                    id: String::from(id),
-                    size: 1 << 30,
-                    ready: id == "d1",
-                    ..Default::default()
-                })
-                .collect(),
             ..Default::default()
         })
         .with_places(vec![
@@ -106,6 +97,14 @@ fn agreed() -> State {
             ..Default::default()
         }],
     );
+    for id in ["d1", "c1"] {
+        let Ok(_) = state.put::<crate::state::Disks>(model::Disk {
+            id: String::from(id),
+            size: 1 << 30,
+            ready: id == "d1",
+            ..Default::default()
+        });
+    }
     let Ok(_) = state.put::<crate::state::ReportedUpTo>(proto::ReportsUpTo {
         node: String::from("w1"),
         incarnation: 5,

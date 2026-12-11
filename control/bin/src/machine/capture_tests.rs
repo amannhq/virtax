@@ -158,7 +158,10 @@ async fn a_caller_that_gives_up_while_plugs_keep_crossing_ends_the_call_with_not
         leader.table::<virtax_cluster::state::Points>().is_empty(),
         "no try was taken in part"
     );
-    assert!(leader.disks.is_empty(), "no disk of a capture is left");
+    assert!(
+        leader.table::<virtax_cluster::state::Disks>().is_empty(),
+        "no disk of a capture is left"
+    );
 }
 
 fn nothing() -> proto::State {

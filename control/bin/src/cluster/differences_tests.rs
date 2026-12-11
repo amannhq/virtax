@@ -4,8 +4,8 @@ use virtax_cluster::proto::{
     Certificate, Gateway, Host, KeptCertificate, KeptGateway, KeptStore, Placed, PublicPort, Zone,
 };
 use virtax_cluster::state::{
-    CallOff, CallsOff, Certificates, ControlBuild, ControlBuilds, Credentials, Gateways, Held,
-    Hosts, Members, Networks, Points, Ports, State, Stores, Zones,
+    CallOff, CallsOff, Certificates, ControlBuild, ControlBuilds, Credentials, Disks, Gateways,
+    Held, Hosts, Members, Networks, Points, Ports, State, Stores, Zones,
 };
 use virtax_control_api::cluster::changed::Of;
 
@@ -188,10 +188,6 @@ fn everything() -> State {
                 on: Some(String::from("worker-0")),
                 ..Default::default()
             }],
-            disks: vec![virtax_machine::proto::Disk {
-                id: String::from("dsk_1"),
-                ..Default::default()
-            }],
             ..Default::default()
         }),
         vec![member],
@@ -244,7 +240,22 @@ fn everything() -> State {
         id: String::from("pnt_1"),
         ..Default::default()
     });
+    let Ok(_) = state.put::<Disks>(virtax_machine::proto::Disk {
+        id: String::from("dsk_1"),
+        ..Default::default()
+    });
     state
+}
+
+/// Changes the one disk of `state`, as a change of it writes it in place.
+fn disk(state: &mut State, change: impl FnOnce(&mut virtax_machine::proto::Disk)) {
+    let mut disk = state
+        .table::<Disks>()
+        .get(&String::from("dsk_1"))
+        .cloned()
+        .expect("the disk");
+    change(&mut disk);
+    let Ok(_) = state.put::<Disks>(disk);
 }
 
 type Case = (Of, &'static str, Box<dyn FnOnce(&mut State)>);
@@ -336,13 +347,13 @@ fn a_change_of_any_part_of_a_thing_is_said() {
         (
             Of::Disk,
             "dsk_1",
-            Box::new(|s| s.disks[0].failed = Some(String::from("gone"))),
+            Box::new(|s| disk(s, |d| d.failed = Some(String::from("gone")))),
         ),
-        (Of::Disk, "dsk_1", Box::new(|s| s.disks[0].size = 2)),
+        (Of::Disk, "dsk_1", Box::new(|s| disk(s, |d| d.size = 2))),
         (
             Of::Disk,
             "dsk_1",
-            Box::new(|s| s.disks[0].name = String::from("data")),
+            Box::new(|s| disk(s, |d| d.name = String::from("data"))),
         ),
         (
             Of::Network,

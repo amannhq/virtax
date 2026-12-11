@@ -118,6 +118,7 @@ pub mod access;
 pub mod declare;
 pub mod derived;
 pub mod hosts_secrets_regions;
+pub mod disks;
 pub mod images;
 pub mod kinds;
 mod layer;
@@ -140,6 +141,7 @@ pub use hosts_secrets_regions::{
     CertificateByAlone, CertificateIndexes, Certificates, Credentials, HostByHostname,
     HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Stores, Zones,
 };
+pub use disks::Disks;
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
 };

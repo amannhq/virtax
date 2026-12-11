@@ -2067,13 +2067,13 @@ impl Log {
 /// off the grid of every worker's segments and one beyond a pebibyte.
 pub fn start(rules: u32, seed: u64) -> Vec<u8> {
     if seed == 9 {
-        let mut state = proto::State {
+        let state = proto::State {
             rules,
             image_names: 3,
             ..Default::default()
         };
         let mut beside = Beside::default();
-        stuck_images(&mut state, &mut beside, &["b", "a", "c"]);
+        stuck_images(&mut beside, &["b", "a", "c"]);
         return beside.written_after(prost::Message::encode_to_vec(&state));
     }
     if !(5..=8).contains(&seed) && seed < 10 {
@@ -2132,6 +2132,9 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
     beside.written_after(whole)
 }
 
+/// The agreed state's field number of its disks.
+const DISKS_FIELD: u32 = 4;
+
 /// The agreed state's field number of its volumes.
 const VOLUMES_FIELD: u32 = 15;
 
@@ -2146,6 +2149,7 @@ const IMAGES_FIELD: u32 = 22;
 /// type may have no field for.
 #[derive(Default)]
 struct Beside {
+    disks: Vec<model::Disk>,
     volumes: Vec<proto::Volume>,
     ranges: Vec<proto::Range>,
     making: Vec<proto::Making>,
@@ -2162,6 +2166,9 @@ const ZONES_FIELD: u32 = 10;
 impl Beside {
     /// `whole` with these listed after it, at their fields' numbers.
     fn written_after(&self, mut whole: Vec<u8>) -> Vec<u8> {
+        for disk in &self.disks {
+            prost::encoding::message::encode(DISKS_FIELD, disk, &mut whole);
+        }
         for volume in &self.volumes {
             prost::encoding::message::encode(VOLUMES_FIELD, volume, &mut whole);
         }
@@ -2185,7 +2192,7 @@ impl Beside {
 /// still being made from it, under the names builds before gave them: the
 /// first settle gives each a fresh name in one pass, in the order listed,
 /// and moves their volumes to it.
-fn stuck_images(state: &mut proto::State, beside: &mut Beside, names: &[&str]) {
+fn stuck_images(beside: &mut Beside, names: &[&str]) {
     for name in names {
         let digest = format!("sha256:{}", name.repeat(64));
         let layer = format!("image{name}-1");
@@ -2199,7 +2206,7 @@ fn stuck_images(state: &mut proto::State, beside: &mut Beside, names: &[&str]) {
             says: None,
             maker: disk.clone(),
         });
-        state.disks.push(model::Disk {
+        beside.disks.push(model::Disk {
             id: disk.clone(),
             size: 1 << 30,
             ..Default::default()
@@ -2238,7 +2245,7 @@ fn stuck_images(state: &mut proto::State, beside: &mut Beside, names: &[&str]) {
 /// fields.
 fn seeded_beside(state: &mut proto::State) -> Beside {
     let mut beside = Beside::default();
-    stuck_images(state, &mut beside, &["a", "b", "c"]);
+    stuck_images(&mut beside, &["a", "b", "c"]);
     state.image_names = 3;
     for (id, domain) in [
         ("zone-outer", "zone2.example"),

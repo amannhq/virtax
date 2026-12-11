@@ -280,7 +280,7 @@ mod old_copies {
     use crate::proto;
 
     pub(super) fn settle_copies(
-        state: &mut proto::State,
+        state: &mut crate::state::State,
         volumes: &[proto::Volume],
         layers: &[proto::StoredLayer],
         making: &[proto::Making],
@@ -295,8 +295,8 @@ mod old_copies {
             .collect();
         let making: HashSet<String> = making.iter().map(|making| making.disk.clone()).collect();
         let ready: Vec<String> = state
-            .disks
-            .iter()
+            .table::<crate::state::Disks>()
+            .in_order()
             .filter(|disk| !disk.ready && disk.failed.is_none() && !making.contains(&disk.id))
             .filter(|disk| {
                 volumes
@@ -313,9 +313,11 @@ mod old_copies {
             })
             .map(|disk| disk.id.clone())
             .collect();
-        for disk in &mut state.disks {
-            if ready.contains(&disk.id) {
+        for id in ready {
+            if let Some(disk) = state.table::<crate::state::Disks>().get(&id) {
+                let mut disk = disk.clone();
                 disk.ready = true;
+                let Ok(_) = state.put::<crate::state::Disks>(disk);
             }
         }
     }
@@ -519,12 +521,15 @@ fn state(dice: &mut Dice) -> Old {
             continue;
         }
         let phase = dice.roll(4);
-        state.disks.push(virtax_machine::proto::Disk {
-            id: String::from(disk),
-            ready: phase == 0,
-            failed: (phase == 1).then(|| String::from("failed")),
-            ..Default::default()
-        });
+        crate::apply::put_disk(
+            &mut state,
+            virtax_machine::proto::Disk {
+                id: String::from(disk),
+                ready: phase == 0,
+                failed: (phase == 1).then(|| String::from("failed")),
+                ..Default::default()
+            },
+        );
         if phase == 2 || dice.chance(40) {
             making.push(proto::Making {
                 disk: String::from(disk),
@@ -642,7 +647,9 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         crate::apply::settle(&mut new);
         assert!(new == old.held(), "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
-        copies += usize::from(old.rest.disks != start.rest.disks);
+        copies += usize::from(
+            old.rest.table::<crate::state::Disks>() != start.rest.table::<crate::state::Disks>(),
+        );
         images += usize::from(old.images != start.images || old.volumes != start.volumes);
         renamed += usize::from(old.volumes != start.volumes);
     }

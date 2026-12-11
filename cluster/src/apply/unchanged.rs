@@ -95,8 +95,11 @@ fn waiting(state: &proto::State, waiting: &proto::reported::Waiting) -> Option<A
     (machine.waiting.as_ref() == why).then(|| Answer::of(machine))
 }
 
-fn disk_waiting(state: &proto::State, waiting: &proto::reported::DiskWaiting) -> Option<Answer> {
-    let disk = state.disks.iter().find(|disk| disk.id == waiting.disk)?;
+fn disk_waiting(
+    state: &crate::state::State,
+    waiting: &proto::reported::DiskWaiting,
+) -> Option<Answer> {
+    let disk = state.table::<crate::state::Disks>().get(&waiting.disk)?;
     let why = waiting
         .why
         .as_ref()

@@ -620,7 +620,8 @@ pub fn differences(
         }
     }
 
-    let disks = paired(&before.disks, &after.disks, |d| &d.id);
+    use virtax_cluster::state::{Disks, Table};
+    let disks = Table::paired(before.table::<Disks>(), after.table::<Disks>());
     for &(id, was, disk) in &disks.changed {
         match was {
             None => events.push(What::DiskCreated(DiskCreated {

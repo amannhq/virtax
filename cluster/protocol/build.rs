@@ -47,6 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 const HELD: &[&str] = &[
     "members",
     "networks",
+    "disks",
     "points",
     "ranges",
     "ports",

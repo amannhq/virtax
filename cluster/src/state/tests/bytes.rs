@@ -5,6 +5,7 @@ use crate::proto;
 use crate::state::{
     AskOn, CallOff, CarriedPoint, ControlApplied, ControlBuild, PointOn, Pool, PoolSize,
 };
+use virtax_machine::proto as model;
 
 /// `whole` with `places` as its pool's places, as prost writes the agreed
 /// state with every field, through the protocol's own descriptors.
@@ -137,7 +138,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     }
     let rest = proto::State {
         machines: one(),
-        disks: one(),
         regions: one(),
         image_names: 3,
         rules: 4,
@@ -272,6 +272,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             "layers",
             vec![proto::StoredLayer::default().encode_to_vec()],
         ),
+        ("disks", vec![model::Disk::default().encode_to_vec()]),
         ("making", vec![proto::Making::default().encode_to_vec()]),
         ("images", vec![proto::ImageLayer::default().encode_to_vec()]),
         (

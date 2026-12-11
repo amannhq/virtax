@@ -222,15 +222,15 @@ fn a_disk_two_points_hold_names_the_first_in_blob_order_whatever_its_id() {
     };
     let mut state = holding(
         proto::State {
-            disks: vec![model::Disk {
-                id: String::from("dsk_1"),
-                ..Default::default()
-            }],
             ..Default::default()
         },
         [holding_disk("pnt_b"), holding_disk("pnt_a")],
         [],
     );
+    let Ok(_) = state.put::<crate::state::Disks>(model::Disk {
+        id: String::from("dsk_1"),
+        ..Default::default()
+    });
     let Outcome::Refused(refusal) = apply_to(
         &mut state,
         change(Change::RemoveDisk(proto::RemoveDisk {

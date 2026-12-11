@@ -46,7 +46,7 @@ fn a_kept_state_what_it_holds_and_what_its_view_costs() {
             table(state.table::<virtax_cluster::state::Members>()),
         ),
         ("machines", each(&state.machines)),
-        ("disks", each(&state.disks)),
+        ("disks", table(state.table::<virtax_cluster::state::Disks>())),
         ("points", each(&state.points)),
         ("volumes", each(&state.volumes)),
         ("segments", each(&state.segments)),

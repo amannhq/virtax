@@ -810,6 +810,8 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             propose(&control.cluster, from_image(disk)).await;
         }
         propose(&control.cluster, resolved("dsk-a")).await;
+        propose(&control.cluster, disk("dsk_b")).await;
+        propose(&control.cluster, disk("dsk_a")).await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
@@ -915,6 +917,19 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             points(&learned),
             points(&leader),
             "the snapshot carried the point and what was taken of it"
+        );
+        let disks = |state: &virtax_cluster::state::State| -> Vec<String> {
+            state
+                .table::<virtax_cluster::state::Disks>()
+                .in_order()
+                .map(|disk| disk.id.clone())
+                .collect()
+        };
+        assert_eq!(disks(&leader), ["dsk-a", "dsk-b", "dsk_b", "dsk_a"]);
+        assert_eq!(
+            disks(&learned),
+            disks(&leader),
+            "the snapshot carried every disk, in the order they were made"
         );
         assert!(
             *learned == *leader,

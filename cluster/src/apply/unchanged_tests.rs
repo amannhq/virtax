@@ -282,9 +282,10 @@ fn a_reason_to_wait_is_skipped_only_when_it_is_the_one_kept() {
                 let at = machine_at(&state, "m1").unwrap();
                 state.machines[at].waiting = named(kept);
                 state.machines[at].on = named(on);
-                let at = disk_at(&state, "d1").unwrap();
-                state.disks[at].ready = ready;
-                state.disks[at].waiting = named(kept);
+                let mut disk = disk_at(&state, "d1").unwrap().clone();
+                disk.ready = ready;
+                disk.waiting = named(kept);
+                put_disk(&mut state, disk);
                 let state = settled(state);
                 for why in whys {
                     for by in ["", "w1", "w2"] {
