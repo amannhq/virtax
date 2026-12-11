@@ -124,6 +124,7 @@ pub mod kinds;
 mod layer;
 pub mod maps;
 pub mod listed;
+pub mod machines;
 pub mod members;
 pub mod networks;
 pub mod places;
@@ -153,6 +154,7 @@ pub use maps::{
     PoolSizes, Pools,
 };
 pub use listed::{Beside, Listed, Listing};
+pub use machines::Machines;
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
 pub use networks::{
     GatewayByKey, GatewayByMachine, GatewayIndexes, Gateways, Listeners, Networks, PortByMachine,

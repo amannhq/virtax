@@ -159,7 +159,7 @@ fn a_hibernation_is_tied_to_the_machine_it_was_taken_of_in_every_order() {
                 taken_of(&mut state, &point, if told { machine } else { "" });
             }
             for (machine, _) in machines {
-                let found = &state.machines[machine_at(&state, machine).unwrap()];
+                let found = machine_at(&state, machine).unwrap();
                 let from = found.from.clone().unwrap_or_default();
                 assert!(
                     from.starts_with(&format!("{machine}.")),
@@ -172,12 +172,13 @@ fn a_hibernation_is_tied_to_the_machine_it_was_taken_of_in_every_order() {
     hibernating(&mut state, &machines[..1]);
     taken_of(&mut state, "pnt_somewhere", "m9");
     assert_eq!(
-        state.machines[0].from, None,
+        held::machine(&state, 0).from,
+        None,
         "a hibernation of another machine is not this one's"
     );
     taken_of(&mut state, "pnt_somewhere-else", "m1");
     assert_eq!(
-        state.machines[0].from.as_deref(),
+        held::machine(&state, 0).from.as_deref(),
         Some("pnt_somewhere-else")
     );
 }

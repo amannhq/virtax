@@ -27,11 +27,8 @@ fn waiting_on_a_failed_point(carried: &[&str]) -> State {
         ready: false,
         ..point("h")
     });
-    let mut state = crate::state::points::holding(
-        proto::State {
-            machines: vec![machine],
-            ..Default::default()
-        },
+    let mut state = crate::state::points::holding_in(
+        held::with(proto::State::default(), vec![machine]),
         points,
         [],
     );
@@ -64,7 +61,7 @@ fn a_machine_whose_failed_point_several_points_carry_is_stopped_with_the_same_wo
         first, second,
         "the same change makes the same state of two equal states, whatever order their tables were filled in"
     );
-    let why = first.machines[0]
+    let why = held::machine(&first, 0)
         .called_off
         .as_ref()
         .map(|called_off| called_off.why.clone());

@@ -1,5 +1,6 @@
 use super::super::{Outcome, apply_to};
 use super::*;
+use crate::apply::held;
 use crate::state::State;
 use proto::change::Change;
 use proto::own_name::Program;
@@ -21,8 +22,11 @@ fn run(state: &mut State, change: Change) {
 }
 
 fn cluster() -> State {
-    let mut state = State::from(proto::State {
-        machines: vec![proto::Placed {
+    let mut state = held::with(
+        proto::State {
+            ..Default::default()
+        },
+        vec![proto::Placed {
             id: String::from("m-1"),
             shape: Some(model::Shape {
                 kind: model::Kind::Oci as i32,
@@ -36,8 +40,7 @@ fn cluster() -> State {
             }),
             ..Default::default()
         }],
-        ..Default::default()
-    });
+    );
     let Ok(_) = state.put::<crate::state::Ranges>(proto::Range {
         name: String::from("web"),
         r#use: proto::RangeUse::Hosts as i32,

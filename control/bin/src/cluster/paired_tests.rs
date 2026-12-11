@@ -7,7 +7,7 @@ use virtax_cluster::proto::{
 };
 use virtax_cluster::state::{
     CallOff, CallsOff, Certificates, ControlBuild, ControlBuilds, Credentials, Disks, Gateways,
-    Held, Hosts, Members, Networks, Points, Ports, State, Stores, Zones,
+    Held, Hosts, Machines, Members, Networks, Points, Ports, State, Stores, Zones,
 };
 
 /// A kind's rows in blob order, as the list of the agreed state held them.
@@ -94,6 +94,11 @@ fn changes_at_d6666079<T: PartialEq>(
     }
 }
 
+/// The machines of `state`, in blob order, copied.
+fn machines_of(state: &State) -> Vec<Placed> {
+    state.table::<Machines>().in_order().cloned().collect()
+}
+
 fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
@@ -105,9 +110,11 @@ fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
     };
     let mut events = Vec::new();
 
+    let before_machines = machines_of(before);
+    let after_machines = machines_of(after);
     let (old, new) = (
-        by_id_at_d6666079(&before.machines, |m| &m.id),
-        by_id_at_d6666079(&after.machines, |m| &m.id),
+        by_id_at_d6666079(&before_machines, |m| &m.id),
+        by_id_at_d6666079(&after_machines, |m| &m.id),
     );
     for (id, machine) in &new {
         match old.get(id) {
@@ -467,7 +474,7 @@ fn state(dice: &mut Dice) -> State {
     };
     for _ in 0..count(dice) {
         let id = fresh(dice, "mch");
-        state.machines.push(Placed {
+        let Ok(_) = state.put::<Machines>(Placed {
             id,
             on: dice.chance(70).then(|| format!("w{}", dice.roll(3))),
             phase: i32::try_from(dice.roll(4)).expect("small"),
@@ -644,9 +651,10 @@ fn changed(dice: &mut Dice, before: &State) -> State {
     let fresh = |prefix: &'static str| {
         move |dice: &mut Dice| format!("{prefix}_new{}", dice.roll(1_000_000_000))
     };
+    let mut machines = machines_of(&after);
     shake(
         dice,
-        &mut after.machines,
+        &mut machines,
         |dice| Placed {
             id: fresh("mch")(dice),
             ..Default::default()
@@ -657,6 +665,12 @@ fn changed(dice: &mut Dice, before: &State) -> State {
             _ => machine.wanted = (machine.wanted + 1) % 4,
         },
     );
+    for machine in machines_of(&after) {
+        after.delete::<Machines>(&machine.id);
+    }
+    for machine in machines {
+        let Ok(_) = after.put::<Machines>(machine);
+    }
     shake_disks(dice, &mut after, |dice| fresh("dsk")(dice));
     let mut points = points_of(&after);
     shake(
@@ -806,8 +820,8 @@ fn every_pair_of_states_gives_the_events_it_gave_before() {
         told += usize::from(!now.is_empty());
         let order = |state: &State| {
             state
-                .machines
-                .iter()
+                .table::<Machines>()
+                .in_order()
                 .map(|m| m.id.clone())
                 .collect::<Vec<_>>()
         };
@@ -911,11 +925,12 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
     let mut state = State::default();
     let mut told = 0;
     for step in 0..3_000u64 {
-        let machines = state.machines.len() as u64;
-        let some_machine = |dice: &mut Dice, state: &State| {
+        let machines = state.table::<Machines>().len() as u64;
+        let some_machine = |dice: &mut Dice, state: &virtax_cluster::state::State| {
             state
-                .machines
-                .get(usize::try_from(dice.roll(machines)).expect("small"))
+                .table::<Machines>()
+                .in_order()
+                .nth(usize::try_from(dice.roll(machines)).expect("small"))
                 .map(|machine| machine.id.clone())
         };
         let changes: Vec<Kind> = match dice.roll(10) {

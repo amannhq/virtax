@@ -1,5 +1,6 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+use crate::apply::held;
 use crate::state::{CarriedPoint, PointOn, PointsOn, State};
 
 /// A state as the oracle holds it: the volumes, the stored layers, the
@@ -37,6 +38,7 @@ impl Old {
 /// functions and the references of 0d586ddf: the oracle every state is
 /// compared against.
 fn before(old: &mut Old) {
+    let made = old.rest.table::<crate::state::Machines>().clone();
     let carried: Vec<String> = old
         .rest
         .table::<Carried>()
@@ -71,15 +73,8 @@ fn before(old: &mut Old) {
         .map(|point| point.id.clone())
         .chain(carried.iter().cloned())
         .collect();
-    let machines: HashSet<String> = state
-        .machines
-        .iter()
-        .map(|machine| machine.id.clone())
-        .collect();
-    let moving = state
-        .machines
-        .iter()
-        .any(|machine| machine.moving.is_some());
+    let machines: HashSet<String> = made.in_order().map(|machine| machine.id.clone()).collect();
+    let moving = made.in_order().any(|machine| machine.moving.is_some());
     let gone: Vec<String> = state
         .table::<Taken>()
         .in_order()
@@ -87,9 +82,8 @@ fn before(old: &mut Old) {
             !(points.contains(&taken.point)
                 || (moving && taken.machine.is_empty())
                 || (!taken.machine.is_empty() && machines.contains(&taken.machine))
-                || state
-                    .machines
-                    .iter()
+                || made
+                    .in_order()
                     .any(|machine| machine.from.as_deref() == Some(taken.point.as_str())))
         })
         .map(|taken| taken.point.clone())
@@ -596,12 +590,15 @@ fn state(dice: &mut Dice) -> Old {
         ));
     }
     if dice.chance(50) {
-        state.machines.push(proto::Placed {
-            id: String::from("x0"),
-            moving: dice.chance(30).then(|| String::from("w2")),
-            from: dice.chance(30).then(|| String::from(dice.of(&POINTS))),
-            ..Default::default()
-        });
+        held::put(
+            &mut state,
+            proto::Placed {
+                id: String::from("x0"),
+                moving: dice.chance(30).then(|| String::from("w2")),
+                from: dice.chance(30).then(|| String::from(dice.of(&POINTS))),
+                ..Default::default()
+            },
+        );
     }
     let mut ids = HashSet::new();
     points.retain(|point: &virtax_machine::proto::Point| ids.insert(point.id.clone()));

@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use super::{Answer, Outcome, Phase, State, blocks, member_name, memory_layer, proto};
+use super::{
+    Answer, Outcome, Phase, State, blocks, machine_of, machines, member_name, memory_layer, proto,
+};
 use crate::state::{MemberByMembership, Members};
 use proto::reported::Reported;
 
@@ -38,10 +40,7 @@ fn transition(state: &State, transition: &proto::Transition) -> Option<Answer> {
     if !matches!(to, Phase::Running | Phase::Paused) || transition.to != to as i32 {
         return None;
     }
-    let machine = state
-        .machines
-        .iter()
-        .find(|machine| machine.id == transition.machine)?;
+    let machine = machine_of(state, &transition.machine)?;
     if machine.phase != transition.to || machine.wanted != transition.to {
         return None;
     }
@@ -78,19 +77,14 @@ fn drains_settle(state: &State) -> bool {
     if draining.is_empty() {
         return false;
     }
-    let busy: HashSet<&str> = state
-        .machines
-        .iter()
+    let busy: HashSet<&str> = machines(state)
         .filter_map(|machine| machine.on.as_deref())
         .collect();
     draining.iter().any(|name| !busy.contains(name))
 }
 
-fn waiting(state: &proto::State, waiting: &proto::reported::Waiting) -> Option<Answer> {
-    let machine = state
-        .machines
-        .iter()
-        .find(|machine| machine.id == waiting.machine)?;
+fn waiting(state: &State, waiting: &proto::reported::Waiting) -> Option<Answer> {
+    let machine = machine_of(state, &waiting.machine)?;
     let why = waiting.why.as_ref().filter(|why| !why.is_empty());
     (machine.waiting.as_ref() == why).then(|| Answer::of(machine))
 }
@@ -124,14 +118,8 @@ fn gone(state: &crate::state::State, gone: &proto::reported::Gone) -> Option<Ans
         .then(|| Answer::of(&proto::Noted {}))
 }
 
-fn regions(state: &proto::State, regions: &proto::Regions) -> Option<Answer> {
-    if !state
-        .machines
-        .iter()
-        .any(|machine| machine.id == regions.machine)
-    {
-        return None;
-    }
+fn regions(state: &State, regions: &proto::Regions) -> Option<Answer> {
+    machine_of(state, &regions.machine)?;
     let told = regions.are.len();
     let mine = state
         .regions

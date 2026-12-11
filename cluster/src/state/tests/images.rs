@@ -339,12 +339,10 @@ fn settling_mints_names_in_blob_order_not_in_key_order() {
 
 #[test]
 fn a_refused_report_still_advances_its_worker_s_stamp() {
-    let mut state = State::from(proto::State {
-        machines: vec![proto::Placed {
-            id: String::from("m1"),
-            on: Some(String::from("w1")),
-            ..Default::default()
-        }],
+    let mut state = State::default();
+    let Ok(_) = state.put::<crate::state::Machines>(proto::Placed {
+        id: String::from("m1"),
+        on: Some(String::from("w1")),
         ..Default::default()
     });
     let outcome = applied(

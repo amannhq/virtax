@@ -396,10 +396,10 @@ fn fresh(state: &State, id: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn target(state: &proto::State, to: Option<&proto::Target>) -> Result<(), Refusal> {
+fn target(state: &State, to: Option<&proto::Target>) -> Result<(), Refusal> {
     let Some(to) = to else { return Ok(()) };
-    let at = machine_at(state, &to.machine)?;
-    if !nets(state.machines[at].shape.as_ref()).any(|net| net.name == to.net) {
+    let machine = machine_at(state, &to.machine)?;
+    if !nets(machine.shape.as_ref()).any(|net| net.name == to.net) {
         return Err(model::NoSuchDevice {
             name: to.net.clone(),
         }
@@ -525,10 +525,10 @@ fn gateway_changed<T>(
     }
 }
 
-fn landing(state: &proto::State, to: Option<&String>) -> Result<(), Refusal> {
+fn landing(state: &State, to: Option<&String>) -> Result<(), Refusal> {
     let Some(to) = to else { return Ok(()) };
-    let at = machine_at(state, to)?;
-    inside_of(state, at)
+    machine_at(state, to)?;
+    inside_of(state, to)
 }
 
 fn ssh_key(key: proto::NewSshKey) -> Result<proto::SshKey, Refusal> {
@@ -1386,7 +1386,7 @@ pub(super) fn wakes_for(state: &State, change: &proto::WakeForHost) -> Result<()
         }
         .into());
     }
-    let machine = &state.machines[super::machine_at(state, &change.machine)?];
+    let machine = super::machine_at(state, &change.machine)?;
     if machine.phase() != super::Phase::Hibernated || machine.wanted() != super::Phase::Hibernated {
         return Err(proto::NotHibernated {
             machine: change.machine.clone(),
@@ -1412,7 +1412,7 @@ fn no_such_host(id: &str) -> Refusal {
 
 /// Where a host goes: a machine and a port; or, under the second rules,
 /// nowhere, and it answers as for a machine that does not answer.
-fn host_target(state: &proto::State, to: Option<&proto::HostTarget>) -> Result<(), Refusal> {
+fn host_target(state: &State, to: Option<&proto::HostTarget>) -> Result<(), Refusal> {
     if to.is_none() && crate::rules::second(state) {
         return Ok(());
     }
@@ -1884,6 +1884,7 @@ pub(super) fn forget_machine(state: &mut State, machine: &str) {
 mod tests {
     use super::super::{Outcome, apply_to};
     use super::*;
+    use crate::apply::held;
     use crate::state::{Certificates, Hosts, State, Zones};
     use proto::change::Change;
 
@@ -1958,8 +1959,8 @@ mod tests {
 
     fn cluster() -> State {
         let mut state = State::default();
-        state.machines.push(machine("m-1", model::Kind::Oci));
-        state.machines.push(machine("m-efi", model::Kind::Efi));
+        held::put(&mut state, machine("m-1", model::Kind::Oci));
+        held::put(&mut state, machine("m-efi", model::Kind::Efi));
         let Ok(_) = state.put::<Ranges>(proto::Range {
             name: String::from("web"),
             r#use: proto::RangeUse::Hosts as i32,

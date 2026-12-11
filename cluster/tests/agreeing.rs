@@ -725,6 +725,49 @@ fn captured_and_taken() -> Vec<Change> {
     .collect()
 }
 
+/// The changes that give the machines a row: a disk, ready, and a machine
+/// made from it.
+fn a_machine() -> Vec<Change> {
+    use virtax_cluster::proto as p;
+    use virtax_machine::proto as model;
+    [
+        change::Change::CreateDisk(p::CreateDisk {
+            id: "dsk_1".to_owned(),
+            size: 1 << 30,
+            live: "dsk_1-live".to_owned(),
+            base: "dsk_1-base".to_owned(),
+            ..Default::default()
+        }),
+        change::Change::Reported(p::Reported {
+            reported: Some(p::reported::Reported::Ready(p::ReadyDisk {
+                disk: "dsk_1".to_owned(),
+                size: 0,
+                says: None,
+            })),
+            ..Default::default()
+        }),
+        change::Change::CreateMachine(p::CreateMachine {
+            id: "mch_1".to_owned(),
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    disk: "dsk_1".to_owned(),
+                    size: Some(model::Size {
+                        cpus: 1,
+                        memory: 1 << 28,
+                        most: None,
+                    }),
+                })),
+            }),
+            ..Default::default()
+        }),
+    ]
+    .into_iter()
+    .map(|change| Change {
+        change: Some(change),
+    })
+    .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -739,8 +782,8 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         }
         let (_, made) = control.cluster.repository().agreed();
         let waiting = made
-            .machines
-            .iter()
+            .table::<virtax_cluster::state::Machines>()
+            .in_order()
             .filter(|machine| machine.wanted() == model::Phase::Stopped)
             .find_map(|machine| {
                 let disks: Vec<&str> = machine
@@ -806,6 +849,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             propose(&control.cluster, change).await;
         }
         propose(&control.cluster, disk("dsk-0")).await;
+        for made in a_machine() {
+            propose(&control.cluster, made).await;
+        }
         for disk in ["dsk-a", "dsk-b"] {
             propose(&control.cluster, from_image(disk)).await;
         }

@@ -3,7 +3,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use super::proto;
 use crate::state::{
-    ByHidden, Carried, Images, LayerKey, Layers, Points, PointsOn, State, Table, Taken, Volumes,
+    ByHidden, Carried, Images, LayerKey, Layers, Machines, Points, PointsOn, State, Table, Taken,
+    Volumes,
 };
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
@@ -398,26 +399,20 @@ fn forget_taken(state: &mut State, carried: &[String]) {
     if state.table::<Taken>().is_empty() {
         return;
     }
+    let made = state.table::<Machines>().clone();
     let points: HashSet<&str, Quickly> = state
         .table::<Points>()
         .in_order()
         .map(|point| point.id.as_str())
         .chain(carried.iter().map(String::as_str))
         .collect();
-    let machines: HashSet<&str, Quickly> = state
-        .machines
-        .iter()
-        .map(|machine| machine.id.as_str())
-        .collect();
-    let carried_on: HashSet<&str, Quickly> = state
-        .machines
-        .iter()
+    let machines: HashSet<&str, Quickly> =
+        made.in_order().map(|machine| machine.id.as_str()).collect();
+    let carried_on: HashSet<&str, Quickly> = made
+        .in_order()
         .filter_map(|machine| machine.from.as_deref())
         .collect();
-    let moving = state
-        .machines
-        .iter()
-        .any(|machine| machine.moving.is_some());
+    let moving = made.in_order().any(|machine| machine.moving.is_some());
     let gone: Vec<String> = state
         .table::<Taken>()
         .in_order()

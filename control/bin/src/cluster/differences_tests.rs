@@ -61,15 +61,17 @@ fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
 
 #[test]
 fn ten_machines_removed_together_are_ten_events() {
-    let before = virtax_cluster::state::State::from(virtax_cluster::proto::State {
-        machines: (0..10)
+    let before = crate::machines_held::with(
+        virtax_cluster::proto::State {
+            ..Default::default()
+        },
+        (0..10)
             .map(|at| Placed {
                 id: format!("mch_{at}"),
                 ..Default::default()
             })
-            .collect(),
-        ..Default::default()
-    });
+            .collect::<Vec<_>>(),
+    );
     let events = differences(&before, &State::default());
     let removed = events
         .iter()
@@ -182,14 +184,16 @@ fn everything() -> State {
     };
     member.set_membership(virtax_cluster::proto::Membership::Serving);
     let mut state = with_members(
-        virtax_cluster::state::State::from(virtax_cluster::proto::State {
-            machines: vec![Placed {
+        crate::machines_held::with(
+            virtax_cluster::proto::State {
+                ..Default::default()
+            },
+            vec![Placed {
                 id: String::from("mch_1"),
                 on: Some(String::from("worker-0")),
                 ..Default::default()
             }],
-            ..Default::default()
-        }),
+        ),
         vec![member],
     );
     state
@@ -374,22 +378,36 @@ fn a_change_of_any_part_of_a_thing_is_said() {
         (
             Of::Machine,
             "mch_1",
-            Box::new(|s| s.machines[0].shape = Some(Default::default())),
+            Box::new(|s| {
+                crate::machines_held::change(s, 0, |machine| {
+                    machine.shape = Some(Default::default())
+                })
+            }),
         ),
         (
             Of::Machine,
             "mch_1",
-            Box::new(|s| s.machines[0].waiting = Some(String::from("its image"))),
+            Box::new(|s| {
+                crate::machines_held::change(s, 0, |machine| {
+                    machine.waiting = Some(String::from("its image"))
+                })
+            }),
         ),
         (
             Of::Machine,
             "mch_1",
-            Box::new(|s| s.machines[0].moving = Some(String::from("worker-1"))),
+            Box::new(|s| {
+                crate::machines_held::change(s, 0, |machine| {
+                    machine.moving = Some(String::from("worker-1"))
+                })
+            }),
         ),
         (
             Of::Machine,
             "mch_1",
-            Box::new(|s| s.machines[0].name = String::from("web")),
+            Box::new(|s| {
+                crate::machines_held::change(s, 0, |machine| machine.name = String::from("web"))
+            }),
         ),
     ];
     for (at, (of, id, change)) in cases.into_iter().enumerate() {
@@ -408,7 +426,7 @@ fn a_node_s_membership_placement_and_leaving_and_a_machine_s_move_are_said() {
             m.set_membership(virtax_cluster::proto::Membership::Draining);
             m.set_placement(virtax_cluster::proto::Placement::Excluded);
         });
-        s.machines[0].on = Some(String::from("worker-1"));
+        crate::machines_held::change(s, 0, |machine| machine.on = Some(String::from("worker-1")));
     });
     assert!(
         events
@@ -499,13 +517,15 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
         times,
         at: None,
     };
-    let before = virtax_cluster::state::State::from(virtax_cluster::proto::State {
-        machines: vec![Placed {
+    let before = crate::machines_held::with(
+        virtax_cluster::proto::State {
+            ..Default::default()
+        },
+        vec![Placed {
             id: String::from("mch_1"),
             ..Default::default()
         }],
-        ..Default::default()
-    });
+    );
     let mut after = before.clone();
     let _ = after.put::<CallsOff>(CallOff::new(
         String::from("mch_1"),
@@ -556,15 +576,13 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
 #[test]
 fn machines_called_off_and_control_builds_are_told_by_name_whatever_order_they_were_written_in() {
     use virtax_cluster::proto::{CalledOff, Doing};
-    let before = virtax_cluster::state::State::from(virtax_cluster::proto::State {
-        machines: ["mch_a", "mch_b", "mch_c"]
-            .map(|id| Placed {
-                id: String::from(id),
-                ..Default::default()
-            })
-            .to_vec(),
-        ..Default::default()
-    });
+    let before = crate::machines_held::with(
+        virtax_cluster::proto::State::default(),
+        ["mch_a", "mch_b", "mch_c"].map(|id| Placed {
+            id: String::from(id),
+            ..Default::default()
+        }),
+    );
     let mut after = before.clone();
     for machine in ["mch_c", "mch_a", "mch_b"] {
         let _ = after.put::<CallsOff>(CallOff::new(

@@ -189,15 +189,7 @@ fn settled(state: &virtax_cluster::state::State, id: &str) -> Option<Result<Disk
 
 /// The disks `request` asks for, in the order they were made.
 fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Disk> {
-    let used = |disk: &Disk| {
-        state.machines.iter().any(|machine| {
-            machine.shape.as_ref().is_some_and(|shape| {
-                shape.devices.iter().any(|device| {
-                    matches!(&device.kind, Some(virtax_machine::proto::device::Kind::Block(block)) if block.disk == disk.id)
-                })
-            })
-        })
-    };
+    let used = |disk: &Disk| in_use(state, &disk.id);
     state
         .table::<Disks>()
         .in_order()
@@ -233,3 +225,20 @@ pub(crate) async fn copied(agrees: &impl Agrees, request: CopyRequest) -> Result
         }))
         .await
 }
+
+/// Whether a machine has `disk` as a block.
+fn in_use(state: &virtax_cluster::state::State, disk: &str) -> bool {
+    state
+        .table::<virtax_cluster::state::Machines>()
+        .in_order()
+        .any(|machine| {
+            machine.shape.as_ref().is_some_and(|shape| {
+                shape.devices.iter().any(|device| {
+                    matches!(&device.kind, Some(virtax_machine::proto::device::Kind::Block(block)) if block.disk == disk)
+                })
+            })
+        })
+}
+
+#[cfg(test)]
+mod in_use_tests;

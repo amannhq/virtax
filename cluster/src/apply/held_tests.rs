@@ -171,7 +171,7 @@ fn stopped_on_w1_with_w2_idle() -> State {
     assert_eq!(held(&state, "d1").as_deref(), Some("w1"));
     stop(&mut state, "m1");
     transition(&mut state, "m1", Phase::Stopped);
-    assert_eq!(state.machines[0].on, None);
+    assert_eq!(held::machine(&state, 0).on, None);
     assert_eq!(
         held(&state, "d1").as_deref(),
         Some("w1"),
@@ -184,8 +184,8 @@ fn stopped_on_w1_with_w2_idle() -> State {
 fn a_machine_started_before_its_disk_is_let_go_starts_on_the_worker_that_has_it() {
     let mut state = stopped_on_w1_with_w2_idle();
     start(&mut state, "m1", "");
-    assert_eq!(state.machines[0].on.as_deref(), Some("w1"));
-    assert_eq!(state.machines[0].waiting, None);
+    assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w1"));
+    assert_eq!(held::machine(&state, 0).waiting, None);
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn when_that_worker_cannot_take_it_the_start_waits_and_goes_on_elsewhere_once_th
         })),
     ));
     start(&mut state, "m1", "");
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(
         machine.on, None,
         "no other worker opens a disk that is not let go"
@@ -210,13 +210,14 @@ fn when_that_worker_cannot_take_it_the_start_waits_and_goes_on_elsewhere_once_th
     );
     dropped(&mut state, "w2", "d1");
     assert_eq!(
-        state.machines[0].on, None,
+        held::machine(&state, 0).on,
+        None,
         "only the worker that has it lets it go"
     );
     dropped(&mut state, "w1", "d1");
     assert_eq!(held(&state, "d1"), None);
-    assert_eq!(state.machines[0].on.as_deref(), Some("w2"));
-    assert_eq!(state.machines[0].waiting, None);
+    assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w2"));
+    assert_eq!(held::machine(&state, 0).waiting, None);
 }
 
 #[test]
@@ -224,7 +225,7 @@ fn a_start_that_names_another_worker_waits_and_then_goes_to_the_worker_named() {
     let mut state = stopped_on_w1_with_w2_idle();
     join(&mut state, "w3", "10.0.0.3");
     start(&mut state, "m1", "w3");
-    assert_eq!(state.machines[0].on, None);
+    assert_eq!(held::machine(&state, 0).on, None);
     assert_eq!(
         state
             .table::<AskedOn>()
@@ -234,7 +235,7 @@ fn a_start_that_names_another_worker_waits_and_then_goes_to_the_worker_named() {
     );
     dropped(&mut state, "w1", "d1");
     assert_eq!(
-        state.machines[0].on.as_deref(),
+        held::machine(&state, 0).on.as_deref(),
         Some("w3"),
         "the worker the caller named, not the one placement would pick"
     );
@@ -263,7 +264,7 @@ fn a_disk_let_go_before_its_machine_says_it_stopped_leaves_the_next_start_free()
         })),
     ));
     start(&mut state, "m1", "");
-    assert_eq!(state.machines[0].on.as_deref(), Some("w2"));
+    assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w2"));
 }
 
 #[test]
@@ -278,7 +279,8 @@ fn a_dead_worker_keeps_the_disks_it_has_and_a_worker_that_leaves_lets_them_go() 
     ));
     start(&mut state, "m1", "");
     assert_eq!(
-        state.machines[0].on, None,
+        held::machine(&state, 0).on,
+        None,
         "a worker called dead may still be writing"
     );
     for change_of in [
@@ -293,7 +295,7 @@ fn a_dead_worker_keeps_the_disks_it_has_and_a_worker_that_leaves_lets_them_go() 
         assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     }
     assert_eq!(held(&state, "d1"), None);
-    assert_eq!(state.machines[0].on.as_deref(), Some("w2"));
+    assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w2"));
 }
 
 #[test]

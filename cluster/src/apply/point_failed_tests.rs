@@ -115,7 +115,7 @@ fn disk(state: &mut State, id: &str) {
 }
 
 fn capture(state: &mut State, machine: &str, point: &str) {
-    let disks = blocks(state.machines[0].shape.as_ref())
+    let disks = blocks(held::machine(state, 0).shape.as_ref())
         .map(|block| proto::CapturedDisk {
             name: block.name.clone(),
             disk: format!("{point}-disk"),
@@ -263,8 +263,10 @@ fn a_point_whose_machine_is_being_moved_does_not_fail_at_the_handover() {
         })),
     ));
     capture(&mut state, "m1", "p1");
-    state.machines[0].moving = Some(String::from("w2"));
-    state.machines[0].set_phase(Phase::Stopped);
+    held::change(&mut state, 0, |machine| {
+        machine.moving = Some(String::from("w2"))
+    });
+    held::change(&mut state, 0, |machine| machine.set_phase(Phase::Stopped));
     done::<proto::Noted>(apply(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected::default())),

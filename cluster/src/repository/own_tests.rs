@@ -63,11 +63,13 @@ fn agreed() -> State {
     machine.set_phase(model::Phase::Running);
     machine.set_wanted(model::Phase::Running);
     let mut state = crate::apply::state_of(
-        State::from(proto::State {
-            rules: 4,
-            machines: vec![machine],
-            ..Default::default()
-        })
+        crate::apply::held::with(
+            proto::State {
+                rules: 4,
+                ..Default::default()
+            },
+            vec![machine],
+        )
         .with_places(vec![
             held(1, disk_layer("l0")),
             held(2, disk_layer("l0")),

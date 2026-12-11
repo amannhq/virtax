@@ -54,7 +54,6 @@ fn main() -> std::io::Result<()> {
     }
     part!(
         rules,
-        machines,
         regions,
         image_names
     );

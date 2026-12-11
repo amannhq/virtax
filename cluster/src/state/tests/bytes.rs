@@ -1,6 +1,8 @@
 use prost::Message;
 
-use super::{Accounts, State, account, around, issuers, prost_whole, prost_whole_of, written};
+use super::{
+    Accounts, State, account, around, issuers, prost_whole_of, prost_whole_with, written,
+};
 use crate::proto;
 use crate::state::{
     AskOn, CallOff, CarriedPoint, ControlApplied, ControlBuild, PointOn, Pool, PoolSize,
@@ -105,7 +107,8 @@ fn every_shape_of_rows_is_written_as_prost_writes_it() {
     ];
     for (shape, accounts) in shapes.into_iter().enumerate() {
         for (named, rest) in [("no rest", proto::State::default()), ("around", around())] {
-            let reference = prost_whole(&rest, &accounts);
+            let machines = vec![proto::Placed::default().encode_to_vec()];
+            let reference = prost_whole_with(&rest, &accounts, &[("machines", machines)]);
             let state = State::decode(&reference).expect("read");
             assert_eq!(state.encode(), reference, "shape {shape}, {named}");
             assert_eq!(
@@ -137,7 +140,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         vec![T::default()]
     }
     let rest = proto::State {
-        machines: one(),
         regions: one(),
         image_names: 3,
         rules: 4,
@@ -273,6 +275,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             vec![proto::StoredLayer::default().encode_to_vec()],
         ),
         ("disks", vec![model::Disk::default().encode_to_vec()]),
+        ("machines", vec![proto::Placed::default().encode_to_vec()]),
         ("making", vec![proto::Making::default().encode_to_vec()]),
         ("images", vec![proto::ImageLayer::default().encode_to_vec()]),
         (

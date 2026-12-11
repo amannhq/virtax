@@ -1,6 +1,7 @@
 //! The kinds of the agreed state that are held as tables, and the one
 //! encoder that writes them back at their place in the agreed state.
 
+use super::machines::Machines;
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
@@ -201,6 +202,7 @@ macro_rules! held {
 
 held!(
     members: Table<Members>,
+    machines: Table<Machines>,
     networks: Table<Networks>,
     disks: Table<Disks>,
     points: Table<Points>,

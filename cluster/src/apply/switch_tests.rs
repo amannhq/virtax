@@ -187,12 +187,15 @@ fn holders(state: &State) -> Vec<(u64, String)> {
 fn a_switch_as_expected_places_the_machine_on_the_worker_it_moves_to_with_its_volumes_and_their_places()
  {
     let mut state = moving();
-    assert_eq!(state.machines[0].on.as_deref(), Some("w1"));
-    let answer = done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
+    assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w1"));
+    let answer = done(apply_to(
+        &mut state,
+        change(Change::Switch(switch(&[7, 9]))),
+    ));
     let placed: proto::Placed = answer.decode().unwrap();
     assert_eq!(placed.on.as_deref(), Some("w2"));
     assert_eq!(placed.moving, None);
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(
         (
             machine.on.as_deref(),
@@ -283,7 +286,7 @@ fn a_switch_the_state_is_not_as_expected_for_is_refused_and_changes_nothing() {
     ));
     cases.push(("a worker that takes no machines", excluded, switch(&[7, 9])));
     let mut not_moving = base.clone();
-    not_moving.machines[0].moving = None;
+    held::change(&mut not_moving, 0, |machine| machine.moving = None);
     cases.push(("a machine not moving", not_moving, switch(&[7, 9])));
     for (case, start, told) in cases {
         let mut state = start.clone();
@@ -312,7 +315,7 @@ fn a_switch_that_arrives_after_its_move_was_called_off_is_refused_and_changes_no
             }),
         ),
     ));
-    assert_eq!(state.machines[0].moving, None);
+    assert_eq!(held::machine(&state, 0).moving, None);
     let before = state.clone();
     let mut late = switch(&[7, 9]);
     late.incarnation = 0;
@@ -326,7 +329,7 @@ fn a_switch_that_arrives_after_its_move_was_called_off_is_refused_and_changes_no
         assert_eq!(not.why, "the machine is not moving to that worker");
         assert!(state == before, "a refused switch changed the state");
     }
-    assert_eq!(state.machines[0].on.as_deref(), Some("w1"));
+    assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w1"));
 }
 
 #[test]
@@ -358,7 +361,7 @@ fn a_call_off_that_reaches_the_cluster_after_the_switch_was_agreed_is_refused_an
         without_reports == switched,
         "the machine that moved keeps its record: no call-off is written on it"
     );
-    assert_eq!(state.machines[0].called_off, None);
+    assert_eq!(held::machine(&state, 0).called_off, None);
     assert!(!state.table::<CallsOff>().get(&String::from("m1")).is_some());
 }
 
@@ -387,7 +390,7 @@ fn a_switch_whose_worker_has_reported_since_is_refused_under_the_second_rules_on
         matches!(outcome, Outcome::Done(_)),
         "the first rules take it: {outcome:?}"
     );
-    assert_eq!(first.machines[0].on.as_deref(), Some("w2"));
+    assert_eq!(held::machine(&first, 0).on.as_deref(), Some("w2"));
     let (second, before, outcome) = since(2);
     let Outcome::Refused(refusal) = outcome else {
         panic!("the second rules take a switch its worker has reported since: {outcome:?}");
@@ -415,9 +418,9 @@ fn switched(rules: u32) -> State {
 
 #[test]
 fn a_switched_machine_is_arriving_under_the_second_rules_only() {
-    assert_eq!(switched(1).machines[0].arriving, None);
+    assert_eq!(held::machine(&switched(1), 0).arriving, None);
     assert_eq!(
-        switched(2).machines[0].arriving,
+        held::machine(&switched(2), 0).arriving,
         Some(proto::Arriving {
             from: String::from("w1")
         })
@@ -429,7 +432,7 @@ fn an_arriving_machine_brought_back_is_on_the_worker_it_came_from_with_its_disks
     let mut state = switched(2);
     let placed: proto::Placed = done(apply(&mut state, back())).decode().unwrap();
     assert_eq!(placed.on.as_deref(), Some("w1"));
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(
         (
             machine.on.as_deref(),
@@ -473,7 +476,8 @@ fn bringing_back_is_refused_under_the_first_rules_and_once_the_machine_runs_on_i
         ),
     ));
     assert_eq!(
-        second.machines[0].arriving, None,
+        held::machine(&second, 0).arriving,
+        None,
         "the destination's first run ends arriving"
     );
     let before = second.clone();
@@ -495,13 +499,13 @@ fn a_hibernation_of_an_arriving_machine_waits_and_a_back_brings_it_to_the_source
             machine: String::from("m1"),
         })),
     ));
-    assert_eq!(state.machines[0].wanted(), Phase::Hibernated);
+    assert_eq!(held::machine(&state, 0).wanted(), Phase::Hibernated);
     assert!(
-        state.machines[0].arriving.is_some(),
+        held::machine(&state, 0).arriving.is_some(),
         "a hibernation never ends arriving by itself"
     );
     done(apply(&mut state, back()));
-    let machine = &state.machines[0];
+    let machine = &held::machine(&state, 0);
     assert_eq!(
         machine.on.as_deref(),
         Some("w1"),
@@ -526,7 +530,8 @@ fn a_stop_ends_arriving_and_a_start_afterwards_is_not_brought_back() {
         })),
     ));
     assert_eq!(
-        state.machines[0].arriving, None,
+        held::machine(&state, 0).arriving,
+        None,
         "the stop's own apply ends arriving"
     );
     done(apply(
@@ -548,7 +553,7 @@ fn a_stop_ends_arriving_and_a_start_afterwards_is_not_brought_back() {
             on: String::from("w2"),
         })),
     ));
-    assert_eq!(state.machines[0].arriving, None);
+    assert_eq!(held::machine(&state, 0).arriving, None);
     let before = state.clone();
     let outcome = apply(&mut state, back());
     assert!(
@@ -613,7 +618,7 @@ fn a_moving_machine_is_neither_plugged_nor_unplugged_until_its_move_is_over() {
         );
         assert_eq!(state, before, "{what} while moving changed the state");
     }
-    state.machines[0].moving = None;
+    held::change(&mut state, 0, |machine| machine.moving = None);
     done(apply(&mut state, plug()));
     done(apply(&mut state, unplug()));
 }
@@ -627,7 +632,7 @@ fn a_block_plugged_into_a_running_machine_is_open_on_its_worker_and_moves_with_i
             .map(|volume| (volume.open.clone(), volume.held.clone()))
     }
     let mut state = moving();
-    state.machines[0].moving = None;
+    held::change(&mut state, 0, |machine| machine.moving = None);
     done(apply(
         &mut state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -710,7 +715,7 @@ fn a_block_plugged_into_a_running_machine_is_open_on_its_worker_and_moves_with_i
 #[test]
 fn a_block_plugged_into_a_stopped_machine_opens_its_volume_nowhere() {
     let mut state = moving();
-    state.machines[0].moving = None;
+    held::change(&mut state, 0, |machine| machine.moving = None);
     done(apply(
         &mut state,
         change(Change::Reported(proto::Reported {
@@ -771,7 +776,7 @@ fn a_block_plugged_into_a_stopped_machine_opens_its_volume_nowhere() {
 #[test]
 fn a_block_another_worker_still_has_open_is_not_plugged_until_it_lets_it_go() {
     let mut state = moving();
-    state.machines[0].moving = None;
+    held::change(&mut state, 0, |machine| machine.moving = None);
     done(apply(
         &mut state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -828,7 +833,7 @@ fn a_block_another_worker_still_has_open_is_not_plugged_until_it_lets_it_go() {
 /// "extra": open and held on w1, nothing of its live layer in the pool yet.
 fn plugged() -> State {
     let mut state = moving();
-    state.machines[0].moving = None;
+    held::change(&mut state, 0, |machine| machine.moving = None);
     done(apply(
         &mut state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -915,7 +920,7 @@ fn an_unplugged_disk_stays_held_by_its_worker_until_it_lets_it_go_and_no_other_w
         })),
     ));
     done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
-    assert_eq!(state.machines[0].on.as_deref(), Some("w2"));
+    assert_eq!(held::machine(&state, 0).on.as_deref(), Some("w2"));
     let before = state.clone();
     let outcome = apply(&mut state, plug_d2());
     assert!(
@@ -1179,11 +1184,14 @@ fn told_phase(sequence: u64, to: Phase) -> proto::Change {
 fn switched_in(rules: u32, phase: Phase) -> State {
     let mut state = moving();
     state.rules = rules;
-    state.machines[0].set_phase(phase);
-    state.machines[0].set_wanted(phase);
+    held::change(&mut state, 0, |machine| machine.set_phase(phase));
+    held::change(&mut state, 0, |machine| machine.set_wanted(phase));
     done(apply(&mut state, change(Change::Switch(switch(&[7, 9])))));
     assert_eq!(
-        (state.machines[0].on.as_deref(), state.machines[0].phase()),
+        (
+            held::machine(&state, 0).on.as_deref(),
+            held::machine(&state, 0).phase()
+        ),
         (Some("w2"), phase)
     );
     state
@@ -1210,7 +1218,7 @@ fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_t
             );
             done(apply(&mut state, told));
             let mut expected = before;
-            expected.machines[0].arriving = None;
+            held::change(&mut expected, 0, |machine| machine.arriving = None);
             crate::state::images::reported_as(&mut expected, &state);
             assert!(
                 state == expected,
@@ -1243,7 +1251,8 @@ fn a_machine_switched_while_it_runs_is_copied_and_captured_once_its_worker_tells
         })),
     ));
     assert_eq!(
-        state.machines[0].arriving, None,
+        held::machine(&state, 0).arriving,
+        None,
         "control refuses a capture only while the machine is arriving"
     );
 }
@@ -1254,14 +1263,16 @@ fn a_mixed_roll_in_either_order_leaves_a_switched_machine_as_it_was() {
     let mut told = state.clone();
     done(apply(&mut told, told_phase(1, Phase::Running)));
     let mut told_but_arriving = told.clone();
-    told_but_arriving.machines[0].arriving = state.machines[0].arriving.clone();
+    held::change(&mut told_but_arriving, 0, |machine| {
+        machine.arriving = held::machine(&state, 0).arriving.clone()
+    });
     crate::state::images::reported_as(&mut told_but_arriving, &state);
     assert!(
         told_but_arriving == state,
         "a leader that drops the new worker's report keeps the state the report would change in arriving only"
     );
     let mut not_arriving = state.clone();
-    not_arriving.machines[0].arriving = None;
+    held::change(&mut not_arriving, 0, |machine| machine.arriving = None);
     let regions = proto::Reported {
         reported: Some(Reported::Regions(proto::Regions {
             machine: String::from("m1"),

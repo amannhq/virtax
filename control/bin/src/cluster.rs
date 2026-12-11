@@ -562,7 +562,10 @@ pub fn differences(
     };
     let mut events = Vec::new();
 
-    let machines = paired(&before.machines, &after.machines, |m| &m.id);
+    let machines = virtax_cluster::state::Table::paired(
+        before.table::<virtax_cluster::state::Machines>(),
+        after.table::<virtax_cluster::state::Machines>(),
+    );
     for &(id, was, machine) in &machines.changed {
         match was {
             None => events.push(What::MachineCreated(MachineCreated {
@@ -841,7 +844,8 @@ pub fn totals(state: &virtax_cluster::state::State) -> Totals {
     let pool = pool::seen(state);
     Totals {
         workers: u32::try_from(workers.len()).unwrap_or(u32::MAX),
-        machines: u32::try_from(state.machines.len()).unwrap_or(u32::MAX),
+        machines: u32::try_from(state.table::<virtax_cluster::state::Machines>().len())
+            .unwrap_or(u32::MAX),
         cpus: workers
             .iter()
             .filter_map(|member| member.cpus)
