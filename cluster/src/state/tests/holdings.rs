@@ -288,7 +288,7 @@ fn the_test_kinds_are_no_part_of_a_state_s_equality_its_differences_or_its_takin
     assert!(taken_in == held, "a state is its own round trip");
     assert_eq!(
         taken_in.take_touched().kinds().collect::<Vec<_>>(),
-        ["accounts"],
+        crate::state::Tables::FIELDS,
         "taking a state in marks the kinds of the list whole, no test kind"
     );
 }

@@ -965,8 +965,15 @@ impl nodes_server::Nodes for Nodes {
         }
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let agreed = self.repository.agreed().1;
-        let kept = agreed.pools.get(&request.from).cloned();
-        let sizes = agreed.pool_sizes.clone();
+        let kept = agreed
+            .table::<crate::state::Pools>()
+            .get(&request.from)
+            .map(|pool| pool.pool().clone());
+        let sizes: std::collections::HashMap<String, u64> = agreed
+            .table::<crate::state::PoolSizes>()
+            .in_order()
+            .map(|size| (size.volume.clone(), size.size))
+            .collect();
         let recorded = agreed
             .members
             .iter()

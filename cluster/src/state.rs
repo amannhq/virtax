@@ -111,12 +111,18 @@ pub mod declare;
 pub mod derived;
 pub mod kinds;
 mod layer;
+pub mod maps;
 pub mod table;
 pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
+pub use maps::{
+    AskOn, AskedOn, ByHidden, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,
+    ControlApplies, ControlBuild, ControlBuilds, Entry, PointOn, PointsOn, Pool, PoolSize,
+    PoolSizes, Pools,
+};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{

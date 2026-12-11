@@ -350,14 +350,24 @@ fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_each_call_
         segment_of(&state, 0),
         Some(proto::segment::Use::Free(_))
     ));
-    let off = &state.called_off["m1"];
+    let off = &state
+        .table::<CallsOff>()
+        .get(&String::from("m1"))
+        .expect("its row")
+        .off();
     assert_eq!(off.doing(), proto::Doing::Hibernation);
     assert_eq!(off.why, "its state could not be saved");
     assert_eq!(off.times, 1);
     transition(&mut state, "m1", Phase::Running);
     assert_eq!(state.machines[0].wanted(), Phase::Running);
     assert_eq!(
-        state.called_off["m1"].times, 1,
+        state
+            .table::<CallsOff>()
+            .get(&String::from("m1"))
+            .expect("its row")
+            .off()
+            .times,
+        1,
         "the phase told after it adds nothing"
     );
 
@@ -371,8 +381,25 @@ fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_each_call_
     );
     stayed(&mut state, "m1", "m1.hibernate.2", "it ran on");
     assert_eq!(state.machines[0].wanted(), Phase::Running);
-    assert_eq!(state.called_off["m1"].times, 2, "each call-off is told");
-    assert_eq!(state.called_off["m1"].why, "it ran on");
+    assert_eq!(
+        state
+            .table::<CallsOff>()
+            .get(&String::from("m1"))
+            .expect("its row")
+            .off()
+            .times,
+        2,
+        "each call-off is told"
+    );
+    assert_eq!(
+        state
+            .table::<CallsOff>()
+            .get(&String::from("m1"))
+            .expect("its row")
+            .off()
+            .why,
+        "it ran on"
+    );
 
     hibernate(&mut state, "m1");
     taken(&mut state, "m1.hibernate.3", "m1", "m1.c");
@@ -383,13 +410,13 @@ fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_each_call_
     ));
     transition(&mut state, "m1", Phase::Hibernated);
     assert!(
-        state.called_off.is_empty() && state.machines[0].called_off.is_none(),
+        state.table::<CallsOff>().is_empty() && state.machines[0].called_off.is_none(),
         "a hibernation that goes through forgets the last call-off"
     );
     stayed(&mut state, "m1", "m1.hibernate.3", "late");
     assert_eq!(state.machines[0].phase(), Phase::Hibernated);
     assert!(
-        state.called_off.is_empty(),
+        state.table::<CallsOff>().is_empty(),
         "a call-off told after the machine was hibernated is not one"
     );
     assert_eq!(state.machines[0].from.as_deref(), Some("m1.hibernate.3"));
@@ -401,7 +428,7 @@ fn a_worker_that_says_why_it_calls_a_hibernation_off_calls_it_off_and_each_call_
         })),
     ));
     assert!(
-        state.called_off.is_empty(),
+        state.table::<CallsOff>().is_empty(),
         "a machine that is gone leaves no record"
     );
 }
@@ -455,7 +482,7 @@ fn a_machine_shows_its_last_call_off_with_why_and_when_until_it_is_stopped() {
     ));
     transition(&mut state, "m1", Phase::Stopped);
     assert!(state.machines[0].called_off.is_none(), "a stop forgets it");
-    assert!(state.called_off.is_empty());
+    assert!(state.table::<CallsOff>().is_empty());
 }
 
 #[test]
@@ -498,7 +525,15 @@ fn a_late_report_of_a_call_off_never_undoes_the_hibernation_asked_for_after_it()
         Phase::Hibernated,
         "nor does one that names none"
     );
-    assert_eq!(state.called_off["m1"].times, 1);
+    assert_eq!(
+        state
+            .table::<CallsOff>()
+            .get(&String::from("m1"))
+            .expect("its row")
+            .off()
+            .times,
+        1
+    );
 
     taken(&mut state, "m1.hibernate.2", "m1", "m1.b");
     stayed(&mut state, "m1", "m1.hibernate.1", "late again");
@@ -599,7 +634,10 @@ fn a_point_captured_while_its_machine_was_hibernated_outlives_the_wake() {
         })),
     ));
     assert_eq!(
-        state.carried.get("p1").map(String::as_str),
+        state
+            .table::<Carried>()
+            .get(&String::from("p1"))
+            .map(|row| row.hidden.as_str()),
         Some("m1.hibernate.1")
     );
     wake(&mut state);

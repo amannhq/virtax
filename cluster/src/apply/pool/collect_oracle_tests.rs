@@ -1,15 +1,37 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+use crate::state::{CarriedPoint, PointOn, PointsOn, State};
 
 /// The collection as it was before it was made cheap, with the images'
 /// functions and the references of 0d586ddf: the oracle every state is
 /// compared against.
-fn before(state: &mut proto::State) {
+fn before(state: &mut State) {
+    let carried: Vec<String> = state
+        .table::<Carried>()
+        .in_order()
+        .map(|row| row.hidden.clone())
+        .collect();
+    let unready: HashSet<String> = state
+        .points
+        .iter()
+        .filter(|point| !point.ready)
+        .map(|point| point.id.clone())
+        .collect();
+    let gone: Vec<String> = state
+        .table::<PointsOn>()
+        .in_order()
+        .map(|row| row.point.clone())
+        .filter(|point| !unready.contains(point))
+        .collect();
+    for point in gone {
+        state.delete::<PointsOn>(&point);
+    }
+    let state = state.agreed_mut();
     let points: HashSet<String> = state
         .points
         .iter()
         .map(|point| point.id.clone())
-        .chain(state.carried.values().cloned())
+        .chain(carried.iter().cloned())
         .collect();
     let machines: HashSet<String> = state
         .machines
@@ -29,17 +51,10 @@ fn before(state: &mut proto::State) {
                 .iter()
                 .any(|machine| machine.from.as_deref() == Some(taken.point.as_str()))
     });
-    let unready: HashSet<String> = state
-        .points
-        .iter()
-        .filter(|point| !point.ready)
-        .map(|point| point.id.clone())
-        .collect();
-    state.point_on.retain(|point, _| unready.contains(point));
     old_images::settle(state);
     old_images::forget_unmade(state);
     let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
-    let referenced = OldReferenced::of(state);
+    let referenced = OldReferenced::of(state, &carried);
     for segment in &mut state.segments {
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed
@@ -261,7 +276,7 @@ struct OldReferenced {
 }
 
 impl OldReferenced {
-    fn of(state: &proto::State) -> Self {
+    fn of(state: &proto::State, carried: &[String]) -> Self {
         let disks = state
             .volumes
             .iter()
@@ -286,7 +301,7 @@ impl OldReferenced {
             .iter()
             .map(|point| point.id.clone())
             .chain(state.taken.iter().map(|taken| taken.point.clone()))
-            .chain(state.carried.values().cloned())
+            .chain(carried.iter().cloned())
             .collect();
         Self {
             disks,
@@ -307,23 +322,16 @@ impl OldReferenced {
 
 /// What followed every applied change at 0d586ddf, pass by pass; the passes
 /// that have not changed since are called as they are.
-fn settled_before(state: &mut proto::State) {
+fn settled_before(state: &mut State) {
     crate::apply::public::settle_hosts(state);
     old_copies::settle_copies(state);
-    on_state(state, crate::apply::settle_unplaced);
-    on_state(state, crate::apply::fail_points);
+    crate::apply::settle_unplaced(state);
+    crate::apply::fail_points(state);
     crate::apply::stop_unstartable(state);
     crate::apply::forget_asked_on(state);
     crate::apply::forget_called_off(state);
     crate::apply::forget_disks_waiting(state);
     before(state);
-}
-
-/// Runs a pass that takes the node's [`State`] on a bare agreed state.
-fn on_state(state: &mut proto::State, pass: impl FnOnce(&mut State)) {
-    let mut held = State::from(std::mem::take(state));
-    pass(&mut held);
-    *state = held.into_rest();
 }
 
 struct Dice(u64);
@@ -387,11 +395,12 @@ fn worker(name: &str) -> proto::Member {
     }
 }
 
-fn state(dice: &mut Dice) -> proto::State {
-    let mut state = proto::State {
+fn state(dice: &mut Dice) -> State {
+    let state = proto::State {
         members: vec![worker("w1"), worker("w2")],
         ..Default::default()
     };
+    let mut state = State::from(state);
     for at in 0..dice.roll(40) {
         let r#use = match dice.roll(4) {
             0 => None,
@@ -492,9 +501,16 @@ fn state(dice: &mut Dice) -> proto::State {
         });
     }
     if dice.chance(30) {
-        state
-            .carried
-            .insert(String::from("x0"), String::from(dice.of(&POINTS)));
+        let _ = state.put::<Carried>(CarriedPoint::new(
+            String::from("x0"),
+            String::from(dice.of(&POINTS)),
+        ));
+    }
+    for _ in 0..dice.roll(3) {
+        let _ = state.put::<PointsOn>(PointOn::new(
+            String::from(dice.of(&POINTS)),
+            String::from("w1"),
+        ));
     }
     if dice.chance(50) {
         state.machines.push(proto::Placed {
@@ -515,7 +531,7 @@ fn the_cheap_collection_leaves_every_state_as_the_old_one_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         before(&mut old);
-        let mut new = State::from(start.clone());
+        let mut new = start.clone();
         collect(&mut new);
         assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
@@ -534,7 +550,7 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         settled_before(&mut old);
-        let mut new = State::from(start.clone());
+        let mut new = start.clone();
         crate::apply::settle(&mut new);
         assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
@@ -553,10 +569,9 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
 
 /// Whether a collection changed the state, as it says, and the state it
 /// was given and left.
-fn said_and_did(start: &proto::State) -> (bool, proto::State) {
-    let mut state = State::from(start.clone());
+fn said_and_did(start: &State) -> (bool, State) {
+    let mut state = start.clone();
     let said = collect(&mut state);
-    let state = state.into_rest();
     let differs = state != *start;
     assert_eq!(
         said == Collected::Something,

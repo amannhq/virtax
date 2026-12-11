@@ -38,6 +38,17 @@ fn listed(rest: proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
 /// has no field for the accounts any more): written through the protocol's
 /// own descriptors, field by field.
 fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
+    prost_whole_with(rest, accounts, &[])
+}
+
+/// [`prost_whole`] with map entries too, each a field's name and its entry
+/// as the entry message's own bytes (one entry a map, so that the order
+/// prost writes a map's entries in is not in question).
+fn prost_whole_with(
+    rest: &proto::State,
+    accounts: &[proto::AcmeAccount],
+    entries: &[(&str, Vec<u8>)],
+) -> Vec<u8> {
     use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value};
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let files = protox::compile(
@@ -52,8 +63,12 @@ fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> 
     let account = pool
         .get_message_by_name("virtax.cluster.AcmeAccount")
         .expect("an account");
-    let mut whole =
-        DynamicMessage::decode(state.clone(), rest.encode_to_vec().as_slice()).expect("read");
+    let mut given = rest.encode_to_vec();
+    for (name, entry) in entries {
+        let number = state.get_field_by_name(name).expect("a map field").number();
+        prost::encoding::bytes::encode(number, entry, &mut given);
+    }
+    let mut whole = DynamicMessage::decode(state.clone(), given.as_slice()).expect("read");
     let field = state
         .get_field_by_name("accounts")
         .expect("the accounts field");
@@ -412,7 +427,6 @@ fn around() -> proto::State {
     rest.volumes.push(proto::Volume::default());
     rest.own_names.push(proto::OwnName::default());
     rest.stores.push(proto::KeptStore::default());
-    rest.control_builds.insert("ctl-0".into(), "b".into());
     rest
 }
 
@@ -486,6 +500,34 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// takes them out of the generated state.
 const HELD: &[&str] = proto::HELD_FIELDS;
 
+/// The names of the fields of every message of the protocol but the agreed
+/// state. A held field of such a name (a machine's `called_off`, a worker's
+/// `pools`) cannot be told by its text from that other field; the compiler
+/// refuses it on the generated state, whose type has no field of it.
+fn named_by_other_messages() -> std::collections::HashSet<String> {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = protox::compile(
+        ["virtax/cluster/cluster.proto"],
+        [here.join("proto"), here.join("../machine/proto")],
+    )
+    .expect("the protocol compiles");
+    let pool =
+        prost_reflect::DescriptorPool::from_file_descriptor_set(files).expect("its descriptors");
+    pool.all_messages()
+        .filter(|message| message.full_name() != "virtax.cluster.State")
+        .flat_map(|message| {
+            message
+                .fields()
+                .map(|field| field.name().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Every held field read by its text outside the state layer, where the
+/// generated state has none of it, in the files that name the generated
+/// state, but for a name another message's field also has (see
+/// [`named_by_other_messages`]).
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -499,6 +541,12 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         "cluster/src/state/tests.rs",
         "cluster/protocol/build.rs",
     ];
+    let elsewhere = named_by_other_messages();
+    let checked: Vec<&str> = HELD
+        .iter()
+        .copied()
+        .filter(|field| !elsewhere.contains(*field))
+        .collect();
     let mut named = Vec::new();
     for file in files {
         let relative = file.strip_prefix(workspace).expect("under it");
@@ -506,8 +554,14 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
             continue;
         }
         let text = std::fs::read_to_string(&file).expect("read");
+        let names_the_state = ["proto::State", "cluster::State", "virtax_cluster_proto"]
+            .iter()
+            .any(|name| text.contains(name));
+        if !names_the_state {
+            continue;
+        }
         for (at, line) in text.lines().enumerate() {
-            for field in HELD {
+            for field in &checked {
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {
@@ -1266,6 +1320,7 @@ mod bytes;
 mod derived;
 pub(in crate::state) mod holdings;
 mod indexes;
+mod maps;
 mod paired;
 mod walk;
 mod writes;

@@ -124,16 +124,8 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
         images,
         image_names,
         listeners,
-        control_builds,
-        control_applies,
         reported,
-        carried,
-        point_on,
-        credentials,
-        pools,
-        pool_sizes,
-        called_off,
-        asked_on
+        credentials
     );
     differ.extend(a.differing_tables(b));
     differ

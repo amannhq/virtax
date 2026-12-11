@@ -895,9 +895,9 @@ impl Staged {
             .repository()
             .agreed()
             .1
-            .called_off
-            .get(machine)
-            .cloned()
+            .table::<virtax_cluster::state::CallsOff>()
+            .get(&String::from(machine))
+            .map(|row| row.off().clone())
     }
 
     async fn disk(&self, id: &str, size: u64) {

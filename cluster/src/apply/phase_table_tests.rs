@@ -376,7 +376,16 @@ fn a_machine_stopped_before_it_could_be_hibernated_is_wanted_stopped_and_says_wh
                 off.why,
                 "the machine was stopped before it could be hibernated"
             );
-            assert_eq!(state.called_off["m1"].times, 1, "the events say so");
+            assert_eq!(
+                state
+                    .table::<CallsOff>()
+                    .get(&String::from("m1"))
+                    .expect("its row")
+                    .off()
+                    .times,
+                1,
+                "the events say so"
+            );
         }
     }
 }

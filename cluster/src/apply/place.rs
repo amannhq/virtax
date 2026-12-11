@@ -1,4 +1,5 @@
 use super::{Answer, Applied, Phase, Refusal, given, member_name, model, proto, worker_at};
+use crate::state::{Pool, Pools, State};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {
@@ -205,7 +206,7 @@ pub fn on(
     Ok(String::from(given))
 }
 
-pub fn capacity(state: &mut proto::State, change: proto::Capacity) -> Applied {
+pub fn capacity(state: &mut State, change: proto::Capacity) -> Applied {
     given(&change.node, "the worker whose room is told")?;
     let at = worker_at(state, &change.node)?;
     let member = &mut state.members[at];
@@ -233,20 +234,24 @@ pub fn capacity(state: &mut proto::State, change: proto::Capacity) -> Applied {
     let answer = Answer::of(&*member);
     super::room::seen(state, &change.volumes);
     if change.segment != 0
-        && let Some(pool) = state.pools.get_mut(&change.node)
+        && let Some(mut pool) = state
+            .table::<Pools>()
+            .get(&change.node)
+            .map(|pool| pool.pool().clone())
         && pool.segment == 0
     {
         pool.segment = change.segment;
+        let Ok(_) = state.put::<Pools>(Pool::new(change.node.clone(), pool));
     }
-    if !change.pool.is_empty() && !state.pools.contains_key(&change.node) {
+    if !change.pool.is_empty() && state.table::<Pools>().get(&change.node).is_none() {
         let stretches = super::room::unheld(state, &change.node, change.pool);
-        state.pools.insert(
+        let Ok(_) = state.put::<Pools>(Pool::new(
             change.node,
             proto::WorkerPool {
                 stretches,
                 segment: change.segment,
             },
-        );
+        ));
     }
     Ok(answer)
 }

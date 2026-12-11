@@ -8,8 +8,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status};
 use virtax_cluster::proto::{
     Control, DrainNode, ExcludeNode, IncludeNode, JoinNode, LeaveNode, Left, Member, NodeKind,
-    State, UndrainNode, change::Change, learner,
+    UndrainNode, change::Change, learner,
 };
+use virtax_cluster::state::{CallsOff, ControlApplies, ControlBuilds};
 use virtax_cluster::{Ingress, NodeAddress, NodeName, Worker};
 use virtax_control_api::cluster::cluster_server::Cluster as Service;
 use virtax_control_api::cluster::{
@@ -70,9 +71,15 @@ fn controls(api: &Api) -> Vec<Control> {
         .map(|control| Control {
             name: control.name.to_string(),
             at: control.at.to_string(),
-            build: state.control_builds.get(control.name.as_str()).cloned(),
+            build: state
+                .table::<ControlBuilds>()
+                .get(&control.name.to_string())
+                .map(|row| row.build.clone()),
             held: None,
-            applies: state.control_applies.get(control.name.as_str()).copied(),
+            applies: state
+                .table::<ControlApplies>()
+                .get(&control.name.to_string())
+                .map(|row| *row.applies()),
         })
         .collect()
 }
@@ -223,10 +230,10 @@ impl Service for Api {
         let state = self.state();
         let build = virtax_cluster::BUILD;
         let controls = state
-            .control_builds
-            .iter()
-            .filter(|(_, theirs)| theirs.as_str() != build)
-            .map(|(name, _)| name.clone());
+            .table::<ControlBuilds>()
+            .in_order()
+            .filter(|row| row.build.as_str() != build)
+            .map(|row| row.node.clone());
         let members = state
             .members
             .iter()
@@ -518,7 +525,10 @@ mod pool;
 #[cfg(test)]
 mod pool_tests;
 
-pub fn differences(before: &State, after: &State) -> Vec<event::What> {
+pub fn differences(
+    before: &virtax_cluster::state::State,
+    after: &virtax_cluster::state::State,
+) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
         Changed, DiskCreated, DiskReady, DiskRemoved, MachineCalledOff, MachineCreated,
@@ -567,11 +577,12 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
             machine: id.to_string(),
         }));
     }
-    for (machine, off) in &after.called_off {
+    for row in after.table::<CallsOff>().in_order() {
+        let (machine, off) = (&row.machine, row.off());
         let told = before
-            .called_off
+            .table::<CallsOff>()
             .get(machine)
-            .is_some_and(|was| was.times == off.times);
+            .is_some_and(|was| was.off().times == off.times);
         if !told {
             let doing = match off.doing() {
                 virtax_cluster::proto::Doing::Move => machine_called_off::Doing::Move,
@@ -726,8 +737,14 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
         }));
     }
 
-    for (name, build) in &after.control_builds {
-        if before.control_builds.get(name) != Some(build) {
+    for row in after.table::<ControlBuilds>().in_order() {
+        let name = &row.node;
+        if before
+            .table::<ControlBuilds>()
+            .get(name)
+            .map(|was| &was.build)
+            != Some(&row.build)
+        {
             events.push(What::Changed(Changed {
                 of: changed::Of::Node as i32,
                 id: name.clone(),

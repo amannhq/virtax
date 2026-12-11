@@ -261,9 +261,7 @@ fn a_point_whose_machine_is_being_moved_does_not_fail_at_the_handover() {
 fn a_point_whose_worker_left_before_its_state_was_kept_fails() {
     let mut state = running();
     capture(&mut state, "m1", "p1");
-    state
-        .point_on
-        .insert(String::from("p1"), String::from("w-gone"));
+    let _ = state.put::<PointsOn>(PointOn::new(String::from("p1"), String::from("w-gone")));
     done::<proto::Noted>(apply(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected::default())),

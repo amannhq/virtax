@@ -58,12 +58,8 @@ fn at(rules: u32, state: &State) -> State {
 /// Raises `state` to the fourth rules by the change that does it, every node
 /// it knows having said its build applies them.
 fn raised(state: &mut State) {
-    state
-        .control_builds
-        .insert(String::from("ctl-0"), String::from("b"));
-    state
-        .control_applies
-        .insert(String::from("ctl-0"), crate::APPLIES);
+    let _ = state.put::<ControlBuilds>(ControlBuild::new(String::from("ctl-0"), String::from("b")));
+    let _ = state.put::<ControlApplies>(ControlApplied::new(String::from("ctl-0"), crate::APPLIES));
     for member in &mut state.members {
         member.health = proto::Health::Alive as i32;
         member.applies = Some(crate::APPLIES);

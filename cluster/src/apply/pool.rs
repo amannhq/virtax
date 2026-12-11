@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::proto;
-use crate::state::State;
+use crate::state::{ByHidden, Carried, PointsOn, State};
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
 
@@ -22,10 +22,23 @@ pub fn has_segments(state: &State, layer: &proto::StoredLayerName) -> bool {
     state.segments().has_layer(layer)
 }
 
-pub fn point_known(state: &proto::State, point: &str) -> bool {
+pub fn point_known(state: &State, point: &str) -> bool {
     state.points.iter().any(|known| known.id == point)
         || state.taken.iter().any(|taken| taken.point == point)
-        || state.carried.values().any(|hidden| hidden == point)
+        || state
+            .table::<Carried>()
+            .count::<ByHidden>(&String::from(point))
+            > 0
+}
+
+/// Every hidden point something carries, for the parts of the collection
+/// that hold the rest of the state alone.
+fn hidden_points(state: &State) -> Vec<String> {
+    state
+        .table::<Carried>()
+        .in_order()
+        .map(|carried| carried.hidden.clone())
+        .collect()
 }
 
 fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
@@ -119,7 +132,7 @@ struct Referrers<'a> {
     taken: &'a [proto::PointTaken],
     regions: &'a [proto::MachineRegion],
     points: &'a [super::model::Point],
-    carried: &'a HashMap<String, String>,
+    hidden: &'a [String],
 }
 
 impl<'a> Referenced<'a> {
@@ -147,7 +160,7 @@ impl<'a> Referenced<'a> {
             .iter()
             .map(|point| point.id.as_str())
             .chain(by.taken.iter().map(|taken| taken.point.as_str()))
-            .chain(by.carried.values().map(String::as_str))
+            .chain(by.hidden.iter().map(String::as_str))
             .collect();
         Self {
             disks,
@@ -202,13 +215,15 @@ pub(crate) fn replace_all(
 /// when its storage told it are judged: a later grant may be of a layer the
 /// storage began after it told.
 pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> super::Applied {
-    local_agreed(state.agreed_mut(), by, local)
+    let carried = hidden_points(state);
+    local_agreed(state.agreed_mut(), by, local, &carried)
 }
 
 fn local_agreed(
     state: &mut proto::State,
     by: &str,
     local: &proto::reported::Local,
+    carried: &[String],
 ) -> super::Applied {
     if by.is_empty() {
         return Err(super::malformed(
@@ -221,7 +236,7 @@ fn local_agreed(
         taken: &state.taken,
         regions: &state.regions,
         points: &state.points,
-        carried: &state.carried,
+        hidden: carried,
     });
     let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
     for segment in &mut state.segments {
@@ -245,34 +260,47 @@ fn local_agreed(
 pub fn collect(state: &mut State) -> Collected {
     let sizes = (
         state.taken.len(),
-        state.point_on.len(),
+        state.table::<PointsOn>().len(),
         state.image_names,
         state.images.len(),
         state.layers.len(),
     );
-    {
-        let state = state.agreed_mut();
-        forget_taken(state);
-        if !state.point_on.is_empty() {
-            let unready: HashSet<&str, Quickly> = state
-                .points
-                .iter()
-                .filter(|point| !point.ready)
-                .map(|point| point.id.as_str())
-                .collect();
-            state
-                .point_on
-                .retain(|point, _| unready.contains(point.as_str()));
+    let carried = hidden_points(state);
+    forget_taken(state.agreed_mut(), &carried);
+    if !state.table::<PointsOn>().is_empty() {
+        let unready: HashSet<&str, Quickly> = state
+            .points
+            .iter()
+            .filter(|point| !point.ready)
+            .map(|point| point.id.as_str())
+            .collect();
+        let gone: Vec<String> = state
+            .table::<PointsOn>()
+            .in_order()
+            .filter(|on| !unready.contains(on.point.as_str()))
+            .map(|on| on.point.clone())
+            .collect();
+        for point in gone {
+            state.delete::<PointsOn>(&point);
         }
     }
     super::images::settle(state);
     super::images::forget_unmade(state);
-    collect_agreed(state.agreed_mut(), sizes)
+    let points_on = state.table::<PointsOn>().len();
+    collect_agreed(state.agreed_mut(), sizes, &carried, points_on)
 }
 
 /// The collection of what nothing keeps, once the points and images are
 /// settled: `sizes` is what the state's sizes were before.
-fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, usize)) -> Collected {
+/// `carried` is every hidden point something carries and `points_on` how
+/// many points have the worker they were captured on noted, neither of
+/// which the collection changes.
+fn collect_agreed(
+    state: &mut proto::State,
+    sizes: (usize, usize, u64, usize, usize),
+    carried: &[String],
+    points_on: usize,
+) -> Collected {
     let mut changed = false;
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
@@ -280,7 +308,7 @@ fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, us
         taken: &state.taken,
         regions: &state.regions,
         points: &state.points,
-        carried: &state.carried,
+        hidden: carried,
     });
     let members: HashSet<&str, Quickly> = state
         .members
@@ -339,7 +367,7 @@ fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, us
     });
     let now = (
         state.taken.len(),
-        state.point_on.len(),
+        points_on,
         state.image_names,
         state.images.len(),
         state.layers.len(),
@@ -359,8 +387,9 @@ pub enum Collected {
     Something,
 }
 
-/// Forgets the points taken that no point, machine or carry keeps.
-fn forget_taken(state: &mut proto::State) {
+/// Forgets the points taken that no point, machine or carry keeps:
+/// `carried` is every hidden point something carries.
+fn forget_taken(state: &mut proto::State, carried: &[String]) {
     if state.taken.is_empty() {
         return;
     }
@@ -368,7 +397,7 @@ fn forget_taken(state: &mut proto::State) {
         .points
         .iter()
         .map(|point| point.id.as_str())
-        .chain(state.carried.values().map(String::as_str))
+        .chain(carried.iter().map(String::as_str))
         .collect();
     let machines: HashSet<&str, Quickly> = state
         .machines

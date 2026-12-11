@@ -21,6 +21,15 @@ use virtax_storage::engine::{
 
 use super::*;
 use crate::real::{Fitted, Real};
+use virtax_cluster::state::{PoolSizes, Pools};
+
+/// The size the agreed state says the pool volume `volume` has.
+fn size_of(agreed: &virtax_cluster::state::State, volume: &str) -> Option<u64> {
+    agreed
+        .table::<PoolSizes>()
+        .get(&String::from(volume))
+        .map(|row| row.size)
+}
 use crate::state::{AnyLayer, PIECE, Stretch};
 
 mod answered;
@@ -258,9 +267,12 @@ impl Pool {
             "the cluster records worker-0's stretch and the pool's sizes before worker-1 comes",
             |pool| {
                 let agreed = pool.agreed();
-                agreed.pools.contains_key("worker-0")
-                    && agreed.pool_sizes.get("p0") == Some(&P0)
-                    && agreed.pool_sizes.get("p1") == Some(&P1)
+                agreed
+                    .table::<Pools>()
+                    .get(&String::from("worker-0"))
+                    .is_some()
+                    && size_of(&agreed, "p0") == Some(P0)
+                    && size_of(&agreed, "p1") == Some(P1)
             },
         )
         .await;
@@ -392,8 +404,8 @@ impl Pool {
         .expect("the change is agreed in time")
     }
 
-    fn agreed(&self) -> cluster::State {
-        cluster::State::clone(&self.control.repository().agreed().1)
+    fn agreed(&self) -> virtax_cluster::state::State {
+        virtax_cluster::state::State::clone(&self.control.repository().agreed().1)
     }
 
     /// The pieces each worker holds, as control has agreed them; checks that
@@ -401,9 +413,14 @@ impl Pool {
     fn pieces(&self) -> BTreeMap<String, Vec<cluster::PoolStretch>> {
         let agreed = self.agreed();
         let held: Vec<(&String, &cluster::PoolStretch)> = agreed
-            .pools
-            .iter()
-            .flat_map(|(node, pool)| pool.stretches.iter().map(move |stretch| (node, stretch)))
+            .table::<Pools>()
+            .in_order()
+            .flat_map(|row| {
+                row.pool()
+                    .stretches
+                    .iter()
+                    .map(move |stretch| (&row.node, stretch))
+            })
             .collect();
         for (index, (node, one)) in held.iter().enumerate() {
             for (other_node, other) in &held[index + 1..] {
@@ -414,9 +431,9 @@ impl Pool {
             }
         }
         agreed
-            .pools
-            .into_iter()
-            .map(|(node, pool)| (node, pool.stretches))
+            .table::<Pools>()
+            .in_order()
+            .map(|row| (row.node.clone(), row.pool().stretches.clone()))
             .collect()
     }
 
@@ -467,8 +484,8 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
         "control learns the pool's sizes and worker-0's whole volume",
         |pool| {
             let agreed = pool.agreed();
-            agreed.pool_sizes.get("p0") == Some(&P0)
-                && agreed.pool_sizes.get("p1") == Some(&P1)
+            size_of(&agreed, "p0") == Some(P0)
+                && size_of(&agreed, "p1") == Some(P1)
                 && pool.held("worker-0") > 0
         },
     )

@@ -81,16 +81,8 @@ fn main() -> std::io::Result<()> {
         images,
         image_names,
         listeners,
-        control_builds,
-        control_applies,
         reported,
-        carried,
-        point_on,
-        credentials,
-        pools,
-        pool_sizes,
-        called_off,
-        asked_on
+        credentials
     );
     differ.extend(before.differing_tables(&after));
     let mut rest = after.clone();

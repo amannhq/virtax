@@ -46,6 +46,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[rustfmt::skip]
 const HELD: &[&str] = &[
     "accounts",
+    "control_builds",
+    "carried",
+    "point_on",
+    "pools",
+    "pool_sizes",
+    "called_off",
+    "asked_on",
+    "control_applies",
 ];
 
 /// Writes `HELD` out for the crate to name, after checking each is a field

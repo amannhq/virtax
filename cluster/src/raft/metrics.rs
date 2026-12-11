@@ -12,6 +12,7 @@ use virtax_program::telemetry::metrics::{cluster as cluster_names, raft as metri
 use super::{Raft, id};
 use crate::apply::{Block, memory_given, pool_of};
 use crate::proto::{Health, Membership, Placement, RangeUse, certificate, learner};
+use crate::state::{PoolSizes, Pools};
 use crate::{Control, Repository};
 
 static PROPOSALS: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -487,19 +488,19 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                 }
                 let (_, state) = repository.agreed();
                 let segment_size = state
-                    .pools
-                    .values()
-                    .map(|p| p.segment)
+                    .table::<Pools>()
+                    .in_order()
+                    .map(|row| row.pool().segment)
                     .find(|&s| s > 0)
                     .unwrap_or(0);
                 // Track (total, held, sealed) per volume name.
                 let mut volumes: BTreeMap<&str, (u64, u64, u64)> = state
-                    .pool_sizes
-                    .iter()
-                    .map(|(name, &size)| (name.as_str(), (size, 0, 0)))
+                    .table::<PoolSizes>()
+                    .in_order()
+                    .map(|row| (row.volume.as_str(), (row.size, 0, 0)))
                     .collect();
-                for pool in state.pools.values() {
-                    for stretch in &pool.stretches {
+                for row in state.table::<Pools>().in_order() {
+                    for stretch in &row.pool().stretches {
                         let entry = volumes.entry(stretch.pool.as_str()).or_insert((0, 0, 0));
                         entry.0 = entry.0.max(stretch.to);
                     }

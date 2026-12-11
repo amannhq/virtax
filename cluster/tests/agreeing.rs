@@ -5,7 +5,16 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
-use virtax_cluster::proto::{Change, CreateNetwork, change};
+use virtax_cluster::proto::{self, Change, CreateNetwork, change};
+use virtax_machine::proto as model;
+
+#[allow(
+    dead_code,
+    deprecated,
+    reason = "the generated logs of the same_state harness, of which this uses one; it builds a start state whole"
+)]
+#[path = "same_state/generator.rs"]
+mod generator;
 use virtax_cluster::{Cluster, Common, Control, Node, Position, ports};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -354,6 +363,43 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let control = up(&common, 0, keep.path()).await;
         let at = all[16];
         let worker = learner(&common, at, keep.path()).await;
+        for change in generator::generated(7, 300) {
+            propose(&control.cluster, change).await;
+        }
+        let (_, made) = control.cluster.repository().agreed();
+        let waiting = made
+            .machines
+            .iter()
+            .filter(|machine| machine.wanted() == model::Phase::Stopped)
+            .find_map(|machine| {
+                let disks: Vec<&str> = machine
+                    .shape
+                    .iter()
+                    .flat_map(|shape| &shape.devices)
+                    .filter_map(|device| match device.kind.as_ref()? {
+                        model::device::Kind::Block(block) => Some(block.disk.as_str()),
+                        model::device::Kind::Net(_) => None,
+                    })
+                    .collect();
+                let holder = made
+                    .volumes
+                    .iter()
+                    .filter(|volume| disks.contains(&volume.name.as_str()))
+                    .find_map(|volume| volume.held.clone())?;
+                let other = ["w1", "w2", "w3"].into_iter().find(|worker| *worker != holder)?;
+                Some((machine.id.clone(), String::from(other)))
+            })
+            .expect("a stopped machine whose disk a worker holds");
+        propose(
+            &control.cluster,
+            Change {
+                change: Some(change::Change::StartMachine(proto::StartMachine {
+                    machine: waiting.0,
+                    on: waiting.1,
+                })),
+            },
+        )
+        .await;
         propose(&control.cluster, account("le", 1)).await;
         propose(&control.cluster, account("zs", 2)).await;
         control
@@ -404,7 +450,11 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
                 .map(|account| account.issuer.clone())
                 .collect()
         };
-        assert_eq!(issuers(&leader), ["le", "zs"]);
+        assert!(
+            issuers(&leader).ends_with(&[String::from("le"), String::from("zs")]),
+            "{:?}",
+            issuers(&leader)
+        );
         assert_eq!(
             issuers(&learned),
             issuers(&leader),

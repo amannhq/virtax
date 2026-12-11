@@ -138,7 +138,7 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
         let layer = disk_layer(&told.live);
         state.hand_over(&switch.from, &switch.to, &HashSet::from([layer]));
     }
-    state.called_off.remove(&switch.machine);
+    state.delete::<crate::state::CallsOff>(&switch.machine);
     if let Some(point) = carried {
         state
             .taken

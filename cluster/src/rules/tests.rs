@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::{ControlApplied, ControlApplies, ControlBuild, ControlBuilds, State};
 
 fn member(name: &str, applies: Option<(u32, u32)>, alive: bool) -> proto::Member {
     let mut member = proto::Member {
@@ -18,21 +19,19 @@ fn member(name: &str, applies: Option<(u32, u32)>, alive: bool) -> proto::Member
     member
 }
 
-fn cluster(control: (u32, u32), members: Vec<proto::Member>) -> proto::State {
-    let mut state = proto::State {
+fn cluster(control: (u32, u32), members: Vec<proto::Member>) -> State {
+    let mut state = State::from(proto::State {
         members,
         ..Default::default()
-    };
-    state.control_applies.insert(
+    });
+    let _ = state.put::<ControlApplies>(ControlApplied::new(
         String::from("ctl-0"),
         Applies {
             from: control.0,
             to: control.1,
         },
-    );
-    state
-        .control_builds
-        .insert(String::from("ctl-0"), String::from("b"));
+    ));
+    let _ = state.put::<ControlBuilds>(ControlBuild::new(String::from("ctl-0"), String::from("b")));
     state
 }
 
@@ -87,7 +86,7 @@ fn a_member_that_is_down_holds_the_raise_back_and_shows_nothing_it_applies() {
 #[test]
 fn a_control_node_that_has_not_said_holds_the_raise_back() {
     let mut state = cluster((1, 2), vec![member("w1", Some((1, 2)), true)]);
-    state.control_applies.clear();
+    state.delete::<ControlApplies>(&String::from("ctl-0"));
     assert_eq!(raisable(&state, &[String::from("ctl-0")]), None);
 }
 
@@ -111,13 +110,14 @@ fn what_only_this_build_knows_is_carried_only_once_every_running_node_runs_it() 
     w1.build = Some(String::from("new"));
     let mut w2 = member("w2", None, false);
     w2.build = Some(String::from("old"));
-    let mut state = proto::State {
+    let mut state = State::from(proto::State {
         members: vec![w1, w2],
         ..Default::default()
-    };
-    state
-        .control_builds
-        .insert(String::from("ctl-0"), String::from("new"));
+    });
+    let _ = state.put::<ControlBuilds>(ControlBuild::new(
+        String::from("ctl-0"),
+        String::from("new"),
+    ));
     assert!(
         all_run(&state, "new"),
         "a member that is down does not count"
@@ -128,9 +128,10 @@ fn what_only_this_build_knows_is_carried_only_once_every_running_node_runs_it() 
         "a running node of the old build holds it back"
     );
     state.members[1].build = Some(String::from("new"));
-    state
-        .control_builds
-        .insert(String::from("ctl-1"), String::from("old"));
+    let _ = state.put::<ControlBuilds>(ControlBuild::new(
+        String::from("ctl-1"),
+        String::from("old"),
+    ));
     assert!(
         !all_run(&state, "new"),
         "so does a control node of the old build"
@@ -158,9 +159,10 @@ fn the_leader_and_the_apply_judge_a_raise_by_the_same_nodes() {
     state.members[1].set_health(proto::Health::Alive);
     assert_eq!(raisable(&state, &[String::from("ctl-0")]), Some(2));
     assert!(all_can(&state, 2));
-    state
-        .control_builds
-        .insert(String::from("ctl-1"), String::from("old"));
+    let _ = state.put::<ControlBuilds>(ControlBuild::new(
+        String::from("ctl-1"),
+        String::from("old"),
+    ));
     assert_eq!(
         raisable(&state, &[String::from("ctl-0")]),
         None,
@@ -172,8 +174,8 @@ fn the_leader_and_the_apply_judge_a_raise_by_the_same_nodes() {
 #[test]
 fn the_leader_raises_past_no_configured_control_node_that_has_not_said_its_build() {
     let mut state = cluster((1, 2), vec![member("w1", Some((1, 2)), true)]);
-    state.control_builds.clear();
-    state.control_applies.clear();
+    state.delete::<ControlBuilds>(&String::from("ctl-0"));
+    state.delete::<ControlApplies>(&String::from("ctl-0"));
     assert!(all_can(&state, 2), "the state alone knows no control node");
     assert_eq!(
         raisable(&state, &[String::from("ctl-0")]),

@@ -1,8 +1,10 @@
 use super::*;
 use event::What;
+use virtax_cluster::proto::State;
 use virtax_cluster::proto::{
     Certificate, Gateway, Host, KeptCertificate, KeptGateway, KeptStore, Placed, PublicPort, Zone,
 };
+use virtax_cluster::state::{CallOff, CallsOff, ControlBuild, ControlBuilds, State as Held};
 use virtax_control_api::cluster::changed::Of;
 
 fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
@@ -17,7 +19,7 @@ fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
 
 #[test]
 fn ten_machines_removed_together_are_ten_events() {
-    let before = State {
+    let before = Held::from(State {
         machines: (0..10)
             .map(|at| Placed {
                 id: format!("mch_{at}"),
@@ -25,8 +27,8 @@ fn ten_machines_removed_together_are_ten_events() {
             })
             .collect(),
         ..Default::default()
-    };
-    let events = differences(&before, &State::default());
+    });
+    let events = differences(&before, &Held::default());
     let removed = events
         .iter()
         .filter(|what| matches!(what, What::MachineRemoved(_)))
@@ -44,7 +46,7 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
         }),
         ..Default::default()
     };
-    let before = State {
+    let before = Held::from(State {
         certificates: vec![certificate(0)],
         hosts: vec![Host {
             id: String::from("hst_1"),
@@ -66,7 +68,7 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
             ..Default::default()
         }],
         ..Default::default()
-    };
+    });
     let mut after = before.clone();
     after.certificates = vec![certificate(1)];
     after.hosts[0].resolves = true;
@@ -82,9 +84,10 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
         }),
         ..Default::default()
     });
-    after
-        .control_builds
-        .insert(String::from("ctl-0"), String::from("b-2"));
+    let _ = after.put::<ControlBuilds>(ControlBuild::new(
+        String::from("ctl-0"),
+        String::from("b-2"),
+    ));
     let mut seen = changed(&differences(&before, &after));
     seen.sort_by_key(|(of, id, _)| (*of as i32, id.clone()));
     assert_eq!(
@@ -101,7 +104,7 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
     );
 }
 
-fn said(before: &State, change: impl FnOnce(&mut State)) -> Vec<What> {
+fn said(before: &Held, change: impl FnOnce(&mut Held)) -> Vec<What> {
     let mut after = before.clone();
     change(&mut after);
     differences(before, &after)
@@ -113,7 +116,7 @@ fn changed_of(events: &[What], of: Of, id: &str) -> bool {
         .any(|(kind, said, gone)| *kind == of && said == id && !gone)
 }
 
-fn everything() -> State {
+fn everything() -> Held {
     let mut member = virtax_cluster::proto::Member {
         node: Some(virtax_cluster::proto::Learner {
             kind: Some(virtax_cluster::proto::learner::Kind::Worker(
@@ -126,7 +129,7 @@ fn everything() -> State {
         ..Default::default()
     };
     member.set_membership(virtax_cluster::proto::Membership::Serving);
-    State {
+    Held::from(State {
         members: vec![member],
         machines: vec![Placed {
             id: String::from("mch_1"),
@@ -172,10 +175,10 @@ fn everything() -> State {
             ..Default::default()
         }],
         ..Default::default()
-    }
+    })
 }
 
-type Case = (Of, &'static str, Box<dyn FnOnce(&mut State)>);
+type Case = (Of, &'static str, Box<dyn FnOnce(&mut Held)>);
 
 #[test]
 fn a_change_of_any_part_of_a_thing_is_said() {
@@ -316,7 +319,7 @@ fn a_node_s_membership_placement_and_leaving_and_a_machine_s_move_are_said() {
 #[test]
 fn everything_removed_says_gone() {
     let state = everything();
-    let events = changed(&differences(&state, &State::default()));
+    let events = changed(&differences(&state, &Held::default()));
     for (of, id) in [
         (Of::Port, "prt_1"),
         (Of::Gateway, "gtw_1"),
@@ -343,19 +346,19 @@ fn a_credential_says_when_it_is_made_changed_or_gone_and_never_its_password() {
         }),
         sealed,
     };
-    let none = State::default();
-    let one = State {
+    let none = Held::default();
+    let one = Held::from(State {
         credentials: vec![kept("laur", vec![1, 2, 3])],
         ..Default::default()
-    };
-    let other = State {
+    });
+    let other = Held::from(State {
         credentials: vec![kept("laur", vec![4, 5, 6])],
         ..Default::default()
-    };
-    let renamed = State {
+    });
+    let renamed = Held::from(State {
         credentials: vec![kept("bot", vec![1, 2, 3])],
         ..Default::default()
-    };
+    });
     for (before, after, gone) in [
         (&none, &one, false),
         (&one, &other, false),
@@ -385,18 +388,18 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
         times,
         at: None,
     };
-    let before = State {
+    let before = Held::from(State {
         machines: vec![Placed {
             id: String::from("mch_1"),
             ..Default::default()
         }],
         ..Default::default()
-    };
+    });
     let mut after = before.clone();
-    after.called_off.insert(
+    let _ = after.put::<CallsOff>(CallOff::new(
         String::from("mch_1"),
         off(Doing::Hibernation, "its state could not be saved", 1),
-    );
+    ));
     let told: Vec<_> = differences(&before, &after)
         .into_iter()
         .filter_map(|what| match what {
@@ -419,10 +422,10 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
         "nothing new is not told again"
     );
     let mut again = after.clone();
-    again.called_off.insert(
+    let _ = again.put::<CallsOff>(CallOff::new(
         String::from("mch_1"),
         off(Doing::Move, "the other worker is full", 2),
-    );
+    ));
     let told: Vec<_> = differences(&after, &again)
         .into_iter()
         .filter_map(|what| match what {
