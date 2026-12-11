@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto;
-use virtax_cluster::state::{Accounts, Held, State};
+use virtax_cluster::state::{Accounts, Held, Points, State, Taken};
 use virtax_machine::proto as model;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -113,7 +113,6 @@ lists!(
     machines,
     networks,
     disks,
-    points,
     ranges,
     ports,
     gateways,
@@ -127,7 +126,6 @@ lists!(
     volumes,
     segments,
     layers,
-    taken,
     regions,
     sessions,
     attempts,
@@ -138,7 +136,9 @@ lists!(
     reported,
     credentials;
     held:
+    Points,
     Accounts,
+    Taken,
 );
 
 fn reordered<T>(items: &mut [T], how: How, dice: &mut u64) {

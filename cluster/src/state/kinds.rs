@@ -4,6 +4,7 @@
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
+use super::points::{Points, Taken};
 use super::table::{Kind, NoIndexes, Table, Untaken};
 use super::touched::{Rows, Touched};
 use crate::proto;
@@ -11,7 +12,9 @@ use crate::proto;
 /// Every kind held as a table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tables {
+    points: Table<Points>,
     accounts: Table<Accounts>,
+    taken: Table<Taken>,
 }
 
 /// A kind held in [`Tables`].
@@ -52,6 +55,42 @@ impl Held for Accounts {
 
     fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
         touched.accounts_mut()
+    }
+}
+
+impl Held for Points {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.points
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.points
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.points()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.points_mut()
+    }
+}
+
+impl Held for Taken {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.taken
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.taken
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.taken()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.taken_mut()
     }
 }
 
@@ -122,25 +161,39 @@ impl Tables {
     /// Every kind held as a table, read from a whole agreed state written
     /// out, in the order it lists them.
     pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
+        touched.whole::<Points>();
         touched.whole::<Accounts>();
+        touched.whole::<Taken>();
         Ok(Self {
+            points: Table::of(read::<Points>(whole)?)?,
             accounts: Table::of(read::<Accounts>(whole)?)?,
+            taken: Table::of(read::<Taken>(whole)?)?,
         })
     }
 
     /// Every kind taken in whole with none of its rows: the tables of an
     /// agreed state given without them.
     pub(super) fn none(touched: &mut Touched) -> Self {
+        touched.whole::<Points>();
         touched.whole::<Accounts>();
+        touched.whole::<Taken>();
         Self::default()
     }
 
     /// The fields held as tables, each with its rows as the agreed state
     /// writes them, by field number.
     fn fields(&self) -> Vec<(u32, Vec<u8>)> {
+        let mut points = Vec::new();
+        written(&self.points, &mut points);
         let mut accounts = Vec::new();
         written(&self.accounts, &mut accounts);
-        let mut fields = vec![(number(Accounts::FIELD), accounts)];
+        let mut taken = Vec::new();
+        written(&self.taken, &mut taken);
+        let mut fields = vec![
+            (number(Points::FIELD), points),
+            (number(Accounts::FIELD), accounts),
+            (number(Taken::FIELD), taken),
+        ];
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
         fields
@@ -148,7 +201,7 @@ impl Tables {
 
     /// How long the fields held as tables are, written.
     pub(super) fn encoded_len(&self) -> usize {
-        length(&self.accounts)
+        length(&self.points) + length(&self.accounts) + length(&self.taken)
     }
 
     /// The agreed state written whole: `rest` (the agreed state without the

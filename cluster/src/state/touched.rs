@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::kinds::{Accounts, Held};
+use super::points::{Points, Taken};
 use super::table::Kind;
 
 /// A row with the number of its place in blob order. Rows are written in
@@ -74,7 +75,9 @@ impl<K: Kind> std::fmt::Debug for Rows<K> {
 /// were is dropped.
 #[derive(Default)]
 pub struct Touched {
+    points: Option<Rows<Points>>,
     accounts: Option<Rows<Accounts>>,
+    taken: Option<Rows<Taken>>,
 }
 
 impl Touched {
@@ -85,7 +88,11 @@ impl Touched {
 
     /// The kinds touched, by field, in order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        [self.accounts.is_some().then_some(Accounts::FIELD)]
+        [
+            self.points.is_some().then_some(Points::FIELD),
+            self.accounts.is_some().then_some(Accounts::FIELD),
+            self.taken.is_some().then_some(Taken::FIELD),
+        ]
             .into_iter()
             .flatten()
     }
@@ -121,12 +128,28 @@ impl Touched {
         }
     }
 
+    pub(super) fn points(&self) -> &Option<Rows<Points>> {
+        &self.points
+    }
+
+    pub(super) fn points_mut(&mut self) -> &mut Option<Rows<Points>> {
+        &mut self.points
+    }
+
     pub(super) fn accounts(&self) -> &Option<Rows<Accounts>> {
         &self.accounts
     }
 
     pub(super) fn accounts_mut(&mut self) -> &mut Option<Rows<Accounts>> {
         &mut self.accounts
+    }
+
+    pub(super) fn taken(&self) -> &Option<Rows<Taken>> {
+        &self.taken
+    }
+
+    pub(super) fn taken_mut(&mut self) -> &mut Option<Rows<Taken>> {
+        &mut self.taken
     }
 }
 
