@@ -473,6 +473,124 @@ fn a_shapes_tag_follows_ord_and_a_shape_declared_between_breaks_it() {
     assert!(failing.is_err(), "the property test finds it");
 }
 
+/// A part taken from a kind's key leaves every key it kept with bytes
+/// after the new key: each must be written again.
+#[test]
+fn a_part_taken_from_a_key_leaves_bytes_trailing() {
+    let old = key_bytes(&(String::from("m"), 7u64));
+    assert_eq!(
+        from_key_bytes::<String>(&old),
+        Err(KeyUnread::Trailing { left: 8 })
+    );
+}
+
+/// A key's type changed for one of another form leaves its old bytes
+/// unreadable; a string and a run of bytes share one form and one order.
+#[test]
+fn a_keys_type_changed_is_refused_but_between_a_string_and_bytes() {
+    assert_eq!(
+        from_key_bytes::<String>(&key_bytes(&7u64)),
+        Err(KeyUnread::Trailing { left: 6 })
+    );
+    assert_eq!(
+        from_key_bytes::<u64>(&key_bytes(&String::from("ab"))),
+        Err(KeyUnread::Short { left: 4 })
+    );
+    assert_eq!(
+        from_key_bytes::<Vec<u8>>(&key_bytes(&String::from("ab"))),
+        Ok(b"ab".to_vec())
+    );
+    assert_eq!(
+        from_key_bytes::<String>(&key_bytes(&b"ab".to_vec())),
+        Ok(String::from("ab"))
+    );
+    assert_eq!(
+        from_key_bytes::<String>(&key_bytes(&vec![0xFFu8])),
+        Err(KeyUnread::NotUtf8)
+    );
+}
+
+/// A number of another width than eight bytes is no key's number.
+#[test]
+fn a_number_of_another_width_is_refused() {
+    assert_eq!(
+        from_key_bytes::<u64>(&7u32.to_be_bytes()),
+        Err(KeyUnread::Short { left: 4 })
+    );
+    assert_eq!(
+        from_key_bytes::<u64>(&7u128.to_be_bytes()),
+        Err(KeyUnread::Trailing { left: 8 })
+    );
+}
+
+/// A shape's tag changed reads old bytes as the shape that now has the tag,
+/// with no error: only the test that names each tag can tell.
+#[test]
+fn a_shapes_tag_changed_reads_as_the_other_shape() {
+    let mut old = key_bytes(&Shaped::First(String::from("a")));
+    old[0] = 1;
+    assert_eq!(
+        from_key_bytes::<Shaped>(&old),
+        Ok(Shaped::Second(String::from("a")))
+    );
+}
+
+/// Two parts of one type swapped read old bytes with their meanings
+/// swapped, with no error: nothing can tell.
+#[test]
+fn two_parts_of_one_type_swapped_read_with_their_meanings_swapped() {
+    let (machine, disk) = (String::from("machine"), String::from("disk"));
+    let old = key_bytes(&(machine.clone(), disk.clone()));
+    let read: (String, String) = from_key_bytes(&old).expect("reads");
+    let (disk_now, machine_now) = read;
+    assert_eq!((disk_now, machine_now), (machine, disk));
+}
+
+/// A key type whose `Ord` changes no longer sorts as its bytes: its
+/// property test finds it.
+#[test]
+fn a_key_types_ord_changed_is_found_by_its_property_test() {
+    let first = Grown::First(String::new());
+    let between = Grown::Between(String::new());
+    let second = Grown::Second(String::new());
+    assert!(first < between && between < second);
+    assert!(key_bytes(&second) < key_bytes(&between));
+    let failing = std::panic::catch_unwind(|| holds_the_format::<Grown>(2));
+    assert!(failing.is_err(), "the property test finds it");
+}
+
+/// Only key_leaves!'s list, the test enum that breaks the rule of shapes and
+/// the tuples seal a key type: a type sealed by a line of its own would be
+/// held to no property test. The seal is private to keys.rs, which has no
+/// module beside it.
+#[test]
+fn only_the_listed_impls_seal_a_key_type() {
+    let source = include_str!("../keys.rs");
+    let sealing: Vec<&str> = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("Sealed"))
+        .collect();
+    assert_eq!(
+        sealing,
+        [
+            "pub(crate) trait KeyBytes: sealed::Sealed + Ord + Sized {",
+            "pub trait Sealed {}",
+            "$(impl sealed::Sealed for $leaf {})+",
+            "$($(#[cfg(test)] impl sealed::Sealed for $test {})+)?",
+            "impl sealed::Sealed for Grown {}",
+            "impl<A: sealed::Sealed, B: sealed::Sealed> sealed::Sealed for (A, B) {}",
+            "impl<A: sealed::Sealed, B: sealed::Sealed, C: sealed::Sealed> sealed::Sealed for (A, B, C) {}",
+        ]
+    );
+    let modules: Vec<&str> = source
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("mod ") || line.starts_with("pub mod "))
+        .collect();
+    assert_eq!(modules, ["mod sealed {"]);
+}
+
 fn labelled(order: &[usize]) -> proto::Placed {
     let labels = [
         ("a", "1"),
