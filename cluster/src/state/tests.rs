@@ -466,20 +466,93 @@ fn the_state_is_written_byte_for_byte_as_prost_writes_it_whole() {
     }
 }
 
-/// The workspace's Rust sources, but for what cargo builds.
-fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).expect("read") {
-        let entry = entry.expect("an entry");
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if entry.file_type().expect("a type").is_dir() {
-            if !matches!(name.as_str(), "target" | ".git" | "node_modules") {
-                sources(&path, into);
-            }
-        } else if name.ends_with(".rs") {
-            into.push(path);
+/// What one line of a `.gitignore` ignores: a name at any depth under the
+/// file's directory, or a path from it when the line starts with or holds a
+/// `/`; with a trailing `/`, directories alone.
+#[derive(Clone)]
+struct Ignored {
+    under: PathBuf,
+    path: PathBuf,
+    anchored: bool,
+    directories: bool,
+}
+
+impl Ignored {
+    /// The lines of `dir`'s `.gitignore`, if it has one. A line these walks
+    /// cannot read as git does (a wildcard, a negation, an escape) fails
+    /// them rather than being read otherwise.
+    fn in_dir(dir: &Path) -> Vec<Ignored> {
+        let Ok(text) = std::fs::read_to_string(dir.join(".gitignore")) else {
+            return Vec::new();
+        };
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                assert!(
+                    !line.contains(['*', '?', '[', '!', '\\']),
+                    "{}: a pattern the source walks cannot read: {line}",
+                    dir.join(".gitignore").display()
+                );
+                let pattern = line.trim_end_matches('/');
+                Ignored {
+                    under: dir.to_path_buf(),
+                    path: PathBuf::from(pattern.trim_start_matches('/')),
+                    anchored: pattern.contains('/'),
+                    directories: line.ends_with('/'),
+                }
+            })
+            .collect()
+    }
+
+    fn ignores(&self, path: &Path, directory: bool) -> bool {
+        if self.directories && !directory {
+            return false;
+        }
+        match path.strip_prefix(&self.under) {
+            Ok(relative) if self.anchored => relative == self.path,
+            Ok(_) => path.file_name() == Some(self.path.as_os_str()),
+            Err(_) => false,
         }
     }
+}
+
+/// The files of the repository under `root`, what git would hold there:
+/// not `.git` and nothing a `.gitignore` names (the targets, `node_modules`,
+/// and what the whole check makes in the tree, such as the TypeScript SDK's
+/// copy of the protocol crates), whatever stands on disk; a file not yet
+/// added counts.
+fn repository(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut left = vec![(root.to_path_buf(), Vec::new())];
+    while let Some((dir, mut ignored)) = left.pop() {
+        ignored.extend(Ignored::in_dir(&dir));
+        for entry in std::fs::read_dir(&dir).expect("a directory") {
+            let entry = entry.expect("an entry");
+            let path = entry.path();
+            let directory = entry.file_type().expect("a type").is_dir();
+            if path.file_name() == Some(".git".as_ref())
+                || ignored.iter().any(|line| line.ignores(&path, directory))
+            {
+                continue;
+            }
+            if directory {
+                left.push((path, ignored.clone()));
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The repository's Rust sources.
+fn sources(root: &Path) -> Vec<PathBuf> {
+    repository(root)
+        .into_iter()
+        .filter(|path| path.extension() == Some("rs".as_ref()))
+        .collect()
 }
 
 /// Why `text` would generate the protocol's package again, if it would:
@@ -614,10 +687,11 @@ const COMPILING_NO_CLUSTER_PROTOS: &[(&str, &str)] = &[
 /// and wherever the read is: the compiler is the check, and no search of
 /// the sources by a field's name is (those names are common words, fields
 /// of other messages and of the nodes' own types). That holds while it is
-/// the only type generated for the agreed state: every build script that
-/// configures prost or tonic names the protocol crate's types for the
-/// package in every configuration and compile, whatever its roots, but
-/// those listed as compiling none of the cluster's files; and no source
+/// the only type generated for the agreed state: every build script of the
+/// repository (what a `.gitignore` names is not read) that configures prost
+/// or tonic names the protocol crate's types for the package in every
+/// configuration and compile, whatever its roots, but those listed as
+/// compiling none of the cluster's files; and no source
 /// includes code generated for the package, by `include_proto!`, by its
 /// file's name, or by naming the package to a macro.
 ///
@@ -634,8 +708,32 @@ fn only_the_protocol_crate_generates_the_agreed_state() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the workspace");
-    let mut files = Vec::new();
-    sources(workspace, &mut files);
+    let generations = generations(workspace);
+    assert!(
+        generations.scanned >= COMPILING_NO_CLUSTER_PROTOS.len()
+            && generations
+                .scripts
+                .contains(&workspace.join("control/api/build.rs")),
+        "the build scripts were scanned: {}",
+        generations.scanned
+    );
+    assert!(
+        generations.found.is_empty(),
+        "the protocol's package would be generated again, its agreed state with the kinds held as tables in it: {:#?}",
+        generations.found
+    );
+}
+
+/// What [`only_the_protocol_crate_generates_the_agreed_state`] reads in a
+/// repository: its build scripts, how many of them stand there, and each
+/// source that would generate the protocol's package again, with why.
+struct Generations {
+    scripts: Vec<PathBuf>,
+    scanned: usize,
+    found: Vec<String>,
+}
+
+fn generations(workspace: &Path) -> Generations {
     let mut scripts: Vec<PathBuf> = Vec::new();
     for manifest in walked(workspace, "Cargo.toml") {
         let text = std::fs::read_to_string(&manifest).expect("read");
@@ -649,9 +747,9 @@ fn only_the_protocol_crate_generates_the_agreed_state() {
             _ => scripts.push(dir.join("build.rs")),
         }
     }
-    let mut generating = Vec::new();
+    let mut found = Vec::new();
     let mut scanned = 0;
-    for file in files {
+    for file in sources(workspace) {
         let relative = file.strip_prefix(workspace).expect("under it");
         if relative.starts_with("cluster/protocol")
             || relative == Path::new("cluster/src/state/tests.rs")
@@ -665,42 +763,90 @@ fn only_the_protocol_crate_generates_the_agreed_state() {
         let build_script = scripts.contains(&file) && !listed;
         scanned += usize::from(scripts.contains(&file));
         for why in generates_the_package(&text, build_script) {
-            generating.push(format!("{}: {why}", relative.display()));
+            found.push(format!("{}: {why}", relative.display()));
         }
     }
-    assert!(
-        scanned >= COMPILING_NO_CLUSTER_PROTOS.len()
-            && scripts.contains(&workspace.join("control/api/build.rs")),
-        "the build scripts were scanned: {scanned}"
+    Generations {
+        scripts,
+        scanned,
+        found,
+    }
+}
+
+#[test]
+fn a_build_script_where_the_repository_ignores_it_is_not_read_and_elsewhere_is() {
+    let tree = tempfile::tempdir().expect("a directory");
+    let root = tree.path();
+    let plant = |dir: &str| {
+        let dir = root.join(dir);
+        std::fs::create_dir_all(&dir).expect("made");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"copy\"\n").expect("written");
+        std::fs::write(
+            dir.join("build.rs"),
+            "fn main() {\n    tonic_prost_build::configure()\n        .compile_protos(&[\"virtax/init/init.proto\"], &[\".\"])\n        .unwrap();\n}\n",
+        )
+        .expect("written");
+    };
+    std::fs::write(
+        root.join(".gitignore"),
+        "# made by the checks\ntarget/\n/sdk/typescript/proto\ndist/\n",
+    )
+    .expect("written");
+    std::fs::create_dir_all(root.join("worker/try")).expect("made");
+    std::fs::write(root.join("worker/try/.gitignore"), "made/\n").expect("written");
+    plant("sdk/typescript/proto");
+    plant("guest/target/copy");
+    plant("console/dist/copy");
+    plant("worker/try/made/copy");
+    plant("sdk/typescript/protos");
+    plant("guest/sdk/typescript/proto");
+    plant("worker/made/copy");
+    std::fs::write(root.join("worker/dist"), "a file, not a directory\n").expect("written");
+    let why = "configures prost or tonic without naming the protocol crate's types in every configuration and compile";
+    assert_eq!(
+        generations(root).found,
+        [
+            "guest/sdk/typescript/proto/build.rs",
+            "sdk/typescript/protos/build.rs",
+            "worker/made/copy/build.rs",
+        ]
+        .map(|script| format!("{script}: {why}"))
     );
-    assert!(
-        generating.is_empty(),
-        "the protocol's package would be generated again, its agreed state with the kinds held as tables in it: {generating:#?}"
+    let held: Vec<PathBuf> = repository(root)
+        .iter()
+        .map(|path| path.strip_prefix(root).expect("under it").to_path_buf())
+        .collect();
+    assert_eq!(
+        held,
+        [
+            ".gitignore",
+            "guest/sdk/typescript/proto/Cargo.toml",
+            "guest/sdk/typescript/proto/build.rs",
+            "sdk/typescript/protos/Cargo.toml",
+            "sdk/typescript/protos/build.rs",
+            "worker/dist",
+            "worker/made/copy/Cargo.toml",
+            "worker/made/copy/build.rs",
+            "worker/try/.gitignore",
+        ]
+        .map(PathBuf::from)
     );
 }
 
-/// The files named `name` under `dir`, as [`sources`] walks it.
-fn walked(dir: &Path, name: &str) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut left = vec![dir.to_path_buf()];
-    while let Some(dir) = left.pop() {
-        for entry in std::fs::read_dir(&dir).expect("a directory") {
-            let path = entry.expect("an entry").path();
-            let file = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default()
-                .to_owned();
-            if path.is_dir() {
-                if !matches!(file.as_str(), "target" | ".git" | "node_modules") {
-                    left.push(path);
-                }
-            } else if file == name {
-                found.push(path);
-            }
-        }
-    }
-    found
+#[test]
+#[should_panic(expected = "a pattern the source walks cannot read: *.log")]
+fn a_gitignore_line_the_walks_cannot_read_fails_them() {
+    let tree = tempfile::tempdir().expect("a directory");
+    std::fs::write(tree.path().join(".gitignore"), "target/\n*.log\n").expect("written");
+    repository(tree.path());
+}
+
+/// The repository's files named `name`.
+fn walked(root: &Path, name: &str) -> Vec<PathBuf> {
+    repository(root)
+        .into_iter()
+        .filter(|path| path.file_name() == Some(name.as_ref()))
+        .collect()
 }
 
 /// Where `text` (a source file) reads bytes into the generated agreed
@@ -922,8 +1068,7 @@ fn only_the_state_layer_reads_bytes_into_the_generated_agreed_state() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the workspace");
-    let mut files = Vec::new();
-    sources(workspace, &mut files);
+    let files = sources(workspace);
     let layer = |relative: &Path| {
         relative.starts_with("cluster/src/state")
             || relative == Path::new("cluster/src/state.rs")
@@ -1662,8 +1807,7 @@ fn a_state_is_made_only_from_a_literal_but_where_listed() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the workspace");
-    let mut files = Vec::new();
-    sources(workspace, &mut files);
+    let files = sources(workspace);
     let mut making: Vec<String> = files
         .iter()
         .filter_map(|file| {
