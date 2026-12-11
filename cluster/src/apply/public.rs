@@ -1169,12 +1169,19 @@ pub(super) fn certificate_ordered(
     ordered: proto::CertificateOrdered,
 ) -> Applied {
     certificate_at(state, &ordered.certificate)?;
+    let fifth = crate::rules::fifth(state);
     change_certificate(state, &ordered.certificate, |kept| {
+        let key = match kept.ordered.as_ref() {
+            Some(known) if fifth && known.url == ordered.url && !known.key.is_empty() => {
+                known.key.clone()
+            }
+            _ => ordered.key,
+        };
         kept.ordered = match ordered.url.is_empty() {
             true => None,
             false => Some(proto::Ordered {
                 url: ordered.url,
-                key: ordered.key,
+                key,
                 at: ordered.at,
             }),
         };
