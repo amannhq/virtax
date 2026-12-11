@@ -8,6 +8,7 @@ use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 use super::State;
 use super::derived::Derived;
 use super::listed::Listed;
+use super::members::Members;
 use super::places::PoolPlaces;
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
@@ -189,6 +190,7 @@ macro_rules! held {
 }
 
 held!(
+    members: Table<Members>,
     accounts: Table<Accounts>,
     segments: Listed<PoolPlaces>;
     #[cfg(test)] tests:

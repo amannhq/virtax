@@ -1,35 +1,13 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 
-/// An agreed state as the oracles here read and write it: the rest, and
-/// the pool's places as a list.
-#[derive(Debug, Clone, PartialEq)]
-struct Whole {
-    rest: proto::State,
-    places: Vec<proto::Segment>,
-}
-
-impl Whole {
-    fn held(&self) -> State {
-        State::from_ordered(self.rest.clone(), self.places.clone())
-    }
-
-    fn of(state: &State) -> Self {
-        Self {
-            rest: state.rest(),
-            places: state.segments().iter().cloned().collect(),
-        }
-    }
-}
-
 /// The collection as it was before it was made cheap, with the images'
 /// functions and the references of 0d586ddf: the oracle every state is
 /// compared against.
-fn before(whole: &mut Whole) {
-    let Whole {
-        rest: state,
-        places,
-    } = whole;
+fn before(held: &mut State) {
+    let members: HashSet<String> = members(held).into_iter().map(String::from).collect();
+    let mut places: Vec<proto::Segment> = held.segments().iter().cloned().collect();
+    let state: &mut proto::State = held;
     let points: HashSet<String> = state
         .points
         .iter()
@@ -61,9 +39,9 @@ fn before(whole: &mut Whole) {
         .map(|point| point.id.clone())
         .collect();
     state.point_on.retain(|point, _| unready.contains(point));
-    old_images::settle(state, places);
+    old_images::settle(state, &places);
     old_images::forget_unmade(state);
-    let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
+
     let referenced = OldReferenced::of(state);
     for segment in places.iter_mut() {
         let free = match &segment.r#use {
@@ -92,16 +70,14 @@ fn before(whole: &mut Whole) {
         known.whole = false;
         !known.here.is_empty()
     });
+    held.list_places_anew(places);
 }
 
-fn members(state: &proto::State) -> HashSet<&str> {
+fn members(state: &State) -> HashSet<&str> {
     state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
+        .table::<crate::state::Members>()
+        .in_order()
+        .filter_map(crate::state::member_name)
         .collect()
 }
 
@@ -327,24 +303,21 @@ impl OldReferenced {
 
 /// What followed every applied change at 0d586ddf, pass by pass; the passes
 /// that have not changed since are called as they are.
-fn settled_before(whole: &mut Whole) {
-    crate::apply::public::settle_hosts(&mut whole.rest);
-    old_copies::settle_copies(&mut whole.rest);
-    on_state(whole, crate::apply::settle_unplaced);
-    on_state(whole, crate::apply::fail_points);
-    crate::apply::stop_unstartable(&mut whole.rest);
-    crate::apply::forget_asked_on(&mut whole.rest);
-    crate::apply::forget_called_off(&mut whole.rest);
-    crate::apply::forget_disks_waiting(&mut whole.rest);
-    before(whole);
+fn settled_before(state: &mut State) {
+    crate::apply::public::settle_hosts(state);
+    old_copies::settle_copies(state);
+    on_state(state, crate::apply::settle_unplaced);
+    on_state(state, crate::apply::fail_points);
+    crate::apply::stop_unstartable(state);
+    crate::apply::forget_asked_on(state);
+    crate::apply::forget_called_off(state);
+    crate::apply::forget_disks_waiting(state);
+    before(state);
 }
 
-/// Runs a pass that takes the node's [`State`] on a state as the oracles
-/// hold it.
-fn on_state(whole: &mut Whole, pass: impl FnOnce(&mut State)) {
-    let mut held = whole.held();
-    pass(&mut held);
-    *whole = Whole::of(&held);
+/// Runs a pass that takes the node's [`State`] on a bare agreed state.
+fn on_state(state: &mut State, pass: impl FnOnce(&mut State)) {
+    pass(state);
 }
 
 struct Dice(u64);
@@ -408,12 +381,10 @@ fn worker(name: &str) -> proto::Member {
     }
 }
 
-fn state(dice: &mut Dice) -> Whole {
+fn state(dice: &mut Dice) -> State {
+    let mut state =
+        crate::state::members::with_members(proto::State::default(), [worker("w1"), worker("w2")]);
     let mut places = Vec::new();
-    let mut state = proto::State {
-        members: vec![worker("w1"), worker("w2")],
-        ..Default::default()
-    };
     for at in 0..dice.roll(40) {
         let r#use = match dice.roll(4) {
             0 => None,
@@ -526,10 +497,7 @@ fn state(dice: &mut Dice) -> Whole {
             ..Default::default()
         });
     }
-    Whole {
-        rest: state,
-        places,
-    }
+    state.with_places(places)
 }
 
 #[test]
@@ -540,9 +508,8 @@ fn the_cheap_collection_leaves_every_state_as_the_old_one_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         before(&mut old);
-        let mut new = start.held();
+        let mut new = start.clone();
         collect(&mut new);
-        let new = Whole::of(&new);
         assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
     }
@@ -560,16 +527,13 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         settled_before(&mut old);
-        let mut new = start.held();
+        let mut new = start.clone();
         crate::apply::settle(&mut new);
-        let new = Whole::of(&new);
         assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
-        copies += usize::from(old.rest.disks != start.rest.disks);
-        images += usize::from(
-            old.rest.images != start.rest.images || old.rest.volumes != start.rest.volumes,
-        );
-        renamed += usize::from(old.rest.volumes != start.rest.volumes);
+        copies += usize::from(old.disks != start.disks);
+        images += usize::from(old.images != start.images || old.volumes != start.volumes);
+        renamed += usize::from(old.volumes != start.volumes);
     }
     assert!(changed > 1_000, "only {changed} states were changed at all");
     assert!(copies > 100, "only {copies} states had a copy made ready");
@@ -582,10 +546,9 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
 
 /// Whether a collection changed the state, as it says, and the state it
 /// was given and left.
-fn said_and_did(start: &Whole) -> (bool, Whole) {
-    let mut state = start.held();
+fn said_and_did(start: &State) -> (bool, State) {
+    let mut state = start.clone();
     let said = collect(&mut state);
-    let state = Whole::of(&state);
     let differs = state != *start;
     assert_eq!(
         said == Collected::Something,

@@ -272,14 +272,7 @@ pub fn collect(state: &mut State) -> Collected {
 fn collect_agreed(state: &mut State, sizes: (usize, usize, u64, usize, usize)) -> Collected {
     let (freed, held) = {
         let referenced = Referenced::of(Referrers::of(state));
-        let members: HashSet<&str, Quickly> = state
-            .members
-            .iter()
-            .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-                proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-                proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-            })
-            .collect();
+        let members = state.table::<crate::state::Members>();
         let mut last: Option<(proto::StoredLayerName, bool)> = None;
         let mut holds = |layer: &proto::StoredLayerName| match &last {
             Some((seen, held)) if seen == layer => *held,
@@ -297,7 +290,7 @@ fn collect_agreed(state: &mut State, sizes: (usize, usize, u64, usize, usize)) -
                     sealed.layer.as_ref().is_some_and(|layer| !holds(layer))
                 }
                 Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
-                    !holds(layer) && (!members.contains(held.by.as_str()) || named_first(layer))
+                    !holds(layer) && (members.get(&held.by).is_none() || named_first(layer))
                 }),
                 Some(Use::Free(_)) | None => false,
             })
