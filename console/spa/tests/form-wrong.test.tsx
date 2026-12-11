@@ -136,3 +136,30 @@ test("a new machine that can grow to 0 processors, or whose memory is no number,
   create.mockRestore();
   await done();
 }, 30_000);
+
+test("a closed Advanced fold says which field in it is wrong, and Enter opens it with the keyboard in that field", async () => {
+  const create = spyOn(kit.api.machine, "create");
+  const done = await shown(kit.React.createElement(kit.NewMachine, {}));
+  const fold = await until(() => [...document.querySelectorAll("button[aria-expanded]")].find((one) => one.textContent?.startsWith("Advanced")) as HTMLButtonElement | undefined, "Advanced");
+  const before = fold.textContent;
+  await kit.act(async () => fold.click());
+  const grow = await until(() => input("Can grow to"), "Can grow to");
+  await type(grow, "0");
+  await kit.act(async () => fold.click());
+  await settle();
+  expect(fold.getAttribute("aria-expanded")).toBe("false");
+  expect(fold.textContent).toBe("AdvancedCan grow to: At least 1");
+  expect(fold.querySelector(".text-danger")?.textContent).toBe("Can grow to: At least 1");
+  const outside = [...document.querySelectorAll<HTMLInputElement>("input")].find((one) => !one.closest("[data-fold]") && one.type !== "checkbox" && one.type !== "radio")!;
+  outside.focus();
+  await enter(outside);
+  expect(fold.getAttribute("aria-expanded")).toBe("true");
+  expect(document.activeElement).toBe(grow);
+  expect(create.mock.calls.length).toBe(0);
+  await type(grow, "");
+  await kit.act(async () => fold.click());
+  await settle();
+  expect(fold.textContent).toBe(before);
+  create.mockRestore();
+  await done();
+}, 30_000);

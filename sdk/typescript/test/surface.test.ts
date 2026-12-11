@@ -90,7 +90,7 @@ test("machines: listed, pausing and resuming, restarting, watched, egress by rul
   expect((await client.machine.removeMemory(machine, MiB(512))).memory).toBe(MiB(512));
   expect(await code(client.machine.addCpu(machine, 10))).toBe("over-most");
   expect((await client.machine.update(machine, { labels: { a: "b" } })).labels).toEqual({ a: "b" });
-  expect((await client.machine.moving(machine)[Symbol.asyncIterator]().next()).done).toBe(true);
+  expect(await client.machine.moving(machine)[Symbol.asyncIterator]().next().then(() => undefined, (error: VirtaxError) => error.failure)).toEqual({ class: "conflict", code: "not-moving", machine: machine.id, message: "the machine is not moving" });
 });
 
 test("points: listed, described, removed", async () => {

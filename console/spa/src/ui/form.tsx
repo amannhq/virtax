@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { flushSync } from "react-dom";
 import type { Failure } from "@/kit/failure";
 import { Button } from "@/ui/button";
 import { Problem } from "@/ui/problem";
@@ -6,19 +7,48 @@ import { acted } from "./action";
 
 const Sent = createContext<Failure | undefined>(undefined);
 
-type Wrong = { label: string; says: string };
-type Tell = (id: string, at: HTMLElement | null, wrong: Wrong | undefined) => void;
+export type Wrong = { label: string; says: string };
+type Entry = { at: HTMLElement; wrong: Wrong; open?: () => void };
+type Tell = (id: string, at: HTMLElement | null, wrong: Wrong | undefined, open?: () => void) => void;
 const Fields = createContext<Tell | undefined>(undefined);
 
-/** A number or size field tells the form it is in what it says is wrong with what is typed, so that the form is never sent while it does; the span it gives back marks where the field stands in the form. */
+/** What a Fold gives the fields it holds: where to tell what they say is wrong, and how to open it, and every fold around it, to show them. */
+export const InFold = createContext<{ tell: Tell; open: () => void } | undefined>(undefined);
+
+/** The fields under a form or a fold that say what is typed in them is wrong, and the first of them from the top. */
+export function useWrongFields(): { first: Entry | undefined; tell: Tell } {
+  const [fields, setFields] = useState<ReadonlyMap<string, Entry>>(new Map());
+  const tell = useCallback<Tell>((id, at, wrong, open) => {
+    setFields((now) => {
+      if (!now.has(id) && (!at || !wrong)) return now;
+      const next = new Map(now);
+      if (at && wrong) next.set(id, { at, wrong, open });
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+  const first = [...fields.values()].sort((one, other) => (one.at.compareDocumentPosition(other.at) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))[0];
+  return { first, tell };
+}
+
+/** A number or size field tells the form and the fold it is in what it says is wrong with what is typed, so that the form is never sent while it does and a closed fold shows it; the span it gives back marks where the field stands, just before it. */
 export function useWrongInForm(label: string, says: string | undefined): RefObject<HTMLSpanElement | null> {
   const tell = useContext(Fields);
+  const fold = useContext(InFold);
   const id = useId();
   const at = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
-    tell?.(id, at.current, says === undefined ? undefined : { label, says });
-  }, [tell, id, label, says]);
-  useLayoutEffect(() => () => tell?.(id, null, undefined), [tell, id]);
+    const wrong = says === undefined ? undefined : { label, says };
+    tell?.(id, at.current, wrong, fold?.open);
+    fold?.tell(id, at.current, wrong);
+  }, [tell, fold, id, label, says]);
+  useLayoutEffect(
+    () => () => {
+      tell?.(id, null, undefined);
+      fold?.tell(id, null, undefined);
+    },
+    [tell, fold, id],
+  );
   return at;
 }
 
@@ -46,17 +76,14 @@ export function Form({
 }) {
   const [sending, setSending] = useState(false);
   const top = useRef<HTMLDivElement>(null);
-  const [fields, setFields] = useState<ReadonlyMap<string, { at: HTMLElement; wrong: Wrong }>>(new Map());
-  const tell = useCallback<Tell>((id, at, wrong) => {
-    setFields((now) => {
-      if (!now.has(id) && (!at || !wrong)) return now;
-      const next = new Map(now);
-      if (at && wrong) next.set(id, { at, wrong });
-      else next.delete(id);
-      return next;
-    });
-  }, []);
-  const wrong = [...fields.values()].sort((one, other) => (one.at.compareDocumentPosition(other.at) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1))[0]?.wrong;
+  const { first, tell } = useWrongFields();
+  const wrong = first?.wrong;
+
+  const toTheWrongField = () => {
+    if (!first) return;
+    if (first.open) flushSync(first.open);
+    first.at.nextElementSibling?.querySelector<HTMLElement>("input, textarea")?.focus();
+  };
 
   useEffect(() => {
     if (failure) top.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -89,7 +116,8 @@ export function Form({
           const oneLine = target instanceof HTMLInputElement && target.type !== "checkbox" && target.type !== "radio";
           if (event.metaKey || event.ctrlKey || oneLine) {
             event.preventDefault();
-            void send();
+            if (wrong) toTheWrongField();
+            else void send();
           }
         }}
       >
