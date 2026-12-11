@@ -400,6 +400,15 @@ fn a_write_at_its_key_that_answers_another_place_is_refused_in_a_build_with_debu
 }
 
 #[test]
+fn a_write_that_leaves_another_row_at_its_key_than_the_one_given_is_refused_in_every_build() {
+    let found = refused(0, |holding, _| {
+        let before = std::mem::replace(&mut holding.rows[0], place(0, "other"));
+        Some((0, Some(before)))
+    });
+    assert_eq!(found, (true, true), "(panicked, left as it was)");
+}
+
+#[test]
 fn a_table_is_alike_but_at_a_key_only_with_the_same_rows_at_the_same_places_elsewhere() {
     let mut table = crate::state::Table::<Clashing>::default();
     for n in 0..5 {
