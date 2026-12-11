@@ -2420,6 +2420,23 @@ impl Log {
         let disk = format!("d{i}");
         let machine = format!("m{m}");
         let on = String::from(self.worker());
+        self.push(C::Health(proto::FoundHealth {
+            node: on.clone(),
+            found: proto::Found::Alive as i32,
+        }));
+        self.push(C::Undrain(proto::UndrainNode { node: on.clone() }));
+        self.push(C::Include(proto::IncludeNode { node: on.clone() }));
+        self.push(C::NodeHeld(proto::NodeHeld {
+            node: on.clone(),
+            held: None,
+        }));
+        self.push(C::Capacity(proto::Capacity {
+            node: on.clone(),
+            cpus: 1_024,
+            memory_total: 1 << 50,
+            memory_in_use: Some(0),
+            ..Default::default()
+        }));
         self.push(C::CreateDisk(proto::CreateDisk {
             id: disk.clone(),
             made: None,
@@ -2428,12 +2445,14 @@ impl Log {
             live: format!("{disk}-live"),
             base: format!("{disk}-base"),
         }));
-        let base = self.grant(disk_layer(&format!("{disk}-base")), &on);
-        self.told(
+        let base = self.own_places(i, 8, 1);
+        self.grant_these(disk_layer(&format!("{disk}-base")), &on, base.clone());
+        self.stamped(
             &on,
             Reported::Whole(disk_layer(&format!("{disk}-base"))),
-            disk_layer(&format!("{disk}-base")),
-            &base,
+            Some(proto::Places {
+                places: base.iter().map(Log::at).collect(),
+            }),
         );
         self.report(Reported::Ready(proto::ReadyDisk {
             disk: disk.clone(),
@@ -2562,8 +2581,15 @@ impl Log {
             }),
             machine: m(),
         }));
-        let layer = state_layer(&hidden);
-        let written = self.grant(layer, on);
+        let disk = self
+            .running
+            .iter()
+            .rev()
+            .find(|(name, _, _)| name == machine)
+            .and_then(|(_, disk, _)| disk.strip_prefix('d')?.parse().ok())
+            .unwrap_or(0);
+        let written = self.own_places(disk, 12, 1);
+        self.grant_these(state_layer(&hidden), on, written.clone());
         self.stamped(
             on,
             Reported::Kept(hidden),
