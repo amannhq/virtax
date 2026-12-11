@@ -2,7 +2,7 @@
 //! place in blob order the list kept, and each write in place is made.
 
 use super::*;
-use crate::state::points::holding;
+use crate::state::points::{holding, holding_in};
 
 fn change(change: Change) -> proto::Change {
     proto::Change {
@@ -268,12 +268,14 @@ fn placed(id: &str, phase: Phase) -> proto::Placed {
 
 #[test]
 fn a_captured_point_goes_last_whatever_its_id() {
-    let mut state = holding(
-        proto::State {
-            members: vec![worker("w1")],
-            machines: vec![placed("mch_1", Phase::Running)],
-            ..Default::default()
-        },
+    let mut state = holding_in(
+        crate::state::members::with_members(
+            proto::State {
+                machines: vec![placed("mch_1", Phase::Running)],
+                ..Default::default()
+            },
+            vec![worker("w1")],
+        ),
         [point("pnt_z"), point("pnt_y")],
         [],
     );
@@ -295,13 +297,15 @@ fn a_captured_point_goes_last_whatever_its_id() {
 fn a_hidden_point_tied_to_its_hibernating_machine_keeps_its_place() {
     let mut owner = placed("mch_1", Phase::Hibernated);
     owner.from = None;
-    let mut state = holding(
-        proto::State {
-            rules: 4,
-            members: vec![worker("w1")],
-            machines: vec![owner, placed("mch_2", Phase::Running)],
-            ..Default::default()
-        },
+    let mut state = holding_in(
+        crate::state::members::with_members(
+            proto::State {
+                rules: 4,
+                machines: vec![owner, placed("mch_2", Phase::Running)],
+                ..Default::default()
+            },
+            vec![worker("w1")],
+        ),
         [],
         [
             taken("mch_1.hibernate.1", "", false),
@@ -338,12 +342,14 @@ fn a_hidden_point_tied_to_its_hibernating_machine_keeps_its_place() {
 fn a_move_ties_what_was_taken_to_its_machine_in_its_place() {
     let mut moving = placed("mch_1", Phase::Running);
     moving.moving = Some(String::from("w2"));
-    let mut state = holding(
-        proto::State {
-            members: vec![worker("w1"), worker("w2")],
-            machines: vec![moving, placed("mch_2", Phase::Running)],
-            ..Default::default()
-        },
+    let mut state = holding_in(
+        crate::state::members::with_members(
+            proto::State {
+                machines: vec![moving, placed("mch_2", Phase::Running)],
+                ..Default::default()
+            },
+            vec![worker("w1"), worker("w2")],
+        ),
         [],
         [
             taken("mch_1.move.1", "", false),
@@ -448,12 +454,14 @@ fn an_updated_point_is_answered_as_written() {
         },
     ];
     for described in cases {
-        let mut state = holding(
-            proto::State {
-                members: vec![worker("w1")],
-                machines: vec![placed("mch_1", Phase::Running)],
-                ..Default::default()
-            },
+        let mut state = holding_in(
+            crate::state::members::with_members(
+                proto::State {
+                    machines: vec![placed("mch_1", Phase::Running)],
+                    ..Default::default()
+                },
+                vec![worker("w1")],
+            ),
             [point("pnt_b"), point("pnt_a")],
             [],
         );

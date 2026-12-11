@@ -5,6 +5,7 @@ use super::*;
 /// functions and the references of 0d586ddf: the oracle every state is
 /// compared against.
 fn before(state: &mut State) {
+    let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
     let points: HashSet<String> = state
         .table::<Points>()
         .in_order()
@@ -46,7 +47,7 @@ fn before(state: &mut State) {
     state.point_on.retain(|point, _| unready.contains(point));
     old_images::settle(state);
     old_images::forget_unmade(state);
-    let members: HashSet<String> = members(state).into_iter().map(String::from).collect();
+
     let referenced = OldReferenced::of(state);
     for segment in &mut state.segments {
         let free = match &segment.r#use {
@@ -83,12 +84,9 @@ fn before(state: &mut State) {
 
 fn members(state: &State) -> HashSet<&str> {
     state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
+        .table::<crate::state::Members>()
+        .in_order()
+        .filter_map(crate::state::member_name)
         .collect()
 }
 
@@ -399,10 +397,8 @@ fn worker(name: &str) -> proto::Member {
 }
 
 fn state(dice: &mut Dice) -> State {
-    let mut state = proto::State {
-        members: vec![worker("w1"), worker("w2")],
-        ..Default::default()
-    };
+    let mut state =
+        crate::state::members::with_members(proto::State::default(), [worker("w1"), worker("w2")]);
     for at in 0..dice.roll(40) {
         let r#use = match dice.roll(4) {
             0 => None,
@@ -520,7 +516,7 @@ fn state(dice: &mut Dice) -> State {
     points.retain(|point: &virtax_machine::proto::Point| ids.insert(point.id.clone()));
     let mut ids = HashSet::new();
     taken.retain(|taken| ids.insert(taken.point.clone()));
-    crate::state::points::holding(state, points, taken)
+    crate::state::points::holding_in(state, points, taken)
 }
 
 #[test]

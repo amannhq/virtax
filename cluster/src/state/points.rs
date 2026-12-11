@@ -104,7 +104,16 @@ pub(crate) fn holding(
     points: impl IntoIterator<Item = model::Point>,
     taken: impl IntoIterator<Item = proto::PointTaken>,
 ) -> super::State {
-    let mut state = super::State::from(rest);
+    holding_in(super::State::from(rest), points, taken)
+}
+
+/// [`holding`] for a state made already.
+#[cfg(test)]
+pub(crate) fn holding_in(
+    mut state: super::State,
+    points: impl IntoIterator<Item = model::Point>,
+    taken: impl IntoIterator<Item = proto::PointTaken>,
+) -> super::State {
     for point in points {
         let Ok(_) = state.put::<Points>(point);
     }
