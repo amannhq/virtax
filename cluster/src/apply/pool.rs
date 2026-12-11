@@ -268,12 +268,17 @@ pub fn collect(state: &mut State) -> Collected {
     }
     super::images::settle(state);
     super::images::forget_unmade(state);
-    collect_agreed(state.agreed_mut(), sizes)
+    let members = state.table::<crate::state::Members>().clone();
+    collect_agreed(state.agreed_mut(), &members, sizes)
 }
 
 /// The collection of what nothing keeps, once the points and images are
 /// settled: `sizes` is what the state's sizes were before.
-fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, usize)) -> Collected {
+fn collect_agreed(
+    state: &mut proto::State,
+    members: &crate::state::Table<crate::state::Members>,
+    sizes: (usize, usize, u64, usize, usize),
+) -> Collected {
     let mut changed = false;
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
@@ -283,14 +288,6 @@ fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, us
         points: &state.points,
         carried: &state.carried,
     });
-    let members: HashSet<&str, Quickly> = state
-        .members
-        .iter()
-        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
-            proto::learner::Kind::Worker(worker) => Some(worker.name.as_str()),
-            proto::learner::Kind::Ingress(ingress) => Some(ingress.name.as_str()),
-        })
-        .collect();
     let mut last: Option<(proto::StoredLayerName, bool)> = None;
     let mut holds = |layer: &proto::StoredLayerName| match &last {
         Some((seen, held)) if seen == layer => *held,
@@ -304,7 +301,7 @@ fn collect_agreed(state: &mut proto::State, sizes: (usize, usize, u64, usize, us
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed.layer.as_ref().is_some_and(|layer| !holds(layer)),
             Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
-                !holds(layer) && (!members.contains(held.by.as_str()) || named_first(layer))
+                !holds(layer) && (members.get(&held.by).is_none() || named_first(layer))
             }),
             Some(Use::Free(_)) | None => false,
         };
