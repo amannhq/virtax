@@ -36,7 +36,8 @@ use crate::apply::Outcome;
 use crate::node::NodeName;
 
 pub use log::Log;
-pub use machine::{Current, Machine, Shared};
+pub(crate) use machine::receiving_place;
+pub use machine::{Current, Machine, Shared, Snapshot};
 pub use network::Network;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

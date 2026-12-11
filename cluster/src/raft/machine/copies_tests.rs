@@ -393,7 +393,7 @@ async fn what_readers_have_is_the_state_as_applied_after_every_batch_of_a_long_r
                     last_membership: reference.0.membership.clone(),
                 };
                 machine
-                    .install_snapshot(&meta, reference.bytes())
+                    .install_snapshot(&meta, reference.bytes().into())
                     .await
                     .expect("the snapshot is installed");
                 same(&machine, &reference, &format!("{case}: after a snapshot"));
@@ -479,7 +479,7 @@ async fn a_snapshot_installed_while_a_reader_holds_a_copy_replaces_both_copies()
         last_membership: reference.0.membership.clone(),
     };
     machine
-        .install_snapshot(&meta, reference.bytes())
+        .install_snapshot(&meta, reference.bytes().into())
         .await
         .expect("installed");
     same(&machine, &reference, "after the snapshot");
@@ -606,7 +606,7 @@ async fn a_snapshot_set_aside_leaves_both_copies_as_they_were() {
         last_membership: StoredMembershipOf::<Types>::default(),
     };
     machine
-        .install_snapshot(&meta, newer.encode_to_vec())
+        .install_snapshot(&meta, newer.encode_to_vec().into())
         .await
         .expect("set aside");
     assert!(machine.shared().held().is_some(), "the node is held up");
@@ -1045,7 +1045,7 @@ async fn a_snapshot_drops_the_batches_and_what_was_noted_of_them() {
         last_membership: reference.0.membership.clone(),
     };
     machine
-        .install_snapshot(&meta, reference.bytes())
+        .install_snapshot(&meta, reference.bytes().into())
         .await
         .expect("installed");
     assert!(

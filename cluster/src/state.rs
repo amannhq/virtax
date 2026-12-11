@@ -123,6 +123,7 @@ mod layer;
 pub mod members;
 #[cfg(feature = "keeper-rig")]
 pub mod rig;
+mod streamed;
 pub mod table;
 pub mod taken;
 pub mod touched;
@@ -135,6 +136,7 @@ pub(crate) use keeper::{KEY_ORDER, Keeper, KeptAt};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
+pub(crate) use streamed::{PIECE_BYTES, Summed, each_row};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
