@@ -2958,9 +2958,12 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             continue;
         }
         let tied = agreed
-            .table::<virtax_cluster::state::Machines>()
-            .by_in_order::<virtax_cluster::state::MachineFrom>(
-                found.point.clone()..=found.point.clone(),
+            .taken_order_of::<virtax_cluster::state::Machines>(
+                agreed
+                    .table::<virtax_cluster::state::Machines>()
+                    .by_in_order::<virtax_cluster::state::MachineFrom>(
+                        found.point.clone()..=found.point.clone(),
+                    ),
             )
             .next();
         let taken_of = match found.machine.as_str() {

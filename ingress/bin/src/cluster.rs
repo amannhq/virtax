@@ -95,8 +95,7 @@ pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> Vi
             .filter_map(worker)
             .collect(),
         machines: state
-            .table::<virtax_cluster::state::Machines>()
-            .in_order()
+            .taken_order::<virtax_cluster::state::Machines>()
             .map(machine)
             .collect(),
         hosts: state.hosts.iter().filter_map(host).collect(),

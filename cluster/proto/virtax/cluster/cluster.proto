@@ -340,6 +340,9 @@ message State {
   // From rules 5, the last number given for each kind taken in under one,
   // by the kind's field.
   repeated Counter counted = 42;
+  // From rules 5, the number each machine was taken in under: the order the
+  // machines were made in, kept beside the machines and never in them.
+  repeated TakenIn machines_taken = 43;
 }
 
 // A thing of an ordered kind and the number it was taken in under, counted

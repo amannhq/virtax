@@ -44,14 +44,21 @@ fn given(machine: &proto::Placed) -> impl Iterator<Item = (String, u64)> {
         .map(move |worker| (worker, memory))
 }
 
+crate::ordered!(Machines => "machines_taken"; feeds itself);
+
 /// A machine names no layer (its regions are a kind of their own); it
-/// feeds the memory given to each worker.
+/// feeds the memory given to each worker, and from the fifth rules is
+/// numbered beside it in the order it was made.
 impl Feeds for Machines {
     fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
         derived.given.moved(
             before.into_iter().flat_map(given),
             after.into_iter().flat_map(given),
         );
+    }
+
+    fn taken(state: &mut super::State, key: &String, taking: super::Taking) {
+        super::taken::taken::<Machines>(state, key, taking);
     }
 }
 

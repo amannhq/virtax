@@ -65,21 +65,25 @@ enum Order {
 /// Every kind held as a table, by field, with how its rows are compared.
 const ORDERS: &[(&str, Order)] = &[
     ("members", Order::Free),
+    ("machines", Order::Free),
     ("accounts", Order::Free),
     ("making", Order::Free),
     ("images", Order::Standing),
     ("reported", Order::Free),
     ("members_taken", Order::Beside),
     ("counted", Order::Beside),
+    ("machines_taken", Order::Beside),
 ];
 
 /// The order every ordered kind's things are taken in, keys as written
 /// out: the same walk, `State::taken_order`, in both runs, so a list of the
 /// control API answers them in this order in both.
 fn taken(state: &virtax_cluster::state::State) -> Vec<u8> {
-    use virtax_cluster::state::{Kind, Members};
+    use virtax_cluster::state::{Kind, Machines, Members};
     let mut out = Vec::new();
-    for key in state.taken_order::<Members>().map(<Members as Kind>::key) {
+    let members = state.taken_order::<Members>().map(<Members as Kind>::key);
+    let machines = state.taken_order::<Machines>().map(<Machines as Kind>::key);
+    for key in members.chain(machines) {
         out.extend_from_slice(&(key.len() as u64).to_be_bytes());
         out.extend_from_slice(key.as_bytes());
     }

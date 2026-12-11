@@ -377,6 +377,7 @@ macro_rules! kept {
 
 kept!(
     super::Members,
+    super::Machines,
     super::Accounts,
     super::Makings,
     super::Images,

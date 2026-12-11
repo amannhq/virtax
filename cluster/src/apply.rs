@@ -2704,7 +2704,11 @@ fn settle_unplaced(state: &mut State) {
         let _ = stop_hibernated(state, machine);
     }
     let made = state.table::<Machines>().clone();
-    for machine in made.by_in_order::<crate::state::MachineUnsettled>(..) {
+    let unsettled: Vec<String> = state
+        .taken_order_of::<Machines>(made.by_in_order::<crate::state::MachineUnsettled>(..))
+        .map(|machine| machine.id.clone())
+        .collect();
+    for machine in unsettled.iter().filter_map(|id| made.get(id)) {
         let id = machine.id.as_str();
         let stuck = machine.on.is_none()
             || machine.phase() == Phase::Hibernated

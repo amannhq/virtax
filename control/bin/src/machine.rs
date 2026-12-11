@@ -718,7 +718,8 @@ fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Pl
         ),
         (None, None) => Box::new(machines.in_order()),
     };
-    found
+    state
+        .taken_order_of::<virtax_cluster::state::Machines>(found)
             .filter(|&machine| request.on.as_ref().is_none_or(|on| machine.on.as_ref() == Some(on))).filter(|&machine| request.phase.is_none_or(|phase| machine.phase == phase))
             .filter(|machine| {
                 request.kind.is_none_or(|kind| machine.shape.as_ref().is_some_and(|shape| shape.kind == kind))

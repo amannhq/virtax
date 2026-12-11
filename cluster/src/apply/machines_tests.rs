@@ -721,3 +721,80 @@ fn a_pass_that_stops_a_hibernated_machine_places_one_waiting_where_room_is_free(
         "and in the same pass places the machine waiting, w1 having room for it"
     );
 }
+
+#[test]
+fn from_the_fifth_rules_room_freed_for_one_goes_to_the_machine_made_first_not_the_lowest_id() {
+    let mut state = cluster();
+    let mut sequence = 0;
+    for id in ["mch_z", "mch_a"] {
+        done(machine(&mut state, id, None));
+        sequence += 1;
+        by_w1(&mut state, sequence, transition(id, model::Phase::Running));
+    }
+    for id in ["mch_z", "mch_a"] {
+        stop(&mut state, id);
+        sequence += 1;
+        by_w1(&mut state, sequence, transition(id, model::Phase::Stopped));
+    }
+    for id in ["mch_m", "mch_n"] {
+        done(machine(&mut state, id, None));
+    }
+    crate::rules::fifth::raised(&mut state);
+    assert_eq!(
+        state
+            .table::<Machines>()
+            .in_order()
+            .map(|machine| machine.id.as_str())
+            .collect::<Vec<_>>(),
+        ["mch_a", "mch_m", "mch_n", "mch_z"],
+        "the table stands in key order from the raise"
+    );
+    assert_eq!(
+        state
+            .taken_order::<Machines>()
+            .map(|machine| machine.id.as_str())
+            .collect::<Vec<_>>(),
+        ["mch_z", "mch_a", "mch_m", "mch_n"],
+        "and the machines are taken in the order they were made"
+    );
+    start(&mut state, "mch_z");
+    start(&mut state, "mch_a");
+    assert_eq!((on(&state, "mch_z"), on(&state, "mch_a")), (None, None));
+    stop(&mut state, "mch_m");
+    assert_eq!(
+        (on(&state, "mch_z").as_deref(), on(&state, "mch_a")),
+        (Some("w1"), None),
+        "first made, first placed, whatever the keys' order"
+    );
+}
+
+#[test]
+fn from_the_fifth_rules_a_machine_made_again_is_taken_last() {
+    let mut state = cluster();
+    crate::rules::fifth::raised(&mut state);
+    for id in ["mch_z", "mch_a"] {
+        done(machine(&mut state, id, None));
+    }
+    stop(&mut state, "mch_z");
+    by_w1(&mut state, 1, transition("mch_z", model::Phase::Stopped));
+    done(apply_to(
+        &mut state,
+        change(Change::RemoveMachine(proto::RemoveMachine {
+            machine: String::from("mch_z"),
+        })),
+    ));
+    done(apply_to(
+        &mut state,
+        change(Change::RemoveDisk(proto::RemoveDisk {
+            disk: String::from("mch_z-disk"),
+        })),
+    ));
+    done(machine(&mut state, "mch_z", None));
+    assert_eq!(
+        state
+            .taken_order::<Machines>()
+            .map(|machine| machine.id.as_str())
+            .collect::<Vec<_>>(),
+        ["mch_a", "mch_z"]
+    );
+}
