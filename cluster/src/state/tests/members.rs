@@ -289,7 +289,7 @@ fn draining_members_are_found_by_their_membership_and_settle_alone() {
 
 #[test]
 fn members_are_written_byte_for_byte_as_prost_writes_them_and_read_in_their_order() {
-    let rows = vec![worker("w2"), ingress("i1"), worker("w1")];
+    let rows = [worker("w2"), ingress("i1"), worker("w1")];
     let mut rest = proto::State {
         rules: 4,
         ..Default::default()
