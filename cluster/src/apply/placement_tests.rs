@@ -563,3 +563,46 @@ fn a_member_keeps_its_memory_put_away_and_the_room_for_more() {
         (Some(3 << 30), Some(50 << 30))
     );
 }
+
+#[test]
+fn of_workers_with_the_same_room_the_pick_is_the_one_that_joined_first_and_a_rejoin_goes_last() {
+    let mut state = State::default();
+    for name in ["wb", "wc", "wa"] {
+        worker(&mut state, name, 8, 16 << 30);
+    }
+    let need = place::Need {
+        cpus: 1,
+        memory: 1 << 30,
+    };
+    assert_eq!(
+        place::pick(&state, need, None).ok().as_deref(),
+        Some("wb"),
+        "the first joined, not the lowest name"
+    );
+    assert_eq!(
+        place::pick(&state, need, Some("wb")).ok().as_deref(),
+        Some("wc")
+    );
+    for left in [
+        Change::Drain(proto::DrainNode {
+            node: String::from("wb"),
+        }),
+        Change::Leave(proto::LeaveNode {
+            node: String::from("wb"),
+        }),
+    ] {
+        assert!(matches!(apply(&mut state, change(left)), Outcome::Done(_)));
+    }
+    worker(&mut state, "wb", 8, 16 << 30);
+    assert_eq!(
+        place::pick(&state, need, None).ok().as_deref(),
+        Some("wc"),
+        "wb left and joined again: it is now the last"
+    );
+    let order: Vec<&str> = state
+        .table::<Members>()
+        .in_order()
+        .filter_map(member_name)
+        .collect();
+    assert_eq!(order, ["wc", "wa", "wb"]);
+}
