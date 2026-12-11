@@ -523,3 +523,33 @@ test("more than 16 blocks in from is over the limit at the door, after what is n
   expect(await failure(client.port.allocate({ range: "", protocol: "tcp", from }))).toMatchObject({ code: "not-given", field: "range" });
   expect((await client.port.allocate({ range: "public", protocol: "tcp", from: from.slice(1) })).from).toHaveLength(16);
 });
+
+test("a net's rules and names are read before they are counted, net by net, as control's door reads them", async () => {
+  const machine = await aMachine();
+  const network = await client.network.create({});
+  const names = (count: number) => Array.from({ length: count }, (_, at) => `n${at}.internal`);
+  const rules = (count: number) => Array.from({ length: count }, (_, at) => ({ action: "allow" as const, to: "10.0.0.0/8", ports: [1000 + at] }));
+  const unreadable = [{ action: "allow" as const, to: "10.8.0.0/16" }, { action: "allow" as const, to: "nope" }];
+  const image = await client.image.oci("docker.io/library/alpine:3");
+  const create = (net: { names?: string[]; egress?: readonly { action: "allow"; to: string; ports?: number[] }[] }, name?: string) =>
+    client.machine.create({ cpus: 1, memory: GiB(1), from: image, devices: [client.machine.device.net({ network, ...net })], ...(name === undefined ? {} : { name }) });
+  const ruleNotRead = (rule: number, what: string) => ({ code: "rule-not-read", rule, what });
+  const badNames = [...names(15), "a_b"];
+  const pairs: [string, () => Promise<unknown>, Record<string, unknown>][] = [
+    ["create: a rule that is no rule × 17 names", () => create({ egress: unreadable, names: names(17) }), ruleNotRead(1, "to")],
+    ["plug: a rule that is no rule × 17 names", () => client.machine.addDevice(machine, client.machine.device.net({ network, name: "eth9", egress: unreadable, names: names(17) })), ruleNotRead(1, "to")],
+    ["plug on no machine: a rule that is no rule", () => client.machine.addDevice("mch_none", client.machine.device.net({ network, name: "eth9", egress: unreadable })), ruleNotRead(1, "to")],
+    ["create: a port past 65535 × 33 rules", () => create({ egress: [...rules(32), { action: "allow", to: "10.0.0.0/8", ports: [70000] }] }), ruleNotRead(32, "ports")],
+    ["create: 16 names with one that is no name × a 129-long machine name", () => create({ names: badNames }, "n".repeat(129)), { code: "not-a-name", name: "a_b" }],
+    ["create: 17 names with one that is no name", () => create({ names: [...badNames, "x.internal"] }), { code: "over-limit", what: "names" }],
+    ["names on no machine: one that is no name", () => client.machine.setNames("mch_none", "eth0", badNames), { code: "not-a-name", name: "a_b" }],
+    ["egress: 33 rules", () => client.machine.setEgress(machine, machine.devices.find((device) => device.kind === "net")!.name, rules(33)), { code: "over-limit", what: "rules" }],
+    ["egress on no machine: a rule that is no rule × 33 rules", () => client.machine.setEgress("mch_none", "eth0", [...unreadable, ...rules(33)]), ruleNotRead(1, "to")],
+  ];
+  for (const [pair, call, answer] of pairs) {
+    expect([pair, await failure(call())]).toMatchObject([pair, answer]);
+  }
+  const net = machine.devices.find((device) => device.kind === "net")!.name;
+  const set = await client.machine.setNames(machine, net, ["Web.Internal."]);
+  expect(set.devices.find((device) => device.kind === "net" && device.name === net)).toMatchObject({ names: ["web.internal"] });
+});

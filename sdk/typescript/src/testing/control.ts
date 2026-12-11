@@ -20,18 +20,67 @@ const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63, 
 
 const overLimit = (what: string) => new Failed("invalid", "a name, a label or a tag is longer than it may be, or there are too many of something", { what }, "virtax.machine.OverLimit");
 
-/** What control's door refuses of a net's names: more than it may have. */
-function namesWithin(names: readonly string[] | undefined): void {
-  if ((names ?? []).length > limits.names) throw overLimit("WHAT_NAMES");
+/** A net's name as control keeps it, or none when DNS does not allow it: no trailing dot, lower case, labels of letters, digits and hyphens of at most 63, 253 in all. */
+function internalName(name: string): string | undefined {
+  const kept = (name.endsWith(".") ? name.slice(0, -1) : name).replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  const fits = kept.length > 0 && kept.length <= 253 && kept.split(".").every((label) => label.length > 0 && label.length <= 63 && /^[A-Za-z0-9-]+$/.test(label));
+  return fits ? kept : undefined;
 }
 
-/** What control's door refuses of the nets a machine is given, net by net in order: rules counted by their ports, then names, over the limit. */
+/** What control's door refuses of a net's names, as limits.rs's names: more than it may have, then the first that is no name. Answers the names as control keeps them. */
+function namesWithin(names: readonly string[] | undefined): string[] {
+  if ((names ?? []).length > limits.names) throw overLimit("WHAT_NAMES");
+  return (names ?? []).map((name) => {
+    const kept = internalName(name);
+    if (kept === undefined) throw new Failed("invalid", "a name of a net is not one DNS allows: letters, digits, hyphens and dots, labels of at most 63 and 253 in all", { name }, "virtax.machine.NotAName");
+    return kept;
+  });
+}
+
+/** Whether a rule's to is an address block as control's limits.rs reads one: an address, and a prefix no longer than it. */
+function ruleBlock(to: string): boolean {
+  const at = to.indexOf("/");
+  const [address, prefix] = at < 0 ? [to, undefined] : [to.slice(0, at), to.slice(at + 1)];
+  const family = isIP(address);
+  if (family === 0) return false;
+  if (prefix === undefined) return true;
+  if (!/^\+?[0-9]+$/.test(prefix) || Number(prefix) > 255) return false;
+  return Number(prefix) <= (family === 4 ? 32 : 128);
+}
+
+const aPort = (port: unknown): boolean => typeof port === "number" && port >= 1 && port <= 65535;
+
+/** The part of a rule that cannot be read first, in the order a rule has its parts, as control's limits.rs: action, to, protocol, ports. */
+function unread(rule: W): string | undefined {
+  if (typeof rule["action"] === "number") return "WHAT_ACTION";
+  if (!ruleBlock(rule["to"] ?? "")) return "WHAT_TO";
+  if (typeof rule["protocol"] === "number") return "WHAT_PROTOCOL";
+  const ports: W[] = rule["ports"] ?? [];
+  const read = ports.every((one) => {
+    if (one["port_or_range"] === "port") return aPort(one["port"]);
+    if (one["port_or_range"] === "ports") return aPort(one["ports"]?.["from"]) && aPort(one["ports"]?.["to"]) && one["ports"]["from"] <= one["ports"]["to"];
+    return false;
+  });
+  return read ? undefined : "WHAT_PORTS";
+}
+
+/** What control's door refuses of an egress, as limits.rs's rules: the first rule that cannot be read, every rule read before any is counted, then more rules than a net may have, counted by their ports. */
+function rulesWithin(egress: W | null | undefined): void {
+  const rules: W[] | undefined = egress?.["egress"] === "rules" || egress?.["rules"] ? egress?.["rules"]?.["rules"] : undefined;
+  if (!rules) return;
+  rules.forEach((rule, at) => {
+    const what = unread(rule);
+    if (what !== undefined) throw new Failed("invalid", "a part of a rule cannot be read", { rule: at, what }, "virtax.machine.RuleNotRead");
+  });
+  if (rules.reduce((counted, rule) => counted + Math.max(1, (rule["ports"] ?? []).length), 0) > limits.rules) throw overLimit("WHAT_RULES");
+}
+
+/** What control's door refuses of the nets a machine is given, net by net in order, as limits.rs's devices: the net's rules, then its names. */
 function devicesWithin(devices: readonly W[] | undefined): void {
   for (const device of devices ?? []) {
     const net = device["net"];
     if (!net) continue;
-    const rules: W[] | undefined = net["egress"]?.["rules"]?.["rules"];
-    if (rules && rules.reduce((counted, rule) => counted + Math.max(1, (rule["ports"] ?? []).length), 0) > limits.rules) throw overLimit("WHAT_RULES");
+    rulesWithin(net["egress"]);
     namesWithin(net["names"]);
   }
 }
@@ -1022,6 +1071,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Egress": ({ request }) => {
+      rulesWithin(request["egress"]);
       const m = machine(request["machine"]);
       const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
       if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });
@@ -1029,11 +1079,11 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Names": ({ request }) => {
-      namesWithin(request["names"]);
+      const names = namesWithin(request["names"]);
       const m = machine(request["machine"]);
       const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
       if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });
-      net["net"]["names"] = [...(request["names"] ?? [])];
+      net["net"]["names"] = names;
       return m;
     },
     "Machine.Console": (call) =>
