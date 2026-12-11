@@ -400,7 +400,7 @@ const NEVER_CHANGED: &[(&str, &str)] = &[
     ),
     (
         "asked_on",
-        "not reached: it takes a start that waits for a disk another worker holds, a stop, and a start that names another worker before the first lets go",
+        "a machine's entry lives only while it waits, and only a start or a wake writes one, neither of which a waiting machine takes",
     ),
 ];
 
