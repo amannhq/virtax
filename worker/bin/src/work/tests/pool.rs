@@ -495,7 +495,10 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
         "worker-0 makes the disk into its room of the pool",
         |pool| {
             let agreed = pool.agreed();
-            !agreed.making.iter().any(|making| making.disk == "dsk-a")
+            agreed
+                .table::<virtax_cluster::state::Makings>()
+                .get(&String::from("dsk-a"))
+                .is_none()
                 && agreed.volumes.iter().any(|volume| volume.name == "dsk-a")
         },
     )
@@ -537,7 +540,10 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
     .await;
     pool.until("the writer's disk is made", |pool| {
         let agreed = pool.agreed();
-        !agreed.making.iter().any(|making| making.disk == "dsk-b")
+        agreed
+            .table::<virtax_cluster::state::Makings>()
+            .get(&String::from("dsk-b"))
+            .is_none()
             && agreed.volumes.iter().any(|volume| volume.name == "dsk-b")
     })
     .await;
@@ -692,7 +698,10 @@ async fn a_worker_whose_segments_come_and_go_grants_again_where_they_were_given_
     .await;
     pool.until("the disk is made", |pool| {
         let agreed = pool.agreed();
-        !agreed.making.iter().any(|making| making.disk == "dsk-c")
+        agreed
+            .table::<virtax_cluster::state::Makings>()
+            .get(&String::from("dsk-c"))
+            .is_none()
             && agreed.volumes.iter().any(|volume| volume.name == "dsk-c")
     })
     .await;
