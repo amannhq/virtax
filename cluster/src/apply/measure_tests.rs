@@ -79,7 +79,7 @@ fn generated(history: usize, pool: usize) -> State {
             },
         ))))
         .collect();
-    let mut state = proto::State::default();
+    let mut state = State::from(proto::State::default());
     let mut disk_layers: Vec<String> = Vec::new();
     let mut memory_layers: Vec<String> = Vec::new();
     let mut images = Vec::new();
@@ -125,12 +125,16 @@ fn generated(history: usize, pool: usize) -> State {
                 chain.push(link(&layer, is));
                 disk_layers.push(layer);
             }
-            state.volumes.push(proto::Volume {
-                name: disk.clone(),
-                size: 10 << 30,
-                chain,
-                ..Default::default()
-            });
+            assert!(
+                state
+                    .put::<crate::state::Volumes>(proto::Volume {
+                        name: disk.clone(),
+                        size: 10 << 30,
+                        chain,
+                        ..Default::default()
+                    })
+                    .is_ok_and(|before| before.is_none())
+            );
             state.disks.push(model::Disk {
                 id: disk,
                 size: 10 << 30,
@@ -175,7 +179,7 @@ fn generated(history: usize, pool: usize) -> State {
     let (mut points, mut taken) = (Vec::new(), Vec::new());
     for at in 0..POINTS * history {
         let id = format!("pnt_{at:020x}");
-        let of = &state.machines[at % machines];
+        let of = state.machines[at % machines].clone();
         let disks: Vec<String> = blocks(of.shape.as_ref())
             .map(|block| block.disk.clone())
             .collect();
@@ -219,19 +223,27 @@ fn generated(history: usize, pool: usize) -> State {
     }
     let mut sealed: Vec<Option<proto::StoredLayerName>> = Vec::new();
     for layer in &disk_layers {
-        state.layers.push(proto::StoredLayer {
-            layer: named(Name::Disk(layer.clone())),
-            whole: true,
-            here: vec![String::from(WORKERS[0])],
-        });
+        assert!(
+            state
+                .put::<crate::state::Layers>(proto::StoredLayer {
+                    layer: named(Name::Disk(layer.clone())),
+                    whole: true,
+                    here: vec![String::from(WORKERS[0])],
+                })
+                .is_ok_and(|before| before.is_none())
+        );
         sealed.extend((0..SEALED_PER_DISK_LAYER).map(|_| named(Name::Disk(layer.clone()))));
     }
     for layer in &memory_layers {
-        state.layers.push(proto::StoredLayer {
-            layer: named(Name::Memory(layer.clone())),
-            whole: true,
-            here: vec![String::from(WORKERS[0])],
-        });
+        assert!(
+            state
+                .put::<crate::state::Layers>(proto::StoredLayer {
+                    layer: named(Name::Memory(layer.clone())),
+                    whole: true,
+                    here: vec![String::from(WORKERS[0])],
+                })
+                .is_ok_and(|before| before.is_none())
+        );
         sealed.extend((0..SEALED_PER_MEMORY_LAYER).map(|_| named(Name::Memory(layer.clone()))));
     }
     sealed.extend(
@@ -254,12 +266,11 @@ fn generated(history: usize, pool: usize) -> State {
             r#use: Some(r#use),
         });
     }
-    let mut state = crate::state::points::holding_in(
-        crate::state::members::with_members(state, members),
-        points,
-        taken,
-    )
-    .with_places(places);
+    for member in members {
+        assert!(state.put::<crate::state::Members>(member).is_ok());
+    }
+    let mut state = crate::state::points::holding_in(state, points, taken).with_places(places);
+    drop(state.take_touched());
     for image in images {
         let Ok(_) = state.put::<crate::state::Images>(image);
     }
@@ -314,12 +325,15 @@ fn measure_apply_against_the_state_s_size() {
         let mut state = generated(history, pool);
         assert!(matches!(apply_to(&mut state, noop()), Outcome::Done(_)));
         let encoded = state.encode_to_vec();
-        let chains: usize = state.volumes.iter().map(|volume| volume.chain.len()).sum();
+        let chains: usize = crate::apply::listed_volumes(&state)
+            .into_iter()
+            .map(|volume| volume.chain.len())
+            .sum();
         println!(
             "\n{history}x{pool}: {} bytes, {} volumes, {chains} chain layers, {} layers, {} points, {} taken, {} segments",
             encoded.len(),
-            state.volumes.len(),
-            state.layers.len(),
+            state.table::<crate::state::Volumes>().len(),
+            state.table::<crate::state::Layers>().len(),
             state.table::<Points>().len(),
             state.table::<Taken>().len(),
             state.segments().len(),

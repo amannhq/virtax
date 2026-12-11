@@ -4,7 +4,7 @@ use super::{
     Answer, Applied, Is, Phase, Refusal, blocks, disk_layer, given, machine_at, proto,
     settle_drains, worker_at,
 };
-use crate::state::State;
+use crate::state::{State, Volumes};
 
 fn refused(machine: &str, why: &str) -> Refusal {
     proto::NotSwitched {
@@ -64,11 +64,8 @@ fn expected(state: &State, switch: &proto::Switch) -> Result<(), &'static str> {
         return Err("the switch does not name each of the machine's volumes once");
     }
     for told in &switch.volumes {
-        let volume = state
-            .volumes
-            .iter()
-            .find(|volume| volume.name == told.volume)
-            .ok_or("a volume of the machine is not known")?;
+        let volume =
+            super::volume(state, &told.volume).ok_or("a volume of the machine is not known")?;
         if volume.open.as_deref() != Some(switch.from.as_str()) {
             return Err("a volume of the machine is not open on the worker it leaves");
         }
@@ -120,11 +117,7 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
     let carried = machine.from.take();
     let answer = Answer::of(&*machine);
     for told in &switch.volumes {
-        if let Some(volume) = state
-            .volumes
-            .iter_mut()
-            .find(|volume| volume.name == told.volume)
-        {
+        state.update::<Volumes, _>(&String::from(&told.volume), |volume| {
             volume.open = Some(switch.to.clone());
             volume.held = Some(switch.to.clone());
             volume.left = Some(proto::LiveLeft {
@@ -132,7 +125,7 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
                 end: told.end,
                 sequence: told.sequence,
             });
-        }
+        });
         let layer = disk_layer(&told.live);
         state.hand_over(&switch.from, &switch.to, &HashSet::from([layer]));
     }

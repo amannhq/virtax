@@ -2132,6 +2132,9 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
     beside.written_after(whole)
 }
 
+/// The agreed state's field number of its volumes.
+const VOLUMES_FIELD: u32 = 15;
+
 /// The agreed state's field number of its places.
 const PLACES_FIELD: u32 = 16;
 /// The agreed state's field number of the disks being made.
@@ -2143,6 +2146,7 @@ const IMAGES_FIELD: u32 = 22;
 /// type may have no field for.
 #[derive(Default)]
 struct Beside {
+    volumes: Vec<proto::Volume>,
     ranges: Vec<proto::Range>,
     making: Vec<proto::Making>,
     images: Vec<proto::ImageLayer>,
@@ -2158,6 +2162,9 @@ const ZONES_FIELD: u32 = 10;
 impl Beside {
     /// `whole` with these listed after it, at their fields' numbers.
     fn written_after(&self, mut whole: Vec<u8>) -> Vec<u8> {
+        for volume in &self.volumes {
+            prost::encoding::message::encode(VOLUMES_FIELD, volume, &mut whole);
+        }
         for range in &self.ranges {
             prost::encoding::message::encode(RANGES_FIELD, range, &mut whole);
         }
@@ -2197,7 +2204,7 @@ fn stuck_images(state: &mut proto::State, beside: &mut Beside, names: &[&str]) {
             size: 1 << 30,
             ..Default::default()
         });
-        state.volumes.push(proto::Volume {
+        beside.volumes.push(proto::Volume {
             name: disk.clone(),
             size: 1 << 30,
             chain: vec![
@@ -2226,7 +2233,9 @@ fn stuck_images(state: &mut proto::State, beside: &mut Beside, names: &[&str]) {
 /// What a state kept by builds before the refusals that keep them out may
 /// hold beside its places: two images made and named by no volume, so that
 /// both get a fresh name in one pass; two zones, one inside the other; and
-/// every address of a range for ports held by two nodes.
+/// every address of a range for ports held by two nodes. The images'
+/// volumes, makings and layers are given back, to be written at their
+/// fields.
 fn seeded_beside(state: &mut proto::State) -> Beside {
     let mut beside = Beside::default();
     stuck_images(state, &mut beside, &["a", "b", "c"]);

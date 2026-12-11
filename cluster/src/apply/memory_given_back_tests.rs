@@ -214,9 +214,8 @@ fn the_layers_a_merge_replaces_are_given_back_once_nothing_has_them() {
         "the merged layer is kept"
     );
     assert!(
-        state
-            .layers
-            .iter()
+        crate::apply::listed_layers(&state)
+            .into_iter()
             .all(|known| known.layer != Some(memory_layer("m1.a"))),
         "the cluster forgets a layer it gave back"
     );

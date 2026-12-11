@@ -28,7 +28,10 @@ async fn while_reports_pile_up_a_disk_s_writes_wait_and_a_machine_s_memory_does_
             .table::<virtax_cluster::state::Makings>()
             .get(&String::from("dsk-p"))
             .is_none()
-            && agreed.volumes.iter().any(|volume| volume.name == "dsk-p")
+            && agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from("dsk-p"))
+                .is_some()
     })
     .await;
     let writer = Arc::clone(&pool.workers[1]);

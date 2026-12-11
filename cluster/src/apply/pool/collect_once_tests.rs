@@ -8,7 +8,7 @@ use virtax_machine::proto::Phase;
 
 /// The collection as it was at f18a98c6, before it skipped what is empty and
 /// asked each layer once: the reference the cheaper one is compared against.
-fn collect_at_f18a98c6(held: &mut State, members: &HashSet<String>) {
+fn collected_at_f18a98c6(held: &mut State, members: &HashSet<String>) -> Vec<LayerWrite> {
     let mut listed: Vec<proto::Segment> = held.segments().iter().cloned().collect();
     let places: &mut [proto::Segment] = &mut listed;
     let carried: Vec<String> = held
@@ -68,10 +68,12 @@ fn collect_at_f18a98c6(held: &mut State, members: &HashSet<String>) {
         held.table::<Points>().clone(),
         held.table::<Taken>().clone(),
     );
+    let volumes = held.table::<Volumes>().clone();
+    let layers = held.table::<Layers>().clone();
     let images = held.table::<crate::state::Images>().clone();
     let state: &mut proto::State = held;
     let referenced = Referenced::of(Referrers {
-        volumes: &state.volumes,
+        volumes: &volumes,
         images: &images,
         taken: &taken,
         regions: &state.regions,
@@ -99,31 +101,49 @@ fn collect_at_f18a98c6(held: &mut State, members: &HashSet<String>) {
             segment.r#use = Some(Use::Free(proto::segment::Free {}));
         }
     }
-    let used = used_at_f18a98c6(state, places, &referenced);
-    let mut at = 0;
-    state.layers.retain_mut(|known| {
-        let used = used.get(at).copied().unwrap_or(false);
-        at += 1;
-        let Some(layer) = known.layer.as_ref() else {
-            return false;
-        };
-        if used || referenced.holds(layer) {
-            return true;
-        }
-        known.whole = false;
-        !known.here.is_empty()
-    });
+    let used = used_at_f18a98c6(places, &layers, &referenced);
+    let written: Vec<LayerWrite> = layers
+        .in_order()
+        .zip(used)
+        .filter_map(|(known, used)| {
+            let Some(layer) = known.layer.as_ref() else {
+                return Some(LayerWrite::Delete(LayerKey::of(None)));
+            };
+            if used || referenced.holds(layer) {
+                return None;
+            }
+            match known.here.is_empty() {
+                true => Some(LayerWrite::Delete(LayerKey::named(layer))),
+                false => Some(LayerWrite::NotWhole(LayerKey::named(layer))),
+            }
+        })
+        .collect();
     held.list_places_anew(listed);
+    written
+}
+
+/// [`collected_at_f18a98c6`], its writes to the stored layers made.
+fn collect_at_f18a98c6(state: &mut State, members: &HashSet<String>) {
+    let written = collected_at_f18a98c6(state, members);
+    for write in written {
+        match write {
+            LayerWrite::Delete(key) => {
+                state.delete::<Layers>(&key);
+            }
+            LayerWrite::NotWhole(key) => {
+                state.update::<Layers, _>(&key, |known| known.whole = false);
+            }
+        }
+    }
 }
 
 fn used_at_f18a98c6(
-    state: &proto::State,
     places: &[proto::Segment],
+    layers: &Table<Layers>,
     referenced: &Referenced,
 ) -> Vec<bool> {
-    let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = state
-        .layers
-        .iter()
+    let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = layers
+        .in_order()
         .filter_map(|known| known.layer.as_ref())
         .filter(|layer| !referenced.holds(layer))
         .map(|layer| (layer, false))
@@ -135,9 +155,8 @@ fn used_at_f18a98c6(
             }
         }
     }
-    state
-        .layers
-        .iter()
+    layers
+        .in_order()
         .map(|known| {
             known
                 .layer
@@ -209,8 +228,9 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
         .in_order()
         .map(|row| row.hidden.clone())
         .collect();
+    let volumes = start.table::<Volumes>().clone();
     let referenced = Referenced::of(Referrers {
-        volumes: &start.volumes,
+        volumes: &volumes,
         images: start.table::<crate::state::Images>(),
         taken: start.table::<Taken>(),
         regions: &start.regions,
@@ -218,9 +238,8 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
         hidden: &carried,
     });
     seen.unreferenced_layer += u64::from(
-        start
-            .layers
-            .iter()
+        crate::apply::listed_layers(&start)
+            .into_iter()
             .filter_map(|known| known.layer.as_ref())
             .any(|layer| !referenced.holds(layer)),
     );
@@ -454,5 +473,9 @@ fn a_state_with_nothing_taken_and_every_layer_referenced_is_collected_as_before(
     }
     assert!(state.table::<Taken>().is_empty() && state.table::<PointsOn>().is_empty());
     assert_eq!(seen.unreferenced_layer, 0, "every layer is referenced");
-    assert_eq!(state.layers.len(), 40, "both layers of every disk are kept");
+    assert_eq!(
+        state.table::<Layers>().len(),
+        40,
+        "both layers of every disk are kept"
+    );
 }

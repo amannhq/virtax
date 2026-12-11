@@ -130,27 +130,18 @@ pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
     }
 }
 
-pub fn where_open<'a>(
-    state: &proto::State,
-    disks: impl IntoIterator<Item = &'a str>,
-) -> Option<String> {
-    let disks: Vec<&str> = disks.into_iter().collect();
-    state
-        .volumes
-        .iter()
-        .filter(|volume| disks.contains(&volume.name.as_str()))
+pub fn where_open<'a>(state: &State, disks: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    super::volumes_of(state, disks)
+        .into_iter()
         .find_map(|volume| volume.open.clone())
 }
 
 pub fn where_held<'a>(
-    state: &proto::State,
+    state: &State,
     disks: impl IntoIterator<Item = &'a str>,
 ) -> Option<(String, String)> {
-    let disks: Vec<&str> = disks.into_iter().collect();
-    state
-        .volumes
-        .iter()
-        .filter(|volume| disks.contains(&volume.name.as_str()))
+    super::volumes_of(state, disks)
+        .into_iter()
         .find_map(|volume| Some((volume.name.clone(), volume.held.clone()?)))
 }
 

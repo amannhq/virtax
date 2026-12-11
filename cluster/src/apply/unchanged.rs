@@ -61,9 +61,10 @@ fn transition(state: &State, transition: &proto::Transition) -> Option<Answer> {
     let disks: HashSet<&str> = blocks(machine.shape.as_ref())
         .map(|block| block.disk.as_str())
         .collect();
-    let opened = state.volumes.iter().all(|volume| {
-        !disks.contains(volume.name.as_str())
-            || (volume.open.as_ref() == Some(on) && volume.held.as_ref() == Some(on))
+    let opened = disks.iter().all(|disk| {
+        super::volume(state, disk).is_none_or(|volume| {
+            volume.open.as_ref() == Some(on) && volume.held.as_ref() == Some(on)
+        })
     });
     (opened && !drains_settle(state)).then(|| Answer::of(machine))
 }
@@ -103,22 +104,18 @@ fn disk_waiting(state: &proto::State, waiting: &proto::reported::DiskWaiting) ->
     (disk.waiting.as_ref() == why).then(|| Answer::of(disk))
 }
 
-fn layer<'a>(state: &'a proto::State, name: &str) -> Option<&'a proto::StoredLayer> {
-    let layer = memory_layer(name);
-    state
-        .layers
-        .iter()
-        .find(|known| known.layer.as_ref() == Some(&layer))
+fn layer<'a>(state: &'a crate::state::State, name: &str) -> Option<&'a proto::StoredLayer> {
+    super::stored_layer(state, &memory_layer(name))
 }
 
-fn here(state: &proto::State, here: &proto::reported::Here) -> Option<Answer> {
+fn here(state: &crate::state::State, here: &proto::reported::Here) -> Option<Answer> {
     layer(state, &here.here)?
         .here
         .contains(&here.on)
         .then(|| Answer::of(&proto::Noted {}))
 }
 
-fn gone(state: &proto::State, gone: &proto::reported::Gone) -> Option<Answer> {
+fn gone(state: &crate::state::State, gone: &proto::reported::Gone) -> Option<Answer> {
     layer(state, &gone.gone)
         .is_none_or(|known| !known.here.contains(&gone.on))
         .then(|| Answer::of(&proto::Noted {}))

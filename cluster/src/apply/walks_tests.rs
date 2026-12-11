@@ -15,16 +15,18 @@ fn settle_drains_before(state: &mut State) {
         .iter()
         .filter_map(|machine| machine.on.clone())
         .collect();
-    let mut members: Vec<proto::Member> = state.table::<Members>().in_order().cloned().collect();
-    for member in &mut members {
-        if member.membership() == proto::Membership::Draining
-            && member_name(member).is_some_and(|name| !busy.contains(name))
-        {
+    let drained: Vec<String> = state
+        .table::<Members>()
+        .in_order()
+        .filter(|member| member.membership() == proto::Membership::Draining)
+        .filter_map(member_name)
+        .filter(|name| !busy.contains(*name))
+        .map(String::from)
+        .collect();
+    for name in drained {
+        state.update::<Members, _>(&name, |member| {
             member.set_membership(proto::Membership::Drained);
-        }
-    }
-    for member in members {
-        let Ok(_) = state.put::<Members>(member);
+        });
     }
 }
 

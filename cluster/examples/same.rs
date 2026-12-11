@@ -99,8 +99,6 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
         rules,
         machines,
         disks,
-        volumes,
-        layers,
         regions,
         image_names
     );

@@ -129,6 +129,7 @@ pub mod places;
 pub mod points;
 pub mod table;
 pub mod touched;
+pub mod volumes;
 
 pub use access::{
     Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges, OwnNames, PairingByCode,
@@ -164,6 +165,7 @@ pub use table::{
     Paged, Pairs, Table, Untaken, Values,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
+pub use volumes::{LayerKey, Layers, VolumeByHolder, VolumeByLayer, Volumes};
 
 #[cfg(test)]
 pub(crate) mod tests;

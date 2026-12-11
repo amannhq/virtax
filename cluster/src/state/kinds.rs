@@ -20,6 +20,7 @@ use super::places::PoolPlaces;
 use super::points::{Points, Taken};
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
+use super::volumes::{Layers, Volumes};
 use crate::proto;
 
 /// The one list of the kinds held in [`Tables`], one line a kind: its
@@ -212,7 +213,9 @@ held!(
     keys: Table<Keys>,
     challenges: Table<Challenges>,
     accounts: Table<Accounts>,
+    volumes: Table<Volumes>,
     segments: Listed<PoolPlaces>,
+    layers: Table<Layers>,
     taken: Table<Taken>,
     sessions: Table<Sessions>,
     attempts: Table<Attempts>,

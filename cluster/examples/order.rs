@@ -126,8 +126,6 @@ lists!(
     rest:
     machines,
     disks,
-    volumes,
-    layers,
     regions,
 );
 

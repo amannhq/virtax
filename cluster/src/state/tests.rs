@@ -454,8 +454,7 @@ fn around() -> proto::State {
         ..Default::default()
     };
     rest.machines.push(proto::Placed::default());
-    rest.volumes.push(proto::Volume::default());
-    rest.layers.push(proto::StoredLayer::default());
+    rest.disks.push(virtax_machine::proto::Disk::default());
     rest
 }
 
@@ -463,7 +462,7 @@ fn around() -> proto::State {
 fn below() -> proto::State {
     let mut rest = proto::State::default();
     rest.machines.push(proto::Placed::default());
-    rest.volumes.push(proto::Volume::default());
+    rest.disks.push(virtax_machine::proto::Disk::default());
     rest
 }
 
@@ -1656,6 +1655,7 @@ mod maps;
 mod members;
 mod paired;
 mod points;
+mod volumes;
 mod walk;
 mod writes;
 

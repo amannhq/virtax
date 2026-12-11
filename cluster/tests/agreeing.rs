@@ -84,6 +84,21 @@ fn network(id: &str) -> Change {
     }
 }
 
+fn disk(id: &str) -> Change {
+    Change {
+        change: Some(change::Change::CreateDisk(
+            virtax_cluster::proto::CreateDisk {
+                id: id.to_owned(),
+                made: None,
+                size: 1 << 30,
+                described: None,
+                base: format!("{id}-base"),
+                live: format!("{id}-live"),
+            },
+        )),
+    }
+}
+
 async fn propose(cluster: &Cluster, change: Change) -> Position {
     tokio::time::timeout(PATIENCE, async {
         loop {
@@ -738,8 +753,8 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
                     })
                     .collect();
                 let holder = made
-                    .volumes
-                    .iter()
+                    .table::<virtax_cluster::state::Volumes>()
+                    .in_order()
                     .filter(|volume| disks.contains(&volume.name.as_str()))
                     .find_map(|volume| volume.held.clone())?;
                 let other = ["w1", "w2", "w3"].into_iter().find(|worker| *worker != holder)?;
@@ -790,6 +805,7 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         for change in captured_and_taken() {
             propose(&control.cluster, change).await;
         }
+        propose(&control.cluster, disk("dsk-0")).await;
         for disk in ["dsk-a", "dsk-b"] {
             propose(&control.cluster, from_image(disk)).await;
         }
@@ -848,6 +864,16 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             issuers(&leader)
         );
         assert_eq!(
+            learned.table::<virtax_cluster::state::Volumes>(),
+            leader.table::<virtax_cluster::state::Volumes>(),
+            "the snapshot carried every volume"
+        );
+        assert_eq!(
+            learned.table::<virtax_cluster::state::Layers>(),
+            leader.table::<virtax_cluster::state::Layers>(),
+            "the snapshot carried every stored layer"
+        );
+        assert_eq!(
             issuers(&learned),
             issuers(&leader),
             "the snapshot carried every account"
@@ -895,6 +921,55 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             "the learner holds the leader's state whole"
         );
         again.stop.cancel();
+        control.stop.cancel();
+    })
+    .await
+    .expect("the test finishes within two minutes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_node_answers_its_volumes_in_the_order_the_state_lists_them() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let keep = tempfile::tempdir().expect("a directory");
+        let all = addresses(18);
+        let common = common(&all[17..18]);
+        let control = up(&common, 0, keep.path()).await;
+        propose(&control.cluster, disk("dsk-b")).await;
+        propose(&control.cluster, disk("dsk-a")).await;
+        let proof = virtax_cluster::proof::NodeProof::new(common.node_key.as_ref());
+        let channel = virtax_program::tcp_channel(&all[17].to_string(), ports::NODES)
+            .expect("a channel to the control node");
+        let mut nodes = virtax_cluster::proto::nodes_client::NodesClient::with_interceptor(
+            channel,
+            proof.carry(),
+        );
+        let names = |answer: virtax_cluster::proto::VolumesAnswer| -> Vec<String> {
+            answer
+                .volumes
+                .into_iter()
+                .map(|volume| volume.name)
+                .collect()
+        };
+        let every = nodes
+            .volumes(virtax_cluster::proto::VolumesRequest { of: None })
+            .await
+            .expect("the volumes")
+            .into_inner();
+        assert_eq!(
+            names(every),
+            ["dsk-b", "dsk-a"],
+            "as the disks were made, not by name"
+        );
+        let one = nodes
+            .volumes(virtax_cluster::proto::VolumesRequest {
+                of: Some(virtax_cluster::proto::volumes_request::Of::Disk(
+                    String::from("dsk-a"),
+                )),
+            })
+            .await
+            .expect("one volume")
+            .into_inner();
+        assert_eq!(names(one), ["dsk-a"]);
         control.stop.cancel();
     })
     .await

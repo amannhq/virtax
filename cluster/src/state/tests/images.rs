@@ -259,14 +259,12 @@ fn the_next_maker_is_the_first_making_of_the_digest_in_blob_order_not_in_key_ord
 
 #[test]
 fn the_image_of_a_layer_two_images_share_is_the_first_listed_not_the_lowest_digest() {
-    let mut state = State::from(proto::State {
-        volumes: vec![proto::Volume {
-            name: String::from("d1"),
-            chain: vec![proto::ChainLayer {
-                layer: String::from("shared"),
-                is: proto::chain_layer::Is::Frozen as i32,
-            }],
-            ..Default::default()
+    let mut state = State::default();
+    let Ok(_) = state.put::<crate::state::Volumes>(proto::Volume {
+        name: String::from("d1"),
+        chain: vec![proto::ChainLayer {
+            layer: String::from("shared"),
+            is: proto::chain_layer::Is::Frozen as i32,
         }],
         ..Default::default()
     });

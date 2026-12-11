@@ -515,7 +515,10 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
                 .table::<virtax_cluster::state::Makings>()
                 .get(&String::from("dsk-a"))
                 .is_none()
-                && agreed.volumes.iter().any(|volume| volume.name == "dsk-a")
+                && agreed
+                    .table::<virtax_cluster::state::Volumes>()
+                    .get(&String::from("dsk-a"))
+                    .is_some()
         },
     )
     .await;
@@ -560,7 +563,10 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
             .table::<virtax_cluster::state::Makings>()
             .get(&String::from("dsk-b"))
             .is_none()
-            && agreed.volumes.iter().any(|volume| volume.name == "dsk-b")
+            && agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from("dsk-b"))
+                .is_some()
     })
     .await;
     let writer = Arc::clone(&pool.workers[1]);
@@ -718,7 +724,10 @@ async fn a_worker_whose_segments_come_and_go_grants_again_where_they_were_given_
             .table::<virtax_cluster::state::Makings>()
             .get(&String::from("dsk-c"))
             .is_none()
-            && agreed.volumes.iter().any(|volume| volume.name == "dsk-c")
+            && agreed
+                .table::<virtax_cluster::state::Volumes>()
+                .get(&String::from("dsk-c"))
+                .is_some()
     })
     .await;
     let writer = Arc::clone(&pool.workers[1]);

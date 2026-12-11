@@ -62,19 +62,28 @@ fn agreed() -> State {
     };
     machine.set_phase(model::Phase::Running);
     machine.set_wanted(model::Phase::Running);
-    let mut state = State::from(proto::State {
-        rules: 4,
-        machines: vec![machine],
-        disks: ["d1", "c1"]
-            .into_iter()
-            .map(|id| model::Disk {
-                id: String::from(id),
-                size: 1 << 30,
-                ready: id == "d1",
-                ..Default::default()
-            })
-            .collect(),
-        volumes: vec![
+    let mut state = crate::apply::state_of(
+        State::from(proto::State {
+            rules: 4,
+            machines: vec![machine],
+            disks: ["d1", "c1"]
+                .into_iter()
+                .map(|id| model::Disk {
+                    id: String::from(id),
+                    size: 1 << 30,
+                    ready: id == "d1",
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .with_places(vec![
+            held(1, disk_layer("l0")),
+            held(2, disk_layer("l0")),
+            held(3, state_of("p1")),
+            held(4, state_of("p1")),
+        ]),
+        vec![
             proto::Volume {
                 name: String::from("d1"),
                 size: 1 << 30,
@@ -92,18 +101,11 @@ fn agreed() -> State {
                 left: None,
             },
         ],
-        layers: vec![proto::StoredLayer {
+        vec![proto::StoredLayer {
             layer: Some(disk_layer("l0")),
             ..Default::default()
         }],
-        ..Default::default()
-    })
-    .with_places(vec![
-        held(1, disk_layer("l0")),
-        held(2, disk_layer("l0")),
-        held(3, state_of("p1")),
-        held(4, state_of("p1")),
-    ]);
+    );
     let Ok(_) = state.put::<crate::state::ReportedUpTo>(proto::ReportsUpTo {
         node: String::from("w1"),
         incarnation: 5,

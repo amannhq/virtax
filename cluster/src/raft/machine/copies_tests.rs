@@ -425,7 +425,7 @@ async fn what_readers_have_is_the_state_as_applied_after_every_batch_of_a_long_r
                 !state.table::<crate::state::Points>().is_empty(),
                 !state.table::<Carried>().is_empty(),
                 !state.segments().is_empty(),
-                !state.volumes.is_empty(),
+                !state.table::<crate::state::Volumes>().is_empty(),
             ]) {
                 *seen |= there;
             }
