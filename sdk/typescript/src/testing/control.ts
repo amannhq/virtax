@@ -98,7 +98,7 @@ function devicesWithin(devices: readonly W[] | undefined, at: (index: number) =>
 /** What control's apply refuses of a name, labels and tags, in its order: the name, how many labels, a key, a value, how many tags, a tag. */
 function limited(described: W | null | undefined): void {
   if (!described) return;
-  const over = (what: string) => new Failed("invalid", "a name, a label or a tag is longer than it may be, or there are too many of something", { what }, "virtax.machine.OverLimit");
+  const over = overLimit;
   const long = (text: string, most: number) => [...text].length > most;
   if (typeof described["name"] === "string" && long(described["name"], limits.name)) throw over("WHAT_NAME");
   const labels: Record<string, string> | undefined = described["labels"]?.["labels"];
@@ -482,7 +482,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
   const get = (kind: string, map: Map<string, W>, id: string): W => {
     const found = map.get(id);
-    if (!found) throw missing(kind, id);
+    if (!found) throw kind === "port" ? missing(kind, id, "no such public port") : missing(kind, id);
     return found;
   };
 

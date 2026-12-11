@@ -371,7 +371,8 @@ async fn a_gateways_failures_come_as_their_class_with_their_fields() {
         matches!(
             error,
             Error::Invalid(Invalid::OverLimit {
-                what: Limited::From
+                what: Limited::From,
+                ..
             })
         ),
         "{error:?}"

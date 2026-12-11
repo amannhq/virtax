@@ -225,7 +225,8 @@ async fn over_limit_says_which_limit_and_one_this_sdk_does_not_know_comes_untype
         matches!(
             names,
             Error::Invalid(Invalid::OverLimit {
-                what: Limited::Names
+                what: Limited::Names,
+                ..
             })
         ),
         "{names:?}"
