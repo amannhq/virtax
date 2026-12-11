@@ -275,7 +275,7 @@ fn about(what: &What, machine: &MachineId) -> bool {
 }
 
 /// A machine as it changes: [`MachineHandle::watch`](crate::MachineHandle::watch). Read it with
-/// [`next`](Self::next), or as a [`Stream`](tokio_stream::Stream).
+/// [`next`](Self::next), or as a [`Stream`](https://docs.rs/futures-core/latest/futures_core/stream/trait.Stream.html).
 #[derive(Debug)]
 #[must_use = "a watch does nothing unless it is read"]
 pub struct Watch {
