@@ -54,9 +54,8 @@ impl Bytes {
         Self(count as u128 * TIB)
     }
 
-    /// The size in bytes. For a size past 2⁶⁴ − 1 bytes, which only a count can make and no request takes, it is
-    /// 2⁶⁴ − 1: use [`whole`](Self::whole) for such a size, and hand the `Bytes` itself to a request, which refuses
-    /// it rather than send it.
+    /// The size in bytes; past what a `u64` holds it answers `u64::MAX`, and [`whole`](Self::whole) answers the size
+    /// itself.
     #[must_use]
     pub const fn get(self) -> u64 {
         if self.0 > u64::MAX as u128 {
@@ -89,6 +88,7 @@ impl From<u64> for Bytes {
     }
 }
 
+/// The size in bytes; past what a `u64` holds it answers `u64::MAX`, and [`Bytes::whole`] answers the size itself.
 impl From<Bytes> for u64 {
     fn from(bytes: Bytes) -> Self {
         bytes.get()
