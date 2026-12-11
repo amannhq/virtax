@@ -133,6 +133,7 @@ pub mod places;
 pub mod points;
 #[cfg(feature = "keeper-rig")]
 pub mod rig;
+mod streamed;
 pub mod table;
 pub mod taken;
 pub mod touched;
@@ -144,7 +145,7 @@ pub use access::{
     Pairings, SessionByPerson, SessionIndexes, Sessions, Until,
 };
 pub use derived::{Counted, Derived, LayerRef, Unpointed};
-pub use disks::{DiskSettling, DiskWaiting, Disks};
+pub use disks::{DiskByState, DiskSettling, DiskState, DiskWaiting, Disks};
 pub use hosts_secrets_regions::{
     CertificateByAlone, CertificateBySecret, CertificateByState, CertificateIndexes,
     CertificateIssuedByExpiry, Certificates, CredentialBySecret, CredentialIndexes, Credentials,
@@ -159,13 +160,16 @@ pub(crate) use keeper::{KEY_ORDER, Keeper, KeptAt};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::{Refused, State};
 pub use listed::{Beside, Listed, Listing};
-pub use machines::Machines;
+pub use machines::{MachineGivenOn, MachineIndexes, Machines};
 pub use maps::{
     AskOn, AskedOn, ByHidden, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,
     ControlApplies, ControlBuild, ControlBuilds, Entry, PointOn, PointsOn, Pool, PoolSize,
     PoolSizes, Pools,
 };
-pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
+pub use members::{
+    MemberByMembership, MemberIndexes, MemberTakingMachines, Members, is_worker, member_name,
+    takes_machines,
+};
 pub use networks::{
     GatewayByAddress, GatewayByKey, GatewayByMachine, GatewayByRange, GatewayIndexes, Gateways,
     ListenerByAddress, ListenerByName, ListenerIndexes, Listeners, Networks, PortByAddress,
@@ -174,6 +178,7 @@ pub use networks::{
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
 pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
+pub(crate) use streamed::{PIECE_BYTES, Summed, each_row};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{

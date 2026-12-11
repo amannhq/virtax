@@ -2074,6 +2074,7 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
         };
         let mut beside = Beside::default();
         stuck_images(&mut beside, &["b", "a", "c"]);
+        settled_image(&mut beside, "d");
         return beside.written_after(prost::Message::encode_to_vec(&state));
     }
     if !(5..=8).contains(&seed) && seed < 10 {
@@ -2254,6 +2255,45 @@ fn stuck_images(beside: &mut Beside, names: &[&str]) {
     }
 }
 
+/// An image made, named by the frozen layer of a ready disk made from it,
+/// listed after the stuck ones: no settle names it again, so it stays where
+/// it is, and an image the settle moved would come after it.
+fn settled_image(beside: &mut Beside, name: &str) {
+    let digest = format!("sha256:{}", name.repeat(64));
+    let layer = format!("image{name}-1");
+    let disk = format!("dimage-{name}");
+    beside.images.push(proto::ImageLayer {
+        digest,
+        generation: 1,
+        layer: layer.clone(),
+        made: true,
+        size: 1 << 30,
+        says: None,
+        maker: String::new(),
+    });
+    beside.disks.push(model::Disk {
+        id: disk.clone(),
+        size: 1 << 30,
+        ready: true,
+        ..Default::default()
+    });
+    beside.volumes.push(proto::Volume {
+        name: disk.clone(),
+        size: 1 << 30,
+        chain: vec![
+            proto::ChainLayer {
+                layer,
+                is: proto::chain_layer::Is::Frozen as i32,
+            },
+            proto::ChainLayer {
+                layer: format!("{disk}-live"),
+                is: proto::chain_layer::Is::Live as i32,
+            },
+        ],
+        ..Default::default()
+    });
+}
+
 /// What a state kept by builds before the refusals that keep them out may
 /// hold beside its places: two images made and named by no volume, so that
 /// both get a fresh name in one pass; two zones, one inside the other; and
@@ -2394,6 +2434,10 @@ impl Log {
                 self.covered_volumes_out_of_key_order();
                 self.covered_waiting_start(&machine, &on);
                 self.covered_failed_disk_under_ready_point();
+                self.covered_regions(round);
+                self.covered_captures(round);
+                self.covered_hibernations(round);
+                self.covered_freed_layer(round);
             }
         }
     }
@@ -3891,6 +3935,161 @@ impl Log {
                 ..Default::default()
             }),
         }));
+    }
+
+    /// A disk whose base was told whole, so that its places are sealed,
+    /// removed: freeing its layers frees the sealed places too.
+    fn covered_freed_layer(&mut self, round: u64) {
+        let on = WORKERS[0];
+        self.room_on(on);
+        let disk = format!("freed{round}");
+        self.whole_disk(&disk, on);
+        self.push(C::RemoveDisk(proto::RemoveDisk { disk }));
+    }
+
+    /// A running machine's memory told in three regions, in an order that
+    /// is not their places', and then told again in two.
+    fn covered_regions(&mut self, round: u64) {
+        let on = WORKERS[0];
+        self.room_on(on);
+        let disk = format!("regd{round}");
+        self.whole_disk(&disk, on);
+        let machine = self.running_from(&disk, on);
+        let region = |at: u64, step: u64| proto::MemoryRegion {
+            at: at << 30,
+            size: 1 << 30,
+            layers: vec![format!("{machine}-region{round}x{step}")],
+        };
+        let three = vec![region(2, 0), region(0, 1), region(1, 2)];
+        let two = vec![region(1, 3), region(0, 4)];
+        for are in [three, two] {
+            self.report(Reported::Regions(proto::Regions {
+                machine: machine.clone(),
+                are,
+            }));
+        }
+    }
+
+    /// Three captures of one running machine, each told kept, its memory
+    /// whole and the live layer it froze whole, each of the three told last
+    /// in one of them.
+    fn covered_captures(&mut self, round: u64) {
+        let on = WORKERS[0];
+        self.room_on(on);
+        let disk = format!("capd{round}");
+        self.whole_disk(&disk, on);
+        let machine = self.running_from(&disk, on);
+        let mut frozen = format!("{disk}-live");
+        for last in 0..3usize {
+            let point = format!("{}-cap{round}x{last}", machine.replacen('m', "p", 1));
+            self.push(C::CaptureMachine(proto::CaptureMachine {
+                machine: machine.clone(),
+                point: point.clone(),
+                disks: vec![proto::CapturedDisk {
+                    name: String::from("boot"),
+                    disk: format!("{point}-boot"),
+                    live: format!("{point}-live"),
+                }],
+                ..Default::default()
+            }));
+            let memory = format!("{machine}-capmem{round}x{last}");
+            let in_memory = self.grant(memory_layer(&memory), on);
+            self.report(Reported::Taken(proto::TakenHere {
+                point: point.clone(),
+                of: Some(proto::Taken {
+                    memory: vec![proto::MemoryRegion {
+                        at: 0,
+                        size: 1 << 30,
+                        layers: vec![memory.clone()],
+                    }],
+                    disks: Vec::new(),
+                }),
+                machine: String::new(),
+            }));
+            self.captured.push((point.clone(), String::from(on)));
+            let in_frozen = self.grant(disk_layer(&frozen), on);
+            let in_state = self.grant(state_layer(&point), on);
+            let named = |placed: &[proto::Segment]| {
+                Some(proto::Places {
+                    places: placed.iter().map(Log::at).collect(),
+                })
+            };
+            let mut told = vec![
+                (Reported::Kept(point.clone()), named(&in_state)),
+                (Reported::Whole(memory_layer(&memory)), named(&in_memory)),
+                (Reported::Whole(disk_layer(&frozen)), named(&in_frozen)),
+            ];
+            let at_last = told.remove(last);
+            told.push(at_last);
+            for (report, made_of) in told {
+                self.stamped(on, report, made_of);
+            }
+            frozen = format!("{point}-live");
+        }
+    }
+
+    /// Hibernations whose worker tells what it took tied to the machine:
+    /// one called off, one whose machine is stopped before it ends, and one
+    /// hibernated, woken and hibernated again while its first point is still
+    /// held, so that the second point tied to it drops the first.
+    fn covered_hibernations(&mut self, round: u64) {
+        let on = WORKERS[0];
+        self.room_on(on);
+        let taken = |log: &mut Log, machine: &str, step: u64| {
+            let point = format!("{machine}.hibernate.{round}x{step}");
+            log.report(Reported::Taken(proto::TakenHere {
+                point: point.clone(),
+                of: Some(proto::Taken {
+                    memory: vec![proto::MemoryRegion {
+                        at: 0,
+                        size: 1 << 30,
+                        layers: vec![format!("{machine}.mem{round}x{step}")],
+                    }],
+                    disks: Vec::new(),
+                }),
+                machine: String::from(machine),
+            }));
+            point
+        };
+        let hibernate = |log: &mut Log, machine: &str| {
+            log.push(C::HibernateMachine(proto::HibernateMachine {
+                machine: String::from(machine),
+            }));
+        };
+        let mut machines = Vec::new();
+        for k in 0..3 {
+            let disk = format!("hibd{round}x{k}");
+            self.whole_disk(&disk, on);
+            machines.push(self.running_from(&disk, on));
+        }
+        hibernate(self, &machines[0]);
+        let point = taken(self, &machines[0], 1);
+        self.report(Reported::Stayed(proto::reported::Stayed {
+            machine: machines[0].clone(),
+            why: String::from("its state could not be saved"),
+            doing: proto::Doing::Hibernation as i32,
+            point,
+            at: self.time(),
+        }));
+        hibernate(self, &machines[1]);
+        taken(self, &machines[1], 1);
+        self.stopped(&machines[1], on);
+        for step in 1..=2 {
+            hibernate(self, &machines[2]);
+            let point = taken(self, &machines[2], step);
+            let written = self.grant(state_layer(&point), on);
+            self.stamped(
+                on,
+                Reported::Kept(point),
+                Some(proto::Places {
+                    places: written.iter().map(Log::at).collect(),
+                }),
+            );
+            self.transition(&machines[2], model::Phase::Hibernated, on);
+            if step == 1 {
+                self.transition(&machines[2], model::Phase::Running, on);
+            }
+        }
     }
 
     /// Stamped reports a worker sends that are refused for not being its
