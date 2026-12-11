@@ -33,6 +33,26 @@ impl Kind for Networks {
 /// (`apply::hold_addresses`).
 pub struct Ranges;
 
+crate::index!(
+    /// A range by each address it lists as held.
+    pub RangeByAddress on Ranges: String = |range: &proto::Range| range
+        .held
+        .iter()
+        .map(|held| held.address.clone())
+);
+crate::index!(
+    /// A range by each node it lists as holding an address of it.
+    pub RangeByHolder on Ranges: String = |range: &proto::Range| range
+        .held
+        .iter()
+        .map(|held| held.by.clone())
+);
+crate::index!(
+    /// A range by what its addresses are used for.
+    pub RangeByUse on Ranges: i32 = |range: &proto::Range| Some(range.r#use)
+);
+crate::indexes!(pub RangeIndexes for Ranges { RangeByAddress, RangeByHolder, RangeByUse });
+
 impl Field for Ranges {
     const FIELD: &'static str = "ranges";
     type Key = String;
@@ -40,7 +60,7 @@ impl Field for Ranges {
 }
 
 impl Kind for Ranges {
-    type Indexes = NoIndexes;
+    type Indexes = RangeIndexes;
 
     fn key(row: &proto::Range) -> String {
         row.name.clone()
@@ -59,7 +79,20 @@ crate::index!(
         .as_ref()
         .map(|to| to.machine.clone())
 );
-crate::indexes!(pub PortIndexes for Ports { PortByMachine });
+crate::index!(
+    /// A port by its address, its number and its protocol: what an
+    /// allocation may not give again.
+    pub PortByAddress on Ports: (std::net::IpAddr, u32, i32) = |port: &proto::PublicPort| port
+        .address
+        .parse()
+        .ok()
+        .map(|address| (address, port.port, port.protocol))
+);
+crate::index!(
+    /// A port by the range it was taken from.
+    pub PortByRange on Ports: String = |port: &proto::PublicPort| Some(port.range.clone())
+);
+crate::indexes!(pub PortIndexes for Ports { PortByMachine, PortByAddress, PortByRange });
 
 impl Field for Ports {
     const FIELD: &'static str = "ports";
@@ -96,7 +129,26 @@ crate::index!(
         .flat_map(|gateway| gateway.keys.iter())
         .map(|key| key.id.clone())
 );
-crate::indexes!(pub GatewayIndexes for Gateways { GatewayByMachine, GatewayByKey });
+crate::index!(
+    /// A gateway by its address and its port, which it takes over TCP.
+    pub GatewayByAddress on Gateways: (std::net::IpAddr, u32) = |kept: &proto::KeptGateway| kept
+        .gateway
+        .as_ref()
+        .and_then(|gateway| Some((gateway.address.parse().ok()?, gateway.port)))
+);
+crate::index!(
+    /// A gateway by the range it was taken from.
+    pub GatewayByRange on Gateways: String = |kept: &proto::KeptGateway| kept
+        .gateway
+        .as_ref()
+        .map(|gateway| gateway.range.clone())
+);
+crate::indexes!(pub GatewayIndexes for Gateways {
+    GatewayByMachine,
+    GatewayByKey,
+    GatewayByAddress,
+    GatewayByRange,
+});
 
 impl Field for Gateways {
     const FIELD: &'static str = "gateways";
@@ -131,8 +183,25 @@ impl Field for Listeners {
     type Row = proto::Listener;
 }
 
+crate::index!(
+    /// A node that answers DNS by the name it answers as, as a name is
+    /// compared: without its last dot, in lower case.
+    pub ListenerByName on Listeners: String = |listener: &proto::Listener| listener
+        .dns
+        .as_ref()
+        .map(|dns| crate::apply::public::dns_name(&dns.name))
+);
+crate::index!(
+    /// A node that answers DNS by the address it answers on.
+    pub ListenerByAddress on Listeners: std::net::IpAddr = |listener: &proto::Listener| listener
+        .dns
+        .as_ref()
+        .and_then(|dns| dns.address.parse().ok())
+);
+crate::indexes!(pub ListenerIndexes for Listeners { ListenerByName, ListenerByAddress });
+
 impl Kind for Listeners {
-    type Indexes = NoIndexes;
+    type Indexes = ListenerIndexes;
 
     fn key(row: &proto::Listener) -> String {
         row.node.clone()

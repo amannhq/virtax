@@ -340,6 +340,24 @@ message State {
   // From rules 5, the last number given for each kind taken in under one,
   // by the kind's field.
   repeated Counter counted = 42;
+  // From rules 5, the number each of the hosts was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn hosts_taken = 60;
+  // From rules 5, the number each of the zones was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn zones_taken = 61;
+  // From rules 5, the number each of the certificates was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn certificates_taken = 62;
+  // From rules 5, the number each of the stores was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn stores_taken = 63;
+  // From rules 5, the number each of the keys was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn keys_taken = 64;
+  // From rules 5, the number each of the credentials was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn credentials_taken = 65;
 }
 
 // A thing of an ordered kind and the number it was taken in under, counted

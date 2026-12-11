@@ -67,7 +67,8 @@ pub fn read(certificate: &[u8], key: &[u8]) -> Option<Read> {
 }
 
 impl Api {
-    fn secret(&self, secret: &SecretRef) -> Result<Vec<u8>, Status> {
+    /// The secret's value, opened, and the sealed value it was opened from.
+    fn secret(&self, secret: &SecretRef) -> Result<(Vec<u8>, Vec<u8>), Status> {
         let missing = || {
             refused(&NoSuchSecret {
                 secret: Some(secret.clone()),
@@ -82,7 +83,9 @@ impl Api {
         let key = self.cluster.common().kek.as_ref().ok_or_else(|| {
             Status::failed_precondition("the configuration has no kek to keep secrets with")
         })?;
-        virtax_cluster::kek::open(key, sealed).map_err(|error| Status::internal(error.to_string()))
+        let opened = virtax_cluster::kek::open(key, sealed)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        Ok((opened, sealed.clone()))
     }
 }
 
@@ -97,7 +100,9 @@ impl Service for Api {
         crate::given::Given::given(&request)?;
         let certificate = request.certificate.unwrap_or_default();
         let key = request.key.unwrap_or_default();
-        let read = read(&self.secret(&certificate)?, &self.secret(&key)?).ok_or_else(|| {
+        let (certificate_pem, certificate_read) = self.secret(&certificate)?;
+        let (key_pem, key_read) = self.secret(&key)?;
+        let read = read(&certificate_pem, &key_pem).ok_or_else(|| {
             refused(&NotACertificate {
                 certificate: Some(certificate.clone()),
                 key: Some(key.clone()),
@@ -114,6 +119,8 @@ impl Service for Api {
                 nanos: 0,
             }),
             described: request.described,
+            certificate_read,
+            key_read,
         }))
         .await
         .map(Response::new)
@@ -159,8 +166,7 @@ impl Service for Api {
         Ok(Response::new(ListAnswer {
             certificates: self
                 .state()
-                .table::<virtax_cluster::state::Certificates>()
-                .in_order()
+                .taken_order::<virtax_cluster::state::Certificates>()
                 .filter_map(|kept| kept.certificate.clone())
                 .filter(|certificate| {
                     request.issuer.as_ref().is_none_or(|issuer| {
