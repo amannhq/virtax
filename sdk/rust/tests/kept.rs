@@ -47,3 +47,39 @@ async fn a_ttl_of_nothing_given_is_still_refused_with_controls_words() {
     );
     assert_eq!(refused.to_string(), "the request leaves out ttl");
 }
+
+#[tokio::test]
+async fn what_is_left_out_is_named_in_controls_order_zone_name_values_then_ttl() {
+    let (_fake, client) = Fake::start().await;
+    let zone = client.zone("zon_1");
+    let no_values: [&str; 0] = [];
+    let refused = zone
+        .set("www", RecordKind::A, no_values)
+        .ttl(Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.to_string(), "the request leaves out values");
+    let refused = zone.set("", RecordKind::A, no_values).await.unwrap_err();
+    assert_eq!(refused.to_string(), "the request leaves out name");
+}
+
+#[tokio::test]
+async fn the_last_ttl_given_wins_and_a_reused_builder_without_one_sends_five_minutes() {
+    let (fake, client) = Fake::start().await;
+    let setting = client
+        .zone("zon_1")
+        .set("www", RecordKind::A, ["192.0.2.1"]);
+    setting
+        .clone()
+        .ttl(Duration::from_secs(60))
+        .ttl(Duration::from_secs(120))
+        .await
+        .unwrap();
+    setting.await.unwrap();
+    let ttls: Vec<u64> = fake
+        .asked::<z::SetRequest>("Zone.Set")
+        .into_iter()
+        .map(|set| set.ttl)
+        .collect();
+    assert_eq!(ttls, [120, 300]);
+}

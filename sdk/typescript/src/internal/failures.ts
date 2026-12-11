@@ -191,6 +191,7 @@ export const known = new Set([
   "not-in-range",
   "not-for-ports",
   "port-not-given",
+  "not-a-port",
   "not-in-zone",
   "no-issuer",
   "not-covered",

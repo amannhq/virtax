@@ -34,11 +34,11 @@ async function failure(promise: Promise<unknown>): Promise<unknown> {
   return (caught as VirtaxError).failure;
 }
 
-test("a host that passes TLS through and is given a certificate is refused for that first, before its name, its machine or its port", async () => {
+test("a host that passes TLS through and is given a certificate is refused for that first, before its name and its machine", async () => {
   const machine = await aMachine();
   await client.host.create({ hostname: "taken.example.com", to: { machine, port: 80 } });
   const certificate = await client.certificate.issue({ hostnames: ["taken.example.com"], issuer: "internal" });
-  expect(await failure(client.host.create({ hostname: "taken.example.com", mode: "pass", certificate, to: { machine: "mch_none", port: 70000 } }))).toMatchObject({
+  expect(await failure(client.host.create({ hostname: "taken.example.com", mode: "pass", certificate, to: { machine: "mch_none", port: 80 } }))).toMatchObject({
     class: "invalid",
     code: "unneeded-certificate",
     message: "a host that passes TLS through has no certificate",
@@ -390,6 +390,38 @@ test("gateways are listed whole, and as none for a range or a machine that has n
   expect(await client.gateway.list({ range: "nowhere" })).toEqual([]);
   expect(await client.gateway.list({ machine: none })).toEqual([]);
   expect(await client.gateway.list({ machine: "mch_none" })).toEqual([]);
+});
+
+test("a number that is not a port is refused where it arrives, as the spec's NotAPort, with what was asked; a port of nothing is not given", async () => {
+  const machine = await aMachine();
+  const port = await client.port.allocate({ range: "public", protocol: "tcp" });
+  const host = await client.host.create({ hostname: "app.example.com", to: { machine, port: 80 } });
+  const notAPort = { class: "invalid", code: "not-a-port", message: "this is not a port, or not a span of ports" };
+  for (const [asked, said] of [
+    [65536, { port: 65536 }],
+    [70000, { port: 70000 }],
+    [{ from: 100, to: 50 }, { ports: { from: 100, to: 50 } }],
+    [{ from: 65000, to: 65536 }, { ports: { from: 65000, to: 65536 } }],
+  ] as const) {
+    expect(await failure(client.port.allocate({ range: "nowhere", protocol: "tcp", port: asked }))).toEqual({ ...notAPort, ...said });
+    expect(await failure(client.gateway.create({ range: "nowhere", port: asked }))).toEqual({ ...notAPort, ...said });
+  }
+  for (const number of [65536, 70000]) {
+    const said = { ...notAPort, port: number };
+    expect(await failure(client.port.allocate({ range: "nowhere", protocol: "tcp", to: { machine: "mch_none", net: "main", port: number } }))).toEqual(said);
+    expect(await failure(client.port.point("prt_none", { machine: "mch_none", net: "main", port: number }))).toEqual(said);
+    expect(await failure(client.host.create({ hostname: "app.example.com", mode: "pass", certificate: { issuer: "nobody" }, to: { machine: "mch_none", port: number } }))).toEqual(said);
+    expect(await failure(client.host.point("hst_none", { machine: "mch_none", port: number }))).toEqual(said);
+  }
+  expect(await failure(client.port.allocate({ range: "public", protocol: "tcp", port: 70000, to: { machine, net: "main", port: 0 } }))).toMatchObject({ code: "not-given", field: "to.port" });
+  expect(await failure(client.port.point(port, { machine, net: "main", port: 0 }))).toMatchObject({ code: "not-given", field: "to.port" });
+  expect(await failure(client.host.create({ hostname: "b.example.com", to: { machine, port: 0 } }))).toMatchObject({ code: "not-given", field: "to.port" });
+  expect(await failure(client.host.point(host, { machine, port: 0 }))).toMatchObject({ code: "not-given", field: "to.port" });
+  expect(await failure(client.gateway.create({ range: "public", port: { from: 0, to: 70000 } }))).toMatchObject({ code: "not-given", field: "port.ports.from" });
+  const net = machine.devices.find((device) => device.kind === "net")!.name;
+  expect((await client.port.allocate({ range: "public", protocol: "tcp", port: { from: 65000, to: 65535 }, to: { machine, net, port: 65535 } })).port).toBe(65000);
+  expect((await client.port.point(port, { machine, net, port: 65535 })).to?.port).toBe(65535);
+  expect((await client.host.point(host, { machine, port: 1 })).to).toEqual({ machine: machine.id, port: 1 });
 });
 
 const ED = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIItzvmlY9NWBDhOylN/2CYJ2xtsX/BAlFi7eLQaXgMzf";

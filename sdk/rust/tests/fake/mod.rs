@@ -1037,13 +1037,21 @@ impl api::zone::zone_server::Zone for Fake {
     ) -> Result<Response<cluster::Zone>, Status> {
         let set = request.into_inner();
         self.state.asked("Zone.Set", &set)?;
-        if set.ttl == 0 {
+        let left_out = [
+            ("zone", set.zone.is_empty()),
+            ("name", set.name.is_empty()),
+            ("values", set.values.is_empty()),
+            ("ttl", set.ttl == 0),
+        ]
+        .into_iter()
+        .find_map(|(field, missing)| missing.then_some(field));
+        if let Some(field) = left_out {
             return Err(failure(
                 Code::InvalidArgument,
-                "the request leaves out ttl",
+                &format!("the request leaves out {field}"),
                 "virtax.NotGiven",
                 virtax_machine::refused::NotGiven {
-                    field: "ttl".into(),
+                    field: field.into(),
                 }
                 .encode_to_vec(),
             ));
