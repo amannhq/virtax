@@ -8,6 +8,11 @@ function read(typed: string): number | undefined {
   return whole.test(trimmed) ? Number(trimmed) : undefined;
 }
 
+function fitting(value: number | undefined, least: number | undefined, most: number | undefined): number | undefined {
+  if (value === undefined || (least !== undefined && value < least) || (most !== undefined && value > most)) return undefined;
+  return value;
+}
+
 export function NumberField({
   label,
   holds,
@@ -33,8 +38,8 @@ export function NumberField({
   const [room, setRoom] = useState(0);
   const unitRef = useRef<HTMLSpanElement>(null);
 
-  if (read(typed) !== holds) {
-    setTyped(holds === undefined ? "" : String(holds));
+  if (holds !== undefined && read(typed) !== holds) {
+    setTyped(String(holds));
   }
 
   useLayoutEffect(() => {
@@ -55,7 +60,7 @@ export function NumberField({
 
   const change = (next: string) => {
     setTyped(next);
-    set(read(next));
+    set(fitting(read(next), least, most));
   };
 
   return (
