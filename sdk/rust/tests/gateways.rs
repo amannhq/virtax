@@ -7,7 +7,7 @@ use std::error::Error as _;
 use fake::{Fake, failure};
 use prost::Message;
 use tonic::Code;
-use virtax::{Error, Exhausted, Invalid, Limited, MachineId, Missing, Ports, Transport};
+use virtax::{Conflict, Error, Exhausted, Invalid, Limited, MachineId, Missing, Ports, Transport};
 use virtax_client::api::gateway as api;
 use virtax_cluster_proto as c;
 use virtax_machine::proto as model;
@@ -427,4 +427,78 @@ async fn a_gateway_and_a_key_are_the_same_json_as_the_apis() {
     same(serde_json::to_value(&authorized).unwrap(), &|| {
         virtax_client::shape::answer(&key(), "virtax.cluster.SshKey")
     });
+}
+
+#[tokio::test]
+async fn no_gateway_no_key_and_a_key_twice_come_typed_with_their_fields() {
+    let (fake, client) = Fake::start().await;
+    fake.fail(
+        "Gateway.Get",
+        failure(
+            Code::NotFound,
+            "no such gateway",
+            "virtax.cluster.NoSuchGateway",
+            c::NoSuchGateway {
+                gateway: "gtw_9".into(),
+            }
+            .encode_to_vec(),
+        ),
+    );
+    let error = client.gateway("gtw_9").get().await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Missing(Missing::NoSuchGateway { gateway }) if gateway.as_str() == "gtw_9"),
+        "{error:?}"
+    );
+    assert_eq!(error.to_string(), "no such gateway (gateway gtw_9)");
+
+    fake.fail(
+        "Gateway.Revoke",
+        failure(
+            Code::NotFound,
+            "the gateway has no such key",
+            "virtax.cluster.NoSuchSshKey",
+            c::NoSuchSshKey {
+                key: "ssk_9".into(),
+            }
+            .encode_to_vec(),
+        ),
+    );
+    let error = client.gateway("gtw_1").revoke("ssk_9").await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Missing(Missing::NoSuchSshKey { key }) if key.as_str() == "ssk_9"),
+        "{error:?}"
+    );
+    assert_eq!(error.to_string(), "the gateway has no such key (key ssk_9)");
+
+    fake.fail(
+        "Gateway.Authorize",
+        failure(
+            Code::FailedPrecondition,
+            "the gateway has this key already",
+            "virtax.cluster.KeyTwice",
+            c::KeyTwice {
+                key: "ssk_1".into(),
+            }
+            .encode_to_vec(),
+        ),
+    );
+    let error = client.gateway("gtw_1").authorize(KEY).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Conflict(Conflict::KeyTwice { key }) if key.as_str() == "ssk_1"),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "the gateway has this key already (key ssk_1)"
+    );
+
+    #[cfg(feature = "serde")]
+    assert_eq!(
+        serde_json::to_value(&error).unwrap(),
+        serde_json::json!({
+            "failure": "conflict",
+            "reason": "the gateway has this key already",
+            "key": "ssk_1"
+        })
+    );
 }

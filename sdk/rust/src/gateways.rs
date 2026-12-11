@@ -167,7 +167,7 @@ impl Gateways {
     ///
     /// # Errors
     ///
-    /// When there is no gateway of this id, or the control API cannot answer.
+    /// [`Missing::NoSuchGateway`](crate::Missing::NoSuchGateway) when there is none of this id.
     pub async fn get(&self, id: impl Into<GatewayId>) -> Result<Gateway, Error> {
         let request = api::GetRequest {
             gateway: id.into().into(),
@@ -204,7 +204,7 @@ impl GatewayHandle {
     ///
     /// # Errors
     ///
-    /// When there is no gateway of this id, or the control API cannot answer.
+    /// [`Missing::NoSuchGateway`](crate::Missing::NoSuchGateway) when there is none of this id.
     pub async fn get(&self) -> Result<Gateway, Error> {
         self.client.gateways().get(&self.id).await
     }
@@ -254,6 +254,9 @@ impl GatewayHandle {
 
     /// Lets one more key sign in at the gateway: a public key in OpenSSH's one-line form, such as `ssh-ed25519 AAAA…`,
     /// with or without a comment.
+    ///
+    /// Awaited, it fails with [`Conflict::KeyTwice`](crate::Conflict::KeyTwice) when the gateway has the key already,
+    /// and [`Invalid::NotAKey`](crate::Invalid::NotAKey) when it is not a public key in that form.
     pub fn authorize(&self, key: impl Into<String>) -> Authorize {
         Authorize {
             client: self.client.clone(),
@@ -270,7 +273,8 @@ impl GatewayHandle {
     ///
     /// # Errors
     ///
-    /// When the gateway has no such key, or there is no gateway of this id.
+    /// [`Missing::NoSuchSshKey`](crate::Missing::NoSuchSshKey) when the gateway has no such key, and
+    /// [`Missing::NoSuchGateway`](crate::Missing::NoSuchGateway) when there is no gateway of this id.
     pub async fn revoke(&self, key: impl Into<SshKeyId>) -> Result<SshKeyId, Error> {
         let request = api::RevokeRequest {
             gateway: self.id.clone().into(),
@@ -285,7 +289,7 @@ impl GatewayHandle {
     ///
     /// # Errors
     ///
-    /// When there is no gateway of this id, or the control API cannot answer.
+    /// [`Missing::NoSuchGateway`](crate::Missing::NoSuchGateway) when there is none of this id.
     pub async fn remove(&self) -> Result<GatewayId, Error> {
         let request = api::RemoveRequest {
             gateway: self.id.clone().into(),

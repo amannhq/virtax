@@ -518,6 +518,8 @@ fn missing<M: SerializeMap>(failure: &Missing, out: &mut Object<M>) -> Result<()
         Missing::NoSuchNode { node } => out.field("node", node),
         Missing::NoSuchRange { range } => out.field("range", range),
         Missing::NoSuchPort { port } => out.field("port", port),
+        Missing::NoSuchGateway { gateway } => out.field("gateway", gateway),
+        Missing::NoSuchSshKey { key } => out.field("key", key),
         Missing::NoSuchHost { host } => out.field("host", host),
         Missing::NoSuchZone { zone } => out.field("zone", zone),
         Missing::NoSuchRecord { name, kind } => {
@@ -602,6 +604,7 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
             out.maybe("network", network.as_ref())?;
             out.maybe("address", address.as_ref())
         }
+        Conflict::KeyTwice { key } => out.field("key", key),
         Conflict::Other { .. } => Ok(()),
     }
 }

@@ -32,8 +32,8 @@ use virtax_control_api as api;
 use virtax_machine::proto as model;
 
 use crate::ids::{
-    CertificateId, CredentialId, DiskId, HostId, IssuerName, MachineId, NetworkId, NodeName,
-    PointId, PortId, RangeName, StoreId, ZoneId,
+    CertificateId, CredentialId, DiskId, GatewayId, HostId, IssuerName, MachineId, NetworkId,
+    NodeName, PointId, PortId, RangeName, SshKeyId, StoreId, ZoneId,
 };
 use crate::machine::{Most, Phase, SecretRef};
 use crate::units::Bytes;
@@ -652,6 +652,16 @@ pub enum Missing {
         /// The id given.
         port: PortId,
     },
+    /// No such SSH gateway.
+    NoSuchGateway {
+        /// The id given.
+        gateway: GatewayId,
+    },
+    /// The SSH gateway has no such key.
+    NoSuchSshKey {
+        /// The id given.
+        key: SshKeyId,
+    },
     /// No such host.
     NoSuchHost {
         /// The id given.
@@ -704,6 +714,8 @@ impl Missing {
             Self::NoSuchNode { .. } => "no such node",
             Self::NoSuchRange { .. } => "no such range",
             Self::NoSuchPort { .. } => "no such public port",
+            Self::NoSuchGateway { .. } => "no such gateway",
+            Self::NoSuchSshKey { .. } => "the gateway has no such key",
             Self::NoSuchHost { .. } => "no such host",
             Self::NoSuchZone { .. } => "no such zone",
             Self::NoSuchRecord { .. } => "the zone has no such record",
@@ -730,6 +742,8 @@ impl fmt::Display for Missing {
             Self::NoSuchNode { node } => Said::new(self.reason()).field("node", node),
             Self::NoSuchRange { range } => Said::new(self.reason()).field("range", range),
             Self::NoSuchPort { port } => Said::new(self.reason()).field("port", port),
+            Self::NoSuchGateway { gateway } => Said::new(self.reason()).field("gateway", gateway),
+            Self::NoSuchSshKey { key } => Said::new(self.reason()).field("key", key),
             Self::NoSuchHost { host } => Said::new(self.reason()).field("host", host),
             Self::NoSuchZone { zone } => Said::new(self.reason()).field("zone", zone),
             Self::NoSuchRecord { name, kind } => Said::new(self.reason())
@@ -922,6 +936,11 @@ pub enum Conflict {
         /// The address a net already has in it, when that is why.
         address: Option<String>,
     },
+    /// The SSH gateway has this key already.
+    KeyTwice {
+        /// The key it has.
+        key: SshKeyId,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -985,6 +1004,7 @@ impl Conflict {
             Self::RangeTaken { .. } => {
                 "the range shares addresses with another network's range, or holds an address a net already has"
             }
+            Self::KeyTwice { .. } => "the gateway has this key already",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1061,6 +1081,7 @@ impl fmt::Display for Conflict {
                 .field("range", range)
                 .maybe("network", network.as_ref())
                 .maybe("address", address.as_ref()),
+            Self::KeyTwice { key } => Said::new(self.reason()).field("key", key),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1762,6 +1783,20 @@ fn known(name: &str, bytes: &[u8]) -> Option<Error> {
             Error::Missing(Missing::NoSuchPort {
                 port: it.port.into(),
             })
+        }
+        "virtax.cluster.NoSuchGateway" => {
+            let it: cluster::NoSuchGateway = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchGateway {
+                gateway: it.gateway.into(),
+            })
+        }
+        "virtax.cluster.NoSuchSshKey" => {
+            let it: cluster::NoSuchSshKey = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchSshKey { key: it.key.into() })
+        }
+        "virtax.cluster.KeyTwice" => {
+            let it: cluster::KeyTwice = decoded(bytes)?;
+            Error::Conflict(Conflict::KeyTwice { key: it.key.into() })
         }
         "virtax.cluster.NoSuchHost" => {
             let it: cluster::NoSuchHost = decoded(bytes)?;
