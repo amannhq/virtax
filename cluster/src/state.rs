@@ -135,8 +135,8 @@ pub mod volumes;
 
 pub use access::{
     AttemptByUntil, AttemptIndexes, Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges,
-    OwnNames, PairingByCode, PairingByUntil, PairingIndexes, Pairings, SessionByPerson,
-    SessionIndexes, Sessions, Until,
+    OwnNameByCertificate, OwnNameIndexes, OwnNames, PairingByCode, PairingByUntil, PairingIndexes,
+    Pairings, SessionByPerson, SessionIndexes, Sessions, Until,
 };
 pub use derived::{Counted, Derived, LayerRef, Unpointed};
 pub use disks::{DiskSettling, DiskWaiting, Disks};
