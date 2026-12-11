@@ -1249,3 +1249,87 @@ fn a_reason_two_records_give_is_said_once() {
         "an installed file that is not the release's own: none is recorded, virtax-worker.service inactive"
     );
 }
+
+#[test]
+fn a_run_waits_while_another_holds_the_state_s_lock_and_makes_nothing_meanwhile() {
+    let parent = TempDir::new().expect("a directory");
+    let dir = parent.path().join("state");
+    let held = std::fs::File::open(parent.path()).expect("the parent opens");
+    held.lock().expect("a run that stopped holds the lock");
+    let (done, finished) = std::sync::mpsc::channel();
+    let waiting = {
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            let state = ClusterState::load_or_init(&dir, true);
+            let _ = done.send(());
+            state
+        })
+    };
+    assert!(
+        finished
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "the run waits while the lock is held"
+    );
+    assert_eq!(
+        names(parent.path()),
+        Vec::<String>::new(),
+        "nothing is made meanwhile"
+    );
+    drop(held);
+    let state = waiting
+        .join()
+        .expect("the run ends")
+        .expect("it makes the state once the lock is let go");
+    let again = ClusterState::load_or_init(&dir, true).expect("whole");
+    assert!(again.kek == state.kek);
+}
+
+#[test]
+fn stale_asides_of_the_authority_are_removed_when_it_is_made() {
+    let parent = TempDir::new().expect("a directory");
+    let dir = parent.path().join("state");
+    ClusterState::load_or_init(&dir, false).expect("a state without an authority");
+    let other = state_with(&"c3".repeat(32), &"d4".repeat(32));
+    std::fs::write(
+        dir.join(".ca.pem.new-0011223344556677"),
+        other.ca_cert_pem.as_deref().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".ca-key.pem.new-8899aabbccddeeff"),
+        other.ca_key_pem.as_deref().unwrap(),
+    )
+    .unwrap();
+    let state = ClusterState::load_or_init(&dir, true).expect("the authority is made");
+    assert!(
+        state.ca_cert_pem != other.ca_cert_pem,
+        "a new pair, not the stale one"
+    );
+    assert_eq!(names(&dir), ["ca-key.pem", "ca.pem", "kek", "node-key"]);
+}
+
+#[test]
+fn a_cut_authority_is_finished_with_the_aside_that_belongs_and_the_others_are_removed() {
+    let parent = TempDir::new().expect("a directory");
+    let dir = parent.path().join("state");
+    ClusterState::load_or_init(&dir, false).expect("a state without an authority");
+    assert!(
+        ClusterState::load_or_make(&dir, true, &Recorded::new(Some(5))).is_err(),
+        "the run is cut at the second put"
+    );
+    let other = state_with(&"c3".repeat(32), &"d4".repeat(32));
+    std::fs::write(
+        dir.join(".ca.pem.new-0000000000000000"),
+        other.ca_cert_pem.as_deref().unwrap(),
+    )
+    .unwrap();
+    let key = std::fs::read(dir.join("ca-key.pem")).unwrap();
+    let state = ClusterState::load_or_init(&dir, true).expect("the cut is finished");
+    assert!(state.ca_key_pem.as_deref().map(str::as_bytes) == Some(key.as_slice()));
+    assert!(
+        state.ca_cert_pem != other.ca_cert_pem,
+        "the aside that belongs is put in place"
+    );
+    assert_eq!(names(&dir), ["ca-key.pem", "ca.pem", "kek", "node-key"]);
+}

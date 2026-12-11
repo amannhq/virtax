@@ -284,6 +284,12 @@ impl ClusterState {
                 steps
                     .sync_dir(&real)
                     .with_context(|| format!("failed to sync {}", real.display()))?;
+                for stale in asides(&real, AUTHORITY_KEY)
+                    .into_iter()
+                    .chain(asides(&real, CERTIFICATE))
+                {
+                    let _ = fs::remove_file(stale);
+                }
                 (Some(certificate), Some(key))
             }
             (true, Authority::Absent) => {
