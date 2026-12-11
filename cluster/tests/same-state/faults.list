@@ -1,7 +1,7 @@
 # The harness's own seeded faults, one a line: name|file|what it does|perl substitution
 # (a substitution that begins with 0, is applied once). A pull request adds its own
 # beside these as cluster/tests/same-state/faults.d/<name>.list, in the same form.
-retain-one-too-many|cluster/src/apply.rs|a disk's removal drops one more volume|s/state\.volumes\.retain\(\|volume\| volume\.name != change\.disk\);/state.volumes.retain(|volume| volume.name != change.disk); if !state.volumes.is_empty() { state.volumes.remove(0); }/
+retain-one-too-many|cluster/src/apply.rs|a disk's removal drops one more volume|s/(    state\.delete::<Volumes>\(&change\.disk\);\n)/$1    let first = state.table::<Volumes>().in_order().next().map(|volume| volume.name.clone());\n    if let Some(first) = first {\n        state.delete::<Volumes>(\&first);\n    }\n/
 push-before-last|cluster/src/apply.rs|a new machine lands before the last one|s/state\.machines\.push\(machine\.clone\(\)\);/{ let last = state.machines.len().saturating_sub(1); state.machines.insert(last, machine.clone()); }/
 write-to-neighbour|cluster/src/apply.rs|a disk grown writes its neighbour's size|s/state\.disks\[at\]\.size = change\.size;/{ let at = if at + 1 < state.disks.len() { at + 1 } else { at }; state.disks[at].size = change.size; }/
 stale-position|cluster/src/apply.rs|a node that leaves takes out the one before it|s/    state\.delete::<Members>\(&change\.node\);/    let before = state\n        .table::<Members>()\n        .in_order()\n        .filter_map(crate::state::members::member_name)\n        .take_while(|name| *name != change.node)\n        .last()\n        .map_or_else(|| change.node.clone(), String::from);\n    state.delete::<Members>(\&before);/
