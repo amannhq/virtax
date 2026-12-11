@@ -85,7 +85,7 @@ async fn control_node(keep: &std::path::Path) -> std::sync::Arc<virtax_cluster::
         "controls = [{{ name = \"ctl-0\", at = \"{address}\" }}]\nkek = \"kek\"\nnode_key = \"node\""
     ))
     .expect("the configuration reads");
-    let cluster = std::sync::Arc::new(
+    std::sync::Arc::new(
         virtax_cluster::Cluster::start(
             virtax_cluster::Node::Control(common.controls[0].clone()),
             common,
@@ -93,8 +93,7 @@ async fn control_node(keep: &std::path::Path) -> std::sync::Arc<virtax_cluster::
         )
         .await
         .expect("the node starts"),
-    );
-    cluster
+    )
 }
 
 /// A worker that never runs, and a machine on it captured at `pnt_b` and
