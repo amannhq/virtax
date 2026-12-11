@@ -354,7 +354,7 @@ fn joined(name: &str) -> Change {
             name: name.to_owned(),
             at: String::from("10.0.0.9"),
             kind: kind as i32,
-            applies: None,
+            applies: Some(virtax_cluster::proto::Applies { from: 1, to: 4 }),
         })),
     }
 }
@@ -498,7 +498,15 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
                 .cloned()
                 .collect()
         };
-        assert_eq!(members(&leader).len(), 2);
+        let names: Vec<String> = members(&leader)
+            .iter()
+            .filter_map(virtax_cluster::state::member_name)
+            .map(String::from)
+            .collect();
+        assert!(
+            names.ends_with(&[String::from("worker-9"), String::from("ingress-9")]),
+            "{names:?}"
+        );
         assert_eq!(
             members(&learned),
             members(&leader),
