@@ -237,6 +237,7 @@ fn made_view(
         ingresses: made.ingresses.made::<Members>(state, ingress),
         own_names: made.own_names.made::<OwnNames>(state, own_name),
         at: 0,
+        keyed: virtax_cluster::rules::fifth(state),
     }
 }
 

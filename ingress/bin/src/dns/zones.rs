@@ -66,7 +66,7 @@ impl Authority {
         let mut zones: Vec<Served> = view
             .zones
             .iter()
-            .filter_map(|zone| match Served::new(zone, listener) {
+            .filter_map(|zone| match Served::new(zone, listener, view.keyed) {
                 Ok(served) => Some(served),
                 Err(error) => {
                     tracing::warn!(zone = %zone.id, error = %error, "not answering for a zone");
@@ -84,7 +84,7 @@ impl Authority {
 }
 
 impl Served {
-    fn new(zone: &Zone, listener: &DnsName) -> Result<Self, Unservable> {
+    fn new(zone: &Zone, listener: &DnsName, keyed: bool) -> Result<Self, Unservable> {
         let domain = fqdn(&zone.domain)?;
         let apex = LowerName::new(&domain);
         let servers = if zone.name_servers.is_empty() {
@@ -133,7 +133,10 @@ impl Served {
         let mut nodes = HashMap::new();
         let mut wildcards = HashMap::new();
         let mut above = Vec::new();
-        for (owner, records) in found {
+        for (owner, mut records) in found {
+            if keyed {
+                records.sort_by_cached_key(record_key);
+            }
             match owner {
                 Owner::Exact(name) => {
                     above.push(name.base_name());
@@ -196,6 +199,12 @@ impl Node {
             Self::Data(records) => Self::Data(records.iter().map(owned).collect()),
         }
     }
+}
+
+/// A record's key among those of its name: its kind, then its value as a
+/// zone file writes it.
+fn record_key(record: &Record) -> (u16, String) {
+    (u16::from(record.record_type()), record.data.to_string())
 }
 
 fn node(name: &LowerName, apex: &LowerName, mut records: Vec<Record>) -> Node {
