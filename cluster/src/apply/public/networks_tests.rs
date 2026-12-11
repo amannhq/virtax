@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use super::super::{Outcome, apply_noting};
 use super::*;
-use crate::state::table::{Has, Index};
+use crate::state::table::{Field, Has, Index};
 use crate::state::{
     GatewayByKey, GatewayByMachine, Gateways, Held, Kind, Listeners, Networks, PortByMachine,
     Ports, Ranges, Rows, State, Table, Touched,

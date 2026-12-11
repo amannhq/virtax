@@ -1223,7 +1223,7 @@ fn new_disk(
     answer
 }
 
-fn create_disk(state: &mut crate::state::State, change: proto::CreateDisk) -> Applied {
+fn create_disk(state: &mut State, change: proto::CreateDisk) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -1252,7 +1252,7 @@ fn create_disk(state: &mut crate::state::State, change: proto::CreateDisk) -> Ap
     ))
 }
 
-fn disk_from_image(state: &mut crate::state::State, change: proto::DiskFromImage) -> Applied {
+fn disk_from_image(state: &mut State, change: proto::DiskFromImage) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -1292,7 +1292,7 @@ fn disk_from_image(state: &mut crate::state::State, change: proto::DiskFromImage
     ))
 }
 
-fn disk_from_url(state: &mut crate::state::State, change: proto::DiskFromUrl) -> Applied {
+fn disk_from_url(state: &mut State, change: proto::DiskFromUrl) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -2530,7 +2530,7 @@ fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Re
 #[cfg(test)]
 mod placement_tests;
 
-fn create_machine(state: &mut crate::state::State, change: proto::CreateMachine) -> Applied {
+fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -2636,7 +2636,7 @@ fn on_its_way(machine: &proto::Placed) -> Refusal {
     .into()
 }
 
-fn remove_machine(state: &mut crate::state::State, change: proto::RemoveMachine) -> Applied {
+fn remove_machine(state: &mut State, change: proto::RemoveMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
     let machine = &state.machines[at];
     if !worker_gone(state, machine.on.as_deref()) {
@@ -3081,7 +3081,7 @@ fn pluggable(machine: &proto::Placed) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn plug(state: &mut crate::state::State, change: proto::PlugDevice) -> Applied {
+fn plug(state: &mut State, change: proto::PlugDevice) -> Applied {
     let at = machine_at(state, &change.machine)?;
     let machine = &state.machines[at];
     pluggable(machine)?;
@@ -3453,7 +3453,7 @@ fn names(sealed: &HashMap<String, Vec<u8>>) -> Vec<String> {
     names
 }
 
-fn create_store(state: &mut crate::state::State, change: proto::CreateStore) -> Applied {
+fn create_store(state: &mut State, change: proto::CreateStore) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -3578,7 +3578,7 @@ fn remove_store(state: &mut proto::State, change: proto::RemoveStore) -> Applied
     Ok(removed(change.store))
 }
 
-fn create_key(state: &mut crate::state::State, change: proto::CreateKey) -> Applied {
+fn create_key(state: &mut State, change: proto::CreateKey) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;

@@ -5,7 +5,7 @@
 use virtax_machine::proto as model;
 
 use super::kinds::Feeds;
-use super::table::{Kind, NoIndexes};
+use super::table::{Field, Kind, NoIndexes};
 use crate::proto;
 
 /// The networks machines' nets are on, by id: a create puts its network
@@ -13,10 +13,13 @@ use crate::proto;
 /// (`apply::create_network`, `apply::remove_network`).
 pub struct Networks;
 
-impl Kind for Networks {
+impl Field for Networks {
     const FIELD: &'static str = "networks";
     type Key = String;
     type Row = model::Network;
+}
+
+impl Kind for Networks {
     type Indexes = NoIndexes;
 
     fn key(row: &model::Network) -> String {
@@ -30,10 +33,13 @@ impl Kind for Networks {
 /// (`apply::hold_addresses`).
 pub struct Ranges;
 
-impl Kind for Ranges {
+impl Field for Ranges {
     const FIELD: &'static str = "ranges";
     type Key = String;
     type Row = proto::Range;
+}
+
+impl Kind for Ranges {
     type Indexes = NoIndexes;
 
     fn key(row: &proto::Range) -> String {
@@ -55,10 +61,13 @@ crate::index!(
 );
 crate::indexes!(pub PortIndexes for Ports { PortByMachine });
 
-impl Kind for Ports {
+impl Field for Ports {
     const FIELD: &'static str = "ports";
     type Key = String;
     type Row = proto::PublicPort;
+}
+
+impl Kind for Ports {
     type Indexes = PortIndexes;
 
     fn key(row: &proto::PublicPort) -> String {
@@ -89,10 +98,13 @@ crate::index!(
 );
 crate::indexes!(pub GatewayIndexes for Gateways { GatewayByMachine, GatewayByKey });
 
-impl Kind for Gateways {
+impl Field for Gateways {
     const FIELD: &'static str = "gateways";
     type Key = String;
     type Row = proto::KeptGateway;
+}
+
+impl Kind for Gateways {
     type Indexes = GatewayIndexes;
 
     fn key(row: &proto::KeptGateway) -> String {
@@ -113,10 +125,13 @@ impl Kind for Gateways {
 /// (`apply::hold_addresses`, `apply::leave`).
 pub struct Listeners;
 
-impl Kind for Listeners {
+impl Field for Listeners {
     const FIELD: &'static str = "listeners";
     type Key = String;
     type Row = proto::Listener;
+}
+
+impl Kind for Listeners {
     type Indexes = NoIndexes;
 
     fn key(row: &proto::Listener) -> String {

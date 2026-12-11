@@ -9,7 +9,7 @@
     reason = "a tool that compares two agreed states read from files, field by field"
 )]
 
-use virtax_cluster::state::{Accounts, Gateways, Listeners, Networks, Ports, Ranges, State};
+use virtax_cluster::state::State;
 
 fn read(path: &str) -> std::io::Result<State> {
     State::decode(&std::fs::read(path)?).map_err(std::io::Error::other)
@@ -130,24 +130,7 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
         called_off,
         asked_on
     );
-    if a.table::<Networks>() != b.table::<Networks>() {
-        differ.push("networks");
-    }
-    if a.table::<Ranges>() != b.table::<Ranges>() {
-        differ.push("ranges");
-    }
-    if a.table::<Ports>() != b.table::<Ports>() {
-        differ.push("ports");
-    }
-    if a.table::<Gateways>() != b.table::<Gateways>() {
-        differ.push("gateways");
-    }
-    if a.table::<Listeners>() != b.table::<Listeners>() {
-        differ.push("listeners");
-    }
-    if a.table::<Accounts>() != b.table::<Accounts>() {
-        differ.push("accounts");
-    }
+    differ.extend(a.differing_tables(b));
     differ
 }
 

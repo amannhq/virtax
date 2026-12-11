@@ -6,8 +6,8 @@ use crate::state::{
 };
 
 use super::{
-    Answer, Applied, Refusal, described, fresh_id, given, inside_of, machine_at, malformed, model,
-    nets, proto, removed, secret_exists, update, within_limits,
+    Answer, Applied, Refusal, State, described, fresh_id, given, inside_of, machine_at, malformed,
+    model, nets, proto, removed, secret_exists, update, within_limits,
 };
 use proto::certificate::{FromIssuer, FromSecrets, Source};
 use proto::dns_record::By;
@@ -232,7 +232,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn of(state: &crate::state::State, protocol: proto::Protocol) -> Self {
+    fn of(state: &State, protocol: proto::Protocol) -> Self {
         Self {
             hosts: state
                 .table::<Ranges>()
@@ -260,10 +260,7 @@ impl Shared {
     }
 }
 
-fn gateways(
-    state: &crate::state::State,
-    protocol: proto::Protocol,
-) -> impl Iterator<Item = (IpAddr, u32)> + '_ {
+fn gateways(state: &State, protocol: proto::Protocol) -> impl Iterator<Item = (IpAddr, u32)> + '_ {
     state
         .table::<Gateways>()
         .in_order()
@@ -272,7 +269,7 @@ fn gateways(
         .filter_map(|gateway| Some((gateway.address.parse().ok()?, gateway.port)))
 }
 
-fn taken(state: &crate::state::State, protocol: proto::Protocol) -> HashSet<(IpAddr, u32)> {
+fn taken(state: &State, protocol: proto::Protocol) -> HashSet<(IpAddr, u32)> {
     let ports = state
         .table::<Ports>()
         .in_order()
@@ -281,10 +278,7 @@ fn taken(state: &crate::state::State, protocol: proto::Protocol) -> HashSet<(IpA
     ports.chain(gateways(state, protocol)).collect()
 }
 
-fn allocated(
-    state: &crate::state::State,
-    ask: &proto::Allocation,
-) -> Result<(String, u32), Refusal> {
+fn allocated(state: &State, ask: &proto::Allocation) -> Result<(String, u32), Refusal> {
     let range = ask
         .range
         .as_ref()
@@ -357,7 +351,7 @@ fn nth(blocks: &[Block], mut index: u128) -> IpAddr {
     IpAddr::V4(Ipv4Addr::UNSPECIFIED)
 }
 
-fn holder(state: &crate::state::State, address: &str) -> String {
+fn holder(state: &State, address: &str) -> String {
     state
         .table::<Ranges>()
         .in_order()
@@ -367,7 +361,7 @@ fn holder(state: &crate::state::State, address: &str) -> String {
         .unwrap_or_default()
 }
 
-fn host_addresses(state: &crate::state::State) -> Vec<IpAddr> {
+fn host_addresses(state: &State) -> Vec<IpAddr> {
     state
         .table::<Ranges>()
         .in_order()
@@ -385,7 +379,7 @@ fn from_blocks(from: Option<model::AddressBlocks>) -> Result<Vec<String>, Refusa
     Ok(blocks)
 }
 
-fn fresh(state: &crate::state::State, id: &str) -> Result<(), Refusal> {
+fn fresh(state: &State, id: &str) -> Result<(), Refusal> {
     fresh_id(state, id)?;
     let id_owned = String::from(id);
     let taken = state.table::<Ports>().get(&id_owned).is_some()
@@ -420,7 +414,7 @@ fn no_such_port(id: &str) -> Refusal {
     .into()
 }
 
-fn port_of<'a>(state: &'a crate::state::State, id: &str) -> Result<&'a proto::PublicPort, Refusal> {
+fn port_of<'a>(state: &'a State, id: &str) -> Result<&'a proto::PublicPort, Refusal> {
     state
         .table::<Ports>()
         .get(&String::from(id))
@@ -429,7 +423,7 @@ fn port_of<'a>(state: &'a crate::state::State, id: &str) -> Result<&'a proto::Pu
 
 /// Changes the port `id` where it stands, giving what `change` gives.
 fn port_changed<T>(
-    state: &mut crate::state::State,
+    state: &mut State,
     id: &str,
     change: impl FnOnce(&mut proto::PublicPort) -> T,
 ) -> Result<T, Refusal> {
@@ -440,10 +434,7 @@ fn port_changed<T>(
     }
 }
 
-pub(super) fn allocate_port(
-    state: &mut crate::state::State,
-    change: proto::AllocatePort,
-) -> Applied {
+pub(super) fn allocate_port(state: &mut State, change: proto::AllocatePort) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -469,11 +460,11 @@ pub(super) fn allocate_port(
     Ok(Answer::of(&public))
 }
 
-pub(super) fn update_port(state: &mut crate::state::State, change: proto::UpdatePort) -> Applied {
+pub(super) fn update_port(state: &mut State, change: proto::UpdatePort) -> Applied {
     port_changed(state, &change.port, |port| update(port, change.described))?
 }
 
-pub(super) fn point_port(state: &mut crate::state::State, change: proto::PointPort) -> Applied {
+pub(super) fn point_port(state: &mut State, change: proto::PointPort) -> Applied {
     port_of(state, &change.port)?;
     target(state, change.to.as_ref())?;
     port_changed(state, &change.port, |port| {
@@ -482,7 +473,7 @@ pub(super) fn point_port(state: &mut crate::state::State, change: proto::PointPo
     })
 }
 
-pub(super) fn allow_port(state: &mut crate::state::State, change: proto::AllowPort) -> Applied {
+pub(super) fn allow_port(state: &mut State, change: proto::AllowPort) -> Applied {
     port_of(state, &change.port)?;
     let from = from_blocks(change.from)?;
     port_changed(state, &change.port, |port| {
@@ -491,7 +482,7 @@ pub(super) fn allow_port(state: &mut crate::state::State, change: proto::AllowPo
     })
 }
 
-pub(super) fn release_port(state: &mut crate::state::State, change: proto::ReleasePort) -> Applied {
+pub(super) fn release_port(state: &mut State, change: proto::ReleasePort) -> Applied {
     port_of(state, &change.port)?;
     state.delete::<Ports>(&change.port);
     Ok(removed(change.port))
@@ -504,10 +495,7 @@ fn no_such_gateway(id: &str) -> Refusal {
     .into()
 }
 
-fn gateway_of<'a>(
-    state: &'a crate::state::State,
-    id: &str,
-) -> Result<&'a proto::KeptGateway, Refusal> {
+fn gateway_of<'a>(state: &'a State, id: &str) -> Result<&'a proto::KeptGateway, Refusal> {
     state
         .table::<Gateways>()
         .get(&String::from(id))
@@ -524,7 +512,7 @@ fn gateway_answer(kept: &proto::KeptGateway) -> Answer {
 
 /// Changes the gateway `id` where it stands, giving what `change` gives.
 fn gateway_changed<T>(
-    state: &mut crate::state::State,
+    state: &mut State,
     id: &str,
     change: impl FnOnce(&mut proto::KeptGateway) -> T,
 ) -> Result<T, Refusal> {
@@ -558,10 +546,7 @@ fn ssh_key(key: proto::NewSshKey) -> Result<proto::SshKey, Refusal> {
     Ok(kept)
 }
 
-pub(super) fn create_gateway(
-    state: &mut crate::state::State,
-    change: proto::CreateGateway,
-) -> Applied {
+pub(super) fn create_gateway(state: &mut State, change: proto::CreateGateway) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -610,19 +595,13 @@ pub(super) fn create_gateway(
     Ok(Answer::of(&gateway))
 }
 
-pub(super) fn update_gateway(
-    state: &mut crate::state::State,
-    change: proto::UpdateGateway,
-) -> Applied {
+pub(super) fn update_gateway(state: &mut State, change: proto::UpdateGateway) -> Applied {
     gateway_changed(state, &change.gateway, |kept| {
         update(gateway_mut(kept), change.described)
     })?
 }
 
-pub(super) fn point_gateway(
-    state: &mut crate::state::State,
-    change: proto::PointGateway,
-) -> Applied {
+pub(super) fn point_gateway(state: &mut State, change: proto::PointGateway) -> Applied {
     gateway_of(state, &change.gateway)?;
     landing(state, change.to.as_ref())?;
     gateway_changed(state, &change.gateway, |kept| {
@@ -631,10 +610,7 @@ pub(super) fn point_gateway(
     })
 }
 
-pub(super) fn allow_gateway(
-    state: &mut crate::state::State,
-    change: proto::AllowGateway,
-) -> Applied {
+pub(super) fn allow_gateway(state: &mut State, change: proto::AllowGateway) -> Applied {
     gateway_of(state, &change.gateway)?;
     let from = from_blocks(change.from)?;
     gateway_changed(state, &change.gateway, |kept| {
@@ -643,10 +619,7 @@ pub(super) fn allow_gateway(
     })
 }
 
-pub(super) fn authorize(
-    state: &mut crate::state::State,
-    change: proto::AuthorizeSshKey,
-) -> Applied {
+pub(super) fn authorize(state: &mut State, change: proto::AuthorizeSshKey) -> Applied {
     gateway_of(state, &change.gateway)?;
     let key = change
         .key
@@ -670,7 +643,7 @@ pub(super) fn authorize(
     })?
 }
 
-pub(super) fn revoke(state: &mut crate::state::State, change: proto::RevokeSshKey) -> Applied {
+pub(super) fn revoke(state: &mut State, change: proto::RevokeSshKey) -> Applied {
     gateway_changed(state, &change.gateway, |kept| {
         let gateway = gateway_mut(kept);
         let key = gateway
@@ -687,10 +660,7 @@ pub(super) fn revoke(state: &mut crate::state::State, change: proto::RevokeSshKe
     })?
 }
 
-pub(super) fn remove_gateway(
-    state: &mut crate::state::State,
-    change: proto::RemoveGateway,
-) -> Applied {
+pub(super) fn remove_gateway(state: &mut State, change: proto::RemoveGateway) -> Applied {
     gateway_of(state, &change.gateway)?;
     state.delete::<Gateways>(&change.gateway);
     Ok(removed(change.gateway))
@@ -744,7 +714,7 @@ fn zone_of<'a>(state: &'a proto::State, name: &str) -> Option<&'a proto::Zone> {
     state.zones.iter().find(|zone| under(name, &zone.domain))
 }
 
-pub(super) fn create_zone(state: &mut crate::state::State, change: proto::CreateZone) -> Applied {
+pub(super) fn create_zone(state: &mut State, change: proto::CreateZone) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -782,7 +752,7 @@ pub(super) fn create_zone(state: &mut crate::state::State, change: proto::Create
     Ok(Answer::of(&state.zones[zone_at(state, &id)?]))
 }
 
-fn listener_names(state: &crate::state::State) -> Vec<String> {
+fn listener_names(state: &State) -> Vec<String> {
     let mut names: Vec<String> = state
         .table::<Listeners>()
         .in_order()
@@ -803,7 +773,7 @@ fn listener_record(record: &proto::DnsRecord, name: &str) -> bool {
         )
 }
 
-pub(super) fn refresh_name_servers(state: &mut crate::state::State, before: &[proto::Listener]) {
+pub(super) fn refresh_name_servers(state: &mut State, before: &[proto::Listener]) {
     let names = listener_names(state);
     for old in before.iter().filter_map(|listener| listener.dns.as_ref()) {
         let name = dns_name(&old.name);
@@ -838,17 +808,14 @@ pub(super) fn refresh_name_servers(state: &mut crate::state::State, before: &[pr
     }
 }
 
-pub(super) fn zone_delegated(
-    state: &mut crate::state::State,
-    change: proto::ZoneDelegated,
-) -> Applied {
+pub(super) fn zone_delegated(state: &mut State, change: proto::ZoneDelegated) -> Applied {
     let at = zone_at(state, &change.zone)?;
     state.zones[at].delegated = change.delegated;
     refresh_hosts(state);
     Ok(Answer::of(&state.zones[at]))
 }
 
-fn refresh_own_names(state: &mut crate::state::State, before: &[proto::OwnName]) {
+fn refresh_own_names(state: &mut State, before: &[proto::OwnName]) {
     let addresses = host_addresses(state);
     for old in before {
         for zone in &mut state.zones {
@@ -883,10 +850,7 @@ fn refresh_own_names(state: &mut crate::state::State, before: &[proto::OwnName])
     }
 }
 
-pub(super) fn set_own_names(
-    state: &mut crate::state::State,
-    change: proto::SetOwnNames,
-) -> Applied {
+pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Applied {
     let mut names = Vec::with_capacity(change.names.len());
     let mut new: Vec<proto::KeptCertificate> = Vec::new();
     for named in change.names {
@@ -1223,7 +1187,7 @@ impl Shown {
 }
 
 fn shown(
-    state: &crate::state::State,
+    state: &State,
     host: &str,
     hostname: &str,
     mode: proto::Mode,
@@ -1397,7 +1361,7 @@ fn address_records(name: &str, addresses: &[IpAddr]) -> Vec<proto::DnsRecord> {
         .collect()
 }
 
-pub(super) fn refresh_hosts(state: &mut crate::state::State) {
+pub(super) fn refresh_hosts(state: &mut State) {
     refresh_own_names(state, &[]);
     let addresses = host_addresses(state);
     let hosts: Vec<(String, Option<String>)> = state
@@ -1436,7 +1400,7 @@ pub(super) fn refresh_hosts(state: &mut crate::state::State) {
     }
 }
 
-pub(super) fn create_host(state: &mut crate::state::State, change: proto::CreateHost) -> Applied {
+pub(super) fn create_host(state: &mut State, change: proto::CreateHost) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -1518,7 +1482,7 @@ fn drop_alone(state: &mut proto::State, host: &str, keep: Option<&str>) {
     });
 }
 
-pub(super) fn certify_host(state: &mut crate::state::State, change: proto::CertifyHost) -> Applied {
+pub(super) fn certify_host(state: &mut State, change: proto::CertifyHost) -> Applied {
     let at = host_at(state, &change.host)?;
     let host = &state.hosts[at];
     let shown = shown(
@@ -1564,10 +1528,7 @@ pub(super) fn remove_host(state: &mut proto::State, change: proto::RemoveHost) -
     Ok(removed(change.host))
 }
 
-pub(super) fn given_certificate(
-    state: &mut crate::state::State,
-    change: proto::GivenCertificate,
-) -> Applied {
+pub(super) fn given_certificate(state: &mut State, change: proto::GivenCertificate) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -1611,10 +1572,7 @@ pub(super) fn given_certificate(
     Ok(Answer::of(&kept))
 }
 
-pub(super) fn issue_certificate(
-    state: &mut crate::state::State,
-    change: proto::IssueCertificate,
-) -> Applied {
+pub(super) fn issue_certificate(state: &mut State, change: proto::IssueCertificate) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -1708,10 +1666,7 @@ pub fn proof_name(hostname: &str) -> String {
     )
 }
 
-pub(super) fn acme_account(
-    state: &mut crate::state::State,
-    account: proto::AcmeAccount,
-) -> Applied {
+pub(super) fn acme_account(state: &mut State, account: proto::AcmeAccount) -> Applied {
     given(&account.issuer, "the issuer the account is made with")?;
     given(&account.directory, "the directory the account is made with")?;
     if account.credentials.is_empty() {
@@ -1793,7 +1748,7 @@ fn unprove(state: &mut proto::State, certificate: &str, hostnames: &[String]) {
     }
 }
 
-pub(super) fn forget_machine(state: &mut crate::state::State, machine: &str) {
+pub(super) fn forget_machine(state: &mut State, machine: &str) {
     let machine = String::from(machine);
     let ports: Vec<String> = state
         .table::<Ports>()
@@ -1822,7 +1777,7 @@ pub(super) fn forget_machine(state: &mut crate::state::State, machine: &str) {
 mod tests {
     use super::super::{Outcome, apply_to};
     use super::*;
-    use crate::state::State;
+    use State;
     use proto::change::Change;
 
     fn apply(state: &mut State, change: proto::Change) -> Outcome {
@@ -1838,7 +1793,7 @@ mod tests {
         )
     }
 
-    fn run_held(state: &mut crate::state::State, change: Change) -> Outcome {
+    fn run_held(state: &mut State, change: Change) -> Outcome {
         super::super::apply_to(
             state,
             proto::Change {
@@ -2494,7 +2449,7 @@ mod tests {
 
     #[test]
     fn an_account_made_again_for_its_issuer_goes_last() {
-        let mut held = crate::state::State::default();
+        let mut held = State::default();
         for (issuer, credential) in [("a", 1u8), ("b", 2), ("a", 3)] {
             done::<proto::Noted>(run_held(
                 &mut held,
