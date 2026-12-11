@@ -466,3 +466,106 @@ fn a_write_through_a_table_allocates_a_bounded_number_of_nodes_whatever_its_size
         "allocations at 10 and 10,000 rows: {allocated:?}"
     );
 }
+
+/// Whether `copy` holds `base`'s rows at the same places under every key
+/// but `key`, by a walk of both.
+fn alike_by_model(
+    copy: &crate::state::Table<crate::state::Accounts>,
+    base: &crate::state::Table<crate::state::Accounts>,
+    key: &str,
+) -> bool {
+    copy.placed()
+        .filter(|(_, row)| row.issuer != key)
+        .eq(base.placed().filter(|(_, row)| row.issuer != key))
+}
+
+#[test]
+fn a_table_is_alike_but_at_a_key_as_a_model_says_below_and_above_the_walked_size() {
+    use crate::state::{Accounts, Table};
+    let mut dice = super::derived::Dice(0x9e37_79b9_7f4a_7c15);
+    let mut wrong = Vec::new();
+    let mut seen = [0usize; 2];
+    for (rows, cases) in [(100u64, 2_000), (5_000, 800)] {
+        let base = Table::<Accounts>::of(
+            (0..rows)
+                .map(|n| account(&format!("i{n}"), "d", 1))
+                .collect(),
+        )
+        .expect("taken in");
+        for case in 0..cases {
+            let key = format!("i{}", dice.roll(rows + 2));
+            let other = format!("i{}", dice.roll(rows));
+            let mut copy = base.clone();
+            match dice.roll(7) {
+                0 => {}
+                1 => {
+                    assert!(copy.put(account(&key, "d", 2)).is_ok());
+                }
+                2 => {
+                    let _ = copy.delete(&key);
+                }
+                3 => {
+                    assert!(copy.put(account(&other, "x", 9)).is_ok());
+                    assert!(copy.put(account(&key, "d", 3)).is_ok());
+                }
+                4 => {
+                    let _ = copy.delete(&other);
+                }
+                5 => {
+                    copy = Table::<Accounts>::of(
+                        base.placed()
+                            .map(|(_, row)| match row.issuer == other {
+                                true => account(&other, "y", 7),
+                                false => row.clone(),
+                            })
+                            .collect(),
+                    )
+                    .expect("taken in");
+                }
+                _ => {
+                    assert!(copy.put(account(&other, "x", 9)).is_ok());
+                    copy = base.clone();
+                }
+            }
+            let model = alike_by_model(&copy, &base, &key);
+            seen[usize::from(model)] += 1;
+            if copy.alike_but_at(&base, &key) != model {
+                wrong.push((rows, case, key, other, model));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong: {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+    assert!(
+        seen[0] > 1_000 && seen[1] > 1_000,
+        "alike and not: {seen:?}"
+    );
+}
+
+#[test]
+#[ignore = "a measurement, run alone: cargo test -p virtax-cluster --lib what_a_write_through_a_table_costs -- --ignored --nocapture"]
+fn what_a_write_through_a_table_costs_at_100_000_and_1_000_000_rows() {
+    use crate::state::Accounts;
+    for rows in [100_000u32, 1_000_000] {
+        let mut state = State::from(proto::State::default());
+        for n in 0..rows {
+            let Ok(_) = state.put::<Accounts>(account(&format!("i{n}"), "d", 1));
+        }
+        let writes = 50;
+        let started = std::time::Instant::now();
+        for n in 0..writes {
+            let key = format!("i{}", n * 7);
+            state.write::<Accounts>(key.clone(), Some(account(&key, "e", 2)), |table, row| {
+                table.put(row?).ok()
+            });
+        }
+        println!(
+            "{rows} rows: {:?} a write through the table",
+            started.elapsed() / writes
+        );
+    }
+}

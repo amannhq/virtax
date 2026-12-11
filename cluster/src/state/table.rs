@@ -490,6 +490,63 @@ pub struct Table<K: Kind> {
     order: RedBlackTreeMapSync<u64, Arc<K::Row>>,
     next: u64,
     indexes: K::Indexes,
+    #[cfg(debug_assertions)]
+    trace: Trace<K::Key>,
+}
+
+/// What a table has written since it was copied, and the table it is a
+/// copy of, for [`Table::alike_but_at`] in a build with debug assertions.
+#[cfg(debug_assertions)]
+struct Trace<Key> {
+    /// Made anew for each table not copied from another, and kept by its
+    /// copies.
+    lineage: u64,
+    written: Written<Key>,
+}
+
+/// The keys a table wrote since it was copied.
+#[cfg(debug_assertions)]
+enum Written<Key> {
+    None,
+    One(Key),
+    Several,
+}
+
+#[cfg(debug_assertions)]
+impl<Key: PartialEq + Clone> Trace<Key> {
+    fn new() -> Self {
+        static LINEAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self {
+            lineage: LINEAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            written: Written::None,
+        }
+    }
+
+    fn copied(&self) -> Self {
+        Self {
+            lineage: self.lineage,
+            written: Written::None,
+        }
+    }
+
+    fn wrote(&mut self, key: &Key) {
+        self.written = match std::mem::replace(&mut self.written, Written::Several) {
+            Written::None => Written::One(key.clone()),
+            Written::One(held) if held == *key => Written::One(held),
+            Written::One(_) | Written::Several => Written::Several,
+        };
+    }
+
+    /// Whether `self`, the trace of a copy of `other`'s table, wrote at
+    /// `key` alone since it was copied.
+    fn wrote_only(&self, other: &Self, key: &Key) -> bool {
+        self.lineage == other.lineage
+            && match &self.written {
+                Written::None => true,
+                Written::One(held) => held == key,
+                Written::Several => false,
+            }
+    }
 }
 
 impl<K: Kind> Default for Table<K> {
@@ -499,6 +556,8 @@ impl<K: Kind> Default for Table<K> {
             order: RedBlackTreeMapSync::new_sync(),
             next: 0,
             indexes: K::Indexes::default(),
+            #[cfg(debug_assertions)]
+            trace: Trace::new(),
         }
     }
 }
@@ -510,6 +569,8 @@ impl<K: Kind> Clone for Table<K> {
             order: self.order.clone(),
             next: self.next,
             indexes: self.indexes.clone(),
+            #[cfg(debug_assertions)]
+            trace: self.trace.copied(),
         }
     }
 }
@@ -860,6 +921,8 @@ impl<K: Kind> Table<K> {
             }
         };
         let row = Arc::new(row);
+        #[cfg(debug_assertions)]
+        self.trace.wrote(&key);
         self.order.insert_mut(number, Arc::clone(&row));
         self.rows.insert_mut(key, (number, row));
         Ok((number, held.map(|(_, before)| Arc::unwrap_or_clone(before))))
@@ -880,7 +943,19 @@ impl<K: Kind> Table<K> {
     /// Whether `self` holds `other`'s rows under every key but `key`, at
     /// the same places, both walked side by side and a row that is the very
     /// row in both passed over unread; uncounted.
+    ///
+    /// Up to [`WALKED_UP_TO`] rows both are walked. A larger table that is a
+    /// copy of `other`, made since `other` last changed, is held to its own
+    /// record of what it wrote since it was copied instead (every write
+    /// goes through [`Table::put`] or [`Table::delete`]): it wrote at `key`
+    /// alone. That record does not see a copy put back in its place that
+    /// was made of the same table before.
     pub(super) fn alike_but_at(&self, other: &Self, key: &K::Key) -> bool {
+        #[cfg(debug_assertions)]
+        if self.rows.size().max(other.rows.size()) > WALKED_UP_TO {
+            return self.trace.wrote_only(&other.trace, key)
+                && self.rows.size().abs_diff(other.rows.size()) <= 1;
+        }
         let numbers = [self.place(key), other.place(key)];
         let same = |one: &Arc<K::Row>, two: &Arc<K::Row>| Arc::ptr_eq(one, two) || one == two;
         alike(self.keyed_but(key), other.keyed_but(key), |one, two| {
@@ -917,6 +992,8 @@ impl<K: Kind> Table<K> {
     pub(crate) fn delete(&mut self, key: &K::Key) -> Option<(u64, K::Row)> {
         self.tallied(0, 1, 0);
         let (number, row) = self.rows.get(key).cloned()?;
+        #[cfg(debug_assertions)]
+        self.trace.wrote(key);
         self.indexes.write(key, Some(&*row), None);
         self.rows.remove_mut(key);
         self.order.remove_mut(&number);
@@ -941,6 +1018,8 @@ impl<K: Kind> Table<K> {
             order,
             next: self.next,
             indexes: self.indexes.clone(),
+            #[cfg(debug_assertions)]
+            trace: Trace::new(),
         }
     }
 
@@ -951,6 +1030,9 @@ impl<K: Kind> Table<K> {
         self.order.iter().map(|(number, row)| (*number, &**row))
     }
 }
+
+/// The most rows [`Table::alike_but_at`] walks.
+const WALKED_UP_TO: usize = 4_096;
 
 /// Whether two walks give items alike, one by one, and end together.
 fn alike<T>(

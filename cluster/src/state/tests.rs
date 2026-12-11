@@ -1821,7 +1821,7 @@ fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
 /// State from a rest at all: `From<proto::State>` and `State::from_ordered`
 /// exist only with the crate's `from-rest` feature, which only
 /// dev-dependencies turn on, and `./check`'s plain `cargo build --workspace`
-/// builds every program without it ([`the_from_rest_feature_is_turned_on_by_dev_dependencies_alone`]).
+/// builds every program without it ([`no_dev_only_feature_is_turned_on_but_by_dev_dependencies`]).
 /// In a test, enable `from-rest` through a dev-dependency on this crate.
 /// Two ways round it stay open to a program: decoding a rest's own bytes
 /// (`State::decode(&rest.encode_to_vec())`, which gives empty tables) and
@@ -1881,125 +1881,208 @@ fn a_state_is_made_only_from_a_literal_but_where_listed() {
     );
 }
 
-/// Where a manifest (`relative`, `text`) names the cluster crate's
-/// `from-rest` feature outside a dev-dependencies table and the feature's
-/// own declaration, the line `from-rest = []` in the cluster crate's
-/// `[features]`: each such line with its table. Comment lines are not read.
-fn from_rest_named_out_of_place(relative: &Path, text: &str) -> Vec<String> {
-    let mut named = Vec::new();
-    let mut table = String::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            table = line.trim_matches(['[', ']']).to_owned();
-            continue;
-        }
-        if !line.contains("from-rest") || line.starts_with('#') {
-            continue;
-        }
-        let squeezed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-        let declared = relative == Path::new("cluster/Cargo.toml")
-            && table == "features"
-            && squeezed == "from-rest=[]";
-        let dev = table == "dev-dependencies"
-            || table.starts_with("dev-dependencies.")
-            || table.ends_with(".dev-dependencies");
-        if !declared && !dev {
-            named.push(format!("{}: [{table}] {line}", relative.display()));
-        }
-    }
-    named
+/// The features of this crate that only tests and tools turn on, each
+/// with what it opens: a dev-dependency is the one way to turn one on, so a
+/// program's build never resolves one.
+const DEV_ONLY_FEATURES: &[(&str, &str)] = &[(
+    "from-rest",
+    "a State made from a rest, its tables left empty",
+)];
+
+/// The features cargo turns on for `package` when it builds every package
+/// of the workspace at `root` for every target, dev-dependencies left out,
+/// as cargo reads the manifests (`cargo tree`, offline).
+fn resolved_features(root: &Path, package: &str) -> Vec<String> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| String::from("cargo"));
+    let output = std::process::Command::new(cargo)
+        .current_dir(root)
+        .args([
+            "tree",
+            "--offline",
+            "--workspace",
+            "--target",
+            "all",
+            "--edges",
+            "no-dev",
+            "--invert",
+            package,
+            "--prefix",
+            "none",
+            "--format",
+            "{p} {f}",
+        ])
+        .output()
+        .expect("cargo runs");
+    assert!(
+        output.status.success(),
+        "cargo tree in {}: {}",
+        root.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree = String::from_utf8(output.stdout).expect("text");
+    let line = tree
+        .lines()
+        .find(|line| line.starts_with(&format!("{package} ")))
+        .unwrap_or_else(|| panic!("{package} is in the tree: {tree}"));
+    let features = line.rsplit_once(' ').map_or("", |(_, features)| features);
+    features
+        .split(',')
+        .filter(|feature| !feature.is_empty() && !feature.starts_with('('))
+        .map(String::from)
+        .collect()
 }
 
-/// The cluster crate's `from-rest` feature, which lets a State be made from
-/// a rest, is turned on by dev-dependencies alone: named under any other
-/// table of any manifest, the cluster crate's own `[features]` but its
-/// declaration included (a default, or a feature a program turns on such as
-/// `telemetry`), it would be unified into every program's plain build, and
-/// the gate would stand open without a word.
+/// The dev-only features of [`DEV_ONLY_FEATURES`] that cargo turns on for
+/// this crate in a plain build of the workspace at `root`.
+fn dev_only_features_resolved(root: &Path) -> Vec<String> {
+    resolved_features(root, "virtax-cluster")
+        .into_iter()
+        .filter(|feature| DEV_ONLY_FEATURES.iter().any(|(name, _)| name == feature))
+        .collect()
+}
+
+/// No program's build turns on a dev-only feature of this crate, judged
+/// from what cargo resolves for a plain build of the whole workspace for
+/// every target, however the manifests spell it; named under any other table
+/// it would be unified into every program's build, and the gate would stand
+/// open without a word.
 #[test]
-fn the_from_rest_feature_is_turned_on_by_dev_dependencies_alone() {
+fn no_dev_only_feature_is_turned_on_but_by_dev_dependencies() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the workspace");
-    let named: Vec<String> = walked(workspace, "Cargo.toml")
-        .iter()
-        .flat_map(|manifest| {
-            let relative = manifest.strip_prefix(workspace).expect("under it");
-            let text = std::fs::read_to_string(manifest).expect("read");
-            from_rest_named_out_of_place(relative, &text)
-        })
-        .collect();
-    assert!(
-        named.is_empty(),
-        "from-rest is named outside the cluster crate's declaration of it and the dev-dependencies: {named:#?}"
+    assert_eq!(
+        dev_only_features_resolved(workspace),
+        Vec::<String>::new(),
+        "turned on in a plain build of the workspace"
     );
 }
 
+/// A workspace of two packages, `virtax-cluster` with the manifest's
+/// `cluster` part and `control` with its `control` part, and what cargo
+/// turns on for the first.
+fn planted(cluster: &str, control: &str, workspace: &str) -> Vec<String> {
+    let tree = tempfile::tempdir().expect("a directory");
+    let root = tree.path();
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("made");
+        std::fs::write(path, text).expect("written");
+    };
+    write(
+        "Cargo.toml",
+        &format!(
+            "[workspace]\nmembers = [\"cluster\", \"control\"]\nresolver = \"2\"\n{workspace}"
+        ),
+    );
+    write(
+        "cluster/Cargo.toml",
+        &format!(
+            "[package]\nname = \"virtax-cluster\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n{cluster}"
+        ),
+    );
+    write("cluster/src/lib.rs", "");
+    write(
+        "control/Cargo.toml",
+        &format!(
+            "[package]\nname = \"control\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n{control}"
+        ),
+    );
+    write("control/src/lib.rs", "");
+    dev_only_features_resolved(root)
+}
+
 #[test]
-fn the_from_rest_feature_is_found_wherever_else_a_manifest_turns_it_on() {
-    let cluster = Path::new("cluster/Cargo.toml");
-    let control = Path::new("control/bin/Cargo.toml");
-    let leaks = [
+fn a_dev_only_feature_is_found_however_a_manifest_turns_it_on() {
+    let features = "[features]\nfrom-rest = []\ntelemetry = []\n";
+    let depends = "[dependencies]\nvirtax-cluster = { path = \"../cluster\" }\n";
+    let on = [
         (
-            cluster,
             "[features]\nfrom-rest = []\ndefault = [\"from-rest\"]\n",
+            depends,
+            "",
         ),
         (
-            cluster,
-            "[features]\ntelemetry = [\"dep:opentelemetry\", \"from-rest\"]\nfrom-rest = []\n",
+            "[features]\nfrom-rest = []\ntelemetry = [\"from-rest\"]\n",
+            "[dependencies]\nvirtax-cluster = { path = \"../cluster\", features = [\"telemetry\"] }\n",
+            "",
         ),
         (
-            cluster,
-            "[features]\ntelemetry = [\n    \"dep:opentelemetry\",\n    \"from-rest\",\n]\nfrom-rest = []\n",
-        ),
-        (cluster, "[features]\nfrom-rest = [\"counted\"]\n"),
-        (
-            control,
-            "[dependencies]\nvirtax-cluster = { workspace = true, features = [\"from-rest\"] }\n",
+            features,
+            "[dependencies]\nvirtax-cluster = { path = \"../cluster\", features = [\"from-rest\"] }\n",
+            "",
         ),
         (
-            control,
-            "[target.'cfg(unix)'.dependencies]\nvirtax-cluster = { workspace = true, features = [\"from-rest\"] }\n",
+            features,
+            "[target.'cfg(windows)'.dependencies]\nvirtax-cluster = { path = \"../cluster\", features = [\"from-rest\"] }\n",
+            "",
         ),
         (
-            control,
-            "[features]\ntesting = [\"virtax-cluster/from-rest\"]\n",
+            features,
+            "[features]\ndefault = [\"testing\"]\ntesting = [\"virtax-cluster/from-rest\"]\n\n[dependencies]\nvirtax-cluster = { path = \"../cluster\" }\n",
+            "",
         ),
         (
-            Path::new("Cargo.toml"),
-            "[workspace.dependencies]\nvirtax-cluster = { path = \"cluster\", features = [\"from-rest\"] }\n",
+            features,
+            "[dependencies]\nvirtax-cluster = { workspace = true }\n",
+            "\n[workspace.dependencies]\nvirtax-cluster = { path = \"cluster\", features = [\"from-rest\"] }\n",
+        ),
+        (
+            "[features]\nfrom-rest = []\ndefault = [\"from\\u002drest\"]\n",
+            depends,
+            "",
+        ),
+        (
+            features,
+            "[dependencies]\nvirtax-cluster = { path = \"../cluster\", features = [\"from\\u002drest\"] }\n",
+            "",
+        ),
+        (
+            features,
+            "[dependencies]\nvirtax-cluster = { path = \"../cluster\", features = [\"\"\"from-\\\n  rest\"\"\"] }\n",
+            "",
+        ),
+        (
+            features,
+            "[target.'cfg(unix)'.dependencies] # as in the .dev-dependencies\nvirtax-cluster = { path = \"../cluster\", features = [\"from-rest\"] }\n",
+            "",
         ),
     ];
-    for (relative, text) in leaks {
+    for (at, (cluster, control, workspace)) in on.into_iter().enumerate() {
         assert_eq!(
-            from_rest_named_out_of_place(relative, text).len(),
-            1,
-            "not found: {}: {text}",
-            relative.display()
+            planted(cluster, control, workspace),
+            ["from-rest"],
+            "case {at}: {cluster}\n{control}\n{workspace}"
         );
     }
-    let fine = [
+    let off = [
+        (features, depends, ""),
         (
-            cluster,
-            "[features]\ntelemetry = [\"dep:opentelemetry\"]\nfrom-rest = []\n\n[dev-dependencies]\nvirtax-cluster = { path = \".\", features = [\"from-rest\"] }\n",
+            features,
+            "[dependencies]\nvirtax-cluster = { path = \"../cluster\", features = [\"telemetry\"] }\n\n[dev-dependencies]\nvirtax-cluster = { path = \"../cluster\", features = [\"from-rest\", \"telemetry\"] }\n",
+            "",
         ),
         (
-            control,
-            "[dev-dependencies]\nvirtax-cluster = { workspace = true, features = [\"from-rest\", \"telemetry\"] }\n",
+            features,
+            "[target.'cfg(unix)'.dev-dependencies]\nvirtax-cluster = { path = \"../cluster\", features = [\"from-rest\"] }\n",
+            "",
         ),
         (
-            control,
-            "[target.'cfg(unix)'.dev-dependencies]\nvirtax-cluster = { workspace = true, features = [\"from-rest\"] }\n",
+            features,
+            "[features]\ntesting = [\"virtax-cluster/from-rest\"]\n\n[dependencies]\nvirtax-cluster = { path = \"../cluster\" }\n",
+            "",
         ),
-        (control, "[dependencies]\n# features = [\"from-rest\"]\n"),
+        (
+            features,
+            "[dependencies]\n# virtax-cluster = { path = \"../cluster\", features = [\"from-rest\"] }\nvirtax-cluster = { path = \"../cluster\" }\n",
+            "",
+        ),
     ];
-    for (relative, text) in fine {
+    for (at, (cluster, control, workspace)) in off.into_iter().enumerate() {
         assert_eq!(
-            from_rest_named_out_of_place(relative, text),
+            planted(cluster, control, workspace),
             Vec::<String>::new(),
-            "{}: {text}",
-            relative.display()
+            "case {at}: {cluster}\n{control}\n{workspace}"
         );
     }
 }

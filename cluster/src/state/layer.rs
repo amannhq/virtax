@@ -272,7 +272,8 @@ impl State {
     /// stands in its copy, or where the row taken out stood
     /// ([`Holding::place`]). A release build lets through a write that also
     /// changes another key's row, or answers another place, and notes it
-    /// under `key` alone.
+    /// under `key` alone, and what is derived is then out of step with the
+    /// rows (it was fed by `key`'s row alone).
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "the pool's places are its first holding")
