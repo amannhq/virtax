@@ -1,0 +1,256 @@
+#[allow(
+    dead_code,
+    deprecated,
+    reason = "the generated logs of the same_state harness, of which this uses the long ones"
+)]
+#[path = "same_state/generator.rs"]
+mod generator;
+
+#[path = "same_state/canonical.rs"]
+mod canonical;
+
+use std::collections::BTreeMap;
+
+use prost::Message;
+use prost_reflect::{DynamicMessage, MapKey, MessageDescriptor, Value};
+use virtax_cluster::apply::{Outcome, apply_to};
+use virtax_cluster::proto;
+use virtax_cluster::state::{Cost, State, cost_of};
+use virtax_machine::proto as model;
+
+const SEEDS: [u64; 4] = [1, 2, 3, 9];
+const STEPS: usize = 1_500;
+const RULES: u32 = 4;
+const FILLER_ROWS: usize = 8;
+const LONGER_BY: usize = 40;
+const FIRST_OF_EACH_KIND: usize = 3;
+const EVERY: usize = 10;
+const REWRITTEN_SLACK: u64 = 1_024;
+
+fn padded(value: &mut Value, mark: &str) {
+    match value {
+        Value::String(text) => text.push_str(mark),
+        Value::Bytes(bytes) => {
+            let mut marked = bytes.to_vec();
+            marked.extend_from_slice(mark.as_bytes());
+            *bytes = marked.into();
+        }
+        Value::Message(message) => {
+            for (_, field) in message.fields_mut() {
+                padded(field, mark);
+            }
+        }
+        Value::List(items) => {
+            for item in items {
+                padded(item, mark);
+            }
+        }
+        Value::Map(entries) => {
+            *entries = std::mem::take(entries)
+                .into_iter()
+                .map(|(key, mut value)| {
+                    padded(&mut value, mark);
+                    let key = match key {
+                        MapKey::String(text) => MapKey::String(text + mark),
+                        other => other,
+                    };
+                    (key, value)
+                })
+                .collect();
+        }
+        _ => {}
+    }
+}
+
+fn lengthened(message: &mut DynamicMessage) {
+    for (_, field) in message.fields_mut() {
+        match field {
+            Value::List(items) => {
+                let last = items.last().cloned();
+                for item in items.iter_mut() {
+                    if let Value::Message(inner) = item {
+                        lengthened(inner);
+                    }
+                }
+                if let Some(last) = last {
+                    for n in 0..LONGER_BY {
+                        let mut more = last.clone();
+                        padded(&mut more, &format!("~long{n}"));
+                        items.push(more);
+                    }
+                }
+            }
+            Value::Message(inner) => lengthened(inner),
+            _ => {}
+        }
+    }
+}
+
+/// `state` scaled: every kind gains filler rows that refer to nothing real,
+/// and every list inside a row is made long.
+fn scaled(described: &MessageDescriptor, state: &State) -> State {
+    let mut whole = DynamicMessage::decode(described.clone(), state.encode().as_slice())
+        .expect("the state reads as itself");
+    for (_, field) in whole.fields_mut() {
+        match field {
+            Value::List(rows) => {
+                for row in rows.iter_mut() {
+                    if let Value::Message(row) = row {
+                        lengthened(row);
+                    }
+                }
+                let some: Vec<Value> = rows.clone();
+                for n in 0..FILLER_ROWS {
+                    if let Some(row) = some.get(n % some.len().max(1)) {
+                        let mut filler = row.clone();
+                        padded(&mut filler, &format!("~pad{n}"));
+                        rows.push(filler);
+                    }
+                }
+            }
+            Value::Map(entries) => {
+                let some: Vec<(MapKey, Value)> = entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                for n in 0..FILLER_ROWS {
+                    if let Some((key, value)) = some.get(n % some.len().max(1)) {
+                        let mark = format!("~pad{n}");
+                        let mut value = value.clone();
+                        padded(&mut value, &mark);
+                        if let MapKey::String(text) = key {
+                            entries.insert(MapKey::String(format!("{text}{mark}")), value);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut large = State::decode(&whole.encode_to_vec()).expect("the scaled state reads");
+    let settled = apply_to(
+        &mut large,
+        proto::Change {
+            change: Some(proto::change::Change::LeaderElected(proto::LeaderElected {
+                node: String::from("ctl-0"),
+            })),
+            ..proto::Change::default()
+        },
+    );
+    assert!(
+        matches!(settled, Outcome::Done(_)),
+        "a leader's election settles the scaled state"
+    );
+    large
+}
+
+fn kind_of(described: &MessageDescriptor, change: &proto::Change) -> String {
+    let message = DynamicMessage::decode(described.clone(), change.encode_to_vec().as_slice())
+        .expect("a change reads as itself");
+    message
+        .fields()
+        .next()
+        .map(|(field, _)| field.name().to_owned())
+        .unwrap_or_default()
+}
+
+fn applied(state: &State, change: &proto::Change) -> (bool, Cost) {
+    let mut state = state.clone();
+    let _ = state.take_touched();
+    let mut done = false;
+    let cost = cost_of(|| {
+        done = matches!(apply_to(&mut state, change.clone()), Outcome::Done(_));
+    });
+    (done, cost)
+}
+
+#[derive(Default)]
+struct Seen {
+    samples: usize,
+    differed: usize,
+    small: Cost,
+    large: Cost,
+}
+
+fn most(one: Cost, other: Cost) -> Cost {
+    Cost {
+        read: one.read.max(other.read),
+        written: one.written.max(other.written),
+        walks: one.walks.max(other.walks),
+        bytes: one.bytes.max(other.bytes),
+        rewritten: one.rewritten.max(other.rewritten),
+    }
+}
+
+#[test]
+fn no_change_writes_a_row_again_by_more_as_the_state_grows() {
+    let pool = canonical::descriptors();
+    let state_described = pool
+        .get_message_by_name("virtax.cluster.State")
+        .expect("the agreed state");
+    let change_described = pool
+        .get_message_by_name("virtax.cluster.Change")
+        .expect("a change");
+    let mut seen: BTreeMap<String, Seen> = BTreeMap::new();
+    let mut grew = Vec::new();
+    for seed in SEEDS {
+        let steps = if seed == 9 { 0 } else { STEPS };
+        let mut state = State::decode(&generator::start(RULES, seed)).expect("the start reads");
+        let mut of_kind: BTreeMap<String, usize> = BTreeMap::new();
+        for (at, change) in generator::generated(seed, steps, RULES)
+            .into_iter()
+            .enumerate()
+        {
+            let kind = kind_of(&change_described, &change);
+            let count = of_kind.entry(kind.clone()).or_default();
+            *count += 1;
+            if *count <= FIRST_OF_EACH_KIND || at % EVERY == 0 {
+                let large = scaled(&state_described, &state);
+                let (small_done, small) = applied(&state, &change);
+                let (large_done, larger) = applied(&large, &change);
+                let entry = seen.entry(kind.clone()).or_default();
+                if small_done != large_done {
+                    entry.differed += 1;
+                } else {
+                    entry.samples += 1;
+                    entry.small = most(entry.small, small);
+                    entry.large = most(entry.large, larger);
+                    if larger.rewritten > small.rewritten + REWRITTEN_SLACK {
+                        grew.push(format!(
+                            "seed {seed}, change {at} ({kind}): small {small:?}, large {larger:?}"
+                        ));
+                    }
+                }
+            }
+            let _ = apply_to(&mut state, change);
+        }
+    }
+    eprintln!(
+        "{:<28} {:>7} {:>8} | {:>8} {:>8} | {:>9} {:>9} | {:>9} {:>9}",
+        "change", "samples", "differed", "written", "large", "bytes", "large", "rewritten", "large"
+    );
+    for (kind, seen) in &seen {
+        eprintln!(
+            "{:<28} {:>7} {:>8} | {:>8} {:>8} | {:>9} {:>9} | {:>9} {:>9}",
+            kind,
+            seen.samples,
+            seen.differed,
+            seen.small.written,
+            seen.large.written,
+            seen.small.bytes,
+            seen.large.bytes,
+            seen.small.rewritten,
+            seen.large.rewritten
+        );
+    }
+    assert!(
+        seen.len() > 50,
+        "the logs make most kinds of change: {}",
+        seen.len()
+    );
+    assert!(
+        grew.is_empty(),
+        "changes that write a row again, by more as the rows grow ({} of them): {grew:#?}",
+        grew.len()
+    );
+}
