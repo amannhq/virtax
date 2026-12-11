@@ -825,6 +825,7 @@ fn a_machine_with_its_regions() -> Vec<Change> {
                     size: 1 << 30,
                     layers: vec![String::from("mem-r")],
                 }],
+                ..Default::default()
             }),
         ),
     ]
