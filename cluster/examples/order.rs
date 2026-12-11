@@ -138,7 +138,6 @@ lists!(
     keys,
     challenges,
     volumes,
-    segments,
     layers,
     taken,
     regions,

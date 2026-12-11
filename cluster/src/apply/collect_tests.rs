@@ -54,7 +54,7 @@ fn collected(mut state: State) -> State {
 
 fn is_free(state: &State, at: u64) -> bool {
     state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.at == at)
         .is_some_and(|segment| matches!(segment.r#use, Some(Use::Free(_))))
@@ -62,23 +62,25 @@ fn is_free(state: &State, at: u64) -> bool {
 
 #[test]
 fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
-    let state = collected(crate::state::members::with_members(
-        proto::State {
-            segments: vec![
-                held(0, "w1", Name::Disk(String::from("lyr_gone"))),
-                held(1, "w1", Name::State(String::from("pnt_gone"))),
-                held(2, "w1", Name::Memory(String::from("mem_coming"))),
-                held(3, "w1", Name::Disk(String::from("lyr_kept"))),
-            ],
-            volumes: vec![proto::Volume {
-                name: String::from("dsk_1"),
-                chain: vec![chain_layer("lyr_kept", proto::chain_layer::Is::Live)],
+    let state = collected(
+        crate::state::members::with_members(
+            proto::State {
+                volumes: vec![proto::Volume {
+                    name: String::from("dsk_1"),
+                    chain: vec![chain_layer("lyr_kept", proto::chain_layer::Is::Live)],
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
-        },
-        vec![worker("w1")],
-    ));
+            },
+            vec![worker("w1")],
+        )
+        .with_places(vec![
+            held(0, "w1", Name::Disk(String::from("lyr_gone"))),
+            held(1, "w1", Name::State(String::from("pnt_gone"))),
+            held(2, "w1", Name::Memory(String::from("mem_coming"))),
+            held(3, "w1", Name::Disk(String::from("lyr_kept"))),
+        ]),
+    );
     assert!(is_free(&state, 0));
     assert!(
         !is_free(&state, 1),

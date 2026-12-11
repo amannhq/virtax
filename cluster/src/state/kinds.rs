@@ -4,13 +4,16 @@
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
+#[cfg(any(test, feature = "from-rest"))]
 use super::State;
 use super::derived::{Derived, LayerRef};
 use super::images::{Images, Makings, ReportedUpTo};
 use super::maps::{
     AskedOn, CallsOff, Carried, ControlApplies, ControlBuilds, PointsOn, PoolSizes, Pools,
 };
+use super::listed::Listed;
 use super::members::Members;
+use super::places::PoolPlaces;
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
 use crate::proto;
@@ -155,6 +158,7 @@ macro_rules! held {
             }
         }
 
+        #[cfg(any(test, feature = "from-rest"))]
         /// The rows of the kind held under `field` put again by its own
         /// writes, taken in the order `order` gives by their places in the
         /// blob: whether its holding did, or `None` when no kind is held
@@ -192,6 +196,7 @@ macro_rules! held {
 held!(
     members: Table<Members>,
     accounts: Table<Accounts>,
+    segments: Listed<PoolPlaces>,
     making: Table<Makings>,
     images: Table<Images>,
     control_builds: Table<ControlBuilds>,
@@ -284,6 +289,7 @@ pub trait Holding: Default + PartialEq + Clone {
         self.len() == 0
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     /// Its rows put again by their own writes, in the order `order` gives by
     /// their places in the blob, for the tools that show an order decides
     /// nothing; whether it did, as a holding whose writes do not decide its
@@ -321,6 +327,7 @@ impl<K: Kind + Feeds> Holding for Table<K> {
         Table::alike_but_at(self, other, key)
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     fn put_again(state: &mut State, order: &[usize]) -> bool
     where
         K: Registered<Holding = Self>,
@@ -417,7 +424,7 @@ fn number(field: &str) -> u32 {
 
 /// A kind's rows as the agreed state writes them, each a record of its
 /// field number, with that number.
-fn written<H: Holding>(holding: &H) -> (u32, Vec<u8>) {
+pub(super) fn written<H: Holding>(holding: &H) -> (u32, Vec<u8>) {
     let number = number(H::Kind::FIELD);
     let mut bytes = Vec::new();
     for row in holding.rows() {

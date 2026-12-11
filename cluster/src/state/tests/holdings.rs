@@ -111,6 +111,7 @@ impl Holding for Positions<Numbered> {
         but(&self.rows) == but(&other.rows)
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     fn put_again(_: &mut State, _: &[usize]) -> bool {
         false
     }

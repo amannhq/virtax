@@ -107,14 +107,14 @@ fn agreed() -> State {
             kept: false,
             machine: String::from("m1"),
         }],
-        segments: vec![
-            held(1, disk_layer("l0")),
-            held(2, disk_layer("l0")),
-            held(3, state_of("p1")),
-            held(4, state_of("p1")),
-        ],
         ..Default::default()
-    });
+    })
+    .with_places(vec![
+        held(1, disk_layer("l0")),
+        held(2, disk_layer("l0")),
+        held(3, state_of("p1")),
+        held(4, state_of("p1")),
+    ]);
     let Ok(_) = state.put::<crate::state::ReportedUpTo>(proto::ReportsUpTo {
         node: String::from("w1"),
         incarnation: 5,

@@ -3121,7 +3121,7 @@ mod tests {
             granted.holds(&place.0, place.1),
             "a report on its way, or one agreed and not yet seen, keeps it"
         );
-        agreed.segments.push(cluster::Segment {
+        let mut held = cluster::Segment {
             on: "storage-1".into(),
             at: 64 << 20,
             r#use: Some(segment::Use::Held(segment::Held {
@@ -3129,13 +3129,15 @@ mod tests {
                 layer: None,
                 ..Default::default()
             })),
-        });
+        };
+        agreed = Agreed::from_ordered(agreed.rest(), [held.clone()]);
         keep_until_agreed(&mut granted, &held_places(&agreed));
         assert!(
             !granted.holds(&place.0, place.1),
             "the agreed state holds it from now on"
         );
-        agreed.segments[0].r#use = Some(segment::Use::Free(segment::Free {}));
+        held.r#use = Some(segment::Use::Free(segment::Free {}));
+        agreed = Agreed::from_ordered(agreed.rest(), [held]);
         keep_until_agreed(&mut granted, &held_places(&agreed));
         assert!(
             !granted.holds(&place.0, place.1),
@@ -3201,7 +3203,7 @@ mod tests {
 
     /// A cluster as large as a busy worker sees: `machines` machines with a
     /// disk of three layers each, and `segments` segments spread over them.
-    pub(crate) fn busy_cluster(machines: usize, segments: usize) -> cluster::State {
+    pub(crate) fn busy_cluster(machines: usize, segments: usize) -> Agreed {
         let mut state = cluster::State::default();
         for index in 0..machines {
             let disk = format!("dsk_{index:04}");
@@ -3265,10 +3267,10 @@ mod tests {
                 ..Default::default()
             });
         }
-        for index in 0..segments {
+        let places = (0..segments).map(|index| {
             let machine = index % machines.max(1);
             let layer = format!("lyr_{machine:04}_{}", ["a", "b"][index % 2]);
-            state.segments.push(cluster::Segment {
+            cluster::Segment {
                 on: format!("storage-{}", index % 2),
                 at: (index as u64) << 26,
                 r#use: Some(segment::Use::Held(segment::Held {
@@ -3276,9 +3278,9 @@ mod tests {
                     layer: disk_name(&layer),
                     ..Default::default()
                 })),
-            });
-        }
-        state
+            }
+        });
+        Agreed::from_ordered(state, places)
     }
 
     #[test]
@@ -3286,7 +3288,7 @@ mod tests {
         const MACHINES: usize = 50;
         const CHANGES: usize = 10;
         let fitted = fitted();
-        let mut agreed = Agreed::from(busy_cluster(MACHINES, 5000));
+        let mut agreed = busy_cluster(MACHINES, 5000);
         let made = Mutex::new(None);
         let builds = std::sync::atomic::AtomicUsize::new(0);
         let once = std::time::Instant::now();
@@ -3294,7 +3296,9 @@ mod tests {
         let one_build = once.elapsed();
         let started = std::time::Instant::now();
         for change in 0..CHANGES {
-            agreed.segments[change].at += 1 << 40;
+            let mut places: Vec<cluster::Segment> = agreed.segments().iter().cloned().collect();
+            places[change].at += 1 << 40;
+            agreed = Agreed::from_ordered(agreed.rest(), places);
             let state = Arc::new(agreed.clone());
             for _ in 0..MACHINES {
                 let view = shared_view(&made, Arc::clone(&state), |state| {
@@ -3318,7 +3322,7 @@ mod tests {
     #[test]
     #[ignore = "prints how long each part of building a worker's view takes"]
     fn what_a_worker_s_view_of_a_busy_cluster_costs() {
-        let agreed = Agreed::from(busy_cluster(50, 5000));
+        let agreed = busy_cluster(50, 5000);
         let fitted = fitted();
         let time = |what: &str, mut work: Box<dyn FnMut()>| {
             let started = std::time::Instant::now();
@@ -3399,13 +3403,6 @@ mod tests {
                     held: None,
                     left: None,
                 }],
-                segments: vec![cluster::Segment {
-                    on: "storage-1".into(),
-                    at: 0,
-                    r#use: Some(segment::Use::Sealed(segment::Sealed {
-                        layer: disk_name("image"),
-                    })),
-                }],
                 layers: vec![cluster::StoredLayer {
                     layer: disk_name("image"),
                     whole: true,
@@ -3459,7 +3456,14 @@ mod tests {
                 digest: String::new(),
             }],
             Vec::new(),
-        );
+        )
+        .with_places(vec![cluster::Segment {
+            on: "storage-1".into(),
+            at: 0,
+            r#use: Some(segment::Use::Sealed(segment::Sealed {
+                layer: disk_name("image"),
+            })),
+        }]);
         let fitted = Fitted {
             kernel: "/kernel".into(),
             command_line: "plain".into(),
@@ -3628,26 +3632,28 @@ mod tests {
                 name: Some(stored_layer_name::Name::State(point.into())),
             })
         };
-        let agreed = Agreed::from(cluster::State {
-            machines: vec![cluster::Placed {
-                id: "mch_a".into(),
-                from: Some("pnt_a".into()),
+        let agreed = Agreed::from_ordered(
+            cluster::State {
+                machines: vec![cluster::Placed {
+                    id: "mch_a".into(),
+                    from: Some("pnt_a".into()),
+                    ..Default::default()
+                }],
+                taken: vec![cluster::PointTaken {
+                    point: "pnt_a".into(),
+                    kept: true,
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            taken: vec![cluster::PointTaken {
-                point: "pnt_a".into(),
-                kept: true,
-                ..Default::default()
-            }],
-            segments: vec![cluster::Segment {
+            },
+            vec![cluster::Segment {
                 on: "storage-1".into(),
                 at: 0,
                 r#use: Some(segment::Use::Sealed(segment::Sealed {
                     layer: state_of("pnt_a"),
                 })),
             }],
-            ..Default::default()
-        });
+        );
         let mut state = from_cluster(&agreed, &fitted());
         let point = PointId::from("pnt_a");
         assert_eq!(state.state_segments(&point).unwrap().len(), 1);
@@ -3719,10 +3725,12 @@ mod tests {
             ..Default::default()
         });
         let segment = from_cluster(&agreed, &fitted()).segment;
-        let agreed = Agreed::from(cluster::State {
-            segments: vec![held(0, "pnt_gone"), held(segment, "pnt_a")],
-            ..agreed.into_rest()
-        });
+        let agreed = Agreed::from_ordered(
+            cluster::State {
+                ..agreed.into_rest()
+            },
+            vec![held(0, "pnt_gone"), held(segment, "pnt_a")],
+        );
         let mut state = from_cluster(&agreed, &fitted());
         state.pools = vec![Stretch {
             on: "storage-1".into(),
@@ -3765,16 +3773,18 @@ mod tests {
 
     #[test]
     fn a_segment_listed_twice_is_answered_once() {
-        let agreed = Agreed::from(cluster::State {
-            volumes: vec![image_volume("dsk_a", "image")],
-            segments: vec![sealed(0, "image"), sealed(64, "image"), sealed(0, "image")],
-            layers: vec![cluster::StoredLayer {
-                layer: disk_name("image"),
-                whole: true,
-                here: Vec::new(),
-            }],
-            ..Default::default()
-        });
+        let agreed = Agreed::from_ordered(
+            cluster::State {
+                volumes: vec![image_volume("dsk_a", "image")],
+                layers: vec![cluster::StoredLayer {
+                    layer: disk_name("image"),
+                    whole: true,
+                    here: Vec::new(),
+                }],
+                ..Default::default()
+            },
+            vec![sealed(0, "image"), sealed(64, "image"), sealed(0, "image")],
+        );
         let state = from_cluster(&agreed, &fitted());
         let (_, segments) = state.volume(&VolumeName::from("dsk_a")).unwrap();
         assert_eq!(segments.len(), 2);
@@ -3974,11 +3984,6 @@ mod tests {
                     image_volume("dsk_unsized", "image-unsized-1"),
                     image_volume("dsk_half", "image-half-1"),
                 ],
-                segments: vec![
-                    sealed(0, "image-made-1"),
-                    sealed(64, "image-unsized-1"),
-                    held(128, "image-half-1"),
-                ],
                 layers: vec![whole("image-made-1"), whole("image-unsized-1")],
                 ..Default::default()
             },
@@ -3999,7 +4004,12 @@ mod tests {
                 from_image("dsk_half", "sha256:half"),
             ],
             Vec::new(),
-        );
+        )
+        .with_places(vec![
+            sealed(0, "image-made-1"),
+            sealed(64, "image-unsized-1"),
+            held(128, "image-half-1"),
+        ]);
 
         let state = from_cluster(&agreed, &fitted());
 

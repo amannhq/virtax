@@ -37,13 +37,13 @@ fn listed(rest: proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
 /// What prost writes for the agreed state with every field (the Rust type
 /// has no field for the accounts any more): written through the protocol's
 /// own descriptors, field by field.
-fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
+pub(crate) fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
     prost_whole_with(rest, accounts, &[])
 }
 
 /// [`prost_whole`] with the rows of other kinds held as tables, each field
 /// by name with its rows written out.
-fn prost_whole_with(
+pub(crate) fn prost_whole_with(
     rest: &proto::State,
     accounts: &[proto::AcmeAccount],
     others: &[(&str, Vec<Vec<u8>>)],
@@ -1847,24 +1847,16 @@ fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
 fn a_state_is_made_only_from_a_literal_but_where_listed() {
     let listed: &[(&str, &str)] = &[
         (
-            "cluster/src/apply/pool_tests.rs",
-            "a rest built a field at a time",
+            "cluster/src/apply/pool/collect_once_tests.rs",
+            "a pass of f18a98c6 that took the rest alone",
         ),
         (
             "cluster/src/raft/machine/versions_tests.rs",
             "a start rest, applied to two ways",
         ),
         (
-            "worker/bin/src/link/gone_tests.rs",
-            "a rest built a field at a time",
-        ),
-        (
             "worker/bin/src/real_judged_tests.rs",
             "rests built by helpers",
-        ),
-        (
-            "worker/bin/src/real_unnamed_tests.rs",
-            "a measurement's staged rest",
         ),
     ];
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -528,7 +528,7 @@ async fn two_workers_share_one_pool_through_the_real_control_and_never_hold_the_
     let agreed = pool.agreed();
     let worker_0 = pool.pieces()["worker-0"].clone();
     let disk_segments: Vec<&cluster::Segment> = agreed
-        .segments
+        .segments()
         .iter()
         .filter(|segment| {
             matches!(

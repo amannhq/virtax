@@ -53,6 +53,7 @@ fn before(old: &mut Old) {
         old.rest.delete::<PointsOn>(&point);
     }
     let members: HashSet<String> = members(&old.rest).into_iter().map(String::from).collect();
+    let mut places: Vec<proto::Segment> = old.rest.segments().iter().cloned().collect();
     let state = old.rest.agreed_mut();
     let points: HashSet<String> = state
         .points
@@ -78,10 +79,10 @@ fn before(old: &mut Old) {
                 .iter()
                 .any(|machine| machine.from.as_deref() == Some(taken.point.as_str()))
     });
-    old_images::settle(state, &mut old.images, &old.making);
+    old_images::settle(state, &mut old.images, &old.making, &places);
     old_images::forget_unmade(state, &mut old.images, &old.making);
     let referenced = OldReferenced::of(state, &old.images, &carried);
-    for segment in &mut state.segments {
+    for segment in places.iter_mut() {
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed
                 .layer
@@ -96,12 +97,8 @@ fn before(old: &mut Old) {
             segment.r#use = Some(Use::Free(proto::segment::Free {}));
         }
     }
-    let used: HashSet<proto::StoredLayerName> = state
-        .segments
-        .iter()
-        .filter_map(layer_of)
-        .cloned()
-        .collect();
+    let used: HashSet<proto::StoredLayerName> =
+        places.iter().filter_map(layer_of).cloned().collect();
     state.layers.retain_mut(|known| {
         let Some(layer) = known.layer.as_ref() else {
             return false;
@@ -112,6 +109,7 @@ fn before(old: &mut Old) {
         known.whole = false;
         !known.here.is_empty()
     });
+    old.rest.list_places_anew(places);
 }
 
 fn members(state: &State) -> HashSet<&str> {
@@ -166,6 +164,7 @@ mod old_images {
         state: &mut proto::State,
         images: &mut [proto::ImageLayer],
         making: &[proto::Making],
+        places: &[proto::Segment],
     ) {
         let chains: Vec<(String, String)> = state
             .volumes
@@ -182,8 +181,7 @@ mod old_images {
             let idle_reset = !named && (image.made || !image.maker.is_empty());
             let segments = {
                 let layer = crate::apply::disk_layer(&image.layer);
-                state
-                    .segments
+                places
                     .iter()
                     .any(|segment| crate::apply::pool::layer_of(segment) == Some(&layer))
             };
@@ -424,6 +422,7 @@ fn state(dice: &mut Dice) -> Old {
     let mut making: Vec<proto::Making> = Vec::new();
     let mut state =
         crate::state::members::with_members(proto::State::default(), [worker("w1"), worker("w2")]);
+    let mut places = Vec::new();
     for at in 0..dice.roll(40) {
         let r#use = match dice.roll(4) {
             0 => None,
@@ -435,7 +434,7 @@ fn state(dice: &mut Dice) -> Old {
             })),
             _ => Some(Use::Sealed(proto::segment::Sealed { layer: layer(dice) })),
         };
-        state.segments.push(proto::Segment {
+        places.push(proto::Segment {
             on: String::from("pool"),
             at,
             r#use,
@@ -547,7 +546,7 @@ fn state(dice: &mut Dice) -> Old {
         });
     }
     Old {
-        rest: state,
+        rest: state.with_places(places),
         images,
         making,
     }

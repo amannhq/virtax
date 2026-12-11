@@ -9,6 +9,8 @@ use virtax_machine::proto::Phase;
 /// The collection as it was at f18a98c6, before it skipped what is empty and
 /// asked each layer once: the reference the cheaper one is compared against.
 fn collect_at_f18a98c6(held: &mut State, members: &HashSet<String>) {
+    let mut listed: Vec<proto::Segment> = held.segments().iter().cloned().collect();
+    let places: &mut [proto::Segment] = &mut listed;
     let carried: Vec<String> = held
         .table::<Carried>()
         .in_order()
@@ -74,7 +76,7 @@ fn collect_at_f18a98c6(held: &mut State, members: &HashSet<String>) {
             held
         }
     };
-    for segment in &mut state.segments {
+    for segment in places.iter_mut() {
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed.layer.as_ref().is_some_and(|layer| !holds(layer)),
             Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
@@ -86,7 +88,7 @@ fn collect_at_f18a98c6(held: &mut State, members: &HashSet<String>) {
             segment.r#use = Some(Use::Free(proto::segment::Free {}));
         }
     }
-    let used = used_at_f18a98c6(state, &referenced);
+    let used = used_at_f18a98c6(state, places, &referenced);
     let mut at = 0;
     state.layers.retain_mut(|known| {
         let used = used.get(at).copied().unwrap_or(false);
@@ -100,9 +102,14 @@ fn collect_at_f18a98c6(held: &mut State, members: &HashSet<String>) {
         known.whole = false;
         !known.here.is_empty()
     });
+    held.list_places_anew(listed);
 }
 
-fn used_at_f18a98c6(state: &proto::State, referenced: &Referenced) -> Vec<bool> {
+fn used_at_f18a98c6(
+    state: &proto::State,
+    places: &[proto::Segment],
+    referenced: &Referenced,
+) -> Vec<bool> {
     let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = state
         .layers
         .iter()
@@ -111,7 +118,7 @@ fn used_at_f18a98c6(state: &proto::State, referenced: &Referenced) -> Vec<bool> 
         .map(|layer| (layer, false))
         .collect();
     if !asked.is_empty() {
-        for layer in state.segments.iter().filter_map(layer_of) {
+        for layer in places.iter().filter_map(layer_of) {
             if let Some(found) = asked.get_mut(layer) {
                 *found = true;
             }

@@ -69,7 +69,6 @@ fn main() -> std::io::Result<()> {
         keys,
         challenges,
         volumes,
-        segments,
         layers,
         taken,
         regions,

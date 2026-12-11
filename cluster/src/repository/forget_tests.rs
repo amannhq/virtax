@@ -124,7 +124,7 @@ fn differs(view: &State, want: &State, what: &str) {
         println!("rv: {what}: differs in members");
     }
     part!(
-        machines, networks, disks, points, volumes, segments, layers, taken, regions
+        machines, networks, disks, points, volumes, layers, taken, regions
     );
     macro_rules! table {
         ($($kind:ident),*) => { $( if view.table::<$kind>() != want.table::<$kind>() { println!("rv: {what}: differs in {}", stringify!($kind)); } )* };
@@ -133,25 +133,31 @@ fn differs(view: &State, want: &State, what: &str) {
     if view.table::<crate::state::ReportedUpTo>() != want.table::<crate::state::ReportedUpTo>() {
         println!("rv: {what}: differs in reported");
     }
-    let mut have_sorted = have.segments.clone();
-    let mut must_sorted = must.segments.clone();
+    let (have, must): (Vec<proto::Segment>, Vec<proto::Segment>) = (
+        view.segments().iter().cloned().collect(),
+        want.segments().iter().cloned().collect(),
+    );
+    if have != must {
+        println!(
+            "rv: {what}: differs in segments: view has {}, must have {}",
+            have.len(),
+            must.len()
+        );
+    }
+    let mut have_sorted = have.clone();
+    let mut must_sorted = must.clone();
     have_sorted.sort_by_key(|s| (s.on.clone(), s.at));
     must_sorted.sort_by_key(|s| (s.on.clone(), s.at));
     println!(
         "rv: {what}: the segments are the same but for their order: {}",
         have_sorted == must_sorted
     );
-    if let Some(at) = have
-        .segments
-        .iter()
-        .zip(&must.segments)
-        .position(|(a, b)| a != b)
-    {
+    if let Some(at) = have.iter().zip(&must).position(|(a, b)| a != b) {
         println!(
             "rv: first differing place at {at} of {}: view {:?}, must be {:?}",
-            have.segments.len(),
-            have.segments[at],
-            must.segments[at]
+            have.len(),
+            have[at],
+            must[at]
         );
     }
     panic!("{what}: the view is not its changes applied to the version");

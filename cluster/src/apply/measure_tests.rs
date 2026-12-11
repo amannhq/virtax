@@ -240,6 +240,7 @@ fn generated(history: usize, pool: usize) -> State {
             .iter()
             .map(|point| named(Name::State(point.id.clone()))),
     );
+    let mut places = Vec::new();
     let segments = (SEGMENTS * pool).max(sealed.len());
     let mut sealed = sealed.into_iter();
     for at in 0..segments {
@@ -248,13 +249,13 @@ fn generated(history: usize, pool: usize) -> State {
             Some(layer) => Use::Sealed(proto::segment::Sealed { layer }),
             None => Use::Free(proto::segment::Free {}),
         };
-        state.segments.push(proto::Segment {
+        places.push(proto::Segment {
             on: String::from(on),
             at: (at / POOLS.len()) as u64 * SEGMENT,
             r#use: Some(r#use),
         });
     }
-    let mut state = crate::state::members::with_members(state, members);
+    let mut state = crate::state::members::with_members(state, members).with_places(places);
     for image in images {
         let Ok(_) = state.put::<crate::state::Images>(image);
     }
@@ -317,7 +318,7 @@ fn measure_apply_against_the_state_s_size() {
             state.layers.len(),
             state.points.len(),
             state.taken.len(),
-            state.segments.len(),
+            state.segments().len(),
         );
         let mut rows: Vec<(String, (Duration, Duration))> = vec![(
             String::from("apply, a change that does nothing (all passes)"),

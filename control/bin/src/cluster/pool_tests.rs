@@ -53,7 +53,7 @@ fn each_volume_says_its_size_what_is_used_and_handed_and_to_which_worker() {
         })
     };
     let sealed = || segment::Use::Sealed(segment::Sealed { layer: None });
-    state.segments = vec![
+    let places = vec![
         segment("storage-2", 0, held()),
         segment("storage-2", SEGMENT, sealed()),
         segment(
@@ -64,6 +64,7 @@ fn each_volume_says_its_size_what_is_used_and_handed_and_to_which_worker() {
         segment("storage-2", 128 * GIB, sealed()),
         segment("storage-1", 0, sealed()),
     ];
+    state.list_places_anew(places);
     let answer = seen(&state);
     let names: Vec<&str> = answer
         .volumes
@@ -124,7 +125,7 @@ fn a_worker_whose_record_does_not_say_its_segment_size_is_counted_in_the_engine_
             segment: 0,
         },
     ));
-    state.segments = vec![
+    let places = vec![
         segment(
             "storage-1",
             0,
@@ -136,6 +137,7 @@ fn a_worker_whose_record_does_not_say_its_segment_size_is_counted_in_the_engine_
             segment::Use::Sealed(segment::Sealed { layer: None }),
         ),
     ];
+    state.list_places_anew(places);
     let answer = seen(&state);
     assert_eq!(answer.volumes[0].used, 2 * SEGMENT, "not 0 B");
     assert_eq!(answer.volumes[0].by[0].used, 2 * SEGMENT);
@@ -180,11 +182,11 @@ fn a_place_in_stretches_handed_to_two_workers_is_counted_to_the_first_by_name() 
             },
         ));
     }
-    state.segments = vec![segment(
+    state.list_places_anew(vec![segment(
         "storage-1",
         0,
         segment::Use::Sealed(segment::Sealed { layer: None }),
-    )];
+    )]);
     let answer = seen(&state);
     let by: Vec<(String, u64)> = answer.volumes[0]
         .by

@@ -403,6 +403,30 @@ fn account(issuer: &str, credential: u8) -> Change {
     }
 }
 
+fn granted(at: u64) -> Change {
+    Change {
+        change: Some(change::Change::Reported(virtax_cluster::proto::Reported {
+            reported: Some(virtax_cluster::proto::reported::Reported::Granted(
+                virtax_cluster::proto::reported::Granted {
+                    granted: Some(virtax_cluster::proto::Segment {
+                        on: String::from("storage-1"),
+                        at,
+                        r#use: None,
+                    }),
+                    to: Some(virtax_cluster::proto::StoredLayerName {
+                        name: Some(virtax_cluster::proto::stored_layer_name::Name::Disk(
+                            String::from("d0-live"),
+                        )),
+                    }),
+                    by: String::from("worker-0"),
+                    also: Vec::new(),
+                },
+            )),
+            ..Default::default()
+        })),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -462,6 +486,8 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             },
         )
         .await;
+        propose(&control.cluster, granted(64 << 20)).await;
+        propose(&control.cluster, granted(0)).await;
         for name in ["worker-9", "ingress-9"] {
             propose(&control.cluster, joined(name)).await;
         }
@@ -526,6 +552,11 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             issuers(&learned),
             issuers(&leader),
             "the snapshot carried every account"
+        );
+        assert_eq!(
+            learned.segments().iter().map(|place| place.at).collect::<Vec<_>>(),
+            [64 << 20, 0],
+            "the snapshot carried every place in its order"
         );
         let members = |state: &virtax_cluster::state::State| -> Vec<virtax_cluster::proto::Member> {
             state

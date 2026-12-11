@@ -4,9 +4,10 @@
 //! states are the same when their rests are and their tables hold the same
 //! rows in the same order; the indexes are never encoded nor compared.
 //!
-//! The pool's places (the state's segments) are read and written only
-//! through [`State::segments`] and the calls of `apply::pool`, so that what
-//! keeps them can change without the code that applies changes.
+//! The pool's places (the state's segments) are held as a list, each known
+//! by its position ([`places`]): read through [`State::segments`] and
+//! written only by the calls of `apply::pool`, each write through
+//! [`State::write`].
 //!
 //! The rest, the tables, what is derived from them and what the writes
 //! touched are private to the module that holds the state (`layer`), so a
@@ -119,7 +120,9 @@ pub mod images;
 pub mod kinds;
 mod layer;
 pub mod maps;
+pub mod listed;
 pub mod members;
+pub mod places;
 pub mod table;
 pub mod touched;
 
@@ -134,7 +137,9 @@ pub use maps::{
     ControlApplies, ControlBuild, ControlBuilds, Entry, PointOn, PointsOn, Pool, PoolSize,
     PoolSizes, Pools,
 };
+pub use listed::{Beside, Listed, Listing};
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
+pub use places::{Places, PoolPlaces, first_places_missed};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
