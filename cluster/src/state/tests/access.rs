@@ -748,16 +748,26 @@ fn begin(id: &str) -> proto::Change {
 
 #[test]
 fn a_waiting_change_reads_the_sign_ins_and_the_pairings_once_each_and_no_other_kind() {
+    let mut none = waiting(0);
+    let baseline = crate::state::cost_of(|| {
+        let _ = crate::apply::apply_to(&mut none, begin("new"));
+    });
     let mut state = waiting(40);
     let cost = crate::state::cost_of(|| {
         let _ = crate::apply::apply_to(&mut state, begin("new"));
     });
-    assert_eq!(cost.walks, 0, "no walk in blob order: {cost:?}");
-    assert!(
-        cost.read >= 80,
-        "the prune reads every sign-in and pairing: {cost:?}"
+    assert_eq!(
+        cost.walks, baseline.walks,
+        "no walk in blob order of a waiting kind: {cost:?} against the baseline, what every change costs for other kinds: {baseline:?}"
     );
-    assert!(cost.read <= 90, "and little else: {cost:?}");
+    assert!(
+        cost.read >= baseline.read + 80,
+        "the prune reads every sign-in and pairing: {cost:?} against {baseline:?}"
+    );
+    assert!(
+        cost.read <= baseline.read + 90,
+        "and little else: {cost:?} against {baseline:?}"
+    );
     assert_eq!(state.table::<crate::state::Attempts>().len(), 41);
 }
 
