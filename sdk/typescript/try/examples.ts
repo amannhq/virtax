@@ -29,11 +29,6 @@ function watched<T extends object>(thing: T, path: string): T {
       const name = `${path}.${String(property)}`;
       if (typeof value === "function") {
         return (...args: unknown[]) => {
-          if (made.interrupted) {
-            const refused = made.refusal();
-            noted(refused, name);
-            throw refused;
-          }
           let result: unknown;
           try {
             result = value.apply(object, args);
@@ -124,11 +119,11 @@ const cleanUp = () => (keep ? Promise.resolve(say("keep  what the examples made 
 onInterrupt(cleanUp, made, say);
 process.on("unhandledRejection", (error) => {
   say(`error ${describeFailure(error)}: removing what was made`);
-  void cleanUp().finally(() => process.exit(1));
+  void cleanUp().finally(() => process.exit(made.exitCode() || 70));
 });
 process.on("uncaughtException", (error) => {
   say(`error ${describeFailure(error)}: removing what was made`);
-  void cleanUp().finally(() => process.exit(1));
+  void cleanUp().finally(() => process.exit(made.exitCode() || 70));
 });
 
 const network = await attempt("setup: a network", () => sdk.network.create({ name: "network", labels: { try: "examples" } }));
@@ -230,4 +225,4 @@ await cleanUp();
 const ran = results.filter((result) => result.ok).length;
 say(`\n${ran} of ${results.length} ran to the end`);
 await client.close();
-process.exit(0);
+process.exit(made.exitCode());
