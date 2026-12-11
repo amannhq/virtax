@@ -1584,6 +1584,7 @@ pub(crate) mod allocations {
     }
 }
 
+mod bulk;
 mod bytes;
 mod derived;
 pub(in crate::state) mod holdings;
