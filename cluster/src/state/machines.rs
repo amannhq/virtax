@@ -6,6 +6,7 @@
 
 use virtax_machine::proto::{Phase, device, env_value};
 
+use super::derived::Derived;
 use super::kinds::Feeds;
 use super::table::{Field, Kind};
 use crate::proto;
@@ -26,8 +27,33 @@ impl Kind for Machines {
     }
 }
 
-/// A machine names no layer: its regions are a kind of their own.
-impl Feeds for Machines {}
+/// The workers a machine is given memory on and how much: the one it is on
+/// while wanted running or paused, and the one it moves to.
+fn given(machine: &proto::Placed) -> impl Iterator<Item = (String, u64)> {
+    let memory = machine.shape.as_ref().map_or(0, |shape| shape.memory);
+    let on = machine
+        .on
+        .clone()
+        .filter(|_| matches!(machine.wanted(), Phase::Running | Phase::Paused));
+    let moving = machine
+        .moving
+        .clone()
+        .filter(|moving| on.as_ref() != Some(moving));
+    on.into_iter()
+        .chain(moving)
+        .map(move |worker| (worker, memory))
+}
+
+/// A machine names no layer (its regions are a kind of their own); it
+/// feeds the memory given to each worker.
+impl Feeds for Machines {
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        derived.given.moved(
+            before.into_iter().flat_map(given),
+            after.into_iter().flat_map(given),
+        );
+    }
+}
 
 fn devices(machine: &proto::Placed) -> impl Iterator<Item = &device::Kind> {
     machine

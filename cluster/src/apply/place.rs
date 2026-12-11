@@ -1,5 +1,5 @@
-use super::{Answer, Applied, Phase, Refusal, State, given, member_name, model, proto, worker_at};
-use crate::state::{MachineMoving, MachineOn, Machines, Members};
+use super::{Answer, Applied, Refusal, State, given, member_name, model, proto, worker_at};
+use crate::state::Members;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {
@@ -26,6 +26,15 @@ pub fn takes_machines(member: &proto::Member) -> bool {
 }
 
 pub fn given_to(state: &State, worker: &str) -> u64 {
+    state.derived().given(worker)
+}
+
+/// [`given_to`] as a walk of the machines on `worker` and moving to it: what
+/// the derived sum must equal, for the tests.
+#[cfg(test)]
+pub fn given_to_walked(state: &State, worker: &str) -> u64 {
+    use super::Phase;
+    use crate::state::{MachineMoving, MachineOn, Machines};
     let machines = state.table::<Machines>();
     let named = String::from(worker);
     let on = machines.on::<MachineOn>(&named).filter(|machine| {

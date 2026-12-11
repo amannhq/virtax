@@ -195,6 +195,13 @@ fn every_index_agrees(state: &State, what: &str, reached: &mut Reached) {
     reached.from = reached.from.max(agrees::<MachineFrom>(state, what));
     reached.disk = reached.disk.max(agrees::<MachineDisk>(state, what));
     reached.address = reached.address.max(agrees::<MachineAddress>(state, what));
+    for worker in ["w1", "w2", "w3"] {
+        assert_eq!(
+            place::given_to(state, worker),
+            place::given_to_walked(state, worker),
+            "{what}: the memory given to {worker} against a walk"
+        );
+    }
 }
 
 #[test]
