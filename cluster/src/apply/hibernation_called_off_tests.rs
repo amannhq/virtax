@@ -490,7 +490,10 @@ fn a_machine_shows_its_last_call_off_with_why_and_when_until_it_is_stopped() {
         })),
     ));
     transition(&mut state, "m1", Phase::Stopped);
-    assert!(held::machine(&state, 0).called_off.is_none(), "a stop forgets it");
+    assert!(
+        held::machine(&state, 0).called_off.is_none(),
+        "a stop forgets it"
+    );
     assert!(state.table::<CallsOff>().is_empty());
 }
 

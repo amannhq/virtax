@@ -144,9 +144,7 @@ fn differs(view: &State, want: &State, what: &str) {
     if view.table::<Machines>() != want.table::<Machines>() {
         println!("rv: {what}: differs in machines");
     }
-    part!(
-        regions
-    );
+    part!(regions);
     macro_rules! table {
         ($($kind:ident),*) => { $( if view.table::<$kind>() != want.table::<$kind>() { println!("rv: {what}: differs in {}", stringify!($kind)); } )* };
     }

@@ -298,10 +298,13 @@ fn a_whole_told_twice_frees_only_what_was_granted_since_and_unnamed() {
 #[test]
 fn a_live_layer_written_by_two_workers_in_turn_is_sealed_whole_when_the_second_names_every_place() {
     let mut state = crate::apply::state_of(
-        State::from_ordered(proto::State {
-            rules: 4,
-            ..Default::default()
-        }, vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))]),
+        State::from_ordered(
+            proto::State {
+                rules: 4,
+                ..Default::default()
+            },
+            vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
+        ),
         vec![proto::Volume {
             name: String::from("d1"),
             size: 1 << 30,
@@ -352,15 +355,17 @@ fn done_whole(state: &mut State, by: &str, live: &str) {
 fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones() {
     let layer = memory_layer("m1.0");
     let mut state = crate::apply::state_of(
-        State::from_ordered(proto::State {
-            rules: 4,
-            regions: vec![proto::MachineRegion {
-                machine: String::from("m1"),
-                layers: vec![String::from("m1.0")],
+        State::from_ordered(
+            proto::State {
+                rules: 4,
+                regions: vec![proto::MachineRegion {
+                    machine: String::from("m1"),
+                    layers: vec![String::from("m1.0")],
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
-        }, vec![
+            },
+            vec![
                 proto::Segment {
                     on: String::from("pool"),
                     at: 1,
@@ -379,7 +384,8 @@ fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones(
                         ..Default::default()
                     })),
                 },
-            ]),
+            ],
+        ),
         Vec::new(),
         vec![proto::StoredLayer {
             layer: Some(layer.clone()),

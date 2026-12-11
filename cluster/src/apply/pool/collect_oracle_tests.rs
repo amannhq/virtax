@@ -91,7 +91,14 @@ fn before(old: &mut Old) {
     for point in gone {
         state.delete::<Taken>(&point);
     }
-    old_images::settle(state, volumes, layers, &mut old.images, &old.making, &places);
+    old_images::settle(
+        state,
+        volumes,
+        layers,
+        &mut old.images,
+        &old.making,
+        &places,
+    );
     old_images::forget_unmade(volumes, &mut old.images, &old.making);
     let referenced = OldReferenced::of(state, volumes, &old.images, &carried);
     for segment in places.iter_mut() {

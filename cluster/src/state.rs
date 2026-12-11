@@ -117,14 +117,14 @@
 pub mod access;
 pub mod declare;
 pub mod derived;
-pub mod hosts_secrets_regions;
 pub mod disks;
+pub mod hosts_secrets_regions;
 pub mod images;
 pub mod kinds;
 mod layer;
-pub mod maps;
 pub mod listed;
 pub mod machines;
+pub mod maps;
 pub mod members;
 pub mod networks;
 pub mod places;
@@ -138,23 +138,23 @@ pub use access::{
     PairingIndexes, Pairings, SessionByPerson, SessionIndexes, Sessions,
 };
 pub use derived::{Counted, Derived, LayerRef};
+pub use disks::Disks;
 pub use hosts_secrets_regions::{
     CertificateByAlone, CertificateIndexes, Certificates, Credentials, HostByHostname,
     HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Stores, Zones,
 };
-pub use disks::Disks;
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
 };
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
+pub use listed::{Beside, Listed, Listing};
+pub use machines::Machines;
 pub use maps::{
     AskOn, AskedOn, ByHidden, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,
     ControlApplies, ControlBuild, ControlBuilds, Entry, PointOn, PointsOn, Pool, PoolSize,
     PoolSizes, Pools,
 };
-pub use listed::{Beside, Listed, Listing};
-pub use machines::Machines;
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
 pub use networks::{
     GatewayByKey, GatewayByMachine, GatewayIndexes, Gateways, Listeners, Networks, PortByMachine,

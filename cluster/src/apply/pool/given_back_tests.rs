@@ -60,13 +60,16 @@ fn free(state: &State, at: u64) -> bool {
 #[test]
 fn a_live_layer_gives_back_single_segments_once_and_a_repeat_changes_nothing() {
     let mut state = crate::apply::state_of(
-        State::from_ordered(proto::State {
-            ..Default::default()
-        }, vec![
+        State::from_ordered(
+            proto::State {
+                ..Default::default()
+            },
+            vec![
                 held(0, "w1", "live-1"),
                 held(64, "w1", "live-1"),
                 held(128, "w1", "live-1"),
-            ]),
+            ],
+        ),
         vec![proto::Volume {
             name: String::from("d1"),
             chain: vec![proto::ChainLayer {
@@ -87,9 +90,11 @@ fn a_live_layer_gives_back_single_segments_once_and_a_repeat_changes_nothing() {
 #[test]
 fn a_segment_of_another_layer_or_node_or_a_sealed_one_is_left_alone() {
     let mut state = crate::apply::state_of(
-        State::from_ordered(proto::State {
-            ..Default::default()
-        }, vec![
+        State::from_ordered(
+            proto::State {
+                ..Default::default()
+            },
+            vec![
                 held(0, "w2", "live-1"),
                 held(64, "w1", "live-2"),
                 proto::Segment {
@@ -99,7 +104,8 @@ fn a_segment_of_another_layer_or_node_or_a_sealed_one_is_left_alone() {
                         layer: Some(layer("live-1")),
                     })),
                 },
-            ]),
+            ],
+        ),
         ["live-1", "live-2"]
             .iter()
             .map(|live| proto::Volume {

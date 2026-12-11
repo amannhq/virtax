@@ -1,8 +1,6 @@
 use prost::Message;
 
-use super::{
-    Accounts, State, account, around, issuers, prost_whole_of, prost_whole_with, written,
-};
+use super::{Accounts, State, account, around, issuers, prost_whole_of, prost_whole_with, written};
 use crate::proto;
 use crate::state::{
     AskOn, CallOff, CarriedPoint, ControlApplied, ControlBuild, PointOn, Pool, PoolSize,

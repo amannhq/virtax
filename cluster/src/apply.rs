@@ -4401,10 +4401,10 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
     }
     if to == Phase::Stopped {
         let carried: HashSet<String> = state
-                .table::<Carried>()
-                .in_order()
-                .map(|carried| carried.hidden.clone())
-                .collect();
+            .table::<Carried>()
+            .in_order()
+            .map(|carried| carried.hidden.clone())
+            .collect();
         drop_taken_of(state, &transition.machine, |known| {
             carried.contains(&known.point)
         });

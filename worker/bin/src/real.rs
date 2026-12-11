@@ -3442,12 +3442,12 @@ mod tests {
                 Vec::new(),
             )
             .with_places(vec![cluster::Segment {
-                        on: "storage-1".into(),
-                        at: 0,
-                        r#use: Some(segment::Use::Sealed(segment::Sealed {
-                            layer: disk_name("image"),
-                        })),
-                    }]),
+                on: "storage-1".into(),
+                at: 0,
+                r#use: Some(segment::Use::Sealed(segment::Sealed {
+                    layer: disk_name("image"),
+                })),
+            }]),
             vec![cluster::Volume {
                 name: "dsk_a".into(),
                 size: 64 << 20,
@@ -4072,9 +4072,12 @@ mod tests {
     #[test]
     fn a_segment_listed_twice_is_answered_once() {
         let agreed = agreed_of(
-            Agreed::from_ordered(cluster::State {
-                ..Default::default()
-            }, vec![sealed(0, "image"), sealed(64, "image"), sealed(0, "image")]),
+            Agreed::from_ordered(
+                cluster::State {
+                    ..Default::default()
+                },
+                vec![sealed(0, "image"), sealed(64, "image"), sealed(0, "image")],
+            ),
             vec![image_volume("dsk_a", "image")],
             vec![cluster::StoredLayer {
                 layer: disk_name("image"),
@@ -4304,10 +4307,10 @@ mod tests {
                 Vec::new(),
             )
             .with_places(vec![
-                        sealed(0, "image-made-1"),
-                        sealed(64, "image-unsized-1"),
-                        held(128, "image-half-1"),
-                    ]),
+                sealed(0, "image-made-1"),
+                sealed(64, "image-unsized-1"),
+                held(128, "image-half-1"),
+            ]),
             vec![
                 image_volume("dsk_made", "image-made-1"),
                 image_volume("dsk_unsized", "image-unsized-1"),
