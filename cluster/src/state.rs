@@ -140,10 +140,11 @@ pub mod taken;
 pub mod touched;
 pub mod volumes;
 
+pub(crate) use access::people_of_sessions;
 pub use access::{
     AttemptByUntil, AttemptIndexes, Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges,
     OwnNameByCertificate, OwnNameIndexes, OwnNames, PairingByCode, PairingByUntil, PairingIndexes,
-    Pairings, SessionByPerson, SessionIndexes, Sessions, Until,
+    Pairings, People, SessionByPerson, SessionByUntil, SessionIndexes, Sessions, Until,
 };
 pub use derived::{Counted, Derived, LayerRef, PlaceTaken, Unpointed};
 pub use disks::{DiskByState, DiskSettling, DiskState, DiskWaiting, Disks};
