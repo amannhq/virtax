@@ -462,7 +462,7 @@ mod tests {
     }
 
     fn state() -> virtax_cluster::state::State {
-        let mut state = virtax_cluster::state::State::from(rest());
+        let mut state = without_machines();
         let Ok(_) = state.put::<virtax_cluster::state::Machines>(proto::Placed {
             id: "m1".to_owned(),
             shape: Some(Shape {
@@ -482,10 +482,10 @@ mod tests {
         state
     }
 
-    /// The state but its kinds held as tables.
-    fn rest() -> proto::State {
+    /// A state with no machines yet: the rest of it written out.
+    fn without_machines() -> virtax_cluster::state::State {
         let kek = kek();
-        proto::State {
+        virtax_cluster::state::State::from(proto::State {
             ranges: vec![proto::Range {
                 name: "web".to_owned(),
                 r#use: proto::RangeUse::Hosts.into(),
@@ -583,7 +583,7 @@ mod tests {
                 },
             ],
             ..Default::default()
-        }
+        })
     }
 
     /// Machines a control node agreed with their ids out of the order they
@@ -702,7 +702,7 @@ mod tests {
 
     #[test]
     fn the_view_holds_the_machines_in_the_order_they_were_made_not_by_id() {
-        let mut state = virtax_cluster::state::State::from(rest());
+        let mut state = without_machines();
         for id in ["mch_z", "mch_m", "mch_a"] {
             let Ok(_) = state.put::<virtax_cluster::state::Machines>(proto::Placed {
                 id: id.to_owned(),

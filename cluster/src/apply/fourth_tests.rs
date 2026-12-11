@@ -372,7 +372,7 @@ fn frozen_unfinished(machine: bool) -> State {
     };
     placed.set_phase(Phase::Hibernated);
     placed.set_wanted(Phase::Hibernated);
-    let rest = State::from(proto::State {
+    let mut state = State::from(proto::State {
         rules: 3,
         disks: vec![model::Disk {
             id: String::from("d1"),
@@ -401,7 +401,10 @@ fn frozen_unfinished(machine: bool) -> State {
         segments: vec![held("w1", "l0", 0), held("w1", "l0", 1)],
         ..Default::default()
     });
-    held::with(rest, if machine { vec![placed] } else { Vec::new() })
+    if machine {
+        held::put(&mut state, placed);
+    }
+    state
 }
 
 fn let_go_unwhole() -> proto::Change {
