@@ -1,6 +1,6 @@
 # Networks', ranges', ports', gateways' and listeners' (P3's) seeded faults: name[@tests it must fail]|file|what it does|perl substitution (no @: the same_state run)
 network-keyed-by-name|cluster/src/state/networks.rs|a network is keyed by its name|s/fn key\(row: &model::Network\) -> String \{\n        row\.id\.clone\(\)/fn key(row: \&model::Network) -> String {\n        row.name.clone()/
-range-keyed-by-block|cluster/src/state/networks.rs|a range is keyed by its first block|s/        row\.name\.clone\(\)\n    \}\n\}\n\n\/\/\/ The public ports/        row.blocks.first().cloned().unwrap_or_default()\n    }\n}\n\n\/\/\/ The public ports/
+range-keyed-by-holders|cluster/src/state/networks.rs|a range is keyed by its name and how many addresses it holds|s/        row\.name\.clone\(\)\n    \}\n\}\n\n\/\/\/ The public ports/        format!(\"{}{}\", row.name, row.held.len())\n    }\n}\n\n\/\/\/ The public ports/
 port-keyed-by-address|cluster/src/state/networks.rs|a port is keyed by its address|s/fn key\(row: &proto::PublicPort\) -> String \{\n        row\.id\.clone\(\)/fn key(row: \&proto::PublicPort) -> String {\n        row.address.clone()/
 gateway-keyed-by-range|cluster/src/state/networks.rs|a gateway is keyed by its range|s/\.map\(\|gateway\| gateway\.id\.clone\(\)\)/.map(|gateway| gateway.range.clone())/
 listener-keyed-by-name|cluster/src/state/networks.rs|a listener is keyed by the name it answers|s/        row\.node\.clone\(\)/        row.dns.as_ref().map(|dns| dns.name.clone()).unwrap_or_default()/

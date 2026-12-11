@@ -15,7 +15,11 @@ use crate::state::{
 };
 use proto::change::Change;
 
-#[allow(deprecated, reason = "the generator builds its start whole, places too")]
+#[allow(
+    deprecated,
+    clippy::duplicate_mod,
+    reason = "the same_state generator, whole, as the node's own tests take it too"
+)]
 #[path = "../../../tests/same_state/generator.rs"]
 mod generator;
 
@@ -144,7 +148,11 @@ fn every_change_of_generated_logs_keeps_the_indexes_the_touched_rows_and_the_cop
             let kept = before.encode();
             let noted = apply_noting(&mut state, change);
             holds(&before, &state, &noted.touched, &format!("seed {seed}"));
-            assert_eq!(before.encode(), kept, "a copy taken before is left as it was");
+            assert_eq!(
+                before.encode(),
+                kept,
+                "a copy taken before is left as it was"
+            );
             for kind in noted.touched.kinds() {
                 *written.entry(kind).or_default() += 1;
             }
@@ -229,7 +237,11 @@ fn a_range_listing_an_address_twice_answers_in_the_order_it_was_held() {
     for node in ["node-z", "node-a"] {
         done::<proto::Noted>(applied(
             &mut state,
-            hold(node, &[("web", "198.51.100.7", proto::RangeUse::Hosts)], None),
+            hold(
+                node,
+                &[("web", "198.51.100.7", proto::RangeUse::Hosts)],
+                None,
+            ),
         ));
     }
     let by: Vec<String> = state
@@ -246,7 +258,11 @@ fn a_range_listing_an_address_twice_answers_in_the_order_it_was_held() {
         .get(&String::from("web"))
         .map(|range| range.held.iter().map(|held| held.by.clone()).collect())
         .unwrap_or_default();
-    assert_eq!(by, ["node-a"], "a node holding nothing lets go, the range stays");
+    assert_eq!(
+        by,
+        ["node-a"],
+        "a node holding nothing lets go, the range stays"
+    );
 }
 
 #[test]
@@ -383,7 +399,12 @@ fn a_machine_forgotten_is_let_go_by_exactly_the_ports_and_gateways_that_pointed_
         state
             .table::<Ports>()
             .in_order()
-            .map(|port| (port.id.clone(), port.to.as_ref().map(|to| to.machine.clone())))
+            .map(|port| {
+                (
+                    port.id.clone(),
+                    port.to.as_ref().map(|to| to.machine.clone()),
+                )
+            })
             .chain(state.table::<Gateways>().in_order().map(|kept| {
                 let gateway = kept.gateway.clone().unwrap_or_default();
                 (gateway.id, gateway.to)
