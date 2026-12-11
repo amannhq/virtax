@@ -153,7 +153,7 @@ fn run(unordered: &canonical::Shape, seed: u64, rules: u32) -> Ran {
         rows: 0,
         rest: 0,
     };
-    let changes = generator::generated(seed, steps(seed));
+    let changes = generator::generated(seed, steps(seed), rules);
     let last = changes.len();
     for (index, change) in (1..).zip(changes) {
         let noted = apply_noting(&mut state, change);

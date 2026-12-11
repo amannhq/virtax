@@ -25,9 +25,8 @@ fn disk(id: &str) -> model::Disk {
 }
 
 fn before() -> virtax_cluster::state::State {
-    crate::machines_held::with(
+    let mut state = crate::machines_held::with(
         proto::State {
-            disks: vec![disk("dsk_boot"), disk("dsk_data"), disk("dsk_new")],
             ..Default::default()
         },
         vec![proto::Placed {
@@ -38,7 +37,11 @@ fn before() -> virtax_cluster::state::State {
             }),
             ..Default::default()
         }],
-    )
+    );
+    for id in ["dsk_boot", "dsk_data", "dsk_new"] {
+        let Ok(_) = state.put::<virtax_cluster::state::Disks>(disk(id));
+    }
+    state
 }
 
 fn agreed(at: u64, change: Change) -> Agreed {

@@ -428,7 +428,7 @@ impl Bench {
 fn holder(cluster: &virtax_cluster::Cluster, at: u64) -> Option<(String, String)> {
     let state = cluster.repository().agreed().1;
     state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.on == "pool-0" && segment.at == at << 20)
         .and_then(|segment| match &segment.r#use {
@@ -758,6 +758,123 @@ async fn a_worker_s_reports_reach_the_new_leader_in_order_and_once_when_the_lead
             );
         }
     }
+    bench.stop().await;
+}
+
+/// The reply routes the worker lays come from the ports and ranges of the
+/// state it holds, kinds held as tables: a port that sends to a machine
+/// answers back through the ingress node that holds its address.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_port_of_the_state_held_gives_the_worker_its_reply_route() {
+    use crate::cluster::Cluster as _;
+    let bench = Bench::up(100, 1).await;
+    let changes = [
+        Change::Join(cluster::JoinNode {
+            name: "ingress-0".to_owned(),
+            at: "10.9.0.9".to_owned(),
+            kind: cluster::NodeKind::Ingress as i32,
+            applies: None,
+        }),
+        Change::CreateNetwork(cluster::CreateNetwork {
+            id: "n1".to_owned(),
+            made: None,
+            described: None,
+            range: None,
+        }),
+        Change::CreateDisk(cluster::CreateDisk {
+            id: "d1".to_owned(),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: "l1".to_owned(),
+            base: "base".to_owned(),
+        }),
+        Change::Reported(cluster::Reported {
+            reported: Some(cluster::reported::Reported::Ready(cluster::ReadyDisk {
+                disk: "d1".to_owned(),
+                size: 0,
+                says: None,
+            })),
+            ..Default::default()
+        }),
+        Change::CreateMachine(cluster::CreateMachine {
+            id: "m1".to_owned(),
+            made: None,
+            start: Some(virtax_machine::proto::Start {
+                from: Some(virtax_machine::proto::start::From::Efi(
+                    virtax_machine::proto::FromEfi {
+                        disk: "d1".to_owned(),
+                        size: Some(virtax_machine::proto::Size {
+                            cpus: 1,
+                            memory: 1 << 30,
+                            most: None,
+                        }),
+                    },
+                )),
+            }),
+            described: None,
+            devices: vec![cluster::NewDevice {
+                kind: Some(cluster::new_device::Kind::Net(cluster::NewNet {
+                    name: "eth0".to_owned(),
+                    network: "n1".to_owned(),
+                    address: "10.1.0.2".to_owned(),
+                    egress: None,
+                    names: Vec::new(),
+                    pick_from: String::new(),
+                    kept: Vec::new(),
+                })),
+            }],
+            on: "worker-0".to_owned(),
+        }),
+        Change::HoldAddresses(cluster::HoldAddresses {
+            node: "ingress-0".to_owned(),
+            held: vec![cluster::RangeHeld {
+                range: "edge".to_owned(),
+                address: "203.0.113.7".to_owned(),
+                r#use: cluster::RangeUse::Ports as i32,
+                blocks: vec!["203.0.113.7/32".to_owned()],
+                only: Vec::new(),
+            }],
+            dns: None,
+        }),
+        Change::AllocatePort(cluster::AllocatePort {
+            id: "prt_1".to_owned(),
+            ask: Some(cluster::Allocation {
+                range: Some(cluster::RangeConfig {
+                    name: "edge".to_owned(),
+                    r#use: cluster::RangeUse::Ports as i32,
+                    blocks: vec!["203.0.113.7/32".to_owned()],
+                    only: Vec::new(),
+                }),
+                protocol: cluster::Protocol::Tcp as i32,
+                address: None,
+                port: None,
+                seed: 1,
+            }),
+            to: Some(cluster::Target {
+                machine: "m1".to_owned(),
+                net: "eth0".to_owned(),
+                port: 8443,
+            }),
+            ..Default::default()
+        }),
+    ];
+    for change in changes {
+        bench.propose(change).await;
+    }
+    let routes = bench
+        .real
+        .routes(&|_, _| "tap".to_owned())
+        .expect("the worker lays routes");
+    assert_eq!(
+        routes.replies,
+        vec![virtax_network::ReplyRoute {
+            address: Ipv4Addr::new(10, 1, 0, 2),
+            protocol: virtax_network::Transport::Tcp,
+            port: 8443,
+            ingress: Ipv4Addr::new(10, 9, 0, 9),
+        }]
+    );
     bench.stop().await;
 }
 

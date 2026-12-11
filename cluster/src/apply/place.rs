@@ -1,5 +1,5 @@
-use super::{Answer, Applied, Refusal, State, given, member_name, model, proto, worker_at};
-use crate::state::Members;
+use super::{Answer, Applied, Refusal, given, member_name, model, proto, worker_at};
+use crate::state::{Members, Pool, Pools, State};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Need {
@@ -143,24 +143,21 @@ pub fn check(state: &State, worker: &str, need: Need) -> Result<(), Refusal> {
 /// The volumes of `disks`, a machine's disks in the order it has its
 /// blocks, its boot disk first: from the fifth rules in that order, each
 /// found by its disk; below them in the order the state lists the volumes.
-fn volumes_of<'s>(state: &'s proto::State, disks: &[&str]) -> Vec<&'s proto::Volume> {
+fn volumes_of<'s>(state: &'s State, disks: &[&str]) -> Vec<&'s proto::Volume> {
     match crate::rules::fifth(state) {
         true => disks
             .iter()
-            .filter_map(|disk| state.volumes.iter().find(|volume| volume.name == *disk))
+            .filter_map(|disk| {
+                state
+                    .table::<crate::state::Volumes>()
+                    .get(&String::from(*disk))
+            })
             .collect(),
-        false => state
-            .volumes
-            .iter()
-            .filter(|volume| disks.contains(&volume.name.as_str()))
-            .collect(),
+        false => super::volumes_of(state, disks.iter().copied()),
     }
 }
 
-pub fn where_open<'a>(
-    state: &proto::State,
-    disks: impl IntoIterator<Item = &'a str>,
-) -> Option<String> {
+pub fn where_open<'a>(state: &State, disks: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let disks: Vec<&str> = disks.into_iter().collect();
     volumes_of(state, &disks)
         .into_iter()
@@ -168,7 +165,7 @@ pub fn where_open<'a>(
 }
 
 pub fn where_held<'a>(
-    state: &proto::State,
+    state: &State,
     disks: impl IntoIterator<Item = &'a str>,
 ) -> Option<(String, String)> {
     let disks: Vec<&str> = disks.into_iter().collect();
@@ -256,20 +253,24 @@ pub fn capacity(state: &mut State, change: proto::Capacity) -> Applied {
     let answer = Answer::of(worker_at(state, &change.node)?);
     super::room::seen(state, &change.volumes);
     if change.segment != 0
-        && let Some(pool) = state.pools.get_mut(&change.node)
+        && let Some(mut pool) = state
+            .table::<Pools>()
+            .get(&change.node)
+            .map(|pool| pool.pool().clone())
         && pool.segment == 0
     {
         pool.segment = change.segment;
+        let Ok(_) = state.put::<Pools>(Pool::new(change.node.clone(), pool));
     }
-    if !change.pool.is_empty() && !state.pools.contains_key(&change.node) {
+    if !change.pool.is_empty() && state.table::<Pools>().get(&change.node).is_none() {
         let stretches = super::room::unheld(state, &change.node, change.pool);
-        state.pools.insert(
+        let Ok(_) = state.put::<Pools>(Pool::new(
             change.node,
             proto::WorkerPool {
                 stretches,
                 segment: change.segment,
             },
-        );
+        ));
     }
     Ok(answer)
 }

@@ -175,7 +175,11 @@ fn stop(state: &mut State, machine: &str) {
 }
 
 fn point<'a>(state: &'a State, id: &str) -> &'a model::Point {
-    state.points.iter().find(|point| point.id == id).unwrap()
+    state
+        .table::<Points>()
+        .in_order()
+        .find(|point| point.id == id)
+        .unwrap()
 }
 
 fn running() -> State {
@@ -199,9 +203,20 @@ fn a_point_whose_machine_stops_before_its_state_is_kept_fails_says_why_and_start
         failed.failed.as_deref(),
         Some("its machine stopped before the point's state was kept")
     );
-    assert!(state.taken.iter().all(|taken| taken.point != "p1"));
     assert!(
-        matches!(state.segments[0].r#use, Some(proto::segment::Use::Free(_))),
+        state
+            .table::<Taken>()
+            .in_order()
+            .all(|taken| taken.point != "p1")
+    );
+    assert!(
+        matches!(
+            state
+                .segments()
+                .get(0)
+                .and_then(|segment| segment.r#use.clone()),
+            Some(proto::segment::Use::Free(_))
+        ),
         "what was taken for it is given back"
     );
     disk(&mut state, "p1-copy");
@@ -263,9 +278,7 @@ fn a_point_whose_machine_is_being_moved_does_not_fail_at_the_handover() {
 fn a_point_whose_worker_left_before_its_state_was_kept_fails() {
     let mut state = running();
     capture(&mut state, "m1", "p1");
-    state
-        .point_on
-        .insert(String::from("p1"), String::from("w-gone"));
+    let _ = state.put::<PointsOn>(PointOn::new(String::from("p1"), String::from("w-gone")));
     done::<proto::Noted>(apply(
         &mut state,
         change(Change::LeaderElected(proto::LeaderElected::default())),

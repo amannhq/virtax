@@ -3,6 +3,7 @@ use virtax_cluster::proto::{
     CopyDisk, CreateDisk, DiskFromImage, DiskFromUrl, GrowDisk, ImageCredentials, RemoveDisk,
     Removed, UpdateDisk, change::Change, image_credentials,
 };
+use virtax_cluster::state::Disks;
 use virtax_control_api::disk::disk_server::Disk as Service;
 use virtax_control_api::disk::{
     CopyRequest, CreateRequest, FromImageRequest, FromUrlRequest, GetRequest, GrowRequest,
@@ -119,27 +120,12 @@ impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Disk>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        self.state()
-            .disks
-            .iter()
-            .find(|disk| disk.id == request.disk)
-            .cloned()
-            .map(Response::new)
-            .ok_or_else(|| no_such_disk(&request.disk))
+        got(&self.state(), &request.disk).map(Response::new)
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
-        let state = self.state();
-        let used = |disk: &Disk| in_use(&state, &disk.id);
-        let disks = state
-            .disks
-            .iter()
-            .filter(|disk| request.frozen.is_none_or(|frozen| disk.frozen == frozen))
-            .filter(|disk| request.unused.is_none_or(|unused| !unused || !used(disk)))
-            .filter(|disk| matches(*disk, request.matching.as_ref()))
-            .cloned()
-            .collect();
+        let disks = listed(&self.state(), &request);
         Ok(Response::new(ListAnswer { disks }))
     }
 
@@ -160,13 +146,7 @@ impl Service for Api {
         let id = request.disk;
         self.cluster
             .repository()
-            .until(
-                |state| match state.disks.iter().find(|disk| disk.id == id) {
-                    None => Some(Err(no_such_disk(&id))),
-                    Some(disk) if disk.ready || disk.failed.is_some() => Some(Ok(disk.clone())),
-                    Some(_) => None,
-                },
-            )
+            .until(|state| settled(state, &id))
             .await
             .unwrap_or_else(|| Err(Status::unavailable("this node stopped")))
             .map(Response::new)
@@ -187,6 +167,41 @@ impl Service for Api {
             })
     }
 }
+
+/// The disk `id`, as `state` holds it.
+fn got(state: &virtax_cluster::state::State, id: &str) -> Result<Disk, Status> {
+    state
+        .table::<Disks>()
+        .get(&id.to_owned())
+        .cloned()
+        .ok_or_else(|| no_such_disk(id))
+}
+
+/// The disk `id` once it is ready or failed in `state`; refused when there
+/// is no such disk; nothing while it is still being made.
+fn settled(state: &virtax_cluster::state::State, id: &str) -> Option<Result<Disk, Status>> {
+    match state.table::<Disks>().get(&id.to_owned()) {
+        None => Some(Err(no_such_disk(id))),
+        Some(disk) if disk.ready || disk.failed.is_some() => Some(Ok(disk.clone())),
+        Some(_) => None,
+    }
+}
+
+/// The disks `request` asks for, in the order they were made.
+fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<Disk> {
+    let used = |disk: &Disk| in_use(state, &disk.id);
+    state
+        .table::<Disks>()
+        .in_order()
+        .filter(|disk| request.frozen.is_none_or(|frozen| disk.frozen == frozen))
+        .filter(|disk| request.unused.is_none_or(|unused| !unused || !used(disk)))
+        .filter(|disk| matches(*disk, request.matching.as_ref()))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod listed_tests;
 
 /// A copy as the cluster decides it. Under the fourth rules applying the copy
 /// refuses a disk not let go or not made whole, so this node's copy of the

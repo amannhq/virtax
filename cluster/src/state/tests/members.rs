@@ -294,16 +294,20 @@ fn members_are_written_byte_for_byte_as_prost_writes_them_and_read_in_their_orde
         rules: 4,
         ..Default::default()
     };
-    rest.networks
-        .push(virtax_machine::proto::Network::default());
-    rest.volumes.push(proto::Volume::default());
+    rest.image_names = 3;
     let reference = prost_whole_with(
         &rest,
         &[],
-        &[(
-            "members",
-            rows.iter().map(prost::Message::encode_to_vec).collect(),
-        )],
+        &[
+            (
+                "members",
+                rows.iter().map(prost::Message::encode_to_vec).collect(),
+            ),
+            (
+                "volumes",
+                vec![prost::Message::encode_to_vec(&proto::Volume::default())],
+            ),
+        ],
     );
     let state = State::decode(&reference).expect("taken in");
     assert_eq!(state.encode(), reference, "byte for byte");

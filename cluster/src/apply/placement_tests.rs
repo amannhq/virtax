@@ -508,12 +508,9 @@ fn a_start_goes_to_the_worker_that_still_has_a_disk_of_the_machine_open() {
     held::change(&mut state, 0, |machine| machine.set_wanted(Phase::Stopped));
     held::change(&mut state, 0, |machine| machine.set_phase(Phase::Stopped));
     held::change(&mut state, 0, |machine| machine.on = None);
-    state
-        .volumes
-        .iter_mut()
-        .find(|volume| volume.name == "d0")
-        .unwrap()
-        .open = Some(String::from("near"));
+    crate::apply::edit_volume(&mut state, "d0", |volume| {
+        volume.open = Some(String::from("near"));
+    });
     let started: proto::Wanted = done(apply(
         &mut state,
         change(Change::StartMachine(proto::StartMachine {

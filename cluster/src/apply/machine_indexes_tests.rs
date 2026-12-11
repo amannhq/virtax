@@ -475,18 +475,16 @@ fn arriving(id: &str, disk: &str, from: &str) -> proto::Placed {
 #[test]
 fn a_disk_two_kept_machines_have_is_used_by_and_not_let_go_for_the_one_made_first() {
     let mut state = held::with(
-        proto::State {
-            disks: vec![model::Disk {
-                id: String::from("shared"),
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
+        proto::State::default(),
         [
             arriving("mch_z", "shared", "w1"),
             arriving("mch_a", "shared", "w2"),
         ],
     );
+    let Ok(_) = state.put::<Disks>(model::Disk {
+        id: String::from("shared"),
+        ..Default::default()
+    });
     assert_eq!(
         not_let_go(&state, "shared").map(|refused| refused.worker),
         Some(String::from("w1")),

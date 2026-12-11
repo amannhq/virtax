@@ -36,7 +36,7 @@ fn a_count_taken_from_a_value_no_row_stood_for_is_a_fault() {
 }
 
 /// Rolls the dice of a random run.
-pub(super) struct Dice(u64);
+pub(super) struct Dice(pub(super) u64);
 
 impl Dice {
     pub(super) fn roll(&mut self, sides: u64) -> u64 {
@@ -112,6 +112,27 @@ fn what_the_accounts_feed_is_what_their_rows_make_after_every_write() {
             let mut wanted = Derived::default();
             for row in state.table::<Accounts>().ordered_rows() {
                 wanted.directories.add(row.directory.clone());
+            }
+            wanted
+        },
+    );
+}
+
+#[test]
+fn what_the_carried_points_feed_is_what_their_rows_make_after_every_write() {
+    use crate::state::{Carried, CarriedPoint};
+    fed_is_built_again::<Carried>(
+        2_000,
+        |dice| {
+            CarriedPoint::new(
+                format!("pnt_{}", dice.roll(30)),
+                format!("pnt_hidden_{}", dice.roll(5)),
+            )
+        },
+        |state| {
+            let mut wanted = Derived::default();
+            for row in state.table::<Carried>().in_order() {
+                wanted.layers.add(LayerRef::State(row.hidden.clone()));
             }
             wanted
         },

@@ -65,7 +65,12 @@ fn unplugged(state: &mut State, name: &str) {
 }
 
 fn points(follower: &Lagging) -> usize {
-    follower.leader.lock().expect("leader").points.len()
+    follower
+        .leader
+        .lock()
+        .expect("leader")
+        .table::<virtax_cluster::state::Points>()
+        .len()
 }
 
 #[tokio::test]
@@ -160,8 +165,14 @@ async fn a_caller_that_gives_up_while_plugs_keep_crossing_ends_the_call_with_not
         tokio::time::timeout(Duration::from_millis(200), captured(&follower, capture())).await;
     assert!(given_up.is_err(), "the call goes on while plugs cross it");
     let leader = follower.leader.lock().expect("leader");
-    assert!(leader.points.is_empty(), "no try was taken in part");
-    assert!(leader.disks.is_empty(), "no disk of a capture is left");
+    assert!(
+        leader.table::<virtax_cluster::state::Points>().is_empty(),
+        "no try was taken in part"
+    );
+    assert!(
+        leader.table::<virtax_cluster::state::Disks>().is_empty(),
+        "no disk of a capture is left"
+    );
 }
 
 fn nothing() -> State {

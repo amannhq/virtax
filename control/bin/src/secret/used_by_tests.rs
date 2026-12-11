@@ -41,21 +41,8 @@ fn given(id: &str, certificate: &str, key: &str) -> KeptCertificate {
 
 #[test]
 fn what_refers_to_a_secret_is_every_machine_certificate_and_credential_that_names_it() {
-    let state = crate::machines_held::with(
+    let mut state = crate::machines_held::with(
         virtax_cluster::proto::State {
-            certificates: vec![
-                given("crt_cert", "token", "key"),
-                given("crt_key", "cert", "token"),
-                given("crt_other", "cert", "key"),
-            ],
-            credentials: vec![KeptCredential {
-                credential: Some(RegistryCredential {
-                    id: String::from("crd_1"),
-                    secret: Some(secret("token")),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }],
             ..Default::default()
         },
         vec![
@@ -93,6 +80,21 @@ fn what_refers_to_a_secret_is_every_machine_certificate_and_credential_that_name
             ),
         ],
     );
+    for kept in [
+        given("crt_cert", "token", "key"),
+        given("crt_key", "cert", "token"),
+        given("crt_other", "cert", "key"),
+    ] {
+        let Ok(_) = state.put::<virtax_cluster::state::Certificates>(kept);
+    }
+    let Ok(_) = state.put::<virtax_cluster::state::Credentials>(KeptCredential {
+        credential: Some(RegistryCredential {
+            id: String::from("crd_1"),
+            secret: Some(secret("token")),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
     assert_eq!(
         used_by(&state, &secret("token")),
         ["crd_1", "crt_cert", "crt_key", "mch_env", "mch_file"]

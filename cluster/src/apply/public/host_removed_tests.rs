@@ -1,6 +1,7 @@
 use super::super::{Outcome, apply_to};
 use super::*;
 use crate::apply::held;
+use crate::state::Hosts;
 use crate::state::State;
 use proto::change::Change;
 
@@ -35,10 +36,21 @@ fn a_host_whose_machine_is_removed_points_at_nothing_and_keeps_its_name_and_cert
             },
         );
     }
-    state.hosts.push(host("h-1", "app.example.com", "m-1"));
-    state.hosts.push(host("h-2", "api.example.com", "m-2"));
+    state
+        .put::<Hosts>(host("h-1", "app.example.com", "m-1"))
+        .unwrap();
+    state
+        .put::<Hosts>(host("h-2", "api.example.com", "m-2"))
+        .unwrap();
     settle_hosts(&mut state);
-    let ready = state.hosts[0].ready;
+    let of = |state: &State, id: &str| {
+        state
+            .table::<Hosts>()
+            .get(&String::from(id))
+            .cloned()
+            .expect("the host stays")
+    };
+    let ready = of(&state, "h-1").ready;
     let removed = apply(
         &mut state,
         proto::Change {
@@ -48,7 +60,7 @@ fn a_host_whose_machine_is_removed_points_at_nothing_and_keeps_its_name_and_cert
         },
     );
     assert!(matches!(removed, Outcome::Done(_)), "{removed:?}");
-    let pointed = &state.hosts[0];
+    let pointed = &of(&state, "h-1");
     assert_eq!(pointed.to, None, "it points at nothing from then on");
     assert_eq!(pointed.hostname, "app.example.com");
     assert_eq!(pointed.certificate.as_deref(), Some("c-h-1"));
@@ -57,7 +69,7 @@ fn a_host_whose_machine_is_removed_points_at_nothing_and_keeps_its_name_and_cert
         "ready still means its name and its certificate, as before"
     );
     assert_eq!(
-        state.hosts[1].to.as_ref().map(|to| to.machine.as_str()),
+        of(&state, "h-2").to.as_ref().map(|to| to.machine.as_str()),
         Some("m-2"),
         "a host of another machine is left as it is"
     );

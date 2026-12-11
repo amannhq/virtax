@@ -39,8 +39,14 @@ fn with(
     holder: Option<&str>,
     segments: Vec<proto::Segment>,
 ) -> State {
-    State::from(proto::State {
-        volumes: vec![proto::Volume {
+    crate::apply::state_of(
+        State::from_ordered(
+            proto::State {
+                ..Default::default()
+            },
+            segments,
+        ),
+        vec![proto::Volume {
             name: String::from("d"),
             size: 1 << 30,
             chain: chain
@@ -51,9 +57,8 @@ fn with(
             held: holder.map(String::from),
             left: None,
         }],
-        segments,
-        ..Default::default()
-    })
+        Vec::new(),
+    )
 }
 
 #[test]
@@ -171,12 +176,12 @@ fn a_layer_reported_whole_seals_every_place_held_for_it_whoever_holds_it() {
         "whole is taken: {outcome:?}"
     );
     assert!(
-        state.segments.iter().all(|segment| matches!(
+        state.segments().iter().all(|segment| matches!(
             &segment.r#use,
             Some(proto::segment::Use::Sealed(sealed)) if sealed.layer == Some(disk_layer("l0"))
         )),
         "every place sealed: {:?}",
-        state.segments
+        state.segments().iter().collect::<Vec<_>>()
     );
 }
 
@@ -206,14 +211,18 @@ fn a_frozen_layer_being_sealed_by_the_writer_of_a_volume_sharing_it_is_not_refus
         None,
         vec![held("w1", "l0")],
     );
-    state.volumes.push(proto::Volume {
-        name: String::from("source"),
-        size: 1 << 30,
-        chain: vec![chain_layer("l0", Is::Frozen), chain_layer("l1", Is::Live)],
-        open: Some(String::from("w1")),
-        held: Some(String::from("w1")),
-        left: None,
-    });
+    assert!(
+        state
+            .put::<crate::state::Volumes>(proto::Volume {
+                name: String::from("source"),
+                size: 1 << 30,
+                chain: vec![chain_layer("l0", Is::Frozen), chain_layer("l1", Is::Live)],
+                open: Some(String::from("w1")),
+                held: Some(String::from("w1")),
+                left: None,
+            })
+            .is_ok_and(|before| before.is_none())
+    );
     assert_eq!(
         not_whole(&state.clone(), "d"),
         None,

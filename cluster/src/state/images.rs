@@ -19,7 +19,14 @@ crate::index!(
         image.layer.clone()
     )
 );
-crate::indexes!(pub ImageIndexes for Images { ImageByLayer });
+crate::index!(
+    /// An image not made yet, by its digest: the few whose layer is still to
+    /// be made, which a change looks through for those nothing makes.
+    pub UnmadeImage on Images: String = |image: &proto::ImageLayer| (!image.made).then(|| image
+        .digest
+        .clone())
+);
+crate::indexes!(pub ImageIndexes for Images { ImageByLayer, UnmadeImage });
 
 impl Field for Images {
     const FIELD: &'static str = "images";

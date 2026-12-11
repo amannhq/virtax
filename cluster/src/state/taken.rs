@@ -152,6 +152,12 @@ pub const KEPT_BESIDE: &[&str] = &[
     <Taken<super::Members> as Field>::FIELD,
     Counters::FIELD,
     <Taken<super::Machines> as Field>::FIELD,
+    <Taken<super::Hosts> as Field>::FIELD,
+    <Taken<super::Zones> as Field>::FIELD,
+    <Taken<super::Certificates> as Field>::FIELD,
+    <Taken<super::Stores> as Field>::FIELD,
+    <Taken<super::Keys> as Field>::FIELD,
+    <Taken<super::Credentials> as Field>::FIELD,
 ];
 
 /// The ordered kinds, by field: each takes its order for an answer or a
@@ -159,6 +165,12 @@ pub const KEPT_BESIDE: &[&str] = &[
 pub const ORDERED: &[&str] = &[
     <super::Members as Field>::FIELD,
     <super::Machines as Field>::FIELD,
+    <super::Hosts as Field>::FIELD,
+    <super::Zones as Field>::FIELD,
+    <super::Certificates as Field>::FIELD,
+    <super::Stores as Field>::FIELD,
+    <super::Keys as Field>::FIELD,
+    <super::Credentials as Field>::FIELD,
 ];
 
 /// What a write of the layer did to a thing of an ordered kind.
@@ -182,14 +194,14 @@ macro_rules! ordered {
             const TAKEN: &'static str = $field;
         }
 
-        impl $crate::state::Beside<$kind> for $crate::state::Taken<$kind> {}
+        impl $crate::state::KeptBeside<$kind> for $crate::state::TakenOf<$kind> {}
     };
     ($kind:ty => $field:literal) => {
         impl $crate::state::Ordered for $kind {
             const TAKEN: &'static str = $field;
         }
 
-        impl $crate::state::Beside<$kind> for $crate::state::Taken<$kind> {}
+        impl $crate::state::KeptBeside<$kind> for $crate::state::TakenOf<$kind> {}
 
         impl $crate::state::Feeds for $kind {
             fn taken(
@@ -276,33 +288,29 @@ where
 }
 
 impl State {
-    /// `rows` of `K` (a walk in blob order, such as an index's rows read
-    /// with [`super::Table::by_in_order`]) in the order the cluster took
-    /// them in: from the fifth rules sorted by the numbers kept beside them,
-    /// below them as given.
-    pub fn taken_order_of<'s, K: Ordered>(
-        &'s self,
-        rows: impl Iterator<Item = &'s K::Row> + 's,
-    ) -> Box<dyn Iterator<Item = &'s K::Row> + 's>
+    /// `rows` of `K` in the order the cluster took them in: from the fifth
+    /// rules by the numbers kept beside them, each found by its thing,
+    /// below them as `rows` gives them. For a list read through an index,
+    /// which walks no kind to sort it.
+    pub fn in_taken_order<'a, K: Ordered>(
+        &'a self,
+        rows: impl Iterator<Item = &'a K::Row>,
+    ) -> Vec<&'a K::Row>
     where
         Taken<K>: Beside<K>,
     {
-        if !crate::rules::fifth(self) {
-            return Box::new(rows);
-        }
-        let taken = self.table::<Taken<K>>();
-        let mut numbered: Vec<(u64, &K::Row)> = rows
-            .map(|row| {
-                let number = taken
+        let mut rows: Vec<&K::Row> = rows.collect();
+        if crate::rules::fifth(self) {
+            let taken = self.table::<Taken<K>>();
+            rows.sort_by_cached_key(|row| {
+                taken
                     .on::<TakenThing>(&K::key(row))
                     .map(|taken| taken.number)
                     .next()
-                    .unwrap_or(u64::MAX);
-                (number, row)
-            })
-            .collect();
-        numbered.sort_by_key(|(number, _)| *number);
-        Box::new(numbered.into_iter().map(|(_, row)| row))
+                    .unwrap_or(u64::MAX)
+            });
+        }
+        rows
     }
 
     /// The things of `K` in the order the cluster took them in, the first

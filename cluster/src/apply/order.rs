@@ -31,11 +31,7 @@ fn its_volume(state: &State, reported: &proto::Reported) -> Result<(), Refusal> 
     let Some(Reported::Frozen(frozen)) = &reported.reported else {
         return Ok(());
     };
-    let Some(volume) = state
-        .volumes
-        .iter()
-        .find(|volume| volume.name == frozen.frozen)
-    else {
+    let Some(volume) = super::volume(state, &frozen.frozen) else {
         return Ok(());
     };
     let Some(holder) = volume.held.as_deref().or(volume.open.as_deref()) else {

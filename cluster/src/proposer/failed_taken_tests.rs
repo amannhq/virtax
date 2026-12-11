@@ -37,9 +37,10 @@ fn waiting(sequence: u64) -> proto::Reported {
     )
 }
 
-fn state() -> proto::State {
-    proto::State {
-        points: vec![
+fn state() -> crate::state::State {
+    crate::state::points::holding(
+        proto::State::default(),
+        [
             virtax_machine::proto::Point {
                 id: "pnt_failed".into(),
                 of: "mch_1".into(),
@@ -52,8 +53,8 @@ fn state() -> proto::State {
                 ..Default::default()
             },
         ],
-        ..Default::default()
-    }
+        [],
+    )
 }
 
 fn refused_as_failed(refusal: &crate::apply::Refusal) -> bool {

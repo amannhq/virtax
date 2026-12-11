@@ -174,7 +174,7 @@ fn switch(held: &[u64]) -> proto::Switch {
 
 fn holders(state: &State) -> Vec<(u64, String)> {
     state
-        .segments
+        .segments()
         .iter()
         .filter_map(|segment| match &segment.r#use {
             Some(proto::segment::Use::Held(held)) => Some((segment.at, held.by.clone())),
@@ -204,7 +204,7 @@ fn a_switch_as_expected_places_the_machine_on_the_worker_it_moves_to_with_its_vo
         ),
         (Some("w2"), None, Phase::Running)
     );
-    let volume = &state.volumes[0];
+    let volume = crate::apply::listed_volumes(&state)[0];
     assert_eq!(
         (volume.open.as_deref(), volume.held.as_deref()),
         (Some("w2"), Some("w2"))
@@ -221,7 +221,12 @@ fn a_switch_as_expected_places_the_machine_on_the_worker_it_moves_to_with_its_vo
         holders(&state),
         [(7, String::from("w2")), (9, String::from("w2"))]
     );
-    assert!(state.regions.iter().all(|region| region.machine != "m1"));
+    assert!(
+        state
+            .table::<crate::state::Regions>()
+            .in_order()
+            .all(|row| row.region.machine != "m1")
+    );
 }
 
 #[test]
@@ -362,7 +367,7 @@ fn a_call_off_that_reaches_the_cluster_after_the_switch_was_agreed_is_refused_an
         "the machine that moved keeps its record: no call-off is written on it"
     );
     assert_eq!(held::machine(&state, 0).called_off, None);
-    assert!(!state.called_off.contains_key("m1"));
+    assert!(!state.table::<CallsOff>().get(&String::from("m1")).is_some());
 }
 
 #[test]
@@ -487,7 +492,7 @@ fn an_arriving_machine_brought_back_is_on_the_worker_it_came_from_with_its_disks
         ),
         (Some("w1"), None, None)
     );
-    let volume = &state.volumes[0];
+    let volume = crate::apply::listed_volumes(&state)[0];
     assert_eq!(
         (
             volume.open.as_deref(),
@@ -672,9 +677,8 @@ fn a_moving_machine_is_neither_plugged_nor_unplugged_until_its_move_is_over() {
 #[test]
 fn a_block_plugged_into_a_running_machine_is_open_on_its_worker_and_moves_with_it() {
     fn plugged_of(state: &State, name: &str) -> Option<(Option<String>, Option<String>)> {
-        state
-            .volumes
-            .iter()
+        crate::apply::listed_volumes(state)
+            .into_iter()
             .find(|volume| volume.name == name)
             .map(|volume| (volume.open.clone(), volume.held.clone()))
     }
@@ -809,9 +813,8 @@ fn a_block_plugged_into_a_stopped_machine_opens_its_volume_nowhere() {
             }),
         })),
     ));
-    let volume = state
-        .volumes
-        .iter()
+    let volume = crate::apply::listed_volumes(&state)
+        .into_iter()
         .find(|volume| volume.name == "d2")
         .expect("d2");
     assert_eq!(
@@ -847,12 +850,9 @@ fn a_block_another_worker_still_has_open_is_not_plugged_until_it_lets_it_go() {
             ..Default::default()
         })),
     ));
-    let d2 = state
-        .volumes
-        .iter()
-        .position(|volume| volume.name == "d2")
-        .expect("d2");
-    state.volumes[d2].held = Some(String::from("w2"));
+    crate::apply::edit_volume(&mut state, "d2", |volume| {
+        volume.held = Some(String::from("w2"));
+    });
     let plug = || {
         change(Change::PlugDevice(proto::PlugDevice {
             machine: String::from("m1"),
@@ -872,9 +872,12 @@ fn a_block_another_worker_still_has_open_is_not_plugged_until_it_lets_it_go() {
         "{outcome:?}"
     );
     assert_eq!(state, before, "a refused plug changes nothing");
-    state.volumes[d2].held = None;
+    crate::apply::edit_volume(&mut state, "d2", |volume| volume.held = None);
     done(apply(&mut state, plug()));
-    assert_eq!(state.volumes[d2].held.as_deref(), Some("w1"));
+    assert_eq!(
+        crate::apply::volume(&state, "d2").and_then(|volume| volume.held.as_deref()),
+        Some("w1")
+    );
 }
 
 /// The machine m1 running on w1, with the disk d2 plugged into it as block
@@ -922,9 +925,8 @@ fn plug_d2() -> proto::Change {
 }
 
 fn volume_of<'a>(state: &'a State, name: &str) -> &'a proto::Volume {
-    state
-        .volumes
-        .iter()
+    crate::apply::listed_volumes(state)
+        .into_iter()
         .find(|volume| volume.name == name)
         .expect("the volume")
 }
@@ -1103,11 +1105,7 @@ fn a_second_copy_right_after_the_first_while_its_worker_still_holds_the_disk_wai
         &mut state,
         report("w1", 5, Reported::Whole(disk_layer("d2-live"))),
     ));
-    let first = state
-        .disks
-        .iter()
-        .find(|disk| disk.id == "c1")
-        .expect("the first copy");
+    let first = disk_at(&state, "c1").expect("the first copy");
     assert!(first.ready, "ready once the layer it copies is whole");
     dropped(&mut state, "w1", 6, "d2");
     let second = copied(apply(&mut state, copy_of("c2", "d2")));
@@ -1154,7 +1152,12 @@ fn a_point_of_a_hibernated_machine_waits_for_its_worker_to_let_its_disks_go() {
     dropped(&mut state, "w1", 4, "d1");
     dropped(&mut state, "w1", 5, "d2");
     done(apply(&mut state, capture()));
-    assert!(state.points.iter().any(|point| point.id == "p1"));
+    assert!(
+        state
+            .table::<Points>()
+            .in_order()
+            .any(|point| point.id == "p1")
+    );
 }
 
 /// The volumes looked at for an operator: those of a disk, or those whose
@@ -1183,7 +1186,7 @@ fn the_volumes_an_operator_looks_at_say_who_has_them_and_what_each_layer_is() {
     assert_eq!(by_disk[0].chain.last().map(|layer| layer.segments), Some(0));
     assert_eq!(
         volumes_looked(&state, None).len(),
-        state.volumes.len(),
+        crate::apply::listed_volumes(&state).len(),
         "every volume when no disk or layer is named"
     );
 }

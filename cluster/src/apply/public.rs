@@ -1,5 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use crate::state::{
+    GatewayByKey, GatewayByMachine, Gateways, Listeners, PortByMachine, Ports, Ranges,
+};
 
 use super::{
     Answer, Applied, Refusal, State, described, fresh_id, given, inside_of, machine_at, malformed,
@@ -9,6 +13,10 @@ use proto::certificate::{FromIssuer, FromSecrets, Source};
 use proto::dns_record::By;
 use proto::host::Dns;
 use proto::host_certificate::Choice;
+
+use crate::state::{
+    CertificateByAlone, Certificates, HostByCertificate, HostByMachine, HostByZone, Hosts, Zones,
+};
 
 const HOST_RECORD_TTL: u64 = 60;
 const LAST_PORT: u32 = 65_535;
@@ -228,18 +236,18 @@ struct Shared {
 }
 
 impl Shared {
-    fn of(state: &proto::State, protocol: proto::Protocol) -> Self {
+    fn of(state: &State, protocol: proto::Protocol) -> Self {
         Self {
             hosts: state
-                .ranges
-                .iter()
+                .table::<Ranges>()
+                .in_order()
                 .filter(|range| range.r#use() == proto::RangeUse::Hosts)
                 .flat_map(|range| range.blocks.iter())
                 .filter_map(|block| Block::parse(block))
                 .collect(),
             dns: state
-                .listeners
-                .iter()
+                .table::<Listeners>()
+                .in_order()
                 .filter_map(|listener| listener.dns.as_ref())
                 .filter_map(|dns| dns.address.parse().ok())
                 .collect(),
@@ -256,28 +264,25 @@ impl Shared {
     }
 }
 
-fn gateways(
-    state: &proto::State,
-    protocol: proto::Protocol,
-) -> impl Iterator<Item = (IpAddr, u32)> + '_ {
+fn gateways(state: &State, protocol: proto::Protocol) -> impl Iterator<Item = (IpAddr, u32)> + '_ {
     state
-        .gateways
-        .iter()
+        .table::<Gateways>()
+        .in_order()
         .filter(move |_| protocol == proto::Protocol::Tcp)
         .filter_map(|kept| kept.gateway.as_ref())
         .filter_map(|gateway| Some((gateway.address.parse().ok()?, gateway.port)))
 }
 
-fn taken(state: &proto::State, protocol: proto::Protocol) -> HashSet<(IpAddr, u32)> {
+fn taken(state: &State, protocol: proto::Protocol) -> HashSet<(IpAddr, u32)> {
     let ports = state
-        .ports
-        .iter()
+        .table::<Ports>()
+        .in_order()
         .filter(|port| port.protocol() == protocol)
         .filter_map(|port| Some((port.address.parse().ok()?, port.port)));
     ports.chain(gateways(state, protocol)).collect()
 }
 
-fn allocated(state: &proto::State, ask: &proto::Allocation) -> Result<(String, u32), Refusal> {
+fn allocated(state: &State, ask: &proto::Allocation) -> Result<(String, u32), Refusal> {
     let range = ask
         .range
         .as_ref()
@@ -350,20 +355,20 @@ fn nth(blocks: &[Block], mut index: u128) -> IpAddr {
     IpAddr::V4(Ipv4Addr::UNSPECIFIED)
 }
 
-fn holder(state: &proto::State, address: &str) -> String {
+fn holder(state: &State, address: &str) -> String {
     state
-        .ranges
-        .iter()
+        .table::<Ranges>()
+        .in_order()
         .flat_map(|range| range.held.iter())
         .find(|held| held.address == address)
         .map(|held| held.by.clone())
         .unwrap_or_default()
 }
 
-fn host_addresses(state: &proto::State) -> Vec<IpAddr> {
+fn host_addresses(state: &State) -> Vec<IpAddr> {
     state
-        .ranges
-        .iter()
+        .table::<Ranges>()
+        .in_order()
         .filter(|range| range.r#use() == proto::RangeUse::Hosts)
         .flat_map(|range| range.held.iter())
         .filter_map(|held| held.address.parse().ok())
@@ -380,17 +385,13 @@ fn from_blocks(from: Option<model::AddressBlocks>) -> Result<Vec<String>, Refusa
 
 fn fresh(state: &State, id: &str) -> Result<(), Refusal> {
     fresh_id(state, id)?;
-    let gateways = state
-        .gateways
-        .iter()
-        .filter_map(|kept| kept.gateway.as_ref());
-    let taken = state.ports.iter().any(|port| port.id == id)
-        || gateways
-            .clone()
-            .any(|gateway| gateway.id == id || gateway.keys.iter().any(|key| key.id == id))
-        || state.hosts.iter().any(|host| host.id == id)
-        || state.zones.iter().any(|zone| zone.id == id)
-        || certificates(state).any(|certificate| certificate.id == id);
+    let id_owned = String::from(id);
+    let taken = state.table::<Ports>().get(&id_owned).is_some()
+        || state.table::<Gateways>().get(&id_owned).is_some()
+        || state.table::<Gateways>().count::<GatewayByKey>(&id_owned) > 0
+        || state.table::<Hosts>().get(&id_owned).is_some()
+        || state.table::<Zones>().get(&id_owned).is_some()
+        || state.table::<Certificates>().get(&id_owned).is_some();
     if taken {
         return Err(malformed("a new id that nothing has"));
     }
@@ -410,17 +411,31 @@ fn target(state: &State, to: Option<&proto::Target>) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn port_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
+fn no_such_port(id: &str) -> Refusal {
+    proto::NoSuchPort {
+        port: String::from(id),
+    }
+    .into()
+}
+
+fn port_of<'a>(state: &'a State, id: &str) -> Result<&'a proto::PublicPort, Refusal> {
     state
-        .ports
-        .iter()
-        .position(|port| port.id == id)
-        .ok_or_else(|| {
-            proto::NoSuchPort {
-                port: String::from(id),
-            }
-            .into()
-        })
+        .table::<Ports>()
+        .get(&String::from(id))
+        .ok_or_else(|| no_such_port(id))
+}
+
+/// Changes the port `id` where it stands, giving what `change` gives.
+fn port_changed<T>(
+    state: &mut State,
+    id: &str,
+    change: impl FnOnce(&mut proto::PublicPort) -> T,
+) -> Result<T, Refusal> {
+    match state.update::<Ports, T>(&String::from(id), change) {
+        Some(Ok(made)) => Ok(made),
+        Some(Err(never)) => match never {},
+        None => Err(no_such_port(id)),
+    }
 }
 
 pub(super) fn allocate_port(state: &mut State, change: proto::AllocatePort) -> Applied {
@@ -445,62 +460,71 @@ pub(super) fn allocate_port(state: &mut State, change: proto::AllocatePort) -> A
         ..Default::default()
     };
     described(&mut public, by);
-    state.ports.push(public.clone());
+    let Ok(_) = state.put::<Ports>(public.clone());
     Ok(Answer::of(&public))
 }
 
-pub(super) fn update_port(state: &mut proto::State, change: proto::UpdatePort) -> Applied {
-    let at = port_at(state, &change.port)?;
-    update(&mut state.ports[at], change.described)
+pub(super) fn update_port(state: &mut State, change: proto::UpdatePort) -> Applied {
+    port_changed(state, &change.port, |port| update(port, change.described))?
 }
 
 pub(super) fn point_port(state: &mut State, change: proto::PointPort) -> Applied {
-    let at = port_at(state, &change.port)?;
+    port_of(state, &change.port)?;
     target(state, change.to.as_ref())?;
-    state.ports[at].to = change.to;
-    Ok(Answer::of(&state.ports[at]))
+    port_changed(state, &change.port, |port| {
+        port.to = change.to;
+        Answer::of(port)
+    })
 }
 
-pub(super) fn allow_port(state: &mut proto::State, change: proto::AllowPort) -> Applied {
-    let at = port_at(state, &change.port)?;
-    state.ports[at].from = from_blocks(change.from)?;
-    Ok(Answer::of(&state.ports[at]))
+pub(super) fn allow_port(state: &mut State, change: proto::AllowPort) -> Applied {
+    port_of(state, &change.port)?;
+    let from = from_blocks(change.from)?;
+    port_changed(state, &change.port, |port| {
+        port.from = from;
+        Answer::of(port)
+    })
 }
 
-pub(super) fn release_port(state: &mut proto::State, change: proto::ReleasePort) -> Applied {
-    let at = port_at(state, &change.port)?;
-    state.ports.remove(at);
+pub(super) fn release_port(state: &mut State, change: proto::ReleasePort) -> Applied {
+    port_of(state, &change.port)?;
+    state.delete::<Ports>(&change.port);
     Ok(removed(change.port))
 }
 
-fn gateway_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
+fn no_such_gateway(id: &str) -> Refusal {
+    proto::NoSuchGateway {
+        gateway: String::from(id),
+    }
+    .into()
+}
+
+fn gateway_of<'a>(state: &'a State, id: &str) -> Result<&'a proto::KeptGateway, Refusal> {
     state
-        .gateways
-        .iter()
-        .position(|kept| {
-            kept.gateway
-                .as_ref()
-                .is_some_and(|gateway| gateway.id == id)
-        })
-        .ok_or_else(|| {
-            proto::NoSuchGateway {
-                gateway: String::from(id),
-            }
-            .into()
-        })
+        .table::<Gateways>()
+        .get(&String::from(id))
+        .ok_or_else(|| no_such_gateway(id))
 }
 
-fn gateway_mut(state: &mut proto::State, at: usize) -> &mut proto::Gateway {
-    state.gateways[at].gateway.get_or_insert_default()
+fn gateway_mut(kept: &mut proto::KeptGateway) -> &mut proto::Gateway {
+    kept.gateway.get_or_insert_default()
 }
 
-fn gateway_answer(state: &proto::State, at: usize) -> Answer {
-    Answer::of(
-        state.gateways[at]
-            .gateway
-            .as_ref()
-            .unwrap_or(&proto::Gateway::default()),
-    )
+fn gateway_answer(kept: &proto::KeptGateway) -> Answer {
+    Answer::of(kept.gateway.as_ref().unwrap_or(&proto::Gateway::default()))
+}
+
+/// Changes the gateway `id` where it stands, giving what `change` gives.
+fn gateway_changed<T>(
+    state: &mut State,
+    id: &str,
+    change: impl FnOnce(&mut proto::KeptGateway) -> T,
+) -> Result<T, Refusal> {
+    match state.update::<Gateways, T>(&String::from(id), change) {
+        Some(Ok(made)) => Ok(made),
+        Some(Err(never)) => match never {},
+        None => Err(no_such_gateway(id)),
+    }
 }
 
 fn landing(state: &State, to: Option<&String>) -> Result<(), Refusal> {
@@ -568,72 +592,81 @@ pub(super) fn create_gateway(state: &mut State, change: proto::CreateGateway) ->
         ..Default::default()
     };
     described(&mut gateway, by);
-    state.gateways.push(proto::KeptGateway {
+    let Ok(_) = state.put::<Gateways>(proto::KeptGateway {
         gateway: Some(gateway.clone()),
         host_key: change.sealed_host_key,
     });
     Ok(Answer::of(&gateway))
 }
 
-pub(super) fn update_gateway(state: &mut proto::State, change: proto::UpdateGateway) -> Applied {
-    let at = gateway_at(state, &change.gateway)?;
-    update(gateway_mut(state, at), change.described)
+pub(super) fn update_gateway(state: &mut State, change: proto::UpdateGateway) -> Applied {
+    gateway_changed(state, &change.gateway, |kept| {
+        update(gateway_mut(kept), change.described)
+    })?
 }
 
 pub(super) fn point_gateway(state: &mut State, change: proto::PointGateway) -> Applied {
-    let at = gateway_at(state, &change.gateway)?;
+    gateway_of(state, &change.gateway)?;
     landing(state, change.to.as_ref())?;
-    gateway_mut(state, at).to = change.to;
-    Ok(gateway_answer(state, at))
+    gateway_changed(state, &change.gateway, |kept| {
+        gateway_mut(kept).to = change.to;
+        gateway_answer(kept)
+    })
 }
 
-pub(super) fn allow_gateway(state: &mut proto::State, change: proto::AllowGateway) -> Applied {
-    let at = gateway_at(state, &change.gateway)?;
-    gateway_mut(state, at).from = from_blocks(change.from)?;
-    Ok(gateway_answer(state, at))
+pub(super) fn allow_gateway(state: &mut State, change: proto::AllowGateway) -> Applied {
+    gateway_of(state, &change.gateway)?;
+    let from = from_blocks(change.from)?;
+    gateway_changed(state, &change.gateway, |kept| {
+        gateway_mut(kept).from = from;
+        gateway_answer(kept)
+    })
 }
 
 pub(super) fn authorize(state: &mut State, change: proto::AuthorizeSshKey) -> Applied {
-    let at = gateway_at(state, &change.gateway)?;
+    gateway_of(state, &change.gateway)?;
     let key = change
         .key
         .ok_or_else(|| malformed("the key to authorize"))?;
     fresh(state, &key.id)?;
     let key = ssh_key(key)?;
-    let gateway = gateway_mut(state, at);
-    if let Some(twice) = gateway
-        .keys
-        .iter()
-        .find(|kept| kept.fingerprint == key.fingerprint)
-    {
-        return Err(proto::KeyTwice {
-            key: twice.id.clone(),
+    gateway_changed(state, &change.gateway, |kept| {
+        let gateway = gateway_mut(kept);
+        if let Some(twice) = gateway
+            .keys
+            .iter()
+            .find(|kept| kept.fingerprint == key.fingerprint)
+        {
+            return Err(proto::KeyTwice {
+                key: twice.id.clone(),
+            }
+            .into());
         }
-        .into());
-    }
-    gateway.keys.push(key.clone());
-    Ok(Answer::of(&key))
+        gateway.keys.push(key.clone());
+        Ok(Answer::of(&key))
+    })?
 }
 
-pub(super) fn revoke(state: &mut proto::State, change: proto::RevokeSshKey) -> Applied {
-    let at = gateway_at(state, &change.gateway)?;
-    let gateway = gateway_mut(state, at);
-    let key = gateway
-        .keys
-        .iter()
-        .position(|key| key.id == change.key)
-        .ok_or_else(|| proto::NoSuchSshKey {
-            key: change.key.clone(),
-        })?;
-    gateway.keys.remove(key);
-    Ok(Answer::of(&proto::Revoked {
-        revoked: change.key,
-    }))
+pub(super) fn revoke(state: &mut State, change: proto::RevokeSshKey) -> Applied {
+    gateway_changed(state, &change.gateway, |kept| {
+        let gateway = gateway_mut(kept);
+        let key = gateway
+            .keys
+            .iter()
+            .position(|key| key.id == change.key)
+            .ok_or_else(|| proto::NoSuchSshKey {
+                key: change.key.clone(),
+            })?;
+        gateway.keys.remove(key);
+        Ok(Answer::of(&proto::Revoked {
+            revoked: change.key,
+        }))
+    })?
 }
 
-pub(super) fn remove_gateway(state: &mut proto::State, change: proto::RemoveGateway) -> Applied {
-    let at = gateway_at(state, &change.gateway)?;
-    state.gateways.remove(at);
+pub(super) fn remove_gateway(state: &mut State, change: proto::RemoveGateway) -> Applied {
+    gateway_of(state, &change.gateway)?;
+    state.delete::<Gateways>(&change.gateway);
     Ok(removed(change.gateway))
 }
 
@@ -668,21 +701,142 @@ fn host_name(text: &str) -> Result<String, Refusal> {
     Ok(name)
 }
 
-fn zone_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
+fn zone_at<'a>(state: &'a State, id: &str) -> Result<&'a proto::Zone, Refusal> {
     state
-        .zones
-        .iter()
-        .position(|zone| zone.id == id)
-        .ok_or_else(|| {
-            proto::NoSuchZone {
-                zone: String::from(id),
-            }
-            .into()
-        })
+        .table::<Zones>()
+        .get(&id.to_owned())
+        .ok_or_else(|| no_such_zone(id))
 }
 
-fn zone_of<'a>(state: &'a proto::State, name: &str) -> Option<&'a proto::Zone> {
-    state.zones.iter().find(|zone| under(name, &zone.domain))
+fn no_such_zone(id: &str) -> Refusal {
+    proto::NoSuchZone {
+        zone: String::from(id),
+    }
+    .into()
+}
+
+fn zone_of<'a>(state: &'a State, name: &str) -> Option<&'a proto::Zone> {
+    state.table::<Zones>().over(name).next()
+}
+
+/// Changes each zone as `rewrite` says, where it stands.
+/// Takes the records `gone` picks out of every zone, writing only the zones
+/// that hold one.
+fn take_records(state: &mut State, gone: impl Fn(&proto::DnsRecord) -> bool) {
+    let ids: Vec<String> = state
+        .table::<Zones>()
+        .in_order()
+        .filter(|zone| zone.records.iter().any(&gone))
+        .map(|zone| zone.id.clone())
+        .collect();
+    for id in ids {
+        change_zone(state, &id, |zone| {
+            zone.records.retain(|record| !gone(record))
+        });
+    }
+}
+
+/// Puts `records` last in the zone of `id` in place of the records `ours`
+/// picks, writing the zone only when that changes it: not when the records
+/// it picks are already `records`, last.
+fn replace_records(
+    state: &mut State,
+    id: &str,
+    ours: impl Fn(&proto::DnsRecord) -> bool,
+    records: Vec<proto::DnsRecord>,
+) {
+    let Some(zone) = state.table::<Zones>().get(&id.to_owned()) else {
+        return;
+    };
+    let already = records.iter().all(&ours)
+        && zone.records.ends_with(&records)
+        && zone.records.iter().filter(|record| ours(record)).count() == records.len();
+    if already {
+        return;
+    }
+    change_zone(state, id, |zone| {
+        zone.records.retain(|record| !ours(record));
+        zone.records.extend(records);
+    });
+}
+
+/// Changes the zone of `id` where it stands; `None` when there is none.
+/// From the fifth rules its records stand in the order of their keys after
+/// every change.
+fn change_zone<T>(
+    state: &mut State,
+    id: &str,
+    change: impl FnOnce(&mut proto::Zone) -> T,
+) -> Option<T> {
+    let fifth = crate::rules::fifth(state);
+    let Ok(made) = state.update::<Zones, _>(&id.to_owned(), |zone| {
+        let made = change(zone);
+        if fifth {
+            in_key_order(&mut zone.records);
+        }
+        made
+    })?;
+    Some(made)
+}
+
+/// `records` in the order of their keys: name, kind, values, time to live
+/// and maker.
+fn in_key_order(records: &mut [proto::DnsRecord]) {
+    records.sort_by(|one, other| {
+        (&one.name, one.kind, &one.values, one.ttl, one.by).cmp(&(
+            &other.name,
+            other.kind,
+            &other.values,
+            other.ttl,
+            other.by,
+        ))
+    });
+}
+
+/// The raise's step: every zone's records in the order of their keys.
+pub(crate) fn zones_in_key_order(state: &mut State) {
+    let ids: Vec<String> = state
+        .table::<Zones>()
+        .in_order()
+        .map(|zone| zone.id.clone())
+        .collect();
+    for id in ids {
+        let Ok(()) = state
+            .update::<Zones, _>(&id, |zone| in_key_order(&mut zone.records))
+            .unwrap_or(Ok(()));
+    }
+}
+
+/// Changes the host of `id` where it stands; `None` when there is none.
+/// The hostname stays the one it was, so the unique index of hostnames
+/// cannot refuse it.
+fn change_host<T>(
+    state: &mut State,
+    id: &str,
+    change: impl FnOnce(&mut proto::Host) -> T,
+) -> Option<T> {
+    match state.update::<Hosts, _>(&id.to_owned(), change)? {
+        Ok(made) => Some(made),
+        Err(clash) => {
+            tracing::error!(
+                index = clash.index,
+                holder = clash.holder,
+                "a host changed where it stands was refused under its own hostname"
+            );
+            None
+        }
+    }
+}
+
+/// Changes the certificate of `id` where it stands; `None` when there is
+/// none.
+fn change_certificate<T>(
+    state: &mut State,
+    id: &str,
+    change: impl FnOnce(&mut proto::KeptCertificate) -> T,
+) -> Option<T> {
+    let Ok(made) = state.update::<Certificates, _>(&id.to_owned(), change)?;
+    Some(made)
 }
 
 pub(super) fn create_zone(state: &mut State, change: proto::CreateZone) -> Applied {
@@ -693,11 +847,7 @@ pub(super) fn create_zone(state: &mut State, change: proto::CreateZone) -> Appli
     if domain.starts_with("*.") {
         return Err(malformed("a name in DNS without a wildcard"));
     }
-    if let Some(other) = state
-        .zones
-        .iter()
-        .find(|zone| under(&domain, &zone.domain) || under(&zone.domain, &domain))
-    {
+    if let Some(other) = state.table::<Zones>().overlapping(&domain).next() {
         return Err(proto::ZoneTaken {
             zone: other.id.clone(),
         }
@@ -712,21 +862,29 @@ pub(super) fn create_zone(state: &mut State, change: proto::CreateZone) -> Appli
     described(&mut zone, by);
     let id = zone.id.clone();
     let domain = zone.domain.clone();
-    state.zones.push(zone);
-    for host in &mut state.hosts {
-        if matches!(host.dns, None | Some(Dns::Owner(_))) && under(&host.hostname, &domain) {
+    let Ok(_) = state.put::<Zones>(zone);
+    let owned: Vec<String> = state
+        .table::<Hosts>()
+        .in_order()
+        .filter(|host| {
+            matches!(host.dns, None | Some(Dns::Owner(_))) && under(&host.hostname, &domain)
+        })
+        .map(|host| host.id.clone())
+        .collect();
+    for host in owned {
+        change_host(state, &host, |host| {
             host.dns = Some(Dns::Cluster(proto::host::ByCluster { zone: id.clone() }));
-        }
+        });
     }
     refresh_name_servers(state, &[]);
     refresh_hosts(state);
-    Ok(Answer::of(&state.zones[zone_at(state, &id)?]))
+    Ok(Answer::of(zone_at(state, &id)?))
 }
 
-fn listener_names(state: &proto::State) -> Vec<String> {
+fn listener_names(state: &State) -> Vec<String> {
     let mut names: Vec<String> = state
-        .listeners
-        .iter()
+        .table::<Listeners>()
+        .in_order()
         .filter_map(|listener| listener.dns.as_ref())
         .map(|dns| dns_name(&dns.name))
         .filter(|name| !name.is_empty())
@@ -744,80 +902,104 @@ fn listener_record(record: &proto::DnsRecord, name: &str) -> bool {
         )
 }
 
-pub(super) fn refresh_name_servers(state: &mut proto::State, before: &[proto::Listener]) {
+pub(super) fn refresh_name_servers(state: &mut State, before: &[proto::Listener]) {
     let names = listener_names(state);
     for old in before.iter().filter_map(|listener| listener.dns.as_ref()) {
         let name = dns_name(&old.name);
-        for zone in &mut state.zones {
-            zone.records
-                .retain(|record| !listener_record(record, &name) || record.by() != By::Cluster);
-        }
+        take_records(state, |record| {
+            listener_record(record, &name) && record.by() == By::Cluster
+        });
     }
     for name in &names {
         let addresses: Vec<IpAddr> = state
-            .listeners
-            .iter()
+            .table::<Listeners>()
+            .in_order()
             .filter_map(|listener| listener.dns.as_ref())
             .filter(|dns| dns_name(&dns.name) == *name)
             .filter_map(|dns| dns.address.parse().ok())
             .collect();
-        let Some(zone) = state
-            .zones
-            .iter_mut()
-            .find(|zone| under(name, &zone.domain))
-        else {
+        let Some(zone) = zone_of(state, name).map(|zone| zone.id.clone()) else {
             continue;
         };
         if addresses.is_empty() {
             continue;
         }
-        zone.records.retain(|record| !listener_record(record, name));
-        zone.records.extend(address_records(name, &addresses));
+        replace_records(
+            state,
+            &zone,
+            |record| listener_record(record, name),
+            address_records(name, &addresses),
+        );
     }
-    for zone in &mut state.zones {
-        zone.name_servers.clone_from(&names);
-    }
-}
-
-pub(super) fn zone_delegated(state: &mut proto::State, change: proto::ZoneDelegated) -> Applied {
-    let at = zone_at(state, &change.zone)?;
-    state.zones[at].delegated = change.delegated;
-    refresh_hosts(state);
-    Ok(Answer::of(&state.zones[at]))
-}
-
-fn refresh_own_names(state: &mut proto::State, before: &[proto::OwnName]) {
-    let addresses = host_addresses(state);
-    for old in before {
-        for zone in &mut state.zones {
-            zone.records.retain(|record| {
-                record.name != old.hostname
-                    || record.by() != By::Cluster
-                    || !matches!(
-                        record.kind(),
-                        proto::RecordKind::A | proto::RecordKind::Aaaa
-                    )
-            });
-        }
-    }
-    let names: Vec<String> = state
-        .own_names
-        .iter()
-        .map(|own| own.hostname.clone())
+    let ids: Vec<String> = state
+        .table::<Zones>()
+        .in_order()
+        .filter(|zone| zone.name_servers != names)
+        .map(|zone| zone.id.clone())
         .collect();
-    for name in names {
-        let Some(zone) = state
-            .zones
-            .iter_mut()
-            .find(|zone| under(&name, &zone.domain))
-        else {
+    for id in ids {
+        change_zone(state, &id, |zone| zone.name_servers.clone_from(&names));
+    }
+}
+
+pub(super) fn zone_delegated(state: &mut State, change: proto::ZoneDelegated) -> Applied {
+    zone_at(state, &change.zone)?;
+    change_zone(state, &change.zone, |zone| {
+        zone.delegated = change.delegated
+    });
+    refresh_hosts(state);
+    Ok(Answer::of(zone_at(state, &change.zone)?))
+}
+
+/// Takes the cluster's addresses of the names in `before` out of every zone,
+/// then puts each own name's addresses last in its zone, in the own names'
+/// order: each zone's records are worked out whole first, and a zone whose
+/// records come out different is written once.
+fn refresh_own_names(state: &mut State, before: &[proto::OwnName]) {
+    let addresses = host_addresses(state);
+    let old = |record: &proto::DnsRecord| {
+        record.by() == By::Cluster
+            && matches!(
+                record.kind(),
+                proto::RecordKind::A | proto::RecordKind::Aaaa
+            )
+            && before.iter().any(|old| old.hostname == record.name)
+    };
+    let kept = |zone: &proto::Zone| -> Vec<proto::DnsRecord> {
+        zone.records
+            .iter()
+            .filter(|record| !old(record))
+            .cloned()
+            .collect()
+    };
+    let mut worked: BTreeMap<String, Vec<proto::DnsRecord>> = BTreeMap::new();
+    for zone in state
+        .table::<Zones>()
+        .in_order()
+        .filter(|zone| zone.records.iter().any(&old))
+    {
+        worked.insert(zone.id.clone(), kept(zone));
+    }
+    for own in state.table::<crate::state::OwnNames>().in_order() {
+        let name = &own.hostname;
+        let Some(zone) = zone_of(state, name) else {
             continue;
         };
-        let records = address_records(&name, &addresses);
-        zone.records.retain(|record| {
-            record.name != name || !records.iter().any(|ours| ours.kind == record.kind)
+        let records = worked.entry(zone.id.clone()).or_insert_with(|| kept(zone));
+        let ours = address_records(name, &addresses);
+        records.retain(|record| {
+            record.name != *name || !ours.iter().any(|mine| mine.kind == record.kind)
         });
-        zone.records.extend(records);
+        records.extend(ours);
+    }
+    for (id, records) in worked {
+        let same = state
+            .table::<Zones>()
+            .get(&id)
+            .is_some_and(|zone| zone.records == records);
+        if !same {
+            change_zone(state, &id, |zone| zone.records = records);
+        }
     }
 }
 
@@ -835,10 +1017,7 @@ pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Ap
         if names
             .iter()
             .any(|known: &proto::OwnName| known.hostname == name.hostname)
-            || state
-                .hosts
-                .iter()
-                .any(|host| host.hostname == name.hostname)
+            || state.table::<Hosts>().named(&name.hostname).is_some()
         {
             return Err(proto::HostNameTaken {
                 hostname: name.hostname,
@@ -848,11 +1027,24 @@ pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Ap
         from_blocks(Some(model::AddressBlocks {
             blocks: name.from.clone(),
         }))?;
-        match certificates(state).find(|known| known.id == name.certificate) {
+        match state
+            .table::<Certificates>()
+            .get(&name.certificate)
+            .and_then(|kept| kept.certificate.as_ref())
+        {
             Some(known) if known.hostnames == [name.hostname.clone()] => {}
             Some(_) => return Err(malformed("a certificate of the own name's alone")),
             None => {
                 fresh(state, &name.certificate)?;
+                if crate::rules::fifth(state)
+                    && new.iter().any(|made| {
+                        made.certificate
+                            .as_ref()
+                            .is_some_and(|made| made.id == name.certificate)
+                    })
+                {
+                    return Err(malformed("a new certificate of its own for each own name"));
+                }
                 let hostnames = vec![name.hostname.clone()];
                 provable(state, &hostnames, &issuer)?;
                 new.push(proto::KeptCertificate {
@@ -868,11 +1060,23 @@ pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Ap
         }
         names.push(name);
     }
-    let before = std::mem::replace(&mut state.own_names, names);
-    state.certificates.extend(new);
+    let before: Vec<proto::OwnName> = state
+        .table::<crate::state::OwnNames>()
+        .in_order()
+        .cloned()
+        .collect();
+    for old in &before {
+        state.delete::<crate::state::OwnNames>(&old.hostname);
+    }
+    for name in names {
+        let Ok(_) = state.put::<crate::state::OwnNames>(name);
+    }
+    for kept in new {
+        let Ok(_) = state.put::<Certificates>(kept);
+    }
     let kept: Vec<String> = state
-        .own_names
-        .iter()
+        .table::<crate::state::OwnNames>()
+        .in_order()
         .map(|own| own.certificate.clone())
         .collect();
     let dropped: Vec<String> = before
@@ -880,25 +1084,25 @@ pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Ap
         .map(|own| own.certificate.clone())
         .filter(|certificate| !kept.contains(certificate))
         .filter(|certificate| {
-            !state
-                .hosts
-                .iter()
-                .any(|host| host.certificate.as_deref() == Some(certificate.as_str()))
+            state
+                .table::<Hosts>()
+                .count::<HostByCertificate>(certificate)
+                == 0
         })
         .collect();
-    state.certificates.retain(|known| {
-        known
-            .certificate
-            .as_ref()
-            .is_none_or(|certificate| !dropped.contains(&certificate.id))
-    });
+    for certificate in &dropped {
+        state.delete::<Certificates>(certificate);
+    }
     refresh_own_names(state, &before);
     Ok(Answer::of(&proto::Noted {}))
 }
 
-pub(super) fn update_zone(state: &mut proto::State, change: proto::UpdateZone) -> Applied {
-    let at = zone_at(state, &change.zone)?;
-    update(&mut state.zones[at], change.described)
+pub(super) fn update_zone(state: &mut State, change: proto::UpdateZone) -> Applied {
+    zone_at(state, &change.zone)?;
+    let by = change.described.unwrap_or_default();
+    within_limits(&by)?;
+    change_zone(state, &change.zone, |zone| update(zone, Some(by)))
+        .unwrap_or_else(|| Err(no_such_zone(&change.zone)))
 }
 
 fn by_cluster(zone: &proto::Zone, name: &str, kind: proto::RecordKind) -> bool {
@@ -919,10 +1123,9 @@ fn record_name(zone: &proto::Zone, text: &str) -> Result<String, Refusal> {
     Ok(name)
 }
 
-pub(super) fn set_record(state: &mut proto::State, change: proto::SetRecord) -> Applied {
-    let at = zone_at(state, &change.zone)?;
+pub(super) fn set_record(state: &mut State, change: proto::SetRecord) -> Applied {
+    let zone = zone_at(state, &change.zone)?;
     let kind = change.kind();
-    let zone = &mut state.zones[at];
     let name = record_name(zone, &change.name)?;
     if by_cluster(zone, &name, kind) {
         return Err(proto::MadeByCluster {
@@ -934,22 +1137,24 @@ pub(super) fn set_record(state: &mut proto::State, change: proto::SetRecord) -> 
     if change.values.is_empty() {
         return Err(malformed("the record's values"));
     }
-    zone.records
-        .retain(|record| record.name != name || record.kind() != kind);
-    zone.records.push(proto::DnsRecord {
-        name,
-        kind: kind as i32,
-        values: change.values,
-        ttl: change.ttl,
-        by: By::Caller as i32,
-    });
-    Ok(Answer::of(&*zone))
+    change_zone(state, &change.zone, |zone| {
+        zone.records
+            .retain(|record| record.name != name || record.kind() != kind);
+        zone.records.push(proto::DnsRecord {
+            name,
+            kind: kind as i32,
+            values: change.values,
+            ttl: change.ttl,
+            by: By::Caller as i32,
+        });
+        Answer::of(&*zone)
+    })
+    .ok_or_else(|| no_such_zone(&change.zone))
 }
 
-pub(super) fn unset_record(state: &mut proto::State, change: proto::UnsetRecord) -> Applied {
-    let at = zone_at(state, &change.zone)?;
+pub(super) fn unset_record(state: &mut State, change: proto::UnsetRecord) -> Applied {
+    let zone = zone_at(state, &change.zone)?;
     let kind = change.kind();
-    let zone = &mut state.zones[at];
     let name = record_name(zone, &change.name)?;
     if by_cluster(zone, &name, kind) {
         return Err(proto::MadeByCluster {
@@ -958,26 +1163,28 @@ pub(super) fn unset_record(state: &mut proto::State, change: proto::UnsetRecord)
         }
         .into());
     }
-    let before = zone.records.len();
-    zone.records
-        .retain(|record| record.name != name || record.kind() != kind);
-    if zone.records.len() == before {
+    if !zone
+        .records
+        .iter()
+        .any(|record| record.name == name && record.kind() == kind)
+    {
         return Err(proto::NoSuchRecord {
             name,
             kind: kind as i32,
         }
         .into());
     }
-    Ok(Answer::of(&*zone))
+    change_zone(state, &change.zone, |zone| {
+        zone.records
+            .retain(|record| record.name != name || record.kind() != kind);
+        Answer::of(&*zone)
+    })
+    .ok_or_else(|| no_such_zone(&change.zone))
 }
 
-pub(super) fn remove_zone(state: &mut proto::State, change: proto::RemoveZone) -> Applied {
-    let at = zone_at(state, &change.zone)?;
-    let domain = state.zones[at].domain.clone();
-    let hosts = state
-        .hosts
-        .iter()
-        .any(|host| matches!(&host.dns, Some(Dns::Cluster(by)) if by.zone == change.zone));
+pub(super) fn remove_zone(state: &mut State, change: proto::RemoveZone) -> Applied {
+    let domain = zone_at(state, &change.zone)?.domain.clone();
+    let hosts = state.table::<Hosts>().count::<HostByZone>(&change.zone) > 0;
     let issued = certificates(state)
         .filter(|certificate| matches!(certificate.source, Some(Source::Issuer(_))))
         .any(|certificate| {
@@ -989,106 +1196,101 @@ pub(super) fn remove_zone(state: &mut proto::State, change: proto::RemoveZone) -
     if hosts || issued {
         return Err(proto::ZoneInUse { zone: change.zone }.into());
     }
-    state.zones.remove(at);
+    state.delete::<Zones>(&change.zone);
     Ok(removed(change.zone))
 }
 
-fn certificates(state: &proto::State) -> impl Iterator<Item = &proto::Certificate> + Clone {
+fn certificates(state: &State) -> impl Iterator<Item = &proto::Certificate> {
     state
-        .certificates
-        .iter()
+        .table::<Certificates>()
+        .in_order()
         .filter_map(|kept| kept.certificate.as_ref())
 }
 
-pub(super) fn certificate_issued(
-    state: &mut proto::State,
-    issued: proto::CertificateIssued,
-) -> Applied {
-    let at = certificate_at(state, &issued.certificate)?;
+pub(super) fn certificate_issued(state: &mut State, issued: proto::CertificateIssued) -> Applied {
+    certificate_at(state, &issued.certificate)?;
     if issued.chain.is_empty() || issued.key.is_empty() {
         return Err(malformed("the issued chain and its sealed key"));
     }
-    let kept = &mut state.certificates[at];
-    kept.chain = issued.chain;
-    kept.key = issued.key;
-    kept.renewing = false;
-    kept.ordered = None;
-    let certificate = kept.certificate.get_or_insert_with(Default::default);
-    certificate.set_state(proto::certificate::State::Issued);
-    certificate.why = None;
-    certificate.expires = issued.expires;
-    Ok(Answer::of(&*certificate))
+    change_certificate(state, &issued.certificate, |kept| {
+        kept.chain = issued.chain;
+        kept.key = issued.key;
+        kept.renewing = false;
+        kept.ordered = None;
+        let certificate = kept.certificate.get_or_insert_with(Default::default);
+        certificate.set_state(proto::certificate::State::Issued);
+        certificate.why = None;
+        certificate.expires = issued.expires;
+        Answer::of(&*certificate)
+    })
+    .ok_or_else(|| no_such_certificate(&issued.certificate))
 }
 
-pub(super) fn certificate_failed(
-    state: &mut proto::State,
-    failed: proto::CertificateFailed,
-) -> Applied {
-    let at = certificate_at(state, &failed.certificate)?;
-    let kept = &mut state.certificates[at];
-    kept.renewing = false;
-    let certificate = kept.certificate.get_or_insert_with(Default::default);
-    if certificate.state() != proto::certificate::State::Issued {
-        certificate.set_state(proto::certificate::State::Failed);
-    }
-    certificate.why = Some(failed.why);
-    Ok(Answer::of(&*certificate))
+pub(super) fn certificate_failed(state: &mut State, failed: proto::CertificateFailed) -> Applied {
+    certificate_at(state, &failed.certificate)?;
+    change_certificate(state, &failed.certificate, |kept| {
+        kept.renewing = false;
+        let certificate = kept.certificate.get_or_insert_with(Default::default);
+        if certificate.state() != proto::certificate::State::Issued {
+            certificate.set_state(proto::certificate::State::Failed);
+        }
+        certificate.why = Some(failed.why);
+        Answer::of(&*certificate)
+    })
+    .ok_or_else(|| no_such_certificate(&failed.certificate))
 }
 
 pub(super) fn certificate_ordered(
-    state: &mut proto::State,
+    state: &mut State,
     ordered: proto::CertificateOrdered,
 ) -> Applied {
-    let at = certificate_at(state, &ordered.certificate)?;
-    let kept = &mut state.certificates[at];
-    kept.ordered = match ordered.url.is_empty() {
-        true => None,
-        false => Some(proto::Ordered {
-            url: ordered.url,
-            key: ordered.key,
-            at: ordered.at,
-        }),
-    };
-    Ok(Answer::of(
-        &*kept.certificate.get_or_insert_with(Default::default),
-    ))
-}
-
-fn certificate_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
-    state
-        .certificates
-        .iter()
-        .position(|kept| {
-            kept.certificate
-                .as_ref()
-                .is_some_and(|certificate| certificate.id == id)
-        })
-        .ok_or_else(|| {
-            proto::NoSuchCertificate {
-                certificate: String::from(id),
+    certificate_at(state, &ordered.certificate)?;
+    let fifth = crate::rules::fifth(state);
+    change_certificate(state, &ordered.certificate, |kept| {
+        let key = match kept.ordered.as_ref() {
+            Some(known) if fifth && known.url == ordered.url && !known.key.is_empty() => {
+                known.key.clone()
             }
-            .into()
-        })
+            _ => ordered.key,
+        };
+        kept.ordered = match ordered.url.is_empty() {
+            true => None,
+            false => Some(proto::Ordered {
+                url: ordered.url,
+                key,
+                at: ordered.at,
+            }),
+        };
+        Answer::of(&*kept.certificate.get_or_insert_with(Default::default))
+    })
+    .ok_or_else(|| no_such_certificate(&ordered.certificate))
 }
 
-fn certificate_mut(state: &mut proto::State, at: usize) -> &mut proto::Certificate {
-    state.certificates[at].certificate.get_or_insert_default()
+fn certificate_at<'a>(state: &'a State, id: &str) -> Result<&'a proto::KeptCertificate, Refusal> {
+    state
+        .table::<Certificates>()
+        .get(&id.to_owned())
+        .ok_or_else(|| no_such_certificate(id))
 }
 
-fn certificate_answer(state: &proto::State, at: usize) -> Answer {
+fn no_such_certificate(id: &str) -> Refusal {
+    proto::NoSuchCertificate {
+        certificate: String::from(id),
+    }
+    .into()
+}
+
+fn certificate_answer(state: &State, id: &str) -> Answer {
     Answer::of(
-        state.certificates[at]
-            .certificate
-            .as_ref()
+        state
+            .table::<Certificates>()
+            .get(&id.to_owned())
+            .and_then(|kept| kept.certificate.as_ref())
             .unwrap_or(&proto::Certificate::default()),
     )
 }
 
-fn provable(
-    state: &proto::State,
-    names: &[String],
-    issuer: &proto::IssuerChosen,
-) -> Result<(), Refusal> {
+fn provable(state: &State, names: &[String], issuer: &proto::IssuerChosen) -> Result<(), Refusal> {
     for name in names {
         match issuer.proof() {
             proto::Proof::Signed => {}
@@ -1172,8 +1374,7 @@ fn shown(
         .into()),
         (_, None) => Err(malformed("a certificate or an issuer")),
         (_, Some(Choice::Certificate(id))) => {
-            let at = certificate_at(state, &id)?;
-            let names = state.certificates[at]
+            let names = certificate_at(state, &id)?
                 .certificate
                 .as_ref()
                 .map(|certificate| certificate.hostnames.as_slice())
@@ -1204,9 +1405,9 @@ fn shown(
     }
 }
 
-fn keep_shown(state: &mut proto::State, host: &str, shown: Shown) {
+fn keep_shown(state: &mut State, host: &str, shown: Shown) {
     if let Shown::IssuedAlone(certificate) = shown {
-        state.certificates.push(proto::KeptCertificate {
+        let Ok(_) = state.put::<Certificates>(proto::KeptCertificate {
             certificate: Some(*certificate),
             alone: Some(String::from(host)),
             ..Default::default()
@@ -1214,27 +1415,130 @@ fn keep_shown(state: &mut proto::State, host: &str, shown: Shown) {
     }
 }
 
-pub(super) fn settle_hosts(state: &mut proto::State) {
+/// Settles each host's resolves and ready: from the fifth rules only the
+/// hosts the change could have moved (those it touched, those of a
+/// certificate or a zone it touched), every host otherwise and whenever a
+/// kind was taken in whole. Every host was settled at the raise.
+pub(super) fn settle_hosts(state: &mut State) {
+    if crate::rules::fifth(state)
+        && let Some(ids) = hosts_touched(state)
+    {
+        settle_these(state, ids);
+        return;
+    }
+    settle_all_hosts(state);
+}
+
+/// The hosts whose resolves or ready the writes since the last take could
+/// have moved, or `None` when hosts, certificates or zones were taken in
+/// whole.
+fn hosts_touched(state: &State) -> Option<BTreeSet<String>> {
+    use crate::state::Rows;
+    let touched = state.touched();
+    let hosts = state.table::<Hosts>();
+    let mut ids = BTreeSet::new();
+    match touched.of::<Hosts>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => ids.extend(written.keys().cloned()),
+        None => {}
+    }
+    match touched.of::<Certificates>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => {
+            for certificate in written.keys() {
+                ids.extend(
+                    hosts
+                        .on::<HostByCertificate>(certificate)
+                        .map(|host| host.id.clone()),
+                );
+            }
+        }
+        None => {}
+    }
+    match touched.of::<Zones>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => {
+            for zone in written.keys() {
+                ids.extend(hosts.on::<HostByZone>(zone).map(|host| host.id.clone()));
+            }
+        }
+        None => {}
+    }
+    Some(ids)
+}
+
+/// Settles the hosts of `ids` that are there, each by its own certificate
+/// and zone.
+fn settle_these(state: &mut State, ids: BTreeSet<String>) {
+    let moved: Vec<(String, (bool, bool))> = ids
+        .iter()
+        .filter_map(|id| state.table::<Hosts>().get(id))
+        .filter_map(|host| {
+            let resolves = match &host.dns {
+                Some(proto::host::Dns::Cluster(by)) => state
+                    .table::<Zones>()
+                    .get(&by.zone)
+                    .is_some_and(|zone| zone.delegated),
+                _ => host.resolves,
+            };
+            let shown = host.mode() == proto::Mode::Pass
+                || host.certificate.as_ref().is_some_and(|certificate| {
+                    state
+                        .table::<Certificates>()
+                        .get(certificate)
+                        .and_then(|kept| kept.certificate.as_ref())
+                        .is_some_and(|known| known.state() == proto::certificate::State::Issued)
+                });
+            let now = (resolves, resolves && shown);
+            (now != (host.resolves, host.ready)).then(|| (host.id.clone(), now))
+        })
+        .collect();
+    for (id, (resolves, ready)) in moved {
+        change_host(state, &id, |host| {
+            host.resolves = resolves;
+            host.ready = ready;
+        });
+    }
+}
+
+/// Settles every host: below the fifth rules after every change, and at the
+/// raise to them.
+pub(crate) fn settle_all_hosts(state: &mut State) {
     let issued: HashSet<String> = certificates(state)
         .filter(|certificate| certificate.state() == proto::certificate::State::Issued)
         .map(|certificate| certificate.id.clone())
         .collect();
     let handed: HashSet<String> = state
-        .zones
-        .iter()
+        .table::<Zones>()
+        .in_order()
         .filter(|zone| zone.delegated)
         .map(|zone| zone.id.clone())
         .collect();
-    for host in &mut state.hosts {
-        if let Some(proto::host::Dns::Cluster(by)) = &host.dns {
-            host.resolves = handed.contains(&by.zone);
-        }
+    let settled = |host: &proto::Host| {
+        let resolves = match &host.dns {
+            Some(proto::host::Dns::Cluster(by)) => handed.contains(&by.zone),
+            _ => host.resolves,
+        };
         let shown = host.mode() == proto::Mode::Pass
             || host
                 .certificate
                 .as_ref()
                 .is_some_and(|certificate| issued.contains(certificate));
-        host.ready = host.resolves && shown;
+        (resolves, resolves && shown)
+    };
+    let moved: Vec<(String, (bool, bool))> = state
+        .table::<Hosts>()
+        .in_order()
+        .filter_map(|host| {
+            let now = settled(host);
+            (now != (host.resolves, host.ready)).then(|| (host.id.clone(), now))
+        })
+        .collect();
+    for (id, (resolves, ready)) in moved {
+        change_host(state, &id, |host| {
+            host.resolves = resolves;
+            host.ready = ready;
+        });
     }
 }
 
@@ -1250,13 +1554,25 @@ mod host_removed_tests;
 mod ordered_tests;
 
 #[cfg(test)]
+mod networks_tests;
+
+#[cfg(test)]
 mod zone_later_tests;
 
-pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolved) -> Applied {
-    let at = host_at(state, &change.host)?;
-    state.hosts[at].resolves = change.resolves;
+#[cfg(test)]
+mod refresh_tests;
+
+#[cfg(test)]
+mod unchanged_rows_tests;
+
+#[cfg(test)]
+mod fifth_tests;
+
+pub(super) fn host_resolved(state: &mut State, change: proto::HostResolved) -> Applied {
+    host_at(state, &change.host)?;
+    change_host(state, &change.host, |host| host.resolves = change.resolves);
     settle_hosts(state);
-    Ok(Answer::of(&state.hosts[at]))
+    Ok(Answer::of(host_at(state, &change.host)?))
 }
 
 /// Whether the ingress node may wake `change.machine` for `change.host`: the
@@ -1264,7 +1580,7 @@ pub(super) fn host_resolved(state: &mut proto::State, change: proto::HostResolve
 /// not waking already. Anything else is refused, so that a node can wake
 /// nothing a host does not name.
 pub(super) fn wakes_for(state: &State, change: &proto::WakeForHost) -> Result<(), Refusal> {
-    let host = &state.hosts[host_at(state, &change.host)?];
+    let host = host_at(state, &change.host)?;
     let points = host.wakes
         && host
             .to
@@ -1287,17 +1603,18 @@ pub(super) fn wakes_for(state: &State, change: &proto::WakeForHost) -> Result<()
     Ok(())
 }
 
-fn host_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
+fn host_at<'a>(state: &'a State, id: &str) -> Result<&'a proto::Host, Refusal> {
     state
-        .hosts
-        .iter()
-        .position(|host| host.id == id)
-        .ok_or_else(|| {
-            proto::NoSuchHost {
-                host: String::from(id),
-            }
-            .into()
-        })
+        .table::<Hosts>()
+        .get(&id.to_owned())
+        .ok_or_else(|| no_such_host(id))
+}
+
+fn no_such_host(id: &str) -> Refusal {
+    proto::NoSuchHost {
+        host: String::from(id),
+    }
+    .into()
 }
 
 /// Where a host goes: a machine and a port; or, under the second rules,
@@ -1329,42 +1646,43 @@ fn address_records(name: &str, addresses: &[IpAddr]) -> Vec<proto::DnsRecord> {
         .collect()
 }
 
-pub(super) fn refresh_hosts(state: &mut proto::State) {
+/// Writes each zone's records of its hosts again, and each other host's
+/// addresses: a zone once, its hosts' records taken out and put last in the
+/// hosts' order, which is what taking out and putting them host by host
+/// leaves, hostnames being unique.
+pub(super) fn refresh_hosts(state: &mut State) {
     refresh_own_names(state, &[]);
     let addresses = host_addresses(state);
-    let hosts: Vec<(String, Option<String>)> = state
-        .hosts
-        .iter()
-        .map(|host| {
-            let zone = match &host.dns {
-                Some(Dns::Cluster(by)) => Some(by.zone.clone()),
-                _ => None,
-            };
-            (host.hostname.clone(), zone)
-        })
-        .collect();
-    for (hostname, zone) in hosts {
-        match zone {
-            Some(zone) => {
-                let Some(zone) = state.zones.iter_mut().find(|known| known.id == zone) else {
-                    continue;
-                };
-                zone.records
-                    .retain(|record| record.name != hostname || record.by() != By::Cluster);
-                zone.records.extend(address_records(&hostname, &addresses));
-            }
-            None => {
-                if let Some(host) = state
-                    .hosts
-                    .iter_mut()
-                    .find(|host| host.hostname == hostname)
-                {
-                    host.dns = Some(Dns::Owner(proto::host::ByOwner {
-                        addresses: addresses.iter().map(ToString::to_string).collect(),
-                    }));
-                }
-            }
+    let mut zones: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut owned: Vec<String> = Vec::new();
+    for host in state.table::<Hosts>().in_order() {
+        match &host.dns {
+            Some(Dns::Cluster(by)) => zones
+                .entry(by.zone.clone())
+                .or_default()
+                .push(host.hostname.clone()),
+            _ => owned.push(host.id.clone()),
         }
+    }
+    for (zone, hostnames) in zones {
+        let names: HashSet<&str> = hostnames.iter().map(String::as_str).collect();
+        change_zone(state, &zone, |zone| {
+            zone.records.retain(|record| {
+                !names.contains(record.name.as_str()) || record.by() != By::Cluster
+            });
+            zone.records.extend(
+                hostnames
+                    .iter()
+                    .flat_map(|hostname| address_records(hostname, &addresses)),
+            );
+        });
+    }
+    for id in owned {
+        change_host(state, &id, |host| {
+            host.dns = Some(Dns::Owner(proto::host::ByOwner {
+                addresses: addresses.iter().map(ToString::to_string).collect(),
+            }));
+        });
     }
 }
 
@@ -1373,8 +1691,11 @@ pub(super) fn create_host(state: &mut State, change: proto::CreateHost) -> Appli
     within_limits(&by)?;
     fresh(state, &change.id)?;
     let hostname = host_name(&change.hostname)?;
-    if state.hosts.iter().any(|host| host.hostname == hostname)
-        || state.own_names.iter().any(|own| own.hostname == hostname)
+    if state.table::<Hosts>().named(&hostname).is_some()
+        || state
+            .table::<crate::state::OwnNames>()
+            .get(&hostname)
+            .is_some()
     {
         return Err(proto::HostNameTaken { hostname }.into());
     }
@@ -1393,13 +1714,14 @@ pub(super) fn create_host(state: &mut State, change: proto::CreateHost) -> Appli
     let addresses = host_addresses(state);
     let dns = match zone_of(state, &hostname).map(|zone| zone.id.clone()) {
         Some(zone) => {
-            let at = zone_at(state, &zone)?;
             let records = address_records(&hostname, &addresses);
-            let zone_records = &mut state.zones[at].records;
-            zone_records.retain(|record| {
-                record.name != hostname || !records.iter().any(|ours| ours.kind == record.kind)
-            });
-            zone_records.extend(records);
+            change_zone(state, &zone, |held| {
+                held.records.retain(|record| {
+                    record.name != hostname || !records.iter().any(|ours| ours.kind == record.kind)
+                });
+                held.records.extend(records);
+            })
+            .ok_or_else(|| no_such_zone(&zone))?;
             Dns::Cluster(proto::host::ByCluster { zone })
         }
         None => Dns::Owner(proto::host::ByOwner {
@@ -1420,39 +1742,49 @@ pub(super) fn create_host(state: &mut State, change: proto::CreateHost) -> Appli
         ..Default::default()
     };
     described(&mut host, by);
-    keep_shown(state, &host.id, shown);
-    state.hosts.push(host);
+    let id = host.id.clone();
+    let hostname = host.hostname.clone();
+    state
+        .put::<Hosts>(host)
+        .map_err(|_| proto::HostNameTaken { hostname })?;
+    keep_shown(state, &id, shown);
     settle_hosts(state);
-    Ok(Answer::of(
-        state.hosts.last().expect("the host was just added"),
-    ))
+    Ok(Answer::of(host_at(state, &id)?))
 }
 
-pub(super) fn update_host(state: &mut proto::State, change: proto::UpdateHost) -> Applied {
-    let at = host_at(state, &change.host)?;
-    update(&mut state.hosts[at], change.described)
+pub(super) fn update_host(state: &mut State, change: proto::UpdateHost) -> Applied {
+    host_at(state, &change.host)?;
+    let by = change.described.unwrap_or_default();
+    within_limits(&by)?;
+    change_host(state, &change.host, |host| update(host, Some(by)))
+        .unwrap_or_else(|| Err(no_such_host(&change.host)))
 }
 
 pub(super) fn point_host(state: &mut State, change: proto::PointHost) -> Applied {
-    let at = host_at(state, &change.host)?;
+    host_at(state, &change.host)?;
     host_target(state, change.to.as_ref())?;
-    state.hosts[at].to = change.to;
-    Ok(Answer::of(&state.hosts[at]))
+    change_host(state, &change.host, |host| {
+        host.to = change.to;
+        Answer::of(&*host)
+    })
+    .ok_or_else(|| no_such_host(&change.host))
 }
 
-fn drop_alone(state: &mut proto::State, host: &str, keep: Option<&str>) {
-    state.certificates.retain(|kept| {
-        kept.alone.as_deref() != Some(host)
-            || kept
-                .certificate
-                .as_ref()
-                .is_some_and(|certificate| Some(certificate.id.as_str()) == keep)
-    });
+fn drop_alone(state: &mut State, host: &str, keep: Option<&str>) {
+    let dropped: Vec<String> = state
+        .table::<Certificates>()
+        .on::<CertificateByAlone>(&host.to_owned())
+        .filter_map(|kept| kept.certificate.as_ref())
+        .map(|certificate| certificate.id.clone())
+        .filter(|id| Some(id.as_str()) != keep)
+        .collect();
+    for id in &dropped {
+        state.delete::<Certificates>(id);
+    }
 }
 
 pub(super) fn certify_host(state: &mut State, change: proto::CertifyHost) -> Applied {
-    let at = host_at(state, &change.host)?;
-    let host = &state.hosts[at];
+    let host = host_at(state, &change.host)?;
     let shown = shown(
         state,
         &host.id,
@@ -1465,32 +1797,40 @@ pub(super) fn certify_host(state: &mut State, change: proto::CertifyHost) -> App
     let id = shown.id();
     drop_alone(state, &change.host, id.as_deref());
     keep_shown(state, &change.host, shown);
-    let at = host_at(state, &change.host)?;
-    state.hosts[at].certificate = id;
-    Ok(Answer::of(&state.hosts[at]))
+    change_host(state, &change.host, |host| {
+        host.certificate = id;
+        Answer::of(&*host)
+    })
+    .ok_or_else(|| no_such_host(&change.host))
 }
 
-pub(super) fn allow_host(state: &mut proto::State, change: proto::AllowHost) -> Applied {
-    let at = host_at(state, &change.host)?;
-    state.hosts[at].from = from_blocks(change.from)?;
-    Ok(Answer::of(&state.hosts[at]))
+pub(super) fn allow_host(state: &mut State, change: proto::AllowHost) -> Applied {
+    host_at(state, &change.host)?;
+    let from = from_blocks(change.from)?;
+    change_host(state, &change.host, |host| {
+        host.from = from;
+        Answer::of(&*host)
+    })
+    .ok_or_else(|| no_such_host(&change.host))
 }
 
-pub(super) fn proxy_host(state: &mut proto::State, change: proto::ProxyHost) -> Applied {
-    let at = host_at(state, &change.host)?;
-    state.hosts[at].proxy_protocol = Some(change.on);
-    Ok(Answer::of(&state.hosts[at]))
+pub(super) fn proxy_host(state: &mut State, change: proto::ProxyHost) -> Applied {
+    host_at(state, &change.host)?;
+    change_host(state, &change.host, |host| {
+        host.proxy_protocol = Some(change.on);
+        Answer::of(&*host)
+    })
+    .ok_or_else(|| no_such_host(&change.host))
 }
 
-pub(super) fn remove_host(state: &mut proto::State, change: proto::RemoveHost) -> Applied {
-    let at = host_at(state, &change.host)?;
-    let host = state.hosts.remove(at);
-    if let Some(Dns::Cluster(by)) = &host.dns
-        && let Ok(zone) = zone_at(state, &by.zone)
-    {
-        state.zones[zone]
-            .records
-            .retain(|record| record.name != host.hostname || record.by() != By::Cluster);
+pub(super) fn remove_host(state: &mut State, change: proto::RemoveHost) -> Applied {
+    let host = host_at(state, &change.host)?.clone();
+    state.delete::<Hosts>(&change.host);
+    if let Some(Dns::Cluster(by)) = &host.dns {
+        change_zone(state, &by.zone, |zone| {
+            zone.records
+                .retain(|record| record.name != host.hostname || record.by() != By::Cluster);
+        });
     }
     drop_alone(state, &change.host, None);
     Ok(removed(change.host))
@@ -1508,6 +1848,23 @@ pub(super) fn given_certificate(state: &mut State, change: proto::GivenCertifica
         .ok_or_else(|| malformed("the secret with the key"))?;
     secret_exists(state, &certificate)?;
     secret_exists(state, &key)?;
+    let holds = |secret: &model::SecretRef, read: &[u8]| {
+        read.is_empty()
+            || state
+                .table::<crate::state::Stores>()
+                .get(&secret.store)
+                .and_then(|kept| kept.sealed.get(&secret.name))
+                .is_some_and(|sealed| sealed.as_slice() == read)
+    };
+    if crate::rules::fifth(state)
+        && !(holds(&certificate, &change.certificate_read) && holds(&key, &change.key_read))
+    {
+        return Err(proto::NotACertificate {
+            certificate: Some(certificate),
+            key: Some(key),
+        }
+        .into());
+    }
     let hostnames = change
         .hostnames
         .iter()
@@ -1533,7 +1890,7 @@ pub(super) fn given_certificate(state: &mut State, change: proto::GivenCertifica
         ..Default::default()
     };
     described(&mut kept, by);
-    state.certificates.push(proto::KeptCertificate {
+    let Ok(_) = state.put::<Certificates>(proto::KeptCertificate {
         certificate: Some(kept.clone()),
         ..Default::default()
     });
@@ -1560,67 +1917,68 @@ pub(super) fn issue_certificate(state: &mut State, change: proto::IssueCertifica
     provable(state, &hostnames, &issuer)?;
     let mut certificate = pending(change.id, change.made, hostnames, &issuer);
     described(&mut certificate, by);
-    state.certificates.push(proto::KeptCertificate {
+    let Ok(_) = state.put::<Certificates>(proto::KeptCertificate {
         certificate: Some(certificate.clone()),
         ..Default::default()
     });
     Ok(Answer::of(&certificate))
 }
 
-pub(super) fn update_certificate(
-    state: &mut proto::State,
-    change: proto::UpdateCertificate,
-) -> Applied {
-    let at = certificate_at(state, &change.certificate)?;
-    update(certificate_mut(state, at), change.described)
+pub(super) fn update_certificate(state: &mut State, change: proto::UpdateCertificate) -> Applied {
+    certificate_at(state, &change.certificate)?;
+    let by = change.described.unwrap_or_default();
+    within_limits(&by)?;
+    change_certificate(state, &change.certificate, |kept| {
+        update(kept.certificate.get_or_insert_default(), Some(by))
+    })
+    .unwrap_or_else(|| Err(no_such_certificate(&change.certificate)))
 }
 
-pub(super) fn renew_certificate(
-    state: &mut proto::State,
-    change: proto::RenewCertificate,
-) -> Applied {
-    let at = certificate_at(state, &change.certificate)?;
-    if !matches!(certificate_mut(state, at).source, Some(Source::Issuer(_))) {
+pub(super) fn renew_certificate(state: &mut State, change: proto::RenewCertificate) -> Applied {
+    let kept = certificate_at(state, &change.certificate)?;
+    if !matches!(
+        kept.certificate
+            .as_ref()
+            .and_then(|certificate| certificate.source.as_ref()),
+        Some(Source::Issuer(_))
+    ) {
         return Err(proto::NotIssued {
             certificate: change.certificate,
         }
         .into());
     }
-    state.certificates[at].renewing = true;
-    Ok(certificate_answer(state, at))
+    change_certificate(state, &change.certificate, |kept| kept.renewing = true);
+    Ok(certificate_answer(state, &change.certificate))
 }
 
-pub(super) fn remove_certificate(
-    state: &mut proto::State,
-    change: proto::RemoveCertificate,
-) -> Applied {
-    let at = certificate_at(state, &change.certificate)?;
+pub(super) fn remove_certificate(state: &mut State, change: proto::RemoveCertificate) -> Applied {
+    certificate_at(state, &change.certificate)?;
     if state
-        .hosts
-        .iter()
-        .any(|host| host.certificate.as_deref() == Some(change.certificate.as_str()))
+        .table::<Hosts>()
+        .count::<HostByCertificate>(&change.certificate)
+        > 0
         || state
-            .own_names
-            .iter()
-            .any(|own| own.certificate == change.certificate)
+            .table::<crate::state::OwnNames>()
+            .count::<crate::state::OwnNameByCertificate>(&change.certificate)
+            > 0
     {
         return Err(proto::CertificateInUse {
             certificate: change.certificate,
         }
         .into());
     }
-    let hostnames = hostnames_of(state, at);
-    state.certificates.remove(at);
+    let hostnames = hostnames_of(state, &change.certificate);
+    state.delete::<Certificates>(&change.certificate);
     unprove(state, &change.certificate, &hostnames);
     Ok(removed(change.certificate))
 }
 
 const PROOF_TTL: u64 = 60;
 
-fn hostnames_of(state: &proto::State, at: usize) -> Vec<String> {
+fn hostnames_of(state: &State, id: &str) -> Vec<String> {
     state
-        .certificates
-        .get(at)
+        .table::<Certificates>()
+        .get(&id.to_owned())
         .and_then(|kept| kept.certificate.as_ref())
         .map(|certificate| certificate.hostnames.clone())
         .unwrap_or_default()
@@ -1634,10 +1992,7 @@ pub fn proof_name(hostname: &str) -> String {
     )
 }
 
-pub(super) fn acme_account(
-    state: &mut crate::state::State,
-    account: proto::AcmeAccount,
-) -> Applied {
+pub(super) fn acme_account(state: &mut State, account: proto::AcmeAccount) -> Applied {
     given(&account.issuer, "the issuer the account is made with")?;
     given(&account.directory, "the directory the account is made with")?;
     if account.credentials.is_empty() {
@@ -1648,19 +2003,15 @@ pub(super) fn acme_account(
     Ok(Answer::of(&proto::Noted {}))
 }
 
-pub(super) fn prove(state: &mut proto::State, prove: proto::Prove) -> Applied {
-    let at = certificate_at(state, &prove.certificate)?;
-    let mut records: Vec<(usize, String, String)> = Vec::with_capacity(prove.dns.len());
+pub(super) fn prove(state: &mut State, prove: proto::Prove) -> Applied {
+    certificate_at(state, &prove.certificate)?;
+    let mut records: Vec<(String, String, String)> = Vec::with_capacity(prove.dns.len());
     for proof in &prove.dns {
         let name = dns_name(&proof.name);
         if !name.starts_with("_acme-challenge.") || proof.value.is_empty() {
             return Err(malformed("a TXT record under _acme-challenge with a value"));
         }
-        let Some(zone) = state
-            .zones
-            .iter()
-            .position(|zone| under(&name, &zone.domain))
-        else {
+        let Some(zone) = zone_of(state, &name).map(|zone| zone.id.clone()) else {
             return Err(proto::OutsideZones { hostname: name }.into());
         };
         records.push((zone, name, proof.value.clone()));
@@ -1671,71 +2022,83 @@ pub(super) fn prove(state: &mut proto::State, prove: proto::Prove) -> Applied {
         }
     }
     for (zone, name, value) in records {
-        let zone = &mut state.zones[zone];
-        match zone.records.iter_mut().find(|record| {
-            record.name == name
-                && record.kind() == proto::RecordKind::Txt
-                && record.by() == By::Cluster
-        }) {
-            Some(record) if record.values.contains(&value) => {}
-            Some(record) => record.values.push(value),
-            None => zone.records.push(proto::DnsRecord {
-                name,
-                kind: proto::RecordKind::Txt as i32,
-                values: vec![value],
-                ttl: PROOF_TTL,
-                by: By::Cluster as i32,
-            }),
-        }
+        change_zone(state, &zone, |zone| {
+            match zone.records.iter_mut().find(|record| {
+                record.name == name
+                    && record.kind() == proto::RecordKind::Txt
+                    && record.by() == By::Cluster
+            }) {
+                Some(record) if record.values.contains(&value) => {}
+                Some(record) => record.values.push(value),
+                None => zone.records.push(proto::DnsRecord {
+                    name,
+                    kind: proto::RecordKind::Txt as i32,
+                    values: vec![value],
+                    ttl: PROOF_TTL,
+                    by: By::Cluster as i32,
+                }),
+            }
+        });
     }
     for http in prove.http {
-        state.challenges.retain(|known| known.token != http.token);
-        state.challenges.push(proto::Http01 {
+        state.delete::<crate::state::Challenges>(&http.token);
+        let Ok(_) = state.put::<crate::state::Challenges>(proto::Http01 {
             certificate: prove.certificate.clone(),
             ..http
         });
     }
-    Ok(certificate_answer(state, at))
+    Ok(certificate_answer(state, &prove.certificate))
 }
 
-pub(super) fn proved(state: &mut proto::State, certificate: &str) -> Applied {
-    let at = certificate_at(state, certificate)?;
-    let hostnames = hostnames_of(state, at);
+pub(super) fn proved(state: &mut State, certificate: &str) -> Applied {
+    certificate_at(state, certificate)?;
+    let hostnames = hostnames_of(state, certificate);
     unprove(state, certificate, &hostnames);
-    Ok(certificate_answer(state, at))
+    Ok(certificate_answer(state, certificate))
 }
 
-fn unprove(state: &mut proto::State, certificate: &str, hostnames: &[String]) {
-    state
-        .challenges
-        .retain(|challenge| challenge.certificate != certificate);
+fn unprove(state: &mut State, certificate: &str, hostnames: &[String]) {
+    let proving: Vec<String> = state
+        .table::<crate::state::Challenges>()
+        .on::<crate::state::ChallengeByCertificate>(&certificate.to_owned())
+        .map(|challenge| challenge.token.clone())
+        .collect();
+    for token in &proving {
+        state.delete::<crate::state::Challenges>(token);
+    }
     let names: Vec<String> = hostnames.iter().map(|name| proof_name(name)).collect();
-    for zone in &mut state.zones {
-        zone.records.retain(|record| {
-            !(names.contains(&record.name)
-                && record.kind() == proto::RecordKind::Txt
-                && record.by() == By::Cluster)
-        });
-    }
+    take_records(state, |record| {
+        names.contains(&record.name)
+            && record.kind() == proto::RecordKind::Txt
+            && record.by() == By::Cluster
+    });
 }
 
-pub(super) fn forget_machine(state: &mut proto::State, machine: &str) {
-    for port in &mut state.ports {
-        if port.to.as_ref().is_some_and(|to| to.machine == machine) {
-            port.to = None;
-        }
+pub(super) fn forget_machine(state: &mut State, machine: &str) {
+    let machine = String::from(machine);
+    let ports: Vec<String> = state
+        .table::<Ports>()
+        .on::<PortByMachine>(&machine)
+        .map(|port| port.id.clone())
+        .collect();
+    for port in &ports {
+        let _ = state.update::<Ports, ()>(port, |port| port.to = None);
     }
-    for host in &mut state.hosts {
-        if host.to.as_ref().is_some_and(|to| to.machine == machine) {
-            host.to = None;
-        }
+    let pointing: Vec<String> = state
+        .table::<Hosts>()
+        .on::<HostByMachine>(&machine.to_owned())
+        .map(|host| host.id.clone())
+        .collect();
+    for host in pointing {
+        change_host(state, &host, |host| host.to = None);
     }
-    for kept in &mut state.gateways {
-        if let Some(gateway) = kept.gateway.as_mut()
-            && gateway.to.as_deref() == Some(machine)
-        {
-            gateway.to = None;
-        }
+    let gateways: Vec<String> = state
+        .table::<Gateways>()
+        .on::<GatewayByMachine>(&machine)
+        .filter_map(|kept| kept.gateway.as_ref().map(|gateway| gateway.id.clone()))
+        .collect();
+    for gateway in &gateways {
+        let _ = state.update::<Gateways, ()>(gateway, |kept| gateway_mut(kept).to = None);
     }
 }
 
@@ -1744,7 +2107,7 @@ mod tests {
     use super::super::{Outcome, apply_to};
     use super::*;
     use crate::apply::held;
-    use crate::state::State;
+    use crate::state::{Certificates, Hosts, State, Zones};
     use proto::change::Change;
 
     fn apply(state: &mut State, change: proto::Change) -> Outcome {
@@ -1760,7 +2123,7 @@ mod tests {
         )
     }
 
-    fn run_held(state: &mut crate::state::State, change: Change) -> Outcome {
+    fn run_held(state: &mut State, change: Change) -> Outcome {
         super::super::apply_to(
             state,
             proto::Change {
@@ -1800,11 +2163,27 @@ mod tests {
         }
     }
 
+    fn first_zone(state: &State) -> &proto::Zone {
+        state.table::<Zones>().in_order().next().expect("a zone")
+    }
+
+    fn first_host(state: &State) -> &proto::Host {
+        state.table::<Hosts>().in_order().next().expect("a host")
+    }
+
+    fn first_certificate(state: &State) -> &proto::KeptCertificate {
+        state
+            .table::<Certificates>()
+            .in_order()
+            .next()
+            .expect("a certificate")
+    }
+
     fn cluster() -> State {
         let mut state = State::default();
         held::put(&mut state, machine("m-1", model::Kind::Oci));
         held::put(&mut state, machine("m-efi", model::Kind::Efi));
-        state.ranges.push(proto::Range {
+        let Ok(_) = state.put::<Ranges>(proto::Range {
             name: String::from("web"),
             r#use: proto::RangeUse::Hosts as i32,
             blocks: vec![String::from("198.51.100.10")],
@@ -1995,7 +2374,13 @@ mod tests {
         let port: proto::PublicPort = done(run(&mut state, Change::AllocatePort(change)));
         assert_eq!(port.to, Some(to("m-1", "eth0")));
         forget_machine(&mut state, "m-1");
-        assert_eq!(state.ports[0].to, None);
+        assert_eq!(
+            state
+                .table::<Ports>()
+                .get(&String::from("p-1"))
+                .map(|port| port.to.clone()),
+            Some(None)
+        );
         let released: proto::Removed = done(run(
             &mut state,
             Change::ReleasePort(proto::ReleasePort {
@@ -2003,7 +2388,7 @@ mod tests {
             }),
         ));
         assert_eq!(released.removed, "p-1");
-        assert!(state.ports.is_empty());
+        assert!(state.table::<Ports>().is_empty());
     }
 
     fn key(id: &str, fingerprint: &str) -> proto::NewSshKey {
@@ -2038,7 +2423,14 @@ mod tests {
         let made: proto::Gateway = done(run(&mut state, gateway("g-1", Some("m-1"))));
         assert_eq!((made.address.as_str(), made.port), ("203.0.113.9", 2222));
         assert_eq!(made.keys.len(), 1);
-        assert_eq!(state.gateways[0].host_key, vec![1, 2, 3]);
+        assert_eq!(
+            state
+                .table::<Gateways>()
+                .in_order()
+                .next()
+                .map(|kept| kept.host_key.clone()),
+            Some(vec![1, 2, 3])
+        );
         let port = refused(run(
             &mut state,
             allocate("p-1", ask(ports(&["203.0.113.9"]), None, one(2222), 1)),
@@ -2147,7 +2539,7 @@ mod tests {
             }))
         );
         assert_eq!(made.certificate.as_deref(), Some("c-1"));
-        assert_eq!(state.zones[0].records.len(), 2);
+        assert_eq!(first_zone(&state).records.len(), 2);
         let by_cluster = refused(run(
             &mut state,
             record("app.example.com", proto::RecordKind::A),
@@ -2173,8 +2565,8 @@ mod tests {
                 host: String::from("h-1"),
             }),
         ));
-        assert_eq!(state.zones[0].records.len(), 1);
-        assert!(state.certificates.is_empty());
+        assert_eq!(first_zone(&state).records.len(), 1);
+        assert!(state.table::<Certificates>().is_empty());
         let unset = |name: &str| {
             Change::UnsetRecord(proto::UnsetRecord {
                 zone: String::from("z-1"),
@@ -2252,7 +2644,7 @@ mod tests {
         };
         let certified: proto::Host = done(run(&mut state, certify("c-wide")));
         assert_eq!(certified.certificate.as_deref(), Some("c-wide"));
-        assert_eq!(state.certificates.len(), 1);
+        assert_eq!(state.table::<Certificates>().len(), 1);
         let mut pass = host("h-3", "b.example.com", None);
         if let Change::CreateHost(create) = &mut pass {
             create.set_mode(proto::Mode::Pass);
@@ -2285,7 +2677,7 @@ mod tests {
             }),
         ));
         assert_eq!(renewed.id, "c-wide");
-        assert!(state.certificates[0].renewing);
+        assert!(first_certificate(&state).renewing);
     }
 
     #[test]
@@ -2340,7 +2732,7 @@ mod tests {
                 }],
             }),
         ));
-        let txt: Vec<&proto::DnsRecord> = state.zones[0]
+        let txt: Vec<&proto::DnsRecord> = first_zone(&state)
             .records
             .iter()
             .filter(|record| record.kind() == proto::RecordKind::Txt)
@@ -2349,15 +2741,22 @@ mod tests {
         assert_eq!(txt[0].name, "_acme-challenge.example.com");
         assert_eq!(txt[0].values, ["apex", "wild"]);
         assert_eq!(txt[0].by(), By::Cluster);
-        assert_eq!(state.challenges[0].certificate, "c-1");
+        assert_eq!(
+            state
+                .table::<crate::state::Challenges>()
+                .in_order()
+                .next()
+                .map(|challenge| challenge.certificate.as_str()),
+            Some("c-1")
+        );
         done::<proto::Certificate>(run(
             &mut state,
             Change::Proved(proto::Proved {
                 certificate: String::from("c-1"),
             }),
         ));
-        assert!(state.zones[0].records.is_empty());
-        assert!(state.challenges.is_empty());
+        assert!(first_zone(&state).records.is_empty());
+        assert!(state.table::<crate::state::Challenges>().is_empty());
         let mut held = state.clone();
         done::<proto::Noted>(run_held(
             &mut held,
@@ -2387,7 +2786,7 @@ mod tests {
 
     #[test]
     fn an_account_made_again_for_its_issuer_goes_last() {
-        let mut held = crate::state::State::default();
+        let mut held = State::default();
         for (issuer, credential) in [("a", 1u8), ("b", 2), ("a", 3)] {
             done::<proto::Noted>(run_held(
                 &mut held,
@@ -2444,15 +2843,22 @@ mod tests {
                 own(Program::Console, "app.example.com", "c-app"),
             ]),
         ));
-        assert_eq!(state.own_names[0].hostname, "api.example.com");
-        assert!(state.hosts.is_empty());
+        assert_eq!(
+            state
+                .table::<crate::state::OwnNames>()
+                .in_order()
+                .next()
+                .map(|own| own.hostname.as_str()),
+            Some("api.example.com")
+        );
+        assert!(state.table::<Hosts>().is_empty());
         let pending: Vec<&str> = certificates(&state)
             .filter(|known| known.state() == proto::certificate::State::Pending)
             .map(|known| known.id.as_str())
             .collect();
         assert_eq!(pending, ["c-api", "c-app"]);
         let records = |state: &State, name: &str| {
-            state.zones[0]
+            first_zone(state)
                 .records
                 .iter()
                 .filter(|record| record.name == name && record.by() == By::Cluster)
@@ -2482,7 +2888,7 @@ mod tests {
             &mut state,
             set(vec![own(Program::Api, "api.example.com", "c-api")]),
         ));
-        assert_eq!(state.own_names.len(), 1);
+        assert_eq!(state.table::<crate::state::OwnNames>().len(), 1);
         assert_eq!(records(&state, "app.example.com"), 0);
         assert_eq!(records(&state, "api.example.com"), 1);
         assert!(certificates(&state).all(|known| known.id != "c-app"));
@@ -2521,9 +2927,9 @@ mod tests {
                 expires: None,
             }),
         ));
-        assert!(state.hosts[0].ready);
+        assert!(first_host(&state).ready);
         done::<proto::Host>(run(&mut state, resolved(false)));
-        assert!(!state.hosts[0].ready);
+        assert!(!first_host(&state).ready);
         let missing = refused(run(
             &mut state,
             Change::HostResolved(proto::HostResolved {

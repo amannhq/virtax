@@ -150,7 +150,7 @@ fn regions(state: &mut State, machine: &str, layers: &[&str]) {
 
 fn use_at(state: &State, at: u64) -> &'static str {
     match state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.at == at)
         .and_then(|segment| segment.r#use.as_ref())
@@ -214,9 +214,8 @@ fn the_layers_a_merge_replaces_are_given_back_once_nothing_has_them() {
         "the merged layer is kept"
     );
     assert!(
-        state
-            .layers
-            .iter()
+        crate::apply::listed_layers(&state)
+            .into_iter()
             .all(|known| known.layer != Some(memory_layer("m1.a"))),
         "the cluster forgets a layer it gave back"
     );
@@ -249,7 +248,10 @@ fn a_replaced_layer_a_point_or_another_machine_has_under_it_stays() {
         })),
     );
     assert!(
-        state.points.iter().any(|point| point.id == "p1"),
+        state
+            .table::<Points>()
+            .in_order()
+            .any(|point| point.id == "p1"),
         "the point is captured"
     );
     done::<proto::Noted>(report(

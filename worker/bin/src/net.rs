@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use virtax_cluster::proto as cluster;
 use virtax_machine::proto as model;
@@ -8,6 +8,7 @@ use virtax_network::{
 };
 
 use crate::names::NodeName;
+use crate::resolved::{At, Resolved};
 
 pub const MTU: u16 = virtax_network::MTU;
 
@@ -136,6 +137,39 @@ fn members(
         })
 }
 
+/// The addresses of the cluster's nodes besides its members' IPv4 ones
+/// (which [`routes`] gives): the controls' given as IPv4 addresses, and, for
+/// every member and control whose address is a host name, the IPv4
+/// addresses `resolved` last had for it.
+pub fn other_nodes<'a>(
+    state: &'a virtax_cluster::state::State,
+    controls: impl IntoIterator<Item = &'a str>,
+    resolved: &Resolved,
+) -> Vec<Ipv4Addr> {
+    let members = state
+        .table::<virtax_cluster::state::Members>()
+        .in_order()
+        .filter_map(|member| match member.node.as_ref()?.kind.as_ref()? {
+            cluster::learner::Kind::Worker(worker) => Some(worker.at.as_str()),
+            cluster::learner::Kind::Ingress(ingress) => Some(ingress.at.as_str()),
+        });
+    let mut names = Vec::new();
+    let mut nodes = Vec::new();
+    for (at, member) in controls
+        .into_iter()
+        .map(|at| (at, false))
+        .chain(members.map(|at| (at, true)))
+    {
+        match At::of(at) {
+            At::Name(name) => names.push(name),
+            At::Address(IpAddr::V4(address)) if !member => nodes.push(address),
+            At::Address(_) => {}
+        }
+    }
+    nodes.extend(resolved.addresses(names));
+    nodes
+}
+
 pub fn routes(
     state: &virtax_cluster::state::State,
     at: u64,
@@ -193,6 +227,7 @@ pub fn routes(
             })
             .collect(),
         services: Vec::new(),
+        nodes: workers.iter().map(|(_, at, _)| *at).collect(),
         replies: replies(state, &workers),
         public: Vec::new(),
     }
@@ -219,13 +254,13 @@ fn replies(
     hosts: &[(&str, Ipv4Addr, HostKind)],
 ) -> Vec<ReplyRoute> {
     state
-        .ports
-        .iter()
+        .table::<virtax_cluster::state::Ports>()
+        .in_order()
         .filter_map(|public| {
             let to = public.to.as_ref()?;
             let holder = state
-                .ranges
-                .iter()
+                .table::<virtax_cluster::state::Ranges>()
+                .in_order()
                 .flat_map(|range| &range.held)
                 .find(|held| held.address == public.address)?;
             let ingress = hosts
@@ -258,6 +293,40 @@ mod tests {
             let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
         }
         state
+    }
+
+    #[test]
+    fn a_node_by_name_is_kept_from_the_machines_as_one_by_address() {
+        let control = Ipv4Addr::new(192, 168, 0, 30);
+        let learner = Ipv4Addr::new(192, 168, 0, 40);
+        let state = with_members(
+            cluster::State::default().into(),
+            vec![
+                worker("worker-0", "10.1.0.1"),
+                worker("worker-1", "worker-1.example"),
+            ],
+        );
+        let by_address = other_nodes(&state, ["192.168.0.30"], &Resolved::default());
+        assert_eq!(by_address, [control]);
+        let resolved = Resolved::knowing("ctl-0.example", &[control]);
+        let by_name = other_nodes(&state, ["ctl-0.example"], &resolved);
+        assert_eq!(by_name, [control]);
+        let resolved = Resolved::knowing("worker-1.example", &[learner]);
+        assert_eq!(
+            other_nodes(&state, ["192.168.0.30"], &resolved),
+            [control, learner]
+        );
+        let routes = routes(&state, 1, &"worker-0".into(), &|_, _| "tap".into());
+        assert_eq!(routes.nodes, [Ipv4Addr::new(10, 1, 0, 1)]);
+    }
+
+    #[test]
+    fn a_name_not_resolved_yet_keeps_nothing_and_an_ip_address_is_never_resolved() {
+        let state = with_members(
+            cluster::State::default().into(),
+            vec![worker("worker-0", "10.1.0.1")],
+        );
+        assert!(other_nodes(&state, ["ctl-0.example", "fd00::1"], &Resolved::default()).is_empty());
     }
 
     fn worker(name: &str, at: &str) -> cluster::Member {
@@ -600,27 +669,9 @@ mod tests {
 
     #[test]
     fn what_a_public_port_points_at_answers_back_through_its_ingress_node() {
-        let state = with_members(
+        let mut state = with_members(
             crate::machines_held::with(
                 cluster::State {
-                    ranges: vec![cluster::Range {
-                        held: vec![cluster::range::Held {
-                            address: "203.0.113.7".into(),
-                            by: "ingress-0".into(),
-                        }],
-                        ..Default::default()
-                    }],
-                    ports: vec![cluster::PublicPort {
-                        address: "203.0.113.7".into(),
-                        port: 443,
-                        protocol: cluster::Protocol::Tcp.into(),
-                        to: Some(cluster::Target {
-                            machine: "mch_a".into(),
-                            net: "eth0".into(),
-                            port: 8443,
-                        }),
-                        ..Default::default()
-                    }],
                     ..Default::default()
                 },
                 vec![machine("mch_a", "worker-0", "10.64.0.2")],
@@ -638,6 +689,24 @@ mod tests {
                 },
             ],
         );
+        let Ok(_) = state.put::<virtax_cluster::state::Ranges>(cluster::Range {
+            held: vec![cluster::range::Held {
+                address: "203.0.113.7".into(),
+                by: "ingress-0".into(),
+            }],
+            ..Default::default()
+        });
+        let Ok(_) = state.put::<virtax_cluster::state::Ports>(cluster::PublicPort {
+            address: "203.0.113.7".into(),
+            port: 443,
+            protocol: cluster::Protocol::Tcp.into(),
+            to: Some(cluster::Target {
+                machine: "mch_a".into(),
+                net: "eth0".into(),
+                port: 8443,
+            }),
+            ..Default::default()
+        });
         let routes = routes(&state, 1, &"worker-0".into(), &|_, _| "tap".into());
         assert_eq!(
             routes.replies,
