@@ -1,4 +1,4 @@
-import type { CertificateId, CredentialId, DiskId, GatewayId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, StoreId, ZoneId } from "./common.js";
+import type { Bytes, CertificateId, CredentialId, DiskId, GatewayId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, ServiceName, SshKeyId, StoreId, ZoneId } from "./common.js";
 import type { Phase } from "./machine.js";
 import type { SecretRef } from "./secret.js";
 
@@ -29,6 +29,18 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "disk-held-by-point"; disk: DiskId; point: PointId }
   | { class: "conflict"; code: "disk-not-let-go"; disk: DiskId; worker: NodeName }
   | { class: "conflict"; code: "never-ready"; disk: DiskId; why: string }
+  | { class: "conflict"; code: "key-twice"; key: SshKeyId }
+  | { class: "missing"; code: "no-such-ssh-key"; key: SshKeyId }
+  | { class: "conflict"; code: "name-in-use"; name: string }
+  | { class: "invalid"; code: "not-a-signal"; signal: string }
+  | { class: "invalid"; code: "nothing-to-run"; disk: DiskId }
+  | { class: "invalid"; code: "not-a-step"; below: Bytes; above?: Bytes }
+  | { class: "invalid"; code: "not-smaller"; size: Bytes }
+  | { class: "conflict"; code: "boot-block-stays"; block: string }
+  | { class: "conflict"; code: "disk-not-whole"; disk: DiskId; worker?: NodeName }
+  | { class: "unavailable"; code: "unreachable"; machine: MachineId }
+  | { class: "missing"; code: "no-such-guest-service"; service: ServiceName }
+  | { class: "missing"; code: "no-such-host-service"; service: ServiceName }
   | { class: "conflict"; code: "not-ready"; disk?: DiskId; point?: PointId }
   | { class: "conflict"; code: "point-failed"; point: PointId; why: string }
   | { class: "conflict"; code: "wrong-phase"; phase: Phase; toward?: Phase }

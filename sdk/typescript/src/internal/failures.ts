@@ -10,6 +10,9 @@ export const renamed: Record<string, string> = {
 };
 
 export const byReason: Record<string, string> = {
+  "this is not the name of a signal": "not-a-signal",
+  "a running machine's memory changes in steps of 128 MiB from what it started with": "not-a-step",
+  "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool": "disk-not-whole",
   "another net in the cluster has the address": "address-taken",
   "this is not a path: it is empty or has a zero byte in it": "bad-path",
   "a machine cannot lose the block it starts from": "boot-block-stays",
@@ -217,6 +220,18 @@ export const known = new Set([
   "needs-person",
   "not-admitted",
   "no-leader",
+  "key-twice",
+  "no-such-ssh-key",
+  "name-in-use",
+  "not-a-signal",
+  "nothing-to-run",
+  "not-a-step",
+  "not-smaller",
+  "boot-block-stays",
+  "disk-not-whole",
+  "unreachable",
+  "no-such-guest-service",
+  "no-such-host-service",
   "no-provider",
   "not-a-span",
   "not-in-addresses",
@@ -260,5 +275,6 @@ export function failure(cls: FailureClass, message: string, detail: Detail | und
       ? renamed[name] ?? (name === "NoSuchSshKey" ? "no-such-ssh-key" : kebab(name))
       : byReason[message] ?? (message === "" ? (cls === "unavailable" ? "unreachable" : cls) : slug(message));
   const fields = detail === undefined ? {} : fieldsOf(detail.fields);
-  return (known.has(code) ? { ...fields, class: cls, code, message } : { ...fields, class: cls, code, proposed: true, message }) as Failure;
+  const typed = known.has(code) && (name !== undefined || byReason[message] !== undefined);
+  return (typed ? { ...fields, class: cls, code, message } : { ...fields, class: cls, code, proposed: true, message }) as Failure;
 }

@@ -20,9 +20,13 @@ function now(): { seconds: number; nanos: number } {
 const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63 } as const;
 
 /** What control's apply refuses of a name, labels and tags, in its order: the name, how many labels, a key, a value, how many tags, a tag. */
+function overLimit(what: string): Failed {
+  return new Failed("invalid", "a name, a label or a tag is longer than it may be, or there are too many of something", { what }, "virtax.machine.OverLimit");
+}
+
 function limited(described: W | null | undefined): void {
   if (!described) return;
-  const over = (what: string) => new Failed("invalid", "a name, a label or a tag is longer than it may be, or there are too many of something", { what }, "virtax.machine.OverLimit");
+  const over = overLimit;
   const long = (text: string, most: number) => [...text].length > most;
   if (typeof described["name"] === "string" && long(described["name"], limits.name)) throw over("WHAT_NAME");
   const labels: Record<string, string> | undefined = described["labels"]?.["labels"];
@@ -386,7 +390,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
   const get = (kind: string, map: Map<string, W>, id: string): W => {
     const found = map.get(id);
-    if (!found) throw missing(kind, id);
+    if (!found) throw kind === "port" ? missing(kind, id, "no such public port") : missing(kind, id);
     return found;
   };
 
@@ -1034,6 +1038,8 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Egress": ({ request }) => {
+      const rules: W[] = request["egress"]?.["rules"]?.["rules"] ?? [];
+      if (rules.reduce((counted, rule) => counted + Math.max((rule["ports"] ?? []).length, 1), 0) > 32) throw overLimit("WHAT_RULES");
       const m = machine(request["machine"]);
       const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
       if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });
@@ -1041,6 +1047,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Names": ({ request }) => {
+      if ((request["names"] ?? []).length > 16) throw overLimit("WHAT_NAMES");
       const m = machine(request["machine"]);
       const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
       if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });
