@@ -7,7 +7,11 @@
 # size is said first, and a pass that takes longer than LEFTOVER_SECONDS is cut short and said, and its names
 # counted as not all named. With a record: each machine's entries are printed, the layers it keeps are shown
 # with their keeper and never offered to forget, the logs are read only for what it does not account for, and
-# a name it keeps that the module no longer holds is said.
+# a name it keeps that the module no longer holds is said. The record's place: with the worker's unit not loaded it
+# is taken from the argv rollout kept when it stopped the worker, and with none kept (or kept argvs that disagree)
+# nothing is offered and it exits 1; a directory or a dangling symlink there, and a record of any shape the worker
+# does not write, are refused the same way; a record too long for an argument, and names with quotes in them,
+# are read exactly.
 #
 # usage: leftover-layers-test [LEFTOVER-LAYERS]     prints one line per case, then PASS or FAIL
 #
@@ -44,13 +48,16 @@ esac
 LOOK
     chmod +x "$here/look"
 }
-mkdir -p "$here/worker"
-run() { LEFTOVER_HERE=1 LEFTOVER_NODE_DIR=$node LEFTOVER_LOOK=$here/look LEFTOVER_HELD=$here/worker/held.json bash "$script" worker-9 > "$here/out" 2>&1; status=$?; }
+mkdir -p "$here/worker" "$here/staged" "$here/path"
+# A systemctl that knows no unit, as for the worker's transient units once they are stopped.
+printf '#!/bin/bash\nexit 0\n' > "$here/path/systemctl" && chmod +x "$here/path/systemctl"
+held=$here/worker/held.json
+run() { PATH=$here/path:$PATH LEFTOVER_HERE=1 LEFTOVER_NODE_DIR=$node LEFTOVER_LOOK=$here/look LEFTOVER_HELD=$held LEFTOVER_STAGED=$here/staged bash "$script" worker-9 > "$here/out" 2>&1; status=$?; }
 result() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; sed 's/^/  /' "$here/out"; failed=1; fi; }
 failed=0
 
 stand_in '{"abi":2,"in_memory":9035776,"put_away":0,"room":0,"layers":2,"regions":0}' "$a=4370432 $b=4665344"; run
-result "the names held are printed, summed, and the forget offered" '[ $status = 0 ] && grep -q "held: $a, 3 runs, 4370432 bytes" "$here/out" && grep -q "held: $b, 3 runs, 4665344 bytes" "$here/out" && grep -q "2 of 3 names are held: 9035776 bytes in all" "$here/out" && grep -q "virtax-module-look forget $a $b" "$here/out" && grep -q "record .*left-over.json: none" "$here/out"'
+result "the names held are printed, summed, and the forget offered" '[ $status = 0 ] && grep -q "held: $a, 3 runs, 4370432 bytes" "$here/out" && grep -q "held: $b, 3 runs, 4665344 bytes" "$here/out" && grep -q "2 of 3 names are held: 9035776 bytes in all" "$here/out" && grep -q "virtax-module-look forget $a $b" "$here/out" && grep -q "record .*left-over.json (beside the held.json from LEFTOVER_HELD): none" "$here/out"'
 result "each name is asked once, from both logs" 'grep -q "memory layer names in .*worker.log .*storage.log the record does not name: 3" "$here/out"'
 result "each log's size is said before its pass" 'grep -q "worker.log: [0-9]" "$here/out" && grep -q "storage.log: [0-9]" "$here/out" && [ "$(grep -v "memory layer names" "$here/out" | grep -n "storage.log: [0-9]" | cut -d: -f1)" -lt "$(grep -n "memory layer names" "$here/out" | cut -d: -f1)" ]'
 
@@ -76,6 +83,56 @@ result "the record's entries are printed, each machine's with why" '[ $status = 
 result "a layer the record keeps is shown with its keeper and never offered" 'grep -q "held: $a, 3 runs, 4370432 bytes, kept for mch_aaaaaaaaaaaaaaaaaaaa (on its way here)" "$here/out" && grep -q "virtax-module-look forget $b\$" "$here/out" && grep -q "never forget them by hand" "$here/out"'
 result "the logs are read only for what the record does not account for" 'grep -q "held: $b, 3 runs, 4665344 bytes, NO KEEPER" "$here/out" && grep -q "the record does not name: 2" "$here/out"'
 result "a layer the record names that the module no longer holds is said" 'grep -q "not held: $k, the own layer of region mch_bbbbbbbbbbbbbbbbbbbb.r1 left over for mch_bbbbbbbbbbbbbbbbbbbb" "$here/out"'
+
+# The worker stopped: its unit is not loaded, and the record is where the node's scripts put it.
+cp "$here/worker/left-over.json" "$node/run/worker-9/worker/left-over.json"
+held="" run
+result "with the unit not loaded and no argv kept, it refuses and offers nothing" '[ $status = 1 ] && grep -q "REFUSED: where the worker.s record is cannot be told: its unit virtax-worker-worker-9 is not loaded, and no argv is kept" "$here/out" && ! grep -q "forget" "$here/out" && ! grep -q "held: " "$here/out"'
+mkdir -p "$here/staged/virtax-1/before-worker-9" "$here/staged/virtax-2/before-worker-9"
+echo "$node/bin/virtax-worker --config c --held=$node/run/worker-9/worker/held.json --taps x" > "$here/staged/virtax-1/before-worker-9/argv-worker"
+echo "$node/bin/virtax-worker --config c --held $node/run/worker-9/worker/held.json --taps x" > "$here/staged/virtax-2/before-worker-9/argv-worker"
+held="" run
+result "with the unit not loaded, the argv rollout kept gives the record's place, and nothing kept is offered" '[ $status = 0 ] && grep -q "record $node/run/worker-9/worker/left-over.json (beside the held.json from the argv rollout kept" "$here/out" && grep -q "held: $a, 3 runs, 4370432 bytes, kept for mch_aaaaaaaaaaaaaaaaaaaa" "$here/out" && grep -q "virtax-module-look forget $b\$" "$here/out"'
+echo "$node/bin/virtax-worker --config c --held /elsewhere/held.json" > "$here/staged/virtax-2/before-worker-9/argv-worker"
+held="" run
+result "kept argvs that name different places are refused" '[ $status = 1 ] && grep -q "the argvs kept under .* name different ones" "$here/out" && ! grep -q "forget" "$here/out"'
+rm -r "$here/staged/virtax-1" "$here/staged/virtax-2" "$node/run/worker-9/worker/left-over.json"
+printf '#!/bin/bash\n[ "$1 $2 $3 $4" = "show -p ExecStart --value" ] && echo "argv[]=/b/virtax-worker --config c --held %s --taps x ; ignore_errors=no"\nexit 0\n' "$here/worker/held.json" > "$here/path/systemctl"
+held="" run
+result "with the unit loaded, its --held gives the record's place" '[ $status = 0 ] && grep -q "beside the held.json from the unit virtax-worker-worker-9" "$here/out" && grep -q "kept for mch_aaaaaaaaaaaaaaaaaaaa" "$here/out"'
+printf '#!/bin/bash\nexit 0\n' > "$here/path/systemctl"
+
+# What is at the place, and the record's shape: anything the worker does not write is refused, nothing offered.
+cp "$here/worker/left-over.json" "$here/kept.json"
+refused() { [ $status = 1 ] && grep -q "REFUSED: .*left-over.json $1" "$here/out" && ! grep -q "forget\|held: " "$here/out"; }
+for shape in '{"m": [{"region": "kept", "own": "", "under": "'$a'", "kept": "x"}]}' \
+    '{"m": [{"region": "kept", "own": "'$a'", "kept": "x"}]}' \
+    '{"m": [{"region": "r", "own": "o", "layers": ["'$a'"]}]}' '{"m": {}}' '[]' 'null' '' \
+    '{"m": [{"own": "o"}]}' '{"m": [{"region": "r", "own": "o"}, null]}' '{"m": [{"region": "kept", "own": "", "kept": null}]}' \
+    '{"m": [{"region": "r", "own": "o", "own": "p"}]}' '{"m": [{"region": "r", "own": "o", "refused_at": 1}]}' \
+    '{"m": [{"region": "kept", "own": "", "under": ["'$a'"], "kept": "x"}, {"region": "kept", "own": "", "kept": "y"}]}'; do
+    printf '%s\n' "$shape" > "$here/worker/left-over.json"
+    run
+    refused "does not parse as the record the worker writes" || { echo "  as: $shape" >> "$here/out"; break; }
+done
+result "a record of any shape the worker does not write is refused, and nothing offered" 'refused "does not parse as the record the worker writes"'
+rm "$here/worker/left-over.json"; mkdir "$here/worker/left-over.json"; run
+result "a directory at the record's place is refused" 'refused "(beside the held.json from LEFTOVER_HELD) is there but is not a file that reads"'
+rmdir "$here/worker/left-over.json"; ln -s "$here/nowhere" "$here/worker/left-over.json"; run
+result "a dangling symlink at the record's place is refused" 'refused "(beside the held.json from LEFTOVER_HELD) is there but is not a file that reads"'
+rm "$here/worker/left-over.json"
+held=$here/gone/held.json run
+result "a held.json in no directory here is refused" '[ $status = 1 ] && grep -q "REFUSED: $here/gone, the worker.s directory from LEFTOVER_HELD, is not a directory here" "$here/out"'
+python3 -c 'import json, sys; print(json.dumps({"mch_%020d" % i: [{"region": "kept", "own": "", "under": [sys.argv[1]], "kept": "on its way here " + "x" * 100}] for i in range(1200)}))' "$a" > "$here/worker/left-over.json"
+run
+result "a record too long for an argument is read whole" '[ $status = 0 ] && [ "$(stat -c %s "$here/worker/left-over.json")" -gt 131072 ] && grep -q "held: $a, 3 runs, 4370432 bytes, kept for mch_" "$here/out" && grep -q "virtax-module-look forget $b\$" "$here/out"'
+q="mch_q'uo\"te"
+printf '{"m": [{"region": "kept", "own": "", "under": ["%s"], "kept": "x"}]}\n' "${q//\"/\\\"}" > "$here/worker/left-over.json"
+stand_in '{"abi":2,"in_memory":4096,"put_away":0,"room":0,"layers":1,"regions":0}' ""
+sed -i "s|^holds)|holds) [ \"\${2:-}\" = \"$(printf '%s' "$q" | sed 's/["\\]/\\\\&/g; s/|/\\|/g')\" ] \&\& [ \$# = 2 ] \&\& { echo '{\"layer\":\"m\",\"held\":true,\"runs\":1,\"bytes\":4096}'; exit; }|" "$here/look"
+run
+result "a name with quotes is asked of the module exactly as written" '[ $status = 0 ] && grep -q "held: m, 1 runs, 4096 bytes" "$here/out"'
+cp "$here/kept.json" "$here/worker/left-over.json"
 
 stand_in '{"abi":2,"in_memory":4370432,"put_away":0,"room":0,"layers":1,"regions":0}' "$a=4370432"; run
 result "with every layer in the record the logs are not read and nothing is offered" 'grep -q "the record names every layer the module holds: the logs are not read" "$here/out" && ! grep -q "worker.log: [0-9]" "$here/out" && ! grep -q "virtax-module-look forget" "$here/out"'
