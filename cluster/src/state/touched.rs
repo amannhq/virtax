@@ -4,7 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use super::kinds::{Accounts, Attempts, Challenges, Held, OwnNames, Pairings, Sessions};
+use super::access::{Attempts, Challenges, OwnNames, Pairings, Sessions};
+use super::kinds::{Accounts, Held};
 use super::table::Kind;
 
 /// A row with the number of its place in blob order. Rows are written in

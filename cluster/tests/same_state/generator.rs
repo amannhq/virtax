@@ -1944,18 +1944,20 @@ impl Log {
     }
 }
 
-/// The state a run of `seed` begins from, at `rules`: an empty one for
+/// The state a run of `seed` begins from, at `rules`, whole as a keep
+/// writes it (the places beside the rest, at their field's number, since
+/// the agreed state's Rust type may have no field for them): an empty one for
 /// seeds 1 to 4 (and every seed below 10 but those), and for seeds 5 to 8 a
 /// state as builds before the cluster held each place once may have left:
 /// places listed twice (some with the same holder and use, some free),
 /// places held by a worker that is no member, and for seeds 7 and 8 a place
 /// off the grid of every worker's segments and one beyond a pebibyte.
-pub fn start(rules: u32, seed: u64) -> proto::State {
+pub fn start(rules: u32, seed: u64) -> Vec<u8> {
     if !(5..=8).contains(&seed) && seed < 10 {
-        return proto::State {
+        return prost::Message::encode_to_vec(&proto::State {
             rules,
             ..Default::default()
-        };
+        });
     }
     let place = |on: &str, at: u64, r#use: proto::segment::Use| proto::Segment {
         on: String::from(on),
@@ -1994,14 +1996,20 @@ pub fn start(rules: u32, seed: u64) -> proto::State {
     }
     let mut state = proto::State {
         rules,
-        segments,
         ..Default::default()
     };
     if matches!(seed, 6..=8) || seed >= 10 {
         seeded_beside(&mut state);
     }
-    state
+    let mut whole = prost::Message::encode_to_vec(&state);
+    for segment in &segments {
+        prost::encoding::message::encode(PLACES_FIELD, segment, &mut whole);
+    }
+    whole
 }
+
+/// The agreed state's field number of its places.
+const PLACES_FIELD: u32 = 16;
 
 /// What a state kept by builds before the refusals that keep them out may
 /// hold beside its places: two images made and named by no volume, so that

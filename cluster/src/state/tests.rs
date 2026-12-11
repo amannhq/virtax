@@ -595,18 +595,64 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
 fn bare_state_reads(text: &str, in_the_cluster_crate: bool) -> Vec<String> {
     let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut protocol = vec!["virtax_cluster::proto", "virtax_cluster_proto"];
+    let mut protocol: Vec<String> = vec![
+        "virtax_cluster::proto".into(),
+        "virtax_cluster_proto".into(),
+    ];
     if in_the_cluster_crate {
-        protocol.push("crate::proto");
+        protocol.push("crate::proto".into());
     }
     if in_the_cluster_crate
         || squeezed.contains("virtax_cluster::proto;")
         || squeezed.contains("virtax_cluster::proto::{self")
     {
-        protocol.push("proto");
+        protocol.push("proto".into());
     }
-    if squeezed.contains("virtax_cluster::protoascluster") {
-        protocol.push("cluster");
+    let identifier = |text: &str| -> String {
+        text.chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect()
+    };
+    let starts_a_path = |at: usize| {
+        !collapsed[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    };
+    let mut asked = protocol.clone();
+    let mut first = true;
+    while !asked.is_empty() {
+        let mut aliases = Vec::new();
+        for base in &asked {
+            if first {
+                for (at, _) in squeezed.match_indices(&format!("{base}as")) {
+                    aliases.push(identifier(&squeezed[at + base.len() + 2..]));
+                }
+            }
+            for (at, _) in collapsed.match_indices(&format!("{base} as ")) {
+                if starts_a_path(at) {
+                    aliases.push(identifier(&collapsed[at + base.len() + 4..]));
+                }
+            }
+            for (at, _) in collapsed.match_indices(&format!("{base}::{{")) {
+                if starts_a_path(at) {
+                    let inside = &collapsed[at + base.len() + 3..];
+                    let inside = &inside[..inside.find('}').unwrap_or(inside.len())];
+                    for part in inside.split(',') {
+                        if let Some(alias) = part.trim().strip_prefix("self as ") {
+                            aliases.push(identifier(alias));
+                        }
+                    }
+                }
+            }
+        }
+        aliases.retain(|alias| !alias.is_empty() && alias != "_");
+        aliases.sort();
+        aliases.dedup();
+        aliases.retain(|alias| !protocol.contains(alias));
+        protocol.extend(aliases.iter().cloned());
+        asked = aliases;
+        first = false;
     }
     let names_the_protocol = |path: &str| {
         protocol.iter().any(|prefix| {
@@ -646,6 +692,9 @@ fn bare_state_reads(text: &str, in_the_cluster_crate: bool) -> Vec<String> {
             for (at, _) in squeezed.match_indices(&qualified) {
                 let opened = squeezed[..at].rfind('<').map_or(0, |lt| lt + 1);
                 let named = &squeezed[opened..at];
+                if named.starts_with("_as") {
+                    found.push(format!("<{named}{qualified}: a type left to inference"));
+                }
                 if let Some(state) = named.find("Stateas") {
                     let path = named[..state].trim_end_matches("::");
                     if path.is_empty() || names_the_protocol(path) {
@@ -655,6 +704,10 @@ fn bare_state_reads(text: &str, in_the_cluster_crate: bool) -> Vec<String> {
                     }
                 }
             }
+        }
+        let inferred = format!("<_>::{read}");
+        for _ in squeezed.match_indices(&inferred) {
+            found.push(format!("{inferred}: a type left to inference"));
         }
         let call = format!("::State::{read}");
         for (at, _) in squeezed.match_indices(&call) {
@@ -774,8 +827,16 @@ fn every_spelling_of_a_read_into_the_generated_state_is_found() {
         "use virtax_cluster::proto::{self, State as Rest};\nlet state = Rest::decode(bytes)?;",
         "use crate::proto::State;\nlet state = State::decode(bytes)?;",
         "use prost::Message as Wire;\nlet state: proto::State = Wire::decode(bytes)?;",
+        "use virtax_cluster_proto as cluster;\nlet state = <cluster::State as prost::Message>::decode(bytes)?;",
+        "use virtax_cluster::proto as p;\nlet state = p::State::decode(bytes)?;",
+        "let state: proto::State = <_ as prost::Message>::decode(bytes)?;",
         "use prost::{Message as Wire, bytes::Buf};\nlet state = <proto::State as Wire>::decode(bytes)?;",
         "use virtax_cluster::proto as cluster;\nlet state = cluster::State::decode_length_delimited(bytes)?;",
+        "use virtax_cluster_proto::{self as zz};\nlet state = <zz::State as prost::Message>::decode(bytes)?;",
+        "use virtax_cluster_proto::{Change, self as zz};\nlet state = zz::State::decode(bytes)?;",
+        "use virtax_cluster_proto as cluster;\nuse cluster as zz;\nlet state = <zz::State as prost::Message>::decode(bytes)?;",
+        "use virtax_cluster::proto as a;\nuse a as b;\nuse b as c;\nlet state = c::State::decode(bytes)?;",
+        "let state: Result<proto::State, _> = <_>::decode(bytes);",
     ];
     for spelling in spellings {
         assert!(
@@ -807,6 +868,14 @@ fn every_spelling_of_a_read_into_the_generated_state_is_found() {
         ),
         (
             "use crate::proto::State;\nlet saved = State::decode(bytes)?;",
+            false,
+        ),
+        (
+            "use virtax_cluster as cluster;\nuse cluster as zz;\nlet state = zz::state::State::decode(&bytes)?;",
+            false,
+        ),
+        (
+            "let compass = 1;\nuse virtax_cluster::proto as p;\nlet answer = <Answer as prost::Message>::decode(bytes)?;",
             false,
         ),
     ] {
@@ -1118,6 +1187,13 @@ pub(crate) mod allocations {
     thread_local! {
         static COUNTING: Cell<bool> = const { Cell::new(false) };
         static COUNTED: Cell<u64> = const { Cell::new(0) };
+        static HELD: Cell<i64> = const { Cell::new(0) };
+    }
+
+    fn held(by: i64) {
+        if COUNTING.try_with(Cell::get).unwrap_or(false) {
+            let _ = HELD.try_with(|held| held.set(held.get() + by));
+        }
     }
 
     struct Counting;
@@ -1130,11 +1206,13 @@ pub(crate) mod allocations {
             if COUNTING.with(Cell::get) {
                 COUNTED.with(|counted| counted.set(counted.get() + 1));
             }
+            held(layout.size() as i64);
             // SAFETY: as the caller asked of this allocator.
             unsafe { System.alloc(layout) }
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            held(-(layout.size() as i64));
             // SAFETY: as the caller asked of this allocator.
             unsafe { System.dealloc(ptr, layout) }
         }
@@ -1143,6 +1221,7 @@ pub(crate) mod allocations {
             if COUNTING.with(Cell::get) {
                 COUNTED.with(|counted| counted.set(counted.get() + 1));
             }
+            held(size as i64 - layout.size() as i64);
             // SAFETY: as the caller asked of this allocator.
             unsafe { System.realloc(ptr, layout, size) }
         }
@@ -1150,6 +1229,16 @@ pub(crate) mod allocations {
 
     #[global_allocator]
     static ALLOCATOR: Counting = Counting;
+
+    /// How many bytes what `call` gives back holds, as this thread allocated
+    /// and freed them meanwhile.
+    pub(crate) fn holding<T>(call: impl FnOnce() -> T) -> (T, i64) {
+        HELD.with(|held| held.set(0));
+        COUNTING.with(|counting| counting.set(true));
+        let made = call();
+        COUNTING.with(|counting| counting.set(false));
+        (made, HELD.with(Cell::get))
+    }
 
     /// How many allocations `call` made on this thread.
     pub(crate) fn counted(call: impl FnOnce()) -> u64 {
@@ -1215,6 +1304,8 @@ pub(crate) mod allocations {
 }
 
 mod bytes;
+mod derived;
 mod indexes;
 mod kinds;
+mod walk;
 mod writes;

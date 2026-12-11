@@ -4,23 +4,127 @@
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
-use super::table::{Kind, NoIndexes, Table, Untaken};
+use super::access::{Attempts, Challenges, OwnNames, Pairings, Sessions};
+use super::derived::Derived;
+use super::table::{Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
 use crate::proto;
 
-/// Every kind held as a table.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Tables {
+/// The one list of the kinds held in [`Tables`], each by its field and its
+/// holding. Taking a state in, writing it out, measuring it and working out
+/// what is derived from its rows all go through this list, so a kind listed
+/// is read, written and fed alike, and none can be held and left out of one.
+macro_rules! held {
+    ($($field:ident: $holding:ty),+ $(,)?) => {
+        /// Every kind held as a table.
+        #[derive(Debug, Clone, Default, PartialEq)]
+        pub struct Tables {
+            $($field: $holding,)+
+        }
+
+        impl Tables {
+            /// Every kind held as a table, read from a whole agreed state
+            /// written out, in the order it lists them.
+            pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
+                $(<$holding as Holding>::whole(touched);)+
+                untallied(|| -> Result<Self, Unreadable> {
+                    Ok(Self {
+                        $($field: <$holding as Holding>::of(read::<<$holding as Holding>::Kind>(whole)?)?,)+
+                    })
+                })
+            }
+
+            /// Every kind taken in whole with none of its rows: the tables
+            /// of an agreed state given without them.
+            pub(super) fn none(touched: &mut Touched) -> Self {
+                $(<$holding as Holding>::whole(touched);)+
+                Self::default()
+            }
+
+            /// The fields held as tables, each with its rows as the agreed
+            /// state writes them, by field number.
+            fn fields(&self) -> Vec<(u32, Vec<u8>)> {
+                let mut fields = Vec::new();
+                $(fields.push(written(&self.$field));)+
+                fields.retain(|(_, bytes)| !bytes.is_empty());
+                fields.sort_by_key(|(number, _)| *number);
+                fields
+            }
+
+            /// How long the fields held as tables are, written.
+            pub(super) fn encoded_len(&self) -> usize {
+                0 $(+ length(&self.$field))+
+            }
+
+            /// What every kind's rows feed, worked out from all of them: a
+            /// walk of every holding, made whenever a state is taken in and
+            /// counted as none of the change it is taken in for.
+            pub(super) fn derived(&self) -> Derived {
+                untallied(|| {
+                    let mut derived = Derived::default();
+                    $(fed_by(&self.$field, &mut derived);)+
+                    derived
+                })
+            }
+        }
+    };
+}
+
+held!(
+    own_names: Table<OwnNames>,
+    challenges: Table<Challenges>,
     accounts: Table<Accounts>,
     sessions: Table<Sessions>,
     attempts: Table<Attempts>,
     pairings: Table<Pairings>,
-    challenges: Table<Challenges>,
-    own_names: Table<OwnNames>,
+);
+
+/// A kind whose writes feed what is derived from several kinds.
+pub trait Feeds: Kind {
+    /// Feeds what is derived from several kinds with one write of a row:
+    /// its row before and after (`None` where there was none). Called by
+    /// every write of the kind's holding, and with every row when a state is
+    /// taken in. A kind that refers to nothing derived feeds nothing.
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        let _ = (derived, before, after);
+    }
 }
 
-/// A kind held in [`Tables`].
-pub trait Held: Kind {
+/// What holds a kind's rows in [`Tables`]. A [`Table`] is one; any other
+/// holding that is made from the rows a whole agreed state lists and gives
+/// them back in the order they are written joins [`held!`]'s list the same
+/// way, and is read, written and fed with every other.
+pub trait Holding: Default {
+    type Kind: Feeds;
+
+    /// The holding of `rows`, as a whole agreed state lists them.
+    fn of(rows: Vec<<Self::Kind as Kind>::Row>) -> Result<Self, Untaken>;
+
+    /// Every row, in the order the agreed state writes them.
+    fn rows(&self) -> impl Iterator<Item = &<Self::Kind as Kind>::Row>;
+
+    /// Notes the kind taken in whole.
+    fn whole(touched: &mut Touched);
+}
+
+impl<K: Held> Holding for Table<K> {
+    type Kind = K;
+
+    fn of(rows: Vec<K::Row>) -> Result<Self, Untaken> {
+        Table::of(rows)
+    }
+
+    fn rows(&self) -> impl Iterator<Item = &K::Row> {
+        self.ordered_rows()
+    }
+
+    fn whole(touched: &mut Touched) {
+        touched.whole::<K>();
+    }
+}
+
+/// A kind held in a [`Table`] in [`Tables`].
+pub trait Held: Feeds {
     fn table(tables: &Tables) -> &Table<Self>;
     fn table_mut(tables: &mut Tables) -> &mut Table<Self>;
     fn touched(touched: &Touched) -> &Option<Rows<Self>>;
@@ -60,193 +164,13 @@ impl Held for Accounts {
     }
 }
 
-/// The sessions people signed in with, by the hash of their token: a start
-/// puts its session last, taking out any of its hash, so the newest session
-/// of a person is the last of theirs (`apply::start_session`).
-pub struct Sessions;
-
-crate::index!(
-    /// A session by the id of its person: the last of a person's sessions in
-    /// blob order ([`Table::by_in_order`]) is the newest one started.
-    pub SessionByPerson on Sessions: String = |session: &proto::KeptSession| session
-        .person
-        .as_ref()
-        .map(|person| person.id.clone())
-);
-crate::indexes!(pub SessionIndexes for Sessions { SessionByPerson });
-
-impl Kind for Sessions {
-    const FIELD: &'static str = "sessions";
-    type Key = Vec<u8>;
-    type Row = proto::KeptSession;
-    type Indexes = SessionIndexes;
-
-    fn key(row: &proto::KeptSession) -> Vec<u8> {
-        row.hash.clone()
-    }
-}
-
-impl Table<Sessions> {
-    /// The newest session of `person`: the last of theirs in blob order, as
-    /// a start puts its session last. Reads that person's sessions alone.
-    pub fn newest_of(&self, person: &str) -> Option<&proto::KeptSession> {
-        let person = person.to_owned();
-        self.by_in_order::<SessionByPerson>(person.clone()..=person)
-            .last()
-    }
-}
-
-impl Held for Sessions {
-    fn table(tables: &Tables) -> &Table<Self> {
-        &tables.sessions
-    }
-
-    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
-        &mut tables.sessions
-    }
-
-    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
-        touched.sessions()
-    }
-
-    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
-        touched.sessions_mut()
-    }
-}
-
-/// The sign-ins under way, by id: a begin puts its attempt last, taking out
-/// any of its id; each waiting change first takes out those whose time is
-/// up (`apply::waiting`).
-pub struct Attempts;
-
-impl Kind for Attempts {
-    const FIELD: &'static str = "attempts";
-    type Key = String;
-    type Row = proto::SignInAttempt;
-    type Indexes = NoIndexes;
-
-    fn key(row: &proto::SignInAttempt) -> String {
-        row.id.clone()
-    }
-}
-
-impl Held for Attempts {
-    fn table(tables: &Tables) -> &Table<Self> {
-        &tables.attempts
-    }
-
-    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
-        &mut tables.attempts
-    }
-
-    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
-        touched.attempts()
-    }
-
-    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
-        touched.attempts_mut()
-    }
-}
-
-/// The pairings of a program with a person, by id, each with a code no other
-/// pairing has: a pair puts its pairing last, an approval writes it in
-/// place, and each waiting change first takes out those whose time is up
-/// (`apply::waiting`).
-pub struct Pairings;
-
-crate::index!(
-    /// A pairing by its code, which no two pairings share.
-    pub unique PairingByCode on Pairings: String = |pairing: &proto::WaitingPairing| Some(
-        pairing.code.clone()
-    )
-);
-crate::indexes!(pub PairingIndexes for Pairings { ; unique PairingByCode });
-
-impl Kind for Pairings {
-    const FIELD: &'static str = "pairings";
-    type Key = String;
-    type Row = proto::WaitingPairing;
-    type Indexes = PairingIndexes;
-
-    fn key(row: &proto::WaitingPairing) -> String {
-        row.id.clone()
-    }
-}
-
-impl Held for Pairings {
-    fn table(tables: &Tables) -> &Table<Self> {
-        &tables.pairings
-    }
-
-    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
-        &mut tables.pairings
-    }
-
-    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
-        touched.pairings()
-    }
-
-    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
-        touched.pairings_mut()
-    }
-}
-
-/// The HTTP challenges of certificates being proved, by token: a proof puts
-/// each of its challenges last, taking out any of its token, and a
-/// certificate proved or removed takes out all of its own
-/// (`apply::public`).
-pub struct Challenges;
-
-crate::index!(
-    /// A challenge by the certificate it proves.
-    pub ChallengeByCertificate on Challenges: String = |challenge: &proto::Http01| Some(
-        challenge.certificate.clone()
-    )
-);
-crate::indexes!(pub ChallengeIndexes for Challenges { ChallengeByCertificate });
-
-impl Kind for Challenges {
-    const FIELD: &'static str = "challenges";
-    type Key = String;
-    type Row = proto::Http01;
-    type Indexes = ChallengeIndexes;
-
-    fn key(row: &proto::Http01) -> String {
-        row.token.clone()
-    }
-}
-
-impl Held for Challenges {
-    fn table(tables: &Tables) -> &Table<Self> {
-        &tables.challenges
-    }
-
-    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
-        &mut tables.challenges
-    }
-
-    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
-        touched.challenges()
-    }
-
-    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
-        touched.challenges_mut()
-    }
-}
-
-/// The names the cluster's own programs are served under, by hostname: a
-/// change of them takes every one out and puts the new ones in its order
-/// (`apply::public::set_own_names`).
-pub struct OwnNames;
-
-impl Kind for OwnNames {
-    const FIELD: &'static str = "own_names";
-    type Key = String;
-    type Row = proto::OwnName;
-    type Indexes = NoIndexes;
-
-    fn key(row: &proto::OwnName) -> String {
-        row.hostname.clone()
+impl Feeds for Accounts {
+    #[cfg(test)]
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        derived.directories.moved(
+            before.map(|row| row.directory.clone()),
+            after.map(|row| row.directory.clone()),
+        );
     }
 }
 
@@ -268,6 +192,78 @@ impl Held for OwnNames {
     }
 }
 
+impl Held for Challenges {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.challenges
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.challenges
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.challenges()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.challenges_mut()
+    }
+}
+
+impl Held for Sessions {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.sessions
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.sessions
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.sessions()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.sessions_mut()
+    }
+}
+
+impl Held for Attempts {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.attempts
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.attempts
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.attempts()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.attempts_mut()
+    }
+}
+
+impl Held for Pairings {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.pairings
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.pairings
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.pairings()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.pairings_mut()
+    }
+}
+
 /// The field number of `field` in the agreed state, as its descriptor
 /// declares it.
 fn number(field: &str) -> u32 {
@@ -278,22 +274,32 @@ fn number(field: &str) -> u32 {
         .unwrap_or_else(|| panic!("the agreed state has no field {field}"))
 }
 
-/// A kind's rows as the agreed state writes them: each a field `number`.
-fn written<K: Kind>(table: &Table<K>, into: &mut Vec<u8>) {
-    let number = number(K::FIELD);
-    for row in table.ordered_rows() {
-        prost::encoding::message::encode(number, row, into);
+/// A kind's rows as the agreed state writes them, each a record of its
+/// field number, with that number.
+fn written<H: Holding>(holding: &H) -> (u32, Vec<u8>) {
+    let number = number(H::Kind::FIELD);
+    let mut bytes = Vec::new();
+    for row in holding.rows() {
+        prost::encoding::message::encode(number, row, &mut bytes);
     }
+    (number, bytes)
 }
 
-fn length<K: Kind>(table: &Table<K>) -> usize {
-    let number = number(K::FIELD);
-    table
-        .ordered_rows()
+fn length<H: Holding>(holding: &H) -> usize {
+    let number = number(H::Kind::FIELD);
+    holding
+        .rows()
         .map(|row| {
             key_len(number) + encoded_len_varint(row.encoded_len() as u64) + row.encoded_len()
         })
         .sum()
+}
+
+/// Feeds `derived` with every row of `holding`, as a state taken in does.
+fn fed_by<H: Holding>(holding: &H, derived: &mut Derived) {
+    for row in holding.rows() {
+        H::Kind::feed(derived, None, Some(row));
+    }
 }
 
 /// Why a whole agreed state written out cannot be taken in.
@@ -332,75 +338,6 @@ fn read<K: Kind>(whole: &[u8]) -> Result<Vec<K::Row>, Unreadable> {
 }
 
 impl Tables {
-    /// Every kind held as a table, read from a whole agreed state written
-    /// out, in the order it lists them.
-    pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
-        touched.whole::<Accounts>();
-        touched.whole::<Sessions>();
-        touched.whole::<Attempts>();
-        touched.whole::<Pairings>();
-        touched.whole::<Challenges>();
-        touched.whole::<OwnNames>();
-        Ok(Self {
-            accounts: Table::of(read::<Accounts>(whole)?)?,
-            sessions: Table::of(read::<Sessions>(whole)?)?,
-            attempts: Table::of(read::<Attempts>(whole)?)?,
-            pairings: Table::of(read::<Pairings>(whole)?)?,
-            challenges: Table::of(read::<Challenges>(whole)?)?,
-            own_names: Table::of(read::<OwnNames>(whole)?)?,
-        })
-    }
-
-    /// Every kind taken in whole with none of its rows: the tables of an
-    /// agreed state given without them.
-    pub(super) fn none(touched: &mut Touched) -> Self {
-        touched.whole::<Accounts>();
-        touched.whole::<Sessions>();
-        touched.whole::<Attempts>();
-        touched.whole::<Pairings>();
-        touched.whole::<Challenges>();
-        touched.whole::<OwnNames>();
-        Self::default()
-    }
-
-    /// The fields held as tables, each with its rows as the agreed state
-    /// writes them, by field number.
-    fn fields(&self) -> Vec<(u32, Vec<u8>)> {
-        let mut accounts = Vec::new();
-        written(&self.accounts, &mut accounts);
-        let mut sessions = Vec::new();
-        written(&self.sessions, &mut sessions);
-        let mut attempts = Vec::new();
-        written(&self.attempts, &mut attempts);
-        let mut pairings = Vec::new();
-        written(&self.pairings, &mut pairings);
-        let mut challenges = Vec::new();
-        written(&self.challenges, &mut challenges);
-        let mut own_names = Vec::new();
-        written(&self.own_names, &mut own_names);
-        let mut fields = vec![
-            (number(Accounts::FIELD), accounts),
-            (number(Sessions::FIELD), sessions),
-            (number(Attempts::FIELD), attempts),
-            (number(Pairings::FIELD), pairings),
-            (number(Challenges::FIELD), challenges),
-            (number(OwnNames::FIELD), own_names),
-        ];
-        fields.retain(|(_, bytes)| !bytes.is_empty());
-        fields.sort_by_key(|(number, _)| *number);
-        fields
-    }
-
-    /// How long the fields held as tables are, written.
-    pub(super) fn encoded_len(&self) -> usize {
-        length(&self.accounts)
-            + length(&self.sessions)
-            + length(&self.attempts)
-            + length(&self.pairings)
-            + length(&self.challenges)
-            + length(&self.own_names)
-    }
-
     /// The agreed state written whole: `rest` (the agreed state without the
     /// kinds held as tables) as prost writes it, with each kind's rows put
     /// at its place by field number, where prost would have written them.
