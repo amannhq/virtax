@@ -560,6 +560,9 @@ fn gateway(kept: &proto::KeptGateway, kek: Option<&SecretKey>) -> Option<Gateway
 mod nothing_tests;
 
 #[cfg(test)]
+mod made_tests;
+
+#[cfg(test)]
 mod tests {
     use virtax_machine::proto::{Device, NetDevice, Shape};
 
