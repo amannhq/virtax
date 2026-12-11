@@ -15,7 +15,8 @@
 //! It prints, for each kind of change and each list, how many of the changes
 //! tried came out otherwise, with the first such change, and the lists that
 //! never decided anything. Its test (`cargo test -p virtax-cluster --example
-//! order`) runs one seed briefly, so that a build where it cannot run fails.
+//! order`) runs three seeds briefly, so that a build where it cannot run
+//! fails: seeds whose first changes hold two rows of every held kind.
 
 #![allow(
     deprecated,
@@ -38,7 +39,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto;
-use virtax_cluster::state::{Accounts, Held, State};
+use virtax_cluster::state::{
+    Accounts, Attempts, Challenges, Held, OwnNames, Pairings, Sessions, State,
+};
 use virtax_machine::proto as model;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -134,6 +137,11 @@ lists!(
     credentials;
     held:
     Accounts,
+    Sessions,
+    Attempts,
+    Pairings,
+    Challenges,
+    OwnNames,
 );
 
 fn reordered<T>(items: &mut [T], how: How, dice: &mut u64) {
@@ -361,7 +369,7 @@ mod tests {
 
     #[test]
     fn the_order_run_runs_and_reorders_every_held_kind() {
-        let all = super::tallied(&[7], &[4], 120);
+        let all = super::tallied(&[172, 333, 364], &[4], 140);
         let tried: usize = all.values().map(|(tried, ..)| tried).sum();
         assert!(tried > 1_000, "the order run tried {tried} reorders");
         for held in proto::HELD_FIELDS.iter().chain(super::HELD.iter()) {
