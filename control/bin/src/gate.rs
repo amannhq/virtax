@@ -227,6 +227,50 @@ mod tests {
         *seen.lock().unwrap()
     }
 
+    /// A state with keys of one secret, made in this order, each with when it
+    /// expires in seconds since the epoch (`None`: never).
+    fn keyed(keys: &[(&str, &str, Option<i64>)]) -> State {
+        let mut state = State::default();
+        for (id, of, expires) in keys {
+            let Ok(_) = state.put::<virtax_cluster::state::Keys>(virtax_cluster::proto::KeptKey {
+                key: Some(virtax_cluster::proto::ApiKey {
+                    id: String::from(*id),
+                    of: String::from(*of),
+                    expires: expires.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
+                    ..Default::default()
+                }),
+                hash: hash("shared"),
+            });
+        }
+        state
+    }
+
+    fn signed_in_with(state: &State) -> Option<(String, String)> {
+        let caller = caller(state, Some("shared"))?;
+        match caller.with {
+            With::Key(key) => Some((caller.person, key)),
+            With::Session(_) => None,
+        }
+    }
+
+    /// Of keys whose secrets hash alike, a caller is signed in with the
+    /// first made that has not expired, whatever their ids.
+    #[test]
+    fn a_caller_is_signed_in_with_the_first_unexpired_key_of_its_secret() {
+        let both = keyed(&[("key-b", "bea", None), ("key-a", "ann", None)]);
+        assert_eq!(
+            signed_in_with(&both),
+            Some((String::from("bea"), String::from("key-b")))
+        );
+        let first_expired = keyed(&[("key-b", "bea", Some(1)), ("key-a", "ann", None)]);
+        assert_eq!(
+            signed_in_with(&first_expired),
+            Some((String::from("ann"), String::from("key-a")))
+        );
+        let none = keyed(&[("key-b", "bea", Some(1)), ("key-a", "ann", Some(2))]);
+        assert_eq!(signed_in_with(&none), None);
+    }
+
     #[tokio::test]
     async fn only_an_authenticated_call_has_its_trace_context_trusted() {
         const DISK: &str = "/virtax.control.disk.Disk/List";

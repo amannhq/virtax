@@ -994,3 +994,33 @@ fn a_name_is_in_the_first_zone_in_the_agreed_bytes_that_holds_it() {
         }))
     );
 }
+
+/// A host certified again with the very certificate it was issued alone
+/// keeps it: only its other alone certificates go.
+#[test]
+fn a_host_certified_again_with_its_own_certificate_keeps_it() {
+    let mut state = cluster();
+    done(&mut state, zone("z-1", "example.com"));
+    done(&mut state, host("h-b", "www.example.com", issued("c-b")));
+    done(
+        &mut state,
+        Change::CertifyHost(proto::CertifyHost {
+            host: String::from("h-b"),
+            certificate: Some(proto::HostCertificate {
+                choice: Some(Choice::Certificate(String::from("c-b"))),
+            }),
+        }),
+    );
+    assert_eq!(
+        ids::<Certificates>(&state),
+        ["c-b"],
+        "its certificate stays"
+    );
+    assert_eq!(
+        state
+            .table::<Hosts>()
+            .get(&String::from("h-b"))
+            .and_then(|host| host.certificate.clone()),
+        Some(String::from("c-b"))
+    );
+}

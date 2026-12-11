@@ -584,6 +584,13 @@ const OTHER_THINGS: &[(&str, &str)] = &[
     // an API's answer listing stores and the worker's table of stores
     ("sdk/rust/src/secrets.rs", "stores"),
     ("worker/bin/src/real.rs", "stores"),
+    // the control API's answers listing each kind, in its test
+    ("control/bin/tests/held_kinds.rs", "hosts"),
+    ("control/bin/tests/held_kinds.rs", "zones"),
+    ("control/bin/tests/held_kinds.rs", "certificates"),
+    ("control/bin/tests/held_kinds.rs", "stores"),
+    ("control/bin/tests/held_kinds.rs", "keys"),
+    ("control/bin/tests/held_kinds.rs", "credentials"),
     // the events' reference, which lists each kind beside the rest
     ("control/bin/src/cluster/paired_tests.rs", "certificates"),
     ("control/bin/src/cluster/paired_tests.rs", "credentials"),
