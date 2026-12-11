@@ -216,7 +216,12 @@ async fn a_person_signs_in_makes_a_key_pairs_a_program_and_nothing_is_open_witho
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(me.person.unwrap().id, "person-1");
+        let person = me.person.unwrap();
+        assert_eq!(person.id, "person-1");
+        assert_eq!(
+            person.email, "ada@virtax.test",
+            "who the caller is comes from the session it signed in with"
+        );
         assert_eq!(me.with, Some(me_answer::With::Session(true)));
 
         let not_given = |field: &str, refused: tonic::Status| {
