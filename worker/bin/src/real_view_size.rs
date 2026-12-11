@@ -56,10 +56,10 @@ fn a_kept_state_what_it_holds_and_what_its_view_costs() {
         ("layers", each(&state.layers)),
         ("taken", each(&state.taken)),
         ("regions", each(&state.regions)),
-        ("making", each(&state.making)),
-        ("images", each(&state.images)),
+        ("making", table(state.table::<virtax_cluster::state::Makings>())),
+        ("images", table(state.table::<virtax_cluster::state::Images>())),
         ("sessions", each(&state.sessions)),
-        ("reported", each(&state.reported)),
+        ("reported", table(state.table::<virtax_cluster::state::ReportedUpTo>())),
     ] {
         println!("virtax-try: {what:<9} {count:>8} items {size:>10} bytes");
     }

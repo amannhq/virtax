@@ -82,9 +82,10 @@ fn generated(history: usize, pool: usize) -> State {
     let mut state = crate::state::members::with_members(proto::State::default(), members);
     let mut disk_layers: Vec<String> = Vec::new();
     let mut memory_layers: Vec<String> = Vec::new();
+    let mut images = Vec::new();
     for image in 0..IMAGES {
         let layer = format!("image-{image:024x}-n1");
-        state.images.push(proto::ImageLayer {
+        images.push(proto::ImageLayer {
             digest: format!("sha256:{image:064x}"),
             layer: layer.clone(),
             made: true,
@@ -252,6 +253,9 @@ fn generated(history: usize, pool: usize) -> State {
             at: (at / POOLS.len()) as u64 * SEGMENT,
             r#use: Some(r#use),
         });
+    }
+    for image in images {
+        let Ok(_) = state.put::<crate::state::Images>(image);
     }
     state
 }

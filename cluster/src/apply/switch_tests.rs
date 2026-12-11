@@ -356,7 +356,7 @@ fn a_call_off_that_reaches_the_cluster_after_the_switch_was_agreed_is_refused_an
     };
     assert_eq!(refusal.detail_type, "virtax.cluster.NotItsWorker");
     let mut without_reports = state.clone();
-    without_reports.reported.clone_from(&switched.reported);
+    crate::state::images::reported_as(&mut without_reports, &switched);
     assert!(
         without_reports == switched,
         "the machine that moved keeps its record: no call-off is written on it"
@@ -1221,7 +1221,7 @@ fn a_machine_switched_while_it_runs_or_is_paused_arrives_once_its_worker_tells_t
             done(apply(&mut state, told));
             let mut expected = before;
             held::change(&mut expected, 0, |machine| machine.arriving = None);
-            expected.reported.clone_from(&state.reported);
+            crate::state::images::reported_as(&mut expected, &state);
             assert!(
                 state == expected,
                 "the phase it has changes nothing but arriving (rules {rules}, {phase:?})"
@@ -1268,7 +1268,7 @@ fn a_mixed_roll_in_either_order_leaves_a_switched_machine_as_it_was() {
     held::change(&mut told_but_arriving, 0, |machine| {
         machine.arriving = held::machine(&state, 0).arriving.clone()
     });
-    told_but_arriving.reported.clone_from(&state.reported);
+    crate::state::images::reported_as(&mut told_but_arriving, &state);
     assert!(
         told_but_arriving == state,
         "a leader that drops the new worker's report keeps the state the report would change in arriving only"

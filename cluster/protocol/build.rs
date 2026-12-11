@@ -48,6 +48,9 @@ const HELD: &[&str] = &[
     "members",
     "machines",
     "accounts",
+    "making",
+    "images",
+    "reported",
 ];
 
 /// Writes `HELD` out for the crate to name, after checking each is a field

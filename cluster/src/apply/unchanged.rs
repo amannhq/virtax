@@ -13,9 +13,9 @@ pub(crate) fn by(state: &State, reported: &proto::Reported) -> Option<Outcome> {
     if !reported.by.is_empty() {
         let told = (reported.incarnation, reported.sequence);
         if state
-            .reported
-            .iter()
-            .any(|known| known.node == reported.by && (known.incarnation, known.sequence) >= told)
+            .table::<crate::state::ReportedUpTo>()
+            .told(&reported.by)
+            .is_some_and(|known| known >= told)
         {
             return Some(Outcome::Done(Answer::of(&proto::Noted {})));
         }

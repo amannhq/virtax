@@ -90,7 +90,7 @@ fn a_report_that_says_nothing_of_its_order_is_applied_as_before() {
     apply(&mut state, waiting("w1", 1, 9, "ordered"));
     apply(&mut state, waiting("", 0, 0, "unordered"));
     assert_eq!(why(&state), Some("unordered"));
-    assert_eq!(state.reported.len(), 1);
+    assert_eq!(state.table::<crate::state::ReportedUpTo>().len(), 1);
 }
 
 #[test]

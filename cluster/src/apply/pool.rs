@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use super::proto;
-use crate::state::State;
+use crate::state::{Images, State, Table};
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
 
@@ -36,7 +36,7 @@ fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
                 .volumes
                 .iter()
                 .any(|volume| volume.chain.iter().any(|known| known.layer == *name))
-                || state.images.iter().any(|image| image.layer == *name)
+                || state.table::<Images>().names(name)
         }
         Some(Name::Memory(name)) => {
             state.taken.iter().any(|taken| {
@@ -109,6 +109,7 @@ pub(super) type Quickly = BuildHasherDefault<Quick>;
 
 struct Referenced<'a> {
     disks: HashSet<&'a str, Quickly>,
+    images: &'a Table<Images>,
     memory: HashSet<&'a str, Quickly>,
     states: HashSet<&'a str, Quickly>,
 }
@@ -116,7 +117,7 @@ struct Referenced<'a> {
 /// The parts of the state that say which layers are referenced.
 struct Referrers<'a> {
     volumes: &'a [proto::Volume],
-    images: &'a [proto::ImageLayer],
+    images: &'a Table<Images>,
     taken: &'a [proto::PointTaken],
     regions: &'a [proto::MachineRegion],
     points: &'a [super::model::Point],
@@ -129,7 +130,6 @@ impl<'a> Referenced<'a> {
             .volumes
             .iter()
             .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
-            .chain(by.images.iter().map(|image| image.layer.as_str()))
             .collect();
         let memory = by
             .taken
@@ -152,6 +152,7 @@ impl<'a> Referenced<'a> {
             .collect();
         Self {
             disks,
+            images: by.images,
             memory,
             states,
         }
@@ -159,7 +160,7 @@ impl<'a> Referenced<'a> {
 
     fn holds(&self, layer: &proto::StoredLayerName) -> bool {
         match layer.name.as_ref() {
-            Some(Name::Disk(name)) => self.disks.contains(name.as_str()),
+            Some(Name::Disk(name)) => self.disks.contains(name.as_str()) || self.images.names(name),
             Some(Name::Memory(name)) => self.memory.contains(name.as_str()),
             Some(Name::State(point)) => self.states.contains(point.as_str()),
             None => true,
@@ -204,11 +205,13 @@ pub(crate) fn replace_all(
 /// when its storage told it are judged: a later grant may be of a layer the
 /// storage began after it told.
 pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> super::Applied {
-    local_agreed(state.agreed_mut(), by, local)
+    let images = state.table::<Images>().clone();
+    local_agreed(state.agreed_mut(), &images, by, local)
 }
 
 fn local_agreed(
     state: &mut proto::State,
+    images: &Table<Images>,
     by: &str,
     local: &proto::reported::Local,
 ) -> super::Applied {
@@ -219,7 +222,7 @@ fn local_agreed(
     }
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
-        images: &state.images,
+        images,
         taken: &state.taken,
         regions: &state.regions,
         points: &state.points,
@@ -249,7 +252,7 @@ pub fn collect(state: &mut State) -> Collected {
         state.taken.len(),
         state.point_on.len(),
         state.image_names,
-        state.images.len(),
+        state.table::<Images>().len(),
         state.layers.len(),
     );
     forget_taken(state);
@@ -269,21 +272,23 @@ pub fn collect(state: &mut State) -> Collected {
     }
     super::images::settle(state);
     super::images::forget_unmade(state);
+    let images = state.table::<Images>().clone();
     let members = state.table::<crate::state::Members>().clone();
-    collect_agreed(state.agreed_mut(), &members, sizes)
+    collect_agreed(state.agreed_mut(), &images, &members, sizes)
 }
 
 /// The collection of what nothing keeps, once the points and images are
 /// settled: `sizes` is what the state's sizes were before.
 fn collect_agreed(
     state: &mut proto::State,
+    images: &Table<Images>,
     members: &crate::state::Table<crate::state::Members>,
     sizes: (usize, usize, u64, usize, usize),
 ) -> Collected {
     let mut changed = false;
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
-        images: &state.images,
+        images,
         taken: &state.taken,
         regions: &state.regions,
         points: &state.points,
@@ -340,7 +345,7 @@ fn collect_agreed(
         state.taken.len(),
         state.point_on.len(),
         state.image_names,
-        state.images.len(),
+        images.len(),
         state.layers.len(),
     );
     match changed || now != sizes {
