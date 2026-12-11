@@ -24,7 +24,7 @@ afterEach(async () => {
 type Width = "u32" | "u64" | "span";
 const bad: Record<Width, [value: unknown, written: string][]> = {
   u32: [[-1, "-1"], [1.5, "1.5"], [Number.NaN, "NaN"], [Number.POSITIVE_INFINITY, "Infinity"], [2 ** 32, "4294967296"], [2 ** 32 + 1, "4_294_967_297"], ["5", "type string ('5')"], [5n, "type bigint (5n)"]],
-  u64: [[-1, "-1"], [1.5, "1.5"], [Number.NaN, "NaN"], [Number.POSITIVE_INFINITY, "Infinity"], [2 ** 64, "18_446_744_073_709_552_000"], ["5", "type string ('5')"], [2n ** 63n, "type bigint (9_223_372_036_854_775_808n)"]],
+  u64: [[-1, "-1"], [1.5, "1.5"], [Number.NaN, "NaN"], [Number.POSITIVE_INFINITY, "Infinity"], [2 ** 64, "18_446_744_073_709_552_000"], ["5", "type string ('5')"], [2n ** 63n, "type bigint (9223372036854775808n)"], [Object.create(null), "[Object: null prototype] {}"], [Object.assign(Object.create(null), { a: 1 }), "[Object: null prototype]"], ["it's", `type string ("it's")`]],
   span: [[-1, "-1"], [0.5, "0.5"], [Number.NaN, "NaN"], [Number.NEGATIVE_INFINITY, "-Infinity"], [2 ** 63, "9_223_372_036_854_776_000"], ["5", "type string ('5')"]],
 };
 const most: Record<Width, string> = { u32: "4294967295", u64: "18446744073709551615", span: "9223372036854775807" };
@@ -80,7 +80,7 @@ test("every number a request carries is refused before it is sent when its field
     for (const [value, written] of bad[width]) {
       const before = cluster.server.calls.filter((one) => one.method === method).length;
       const error = (await refusal(call(value as never))) as Error & { code?: string };
-      const said = `${method} ${field} ${String(value)}`;
+      const said = `${method} ${field} ${written}`;
       expect([said, error?.constructor?.name]).toEqual([said, typeof value === "number" ? "RangeError" : "TypeError"]);
       expect([said, error.code]).toEqual([said, typeof value === "number" ? "ERR_OUT_OF_RANGE" : "ERR_INVALID_ARG_TYPE"]);
       const must = Number.isInteger(value) ? `It must be >= 0 && <= ${most[width]}` : "It must be an integer";
