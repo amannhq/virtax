@@ -105,8 +105,8 @@ pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
-    Clash, ClashOf, Cost, Cursor, Entries, Has, Index, Indexes, Kind, NoIndexes, Paged, Table,
-    Untaken, Values,
+    Changed, Clash, ClashOf, Cost, Cursor, Entries, Has, Index, Indexes, Kind, NoIndexes, Paged,
+    Pairs, Table, Untaken, Values,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
 
@@ -284,6 +284,33 @@ impl State {
             Some(Placed { at, row }),
         );
         Ok(before)
+    }
+
+    /// Changes the row of `key` where it stands: `change` is run on a copy,
+    /// and the copy is put back ([`State::put`]) only if it differs, so a
+    /// row left as it was is not noted touched. Gives what `change` gave,
+    /// or the put's refusal, with nothing changed; `None` when there is no
+    /// row of `key`. `change` cannot reach the state, so nothing reads it
+    /// while the row is half written. A `change` that alters the row's key
+    /// panics, before anything is written. A row that is not equal to
+    /// itself (a NaN in a double, as a usage or an overcommit can hold) is
+    /// put back even when nothing changed.
+    pub fn update<K: Held, T>(
+        &mut self,
+        key: &K::Key,
+        change: impl FnOnce(&mut K::Row) -> T,
+    ) -> Option<Result<T, ClashOf<K>>> {
+        let held = self.table::<K>().get(key)?;
+        let mut row = held.clone();
+        let made = change(&mut row);
+        if row == *held {
+            return Some(Ok(made));
+        }
+        assert!(
+            K::key(&row) == *key,
+            "a row changed where it stands keeps its key"
+        );
+        Some(self.put::<K>(row).map(|_| made))
     }
 
     /// Takes the row of `key` out, as [`Table`] says, and notes it touched.
