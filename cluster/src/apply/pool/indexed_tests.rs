@@ -94,9 +94,8 @@ fn a_grant_and_a_layer_s_reads_cost_by_the_places_they_touch_not_by_the_pool() {
 fn places_collected(state: &mut State) -> crate::state::Cost {
     crate::apply::images::settle(state);
     crate::apply::images::forget_unmade(state);
-    let carried = super::hidden_points(state);
     cost_of(|| {
-        super::collect_agreed(state, (0, 0, 0, 0, 0), &carried);
+        super::collect_agreed(state, (0, 0, 0, 0, 0));
     })
 }
 
