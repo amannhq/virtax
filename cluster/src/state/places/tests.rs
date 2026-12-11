@@ -776,3 +776,48 @@ fn a_layer_s_places_written_in_one_change_copy_each_chunk_of_them_once() {
         );
     }
 }
+
+#[test]
+fn a_map_that_names_a_later_listing_of_a_place_answers_the_first_and_counts_a_miss() {
+    let _on_purpose = super::out_of_step_on_purpose();
+    let mut places: Places = [
+        place("storage-1", 0, free()),
+        place("storage-1", GRID, held("w1", "d1")),
+        place("storage-1", GRID, free()),
+    ]
+    .into_iter()
+    .collect();
+    places.beside_mut().mislead("storage-1", GRID, 2);
+    let before = super::missed_here();
+    assert_eq!(
+        places.first("storage-1", GRID).map(|(at, _)| at),
+        Some(1),
+        "the place is answered where it is first listed, not at the later listing the map names"
+    );
+    assert_eq!(
+        super::missed_here() - before,
+        1,
+        "the map naming the later listing is counted as a miss"
+    );
+}
+
+#[test]
+fn a_map_that_names_another_place_finds_a_place_listed_twice_where_it_is_first_listed() {
+    let _on_purpose = super::out_of_step_on_purpose();
+    let mut places: Places = [
+        place("storage-1", 0, free()),
+        place("storage-1", GRID, held("w1", "d1")),
+        place("storage-1", 2 * GRID, free()),
+        place("storage-1", GRID, free()),
+    ]
+    .into_iter()
+    .collect();
+    places.beside_mut().mislead("storage-1", GRID, 0);
+    let before = super::missed_here();
+    assert_eq!(
+        places.first("storage-1", GRID).map(|(at, _)| at),
+        Some(1),
+        "the scan after a miss answers the first listing, not the last"
+    );
+    assert_eq!(super::missed_here() - before, 1);
+}
