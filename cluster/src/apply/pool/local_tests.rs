@@ -1,5 +1,5 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
-use super::super::{Outcome, apply};
+use super::super::{Outcome, apply_to as apply};
 use super::*;
 use proto::change::Change;
 use proto::reported::Reported;
@@ -53,8 +53,8 @@ fn held(at: u64, by: &str, layer: proto::StoredLayerName) -> proto::Segment {
 /// Two workers; w1 holds places of a half-saved memory layer, of a half-saved
 /// point's state, and of a volume's disk layer; w2 holds one of the same
 /// memory layer.
-fn state() -> proto::State {
-    let mut state = proto::State::default();
+fn state() -> State {
+    let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
         let joined = apply(
             &mut state,
@@ -75,26 +75,28 @@ fn state() -> proto::State {
         }],
         ..Default::default()
     });
-    state.segments = vec![
-        held(1, "w1", memory("m-half")),
-        held(2, "w1", memory("m-half")),
-        held(3, "w1", point_state("p-half")),
-        held(4, "w1", disk("d-live")),
-        held(5, "w2", memory("m-half")),
-    ];
-    state
+    State::from_ordered(
+        state.rest(),
+        [
+            held(1, "w1", memory("m-half")),
+            held(2, "w1", memory("m-half")),
+            held(3, "w1", point_state("p-half")),
+            held(4, "w1", disk("d-live")),
+            held(5, "w2", memory("m-half")),
+        ],
+    )
 }
 
-fn holders(state: &proto::State) -> Vec<u64> {
+fn holders(state: &State) -> Vec<u64> {
     state
-        .segments
+        .segments()
         .iter()
         .filter(|segment| matches!(segment.r#use, Some(Use::Held(_))))
         .map(|segment| segment.at)
         .collect()
 }
 
-fn local(state: &mut proto::State, kept: &[proto::StoredLayerName]) -> Outcome {
+fn local(state: &mut State, kept: &[proto::StoredLayerName]) -> Outcome {
     apply(
         state,
         report(
@@ -251,7 +253,7 @@ fn a_grant_keeps_where_it_stands_among_its_worker_s_reports() {
     let outcome = apply(&mut state, granted("w1", 20, 6, memory("m-new")));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     let held = state
-        .segments
+        .segments()
         .iter()
         .find_map(|segment| match &segment.r#use {
             Some(Use::Held(held)) if segment.at == 6 => Some(held.clone()),

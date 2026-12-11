@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use prost::Message;
 
 use super::table::{Index, Kind, Table};
-use super::{Accounts, Placed, Rows, State, Untaken, Wrote, cost_of};
+use super::{Accounts, Changes, Placed, State, Untaken, Wrote, cost_of};
 use crate::proto;
 
 fn account(issuer: &str, directory: &str, credential: u8) -> proto::AcmeAccount {
@@ -37,7 +37,7 @@ fn listed(rest: proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
 /// What prost writes for the agreed state with every field (the Rust type
 /// has no field for the accounts any more): written through the protocol's
 /// own descriptors, field by field.
-fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
+pub(crate) fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
     use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value};
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let files = protox::compile(
@@ -330,7 +330,7 @@ fn touched_says_whole_after_a_take_and_each_row_before_and_after_its_writes() {
         vec![account("a", "x", 1)],
     ))
     .expect("taken");
-    assert_eq!(state.take_touched().of::<Accounts>(), Some(&Rows::Whole));
+    assert_eq!(state.take_touched().of::<Accounts>(), Some(&Changes::Whole));
     assert!(state.take_touched().is_empty(), "taken once");
     let Ok(_) = state.put::<Accounts>(account("a", "x", 2));
     let Ok(_) = state.put::<Accounts>(account("a", "x", 3));
@@ -338,7 +338,7 @@ fn touched_says_whole_after_a_take_and_each_row_before_and_after_its_writes() {
     state.delete::<Accounts>(&"b".into());
     state.delete::<Accounts>(&"nobody".into());
     let touched = state.take_touched();
-    let Some(Rows::Changed(changed)) = touched.of::<Accounts>() else {
+    let Some(Changes::Changed(changed)) = touched.of::<Accounts>() else {
         panic!("accounts were written: {touched:?}");
     };
     assert_eq!(
@@ -480,6 +480,12 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// takes them out of the generated state.
 const HELD: &[&str] = proto::HELD_FIELDS;
 
+/// Held fields whose name other types carry too (a give-back's places, a
+/// worker's records of a layer): no scan of text tells whose field a line
+/// reads, so for these the generated state having no such field, which the
+/// compiler holds, is the whole guard.
+const NAMED_ELSEWHERE: &[&str] = &["segments"];
+
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -501,7 +507,7 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         }
         let text = std::fs::read_to_string(&file).expect("read");
         for (at, line) in text.lines().enumerate() {
-            for field in HELD {
+            for field in HELD.iter().filter(|field| !NAMED_ELSEWHERE.contains(field)) {
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {
@@ -769,12 +775,12 @@ fn a_change_s_touched_holds_its_own_writes_and_the_state_keeps_none_between_chan
     let first = crate::apply::apply_noting(&mut state, made("b"));
     assert_eq!(
         first.touched.of::<Accounts>(),
-        Some(&Rows::Whole),
+        Some(&Changes::Whole),
         "the first change after a state taken in whole says so"
     );
     assert!(state.take_touched().is_empty(), "the state keeps none");
     let second = crate::apply::apply_noting(&mut state, made("c"));
-    let Some(Rows::Changed(changed)) = second.touched.of::<Accounts>() else {
+    let Some(Changes::Changed(changed)) = second.touched.of::<Accounts>() else {
         panic!("the second change wrote accounts");
     };
     assert_eq!(

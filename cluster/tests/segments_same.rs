@@ -26,8 +26,9 @@
 
 use prost::Message;
 use sha2::{Digest, Sha256};
-use virtax_cluster::apply::{Outcome, apply};
+use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
+use virtax_cluster::state::State;
 use virtax_machine::proto as model;
 
 struct Dice(u64);
@@ -679,15 +680,15 @@ fn generated(seed: u64, steps: usize) -> Vec<Change> {
 /// The chain of digests over what each change of `changes` came to at
 /// `rules`, and the state it left, encoded, as `apply_log` makes it.
 fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
-    let mut state = proto::State {
+    let mut state = State::from(proto::State {
         rules,
         ..Default::default()
-    };
+    });
     let mut chain = [0u8; 32];
     let mut done = 0;
     let mut places: Vec<(String, u64)> = Vec::new();
     for change in changes {
-        let line = match apply(&mut state, change.clone()) {
+        let line = match apply_to(&mut state, change.clone()) {
             Outcome::Done(_) => {
                 done += 1;
                 String::from("done")
@@ -695,7 +696,7 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
             Outcome::Refused(refusal) => refusal.detail_type,
         };
         let now: Vec<(String, u64)> = state
-            .segments
+            .segments()
             .iter()
             .map(|segment| (segment.on.clone(), segment.at))
             .collect();
@@ -707,7 +708,7 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
         let mut next = Sha256::new();
         next.update(chain);
         next.update(line.as_bytes());
-        next.update(without_maps(&state).encode_to_vec());
+        next.update(without_maps(&state).encode());
         chain = next.finalize().into();
     }
     (
@@ -718,15 +719,17 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
 
 /// The parts of `state` that hold no map, as a state of their own, as
 /// `apply_log` digests them: a map is encoded in no set order.
-fn without_maps(state: &proto::State) -> proto::State {
-    proto::State {
-        segments: state.segments.clone(),
-        layers: state.layers.clone(),
-        volumes: state.volumes.clone(),
-        taken: state.taken.clone(),
-        regions: state.regions.clone(),
-        ..Default::default()
-    }
+fn without_maps(state: &State) -> State {
+    State::from_ordered(
+        proto::State {
+            layers: state.layers.clone(),
+            volumes: state.volumes.clone(),
+            taken: state.taken.clone(),
+            regions: state.regions.clone(),
+            ..Default::default()
+        },
+        state.segments().iter().cloned(),
+    )
 }
 
 const STEPS: usize = 1_200;
@@ -811,24 +814,23 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
 }
 
 /// The state a log leaves at `rules` after all of it, by this build.
-fn left(rules: u32, changes: &[Change]) -> proto::State {
-    let mut state = proto::State {
+fn left(rules: u32, changes: &[Change]) -> State {
+    let mut state = State::from(proto::State {
         rules,
         ..Default::default()
-    };
+    });
     for change in changes {
-        apply(&mut state, change.clone());
+        apply_to(&mut state, change.clone());
     }
     state
 }
 
-fn fixture(name: &str) -> virtax_cluster::state::State {
+fn fixture(name: &str) -> State {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("segments-same")
         .join(name);
-    virtax_cluster::state::State::decode(&std::fs::read(path).expect("the fixture"))
-        .expect("a state")
+    State::decode(&std::fs::read(path).expect("the fixture")).expect("a state")
 }
 
 /// Whole, maps and all, two logs end where they ended at ef19b9f8: its

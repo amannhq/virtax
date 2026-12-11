@@ -4,14 +4,17 @@
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
+use super::listed::Listing;
+use super::places::{Places, PoolPlaces};
 use super::table::{Kind, NoIndexes, Table, Untaken};
 use super::touched::{Rows, Touched};
 use crate::proto;
 
-/// Every kind held as a table.
+/// Every kind held as a table, and the pool's places held as a list.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tables {
     accounts: Table<Accounts>,
+    places: Places,
 }
 
 /// A kind held in [`Tables`].
@@ -66,21 +69,23 @@ fn number(field: &str) -> u32 {
 }
 
 /// A kind's rows as the agreed state writes them: each a field `number`.
-fn written<K: Kind>(table: &Table<K>, into: &mut Vec<u8>) {
-    let number = number(K::FIELD);
-    for row in table.ordered_rows() {
+pub(super) fn written<'a, R: Message + 'a>(
+    field: &str,
+    rows: impl Iterator<Item = &'a R>,
+    into: &mut Vec<u8>,
+) {
+    let number = number(field);
+    for row in rows {
         prost::encoding::message::encode(number, row, into);
     }
 }
 
-fn length<K: Kind>(table: &Table<K>) -> usize {
-    let number = number(K::FIELD);
-    table
-        .ordered_rows()
-        .map(|row| {
-            key_len(number) + encoded_len_varint(row.encoded_len() as u64) + row.encoded_len()
-        })
-        .sum()
+fn length<'a, R: Message + 'a>(field: &str, rows: impl Iterator<Item = &'a R>) -> usize {
+    let number = number(field);
+    rows.map(|row| {
+        key_len(number) + encoded_len_varint(row.encoded_len() as u64) + row.encoded_len()
+    })
+    .sum()
 }
 
 /// Why a whole agreed state written out cannot be taken in.
@@ -94,28 +99,83 @@ pub enum Unreadable {
     Wire { field: &'static str, wire: WireType },
 }
 
-/// The rows of `K` in a whole agreed state written out, in the order it
-/// lists them: each a record of the kind's field number.
-fn read<K: Kind>(whole: &[u8]) -> Result<Vec<K::Row>, Unreadable> {
-    let number = number(K::FIELD);
-    let mut rows = Vec::new();
-    let mut left = whole;
-    while !left.is_empty() {
-        let (field, wire) = decode_key(&mut left)?;
-        match (field == number, wire) {
-            (true, WireType::LengthDelimited) => {
-                rows.push(K::Row::decode_length_delimited(&mut left)?);
-            }
-            (true, wire) => {
-                return Err(Unreadable::Wire {
-                    field: K::FIELD,
-                    wire,
-                });
-            }
-            (false, _) => skip(field, wire, &mut left)?,
+/// The rows of one field in a whole agreed state written out, in the order
+/// the state lists them, each read as it is reached: each a record of the
+/// field's number. The first that does not read ends them.
+struct Records<'a, R> {
+    field: &'static str,
+    number: u32,
+    left: &'a [u8],
+    row: std::marker::PhantomData<R>,
+}
+
+impl<'a, R> Records<'a, R> {
+    fn of(field: &'static str, whole: &'a [u8]) -> Self {
+        Self {
+            field,
+            number: number(field),
+            left: whole,
+            row: std::marker::PhantomData,
         }
     }
-    Ok(rows)
+
+    fn failed(&mut self, unread: Unreadable) -> Option<Result<R, Unreadable>> {
+        self.left = &[];
+        Some(Err(unread))
+    }
+}
+
+impl<R: Message + Default> Iterator for Records<'_, R> {
+    type Item = Result<R, Unreadable>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.left.is_empty() {
+            let (at, wire) = match decode_key(&mut self.left) {
+                Ok(key) => key,
+                Err(error) => return self.failed(error.into()),
+            };
+            match (at == self.number, wire) {
+                (true, WireType::LengthDelimited) => {
+                    return match R::decode_length_delimited(&mut self.left) {
+                        Ok(row) => Some(Ok(row)),
+                        Err(error) => self.failed(error.into()),
+                    };
+                }
+                (true, wire) => {
+                    let field = self.field;
+                    return self.failed(Unreadable::Wire { field, wire });
+                }
+                (false, _) => {
+                    if let Err(error) = skip(at, wire, &mut self.left) {
+                        return self.failed(error.into());
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The rows of field `field` in a whole agreed state written out, gathered
+/// into `H` as they are read, in the order the state lists them.
+fn gathered<R: Message + Default, H: FromIterator<R>>(
+    field: &'static str,
+    whole: &[u8],
+) -> Result<H, Unreadable> {
+    let mut failed = None;
+    let held = Records::of(field, whole)
+        .map_while(|read| read.map_err(|unread| failed = Some(unread)).ok())
+        .collect();
+    match failed {
+        Some(unread) => Err(unread),
+        None => Ok(held),
+    }
+}
+
+/// The rows of `K` in a whole agreed state written out, in the order it
+/// lists them.
+fn read<K: Kind>(whole: &[u8]) -> Result<Vec<K::Row>, Unreadable> {
+    gathered(K::FIELD, whole)
 }
 
 impl Tables {
@@ -123,8 +183,10 @@ impl Tables {
     /// out, in the order it lists them.
     pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
         touched.whole::<Accounts>();
+        touched.places_whole();
         Ok(Self {
             accounts: Table::of(read::<Accounts>(whole)?)?,
+            places: gathered(PoolPlaces::FIELD, whole)?,
         })
     }
 
@@ -132,15 +194,36 @@ impl Tables {
     /// agreed state given without them.
     pub(super) fn none(touched: &mut Touched) -> Self {
         touched.whole::<Accounts>();
+        touched.places_whole();
         Self::default()
+    }
+
+    /// The pool's places.
+    pub(super) fn places(&self) -> &Places {
+        &self.places
+    }
+
+    /// The pool's places, for the state's own calls that write them.
+    pub(super) fn places_mut(&mut self) -> &mut Places {
+        &mut self.places
+    }
+
+    /// The tables with the pool's places `places` in place of their own.
+    pub(super) fn with_places(self, places: Places) -> Self {
+        Self { places, ..self }
     }
 
     /// The fields held as tables, each with its rows as the agreed state
     /// writes them, by field number.
     fn fields(&self) -> Vec<(u32, Vec<u8>)> {
         let mut accounts = Vec::new();
-        written(&self.accounts, &mut accounts);
-        let mut fields = vec![(number(Accounts::FIELD), accounts)];
+        written(Accounts::FIELD, self.accounts.ordered_rows(), &mut accounts);
+        let mut places = Vec::new();
+        written(PoolPlaces::FIELD, self.places.listed().rows(), &mut places);
+        let mut fields = vec![
+            (number(Accounts::FIELD), accounts),
+            (number(PoolPlaces::FIELD), places),
+        ];
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
         fields
@@ -148,7 +231,8 @@ impl Tables {
 
     /// How long the fields held as tables are, written.
     pub(super) fn encoded_len(&self) -> usize {
-        length(&self.accounts)
+        length(Accounts::FIELD, self.accounts.ordered_rows())
+            + length(PoolPlaces::FIELD, self.places.listed().rows())
     }
 
     /// The agreed state written whole: `rest` (the agreed state without the

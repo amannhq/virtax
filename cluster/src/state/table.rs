@@ -317,6 +317,23 @@ pub fn cost_of(call: impl FnOnce()) -> Cost {
     inner
 }
 
+/// Counts reads, writes and walks of a whole kind for [`cost_of`].
+#[cfg(any(test, feature = "counted"))]
+pub(super) fn tally(read: u64, written: u64, walks: u64) {
+    COUNTING.with(|counting| {
+        if let Some(cost) = counting.get() {
+            counting.set(Some(Cost {
+                read: cost.read + read,
+                written: cost.written + written,
+                walks: cost.walks + walks,
+            }));
+        }
+    });
+}
+
+#[cfg(not(any(test, feature = "counted")))]
+pub(super) fn tally(_: u64, _: u64, _: u64) {}
+
 /// What a table's reads and writes came to, as test builds and the
 /// `counted` feature count them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -446,21 +463,9 @@ impl<K: Kind> Table<K> {
             .filter_map(|(_, key)| self.rows.get(key).map(|(_, row)| row))
     }
 
-    #[cfg(any(test, feature = "counted"))]
     fn tallied(&self, read: u64, written: u64, walks: u64) {
-        COUNTING.with(|counting| {
-            if let Some(cost) = counting.get() {
-                counting.set(Some(Cost {
-                    read: cost.read + read,
-                    written: cost.written + written,
-                    walks: cost.walks + walks,
-                }));
-            }
-        });
+        tally(read, written, walks);
     }
-
-    #[cfg(not(any(test, feature = "counted")))]
-    fn tallied(&self, _: u64, _: u64, _: u64) {}
 
     pub fn get(&self, key: &K::Key) -> Option<&K::Row> {
         self.tallied(1, 0, 0);

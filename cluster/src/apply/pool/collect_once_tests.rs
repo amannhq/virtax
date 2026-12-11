@@ -8,7 +8,7 @@ use virtax_machine::proto::Phase;
 
 /// The collection as it was at f18a98c6, before it skipped what is empty and
 /// asked each layer once: the reference the cheaper one is compared against.
-fn collect_at_f18a98c6(state: &mut proto::State) {
+fn collect_at_f18a98c6(state: &mut proto::State, places: &mut [proto::Segment]) {
     let points: HashSet<&str, Quickly> = state
         .points
         .iter()
@@ -75,7 +75,7 @@ fn collect_at_f18a98c6(state: &mut proto::State) {
             held
         }
     };
-    for segment in &mut state.segments {
+    for segment in places.iter_mut() {
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed.layer.as_ref().is_some_and(|layer| !holds(layer)),
             Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|layer| {
@@ -87,7 +87,7 @@ fn collect_at_f18a98c6(state: &mut proto::State) {
             segment.r#use = Some(Use::Free(proto::segment::Free {}));
         }
     }
-    let used = used_at_f18a98c6(state, &referenced);
+    let used = used_at_f18a98c6(state, places, &referenced);
     let mut at = 0;
     state.layers.retain_mut(|known| {
         let used = used.get(at).copied().unwrap_or(false);
@@ -103,7 +103,11 @@ fn collect_at_f18a98c6(state: &mut proto::State) {
     });
 }
 
-fn used_at_f18a98c6(state: &proto::State, referenced: &Referenced) -> Vec<bool> {
+fn used_at_f18a98c6(
+    state: &proto::State,
+    places: &[proto::Segment],
+    referenced: &Referenced,
+) -> Vec<bool> {
     let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = state
         .layers
         .iter()
@@ -112,7 +116,7 @@ fn used_at_f18a98c6(state: &proto::State, referenced: &Referenced) -> Vec<bool> 
         .map(|layer| (layer, false))
         .collect();
     if !asked.is_empty() {
-        for layer in state.segments.iter().filter_map(layer_of) {
+        for layer in places.iter().filter_map(layer_of) {
             if let Some(found) = asked.get_mut(layer) {
                 *found = true;
             }
@@ -159,34 +163,28 @@ struct Seen {
 /// Applies `change` as [`crate::apply::apply`] does, but runs both
 /// collections on the state the passes before the collection leave, and
 /// fails when they differ.
-fn step(state: &mut proto::State, change: Change, seen: &mut Seen, case: &str) {
-    let mut held = State::from(std::mem::take(state));
-    let applied = applied(&mut held, change);
-    *state = held.into_rest();
-    if applied.is_err() {
+fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
+    if applied(state, change).is_err() {
         return;
     }
     let (_, passes) = SETTLE
         .split_last()
         .expect("the collection is the last pass");
-    let mut held = State::from(std::mem::take(state));
     for (_, pass) in passes {
-        pass(&mut held);
+        pass(state);
     }
-    *state = held.into_rest();
-    let mut before = state.clone();
-    collect_at_f18a98c6(&mut before);
-    let start = std::mem::take(state);
-    let mut now = State::from(start.clone());
-    collect(&mut now);
-    let now = now.into_rest();
+    let mut before = state.rest();
+    let mut before_places: Vec<proto::Segment> = state.segments().iter().cloned().collect();
+    collect_at_f18a98c6(&mut before, &mut before_places);
+    let start = state.clone();
+    collect(state);
     assert!(
-        now == before,
+        state.rest() == before && state.segments().iter().eq(before_places.iter()),
         "{case}: the collection leaves the state as before"
     );
     seen.changes += 1;
     seen.taken_empty += u64::from(start.taken.is_empty());
-    seen.taken_kept += u64::from(!now.taken.is_empty());
+    seen.taken_kept += u64::from(!state.taken.is_empty());
     let referenced = Referenced::of(Referrers {
         volumes: &start.volumes,
         images: &start.images,
@@ -202,8 +200,7 @@ fn step(state: &mut proto::State, change: Change, seen: &mut Seen, case: &str) {
             .filter_map(|known| known.layer.as_ref())
             .any(|layer| !referenced.holds(layer)),
     );
-    seen.changed += u64::from(now != start);
-    *state = now;
+    seen.changed += u64::from(*state != start);
 }
 
 fn reported(reported: Reported) -> Change {
@@ -291,7 +288,7 @@ fn made(n: u64) -> [Change; 4] {
     ]
 }
 
-fn joined(state: &mut proto::State, seen: &mut Seen) {
+fn joined(state: &mut State, seen: &mut Seen) {
     step(
         state,
         Change::Join(proto::JoinNode {
@@ -318,7 +315,7 @@ fn joined(state: &mut proto::State, seen: &mut Seen) {
 
 /// One change of the run, picked at random among making, granting, regions,
 /// points taken, hibernating and waking, stopping and removing.
-fn next(state: &proto::State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
+fn next(state: &State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
     let machine = (!state.machines.is_empty())
         .then(|| state.machines[dice.below(state.machines.len())].id.clone());
     let memory_name = format!("mem{}", dice.roll(12));
@@ -389,7 +386,7 @@ fn next(state: &proto::State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Cha
 fn over_a_random_run_of_changes_the_collection_leaves_every_state_as_f18a98c6_did() {
     for seed in 1..=3 {
         let mut dice = Dice(seed);
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let mut seen = Seen::default();
         joined(&mut state, &mut seen);
         let mut made_so_far = 0;
@@ -416,7 +413,7 @@ fn over_a_random_run_of_changes_the_collection_leaves_every_state_as_f18a98c6_di
 
 #[test]
 fn a_state_with_nothing_taken_and_every_layer_referenced_is_collected_as_before() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     let mut seen = Seen::default();
     joined(&mut state, &mut seen);
     for n in 0..20 {

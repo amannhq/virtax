@@ -1,6 +1,10 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -34,8 +38,8 @@ fn granted(to: &str, places: &[u64]) -> proto::Change {
 
 /// A worker, a volume whose chain names the layers `live` and `other`, and
 /// the places `taken` held for `other`.
-fn state(taken: &[u64]) -> proto::State {
-    let mut state = proto::State::default();
+fn state(taken: &[u64]) -> State {
+    let mut state = State::default();
     let joined = apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -115,7 +119,7 @@ fn a_single_grant_is_what_it_was() {
     let outcome = apply(&mut state, granted("live", &[3]));
     assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     let held: Vec<u64> = state
-        .segments
+        .segments()
         .iter()
         .filter(|segment| matches!(&segment.r#use, Some(proto::segment::Use::Held(held)) if held.by == "w1"))
         .map(|segment| segment.at)

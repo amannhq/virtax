@@ -10,8 +10,8 @@
     reason = "a tool that compares two agreed states read from files, field by field"
 )]
 
-use virtax_cluster::apply::{Outcome, apply};
-use virtax_cluster::proto::{Change, RaiseRules, State, change};
+use virtax_cluster::apply::{Outcome, apply_to};
+use virtax_cluster::proto::{Change, RaiseRules, change};
 
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -31,16 +31,15 @@ fn main() -> std::io::Result<()> {
     let bytes: Vec<u8> = connection
         .query_row("SELECT state FROM kept", [], |row| row.get(0))
         .map_err(std::io::Error::other)?;
-    let before: State = virtax_cluster::state::State::decode(&bytes)
-        .map_err(std::io::Error::other)?
-        .into_rest();
-    let mut after = before.clone();
-    let outcome = apply(
-        &mut after,
+    let held = virtax_cluster::state::State::decode(&bytes).map_err(std::io::Error::other)?;
+    let mut held_after = held.clone();
+    let outcome = apply_to(
+        &mut held_after,
         Change {
             change: Some(change::Change::RaiseRules(RaiseRules { to })),
         },
     );
+    let (before, after) = (held.rest(), held_after.rest());
     match &outcome {
         Outcome::Done(_) => println!(
             "raised from {} to {}",
@@ -50,6 +49,9 @@ fn main() -> std::io::Result<()> {
         Outcome::Refused(refusal) => println!("refused: {}", refusal.reason),
     }
     let mut differ = Vec::new();
+    if !held.segments().iter().eq(held_after.segments().iter()) {
+        differ.push("segments");
+    }
     macro_rules! part {
         ($($name:ident),*) => { $( if before.$name != after.$name { differ.push(stringify!($name)); } )* };
     }
@@ -71,7 +73,6 @@ fn main() -> std::io::Result<()> {
         keys,
         challenges,
         volumes,
-        segments,
         layers,
         taken,
         regions,

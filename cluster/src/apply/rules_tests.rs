@@ -7,6 +7,16 @@
 
 use super::*;
 
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
+
+fn ruled(rules: u32, state: State) -> State {
+    let mut state = state;
+    state.rules = rules;
+    state
+}
+
 struct Dice(u64);
 
 impl Dice {
@@ -157,10 +167,7 @@ fn step(step: u64, made: &mut Vec<u64>, dice: &mut Dice) -> Vec<Change> {
 fn a_run_of_changes_ends_in_the_same_state_under_rules_two_and_three() {
     for seed in 1..=3 {
         let mut dice = Dice(seed);
-        let mut second = proto::State {
-            rules: 2,
-            ..Default::default()
-        };
+        let mut second = ruled(2, Default::default());
         let setup = [
             Change::Join(proto::JoinNode {
                 name: String::from("w1"),
@@ -181,10 +188,7 @@ fn a_run_of_changes_ends_in_the_same_state_under_rules_two_and_three() {
                 range: None,
             }),
         ];
-        let mut third = proto::State {
-            rules: 3,
-            ..Default::default()
-        };
+        let mut third = ruled(3, Default::default());
         let mut made = Vec::new();
         let mut refused = 0;
         let changes = setup
@@ -212,6 +216,6 @@ fn a_run_of_changes_ends_in_the_same_state_under_rules_two_and_three() {
             refused < 400,
             "seed {seed}: the run mostly applies ({refused} refused)"
         );
-        assert!(!second.points.is_empty() && !second.segments.is_empty());
+        assert!(!second.points.is_empty() && !second.segments().is_empty());
     }
 }

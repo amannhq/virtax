@@ -4,9 +4,9 @@
 //! states are the same when their rests are and their tables hold the same
 //! rows in the same order; the indexes are never encoded nor compared.
 //!
-//! The pool's places (the state's segments) are read and written only
-//! through [`State::segments`] and the calls of `apply::pool`, so that what
-//! keeps them can change without the code that applies changes.
+//! The pool's places (the state's segments) are held as a list, each known
+//! by its position ([`places`]): read through [`State::segments`] and
+//! written only by the calls of `apply::pool`, each write noted touched.
 //!
 //! A kind held as a table ([`kinds`]) has no field in the generated agreed
 //! state (`proto::State`, which is only the rest): it is read with
@@ -85,17 +85,21 @@ use crate::proto;
 
 pub mod declare;
 pub mod kinds;
+pub mod listed;
+pub mod places;
 pub mod table;
 pub mod touched;
 
 pub use kinds::{Accounts, Held, Tables, Unreadable};
+pub use listed::{Listed, Listing};
+pub use places::{Places, PoolPlaces};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
     Clash, ClashOf, Cost, Cursor, Entries, Has, Index, Indexes, Kind, NoIndexes, Paged, Table,
     Untaken, Values,
 };
-pub use touched::{Placed, Rows, Touched, Written, Wrote};
+pub use touched::{Changes, Placed, Positions, Rows, Touched, Written, Wrote};
 
 /// The agreed state with what is worked out from it beside it.
 ///
@@ -273,12 +277,29 @@ impl State {
 
     /// The pool's places as the state lists them, in the state's order.
     pub fn segments(&self) -> crate::apply::Segments<'_> {
-        crate::apply::Segments::of(&self.agreed)
+        crate::apply::Segments::of(self.tables.places())
     }
 
-    /// The agreed state, for the pool's own calls to write its places.
+    /// The agreed state but its kinds held as tables, to write.
     pub(crate) fn agreed_mut(&mut self) -> &mut proto::State {
         &mut self.agreed
+    }
+
+    /// Lists `segment` last, notes it touched, and answers its position.
+    pub(crate) fn list_place(&mut self, segment: proto::Segment) -> u64 {
+        let position = self.tables.places_mut().push(segment.clone());
+        self.touched.placed(position, None, Some(segment));
+        position
+    }
+
+    /// Gives the place at `position` the use `r#use` and notes it touched;
+    /// nothing changes when no place is listed there.
+    pub(crate) fn use_place(&mut self, position: u64, r#use: Option<proto::segment::Use>) {
+        let Some(before) = self.tables.places_mut().set_use(position, r#use) else {
+            return;
+        };
+        let after = self.tables.places().get(position).cloned();
+        self.touched.placed(position, Some(before), after);
     }
 }
 
@@ -289,9 +310,11 @@ impl State {
         rest: proto::State,
         segments: impl IntoIterator<Item = proto::Segment>,
     ) -> Self {
-        let mut agreed = rest;
-        crate::apply::replace_all(&mut agreed, segments);
-        Self::from(agreed)
+        let state = Self::from(rest);
+        Self {
+            tables: state.tables.with_places(segments.into_iter().collect()),
+            ..state
+        }
     }
 }
 
@@ -330,9 +353,8 @@ impl Deref for State {
     }
 }
 
-/// Writes every part of the agreed state but its segments, which are
-/// written only by the pool's calls (`apply::pool`); the kinds held as tables
-/// have no field here at all.
+/// Writes every part of the agreed state but the kinds held as tables,
+/// which have no field here at all.
 impl DerefMut for State {
     fn deref_mut(&mut self) -> &mut proto::State {
         &mut self.agreed

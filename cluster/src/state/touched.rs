@@ -5,7 +5,10 @@
 use std::collections::BTreeMap;
 
 use super::kinds::{Accounts, Held};
+use super::listed::Listing;
+use super::places::PoolPlaces;
 use super::table::Kind;
+use crate::proto;
 
 /// A row with the number of its place in blob order. Rows are written in
 /// the order of these numbers, so a row put again keeps its number and a row
@@ -27,16 +30,24 @@ pub struct Wrote<R> {
 /// Each key written whose row or place is not what it was.
 pub type Written<K> = BTreeMap<<K as Kind>::Key, Wrote<<K as Kind>::Row>>;
 
-/// What a kind's rows came to since the last take.
-pub enum Rows<K: Kind> {
+/// What a kind's rows came to since the last take, by `Key`.
+pub enum Changes<Key, Row> {
     /// The kind was taken in whole (a state loaded, a snapshot installed):
     /// every row counts as touched.
     Whole,
     /// Each key written whose row or place is not what it was.
-    Changed(Written<K>),
+    Changed(BTreeMap<Key, Wrote<Row>>),
 }
 
-impl<K: Kind> Clone for Rows<K> {
+/// What a kind held as a table came to since the last take.
+pub type Rows<K> = Changes<<K as Kind>::Key, <K as Kind>::Row>;
+
+/// What a kind held as a list came to since the last take, by position: a
+/// row put last is one with nothing before it, and a row's place is its
+/// position.
+pub type Positions<L> = Changes<u64, <L as Listing>::Row>;
+
+impl<Key: Clone, Row: Clone> Clone for Changes<Key, Row> {
     fn clone(&self) -> Self {
         match self {
             Self::Whole => Self::Whole,
@@ -45,7 +56,7 @@ impl<K: Kind> Clone for Rows<K> {
     }
 }
 
-impl<K: Kind> PartialEq for Rows<K> {
+impl<Key: PartialEq, Row: PartialEq> PartialEq for Changes<Key, Row> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Whole, Self::Whole) => true,
@@ -55,11 +66,38 @@ impl<K: Kind> PartialEq for Rows<K> {
     }
 }
 
-impl<K: Kind> std::fmt::Debug for Rows<K> {
+impl<Key: std::fmt::Debug, Row: std::fmt::Debug> std::fmt::Debug for Changes<Key, Row> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Whole => f.write_str("Whole"),
             Self::Changed(changed) => f.debug_map().entries(changed.iter()).finish(),
+        }
+    }
+}
+
+impl<Key: Ord + Clone, Row: PartialEq + Clone> Changes<Key, Row> {
+    /// Notes `key`'s row, at its place, as `before` it was first written
+    /// since the last take and `after` the last write; a key that came back
+    /// to what it was is dropped, and so is a kind with no key left.
+    fn wrote(
+        rows: &mut Option<Self>,
+        key: Key,
+        before: Option<Placed<Row>>,
+        after: Option<Placed<Row>>,
+    ) {
+        let Self::Changed(changed) = rows.get_or_insert_with(|| Self::Changed(BTreeMap::new()))
+        else {
+            return;
+        };
+        let wrote = changed
+            .entry(key.clone())
+            .and_modify(|wrote| wrote.after = after.clone())
+            .or_insert(Wrote { before, after });
+        if wrote.before == wrote.after {
+            changed.remove(&key);
+        }
+        if changed.is_empty() {
+            *rows = None;
         }
     }
 }
@@ -75,6 +113,7 @@ impl<K: Kind> std::fmt::Debug for Rows<K> {
 #[derive(Default)]
 pub struct Touched {
     accounts: Option<Rows<Accounts>>,
+    places: Option<Positions<PoolPlaces>>,
 }
 
 impl Touched {
@@ -85,9 +124,12 @@ impl Touched {
 
     /// The kinds touched, by field, in order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        [self.accounts.is_some().then_some(Accounts::FIELD)]
-            .into_iter()
-            .flatten()
+        [
+            self.accounts.is_some().then_some(Accounts::FIELD),
+            self.places.is_some().then_some(PoolPlaces::FIELD),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -95,7 +137,7 @@ impl Touched {
     }
 
     pub(super) fn whole<K: Held>(&mut self) {
-        *K::touched_mut(self) = Some(Rows::Whole);
+        *K::touched_mut(self) = Some(Changes::Whole);
     }
 
     pub(super) fn wrote<K: Held>(
@@ -104,21 +146,26 @@ impl Touched {
         before: Option<Placed<K::Row>>,
         after: Option<Placed<K::Row>>,
     ) {
-        let rows = K::touched_mut(self);
-        let Rows::Changed(changed) = rows.get_or_insert_with(|| Rows::Changed(BTreeMap::new()))
-        else {
-            return;
-        };
-        let wrote = changed
-            .entry(key.clone())
-            .and_modify(|wrote| wrote.after = after.clone())
-            .or_insert(Wrote { before, after });
-        if wrote.before == wrote.after {
-            changed.remove(&key);
-        }
-        if changed.is_empty() {
-            *rows = None;
-        }
+        Changes::wrote(K::touched_mut(self), key, before, after);
+    }
+
+    /// What the pool's places came to; `None` when none was touched.
+    pub fn places(&self) -> Option<&Positions<PoolPlaces>> {
+        self.places.as_ref()
+    }
+
+    pub(super) fn places_whole(&mut self) {
+        self.places = Some(Changes::Whole);
+    }
+
+    pub(super) fn placed(
+        &mut self,
+        position: u64,
+        before: Option<proto::Segment>,
+        after: Option<proto::Segment>,
+    ) {
+        let at = |row| Placed { at: position, row };
+        Changes::wrote(&mut self.places, position, before.map(at), after.map(at));
     }
 
     pub(super) fn accounts(&self) -> &Option<Rows<Accounts>> {

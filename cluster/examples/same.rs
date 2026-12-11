@@ -113,7 +113,6 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
         keys,
         challenges,
         volumes,
-        segments,
         layers,
         taken,
         regions,
@@ -137,6 +136,9 @@ fn listed(a: &State, b: &State) -> Vec<&'static str> {
     );
     if a.table::<Accounts>() != b.table::<Accounts>() {
         differ.push("accounts");
+    }
+    if !a.segments().iter().eq(b.segments().iter()) {
+        differ.push("segments");
     }
     differ
 }
