@@ -3,7 +3,6 @@
 //! builds before ended.
 
 use super::*;
-use crate::state::members::member_at;
 
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
@@ -104,7 +103,7 @@ fn a_node_whose_build_cannot_apply_the_agreed_rules_is_let_in_under_the_first_ru
     };
     let mut first = State::default();
     assert!(matches!(
-        apply_to(&mut first, join("w1", None)),
+        apply(&mut first, join("w1", None)),
         Outcome::Done(_)
     ));
     let mut second = State::from(proto::State {
@@ -112,14 +111,14 @@ fn a_node_whose_build_cannot_apply_the_agreed_rules_is_let_in_under_the_first_ru
         ..Default::default()
     });
     let before = second.clone();
-    let outcome = apply_to(&mut second, join("w1", None));
+    let outcome = apply(&mut second, join("w1", None));
     assert!(
         matches!(&outcome, Outcome::Refused(refusal) if refusal.detail_type == "virtax.cluster.CannotFollow"),
         "a node that says nothing is taken to apply the first rules only: {outcome:?}"
     );
     assert!(second == before);
     assert!(matches!(
-        apply_to(&mut second, join("w2", Some((1, 2)))),
+        apply(&mut second, join("w2", Some((1, 2)))),
         Outcome::Done(_)
     ));
 }
@@ -132,7 +131,7 @@ fn a_member_held_up_is_recorded_and_takes_no_machines_under_the_second_rules_onl
             ..Default::default()
         });
         assert!(matches!(
-            apply_to(
+            apply(
                 &mut state,
                 proto::Change {
                     change: Some(Change::Join(proto::JoinNode {
@@ -156,16 +155,18 @@ fn a_member_held_up_is_recorded_and_takes_no_machines_under_the_second_rules_onl
     let mut first = joined(1);
     let before = first.clone();
     assert!(
-        matches!(apply_to(&mut first, held()), Outcome::Refused(_)),
+        matches!(apply(&mut first, held()), Outcome::Refused(_)),
         "refused as every build before did"
     );
     assert!(first == before);
     let mut second = joined(2);
-    assert!(place::takes_machines(member_at(&second, 0)));
-    assert!(matches!(apply_to(&mut second, held()), Outcome::Done(_)));
-    assert!(member_at(&second, 0).held.is_some());
+    assert!(place::takes_machines(crate::state::members::member_at(
+        &second, 0
+    )));
+    assert!(matches!(apply(&mut second, held()), Outcome::Done(_)));
+    assert!(crate::state::members::member_at(&second, 0).held.is_some());
     assert!(
-        !place::takes_machines(member_at(&second, 0)),
+        !place::takes_machines(crate::state::members::member_at(&second, 0)),
         "nothing is placed on a member held up"
     );
 }
