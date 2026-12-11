@@ -5,7 +5,6 @@ use super::machines::Machines;
 use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
-#[cfg(any(test, feature = "from-rest"))]
 use super::State;
 use super::access::{Attempts, Challenges, OwnNames, Pairings, People, Sessions};
 use super::derived::{Derived, LayerRef};

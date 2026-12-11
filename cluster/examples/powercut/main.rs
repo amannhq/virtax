@@ -7,7 +7,10 @@
 //!   powercut verify --dir D --acked N [plan]
 //!   powercut check  --log LOG.img --data-size BYTES --work DIR
 //!                   --results FILE [--cuts N] [--lying N [--lying-in SUFFIX]] [--fsck] [plan]
-//!   plan: [--seed N] [--rules N] [--ops N] [--fault nosync]
+//!   plan: [--seed N] [--rules N] [--ops N] [--fault nosync] [--older]
+//!
+//! --older starts from a store an older build kept, which lacks a kind's
+//! keyspace: the cuts then fall in the open that adds it, too.
 //!
 //! cargo build --release -p virtax-cluster --features keeper-rig --example powercut
 
@@ -50,7 +53,7 @@ impl Args {
         let mut at = 0;
         while at < rest.len() {
             let name = rest[at].trim_start_matches("--").to_owned();
-            if name == "fsck" {
+            if name == "fsck" || name == "older" {
                 flags.push(name);
                 at += 1;
             } else {
@@ -90,6 +93,7 @@ impl Args {
             rules: u32::try_from(self.number("rules", 4)?).map_err(|error| error.to_string())?,
             ops: usize::try_from(self.number("ops", 1500)?).map_err(|error| error.to_string())?,
             fault: self.fault()?,
+            older: self.1.iter().any(|flag| flag == "older"),
         })
     }
 
@@ -100,6 +104,9 @@ impl Args {
                 out.push(format!("--{name}"));
                 out.push(value.clone());
             }
+        }
+        if self.1.iter().any(|flag| flag == "older") {
+            out.push(String::from("--older"));
         }
         Ok(out)
     }
@@ -146,6 +153,9 @@ fn write(args: &Args) -> Result<ExitCode, String> {
         .map_err(|error| error.to_string())?;
     let plan = args.the_plan()?;
     let started = Instant::now();
+    if plan.older {
+        keeper::made_older(&dir, &plan)?;
+    }
     mark(device, "start")?;
     keeper::write(&dir, &plan, |n| {
         mark(device, &format!("ack-{n}"))?;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run SCRATCH [--fault nosync] [--ops N] [--rules N]
+# run SCRATCH [--fault nosync] [--ops N] [--rules N] [--older]
 #     [--cuts N] [--seed N] [--data-mib N] [--log-mib N] [--fsck]
 #     [--idle] [--minutes N] [--keep-logs] [--lying N [--lying-in SUFFIX]]
 #
@@ -21,6 +21,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 tool=${POWERCUT:-$here/../../../target/release/examples/powercut}
 stores=keeper
 rules=4
+older=
 fault=none
 ops=1500
 cuts=600
@@ -41,6 +42,7 @@ shift
 while [ $# -gt 0 ]; do
   case $1 in
     --rules) rules=$2; shift 2 ;;
+    --older) older=--older; shift ;;
     --fault) fault=$2; shift 2 ;;
     --ops) ops=$2; shift 2 ;;
     --cuts) cuts=$2; shift 2 ;;
@@ -125,6 +127,7 @@ grep -E '^(dm_mod|dm_log_writes) ' /proc/modules | awk '{print "powercut-run: mo
 if [ -n "$idle" ]; then nicely=(ionice -c3 nice -n19); else nicely=(ionice -c2 -n7 nice -n19); fi
 
 plan=(--seed "$seed" --rules "$rules" --ops "$ops")
+[ -z "$older" ] || plan+=("$older")
 [ "$fault" = none ] || plan+=(--fault "$fault")
 overall=0
 for store in $stores; do
