@@ -429,18 +429,19 @@ fn the_cost_counts_reads_writes_and_walks() {
 }
 
 /// The agreed state's other fields around the accounts (24): prost writes
-/// fields by number, not as the descriptor lists them (reported, 29, is
-/// declared after control_builds, 30). One map entry only, as the reference
+/// fields by number, not as the descriptor lists them (image_names, 28, is
+/// declared before listeners, 23). One map entry only, as the reference
 /// writes a map's entries in an order of its own.
 fn around() -> proto::State {
     let mut rest = proto::State {
         rules: 4,
+        image_names: 3,
         ..Default::default()
     };
     rest.machines.push(proto::Placed::default());
     rest.keys.push(proto::KeptKey::default());
     rest.volumes.push(proto::Volume::default());
-    rest.reported.push(proto::ReportsUpTo::default());
+    rest.listeners.push(proto::Listener::default());
     rest.stores.push(proto::KeptStore::default());
     rest.control_builds.insert("ctl-0".into(), "b".into());
     rest
@@ -1636,6 +1637,7 @@ mod bulk;
 mod bytes;
 mod derived;
 pub(in crate::state) mod holdings;
+mod images;
 mod indexes;
 mod members;
 mod paired;
@@ -1830,10 +1832,6 @@ fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
 #[test]
 fn a_state_is_made_only_from_a_literal_but_where_listed() {
     let listed: &[(&str, &str)] = &[
-        (
-            "cluster/src/apply/pool/collect_once_tests.rs",
-            "a pass of f18a98c6 that took the rest alone",
-        ),
         (
             "cluster/src/apply/pool_tests.rs",
             "a rest built a field at a time",

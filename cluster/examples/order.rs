@@ -124,10 +124,7 @@ lists!(
     layers,
     taken,
     regions,
-    making,
-    images,
     listeners,
-    reported,
     credentials,
 );
 

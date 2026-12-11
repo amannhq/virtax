@@ -993,7 +993,7 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
             volume.held = None;
         }
     }
-    state.reported.retain(|known| known.node != change.node);
+    state.delete::<crate::state::ReportedUpTo>(&change.node);
     if state
         .listeners
         .iter()
@@ -1213,7 +1213,7 @@ fn create_disk(state: &mut State, change: proto::CreateDisk) -> Applied {
         made: change.made,
         ..Default::default()
     };
-    state.making.push(proto::Making {
+    let Ok(_) = state.put::<crate::state::Makings>(proto::Making {
         disk: disk.id.clone(),
         from: Some(proto::making::From::Empty(change.size)),
         credentials: None,
@@ -1251,7 +1251,7 @@ fn disk_from_image(state: &mut State, change: proto::DiskFromImage) -> Applied {
         }
         credential => Some(registries::signs_in(state, credential, &change.image)?),
     };
-    state.making.push(proto::Making {
+    let Ok(_) = state.put::<crate::state::Makings>(proto::Making {
         disk: change.id.clone(),
         from: Some(proto::making::From::Image(change.image)),
         credentials,
@@ -1276,7 +1276,7 @@ fn disk_from_url(state: &mut State, change: proto::DiskFromUrl) -> Applied {
     fresh_id(state, &change.id)?;
     given(&change.base, "the disk's base layer")?;
     given(&change.live, "the disk's live layer")?;
-    state.making.push(proto::Making {
+    let Ok(_) = state.put::<crate::state::Makings>(proto::Making {
         disk: change.id.clone(),
         from: Some(proto::making::From::Url(change.url)),
         credentials: None,
@@ -1807,19 +1807,13 @@ fn never_ready(disk: &model::Disk) -> Result<(), Refusal> {
     }
 }
 
-fn settle_copies(state: &mut proto::State) {
-    let making: HashSet<&str> = state
-        .making
-        .iter()
-        .map(|making| making.disk.as_str())
-        .collect();
+fn settle_copies(state: &mut State) {
+    let making = state.table::<crate::state::Makings>();
     let waiting: Vec<usize> = state
         .disks
         .iter()
         .enumerate()
-        .filter(|(_, disk)| {
-            !disk.ready && disk.failed.is_none() && !making.contains(disk.id.as_str())
-        })
+        .filter(|(_, disk)| !disk.ready && disk.failed.is_none() && making.get(&disk.id).is_none())
         .map(|(at, _)| at)
         .collect();
     if waiting.is_empty() {
@@ -1939,7 +1933,11 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
         .into());
     }
     images::removed_disk(state, &change.disk);
-    let release = match state.making.iter().any(|making| making.disk == change.disk) {
+    let release = match state
+        .table::<crate::state::Makings>()
+        .get(&change.disk)
+        .is_some()
+    {
         true => pool::Release::Sealed,
         false => pool::Release::HeldToo,
     };
@@ -1954,7 +1952,7 @@ fn remove_disk(state: &mut State, change: proto::RemoveDisk) -> Applied {
         .unwrap_or_default();
     state.disks.remove(at);
     state.volumes.retain(|volume| volume.name != change.disk);
-    state.making.retain(|making| making.disk != change.disk);
+    state.delete::<crate::state::Makings>(&change.disk);
     pool::release(state, &layers, release);
     Ok(removed(change.disk))
 }
@@ -4357,6 +4355,22 @@ mod tests {
         apply_to(state, change)
     }
 
+    fn images(state: &State) -> Vec<proto::ImageLayer> {
+        state
+            .table::<crate::state::Images>()
+            .in_order()
+            .cloned()
+            .collect()
+    }
+
+    fn making(state: &State) -> Vec<proto::Making> {
+        state
+            .table::<crate::state::Makings>()
+            .in_order()
+            .cloned()
+            .collect()
+    }
+
     fn change(change: Change) -> proto::Change {
         proto::Change {
             change: Some(change),
@@ -5226,13 +5240,13 @@ mod tests {
             ));
         }
         assert_eq!(held(&state), Vec::<String>::new());
-        assert!(state.images.is_empty());
+        assert!(images(&state).is_empty());
         assert!(state.taken.is_empty());
         assert!(state.layers.iter().all(|layer| !layer.here.is_empty()));
         from_image(&mut state, "d7");
         let made_again: model::Disk = done(resolve(&mut state, "d7", ALPINE));
         assert!(!made_again.ready);
-        assert_eq!(state.images[0].maker, "d7");
+        assert_eq!(images(&state)[0].maker, "d7");
         assert_ne!(
             chain(&state, "d7")[0].0,
             ALPINE_LAYER,
@@ -5547,7 +5561,8 @@ mod tests {
         let waiting: model::Disk = done(resolve(&mut state, "d6", ALPINE));
         assert!(!waiting.ready);
         assert_eq!(
-            state.images[0].maker, "d6",
+            images(&state)[0].maker,
+            "d6",
             "the new disk is told to make it"
         );
         let layer = chain(&state, "d6")[0].0.clone();
@@ -5567,7 +5582,9 @@ mod tests {
         let old = "image-0123456789abcdef01234567-1";
         let volume = volume_at(&state, "d9").unwrap();
         state.volumes[volume].chain[0].layer = String::from(old);
-        state.images[0].layer = String::from(old);
+        let mut image = images(&state)[0].clone();
+        image.layer = String::from(old);
+        let Ok(_) = state.put::<crate::state::Images>(image);
         done::<proto::Noted>(report(
             &mut state,
             Reported::Here(proto::reported::Here {
@@ -5577,9 +5594,9 @@ mod tests {
         ));
         let renamed = chain(&state, "d9")[0].0.clone();
         assert_ne!(renamed, old);
-        assert_eq!(state.images[0].layer, renamed);
-        assert_eq!(state.images[0].maker, "d9");
-        assert!(!state.images[0].made);
+        assert_eq!(images(&state)[0].layer, renamed);
+        assert_eq!(images(&state)[0].maker, "d9");
+        assert!(!images(&state)[0].made);
     }
 
     #[test]
@@ -5744,7 +5761,7 @@ mod tests {
             })),
         ));
         assert!(!disk.ready);
-        assert_eq!(state.making.len(), 1);
+        assert_eq!(making(&state).len(), 1);
         let says = model::ImageSays {
             image: String::from("alpine"),
             command: vec![String::from("/bin/sh")],
@@ -5764,7 +5781,7 @@ mod tests {
         assert!(ready.ready);
         assert_eq!(ready.size, 4096);
         assert_eq!(state.volumes[0].size, 4096);
-        assert!(state.making.is_empty());
+        assert!(making(&state).is_empty());
         let copy: model::Disk = done(apply(
             &mut state,
             change(Change::CopyDisk(proto::CopyDisk {
@@ -5864,27 +5881,27 @@ mod tests {
                 (String::from("d2-live"), Is::Live)
             ]
         );
-        assert_eq!(state.images.len(), 1);
-        assert_eq!(state.images[0].layer, ALPINE_LAYER);
-        assert_eq!(state.images[0].maker, "d1");
-        assert_eq!(state.making[1].digest, ALPINE);
+        assert_eq!(images(&state).len(), 1);
+        assert_eq!(images(&state)[0].layer, ALPINE_LAYER);
+        assert_eq!(images(&state)[0].maker, "d1");
+        assert_eq!(making(&state)[1].digest, ALPINE);
 
         let says = alpine_says();
         assert!(made(&mut state, "d1", &says).ready);
-        assert!(state.making.is_empty());
+        assert!(making(&state).is_empty());
         let waited = disk(&state, "d2");
         assert!(waited.ready);
         assert_eq!(waited.size, 4096);
         assert_eq!(waited.says, Some(says.clone()));
-        assert!(state.images[0].made);
-        assert!(state.images[0].maker.is_empty());
+        assert!(images(&state)[0].made);
+        assert!(images(&state)[0].maker.is_empty());
 
         from_image(&mut state, "d3");
         let later: model::Disk = done(resolve(&mut state, "d3", ALPINE));
         assert!(later.ready);
         assert_eq!(later.size, 4096);
         assert_eq!(later.says, Some(says));
-        assert!(state.making.is_empty());
+        assert!(making(&state).is_empty());
         assert_eq!(state.volumes[2].size, 4096);
     }
 
@@ -5927,12 +5944,12 @@ mod tests {
                 .as_deref()
                 .is_some_and(|why| why.ends_with("the registry went away"))
         );
-        assert!(state.making.is_empty());
-        assert!(state.images.is_empty());
+        assert!(making(&state).is_empty());
+        assert!(images(&state).is_empty());
 
         from_image(&mut state, "d3");
         done::<model::Disk>(resolve(&mut state, "d3", ALPINE));
-        assert_eq!(state.images[0].maker, "d3");
+        assert_eq!(images(&state)[0].maker, "d3");
         assert_eq!(
             chain(&state, "d3")[0].0,
             "image-0123456789abcdef01234567-n3"
@@ -5975,7 +5992,7 @@ mod tests {
         assert_eq!(disk(&state, "d1").failed, None);
         let refusal = refused(apply(&mut state, efi_machine("m1", "d2", "10.1.0.2")));
         assert_eq!(refusal.detail_type, "virtax.machine.NeverReady");
-        assert!(state.images.is_empty());
+        assert!(images(&state).is_empty());
 
         let before = state.clone();
         done::<proto::Noted>(report(
@@ -5990,7 +6007,7 @@ mod tests {
         from_image(&mut state, "d4");
         let new: model::Disk = done(resolve(&mut state, "d4", ALPINE));
         assert!(!new.ready);
-        assert_eq!(state.images[0].maker, "d4");
+        assert_eq!(images(&state)[0].maker, "d4");
         assert_eq!(
             chain(&state, "d4")[0].0,
             "image-0123456789abcdef01234567-n3"
@@ -6010,10 +6027,10 @@ mod tests {
                 disk: String::from("d1"),
             })),
         ));
-        assert_eq!(state.images[0].maker, "d2");
+        assert_eq!(images(&state)[0].maker, "d2");
         made(&mut state, "d2", &alpine_says());
         assert!(disk(&state, "d2").ready);
-        assert!(state.images[0].made);
+        assert!(images(&state)[0].made);
     }
 
     #[test]
