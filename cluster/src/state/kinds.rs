@@ -270,7 +270,13 @@ held!(
     asked_on: Table<AskedOn>,
     control_applies: Table<ControlApplies>,
     members_taken: Table<TakenOf<Members>>,
-    counted: Table<Counters>;
+    counted: Table<Counters>,
+    hosts_taken: Table<TakenOf<Hosts>>,
+    zones_taken: Table<TakenOf<Zones>>,
+    certificates_taken: Table<TakenOf<Certificates>>,
+    stores_taken: Table<TakenOf<Stores>>,
+    keys_taken: Table<TakenOf<Keys>>,
+    credentials_taken: Table<TakenOf<Credentials>>;
     #[cfg(test)] tests:
     clashing: Table<Clashing>,
     numbered: Positions<Numbered>,

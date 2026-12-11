@@ -17,8 +17,7 @@ use crate::things::matching;
 impl Api {
     fn credentials(&self) -> Vec<RegistryCredential> {
         self.state()
-            .table::<virtax_cluster::state::Credentials>()
-            .in_order()
+            .taken_order::<virtax_cluster::state::Credentials>()
             .filter_map(|kept| kept.credential.clone())
             .collect()
     }
