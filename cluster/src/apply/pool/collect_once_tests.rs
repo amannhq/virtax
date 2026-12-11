@@ -2,7 +2,7 @@
 use super::*;
 use crate::apply::held;
 use crate::apply::{SETTLE, applied};
-use crate::state::Machines;
+use crate::state::{Machines, Table};
 use proto::change::Change;
 use proto::reported::Reported;
 use virtax_machine::proto as model;
@@ -63,22 +63,8 @@ fn collected_at_f18a98c6(held: &mut State, members: &HashSet<String>) -> Vec<Lay
     }
     crate::apply::images::settle(held);
     crate::apply::images::forget_unmade(held);
-    let (points, taken) = (
-        held.table::<Points>().clone(),
-        held.table::<Taken>().clone(),
-    );
-    let volumes = held.table::<Volumes>().clone();
     let layers = held.table::<Layers>().clone();
-    let images = held.table::<crate::state::Images>().clone();
-    let regions = held.table::<crate::state::Regions>().clone();
-    let referenced = Referenced::of(Referrers {
-        volumes: &volumes,
-        images: &images,
-        taken: &taken,
-        regions: &regions,
-        points: &points,
-        hidden: &carried,
-    });
+    let referenced = Walked::of(held, &carried);
     let mut last: Option<(proto::StoredLayerName, bool)> = None;
     let mut holds = |layer: &proto::StoredLayerName| match &last {
         Some((seen, held)) if seen == layer => *held,
@@ -139,7 +125,7 @@ fn collect_at_f18a98c6(state: &mut State, members: &HashSet<String>) {
 fn used_at_f18a98c6(
     places: &[proto::Segment],
     layers: &Table<Layers>,
-    referenced: &Referenced,
+    referenced: &Walked,
 ) -> Vec<bool> {
     let mut asked: HashMap<&proto::StoredLayerName, bool, Quickly> = layers
         .in_order()
@@ -227,15 +213,19 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
         .in_order()
         .map(|row| row.hidden.clone())
         .collect();
-    let volumes = start.table::<Volumes>().clone();
-    let referenced = Referenced::of(Referrers {
-        volumes: &volumes,
-        images: start.table::<crate::state::Images>(),
-        taken: start.table::<Taken>(),
-        regions: start.table::<crate::state::Regions>(),
-        points: start.table::<Points>(),
-        hidden: &carried,
-    });
+    let referenced = Walked::of(&start, &carried);
+    let counted = Referenced::of(&start);
+    for layer in crate::apply::listed_layers(&start)
+        .into_iter()
+        .filter_map(|known| known.layer.as_ref())
+        .chain(start.segments().iter().filter_map(layer_of))
+    {
+        assert_eq!(
+            counted.holds(layer),
+            referenced.holds(layer),
+            "{case}: the derived count refers to {layer:?} as the walk does"
+        );
+    }
     seen.unreferenced_layer += u64::from(
         crate::apply::listed_layers(&start)
             .into_iter()
@@ -477,4 +467,59 @@ fn a_state_with_nothing_taken_and_every_layer_referenced_is_collected_as_before(
         40,
         "both layers of every disk are kept"
     );
+}
+
+/// Which stored layers some row refers to, found by walking every kind that
+/// can: the collection's way before it read the state's derived count, kept
+/// as the oracle the count is held to.
+pub(super) struct Walked<'a> {
+    disks: HashSet<&'a str>,
+    images: &'a crate::state::Table<crate::state::Images>,
+    memory: HashSet<&'a str>,
+    states: HashSet<&'a str>,
+}
+
+impl<'a> Walked<'a> {
+    pub(super) fn of(state: &'a State, hidden: &'a [String]) -> Self {
+        let taken = state.table::<Taken>();
+        let disks = state
+            .table::<crate::state::Volumes>()
+            .in_order()
+            .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
+            .collect();
+        let memory = taken
+            .in_order()
+            .filter_map(|taken| taken.taken.as_ref())
+            .flat_map(|made| made.memory.iter())
+            .flat_map(|region| region.layers.iter().map(String::as_str))
+            .chain(
+                state
+                    .table::<crate::state::Regions>()
+                    .in_order()
+                    .flat_map(|row| row.region.layers.iter().map(String::as_str)),
+            )
+            .collect();
+        let states = state
+            .table::<Points>()
+            .in_order()
+            .map(|point| point.id.as_str())
+            .chain(taken.in_order().map(|taken| taken.point.as_str()))
+            .chain(hidden.iter().map(String::as_str))
+            .collect();
+        Self {
+            disks,
+            images: state.table::<crate::state::Images>(),
+            memory,
+            states,
+        }
+    }
+
+    pub(super) fn holds(&self, layer: &proto::StoredLayerName) -> bool {
+        match layer.name.as_ref() {
+            Some(Name::Disk(name)) => self.disks.contains(name.as_str()) || self.images.names(name),
+            Some(Name::Memory(name)) => self.memory.contains(name.as_str()),
+            Some(Name::State(point)) => self.states.contains(point.as_str()),
+            None => true,
+        }
+    }
 }
