@@ -103,8 +103,8 @@ pub use kinds::{Accounts, Feeds, Held, Holding, Tables, Unreadable};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
-    Clash, ClashOf, Cost, Cursor, Entries, Has, Index, Indexes, Kind, NoIndexes, Paged, Table,
-    Untaken, Values,
+    Changed, Clash, ClashOf, Cost, Cursor, Entries, Has, Index, Indexes, Kind, NoIndexes, Paged,
+    Pairs, Table, Untaken, Values,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
 
