@@ -14,7 +14,9 @@
 //!
 //! It prints, for each kind of change and each list, how many of the changes
 //! tried came out otherwise, with the first such change, and the lists that
-//! never decided anything. Its test (`cargo test -p virtax-cluster --example
+//! never decided anything. How many were tried grows with the generator of
+//! the tree it is built in, so it is written apart, to standard error: what
+//! it writes to standard output is what two builds compare. Its test (`cargo test -p virtax-cluster --example
 //! order`) runs one seed briefly, so that a build where it cannot run fails.
 
 #![allow(
@@ -323,15 +325,17 @@ fn main() {
     let all = tallied(&SEEDS, &RULES, steps);
     let mut deciding: BTreeSet<&'static str> = BTreeSet::new();
     let mut tried_lists: BTreeSet<&'static str> = BTreeSet::new();
-    println!("change kind | list | how | tried | outcome otherwise | state otherwise | first");
+    println!("change kind | list | how | outcome otherwise | state otherwise | first");
+    eprintln!("change kind | list | how | tried");
     for ((kind, list, how), (tried, told, state, first)) in &all {
         tried_lists.insert(list);
         if *told + *state > 0 {
             deciding.insert(list);
             println!(
-                "{kind} | {list} | {how:?} | {tried} | {told} | {state} | {}",
+                "{kind} | {list} | {how:?} | {told} | {state} | {}",
                 first.as_deref().unwrap_or_default()
             );
+            eprintln!("{kind} | {list} | {how:?} | {tried}");
         }
     }
     let never: Vec<&&str> = tried_lists.difference(&deciding).collect();
