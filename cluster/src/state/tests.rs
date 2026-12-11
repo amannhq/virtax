@@ -1120,11 +1120,14 @@ fn only_the_state_layer_reads_bytes_into_the_generated_agreed_state() {
             || relative == Path::new("cluster/src/state.rs")
             || relative == Path::new("cluster/protocol/src/lib.rs")
     };
-    let for_older_builds = Path::new("worker/try/rollout-replay/same.rs");
+    let for_older_builds = [
+        Path::new("worker/try/rollout-replay/same.rs"),
+        Path::new("cluster/tests/same-state/adapter-before-tables.rs"),
+    ];
     let mut found = Vec::new();
     for file in files {
         let relative = file.strip_prefix(workspace).expect("under it");
-        if layer(relative) || relative == for_older_builds {
+        if layer(relative) || for_older_builds.contains(&relative) {
             continue;
         }
         let text = std::fs::read_to_string(&file).expect("read");
@@ -1848,6 +1851,10 @@ fn a_state_is_made_only_from_a_literal_but_where_listed() {
         (
             "cluster/src/raft/machine/versions_tests.rs",
             "a start rest, applied to two ways",
+        ),
+        (
+            "cluster/tests/same-state/adapter-before-tables.rs",
+            "the harness's adapter for a build before tables, built there alone",
         ),
         (
             "control/bin/src/machines_held.rs",
