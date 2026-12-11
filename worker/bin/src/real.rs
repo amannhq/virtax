@@ -1933,17 +1933,7 @@ impl Cluster for Real {
     }
 
     fn point_facts(&self, point: &PointId) -> Option<crate::cluster::PointFacts> {
-        let light = self.cluster.repository().merged_light();
-        let carrier = light
-            .carried
-            .get(point.0.as_str())
-            .map_or(point.0.as_str(), String::as_str);
-        let taken = light.table::<PointsTaken>().get(&String::from(carrier));
-        let known = taken.is_some() || light.table::<Points>().get(&point.0).is_some();
-        known.then(|| crate::cluster::PointFacts {
-            taken: taken.is_some_and(|taken| taken.taken.is_some()),
-            kept_in_pool: taken.is_some_and(|taken| taken.kept),
-        })
+        facts_of(&self.cluster.repository().merged_light(), point)
     }
 
     fn placed_where(&self, id: &MachineId) -> Option<(Option<NodeName>, Phase)> {
@@ -2667,6 +2657,21 @@ fn started_with(stretches: &[Stretch], state: &State, node: &NodeName) -> Vec<St
         })
         .cloned()
         .collect()
+}
+
+/// What the cluster's view `light` says of `point`: whether it knows it, and
+/// then whether it was taken and kept, through the point it carries.
+fn facts_of(light: &Agreed, point: &PointId) -> Option<crate::cluster::PointFacts> {
+    let carrier = light
+        .carried
+        .get(point.0.as_str())
+        .map_or(point.0.as_str(), String::as_str);
+    let taken = light.table::<PointsTaken>().get(&String::from(carrier));
+    let known = taken.is_some() || light.table::<Points>().get(&point.0).is_some();
+    known.then(|| crate::cluster::PointFacts {
+        taken: taken.is_some_and(|taken| taken.taken.is_some()),
+        kept_in_pool: taken.is_some_and(|taken| taken.kept),
+    })
 }
 
 pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
@@ -3600,6 +3605,78 @@ mod tests {
                 layer: disk_name(layer),
             })),
         }
+    }
+
+    /// The cluster's view held as tables, out of key order: a point the view
+    /// holds as a point, a hidden one it holds only as taken (through the
+    /// point that carries it), and one it holds not at all.
+    fn held_points() -> Agreed {
+        let mut agreed = taken_in(
+            cluster::State {
+                carried: [("pnt_b".to_owned(), "mch_a.hidden".to_owned())].into(),
+                ..Default::default()
+            },
+            vec![
+                cluster::PointTaken {
+                    point: "mch_a.hidden".into(),
+                    taken: Some(cluster::Taken::default()),
+                    kept: true,
+                    ..Default::default()
+                },
+                cluster::PointTaken {
+                    point: "pnt_c".into(),
+                    ..Default::default()
+                },
+            ],
+        );
+        for id in ["pnt_c", "pnt_a"] {
+            let Ok(_) = agreed.put::<Points>(model::Point {
+                id: id.into(),
+                of: "mch_a".into(),
+                ready: id == "pnt_a",
+                ..Default::default()
+            });
+        }
+        agreed
+    }
+
+    #[test]
+    fn what_the_view_says_of_a_point_is_read_from_its_points_and_what_was_taken() {
+        let agreed = held_points();
+        let facts = |point: &str| facts_of(&agreed, &PointId::from(point));
+        assert_eq!(
+            facts("pnt_a"),
+            Some(crate::cluster::PointFacts {
+                taken: false,
+                kept_in_pool: false,
+            })
+        );
+        assert_eq!(
+            facts("pnt_b"),
+            Some(crate::cluster::PointFacts {
+                taken: true,
+                kept_in_pool: true,
+            }),
+            "known through the hidden point it carries"
+        );
+        assert_eq!(
+            facts("pnt_c"),
+            Some(crate::cluster::PointFacts {
+                taken: false,
+                kept_in_pool: false,
+            })
+        );
+        assert_eq!(facts("pnt_none"), None);
+    }
+
+    #[test]
+    fn the_worker_s_points_are_the_points_the_view_holds() {
+        let state = from_cluster(&held_points(), &fitted());
+        let ready: Vec<(&str, bool)> = ["pnt_a", "pnt_c"]
+            .iter()
+            .map(|id| (*id, state.points[&PointId::from(*id)].ready))
+            .collect();
+        assert_eq!(ready, [("pnt_a", true), ("pnt_c", false)]);
     }
 
     /// A memory layer that two rows of what was taken name with other sizes

@@ -22,6 +22,25 @@ fn no_such_point(point: &str) -> Status {
     )
 }
 
+/// The point `id`, as the state holds it.
+fn got(state: &virtax_cluster::state::State, id: &str) -> Result<Point, Status> {
+    state
+        .table::<Points>()
+        .get(&String::from(id))
+        .cloned()
+        .ok_or_else(|| no_such_point(id))
+}
+
+/// What waiting for the point `id` to be ready comes to in `state`: the
+/// point once it is ready or failed, its absence, or nothing yet.
+fn readied(state: &virtax_cluster::state::State, id: &str) -> Option<Result<Point, Status>> {
+    match state.table::<Points>().get(&String::from(id)) {
+        None => Some(Err(no_such_point(id))),
+        Some(point) if point.ready || point.failed.is_some() => Some(Ok(point.clone())),
+        Some(_) => None,
+    }
+}
+
 /// The points `request` asks for, in the order the state holds them.
 fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> ListAnswer {
     let points = state
@@ -43,12 +62,7 @@ impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Point>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
-        self.state()
-            .table::<Points>()
-            .get(&request.point)
-            .cloned()
-            .map(Response::new)
-            .ok_or_else(|| no_such_point(&request.point))
+        got(&self.state(), &request.point).map(Response::new)
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
@@ -73,11 +87,7 @@ impl Service for Api {
         let id = request.into_inner().point;
         self.cluster
             .repository()
-            .until(|state| match state.table::<Points>().get(&id) {
-                None => Some(Err(no_such_point(&id))),
-                Some(point) if point.ready || point.failed.is_some() => Some(Ok(point.clone())),
-                Some(_) => None,
-            })
+            .until(|state| readied(state, &id))
             .await
             .unwrap_or_else(|| Err(Status::unavailable("this node stopped")))
             .map(Response::new)

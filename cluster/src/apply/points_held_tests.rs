@@ -165,6 +165,7 @@ fn a_point_kept_marks_what_was_taken_of_it_kept_in_its_place() {
         .map(|taken| taken.kept)
         .collect();
     assert_eq!(kept, [true, false]);
+    assert_eq!(point_ids(&state), ["pnt_a", "pnt_b"], "ready in its place");
     assert!(
         state
             .table::<Points>()
@@ -240,4 +241,137 @@ fn a_disk_two_points_hold_names_the_first_in_blob_order_whatever_its_id() {
     };
     let held = model::DiskHeld::decode(refusal.detail.as_slice()).expect("its detail");
     assert_eq!(held.point, "pnt_b");
+}
+
+fn worker(name: &str) -> proto::Member {
+    proto::Member {
+        node: Some(proto::Learner {
+            kind: Some(proto::learner::Kind::Worker(proto::Worker {
+                name: String::from(name),
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    }
+}
+
+fn placed(id: &str, phase: Phase) -> proto::Placed {
+    let mut machine = proto::Placed {
+        id: String::from(id),
+        on: Some(String::from("w1")),
+        ..Default::default()
+    };
+    machine.set_phase(phase);
+    machine.set_wanted(phase);
+    machine
+}
+
+#[test]
+fn a_captured_point_goes_last_whatever_its_id() {
+    let mut state = holding(
+        proto::State {
+            members: vec![worker("w1")],
+            machines: vec![placed("mch_1", Phase::Running)],
+            ..Default::default()
+        },
+        [point("pnt_z"), point("pnt_y")],
+        [],
+    );
+    let outcome = apply_to(
+        &mut state,
+        change(Change::CaptureMachine(proto::CaptureMachine {
+            machine: String::from("mch_1"),
+            point: String::from("pnt_a"),
+            made: None,
+            described: None,
+            disks: Vec::new(),
+        })),
+    );
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    assert_eq!(point_ids(&state), ["pnt_z", "pnt_y", "pnt_a"]);
+}
+
+#[test]
+fn a_hidden_point_tied_to_its_hibernating_machine_keeps_its_place() {
+    let mut owner = placed("mch_1", Phase::Hibernated);
+    owner.from = None;
+    let mut state = holding(
+        proto::State {
+            rules: 4,
+            members: vec![worker("w1")],
+            machines: vec![owner, placed("mch_2", Phase::Running)],
+            ..Default::default()
+        },
+        [],
+        [
+            taken("mch_1.hibernate.1", "", false),
+            taken("pnt_x", "mch_2", false),
+        ],
+    );
+    let outcome = apply_to(
+        &mut state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(Reported::Taken(proto::TakenHere {
+                point: String::from("mch_1.hibernate.1"),
+                of: Some(proto::Taken::default()),
+                machine: String::new(),
+            })),
+            ..Default::default()
+        })),
+    );
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    let held: Vec<(String, String)> = state
+        .table::<Taken>()
+        .in_order()
+        .map(|taken| (taken.point.clone(), taken.machine.clone()))
+        .collect();
+    assert_eq!(
+        held,
+        [
+            (String::from("mch_1.hibernate.1"), String::from("mch_1")),
+            (String::from("pnt_x"), String::from("mch_2")),
+        ]
+    );
+}
+
+#[test]
+fn a_move_ties_what_was_taken_to_its_machine_in_its_place() {
+    let mut moving = placed("mch_1", Phase::Running);
+    moving.moving = Some(String::from("w2"));
+    let mut state = holding(
+        proto::State {
+            members: vec![worker("w1"), worker("w2")],
+            machines: vec![moving, placed("mch_2", Phase::Running)],
+            ..Default::default()
+        },
+        [],
+        [
+            taken("mch_1.move.1", "", false),
+            taken("pnt_x", "mch_2", false),
+        ],
+    );
+    let outcome = apply_to(
+        &mut state,
+        change(Change::Reported(proto::Reported {
+            reported: Some(Reported::Moved(proto::reported::Moved {
+                machine: String::from("mch_1"),
+                to: String::from("w2"),
+                from: String::from("mch_1.move.1"),
+            })),
+            ..Default::default()
+        })),
+    );
+    assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    let held: Vec<(String, String)> = state
+        .table::<Taken>()
+        .in_order()
+        .map(|taken| (taken.point.clone(), taken.machine.clone()))
+        .collect();
+    assert_eq!(
+        held,
+        [
+            (String::from("mch_1.move.1"), String::from("mch_1")),
+            (String::from("pnt_x"), String::from("mch_2")),
+        ]
+    );
 }

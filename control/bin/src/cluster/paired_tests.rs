@@ -966,3 +966,42 @@ fn points_held_in_another_order_than_their_ids_give_the_events_paired_gave() {
         .collect();
     assert_eq!(said, ["pnt_c", "pnt_d", "pnt_a"]);
 }
+
+/// Two points changed in one change are told in the order of their ids,
+/// as the pairing of two lists sorted what it gave, whatever order the
+/// state holds them in.
+#[test]
+fn two_points_changed_in_one_change_are_told_in_the_order_of_their_ids() {
+    let point = |id: &str, ready: bool| virtax_machine::proto::Point {
+        id: String::from(id),
+        of: String::from("mch_1"),
+        ready,
+        ..Default::default()
+    };
+    let before = held(
+        State::default(),
+        vec![
+            point("pnt_c", false),
+            point("pnt_b", false),
+            point("pnt_a", false),
+        ],
+    );
+    let after = held(
+        State::default(),
+        vec![
+            point("pnt_c", true),
+            point("pnt_b", false),
+            point("pnt_a", true),
+        ],
+    );
+    let now = differences(&before, &after);
+    assert_eq!(now, differences_at_d6666079(&before, &after));
+    let ready: Vec<&str> = now
+        .iter()
+        .filter_map(|what| match what {
+            event::What::PointReady(ready) => Some(ready.point.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ready, ["pnt_a", "pnt_c"]);
+}
