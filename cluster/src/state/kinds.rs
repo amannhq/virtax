@@ -192,10 +192,11 @@ pub trait Feeds: Field {
 /// A kind in [`held!`]'s list: where its holding is in [`Tables`] and where
 /// what its writes touched is in [`Touched`]. The list implements it, and
 /// nothing else does. A kind whose rows are keyed by their place in a list
-/// declares its key as any kind does: its row carries its place (a wrapper
-/// whose encoding writes the message alone, its place set by `taken_in`
-/// when a state is taken in and by its holding's writes), and `key` reads
-/// it.
+/// is a [`Field`] and no [`Kind`]: it names its key's type (the place) and
+/// has no `key` to work out from a row, since its row does not carry its
+/// place; its holding knows each row's place, answers the row of a place
+/// ([`Holding::held`]) and is written through [`State::write`], which is
+/// given the place (the test kind `Numbered` is one).
 pub trait Registered: Feeds {
     type Holding: Holding<Kind = Self>;
     fn holding(tables: &Tables) -> &Self::Holding;
@@ -207,7 +208,10 @@ pub trait Registered: Feeds {
 /// What holds a kind's rows in [`Tables`]. A [`Table`] is one; any other
 /// holding that is made from the rows a whole agreed state lists and gives
 /// them back in the order they are written joins [`held!`]'s list the same
-/// way, and is read, written and fed with every other.
+/// way. The test holding (`Positions`) shows such a holding fed, noted and
+/// written through [`State::write`] only, in memory; being read from a
+/// whole state's bytes and written back into them is first shown by the
+/// first real one, the pool's places.
 pub trait Holding: Default + PartialEq {
     type Kind: Feeds;
 

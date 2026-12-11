@@ -347,7 +347,14 @@ impl State {
         write: impl FnOnce(&mut K::Holding, Option<K::Row>) -> Option<(u64, Option<K::Row>)>,
     ) -> Option<K::Row> {
         let derived = self.fed::<K>(K::holding(&self.tables).held(&key), row.as_ref());
+        #[cfg(debug_assertions)]
+        let held = K::holding(&self.tables).held(&key).cloned();
         let (at, before) = write(K::holding_mut(&mut self.tables), row.clone())?;
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            before, held,
+            "a write replaces the row its holding had under its key, which it fed"
+        );
         self.derived = derived;
         self.touched.wrote::<K>(
             key,
