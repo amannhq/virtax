@@ -120,16 +120,6 @@ impl<'a> Segments<'a> {
         self.places.first(on, at)
     }
 
-    /// The places held or sealed for `layer`, in position order.
-    pub fn of_layer(
-        self,
-        layer: &proto::StoredLayerName,
-    ) -> impl Iterator<Item = &'a proto::Segment> + use<'a> {
-        self.places
-            .on::<ByLayer>(&LayerKey::of(layer))
-            .map(|(_, segment)| segment)
-    }
-
     /// Whether any place is held or sealed for `layer`.
     pub fn has_layer(self, layer: &proto::StoredLayerName) -> bool {
         self.places.count::<ByLayer>(&LayerKey::of(layer)) > 0

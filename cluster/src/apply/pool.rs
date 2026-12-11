@@ -205,6 +205,8 @@ mod given_back_tests;
 mod indexed_tests;
 #[cfg(test)]
 mod local_tests;
+#[cfg(test)]
+mod rules_tests;
 mod segments;
 
 pub use segments::{Counts, Segments};

@@ -104,5 +104,5 @@ fn the_collection_reads_the_places_of_layers_nothing_refers_to_and_walks_only_th
         one.fits(8, 1),
         "a layer nothing refers to: its places read and freed, no other: {one:?}"
     );
-    assert!(collected.segments().of_layer(&disk("d7")).next().is_none());
+    assert!(collected.segments().on_layer(&disk("d7")).next().is_none());
 }
