@@ -56,10 +56,8 @@ fn main() -> std::io::Result<()> {
         rules,
         machines,
         disks,
-        points,
         volumes,
         layers,
-        taken,
         regions,
         image_names
     );

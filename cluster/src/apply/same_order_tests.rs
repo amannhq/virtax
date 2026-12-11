@@ -27,11 +27,14 @@ fn waiting_on_a_failed_point(carried: &[&str]) -> State {
         ready: false,
         ..point("h")
     });
-    let mut state = State::from(proto::State {
-        machines: vec![machine],
+    let mut state = crate::state::points::holding(
+        proto::State {
+            machines: vec![machine],
+            ..Default::default()
+        },
         points,
-        ..Default::default()
-    });
+        [],
+    );
     for point in carried {
         let _ = state.put::<Carried>(CarriedPoint::new(String::from(*point), String::from("h")));
     }

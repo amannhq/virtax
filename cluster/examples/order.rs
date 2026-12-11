@@ -126,10 +126,8 @@ lists!(
     rest:
     machines,
     disks,
-    points,
     volumes,
     layers,
-    taken,
     regions,
 );
 
@@ -336,7 +334,7 @@ mod tests {
 
     #[test]
     fn the_order_run_runs_and_reorders_every_held_kind() {
-        let all = super::tallied(&[7, 29, 74, 141, 172, 333, 364], &[4], 300);
+        let all = super::tallied(&[5, 7, 29, 74, 141, 172, 333, 364], &[4], 300);
         let tried: usize = all.values().map(|(tried, ..)| tried).sum();
         assert!(tried > 1_000, "the order run tried {tried} reorders");
         let maps_tried = all.keys().any(|(_, list, _)| *list == "(maps)");

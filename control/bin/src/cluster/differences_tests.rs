@@ -5,7 +5,7 @@ use virtax_cluster::proto::{
 };
 use virtax_cluster::state::{
     CallOff, CallsOff, Certificates, ControlBuild, ControlBuilds, Credentials, Gateways, Held,
-    Hosts, Members, Networks, Ports, State, Stores, Zones,
+    Hosts, Members, Networks, Points, Ports, State, Stores, Zones,
 };
 use virtax_control_api::cluster::changed::Of;
 
@@ -192,10 +192,6 @@ fn everything() -> State {
                 id: String::from("dsk_1"),
                 ..Default::default()
             }],
-            points: vec![virtax_machine::proto::Point {
-                id: String::from("pnt_1"),
-                ..Default::default()
-            }],
             ..Default::default()
         }),
         vec![member],
@@ -244,6 +240,10 @@ fn everything() -> State {
             })
             .is_ok()
     );
+    let Ok(_) = state.put::<Points>(virtax_machine::proto::Point {
+        id: String::from("pnt_1"),
+        ..Default::default()
+    });
     state
 }
 
@@ -354,7 +354,11 @@ fn a_change_of_any_part_of_a_thing_is_said() {
         (
             Of::Point,
             "pnt_1",
-            Box::new(|s| s.points[0].name = String::from("before")),
+            Box::new(|s| {
+                s.update::<Points, _>(&String::from("pnt_1"), |point| {
+                    point.name = String::from("before");
+                });
+            }),
         ),
         (
             Of::Machine,

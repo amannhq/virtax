@@ -37,8 +37,8 @@ fn before(old: &mut Old) {
         .collect();
     let unready: HashSet<String> = old
         .rest
-        .points
-        .iter()
+        .table::<Points>()
+        .in_order()
         .filter(|point| !point.ready)
         .map(|point| point.id.clone())
         .collect();
@@ -54,10 +54,10 @@ fn before(old: &mut Old) {
     }
     let members: HashSet<String> = members(&old.rest).into_iter().map(String::from).collect();
     let mut places: Vec<proto::Segment> = old.rest.segments().iter().cloned().collect();
-    let state = old.rest.agreed_mut();
+    let state: &mut State = &mut old.rest;
     let points: HashSet<String> = state
-        .points
-        .iter()
+        .table::<Points>()
+        .in_order()
         .map(|point| point.id.clone())
         .chain(carried.iter().cloned())
         .collect();
@@ -70,15 +70,23 @@ fn before(old: &mut Old) {
         .machines
         .iter()
         .any(|machine| machine.moving.is_some());
-    state.taken.retain(|taken| {
-        points.contains(&taken.point)
-            || (moving && taken.machine.is_empty())
-            || (!taken.machine.is_empty() && machines.contains(&taken.machine))
-            || state
-                .machines
-                .iter()
-                .any(|machine| machine.from.as_deref() == Some(taken.point.as_str()))
-    });
+    let gone: Vec<String> = state
+        .table::<Taken>()
+        .in_order()
+        .filter(|taken| {
+            !(points.contains(&taken.point)
+                || (moving && taken.machine.is_empty())
+                || (!taken.machine.is_empty() && machines.contains(&taken.machine))
+                || state
+                    .machines
+                    .iter()
+                    .any(|machine| machine.from.as_deref() == Some(taken.point.as_str())))
+        })
+        .map(|taken| taken.point.clone())
+        .collect();
+    for point in gone {
+        state.delete::<Taken>(&point);
+    }
     old_images::settle(state, &mut old.images, &old.making, &places);
     old_images::forget_unmade(state, &mut old.images, &old.making);
     let referenced = OldReferenced::of(state, &old.images, &carried);
@@ -294,7 +302,7 @@ struct OldReferenced {
 }
 
 impl OldReferenced {
-    fn of(state: &proto::State, images: &[proto::ImageLayer], carried: &[String]) -> Self {
+    fn of(state: &State, images: &[proto::ImageLayer], carried: &[String]) -> Self {
         let disks = state
             .volumes
             .iter()
@@ -302,8 +310,8 @@ impl OldReferenced {
             .chain(images.iter().map(|image| image.layer.clone()))
             .collect();
         let memory = state
-            .taken
-            .iter()
+            .table::<Taken>()
+            .in_order()
             .filter_map(|taken| taken.taken.as_ref())
             .flat_map(|made| made.memory.iter())
             .flat_map(|region| region.layers.iter().cloned())
@@ -315,10 +323,15 @@ impl OldReferenced {
             )
             .collect();
         let states = state
-            .points
-            .iter()
+            .table::<Points>()
+            .in_order()
             .map(|point| point.id.clone())
-            .chain(state.taken.iter().map(|taken| taken.point.clone()))
+            .chain(
+                state
+                    .table::<Taken>()
+                    .in_order()
+                    .map(|taken| taken.point.clone()),
+            )
             .chain(carried.iter().cloned())
             .collect();
         Self {
@@ -497,8 +510,9 @@ fn state(dice: &mut Dice) -> Old {
         }
     }
     state.image_names = dice.roll(5);
+    let (mut points, mut taken) = (Vec::new(), Vec::<proto::PointTaken>::new());
     for _ in 0..dice.roll(3) {
-        state.taken.push(proto::PointTaken {
+        taken.push(proto::PointTaken {
             point: String::from(dice.of(&POINTS)),
             taken: dice.chance(70).then(|| proto::Taken {
                 memory: vec![proto::MemoryRegion {
@@ -519,7 +533,7 @@ fn state(dice: &mut Dice) -> Old {
         });
     }
     for _ in 0..dice.roll(3) {
-        state.points.push(virtax_machine::proto::Point {
+        points.push(virtax_machine::proto::Point {
             id: String::from(dice.of(&POINTS)),
             ready: dice.chance(50),
             ..Default::default()
@@ -545,8 +559,12 @@ fn state(dice: &mut Dice) -> Old {
             ..Default::default()
         });
     }
+    let mut ids = HashSet::new();
+    points.retain(|point: &virtax_machine::proto::Point| ids.insert(point.id.clone()));
+    let mut ids = HashSet::new();
+    taken.retain(|taken| ids.insert(taken.point.clone()));
     Old {
-        rest: state.with_places(places),
+        rest: crate::state::points::holding_in(state, points, taken).with_places(places),
         images,
         making,
     }

@@ -7,7 +7,7 @@ use virtax_cluster::proto::{
 };
 use virtax_cluster::state::{
     CallOff, CallsOff, Certificates, ControlBuild, ControlBuilds, Credentials, Gateways, Held,
-    Hosts, Members, Networks, Ports, State, Stores, Zones,
+    Hosts, Members, Networks, Points, Ports, State, Stores, Zones,
 };
 
 /// A kind's rows in blob order, as the list of the agreed state held them.
@@ -38,6 +38,22 @@ fn set_members(state: &mut State, members: Vec<Member>) {
     }
     for member in members {
         let Ok(_) = state.put::<Members>(member);
+    }
+}
+
+/// The points of `state` in blob order, as the list was.
+fn points_of(state: &State) -> Vec<virtax_machine::proto::Point> {
+    state.table::<Points>().in_order().cloned().collect()
+}
+
+/// `state` with its points replaced by `points`, put in their order: the
+/// points' blob order is theirs, whatever the order of their ids.
+fn set_points(state: &mut State, points: Vec<virtax_machine::proto::Point>) {
+    for point in points_of(state) {
+        state.delete::<Points>(&point.id);
+    }
+    for point in points {
+        let Ok(_) = state.put::<Points>(point);
     }
 }
 
@@ -176,9 +192,10 @@ fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
         }));
     }
 
+    let (before_points, after_points) = (points_of(before), points_of(after));
     let (old, new) = (
-        by_id_at_d6666079(&before.points, |p| &p.id),
-        by_id_at_d6666079(&after.points, |p| &p.id),
+        by_id_at_d6666079(&before_points, |p| &p.id),
+        by_id_at_d6666079(&after_points, |p| &p.id),
     );
     for (id, point) in &new {
         match old.get(id) {
@@ -465,7 +482,7 @@ fn state(dice: &mut Dice) -> State {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "pnt");
-        state.points.push(virtax_machine::proto::Point {
+        let Ok(_) = state.put::<Points>(virtax_machine::proto::Point {
             id,
             of: format!("mch_{}", dice.roll(4)),
             ready: dice.chance(50),
@@ -609,9 +626,10 @@ fn changed(dice: &mut Dice, before: &State) -> State {
             _ => disk.size += 1,
         },
     );
+    let mut points = points_of(&after);
     shake(
         dice,
-        &mut after.points,
+        &mut points,
         |dice| virtax_machine::proto::Point {
             id: fresh("pnt")(dice),
             of: String::from("mch_1"),
@@ -623,6 +641,7 @@ fn changed(dice: &mut Dice, before: &State) -> State {
             _ => point.of.push('x'),
         },
     );
+    set_points(&mut after, points);
     let mut networks = rows::<Networks>(&after);
     shake(
         dice,
@@ -970,4 +989,87 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
         }
     }
     assert!(told > 1_000, "only {told} changes told anything");
+}
+
+/// Points held in an order other than their ids' give the events the
+/// pairing of two lists gave: what is new, ready, changed and gone.
+#[test]
+fn points_held_in_another_order_than_their_ids_give_the_events_paired_gave() {
+    let point = |id: &str, ready: bool| virtax_machine::proto::Point {
+        id: String::from(id),
+        of: String::from("mch_1"),
+        ready,
+        ..Default::default()
+    };
+    let mut before = State::default();
+    set_points(
+        &mut before,
+        vec![
+            point("pnt_c", false),
+            point("pnt_a", false),
+            point("pnt_b", false),
+        ],
+    );
+    let mut after = State::default();
+    set_points(
+        &mut after,
+        vec![
+            point("pnt_d", false),
+            point("pnt_c", true),
+            point("pnt_b", false),
+        ],
+    );
+    let now = differences(&before, &after);
+    assert_eq!(now, differences_at_d6666079(&before, &after));
+    let said: Vec<&str> = now
+        .iter()
+        .filter_map(|what| match what {
+            event::What::PointCaptured(captured) => Some(captured.point.as_str()),
+            event::What::PointReady(ready) => Some(ready.point.as_str()),
+            event::What::PointRemoved(removed) => Some(removed.point.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, ["pnt_c", "pnt_d", "pnt_a"]);
+}
+
+/// Two points changed in one change are told in the order of their ids,
+/// as the pairing of two lists sorted what it gave, whatever order the
+/// state holds them in.
+#[test]
+fn two_points_changed_in_one_change_are_told_in_the_order_of_their_ids() {
+    let point = |id: &str, ready: bool| virtax_machine::proto::Point {
+        id: String::from(id),
+        of: String::from("mch_1"),
+        ready,
+        ..Default::default()
+    };
+    let mut before = State::default();
+    set_points(
+        &mut before,
+        vec![
+            point("pnt_c", false),
+            point("pnt_b", false),
+            point("pnt_a", false),
+        ],
+    );
+    let mut after = State::default();
+    set_points(
+        &mut after,
+        vec![
+            point("pnt_c", true),
+            point("pnt_b", false),
+            point("pnt_a", true),
+        ],
+    );
+    let now = differences(&before, &after);
+    assert_eq!(now, differences_at_d6666079(&before, &after));
+    let ready: Vec<&str> = now
+        .iter()
+        .filter_map(|what| match what {
+            event::What::PointReady(ready) => Some(ready.point.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ready, ["pnt_a", "pnt_c"]);
 }

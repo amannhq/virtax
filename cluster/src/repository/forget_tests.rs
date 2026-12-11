@@ -7,7 +7,7 @@ use super::{Change, Repository, of_the_pool};
 use crate::apply;
 use crate::proto;
 use crate::raft::Shared;
-use crate::state::{Accounts, Carried, PointsOn, PoolSizes, Pools, State};
+use crate::state::{Accounts, Carried, Points, PointsOn, PoolSizes, Pools, State, Taken};
 
 fn account(issuer: &str, credential: u8) -> Change {
     Change {
@@ -126,8 +126,14 @@ fn differs(view: &State, want: &State, what: &str) {
     if view.table::<crate::state::Networks>() != want.table::<crate::state::Networks>() {
         println!("rv: {what}: differs in networks");
     }
+    if view.table::<Points>() != want.table::<Points>() {
+        println!("rv: {what}: differs in points");
+    }
+    if view.table::<Taken>() != want.table::<Taken>() {
+        println!("rv: {what}: differs in taken");
+    }
     part!(
-        machines, disks, points, volumes, layers, taken, regions
+        machines, disks, volumes, layers, regions
     );
     macro_rules! table {
         ($($kind:ident),*) => { $( if view.table::<$kind>() != want.table::<$kind>() { println!("rv: {what}: differs in {}", stringify!($kind)); } )* };

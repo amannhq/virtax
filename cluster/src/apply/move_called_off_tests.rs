@@ -198,7 +198,10 @@ fn a_move_called_off_at_the_switch_gives_back_what_was_taken_for_it() {
         "the machine runs on where it was"
     );
     assert!(
-        state.taken.iter().all(|taken| taken.point != "m1.move.1"),
+        state
+            .table::<Taken>()
+            .in_order()
+            .all(|taken| taken.point != "m1.move.1"),
         "its taking is dropped"
     );
     assert!(free_at(&state, 0), "its state is given back to the pool");
@@ -216,6 +219,11 @@ fn a_late_call_off_of_a_move_that_went_through_keeps_the_point_the_machine_carri
         }),
     ));
     called_off(&mut state);
-    assert!(state.taken.iter().any(|taken| taken.point == "m1.move.1"));
+    assert!(
+        state
+            .table::<Taken>()
+            .in_order()
+            .any(|taken| taken.point == "m1.move.1")
+    );
     assert!(!free_at(&state, 0));
 }

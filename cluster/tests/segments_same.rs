@@ -28,6 +28,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to as apply};
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
+use virtax_cluster::state::{State, Taken};
 use virtax_machine::proto as model;
 
 struct Dice(u64);
@@ -718,17 +719,20 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
 
 /// The parts of `state` that hold no map, as a state of their own, as
 /// `apply_log` digests them: a map is encoded in no set order.
-fn without_maps(state: &virtax_cluster::state::State) -> virtax_cluster::state::State {
-    virtax_cluster::state::State::from_ordered(
+fn without_maps(state: &State) -> State {
+    let mut parts = State::from_ordered(
         proto::State {
             layers: state.layers.clone(),
             volumes: state.volumes.clone(),
-            taken: state.taken.clone(),
             regions: state.regions.clone(),
             ..Default::default()
         },
         state.segments().iter().cloned(),
-    )
+    );
+    for taken in state.table::<Taken>().in_order() {
+        let Ok(_) = parts.put::<Taken>(taken.clone());
+    }
+    parts
 }
 
 const STEPS: usize = 1_200;

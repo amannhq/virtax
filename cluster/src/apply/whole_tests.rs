@@ -448,24 +448,22 @@ fn sealed_state() -> Option<Use> {
 
 /// Point p1 whose state has the places `segments`.
 fn point_with(segments: Vec<proto::Segment>) -> State {
-    State::from_ordered(
-        proto::State {
-            points: vec![model::Point {
-                id: String::from("p1"),
-                ..Default::default()
-            }],
-            volumes: vec![proto::Volume {
-                name: String::from("d2"),
-                size: 1 << 30,
-                chain: vec![chain_layer("other", Is::Live)],
-                open: Some(String::from("w1")),
-                held: Some(String::from("w1")),
-                left: None,
-            }],
-            ..Default::default()
-        },
-        segments,
-    )
+    let rest = proto::State {
+        volumes: vec![proto::Volume {
+            name: String::from("d2"),
+            size: 1 << 30,
+            chain: vec![chain_layer("other", Is::Live)],
+            open: Some(String::from("w1")),
+            held: Some(String::from("w1")),
+            left: None,
+        }],
+        ..Default::default()
+    };
+    let point = model::Point {
+        id: String::from("p1"),
+        ..Default::default()
+    };
+    crate::state::points::holding(rest, [point], []).with_places(segments)
 }
 
 fn kept_both(state: &State, report: &proto::Change) -> (State, State) {
@@ -481,7 +479,10 @@ fn kept_both(state: &State, report: &proto::Change) -> (State, State) {
         "never refused: {outcome:?}"
     );
     for state in [&third, &fourth] {
-        assert!(state.points[0].ready, "the point is kept");
+        assert!(
+            state.table::<Points>().in_order().next().unwrap().ready,
+            "the point is kept"
+        );
     }
     (third, fourth)
 }

@@ -333,7 +333,12 @@ fn a_capture_the_door_let_through_is_refused_under_the_fourth_rules_when_a_switc
     let (third, refusal) =
         third_and_fourth(&state, &captured, |state| capture_refused(state, "m1"));
     not_let_go_by(&refusal, "w1");
-    assert!(third.points.iter().any(|point| point.id == "p1"));
+    assert!(
+        third
+            .table::<Points>()
+            .in_order()
+            .any(|point| point.id == "p1")
+    );
 }
 
 fn held(by: &str, layer: &str, at: u64) -> proto::Segment {
@@ -504,8 +509,8 @@ fn running() -> State {
 
 fn point<'a>(state: &'a State, id: &str) -> &'a model::Point {
     state
-        .points
-        .iter()
+        .table::<Points>()
+        .in_order()
         .find(|point| point.id == id)
         .expect("the point")
 }
@@ -575,7 +580,10 @@ fn a_taken_point_the_leader_let_through_is_refused_under_the_fourth_rules_when_i
         third_and_fourth(&state, &taken("p1"), |state| taken_of_failed(state, "p1"));
     assert_eq!(refusal.detail_type, "virtax.machine.PointFailed");
     assert!(
-        third.taken.iter().any(|known| known.point == "p1"),
+        third
+            .table::<Taken>()
+            .in_order()
+            .any(|known| known.point == "p1"),
         "the third rules record a failed point as taken, as every build before did"
     );
 }

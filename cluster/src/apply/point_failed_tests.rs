@@ -175,7 +175,11 @@ fn stop(state: &mut State, machine: &str) {
 }
 
 fn point<'a>(state: &'a State, id: &str) -> &'a model::Point {
-    state.points.iter().find(|point| point.id == id).unwrap()
+    state
+        .table::<Points>()
+        .in_order()
+        .find(|point| point.id == id)
+        .unwrap()
 }
 
 fn running() -> State {
@@ -199,7 +203,12 @@ fn a_point_whose_machine_stops_before_its_state_is_kept_fails_says_why_and_start
         failed.failed.as_deref(),
         Some("its machine stopped before the point's state was kept")
     );
-    assert!(state.taken.iter().all(|taken| taken.point != "p1"));
+    assert!(
+        state
+            .table::<Taken>()
+            .in_order()
+            .all(|taken| taken.point != "p1")
+    );
     assert!(
         matches!(
             state

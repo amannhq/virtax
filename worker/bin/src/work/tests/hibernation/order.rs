@@ -156,8 +156,8 @@ async fn a_layer_saved_for_a_hibernation_called_off_stays_named_by_the_machine_a
             .repository()
             .agreed()
             .1
-            .taken
-            .iter()
+            .table::<PointsTaken>()
+            .in_order()
             .any(|taken| taken.machine == "mch-saved-off")
         {
             tokio::time::sleep(Duration::from_millis(20)).await;

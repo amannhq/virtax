@@ -237,11 +237,11 @@ fn a_point_and_its_disks_are_ready_once_all_of_it_is_in_the_pool() {
     whole(&mut state, Name::Memory(String::from("m1.a")));
     done::<proto::Noted>(report(&mut state, Reported::Kept(String::from("p1"))));
     assert!(
-        !state.points[0].ready,
+        !state.table::<Points>().in_order().next().unwrap().ready,
         "the frozen disk layer is not in the pool yet"
     );
     whole(&mut state, Name::Disk(String::from("d1-live")));
-    assert!(state.points[0].ready);
+    assert!(state.table::<Points>().in_order().next().unwrap().ready);
     assert!(disk_of(&state, "p1-disk").ready);
 }
 
@@ -279,11 +279,11 @@ fn a_point_of_a_hibernated_machine_has_its_own_id_carries_what_the_hibernation_k
     );
     let again = capture(&mut state, "p10");
     assert_eq!(again.id, "p10");
-    assert_eq!(state.points.len(), 2);
+    assert_eq!(state.table::<Points>().len(), 2);
     assert!(
         state
-            .points
-            .iter()
+            .table::<Points>()
+            .in_order()
             .all(|point| point.id != "m1.hibernate.1"),
         "the machine keeps its own hidden point"
     );
@@ -304,8 +304,8 @@ fn a_point_of_a_hibernated_machine_has_its_own_id_carries_what_the_hibernation_k
     ));
     assert!(
         state
-            .taken
-            .iter()
+            .table::<Taken>()
+            .in_order()
             .any(|taken| taken.point == "m1.hibernate.1")
     );
 }

@@ -138,10 +138,8 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     let rest = proto::State {
         machines: one(),
         disks: one(),
-        points: one(),
         volumes: one(),
         layers: one(),
-        taken: one(),
         regions: one(),
         image_names: 3,
         rules: 4,
@@ -266,6 +264,11 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
                 .encode_to_vec(),
             ],
         ),
+        (
+            "points",
+            vec![virtax_machine::proto::Point::default().encode_to_vec()],
+        ),
+        ("taken", vec![proto::PointTaken::default().encode_to_vec()]),
         ("making", vec![proto::Making::default().encode_to_vec()]),
         ("images", vec![proto::ImageLayer::default().encode_to_vec()]),
         (

@@ -1103,7 +1103,12 @@ fn a_point_of_a_hibernated_machine_waits_for_its_worker_to_let_its_disks_go() {
     dropped(&mut state, "w1", 4, "d1");
     dropped(&mut state, "w1", 5, "d2");
     done(apply(&mut state, capture()));
-    assert!(state.points.iter().any(|point| point.id == "p1"));
+    assert!(
+        state
+            .table::<Points>()
+            .in_order()
+            .any(|point| point.id == "p1")
+    );
 }
 
 /// The volumes looked at for an operator: those of a disk, or those whose

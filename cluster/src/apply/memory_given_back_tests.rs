@@ -249,7 +249,10 @@ fn a_replaced_layer_a_point_or_another_machine_has_under_it_stays() {
         })),
     );
     assert!(
-        state.points.iter().any(|point| point.id == "p1"),
+        state
+            .table::<Points>()
+            .in_order()
+            .any(|point| point.id == "p1"),
         "the point is captured"
     );
     done::<proto::Noted>(report(

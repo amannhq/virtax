@@ -172,8 +172,8 @@ fn generated(history: usize, pool: usize) -> State {
             layers,
         });
     }
-    let points = POINTS * history;
-    for at in 0..points {
+    let (mut points, mut taken) = (Vec::new(), Vec::new());
+    for at in 0..POINTS * history {
         let id = format!("pnt_{at:020x}");
         let of = &state.machines[at % machines];
         let disks: Vec<String> = blocks(of.shape.as_ref())
@@ -181,7 +181,7 @@ fn generated(history: usize, pool: usize) -> State {
             .collect();
         let memory = format!("mem_p{at:011x}00000000");
         memory_layers.push(memory.clone());
-        state.taken.push(proto::PointTaken {
+        taken.push(proto::PointTaken {
             point: id.clone(),
             taken: Some(proto::Taken {
                 memory: vec![proto::MemoryRegion {
@@ -201,7 +201,7 @@ fn generated(history: usize, pool: usize) -> State {
             kept: true,
             machine: of.id.clone(),
         });
-        state.points.push(model::Point {
+        points.push(model::Point {
             id,
             of: of.id.clone(),
             ready: true,
@@ -235,10 +235,9 @@ fn generated(history: usize, pool: usize) -> State {
         sealed.extend((0..SEALED_PER_MEMORY_LAYER).map(|_| named(Name::Memory(layer.clone()))));
     }
     sealed.extend(
-        state
-            .points
+        points
             .iter()
-            .map(|point| named(Name::State(point.id.clone()))),
+            .map(|point: &model::Point| named(Name::State(point.id.clone()))),
     );
     let mut places = Vec::new();
     let segments = (SEGMENTS * pool).max(sealed.len());
@@ -255,7 +254,12 @@ fn generated(history: usize, pool: usize) -> State {
             r#use: Some(r#use),
         });
     }
-    let mut state = crate::state::members::with_members(state, members).with_places(places);
+    let mut state = crate::state::points::holding_in(
+        crate::state::members::with_members(state, members),
+        points,
+        taken,
+    )
+    .with_places(places);
     for image in images {
         let Ok(_) = state.put::<crate::state::Images>(image);
     }
@@ -316,8 +320,8 @@ fn measure_apply_against_the_state_s_size() {
             encoded.len(),
             state.volumes.len(),
             state.layers.len(),
-            state.points.len(),
-            state.taken.len(),
+            state.table::<Points>().len(),
+            state.table::<Taken>().len(),
             state.segments().len(),
         );
         let mut rows: Vec<(String, (Duration, Duration))> = vec![(

@@ -96,17 +96,6 @@ fn agreed() -> State {
             layer: Some(disk_layer("l0")),
             ..Default::default()
         }],
-        points: vec![model::Point {
-            id: String::from("p1"),
-            of: String::from("m1"),
-            ..Default::default()
-        }],
-        taken: vec![proto::PointTaken {
-            point: String::from("p1"),
-            taken: Some(proto::Taken::default()),
-            kept: false,
-            machine: String::from("m1"),
-        }],
         ..Default::default()
     })
     .with_places(vec![
@@ -120,7 +109,18 @@ fn agreed() -> State {
         incarnation: 5,
         sequence: 9,
     });
-    state
+    let point = model::Point {
+        id: String::from("p1"),
+        of: String::from("m1"),
+        ..Default::default()
+    };
+    let taken = proto::PointTaken {
+        point: String::from("p1"),
+        taken: Some(proto::Taken::default()),
+        kept: false,
+        machine: String::from("m1"),
+    };
+    crate::state::points::holding_in(state, [point], [taken])
 }
 
 /// The report naming the written place `at`: as w1 registers it, with no

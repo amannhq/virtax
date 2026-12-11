@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio_stream::StreamExt;
 use virtax_cluster::proto as cluster;
+use virtax_cluster::state::{Points, Taken as PointsTaken};
 use virtax_cluster::{Cluster as Nodes, Common, Learner, Node, NodeAddress, NodeName, ports};
 use virtax_host_module::Pages;
 use virtax_machine::Bytes;
@@ -885,7 +886,10 @@ impl Staged {
             .find(|placed| placed.id == machine)
             .map(cluster::Placed::wanted);
         wanted == Some(model::Phase::Running)
-            && !agreed.taken.iter().any(|taken| taken.machine == machine)
+            && !agreed
+                .table::<PointsTaken>()
+                .in_order()
+                .any(|taken| taken.machine == machine)
     }
 
     /// What the cluster says of the last move or hibernation of `machine`
@@ -1158,8 +1162,8 @@ async fn a_hibernation_called_off_leaves_the_machine_running_and_a_later_one_goe
             .repository()
             .agreed()
             .1
-            .taken
-            .iter()
+            .table::<PointsTaken>()
+            .in_order()
             .any(|taken| taken.machine == "mch-off")
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1223,8 +1227,8 @@ async fn a_hibernation_called_off_after_its_state_was_kept_leaves_no_point_and_a
             .repository()
             .agreed()
             .1
-            .taken
-            .iter()
+            .table::<PointsTaken>()
+            .in_order()
             .any(|taken| taken.machine == "mch-kept-off" && taken.kept)
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1262,8 +1266,8 @@ async fn a_hibernation_called_off_after_its_state_was_kept_leaves_no_point_and_a
             .repository()
             .agreed()
             .1
-            .taken
-            .iter()
+            .table::<PointsTaken>()
+            .in_order()
             .any(|taken| taken.machine == "mch-kept-off")
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1672,8 +1676,8 @@ impl Staged {
                 .repository()
                 .agreed()
                 .1
-                .points
-                .iter()
+                .table::<Points>()
+                .in_order()
                 .any(|found| found.id == point && found.ready)
             {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1917,8 +1921,8 @@ async fn a_point_asked_for_while_the_worker_is_two_layers_behind_is_taken_and_ev
             let (_, agreed) = staged.control.repository().agreed();
             let disk = |id: &str| agreed.disks.iter().any(|disk| disk.id == id && disk.ready);
             let point = agreed
-                .points
-                .iter()
+                .table::<Points>()
+                .in_order()
                 .any(|point| point.id == "pnt-behind" && point.ready);
             if point && disk("dsk-behind-1") && disk("dsk-behind-2") {
                 return;
@@ -2212,8 +2216,8 @@ async fn a_failed_point_and_the_machine_started_again(
             .repository()
             .agreed()
             .1
-            .points
-            .iter()
+            .table::<Points>()
+            .in_order()
             .find(|point| point.id == point_name)
             .and_then(|point| point.failed.clone())
     };
@@ -2306,13 +2310,16 @@ async fn a_failed_point_and_the_machine_started_again(
     );
     let (_, agreed) = staged.control.repository().agreed();
     assert!(
-        !agreed.taken.iter().any(|taken| taken.point == point_name),
+        !agreed
+            .table::<PointsTaken>()
+            .in_order()
+            .any(|taken| taken.point == point_name),
         "nothing is reported taken for it"
     );
     assert!(
         !agreed
-            .points
-            .iter()
+            .table::<Points>()
+            .in_order()
             .any(|point| point.id == point_name && point.ready),
         "it never becomes ready"
     );

@@ -621,6 +621,95 @@ fn a_row_of_each_kind() -> Vec<Change> {
     .collect()
 }
 
+/// A machine on `worker-9` (joined before, and never running) captured at
+/// point `pnt-1`, which it reports taken: the changes that make a point and
+/// what was taken of it.
+fn captured_and_taken() -> Vec<Change> {
+    use virtax_cluster::proto;
+    use virtax_cluster::proto::reported::Reported;
+    use virtax_machine::proto as model;
+    let reported = |reported: Reported| {
+        change::Change::Reported(proto::Reported {
+            reported: Some(reported),
+            ..Default::default()
+        })
+    };
+    [
+        change::Change::CreateNetwork(CreateNetwork {
+            id: String::from("net-1"),
+            made: None,
+            described: None,
+            range: None,
+        }),
+        change::Change::CreateDisk(proto::CreateDisk {
+            id: String::from("dsk-1"),
+            made: None,
+            size: 1 << 30,
+            described: None,
+            live: String::from("dsk-1-live"),
+            base: String::from("dsk-1-base"),
+        }),
+        reported(Reported::Ready(proto::ReadyDisk {
+            disk: String::from("dsk-1"),
+            size: 0,
+            says: None,
+        })),
+        change::Change::CreateMachine(proto::CreateMachine {
+            id: String::from("mch-1"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Efi(model::FromEfi {
+                    disk: String::from("dsk-1"),
+                    size: Some(model::Size {
+                        cpus: 2,
+                        memory: 1 << 30,
+                        most: None,
+                    }),
+                })),
+            }),
+            described: None,
+            devices: vec![proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                    name: String::from("eth0"),
+                    network: String::from("net-1"),
+                    address: String::from("10.1.0.2"),
+                    egress: None,
+                    names: Vec::new(),
+                    pick_from: String::new(),
+                    kept: Vec::new(),
+                })),
+            }],
+            on: String::from("worker-9"),
+        }),
+        reported(Reported::Transition(proto::Transition {
+            machine: String::from("mch-1"),
+            to: model::Phase::Running as i32,
+            on: String::new(),
+        })),
+        change::Change::CaptureMachine(proto::CaptureMachine {
+            machine: String::from("mch-1"),
+            point: String::from("pnt-1"),
+            made: None,
+            described: None,
+            disks: vec![proto::CapturedDisk {
+                name: String::from(virtax_cluster::apply::BOOT_BLOCK),
+                disk: String::from("dsk-2"),
+                live: String::from("dsk-2-live"),
+            }],
+        }),
+        reported(Reported::Taken(proto::TakenHere {
+            point: String::from("pnt-1"),
+            of: Some(proto::Taken::default()),
+            machine: String::new(),
+        })),
+    ]
+    .into_iter()
+    .map(|change| Change {
+        change: Some(change),
+    })
+    .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -696,6 +785,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             propose(&control.cluster, join).await;
         }
         for change in public() {
+            propose(&control.cluster, change).await;
+        }
+        for change in captured_and_taken() {
             propose(&control.cluster, change).await;
         }
         for disk in ["dsk-a", "dsk-b"] {
@@ -785,6 +877,18 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             members(&learned),
             members(&leader),
             "the snapshot carried every member, in join order"
+        );
+        let points = |state: &virtax_cluster::state::State| {
+            (
+                state.table::<virtax_cluster::state::Points>().len(),
+                state.table::<virtax_cluster::state::Taken>().len(),
+            )
+        };
+        assert_eq!(points(&leader), (1, 1));
+        assert_eq!(
+            points(&learned),
+            points(&leader),
+            "the snapshot carried the point and what was taken of it"
         );
         assert!(
             *learned == *leader,

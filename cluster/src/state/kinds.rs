@@ -17,6 +17,7 @@ use super::listed::Listed;
 use super::members::Members;
 use super::networks::{Gateways, Listeners, Networks, Ports, Ranges};
 use super::places::PoolPlaces;
+use super::points::{Points, Taken};
 use super::table::{Field, Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
 use crate::proto;
@@ -199,6 +200,7 @@ macro_rules! held {
 held!(
     members: Table<Members>,
     networks: Table<Networks>,
+    points: Table<Points>,
     ranges: Table<Ranges>,
     ports: Table<Ports>,
     gateways: Table<Gateways>,
@@ -211,6 +213,7 @@ held!(
     challenges: Table<Challenges>,
     accounts: Table<Accounts>,
     segments: Listed<PoolPlaces>,
+    taken: Table<Taken>,
     sessions: Table<Sessions>,
     attempts: Table<Attempts>,
     pairings: Table<Pairings>,

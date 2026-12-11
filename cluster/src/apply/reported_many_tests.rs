@@ -208,8 +208,8 @@ fn a_worker_s_reports_in_one_change_are_applied_in_their_order_each_as_if_alone(
     assert_eq!(refused(&told.outcomes[3]), None);
     assert!(
         state
-            .taken
-            .iter()
+            .table::<Taken>()
+            .in_order()
             .any(|taken| taken.point == "m1.h1" && taken.kept)
     );
     assert_eq!(

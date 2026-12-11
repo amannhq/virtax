@@ -1655,6 +1655,7 @@ mod indexes;
 mod maps;
 mod members;
 mod paired;
+mod points;
 mod walk;
 mod writes;
 

@@ -643,7 +643,10 @@ pub fn differences(
         }));
     }
 
-    let points = paired(&before.points, &after.points, |p| &p.id);
+    let points = virtax_cluster::state::Table::paired(
+        before.table::<virtax_cluster::state::Points>(),
+        after.table::<virtax_cluster::state::Points>(),
+    );
     for &(id, was, point) in &points.changed {
         match was {
             None => events.push(What::PointCaptured(PointCaptured {
