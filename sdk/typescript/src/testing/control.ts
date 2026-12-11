@@ -1,5 +1,5 @@
 import * as grpc from "@grpc/grpc-js";
-import { X509Certificate } from "node:crypto";
+import { createPrivateKey, createPublicKey, X509Certificate, type KeyObject } from "node:crypto";
 import { isIP } from "node:net";
 import protobuf from "protobufjs";
 import { protos } from "../internal/wire.js";
@@ -125,8 +125,25 @@ function pem(bytes: Uint8Array): { label: string; der: Buffer } | undefined {
   return { label: lines[begin]!.slice("-----BEGIN ".length).replace(/-+$/, ""), der: Buffer.from(body, "base64") };
 }
 
+/** A private key as the ingress loads it (rustls on ring): RSA of 2048 to 8192 bits, ECDSA on P-256 or P-384, or Ed25519. */
+function servedKey(key: Uint8Array): KeyObject | undefined {
+  let loaded: KeyObject;
+  try {
+    loaded = createPrivateKey({ key: Buffer.from(key), format: "pem" });
+  } catch {
+    return undefined;
+  }
+  const details = loaded.asymmetricKeyDetails ?? {};
+  const served =
+    (loaded.asymmetricKeyType === "rsa" && (details.modulusLength ?? 0) >= 2048 && (details.modulusLength ?? 0) <= 8192) ||
+    (loaded.asymmetricKeyType === "ec" && ["prime256v1", "secp384r1"].includes(details.namedCurve ?? "")) ||
+    loaded.asymmetricKeyType === "ed25519";
+  return served ? loaded : undefined;
+}
+
 function readCertificate(certificate: Uint8Array, key: Uint8Array): { hostnames: string[]; expires: number } | undefined {
-  if (!pem(key)?.label.endsWith("PRIVATE KEY")) return undefined;
+  const own = servedKey(key);
+  if (own === undefined) return undefined;
   const der = pem(certificate)?.der;
   if (der === undefined) return undefined;
   let parsed: X509Certificate;
@@ -135,6 +152,8 @@ function readCertificate(certificate: Uint8Array, key: Uint8Array): { hostnames:
   } catch {
     return undefined;
   }
+  const spki = (one: KeyObject) => one.export({ type: "spki", format: "der" });
+  if (!spki(createPublicKey(own)).equals(spki(parsed.publicKey))) return undefined;
   const named = (parsed.subjectAltName ?? "").split(", ").filter((name) => name.startsWith("DNS:")).map((name) => name.slice(4).toLowerCase());
   const hostnames = named.length > 0 ? named : parsed.subject.split("\n").filter((line) => line.startsWith("CN=")).map((line) => line.slice(3).toLowerCase());
   return hostnames.length === 0 ? undefined : { hostnames, expires: Math.floor(Date.parse(parsed.validTo) / 1000) };

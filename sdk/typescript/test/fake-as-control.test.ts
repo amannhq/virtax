@@ -556,13 +556,13 @@ test("a net's rules and names are read before they are counted, net by net, as c
 
 test("a given certificate is read from its two secrets and refused when they are no certificate and key, as control's public.rs test has it", async () => {
   const fixture = (name: string) => readFileSync(join(import.meta.dir, `../../../control/bin/tests/fixtures/${name}.pem`), "utf8");
-  const store = await client.secret.createStore({ secrets: { cert: fixture("certificate"), key: fixture("key"), nonsense: "nonsense" } });
+  const store = await client.secret.createStore({ secrets: { cert: fixture("certificate"), key: fixture("key"), nonsense: "nonsense", "another-key": fixture("given/p256.key"), "rsa-key": fixture("given/rsa.key") } });
   const reference = (store: string, name: string) => ({ store, name }) as never;
   const given = (certificate: string, key: string, from = store.id) => client.certificate.given({ certificate: reference(from, certificate), key: reference(store.id, key) });
   const made = await given("cert", "key");
   expect(made.hostnames).toEqual(["app.example.com", "*.preview.example.com"]);
   expect(made.expires?.getTime()).toBe(2_111_447_210_000);
-  for (const [certificate, key] of [["key", "key"], ["cert", "cert"], ["nonsense", "key"]] as const) {
+  for (const [certificate, key] of [["key", "key"], ["cert", "cert"], ["nonsense", "key"], ["cert", "another-key"], ["cert", "rsa-key"]] as const) {
     expect(await failure(given(certificate, key))).toEqual({
       class: "invalid",
       code: "not-a-certificate",
@@ -747,3 +747,16 @@ test("a net's rules and names are answered as control answers them, row for row"
     wire.close();
   }
 }, 60_000);
+
+test("the fake takes a given certificate only with its own key, of a kind the ingress serves, as control's read() does", async () => {
+  const given = (name: string) => readFileSync(join(import.meta.dir, `../../../control/bin/tests/fixtures/given/${name}.pem`), "utf8");
+  const names = ["rsa", "rsa.key", "rsa.pkcs1.key", "rsa2.key", "p256", "p256.key", "p256.sec1.key", "p384", "p384.key", "ed25519", "ed25519.key", "ed25519b.key", "p521", "p521.key", "rsa1024", "rsa1024.key"];
+  const store = await client.secret.createStore({ secrets: Object.fromEntries(names.map((name) => [name, given(name)])) });
+  const pair = (certificate: string, key: string) => client.certificate.given({ certificate: { store: store.id, name: certificate } as never, key: { store: store.id, name: key } as never });
+  for (const [certificate, key] of [["rsa", "rsa.key"], ["rsa", "rsa.pkcs1.key"], ["p256", "p256.key"], ["p256", "p256.sec1.key"], ["p384", "p384.key"], ["ed25519", "ed25519.key"]]) {
+    expect([certificate, key, (await pair(certificate!, key!)).hostnames]).toEqual([certificate, key, [`${certificate}.example.com`]]);
+  }
+  for (const [certificate, key] of [["rsa", "rsa2.key"], ["ed25519", "ed25519b.key"], ["rsa", "p256.key"], ["p384", "ed25519.key"], ["ed25519", "rsa.key"], ["p521", "p521.key"], ["rsa1024", "rsa1024.key"]]) {
+    expect([certificate, key, ((await failure(pair(certificate!, key!))) as { code: string }).code]).toEqual([certificate, key, "not-a-certificate"]);
+  }
+});
