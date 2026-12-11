@@ -490,6 +490,34 @@ fn changes<T: PartialEq>(
     }
 }
 
+/// What [`changes`] tells of a kind held as a table: each row whose key is
+/// new or whose row differs, then each key gone, both in key order.
+fn table_changes<K: virtax_cluster::state::Held<Key = String>>(
+    events: &mut Vec<event::What>,
+    of: virtax_control_api::cluster::changed::Of,
+    before: &virtax_cluster::state::Table<K>,
+    after: &virtax_cluster::state::Table<K>,
+) {
+    use virtax_control_api::cluster::Changed;
+    let changed = after
+        .scan(..)
+        .map(|row| (K::key(row), row))
+        .filter(|(key, row)| before.get(key) != Some(*row))
+        .map(|(key, _)| (key, false));
+    let gone = before
+        .scan(..)
+        .map(K::key)
+        .filter(|key| after.get(key).is_none())
+        .map(|key| (key, true));
+    events.extend(changed.chain(gone).map(|(id, gone)| {
+        event::What::Changed(Changed {
+            of: of as i32,
+            id,
+            gone,
+        })
+    }));
+}
+
 /// The refusal of a node that asks to join with a build that cannot apply
 /// the agreed rules, exactly as applying its join refuses it.
 fn cannot_follow(applies: virtax_cluster::proto::Applies, agreed: u32) -> Status {
@@ -512,7 +540,10 @@ mod pool;
 #[cfg(test)]
 mod pool_tests;
 
-pub fn differences(before: &State, after: &State) -> Vec<event::What> {
+pub fn differences(
+    before: &virtax_cluster::state::State,
+    after: &virtax_cluster::state::State,
+) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
         Changed, DiskCreated, DiskReady, DiskRemoved, MachineCalledOff, MachineCreated,
@@ -729,23 +760,17 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
             }));
         }
     }
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Store,
-        &before.stores,
-        &after.stores,
-        |kept| kept.store.as_ref().map_or("", |store| store.id.as_str()),
+        before.table::<virtax_cluster::state::Stores>(),
+        after.table::<virtax_cluster::state::Stores>(),
     );
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Credential,
-        &before.credentials,
-        &after.credentials,
-        |kept| {
-            kept.credential
-                .as_ref()
-                .map_or("", |credential| credential.id.as_str())
-        },
+        before.table::<virtax_cluster::state::Credentials>(),
+        after.table::<virtax_cluster::state::Credentials>(),
     );
     changes(
         &mut events,
@@ -765,30 +790,23 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
                 .map_or("", |gateway| gateway.id.as_str())
         },
     );
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Host,
-        &before.hosts,
-        &after.hosts,
-        |host| &host.id,
+        before.table::<virtax_cluster::state::Hosts>(),
+        after.table::<virtax_cluster::state::Hosts>(),
     );
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Zone,
-        &before.zones,
-        &after.zones,
-        |zone| &zone.id,
+        before.table::<virtax_cluster::state::Zones>(),
+        after.table::<virtax_cluster::state::Zones>(),
     );
-    changes(
+    table_changes(
         &mut events,
         changed::Of::Certificate,
-        &before.certificates,
-        &after.certificates,
-        |kept| {
-            kept.certificate
-                .as_ref()
-                .map_or("", |certificate| certificate.id.as_str())
-        },
+        before.table::<virtax_cluster::state::Certificates>(),
+        after.table::<virtax_cluster::state::Certificates>(),
     );
     events
 }
