@@ -4,7 +4,7 @@
 //! and the cluster's own names.
 
 use super::kinds::Feeds;
-use super::table::{Kind, NoIndexes, Table};
+use super::table::{Field, Kind, NoIndexes, Table};
 use crate::proto;
 
 /// The names the cluster's own programs are served under, by hostname: a
@@ -12,10 +12,13 @@ use crate::proto;
 /// (`apply::public::set_own_names`).
 pub struct OwnNames;
 
-impl Kind for OwnNames {
+impl Field for OwnNames {
     const FIELD: &'static str = "own_names";
     type Key = String;
     type Row = proto::OwnName;
+}
+
+impl Kind for OwnNames {
     type Indexes = NoIndexes;
 
     fn key(row: &proto::OwnName) -> String {
@@ -40,10 +43,13 @@ crate::index!(
 );
 crate::indexes!(pub ChallengeIndexes for Challenges { ChallengeByCertificate });
 
-impl Kind for Challenges {
+impl Field for Challenges {
     const FIELD: &'static str = "challenges";
     type Key = String;
     type Row = proto::Http01;
+}
+
+impl Kind for Challenges {
     type Indexes = ChallengeIndexes;
 
     fn key(row: &proto::Http01) -> String {
@@ -69,10 +75,13 @@ crate::index!(
 );
 crate::indexes!(pub SessionIndexes for Sessions { SessionByPerson });
 
-impl Kind for Sessions {
+impl Field for Sessions {
     const FIELD: &'static str = "sessions";
     type Key = Vec<u8>;
     type Row = proto::KeptSession;
+}
+
+impl Kind for Sessions {
     type Indexes = SessionIndexes;
 
     fn key(row: &proto::KeptSession) -> Vec<u8> {
@@ -98,10 +107,13 @@ impl Feeds for Sessions {}
 /// up (`apply::waiting`).
 pub struct Attempts;
 
-impl Kind for Attempts {
+impl Field for Attempts {
     const FIELD: &'static str = "attempts";
     type Key = String;
     type Row = proto::SignInAttempt;
+}
+
+impl Kind for Attempts {
     type Indexes = NoIndexes;
 
     fn key(row: &proto::SignInAttempt) -> String {
@@ -126,10 +138,13 @@ crate::index!(
 );
 crate::indexes!(pub PairingIndexes for Pairings { ; unique PairingByCode });
 
-impl Kind for Pairings {
+impl Field for Pairings {
     const FIELD: &'static str = "pairings";
     type Key = String;
     type Row = proto::WaitingPairing;
+}
+
+impl Kind for Pairings {
     type Indexes = PairingIndexes;
 
     fn key(row: &proto::WaitingPairing) -> String {
