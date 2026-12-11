@@ -5,6 +5,7 @@ use crate::apply::{SETTLE, applied};
 use crate::state::{Machines, Table};
 use proto::change::Change;
 use proto::reported::Reported;
+use std::collections::HashMap;
 use virtax_machine::proto as model;
 use virtax_machine::proto::Phase;
 

@@ -26,7 +26,22 @@ impl Field for PoolPlaces {
     type Row = proto::Segment;
 }
 
-impl Feeds for PoolPlaces {}
+/// A place held or sealed for a layer feeds how many places name it, for
+/// the collection's unkept and abandoned layers.
+impl Feeds for PoolPlaces {
+    fn feed(
+        derived: &mut super::Derived,
+        before: Option<&proto::Segment>,
+        after: Option<&proto::Segment>,
+    ) {
+        let named = |place: Option<&proto::Segment>| {
+            place
+                .and_then(layer_of)
+                .and_then(super::derived::LayerRef::of)
+        };
+        derived.layers.placed_moved(named(before), named(after));
+    }
+}
 
 impl Listing for PoolPlaces {
     type Beside = Firsts;

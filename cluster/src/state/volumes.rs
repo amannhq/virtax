@@ -78,8 +78,13 @@ fn chain_moved<'v>(
     (gone, made)
 }
 
-/// A stored layer is what is referred to, and refers to nothing.
-impl Feeds for Layers {}
+/// A stored layer is what is referred to, and refers to nothing: it feeds
+/// which stored layers there are, for the collection's unkept layers.
+impl Feeds for Layers {
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        derived.layers.stored_moved(before, after);
+    }
+}
 
 /// A stored layer's name as the layers table keys it: every name a row can
 /// hold, the absent one and the one that names no kind included, so that
