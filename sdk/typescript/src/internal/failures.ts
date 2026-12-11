@@ -190,6 +190,7 @@ const known = new Set([
   "not-a-worker",
   "not-in-range",
   "not-for-ports",
+  "port-not-given",
   "not-in-zone",
   "no-issuer",
   "not-covered",

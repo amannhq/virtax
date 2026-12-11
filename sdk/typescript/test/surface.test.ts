@@ -248,7 +248,7 @@ test("the fake refuses to remove a network a machine still has a net on, names a
   await aMachine("holds-the-network");
   expect(await code(client.network.remove(network))).toBe("network-in-use");
   expect((await client.range.get("public")).only).toEqual([
-    { from: 20000, to: 29999 },
+    { from: 2000, to: 39999 },
     { from: 61000, to: 65535 },
   ]);
   const machine = await aMachine("runs-a-command");
