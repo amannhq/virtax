@@ -1,6 +1,5 @@
 use super::*;
 use event::What;
-use virtax_cluster::proto::State as Rest;
 use virtax_cluster::proto::{
     Certificate, Gateway, Host, KeptCertificate, KeptGateway, KeptStore, Placed, PublicPort, Zone,
 };
@@ -19,7 +18,7 @@ fn changed(events: &[What]) -> Vec<(Of, String, bool)> {
 
 #[test]
 fn ten_machines_removed_together_are_ten_events() {
-    let before = State::from(Rest {
+    let before = State::from(virtax_cluster::proto::State {
         machines: (0..10)
             .map(|at| Placed {
                 id: format!("mch_{at}"),
@@ -46,7 +45,7 @@ fn every_kind_of_thing_says_when_it_is_made_changed_or_gone() {
         }),
         ..Default::default()
     };
-    let before = State::from(Rest {
+    let before = State::from(virtax_cluster::proto::State {
         certificates: vec![certificate(0)],
         hosts: vec![Host {
             id: String::from("hst_1"),
@@ -128,7 +127,7 @@ fn everything() -> State {
         ..Default::default()
     };
     member.set_membership(virtax_cluster::proto::Membership::Serving);
-    let mut state = State::from(Rest {
+    let mut state = State::from(virtax_cluster::proto::State {
         members: vec![member],
         machines: vec![Placed {
             id: String::from("mch_1"),
@@ -358,15 +357,15 @@ fn a_credential_says_when_it_is_made_changed_or_gone_and_never_its_password() {
         sealed,
     };
     let none = State::default();
-    let one = State::from(Rest {
+    let one = State::from(virtax_cluster::proto::State {
         credentials: vec![kept("laur", vec![1, 2, 3])],
         ..Default::default()
     });
-    let other = State::from(Rest {
+    let other = State::from(virtax_cluster::proto::State {
         credentials: vec![kept("laur", vec![4, 5, 6])],
         ..Default::default()
     });
-    let renamed = State::from(Rest {
+    let renamed = State::from(virtax_cluster::proto::State {
         credentials: vec![kept("bot", vec![1, 2, 3])],
         ..Default::default()
     });
@@ -399,7 +398,7 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
         times,
         at: None,
     };
-    let before = State::from(Rest {
+    let before = State::from(virtax_cluster::proto::State {
         machines: vec![Placed {
             id: String::from("mch_1"),
             ..Default::default()
