@@ -315,3 +315,74 @@ fn every_write_of_a_disk_in_place_keeps_its_place() {
         "made ready (its reason to wait forgotten) and failed, each where it was"
     );
 }
+
+/// Every change that writes a disk in place answers the disk as written:
+/// the fields it set, not the row it found.
+#[test]
+fn every_write_of_a_disk_in_place_answers_the_disk_as_written() {
+    use proto::reported::Reported as R;
+    type Check = fn(&model::Disk) -> bool;
+    let cases: Vec<(&str, Change, Check)> = vec![
+        (
+            "grown",
+            Change::GrowDisk(proto::GrowDisk {
+                disk: String::from("dsk_a"),
+                size: 5 << 30,
+            }),
+            |disk| disk.size == 5 << 30,
+        ),
+        (
+            "described",
+            Change::UpdateDisk(proto::UpdateDisk {
+                disk: String::from("dsk_a"),
+                described: Some(model::Described {
+                    name: Some(String::from("data")),
+                    ..Default::default()
+                }),
+            }),
+            |disk| disk.name == "data",
+        ),
+        (
+            "waiting",
+            reported(R::DiskWaiting(proto::reported::DiskWaiting {
+                disk: String::from("dsk_a"),
+                why: Some(String::from("the pool is full")),
+            })),
+            |disk| disk.waiting.as_deref() == Some("the pool is full"),
+        ),
+        (
+            "made ready",
+            reported(R::Ready(proto::ReadyDisk {
+                disk: String::from("dsk_a"),
+                size: 7 << 30,
+                says: None,
+            })),
+            |disk| disk.ready && disk.size == 7 << 30,
+        ),
+        (
+            "failed",
+            reported(R::Failed(proto::reported::Failed {
+                failed: String::from("dsk_a"),
+                why: String::from("the registry went away"),
+            })),
+            |disk| !disk.ready && disk.failed.as_deref() == Some("the registry went away"),
+        ),
+    ];
+    for (case, one, written) in cases {
+        let mut state = three();
+        let noted = done(&mut state, one);
+        let Outcome::Done(answer) = noted.outcome else {
+            panic!("{case}: done");
+        };
+        let answered: model::Disk = answer.decode().expect("a disk");
+        assert!(
+            written(&answered),
+            "{case}: the answer is the disk as written: {answered:?}"
+        );
+        assert_eq!(
+            Some(&answered),
+            state.table::<Disks>().get(&String::from("dsk_a")),
+            "{case}: the answer is the row the table holds"
+        );
+    }
+}
