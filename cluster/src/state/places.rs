@@ -490,6 +490,7 @@ fn on_purpose() -> bool {
 /// failure where debug assertions are on.
 fn missed(on: &str, at: u64, position: u64, named: Option<&proto::Segment>) {
     MISSED.fetch_add(1, Ordering::Relaxed);
+    crate::raft::metrics::places_first_missed();
     #[cfg(test)]
     MISSED_HERE.set(MISSED_HERE.get() + 1);
     tracing::error!(

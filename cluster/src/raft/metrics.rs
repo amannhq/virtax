@@ -38,6 +38,19 @@ pub fn copy_differed() {
     COPY_DIFFERED.add(1, &[]);
 }
 
+static PLACES_FIRST_MISSED: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    global::meter("virtax-cluster")
+        .u64_counter(metric_names::PLACES_FIRST_MISSED)
+        .with_unit("{miss}")
+        .build()
+});
+
+/// The map of where the pool's places are first listed named a row that is
+/// not the place asked for, so every place was read to find it.
+pub fn places_first_missed() {
+    PLACES_FIRST_MISSED.add(1, &[]);
+}
+
 static COPY_BROUGHT_UP: LazyLock<Counter<u64>> = LazyLock::new(|| {
     global::meter("virtax-cluster")
         .u64_counter(metric_names::COPY_BROUGHT_UP)
