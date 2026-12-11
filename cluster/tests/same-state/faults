@@ -7,6 +7,10 @@
 # ends in @CRATE=FILTER (virtax-control=drain::tests) against that crate's
 # tests; either is caught only when a test that fails is named.
 #
+# Each fault has FAULT_LIMIT seconds (1800 by default), its build included;
+# one that runs past it is HUNG, neither caught nor missed, and the script
+# ends with 3 when no fault was missed but some hung.
+#
 #   cluster/tests/same-state/faults [NAME...]
 set -euo pipefail
 
@@ -44,8 +48,23 @@ done
 # A build that fails, the build script of a crate included: never a catch.
 did_not_build='error\[E[0-9]*\]\|error: could not compile\|failed to run custom build command'
 
+# `cargo test` of the tree, stopped (with the test it runs) after the limit:
+# what it said, then its status on the last line.
+limit=${FAULT_LIMIT:-1800}
+tested() {
+    local status=0
+    CARGO_TARGET_DIR="${SAME_STATE_TARGET:-$root/target/same-state-faults}" \
+        timeout --kill-after=30 "$limit" \
+        cargo test --quiet --manifest-path "$tree/Cargo.toml" "$@" 2>&1 || status=$?
+    echo "$status"
+}
+hung_after() {
+    [ "$1" = 124 ] || [ "$1" = 137 ]
+}
+
 git -C "$root" worktree add --quiet --detach "$tree" HEAD
 missed=0
+hung=0
 for fault in "${faults[@]}"; do
     IFS='|' read -r name file what substitution <<<"$fault"
     tests=
@@ -83,8 +102,12 @@ for fault in "${faults[@]}"; do
         if [ "$crate" != virtax-cluster ]; then
             targets=()
         fi
-        if said=$(CARGO_TARGET_DIR="${SAME_STATE_TARGET:-$root/target/same-state-faults}" \
-            cargo test --quiet --manifest-path "$tree/Cargo.toml" -p "$crate" "${targets[@]}" "$tests" 2>&1); then
+        said=$(tested -p "$crate" "${targets[@]}" "$tests")
+        status=${said##*$'\n'}
+        if hung_after "$status"; then
+            echo "$name: HUNG: the tests $tests ran past ${limit}s: $what"
+            hung=$((hung + 1))
+        elif [ "$status" = 0 ]; then
             echo "$name: NOT CAUGHT by the tests $tests: $what"
             missed=$((missed + 1))
         elif grep -q "$did_not_build" <<<"$said"; then
@@ -101,9 +124,14 @@ for fault in "${faults[@]}"; do
         fi
         continue
     fi
-    said=$(CARGO_TARGET_DIR="${SAME_STATE_TARGET:-$root/target/same-state-faults}" \
-        cargo test --quiet --manifest-path "$tree/Cargo.toml" -p virtax-cluster --test same_state \
-        every_change_of_long_generated_logs_leaves_the_state_the_build_before_left -- --nocapture 2>&1 || true)
+    said=$(tested -p virtax-cluster --test same_state \
+        every_change_of_long_generated_logs_leaves_the_state_the_build_before_left -- --nocapture)
+    status=${said##*$'\n'}
+    if hung_after "$status"; then
+        echo "$name: HUNG: the same_state test ran past ${limit}s: $what"
+        hung=$((hung + 1))
+        continue
+    fi
     first=$( (printf '%s\n' "$said" | grep -o 'first differs at change [0-9]*' || true) | awk '{print $5}' | sort -n | head -1)
     runs=$(printf '%s\n' "$said" | grep -c 'DIFFERS seed.*first differs' || true)
     last=$(printf '%s\n' "$said" | grep -c 'DIFFERS seed.*the last state differs' || true)
@@ -120,7 +148,13 @@ for fault in "${faults[@]}"; do
         missed=$((missed + 1))
     fi
 done
+if [ "$hung" -gt 0 ]; then
+    echo "$hung of the faults run hung, past ${limit}s each" >&2
+fi
 if [ "$missed" -gt 0 ]; then
     echo "$missed of the faults run were not caught" >&2
     exit 1
+fi
+if [ "$hung" -gt 0 ]; then
+    exit 3
 fi
