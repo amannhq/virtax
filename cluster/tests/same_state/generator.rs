@@ -2054,6 +2054,22 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
     whole
 }
 
+/// One cpu and 1 GiB that may grow to two cpus and 2 GiB, read from its
+/// bytes: the most a size may grow to is a message whose two halves have
+/// kept their numbers since before they could be left out, so the same
+/// bytes read at every build the harness runs at, whatever its type is
+/// called there.
+fn growable_size() -> model::Size {
+    let mut most = Vec::new();
+    prost::encoding::uint32::encode(1, &2, &mut most);
+    prost::encoding::uint64::encode(2, &(2 << 30), &mut most);
+    let mut size = Vec::new();
+    prost::encoding::uint32::encode(1, &1, &mut size);
+    prost::encoding::uint64::encode(2, &(1 << 30), &mut size);
+    prost::encoding::bytes::encode(3, &most, &mut size);
+    prost::Message::decode(size.as_slice()).expect("a size reads from its own bytes")
+}
+
 /// The agreed state's field number of its places.
 const PLACES_FIELD: u32 = 16;
 
@@ -2607,14 +2623,7 @@ impl Log {
             start: Some(model::Start {
                 from: Some(model::start::From::Oci(Box::new(model::FromOci {
                     disk: disk.clone(),
-                    size: Some(model::Size {
-                        cpus: 1,
-                        memory: 1 << 30,
-                        most: Some(model::MostGiven {
-                            cpus: Some(2),
-                            memory: Some(2 << 30),
-                        }),
-                    }),
+                    size: Some(growable_size()),
                     inside: Some(model::Inside {
                         run: Some(model::Run {
                             command: vec![String::from("/bin/sh")],
