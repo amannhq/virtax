@@ -17,7 +17,7 @@ use virtax_control_api::access::{
     RevokeKeyRequest, Session, SignOutAnswer, SignOutRequest, UpdateKeyRequest, me_answer,
 };
 
-use virtax_cluster::state::{PairingByCode, Pairings, Sessions};
+use virtax_cluster::state::{PairingByCode, Pairings, People, Sessions};
 
 use crate::api::{Api, Kind, new_id, now, random_hex};
 use crate::failure;
@@ -151,15 +151,19 @@ fn person_caller(caller: &Caller) -> Result<&str, Status> {
 }
 
 fn person_of(api: &Api, id: &str) -> Person {
-    api.state()
-        .table::<Sessions>()
-        .newest_of(id)
-        .and_then(|session| session.person.clone())
-        .unwrap_or_else(|| Person {
-            id: id.to_owned(),
-            email: String::new(),
-            name: None,
-        })
+    let state = api.state();
+    let kept = match virtax_cluster::rules::fifth(&state) {
+        true => state.table::<People>().get(&id.to_owned()).cloned(),
+        false => state
+            .table::<Sessions>()
+            .newest_of(id)
+            .and_then(|session| session.person.clone()),
+    };
+    kept.unwrap_or_else(|| Person {
+        id: id.to_owned(),
+        email: String::new(),
+        name: None,
+    })
 }
 
 impl Api {
