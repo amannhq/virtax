@@ -73,10 +73,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - One accessor per service, in the plural, makes and finds things: [`Client::machines`], [`Client::disks`],
   [`Client::networks`], [`Client::points`], [`Client::ranges`], [`Client::ports`], [`Client::gateways`],
   [`Client::hosts`], [`Client::zones`], [`Client::issuers`], [`Client::certificates`], [`Client::secrets`],
-  [`Client::registry_credentials`], [`Client::guest_services`] and [`Client::host_services`]. One thing is a handle, in the singular, with a method for each operation on it:
-  [`Client::machine`], [`Client::disk`], [`Client::network`], [`Client::point`], [`Client::port`],
-  [`Client::gateway`], [`Client::host`], [`Client::zone`], [`Client::certificate`], [`Client::store`] and
-  [`Client::registry_credential`].
+  [`Client::registry_credentials`], [`Client::guest_services`] and [`Client::host_services`]. One thing is a handle,
+  in the singular, with a method for each operation on it: [`Client::machine`], [`Client::disk`],
+  [`Client::network`], [`Client::point`], [`Client::port`], [`Client::gateway`], [`Client::host`], [`Client::zone`],
+  [`Client::certificate`], [`Client::store`] and [`Client::registry_credential`].
+- The files inside an oci machine are [`MachineHandle::fs`]: read, write, stat, list, mkdir, remove, rename and
+  realpath, as the machine's user or as [`Fs::user`] names one. Paths are bytes, so any name works. A read and a list
+  are streams, and a write takes one.
   [`Client::version`] says which build the cluster runs and which rules it applies changes by.
 - Ids are their own types ([`MachineId`], [`DiskId`], …) that parse from and print as the cluster's own ids. Every
   choice of the API is an enum ([`Phase`], [`Kind`], [`WhenItEnds`], …), written in kebab-case by `Display` and

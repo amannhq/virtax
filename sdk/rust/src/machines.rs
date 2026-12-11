@@ -135,6 +135,12 @@ impl MachineHandle {
         &self.id
     }
 
+    /// The files inside the machine, an oci machine, as its user sees them.
+    #[must_use]
+    pub fn fs(&self) -> crate::Fs {
+        crate::Fs::new(self.client.clone(), self.id.clone())
+    }
+
     /// The machine as the cluster has it now.
     ///
     /// # Errors

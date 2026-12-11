@@ -24,6 +24,16 @@ use crate::services::{GuestService, HostService};
 use crate::units::Bytes;
 use crate::zones::{DnsRecord, Zone};
 
+/// Bytes as JSON writes them: a string in base64.
+struct Base64<'a>(&'a [u8]);
+
+impl Serialize for Base64<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine;
+        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(self.0))
+    }
+}
+
 struct Time(SystemTime);
 
 impl Serialize for Time {
@@ -395,6 +405,11 @@ impl Serialize for Error {
                 Unavailable::NoLeader | Unavailable::NotInApi | Unavailable::Other { .. },
             )
             | Self::Transport(_) => {}
+            Self::Forbidden(Forbidden::Denied { path })
+            | Self::Exhausted(Exhausted::NoSpace { path })
+            | Self::Unavailable(Unavailable::IoError { path }) => {
+                out.field("path", &Base64(path))?
+            }
             Self::Exhausted(Exhausted::NoFreePort { address }) => {
                 out.maybe("address", address.as_ref())?
             }
@@ -502,6 +517,14 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
         Invalid::NoApi { variable } | Invalid::NotReadable { variable } => {
             out.field("variable", variable)
         }
+        Invalid::Loop { path } => out.field("path", &Base64(path)),
+        Invalid::TooLong { path } => out.field("path", &Base64(path)),
+        Invalid::BadPath => Ok(()),
+        Invalid::SizeMismatch { said, arrived } => {
+            out.field("said", said)?;
+            out.field("arrived", arrived)
+        }
+        Invalid::NoSuchUser { user } => out.field("user", user),
         Invalid::Other { .. } => Ok(()),
     }
 }
@@ -532,6 +555,7 @@ fn missing<M: SerializeMap>(failure: &Missing, out: &mut Object<M>) -> Result<()
         Missing::NoSuchGuestService { service } | Missing::NoSuchHostService { service } => {
             out.field("service", service)
         }
+        Missing::NotFound { path } => out.field("path", &Base64(path)),
         Missing::Other { .. } => Ok(()),
     }
 }
@@ -609,6 +633,14 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
             out.maybe("address", address.as_ref())
         }
         Conflict::KeyTwice { key } => out.field("key", key),
+        Conflict::Exists { path } => out.field("path", &Base64(path)),
+        Conflict::IsDirectory { path } => out.field("path", &Base64(path)),
+        Conflict::NotDirectory { path } => out.field("path", &Base64(path)),
+        Conflict::NotEmpty { path } => out.field("path", &Base64(path)),
+        Conflict::NotRegular { path } => out.field("path", &Base64(path)),
+        Conflict::Busy { path } => out.field("path", &Base64(path)),
+        Conflict::CrossDevice { path } => out.field("path", &Base64(path)),
+        Conflict::ReadOnly { path } => out.field("path", &Base64(path)),
         Conflict::Other { .. } => Ok(()),
     }
 }

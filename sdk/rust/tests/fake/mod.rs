@@ -48,6 +48,10 @@ pub struct State {
     pub networks: Mutex<HashMap<String, model::Network>>,
     pub points: Mutex<HashMap<String, model::Point>>,
     pub zones: Mutex<HashMap<String, cluster::Zone>>,
+    /// What a streaming answer of this method sends, each message encoded, in order.
+    pub streams: Mutex<HashMap<String, Vec<Vec<u8>>>>,
+    /// The failure a streaming answer of this method ends with, after what it sends.
+    pub ends: Mutex<HashMap<String, fn() -> Status>>,
     at: AtomicU64,
     events: Mutex<Option<broadcast::Sender<c::Event>>>,
 }
@@ -137,6 +141,7 @@ impl Fake {
                 .add_service(api::gateway::gateway_server::GatewayServer::new(
                     fake.clone(),
                 ))
+                .add_service(api::fs::fs_server::FsServer::new(fake.clone()))
                 .add_service(
                     api::guest_service::guest_service_server::GuestServiceServer::new(fake.clone()),
                 )
@@ -1160,3 +1165,100 @@ canned!(api::registry::registry_credential_server::RegistryCredential, "Registry
     update(api::registry::UpdateRequest) -> model::RegistryCredential, "Update";
     remove(api::registry::RemoveRequest) -> api::registry::RemoveAnswer, "Remove";
 });
+
+impl Fake {
+    /// A streaming answer of this method sends these messages, then ends.
+    pub fn stream(&self, method: &str, messages: &[impl Message]) {
+        lock(&self.state.streams).insert(
+            method.to_owned(),
+            messages.iter().map(Message::encode_to_vec).collect(),
+        );
+    }
+
+    /// A streaming answer of this method ends with this failure, after what it sends.
+    pub fn end_with(&self, method: &str, status: fn() -> Status) {
+        lock(&self.state.ends).insert(method.to_owned(), status);
+    }
+
+    fn streamed<T: Message + Default + 'static>(&self, method: &str) -> BoxStream<T> {
+        let sent: Vec<Result<T, Status>> = lock(&self.state.streams)
+            .get(method)
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter_map(|bytes| T::decode(bytes.as_slice()).ok())
+                    .map(Ok)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let end = lock(&self.state.ends)
+            .get(method)
+            .map(|status| Err(status()));
+        Box::pin(tokio_stream::iter(sent.into_iter().chain(end)))
+    }
+}
+
+#[async_trait]
+impl api::fs::fs_server::Fs for Fake {
+    async fn read(
+        &self,
+        request: Request<api::fs::ReadRequest>,
+    ) -> Result<Response<BoxStream<api::fs::Read>>, Status> {
+        self.state.asked("Fs.Read", request.get_ref())?;
+        Ok(Response::new(self.streamed("Fs.Read")))
+    }
+
+    async fn write(
+        &self,
+        request: Request<tonic::Streaming<api::fs::WriteRequest>>,
+    ) -> Result<Response<api::fs::Entry>, Status> {
+        let mut incoming = request.into_inner();
+        while let Some(message) = incoming.message().await? {
+            self.state.asked("Fs.Write", &message)?;
+        }
+        Ok(Response::new(self.canned("Fs.Write")))
+    }
+
+    async fn stat(
+        &self,
+        request: Request<api::fs::StatRequest>,
+    ) -> Result<Response<api::fs::Entry>, Status> {
+        self.answered("Fs.Stat", &request)
+    }
+
+    async fn list(
+        &self,
+        request: Request<api::fs::ListRequest>,
+    ) -> Result<Response<BoxStream<api::fs::Entry>>, Status> {
+        self.state.asked("Fs.List", request.get_ref())?;
+        Ok(Response::new(self.streamed("Fs.List")))
+    }
+
+    async fn mkdir(
+        &self,
+        request: Request<api::fs::MkdirRequest>,
+    ) -> Result<Response<api::fs::Entry>, Status> {
+        self.answered("Fs.Mkdir", &request)
+    }
+
+    async fn remove(
+        &self,
+        request: Request<api::fs::RemoveRequest>,
+    ) -> Result<Response<api::fs::RemoveAnswer>, Status> {
+        self.answered("Fs.Remove", &request)
+    }
+
+    async fn rename(
+        &self,
+        request: Request<api::fs::RenameRequest>,
+    ) -> Result<Response<api::fs::Entry>, Status> {
+        self.answered("Fs.Rename", &request)
+    }
+
+    async fn realpath(
+        &self,
+        request: Request<api::fs::RealpathRequest>,
+    ) -> Result<Response<api::fs::RealpathAnswer>, Status> {
+        self.answered("Fs.Realpath", &request)
+    }
+}

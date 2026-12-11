@@ -6,6 +6,7 @@ mod client;
 mod cluster;
 mod disk;
 pub mod error;
+mod fs;
 mod gateways;
 mod hosts;
 mod ids;
@@ -40,6 +41,7 @@ pub use error::{
     AskedPort, Class, Conflict, Error, Exhausted, Forbidden, Given, Invalid, Limited, Missing,
     RulePart, Transport, Unavailable, Unready,
 };
+pub use fs::{Entry, EntryType, Fs, Read};
 pub use gateways::{
     Authorize, CreateGateway, Gateway, GatewayHandle, Gateways, HostKey, ListGateways, SshKey,
     UpdateGateway,
