@@ -1,7 +1,7 @@
 //! The disks: what a caller sees of each disk, by id.
 
 use super::kinds::Feeds;
-use super::table::{Kind, NoIndexes};
+use super::table::{Field, Kind, NoIndexes};
 use virtax_machine::proto as model;
 
 /// The disks, by id: a disk is put once, under an id nothing else has
@@ -10,10 +10,13 @@ use virtax_machine::proto as model;
 /// order they were made in, which the control API's list answers in.
 pub struct Disks;
 
-impl Kind for Disks {
+impl Field for Disks {
     const FIELD: &'static str = "disks";
     type Key = String;
     type Row = model::Disk;
+}
+
+impl Kind for Disks {
     type Indexes = NoIndexes;
 
     fn key(row: &model::Disk) -> String {
