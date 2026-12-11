@@ -682,29 +682,29 @@ impl<K: Kind> Table<K> {
             match (was.peek().copied(), now.peek().copied()) {
                 (None, None) => break,
                 (Some((key, (_, row))), None) => {
-                    pairs.gone.push((key, row));
+                    pairs.gone.push((key, row.as_ref()));
                     was.next();
                 }
                 (None, Some((key, (_, row)))) => {
-                    pairs.changed.push((key, None, row));
+                    pairs.changed.push((key, None, row.as_ref()));
                     now.next();
                 }
                 (Some((old_key, (_, old))), Some((key, (_, new)))) => match old_key.cmp(key) {
                     Less => {
-                        pairs.gone.push((old_key, old));
+                        pairs.gone.push((old_key, old.as_ref()));
                         was.next();
                     }
                     Greater => {
-                        pairs.changed.push((key, None, new));
+                        pairs.changed.push((key, None, new.as_ref()));
                         now.next();
                     }
                     Equal => {
                         was.next();
                         now.next();
-                        if !std::ptr::eq(old, new) {
+                        if !Arc::ptr_eq(old, new) {
                             before.tallied(1, 0, 0);
                             if old != new {
-                                pairs.changed.push((key, Some(old), new));
+                                pairs.changed.push((key, Some(old.as_ref()), new.as_ref()));
                             }
                         }
                     }
@@ -757,6 +757,27 @@ impl<K: Kind> Table<K> {
         self.rows.remove_mut(key);
         self.order.remove_mut(&number);
         Some((number, Arc::unwrap_or_clone(row)))
+    }
+
+    /// The same rows in maps made anew: every entry rebuilt, each row's
+    /// allocation shared, for the test that holds [`Table::paired`] to the
+    /// row's allocation rather than to where a map keeps it.
+    #[cfg(test)]
+    pub(crate) fn rebuilt(&self) -> Self {
+        let mut rows = RedBlackTreeMapSync::new_sync();
+        for (key, (number, row)) in self.rows.iter() {
+            rows.insert_mut(key.clone(), (*number, Arc::clone(row)));
+        }
+        let mut order = RedBlackTreeMapSync::new_sync();
+        for (number, row) in self.order.iter() {
+            order.insert_mut(*number, Arc::clone(row));
+        }
+        Self {
+            rows,
+            order,
+            next: self.next,
+            indexes: self.indexes.clone(),
+        }
     }
 
     /// The rows in blob order with the number of each one's place, for the

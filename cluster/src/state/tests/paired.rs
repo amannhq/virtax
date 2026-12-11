@@ -95,3 +95,21 @@ fn empty_tables_pair_as_all_new_or_all_gone() {
     assert_eq!(keys(&paired(&some, &none)), (vec![], vec!["a", "b"]));
     assert_eq!(keys(&paired(&none, &none)), (vec![], vec![]));
 }
+
+/// No write of the table rebuilds a row's entry while keeping its
+/// allocation (a put makes a new one, an update puts only a changed row),
+/// so the case is made by hand: maps made anew around the same rows.
+#[test]
+fn rows_shared_in_maps_made_anew_are_passed_over_by_their_allocation() {
+    let before = holding(&[("c", 1), ("a", 2), ("b", 3)]);
+    let table = before.table::<Accounts>();
+    let rebuilt = table.rebuilt();
+    let cost = cost_of(|| {
+        let pairs = Table::paired(table, &rebuilt);
+        assert!(pairs.changed.is_empty() && pairs.gone.is_empty());
+    });
+    assert_eq!(
+        cost.read, 0,
+        "the same rows, wherever the maps keep them: {cost:?}"
+    );
+}
