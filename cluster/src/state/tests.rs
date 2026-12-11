@@ -480,6 +480,80 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// takes them out of the generated state.
 const HELD: &[&str] = proto::HELD_FIELDS;
 
+/// The files where a held field's name is also another type's field (the
+/// worker's own machines, the ingress's view, the API's answers), so that
+/// the text cannot tell them from the agreed state's: the compiler holds
+/// those, as the field is no part of the generated state.
+const NAMED_ELSEWHERE: &[(&str, &[&str])] = &[(
+    "machines",
+    &[
+        "cli/src/cluster.rs",
+        "cluster/src/apply/measure_tests.rs",
+        "cluster/src/raft/machine/copies_tests.rs",
+        "cluster/tests/same_state/generator.rs",
+        "cluster/tests/segments_same.rs",
+        "cluster/tests/shapes.rs",
+        "cluster/tests/telemetry.rs",
+        "control/bin/src/cluster/totals_tests.rs",
+        "ingress/bin/src/cluster.rs",
+        "ingress/bin/src/gateway/inside/fake.rs",
+        "ingress/bin/src/public.rs",
+        "ingress/bin/src/state.rs",
+        "installer/src/control_api.rs",
+        "installer/src/reconcile_tests.rs",
+        "installer/src/up.rs",
+        "program/src/telemetry/metrics.rs",
+        "sdk/rust/src/machines.rs",
+        "sdk/rust/tests/fake/mod.rs",
+        "sdk/rust/tests/until.rs",
+        "worker/bin/src/cluster.rs",
+        "worker/bin/src/control.rs",
+        "worker/bin/src/link.rs",
+        "worker/bin/src/metered.rs",
+        "worker/bin/src/real.rs",
+        "worker/bin/src/state.rs",
+        "worker/bin/src/work.rs",
+        "worker/bin/src/work/disks.rs",
+        "worker/bin/src/work/left_over.rs",
+        "worker/bin/src/work/runs.rs",
+        "worker/bin/src/work/switch.rs",
+        "worker/bin/src/work/tests.rs",
+        "worker/bin/src/work/tests/ahead.rs",
+        "worker/bin/src/work/tests/alter.rs",
+        "worker/bin/src/work/tests/arrived.rs",
+        "worker/bin/src/work/tests/back.rs",
+        "worker/bin/src/work/tests/bounded.rs",
+        "worker/bin/src/work/tests/brought.rs",
+        "worker/bin/src/work/tests/calledoff.rs",
+        "worker/bin/src/work/tests/fetched.rs",
+        "worker/bin/src/work/tests/giving_up.rs",
+        "worker/bin/src/work/tests/handover.rs",
+        "worker/bin/src/work/tests/held.rs",
+        "worker/bin/src/work/tests/last.rs",
+        "worker/bin/src/work/tests/last/prepared.rs",
+        "worker/bin/src/work/tests/last/promised.rs",
+        "worker/bin/src/work/tests/last/receiving.rs",
+        "worker/bin/src/work/tests/last/restarted.rs",
+        "worker/bin/src/work/tests/last/unfrozen.rs",
+        "worker/bin/src/work/tests/last/unsaved.rs",
+        "worker/bin/src/work/tests/layers.rs",
+        "worker/bin/src/work/tests/let_go.rs",
+        "worker/bin/src/work/tests/machines.rs",
+        "worker/bin/src/work/tests/pages.rs",
+        "worker/bin/src/work/tests/reaching.rs",
+        "worker/bin/src/work/tests/redirect.rs",
+        "worker/bin/src/work/tests/regions.rs",
+        "worker/bin/src/work/tests/runs.rs",
+        "worker/bin/src/work/tests/services.rs",
+        "worker/bin/src/work/tests/stopping.rs",
+        "worker/bin/src/work/tests/straight.rs",
+        "worker/bin/src/work/tests/switch.rs",
+        "worker/bin/src/work/tests/way.rs",
+        "worker/network/src/network.rs",
+        "worker/try/stand-in/src/worker.rs",
+    ],
+)];
+
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -502,6 +576,11 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         let text = std::fs::read_to_string(&file).expect("read");
         for (at, line) in text.lines().enumerate() {
             for field in HELD {
+                if NAMED_ELSEWHERE.iter().any(|(named, files)| {
+                    named == field && files.iter().any(|file| relative == Path::new(file))
+                }) {
+                    continue;
+                }
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {
