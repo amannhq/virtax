@@ -42,6 +42,19 @@ export function kindOut(wire: unknown): Kind {
   return word(wire, "kind") as Kind;
 }
 
+function progressOut(wire: W): MoveProgress {
+  return {
+    machine: outward("machine", wire["machine"]),
+    from: wire["from"],
+    to: wire["to"],
+    step: word(wire["step"], "step") as MoveProgress["step"],
+    ...(present(wire, "round") ? { round: Number(wire["round"]) } : {}),
+    ...(present(wire, "remaining") ? { remaining: Number(wire["remaining"]) } : {}),
+    ...(present(wire, "held_still") ? { heldStill: Number(wire["held_still"]) } : {}),
+    ...(present(wire, "why") ? { why: wire["why"] } : {}),
+  };
+}
+
 export function phaseOut(wire: unknown): Phase {
   return word(wire, "phase") as Phase;
 }
@@ -608,20 +621,7 @@ export class Machines$ implements Machines {
   }
 
   async *moving(machine: Ref<Machine>, options: Cancel = {}): AsyncIterable<MoveProgress> {
-    const id = ref(machine);
-    const first = await this.wire.unary("Machine", "Get", { machine: inward("machine", id) }, options);
-    const to: string | undefined = first["moving"] || undefined;
-    if (to === undefined) return;
-    const from: string = first["on"] ?? "";
-    yield { machine: id, from, to, step: "preparing" };
-    let step: "done" | "failed";
-    try {
-      step = await this.#until(id, async () => {}, (now) => (now["moving"] ? undefined : now["on"] === to ? "done" : "failed"), options.signal);
-    } catch (error) {
-      if (options.signal?.aborted) return;
-      throw error;
-    }
-    yield { machine: id, from, to, step };
+    for await (const progress of this.wire.stream("Machine", "Moving", { machine: inward("machine", ref(machine)) }, options)) yield progressOut(progress);
   }
 
   async addDevice(machine: Ref<Machine>, device: Device): Promise<Machine> {

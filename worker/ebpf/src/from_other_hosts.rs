@@ -59,7 +59,9 @@ fn decide(ctx: &TcContext, config: &Config, traced: [u32; 5]) -> Outcome {
     let Some(net) = maps::net(destination) else {
         return if !maps::is_this_host(destination) {
             Decision::Drop(Reason::NoRoute)
-        } else if maps::net(packet.ip.source).is_some() && nodes::opens(&packet) {
+        } else if maps::net(packet.ip.source).is_some()
+            && !nodes::answers_what_this_node_opened(&packet)
+        {
             Decision::Drop(Reason::Node)
         } else {
             deliver::to_the_host(frame, config)

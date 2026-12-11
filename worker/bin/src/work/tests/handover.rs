@@ -251,6 +251,10 @@ pub(super) struct Handed {
     /// it once its move's own asking was over, the reason it gave, and
     /// whether it let it go once worker-1 ran it.
     pub(super) kept: Option<Kept>,
+    /// The steps worker-0 took on the files it reads again when it starts.
+    pub(super) steps: Arc<durable::recording::Recording>,
+    /// Where worker-0 keeps what it holds.
+    pub(super) held: PathBuf,
 }
 
 /// What worker-0 kept of a machine that moved and was not run.
@@ -497,6 +501,13 @@ pub(super) async fn hand_over_shaped(
         nets: nets(),
     })
     .unwrap();
+    let steps = Arc::new(durable::recording::Recording::default());
+    local.written_with(steps.clone());
+    {
+        let name = name.to_owned();
+        steps.watching(move || super::carried::of(&name).len().to_string());
+    }
+    let worker = worker.with_steps(steps.clone());
     let working_stop = CancellationToken::new();
     let worker = match name.starts_with("prepared-each") {
         true => worker.with_move_connections(virtax_cluster::configuration::MoveConnections::Each),
@@ -763,6 +774,8 @@ pub(super) async fn hand_over_shaped(
         redirects,
         stayed,
         took,
+        steps,
+        held: directory.path().join("held.json"),
     }
 }
 
@@ -887,4 +900,26 @@ impl Cluster for Recorded {
     fn peer(&self, worker: &NodeName) -> Option<crate::peers::Client> {
         self.inner.peer(worker)
     }
+}
+
+/// A hand-over through a point holds the machine still: held.json is
+/// written in that window unsynced, and synced as it ends.
+#[tokio::test]
+async fn a_hand_over_writes_held_json_in_its_window_unsynced_and_syncs_it_as_it_ends() {
+    let Handed { steps, held, .. } = hand_over_named("m-window", None).await;
+    let windows = steps.windows_hold(&held, &allowed_in_a_window(&held));
+    assert!(
+        wrote_in_a_window(&windows, &held),
+        "held.json is written in the window: {windows:?}"
+    );
+}
+
+/// A hand-over called off once the machine is held still ends its window
+/// too, with what was written in it synced.
+#[tokio::test]
+async fn a_hand_over_called_off_ends_its_window() {
+    let Handed { steps, held, .. } =
+        hand_over_ending("net-bring-refused-window", None, "worker-0").await;
+    let windows = steps.windows_hold(&held, &allowed_in_a_window(&held));
+    assert!(!windows.is_empty(), "the machine was held still");
 }

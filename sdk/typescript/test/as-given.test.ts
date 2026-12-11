@@ -24,7 +24,7 @@ afterEach(async () => {
 type Width = "u32" | "u64" | "span";
 const bad: Record<Width, [value: unknown, written: string][]> = {
   u32: [[-1, "-1"], [1.5, "1.5"], [Number.NaN, "NaN"], [Number.POSITIVE_INFINITY, "Infinity"], [2 ** 32, "4294967296"], [2 ** 32 + 1, "4_294_967_297"], ["5", "type string ('5')"], [5n, "type bigint (5n)"]],
-  u64: [[-1, "-1"], [1.5, "1.5"], [Number.NaN, "NaN"], [Number.POSITIVE_INFINITY, "Infinity"], [2 ** 64, "18_446_744_073_709_552_000"], ["5", "type string ('5')"], [2n ** 63n, "type bigint (9_223_372_036_854_775_808n)"]],
+  u64: [[-1, "-1"], [1.5, "1.5"], [Number.NaN, "NaN"], [Number.POSITIVE_INFINITY, "Infinity"], [2 ** 64, "18_446_744_073_709_552_000"], ["5", "type string ('5')"], [2n ** 63n, "type bigint (9223372036854775808n)"], [Object.create(null), "[Object: null prototype] {}"], [Object.assign(Object.create(null), { a: 1 }), "[Object: null prototype]"], ["it's", `type string ("it's")`]],
   span: [[-1, "-1"], [0.5, "0.5"], [Number.NaN, "NaN"], [Number.NEGATIVE_INFINITY, "-Infinity"], [2 ** 63, "9_223_372_036_854_776_000"], ["5", "type string ('5')"]],
 };
 const most: Record<Width, string> = { u32: "4294967295", u64: "18446744073709551615", span: "9223372036854775807" };
@@ -80,7 +80,7 @@ test("every number a request carries is refused before it is sent when its field
     for (const [value, written] of bad[width]) {
       const before = cluster.server.calls.filter((one) => one.method === method).length;
       const error = (await refusal(call(value as never))) as Error & { code?: string };
-      const said = `${method} ${field} ${String(value)}`;
+      const said = `${method} ${field} ${written}`;
       expect([said, error?.constructor?.name]).toEqual([said, typeof value === "number" ? "RangeError" : "TypeError"]);
       expect([said, error.code]).toEqual([said, typeof value === "number" ? "ERR_OUT_OF_RANGE" : "ERR_INVALID_ARG_TYPE"]);
       const must = Number.isInteger(value) ? `It must be >= 0 && <= ${most[width]}` : "It must be an integer";
@@ -170,4 +170,40 @@ test("null where a number must be given is refused before anything is sent; wher
   await client.machine.move(machine.id, { heldStillAtMost: null as never }).catch(() => undefined);
   const moved = cluster.server.calls.filter((one) => one.method === "Machine.Move").at(-1)!.request as Record<string, unknown>;
   expect(moved["held_still_at_most"] ?? undefined).toBeUndefined();
+});
+
+test("a duplex whose answers were read before its first message is refused is cancelled there, not left open", async () => {
+  await client.close();
+  await cluster.close();
+  let cancelled = () => {};
+  const ended = new Promise<"cancelled">((resolve) => {
+    cancelled = () => resolve("cancelled");
+  });
+  cluster = await control({
+    handlers: {
+      "Inside.Exec": (call: { on(event: string, listener: () => void): void }) =>
+        new Promise<void>((resolve) => {
+          call.on("cancelled", () => {
+            cancelled();
+            resolve();
+          });
+        }),
+    },
+  });
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  const wire = new Wire("api.virtax.example", "key-1");
+  await wire.open();
+  try {
+    const call = wire.duplex("Inside", "Exec");
+    void (async () => {
+      for await (const _ of call.answers);
+    })().catch(() => undefined);
+    for (let tries = 0; tries < 200 && !cluster.server.calls.some((one) => one.method === "Inside.Exec"); tries += 1) await new Promise((later) => setTimeout(later, 10));
+    expect(cluster.server.calls.some((one) => one.method === "Inside.Exec")).toBe(true);
+    const error = (await call.send({ start: { machine: "mch_x", exec: { command: ["sh"], terminal: { columns: -1, rows: 24 } } } }).catch((caught: unknown) => caught)) as Error;
+    expect([error.constructor.name, error.message]).toEqual(["RangeError", `The value of "start.exec.terminal.columns" is out of range. It must be >= 0 && <= 4294967295. Received -1`]);
+    expect(await Promise.race([ended, new Promise((later) => setTimeout(() => later("still open"), 2_000))])).toBe("cancelled");
+  } finally {
+    wire.close();
+  }
 });

@@ -663,6 +663,7 @@ export class Wire {
     const found = method(service, name);
     const { call: options, signal } = this.#options(cancel);
     let call: grpc.ClientDuplexStream<unknown, unknown> | undefined;
+    let written = false;
     const opened = () => {
       if (call === undefined) {
         call = this.#client().makeBidiStreamRequest(found.path, found.requestSerialize, found.responseDeserialize, this.#metadata, options);
@@ -674,7 +675,13 @@ export class Wire {
       answers: this.#answers(`${service}.${name}`, async () => opened(), signal, new Waiting(), false),
       send: (request) =>
         new Promise<void>((resolve, reject) => {
-          asGiven(protos().root, found.path, request);
+          try {
+            asGiven(protos().root, found.path, request);
+          } catch (refused) {
+            if (!written) call?.cancel();
+            throw refused;
+          }
+          written = true;
           opened().write(request, (error: Error | null | undefined) => (error ? reject(error) : resolve()));
         }),
       end: async () => {

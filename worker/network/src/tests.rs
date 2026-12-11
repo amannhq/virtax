@@ -2,6 +2,7 @@ mod edge;
 mod flows_cost;
 mod geneve;
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::io;
 use std::net::Ipv4Addr;
@@ -141,6 +142,94 @@ fn read<K: aya::Pod, V: aya::Pod>(network: &mut Network, name: &'static str) -> 
         .iter()
         .collect::<Result<_, _>>()
         .expect("the map can be read")
+}
+
+/// The addresses the nodes' map holds as this host's own.
+fn here(network: &mut Network) -> BTreeSet<Ipv4Addr> {
+    read::<Address, u8>(network, names::NODES)
+        .into_iter()
+        .filter(|(_, kind)| kind & maps::node::HERE != 0)
+        .map(|(address, _)| Ipv4Addr::from(address))
+        .collect()
+}
+
+/// How long the network may take to follow a change of the host's
+/// addresses: the kernel tells it at once, and it reads them all again.
+const FOLLOWED_WITHIN: Duration = Duration::from_secs(1);
+
+/// Whether `held` comes to hold within [`FOLLOWED_WITHIN`].
+fn comes_to(network: &mut Network, held: impl Fn(&BTreeSet<Ipv4Addr>) -> bool) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < FOLLOWED_WITHIN {
+        if held(&here(network)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn every_address_of_every_device_is_the_hosts_own_once_the_network_opens() {
+    isolated("here-opened", |settings| {
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .make_pair("vx-here0", "vx-here1")
+            .expect("two more devices");
+        let first = system::index("vx-here0").expect("a device");
+        let second = system::index("vx-here1").expect("a device");
+        let addresses = [
+            (first, Ipv4Addr::new(192, 0, 2, 10)),
+            (first, Ipv4Addr::new(192, 0, 2, 11)),
+            (second, Ipv4Addr::new(198, 51, 100, 1)),
+        ];
+        for (device, address) in addresses {
+            netlink.add_address(device, address).expect("an address");
+        }
+        let mut network = Network::open(settings).expect("the network opens");
+        let here = here(&mut network);
+        for address in addresses.map(|(_, address)| address).into_iter().chain([
+            THIS,
+            GATEWAY,
+            Ipv4Addr::LOCALHOST,
+        ]) {
+            assert!(here.contains(&address), "{address} in {here:?}");
+        }
+        assert!(!here.contains(&OTHER), "{here:?}");
+        assert_eq!(
+            wide_held(&mut network),
+            0,
+            "no wide range, nothing more asked"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn an_address_the_host_is_given_later_is_its_own_until_it_is_taken_away() {
+    isolated("here-later", |settings| {
+        let mut network = Network::open(settings).expect("the network opens");
+        let later = Ipv4Addr::new(192, 0, 2, 77);
+        assert!(!here(&mut network).contains(&later));
+        let lo = system::index("lo").expect("lo");
+        let mut netlink = Netlink::open().expect("a netlink socket");
+        netlink
+            .add_address(lo, later)
+            .expect("an address given later");
+        assert!(
+            comes_to(&mut network, |here| here.contains(&later)),
+            "an address given later is the host's own within {FOLLOWED_WITHIN:?}"
+        );
+        netlink
+            .remove_address(lo, later)
+            .expect("the address taken away");
+        assert!(
+            comes_to(&mut network, |here| !here.contains(&later)),
+            "an address taken away is let go within {FOLLOWED_WITHIN:?}"
+        );
+        assert!(here(&mut network).contains(&THIS));
+    });
 }
 
 fn ordered<K: aya::Pod + Ord, V: aya::Pod>(
@@ -571,10 +660,14 @@ fn apply_brings_every_map_the_routes_and_the_addresses_to_the_routes_given() {
         );
         let services: Vec<(Address, u8)> = ordered(&mut network, names::SERVICES);
         assert_eq!(services, [([10, 0, 0, 1], 1), ([10, 0, 0, 53], 1)]);
-        let nodes: Vec<(Address, u8)> = ordered(&mut network, names::NODES);
+        let nodes: Vec<Address> = ordered::<Address, u8>(&mut network, names::NODES)
+            .into_iter()
+            .filter(|(_, kind)| kind & maps::node::NODE != 0)
+            .map(|(address, _)| address)
+            .collect();
         assert_eq!(
             nodes,
-            [THIS, OTHER, INGRESS, CONTROL].map(|address| (address.octets(), 1)),
+            [THIS, OTHER, INGRESS, CONTROL].map(|address| address.octets()),
             "every host's address and every other node's are the nodes'"
         );
         let egress: Vec<(Address, maps::Egress)> = ordered(&mut network, names::EGRESS);
@@ -1427,6 +1520,65 @@ fn a_machine_reaches_nobody_at_every_address_or_a_group_behind_a_default_route()
     });
 }
 
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_datagram_to_where_the_host_has_no_route_is_refused_by_the_host_from_its_own_address() {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    isolated("no-route", |settings| {
+        std::fs::write("/proc/sys/net/ipv4/conf/all/forwarding", "1")
+            .expect("the host forwards what machines send, as a worker does");
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-noroute");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network.tap(&name, address).expect("the tap");
+        network.apply(&routes(&name)).expect("apply");
+        let machine = system::queue(&name).expect("a queue of the tap, as a vmm opens it");
+        let host = std::net::UdpSocket::bind((THIS, 0)).expect("a socket on the host");
+        (0..15)
+            .find_map(|_| {
+                host.send_to(b"to the machine", (address, 9999))
+                    .expect("sent");
+                receive(&machine, Duration::from_millis(200), |seen| {
+                    seen.to == (address, 9999)
+                })
+            })
+            .expect("the machine hears the host once its tap has a queue");
+        let nowhere = Ipv4Addr::new(100, 64, 0, 9);
+        let frame = udp_frame((address, 4444), (nowhere, 53), b"to nowhere");
+        let mut buffer = vec![0; 65_536];
+        let refused = (0..4).find_map(|_| {
+            std::io::Write::write_all(&mut &machine, &frame).expect("the machine sends");
+            let deadline = std::time::Instant::now() + Duration::from_millis(1100);
+            while std::time::Instant::now() < deadline {
+                let mut wait = libc::pollfd {
+                    fd: machine.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: poll reads and writes one pollfd, which lives across the call.
+                if unsafe { libc::poll(&raw mut wait, 1, 50) } <= 0 {
+                    continue;
+                }
+                let read = (&machine).read(&mut buffer).expect("a frame from the tap");
+                let ip = &buffer[VIRTIO_NET_HEADER + 14..read];
+                if ip.len() >= 28 && ip[9] == 1 && ip[20] == 3 {
+                    let from = Ipv4Addr::new(ip[12], ip[13], ip[14], ip[15]);
+                    let quoted = Ipv4Addr::new(ip[44], ip[45], ip[46], ip[47]);
+                    return Some((from, ip[21], quoted));
+                }
+            }
+            None
+        });
+        let (from, code, quoted) = refused.expect("the host answers that it has no route");
+        assert_eq!(
+            (from, quoted),
+            (THIS, nowhere),
+            "the host's own address says it, of the datagram sent to nowhere (code {code})"
+        );
+    });
+}
+
 /// A raw socket that sees every TCP segment the host takes for itself.
 fn tcp_taken() -> std::os::fd::OwnedFd {
     // SAFETY: socket has no memory preconditions; a descriptor it returns is owned by no one else.
@@ -1454,6 +1606,44 @@ fn tcp_taken() -> std::os::fd::OwnedFd {
     };
     assert_eq!(set, 0, "a timeout: {}", std::io::Error::last_os_error());
     raw
+}
+
+/// A TCP socket of the host's, bound to `from`, asking `to` for a
+/// connection: its opening goes out at once and the socket waits.
+fn connecting(from: (Ipv4Addr, u16), to: (Ipv4Addr, u16)) -> std::os::fd::OwnedFd {
+    let address = |(ip, port): (Ipv4Addr, u16)| libc::sockaddr_in {
+        sin_family: libc::sa_family_t::try_from(libc::AF_INET).expect("a family"),
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    let length = libc::socklen_t::try_from(size_of::<libc::sockaddr_in>()).expect("a length");
+    // SAFETY: socket has no memory preconditions; a descriptor it returns is owned by no one else.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_INET,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK,
+            libc::IPPROTO_TCP,
+        )
+    };
+    assert!(raw >= 0, "a socket: {}", std::io::Error::last_os_error());
+    // SAFETY: raw is a descriptor just opened here and owned by nothing else.
+    let owned = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+    let bound = address(from);
+    // SAFETY: bound is a sockaddr_in that lives across the call, its size given.
+    let done = unsafe { libc::bind(raw, (&raw const bound).cast(), length) };
+    assert_eq!(done, 0, "bound: {}", std::io::Error::last_os_error());
+    let peer = address(to);
+    // SAFETY: peer is a sockaddr_in that lives across the call, its size given.
+    let done = unsafe { libc::connect(raw, (&raw const peer).cast(), length) };
+    let error = std::io::Error::last_os_error();
+    assert!(
+        done == 0 || error.raw_os_error() == Some(libc::EINPROGRESS),
+        "connecting: {error}"
+    );
+    owned
 }
 
 /// Whether the host took a TCP segment from `from` to its port `port` before
@@ -1510,6 +1700,15 @@ fn the_host_hears_a_machine_on_another_worker_answer_through_the_tunnel_under_a_
         let remote = Ipv4Addr::new(10, 1, 2, 4);
 
         let taken = tcp_taken();
+        let unasked = wrapped(tcp_frame((remote, 4444), (THIS, 9995), 0x12));
+        let heard = (0..5).any(|_| {
+            other
+                .send_to(&unasked, (THIS, maps::GENEVE_PORT))
+                .expect("sent wrapped");
+            took(&taken, remote, 9995)
+        });
+        assert!(!heard, "the host hears no answer to what it did not open");
+        let _opening = connecting((THIS, 9997), (remote, 4444));
         let answer = wrapped(tcp_frame((remote, 4444), (THIS, 9997), 0x12));
         let heard = (0..10).any(|_| {
             other
@@ -1998,5 +2197,251 @@ fn a_machine_reaches_a_host_service_at_its_address_and_is_known_by_its_own() {
             .expect("the machine hears the service");
         assert_eq!(seen.from, at);
         assert_eq!(seen.payload, b"from the service");
+    });
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct SkBuff {
+    before_ifindex: [u32; 10],
+    ifindex: u32,
+    tc_index: u32,
+    cb: [u32; 5],
+    after_cb: [u32; 31],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct TestRun {
+    program: u32,
+    retval: u32,
+    size_in: u32,
+    size_out: u32,
+    data_in: u64,
+    data_out: u64,
+    repeat: u32,
+    duration: u32,
+    context_size_in: u32,
+    context_size_out: u32,
+    context_in: u64,
+    context_out: u64,
+    flags: u32,
+    cpu: u32,
+    batch_size: u32,
+    pad: u32,
+}
+
+const SHOT: u32 = 2;
+
+/// What the machines' program decides for `frame` (with its virtio header)
+/// as it comes from the tap at `ifindex`.
+fn decided(network: &mut Network, ifindex: u32, frame: &[u8]) -> u32 {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    let frame = &frame[VIRTIO_NET_HEADER..];
+    let classifier: &SchedClassifier = network
+        .ebpf
+        .program("at_the_machine")
+        .expect("the machines' program")
+        .try_into()
+        .expect("a classifier");
+    let fd = classifier.fd().expect("loaded").as_fd().as_raw_fd();
+    let context = SkBuff {
+        ifindex,
+        ..SkBuff::default()
+    };
+    let mut out = vec![0_u8; 4096];
+    let mut attr = TestRun {
+        program: u32::try_from(fd).expect("a descriptor"),
+        size_in: u32::try_from(frame.len()).expect("small"),
+        size_out: u32::try_from(out.len()).expect("small"),
+        data_in: frame.as_ptr() as u64,
+        data_out: out.as_mut_ptr() as u64,
+        repeat: 1,
+        context_size_in: u32::try_from(size_of::<SkBuff>()).expect("small"),
+        context_in: (&raw const context) as u64,
+        ..TestRun::default()
+    };
+    // SAFETY: attr and the buffers it points to live across the call, their sizes given.
+    let ran = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            10 as libc::c_long,
+            &raw mut attr,
+            size_of::<TestRun>(),
+        )
+    };
+    assert_eq!(ran, 0, "BPF_PROG_TEST_RUN: {}", io::Error::last_os_error());
+    attr.retval
+}
+
+fn sh(script: &str) {
+    let status = std::process::Command::new("sh")
+        .args(["-c", &format!("set -e\n{script}")])
+        .status()
+        .expect("sh runs");
+    assert!(status.success(), "{script}");
+}
+
+/// What the kernel's local table delivers here, but loopback and the
+/// machines' own device (the gateway and the host services, which machines
+/// reach as their rules say): each single address, and the first, a middle
+/// and the last address of each range.
+fn local_table() -> BTreeSet<Ipv4Addr> {
+    let listed = std::process::Command::new("ip")
+        .args(["-4", "route", "show", "table", "local"])
+        .output()
+        .expect("ip runs");
+    let mut delivered = BTreeSet::new();
+    for line in String::from_utf8_lossy(&listed.stdout).lines() {
+        let mut words = line.split_whitespace();
+        let (Some("local" | "broadcast"), Some(destination)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let (first, length) = destination.split_once('/').unwrap_or((destination, "32"));
+        let first: Ipv4Addr = first.parse().expect("an address");
+        let length: u32 = length.parse().expect("a length");
+        if first.octets()[0] == 127 || line.contains(&format!(" dev {DEVICE} ")) {
+            continue;
+        }
+        let last = u32::from(first) | (u32::MAX.checked_shr(length).unwrap_or(0));
+        let middle = u32::from(first) + (last - u32::from(first)) / 2;
+        delivered.extend([first, Ipv4Addr::from(middle), Ipv4Addr::from(last)]);
+    }
+    delivered
+}
+
+fn wide_held(network: &mut Network) -> u32 {
+    aya::maps::Array::<_, u32>::try_from(
+        network
+            .ebpf
+            .map_mut(names::WIDE_HELD)
+            .expect("the count of wide ranges"),
+    )
+    .expect("an array")
+    .get(&0, 0)
+    .expect("the count")
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn whatever_the_local_table_delivers_here_a_machine_reaches_not() {
+    isolated("local", |settings| {
+        sh("ip link add vx-loc0 type veth peer name vx-loc1
+            ip link set vx-loc0 up
+            ip link set vx-loc1 up
+            ip address add 192.0.2.1/24 dev vx-loc0
+            ip address add 192.0.2.7/24 dev vx-loc0
+            ip address add 198.51.100.0/31 dev vx-loc0
+            ip address add 198.51.100.9/32 dev vx-loc0
+            ip route add local 100.64.0.0/16 dev lo");
+        let mut network = Network::open(settings).expect("the network opens");
+        let name = tap("vx-local");
+        let address = Ipv4Addr::new(10, 1, 2, 3);
+        network.tap(&name, address).expect("the tap");
+        network.apply(&routes(&name)).expect("apply");
+        let ifindex = system::index(name.as_str()).expect("the tap's index");
+        sh("ip link add vx-loc2 type veth peer name vx-loc3
+            ip link set vx-loc2 up
+            ip address add 203.0.113.1/28 dev vx-loc2");
+        let later = Ipv4Addr::new(203, 0, 113, 15);
+        assert!(
+            comes_to(&mut network, |here| here.contains(&later)),
+            "a device made later and its broadcast address are kept within {FOLLOWED_WITHIN:?}"
+        );
+        let delivered = local_table();
+        for expected in [
+            [192, 0, 2, 1],
+            [192, 0, 2, 7],
+            [192, 0, 2, 255],
+            [198, 51, 100, 0],
+            [198, 51, 100, 9],
+            [203, 0, 113, 1],
+            [203, 0, 113, 15],
+            [100, 64, 0, 0],
+            [100, 64, 127, 255],
+            [100, 64, 255, 255],
+        ] {
+            let expected = Ipv4Addr::from(expected);
+            assert!(delivered.contains(&expected), "{expected} in {delivered:?}");
+        }
+        assert_eq!(wide_held(&mut network), 1);
+        for to in &delivered {
+            for (what, frame) in [
+                (
+                    "udp",
+                    udp_frame((address, 4444), (*to, 9999), b"to the host"),
+                ),
+                ("tcp syn", tcp_frame((address, 4444), (*to, 22), 0x02)),
+                ("tcp ack", tcp_frame((address, 4444), (*to, 22), 0x10)),
+            ] {
+                assert_eq!(
+                    decided(&mut network, ifindex, &frame),
+                    SHOT,
+                    "{what} to {to}"
+                );
+            }
+        }
+        let outside = udp_frame((address, 4444), (Ipv4Addr::new(192, 0, 3, 9), 9999), b"out");
+        assert_ne!(decided(&mut network, ifindex, &outside), SHOT);
+        sh("ip route del local 100.64.0.0/16 dev lo");
+        let started = std::time::Instant::now();
+        while wide_held(&mut network) != 0 && started.elapsed() < FOLLOWED_WITHIN {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(wide_held(&mut network), 0, "a range taken away is let go");
+        let freed = udp_frame(
+            (address, 4444),
+            (Ipv4Addr::new(100, 64, 3, 4), 9999),
+            b"out",
+        );
+        assert_ne!(decided(&mut network, ifindex, &freed), SHOT);
+    });
+}
+
+#[test]
+#[ignore = "needs CAP_NET_ADMIN and CAP_BPF: ./check runs it with sudo"]
+fn a_restart_never_lets_go_of_the_hosts_addresses_while_the_old_programs_run() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    isolated("restart", |settings| {
+        sh("ip link add vx-rs0 type veth peer name vx-rs1
+            ip link set vx-rs0 up
+            ip address add 192.0.2.1/24 dev vx-rs0");
+        let first = Network::open(settings.clone()).expect("the network opens");
+        drop(first);
+        let pin = settings.pins.join(names::NODES);
+        let stop = AtomicBool::new(false);
+        let looked = AtomicUsize::new(0);
+        let missed = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let map: aya::maps::HashMap<_, Address, u8> = aya::maps::HashMap::try_from(
+                    aya::maps::Map::from_map_data(
+                        aya::maps::MapData::from_pin(&pin).expect("the pinned map"),
+                    )
+                    .expect("a map"),
+                )
+                .expect("a hash map");
+                while !stop.load(Ordering::Relaxed) {
+                    for address in [[192, 0, 2, 1], [192, 0, 2, 255], THIS.octets()] {
+                        looked.fetch_add(1, Ordering::Relaxed);
+                        if map.get(&address, 0).is_err() {
+                            missed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            let again = Network::open(settings.clone()).expect("the network opens again");
+            std::thread::sleep(Duration::from_millis(20));
+            stop.store(true, Ordering::Relaxed);
+            drop(again);
+        });
+        assert!(looked.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            missed.load(Ordering::Relaxed),
+            0,
+            "of {} looks",
+            looked.load(Ordering::Relaxed)
+        );
     });
 }

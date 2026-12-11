@@ -114,8 +114,21 @@ fn followed(dir: &Path) -> Result<PathBuf> {
 fn hold(parent: &Path) -> Result<fs::File> {
     let held = fs::File::open(parent)
         .with_context(|| format!("failed to open directory {}", parent.display()))?;
-    held.lock()
-        .with_context(|| format!("failed to lock directory {}", parent.display()))?;
+    match held.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            eprintln!(
+                "virtax-install: waiting for another run of the installer to let go of {}",
+                parent.display()
+            );
+            held.lock()
+                .with_context(|| format!("failed to lock directory {}", parent.display()))?;
+        }
+        Err(fs::TryLockError::Error(error)) => {
+            return Err(error)
+                .with_context(|| format!("failed to lock directory {}", parent.display()));
+        }
+    }
     Ok(held)
 }
 

@@ -1,35 +1,45 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod access;
 mod certificates;
 mod client;
 mod cluster;
 mod disk;
 pub mod error;
+mod fs;
+mod gateways;
 mod hosts;
 mod ids;
+mod inside;
 #[cfg(feature = "serde")]
 mod json;
 mod machine;
 mod machines;
+mod moving;
 mod network;
+mod nodes;
 mod point;
 mod ports;
 mod registry;
 mod secrets;
+mod services;
 mod units;
 mod wait;
 mod wire;
 mod words;
 mod zones;
 
+pub use access::{
+    Access, Begin, CreateKey, Key, ListKeys, Me, Pair, Pairing, Person, Session, UpdateKey, With,
+};
 pub use certificates::{
     AcmeIssuer, CaIssuer, Certificate, CertificateHandle, CertificateSource, CertificateState,
     Certificates, Challenge, GivenCertificate, IssueCertificate, Issuer, IssuerFound, IssuerList,
     Issuers, ListCertificates, UpdateCertificate,
 };
 pub use client::{Api, ApiKey, Client, Connecting, InvalidApi, NotASecret, Proof, SessionToken};
-pub use cluster::{Applies, Raise, Version, Waiting};
+pub use cluster::{Applies, Pool, PoolVolumeSeen, Raise, SeenBy, Totals, Version, Waiting};
 pub use disk::{
     CopyDisk, CreateDisk, Disk, DiskHandle, DiskState, Disks, FromImage, FromUrl, ImageSays,
     ListDisks, Password, ReadyDisk, UpdateDisk,
@@ -38,14 +48,21 @@ pub use error::{
     AskedPort, Class, Conflict, Error, Exhausted, Forbidden, Given, Invalid, Limited, Missing,
     RulePart, Transport, Unavailable, Unready,
 };
+pub use fs::{Entry, EntryType, Fs, Read};
+pub use gateways::{
+    Authorize, CreateGateway, Gateway, GatewayHandle, Gateways, HostKey, ListGateways, SshKey,
+    UpdateGateway,
+};
 pub use hosts::{
     CertificateChoice, CreateHost, Host, HostDns, HostHandle, HostMode, HostTarget, Hosts,
     ListHosts, UpdateHost,
 };
 pub use ids::{
-    CertificateId, CredentialId, DiskId, HostId, IssuerName, MachineId, NetworkId, NodeName,
-    PointId, PortId, RangeName, StoreId, ZoneId,
+    AttemptId, CertificateId, CredentialId, DiskId, GatewayId, HostId, IssuerName, KeyId,
+    MachineId, NetworkId, NodeName, PairingId, PersonId, PointId, PortId, RangeName, SshKeyId,
+    StoreId, ZoneId,
 };
+pub use inside::{Exec, Line, LineStream, Signal, Terminal, TunnelTo, Typed, Written};
 pub use machine::{
     Action, Block, CalledOff, Device, Doing, Egress, Ended, EnvValue, Environment, Inside, Kind,
     Machine, Most, Net, Phase, Ports, Protocol, Rule, Run, SecretFile, SecretRef, Shape, Size,
@@ -56,7 +73,12 @@ pub use machines::{
     ListMachines, MachineHandle, Machines, Move, RemoveDisks, RemoveMachine, Removed, Resize, Stop,
     UpdateMachine,
 };
+pub use moving::{MoveProgress, MoveStep};
 pub use network::{CreateNetwork, ListNetworks, Network, NetworkHandle, Networks, UpdateNetwork};
+pub use nodes::{
+    Control, Drain, Health, Ingress, Learner, Member, Membership, Node, NodeHandle, Nodes,
+    Overcommit, Placement, Worker,
+};
 pub use point::{
     ListPoints, Point, PointDisk, PointHandle, PointState, Points, ReadyPoint, UpdatePoint,
 };
@@ -71,6 +93,7 @@ pub use registry::{
 pub use secrets::{
     CreateStore, ListStores, Secret, SecretStore, Secrets, StoreHandle, UpdateStore,
 };
+pub use services::{GuestService, GuestServices, Hook, HostService, HostServices};
 pub use units::Bytes;
 pub use wait::{Arrival, Arriving, Watch};
 pub use words::UnknownWord;
