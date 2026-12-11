@@ -6,6 +6,7 @@ use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::State;
 use super::derived::{Derived, LayerRef};
+use super::images::{Images, Makings, ReportedUpTo};
 use super::maps::{
     AskedOn, CallsOff, Carried, ControlApplies, ControlBuilds, PointsOn, PoolSizes, Pools,
 };
@@ -191,7 +192,10 @@ macro_rules! held {
 held!(
     members: Table<Members>,
     accounts: Table<Accounts>,
+    making: Table<Makings>,
+    images: Table<Images>,
     control_builds: Table<ControlBuilds>,
+    reported: Table<ReportedUpTo>,
     carried: Table<Carried>,
     point_on: Table<PointsOn>,
     pools: Table<Pools>,

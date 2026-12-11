@@ -47,7 +47,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 const HELD: &[&str] = &[
     "members",
     "accounts",
+    "making",
+    "images",
     "control_builds",
+    "reported",
     "carried",
     "point_on",
     "pools",

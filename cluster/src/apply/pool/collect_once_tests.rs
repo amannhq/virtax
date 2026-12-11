@@ -8,28 +8,28 @@ use virtax_machine::proto::Phase;
 
 /// The collection as it was at f18a98c6, before it skipped what is empty and
 /// asked each layer once: the reference the cheaper one is compared against.
-fn collect_at_f18a98c6(state: &mut State, members: &HashSet<String>) {
-    let carried: Vec<String> = state
+fn collect_at_f18a98c6(held: &mut State, members: &HashSet<String>) {
+    let carried: Vec<String> = held
         .table::<Carried>()
         .in_order()
         .map(|row| row.hidden.clone())
         .collect();
-    let unready: HashSet<String, Quickly> = state
+    let unready: HashSet<String, Quickly> = held
         .points
         .iter()
         .filter(|point| !point.ready)
         .map(|point| point.id.clone())
         .collect();
-    let gone: Vec<String> = state
+    let gone: Vec<String> = held
         .table::<PointsOn>()
         .in_order()
         .map(|row| row.point.clone())
         .filter(|point| !unready.contains(point))
         .collect();
     for point in gone {
-        state.delete::<PointsOn>(&point);
+        held.delete::<PointsOn>(&point);
     }
-    let rest = state.agreed_mut();
+    let rest = held.agreed_mut();
     let points: HashSet<&str, Quickly> = rest
         .points
         .iter()
@@ -53,12 +53,13 @@ fn collect_at_f18a98c6(state: &mut State, members: &HashSet<String>) {
             || (!taken.machine.is_empty() && machines.contains(taken.machine.as_str()))
             || carried_on.contains(taken.point.as_str())
     });
-    crate::apply::images::settle(state);
-    let state = state.agreed_mut();
-    crate::apply::images::forget_unmade(state);
+    crate::apply::images::settle(held);
+    crate::apply::images::forget_unmade(held);
+    let images = held.table::<crate::state::Images>().clone();
+    let state: &mut proto::State = held;
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
-        images: &state.images,
+        images: &images,
         taken: &state.taken,
         regions: &state.regions,
         points: &state.points,
@@ -192,7 +193,7 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
         .collect();
     let referenced = Referenced::of(Referrers {
         volumes: &start.volumes,
-        images: &start.images,
+        images: start.table::<crate::state::Images>(),
         taken: &start.taken,
         regions: &start.regions,
         points: &start.points,

@@ -76,11 +76,8 @@ fn main() -> std::io::Result<()> {
         sessions,
         attempts,
         pairings,
-        making,
-        images,
         image_names,
         listeners,
-        reported,
         credentials
     );
     differ.extend(before.differing_tables(&after));
