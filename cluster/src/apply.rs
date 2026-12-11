@@ -4358,6 +4358,7 @@ pub fn pool_of(state: &State, worker: &str) -> Option<(u64, u64)> {
 pub(crate) mod held;
 
 mod pool;
+#[cfg(any(test, feature = "from-rest"))]
 pub(crate) use pool::replace_all;
 pub use pool::{Counts, Segments};
 #[cfg(test)]
