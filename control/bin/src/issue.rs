@@ -224,23 +224,24 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
         let now = SystemTime::now();
         let whole = api.state();
         let certificates = whole.table::<Certificates>().clone();
-        for kept in certificates.in_order().cloned() {
-            let running_out = running_out(&kept, now);
+        for kept in certificates.in_order() {
+            let running_out = running_out(kept, now);
             let Some(Certificate {
                 id,
                 hostnames,
                 source: Some(certificate::Source::Issuer(from)),
                 state,
                 ..
-            }) = kept.certificate
+            }) = kept.certificate.as_ref()
             else {
                 continue;
             };
-            let asked = state == certificate::State::Pending as i32 || kept.renewing;
-            let failed = state == certificate::State::Failed as i32;
+            let asked = *state == certificate::State::Pending as i32 || kept.renewing;
+            let failed = *state == certificate::State::Failed as i32;
             if !asked && !running_out && !failed {
                 continue;
             }
+            let (id, hostnames, from) = (id.clone(), hostnames.clone(), from.clone());
             let issuer = api
                 .cluster
                 .common()
