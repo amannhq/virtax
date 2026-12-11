@@ -2830,6 +2830,41 @@ fn maker_worker(
     .unwrap()
 }
 
+#[tokio::test]
+async fn a_worker_does_not_start_on_an_empty_held_json_and_says_which_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let held = directory.path().join("held.json");
+    std::fs::write(&held, b"").unwrap();
+    let cluster = recorded(directory.path());
+    let refused = Worker::new(Parts {
+        cluster: cluster.clone(),
+        link: Link::open(directory.path().join("nobody.sock"), cluster),
+        memory: Arc::new(FakeMemory::default()),
+        processes: Arc::new(FakeProcesses::default()),
+        paths: Paths {
+            vmm: "virtax-vmm".into(),
+            vmms: directory.path().join("vmm"),
+            blocks: directory.path().join("blocks.sock"),
+            held: held.clone(),
+            taps: "vx".into(),
+        },
+        spare: 0,
+        sockets: Sockets::default(),
+        maker: None,
+        network: None,
+        nets: nets(),
+    })
+    .err()
+    .expect("a worker started on an empty held.json");
+    assert!(
+        format!("{refused:#}").contains(&format!(
+            "{} does not read as what this worker holds",
+            held.display()
+        )),
+        "{refused:#}"
+    );
+}
+
 async fn until_state(cluster: &Recorded, done: impl Fn(&State) -> bool) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !done(&cluster.state()) {

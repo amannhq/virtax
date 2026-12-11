@@ -442,18 +442,29 @@ impl Held {
 
     fn load(path: &Path) -> anyhow::Result<Self> {
         match path.exists() {
-            true => Ok(serde_json::from_slice(&std::fs::read(path)?)?),
+            true => std::fs::read(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|read| Ok(serde_json::from_slice(&read)?))
+                .with_context(|| {
+                    format!(
+                        "{} does not read as what this worker holds: it does not start until a person puts that file right",
+                        path.display()
+                    )
+                }),
             false => Ok(Self::default()),
         }
     }
 
-    fn store(&self, path: &Path) -> anyhow::Result<()> {
+    fn store(&self, path: &Path, keeping: durable::Keeping) -> anyhow::Result<()> {
         if let Some(directory) = path.parent() {
             std::fs::create_dir_all(directory)?;
         }
-        let temporary = PathBuf::from(format!("{}.new", path.display()));
-        std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&temporary, path)?;
+        durable::replace(
+            &durable::Disk,
+            path,
+            &serde_json::to_vec_pretty(self)?,
+            keeping,
+        )?;
         Ok(())
     }
 }
@@ -4034,10 +4045,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         given_up
     }
 
-    fn keep_held(&self) {
+    fn keep_held(&self, keeping: durable::Keeping) {
         let (kept, left) = {
             let held = lock(&self.held);
-            (held.store(&self.parts.paths.held), held.left())
+            (held.store(&self.parts.paths.held, keeping), held.left())
         };
         self.parts.link.heard.keep_left(left);
         if let Err(error) = kept {
@@ -4317,7 +4328,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if let Some(entry) = lock(&self.held).0.get_mut(id) {
             entry.volumes.clear();
         }
-        self.keep_held();
+        self.keep_held(durable::Keeping::Synced);
         Ok(())
     }
 
@@ -6274,7 +6285,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 found.under.clone_from(&made.under);
             }
         }
-        self.keep_held();
+        self.keep_held(durable::Keeping::Synced);
         tracing::info!(%id, region = %region.name, %merged, layers = run.len(), "layers of the machine's memory are merged into one");
         self.forget_merged_away(id, &run).await;
         let state = self.parts.cluster.state();
@@ -7025,7 +7036,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.tap(id, net)?;
         }
         let held = lock(&self.held).0.get(id).cloned().unwrap_or_default();
-        self.keep_held();
+        self.keep_held(durable::Keeping::InHeldStill);
         Ok(held)
     }
 
@@ -7065,7 +7076,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             self.tap(id, net)?;
         }
         let held = lock(&self.held).0.get(id).cloned().unwrap_or_default();
-        self.keep_held();
+        let coming = lock(&self.expecting).contains_key(id);
+        self.keep_held(match coming {
+            true => durable::Keeping::InHeldStill,
+            false => durable::Keeping::Synced,
+        });
         Ok(held)
     }
 
@@ -7478,7 +7493,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 region.own = made.own.clone();
             }
         }
-        self.keep_held();
+        self.keep_held(match held_for {
+            HeldFor::Move(..) => durable::Keeping::InHeldStill,
+            HeldFor::Point => durable::Keeping::Synced,
+        });
         waited?;
         let taken = Taken {
             on: self.shared.node(),
@@ -8934,7 +8952,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 lock(&self.held).0.remove(id);
             }
         }
-        self.keep_held();
+        self.keep_held(durable::Keeping::Synced);
         Ok(())
     }
 
@@ -9397,6 +9415,7 @@ mod tests;
 mod alter;
 mod built;
 mod disks;
+mod durable;
 mod forgotten;
 mod guard;
 mod laying;

@@ -12,7 +12,7 @@ use virtax_vmm as vmm;
 
 use super::{
     Cluster, EXPECTING, Hand, Leaving, MOVING_ON, Phase, Processes, SENT_AGAIN_AT_MOST,
-    TELLING_RUN, disks, fresh, lock, memory_name, redirect, refused, straight,
+    TELLING_RUN, disks, durable, fresh, lock, memory_name, redirect, refused, straight,
 };
 use crate::cluster::Placement;
 use crate::link::Order;
@@ -287,7 +287,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         if let Some(entry) = lock(&self.held).0.get_mut(id) {
             entry.left = left;
         }
-        self.keep_held();
+        self.keep_held(durable::Keeping::InHeldStill);
         let ran = self.tell_run(id, to, at).await;
         let held = still.elapsed();
         if ran.is_some() && carrying == redirect::Carrying::Ahead {
@@ -327,7 +327,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                 entry.volumes.clear();
                 entry.left.clear();
             }
-            self.keep_held();
+            self.keep_held(durable::Keeping::Synced);
             if let Err(error) = self.give_up_disks(&volumes).await {
                 tracing::warn!(%id, %to, "the disks the machine took with it are not given up here yet: {error:#}");
             }
