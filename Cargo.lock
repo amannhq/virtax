@@ -5592,6 +5592,7 @@ dependencies = [
 name = "virtax-sdk"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "prost",
  "prost-types",
  "serde",

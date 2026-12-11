@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import protobuf from "protobufjs";
 
 const widths: Record<string, readonly [least: number, beyond: number]> = {
@@ -40,16 +41,22 @@ function separated(digits: string): string {
 function received(value: unknown, kind: "type" | "range"): string {
   if (value === null || value === undefined) return String(value);
   if (typeof value === "bigint") {
-    const written = value > 2n ** 32n || value < -(2n ** 32n) ? separated(String(value)) : String(value);
-    return kind === "type" ? `type bigint (${written}n)` : `${written}n`;
+    if (kind === "type") return `type bigint (${value}n)`;
+    return `${value > 2n ** 32n || value < -(2n ** 32n) ? separated(String(value)) : String(value)}n`;
   }
   if (typeof value === "number") {
     const written = Number.isInteger(value) && Math.abs(value) > 2 ** 32 ? separated(String(value)) : String(value);
     return kind === "type" ? `type number (${written})` : written;
   }
-  if (typeof value === "string") return `type string ('${value.length > 28 ? `${value.slice(0, 25)}...` : value}')`;
+  if (typeof value === "string") {
+    const shown = value.length > 28 ? `${value.slice(0, 25)}...` : value;
+    return `type string (${shown.includes("'") ? JSON.stringify(shown) : `'${shown}'`})`;
+  }
   if (typeof value === "function") return `function ${value.name}`;
-  if (typeof value === "object") return value.constructor?.name ? `an instance of ${value.constructor.name}` : "an object";
+  if (typeof value === "object") {
+    const made = (value as { constructor?: unknown }).constructor;
+    return typeof made === "function" && "name" in made ? `an instance of ${made.name}` : inspect(value, { depth: -1 });
+  }
   return `type ${typeof value} (${String(value)})`;
 }
 
