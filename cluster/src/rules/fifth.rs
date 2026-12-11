@@ -68,6 +68,11 @@ pub const AT_THE_RAISE: &[Step] = &[
         owner: "hosts, zones, certificates, stores, keys, credentials, regions",
         run: crate::state::taken::numbered::<crate::state::Credentials>,
     },
+    Step {
+        name: "each person kept as their newest session names them",
+        owner: "sessions",
+        run: crate::state::people_of_sessions,
+    },
 ];
 
 /// An order that decides an outcome below the fifth rules, by where a row
@@ -81,7 +86,9 @@ pub struct Waiting {
 
 /// The orders still without a carrier. A line goes with the pull request
 /// that gives its rows their carrier; the fifth rules are offered only once
-/// none is left.
+/// none is left, and only once no list of the agreed state stands in the
+/// rest (`proto::LISTS_IN_THE_REST`): a build whose `APPLIES` says 5 before
+/// both are empty does not compile.
 pub const WAITING: &[Waiting] = &[
     Waiting {
         kind: "machines",
@@ -119,11 +126,6 @@ pub const WAITING: &[Waiting] = &[
         owner: "images and making",
     },
     Waiting {
-        kind: "sessions",
-        carrier: "a person's name and email kept for the person, written at each sign-in, not read off the newest session",
-        owner: "sessions",
-    },
-    Waiting {
         kind: "segments",
         carrier: "the pool's places as runs: which place listed twice counts",
         owner: "the pool's places",
@@ -143,6 +145,11 @@ pub const WAITING: &[Waiting] = &[
 const _: () = assert!(
     crate::APPLIES.to < RULES || WAITING.is_empty(),
     "a build offers the fifth rules while an order still has no carrier"
+);
+
+const _: () = assert!(
+    crate::APPLIES.to < RULES || crate::proto::LISTS_IN_THE_REST.is_empty(),
+    "a build offers the fifth rules while a list of the agreed state is not held as a table"
 );
 
 /// Whether the kind held under `field` still waits for its order's

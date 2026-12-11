@@ -248,6 +248,7 @@ fn made_view(
             .filter_map(own_name)
             .collect(),
         at: 0,
+        keyed: virtax_cluster::rules::fifth(state),
     }
 }
 

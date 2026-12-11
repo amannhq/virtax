@@ -406,6 +406,7 @@ kept!(
     super::Taken,
     super::Regions,
     super::Sessions,
+    super::People,
     super::Attempts,
     super::Pairings,
     super::Makings,
@@ -422,7 +423,13 @@ kept!(
     super::AskedOn,
     super::ControlApplies,
     super::TakenOf<super::Members>,
-    super::Counters;
+    super::Counters,
+    super::TakenOf<super::Hosts>,
+    super::TakenOf<super::Zones>,
+    super::TakenOf<super::Certificates>,
+    super::TakenOf<super::Stores>,
+    super::TakenOf<super::Keys>,
+    super::TakenOf<super::Credentials>;
     #[cfg(test)] tests:
     super::tests::holdings::Clashing,
     super::tests::holdings::Numbered,
