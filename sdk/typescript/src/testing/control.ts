@@ -16,7 +16,25 @@ function now(): { seconds: number; nanos: number } {
   return { seconds: Math.floor(Date.now() / 1000), nanos: 0 };
 }
 
-const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63 } as const;
+const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63, rules: 32, names: 16 } as const;
+
+const overLimit = (what: string) => new Failed("invalid", "a name, a label or a tag is longer than it may be, or there are too many of something", { what }, "virtax.machine.OverLimit");
+
+/** What control's door refuses of a net's names: more than it may have. */
+function namesWithin(names: readonly string[] | undefined): void {
+  if ((names ?? []).length > limits.names) throw overLimit("WHAT_NAMES");
+}
+
+/** What control's door refuses of the nets a machine is given, net by net in order: rules counted by their ports, then names, over the limit. */
+function devicesWithin(devices: readonly W[] | undefined): void {
+  for (const device of devices ?? []) {
+    const net = device["net"];
+    if (!net) continue;
+    const rules: W[] | undefined = net["egress"]?.["rules"]?.["rules"];
+    if (rules && rules.reduce((counted, rule) => counted + Math.max(1, (rule["ports"] ?? []).length), 0) > limits.rules) throw overLimit("WHAT_RULES");
+    namesWithin(net["names"]);
+  }
+}
 
 /** What control's apply refuses of a name, labels and tags, in its order: the name, how many labels, a key, a value, how many tags, a tag. */
 function limited(described: W | null | undefined): void {
@@ -853,6 +871,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Machine.Create": ({ request }) => {
+      devicesWithin(request["devices"]);
       limited(request["described"]);
       const start: W = request["start"];
       const m: W = {
@@ -989,6 +1008,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Plug": ({ request }) => {
+      devicesWithin([request["device"]]);
       const m = machine(request["machine"]);
       plugDevice(m, request["device"]);
       return m;
@@ -1009,6 +1029,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return m;
     },
     "Machine.Names": ({ request }) => {
+      namesWithin(request["names"]);
       const m = machine(request["machine"]);
       const net = m["shape"]["devices"].find((d: W) => d["net"]?.["name"] === request["net"]);
       if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });

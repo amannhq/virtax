@@ -98,3 +98,26 @@ test("the limits are judged where control judges them: after what is not given a
   await client.host.create({ hostname: "taken.limits.example", to: { machine, port: 80 } });
   expect(await what(client.host.create({ hostname: "taken.limits.example", to: { machine, port: 80 }, name: long }))).toBe("name");
 });
+
+test("a net's names and rules are judged at the door, as control judges them: on create, on plug and on setting the names, before the machine is looked up", async () => {
+  const network = await client.network.create({});
+  const names = (count: number) => Array.from({ length: count }, (_, at) => `n${at}.internal`);
+  const rules = (count: number) => Array.from({ length: count }, (_, at) => ({ action: "allow" as const, to: "10.0.0.0/8", ports: [1000 + at] }));
+  const image = await client.image.oci("docker.io/library/alpine:3");
+  const create = (net: { names?: string[]; egress?: ReturnType<typeof rules> }) =>
+    client.machine.create({ cpus: 1, memory: GiB(1), from: image, devices: [client.machine.device.net({ network, ...net })], name: long });
+  expect(await what(create({ names: names(17) }))).toBe("names");
+  expect(await what(create({ egress: rules(33), names: names(17) }))).toBe("rules");
+  expect(await what(create({ names: names(16) }))).toBe("name");
+  expect(await what(client.machine.addDevice(machine, client.machine.device.net({ network, name: "eth9", names: names(17) })))).toBe("names");
+  expect(await what(client.machine.addDevice("mch_none", client.machine.device.net({ network, name: "eth9", names: names(17) })))).toBe("names");
+  expect(await what(client.machine.addDevice("mch_none", client.machine.device.net({ network, name: "eth9", egress: rules(33) })))).toBe("rules");
+  const net = machine.devices.find((device) => device.kind === "net")!.name;
+  expect(await what(client.machine.setNames(machine, net, names(17)))).toBe("names");
+  expect(await what(client.machine.setNames("mch_none", net, names(17)))).toBe("names");
+  expect(await what(client.machine.setNames("mch_none", net, names(16)))).toBe("no-such-machine");
+  const set = await client.machine.setNames(machine, net, names(16));
+  expect(set.devices.find((device) => device.kind === "net" && device.name === net)).toMatchObject({ names: names(16) });
+  const plugged = await client.machine.addDevice(machine, client.machine.device.net({ network, name: "eth9", names: names(16), egress: rules(32) }));
+  expect(plugged.devices.find((device) => device.kind === "net" && device.name === "eth9")).toMatchObject({ names: names(16) });
+});
