@@ -17,6 +17,11 @@ tree=${2:?where to check it out}
 root=$(git rev-parse --show-toplevel)
 here="$root/cluster/tests/same-state"
 
+if [ -z "$(git -C "$root" ls-tree "$base" cluster/src/state.rs)" ]; then
+    echo "fit: $base has no cluster/src/state.rs, and no adapter here reaches a node's state there" >&2
+    exit 2
+fi
+
 git -C "$root" worktree add --quiet --detach "$tree" "$base"
 mkdir -p "$tree/cluster/tests/same_state"
 cp "$root/cluster/tests/same_state.rs" "$tree/cluster/tests/"
