@@ -8,8 +8,11 @@
 # tests; either is caught only when a test that fails is named.
 #
 # Each fault has FAULT_LIMIT seconds (1800 by default), its build included;
-# one that runs past it is HUNG, neither caught nor missed, and the script
-# ends with 3 when no fault was missed but some hung.
+# one that runs past it is HUNG, and one whose cargo fails before it builds
+# anything or runs a test (rustup or the toolchain) is TOOLCHAIN: neither is
+# caught nor missed, and the script ends with 3 when no fault was missed but
+# some hung or met the toolchain. The toolchain is made ready once, in the
+# tree, before the first fault.
 #
 #   cluster/tests/same-state/faults [NAME...]
 set -euo pipefail
@@ -61,10 +64,20 @@ tested() {
 hung_after() {
     [ "$1" = 124 ] || [ "$1" = 137 ]
 }
+# A cargo that failed with no test run and nothing compiled that failed:
+# the toolchain, not the fault.
+toolchain_failed() {
+    ! grep -q '^running [0-9]* tests\?$' <<<"$1" && ! grep -q "$did_not_build" <<<"$1"
+}
 
 git -C "$root" worktree add --quiet --detach "$tree" HEAD
+if ! (cd "$tree" && cargo --version) >/dev/null 2>&1; then
+    echo "the toolchain of $tree is not ready: $(cd "$tree" && cargo --version 2>&1 | tail -1)" >&2
+    exit 2
+fi
 missed=0
 hung=0
+toolchain=0
 for fault in "${faults[@]}"; do
     IFS='|' read -r name file what substitution <<<"$fault"
     tests=
@@ -107,6 +120,9 @@ for fault in "${faults[@]}"; do
         if hung_after "$status"; then
             echo "$name: HUNG: the tests $tests ran past ${limit}s: $what"
             hung=$((hung + 1))
+        elif [ "$status" != 0 ] && toolchain_failed "$said"; then
+            echo "$name: TOOLCHAIN: cargo failed before it built or ran a test: $(grep -m1 '^error' <<<"$said" || true): $what"
+            toolchain=$((toolchain + 1))
         elif [ "$status" = 0 ]; then
             echo "$name: NOT CAUGHT by the tests $tests: $what"
             missed=$((missed + 1))
@@ -132,6 +148,11 @@ for fault in "${faults[@]}"; do
         hung=$((hung + 1))
         continue
     fi
+    if [ "$status" != 0 ] && toolchain_failed "$said"; then
+        echo "$name: TOOLCHAIN: cargo failed before it built or ran a test: $(grep -m1 '^error' <<<"$said" || true): $what"
+        toolchain=$((toolchain + 1))
+        continue
+    fi
     first=$( (printf '%s\n' "$said" | grep -o 'first differs at change [0-9]*' || true) | awk '{print $5}' | sort -n | head -1)
     runs=$(printf '%s\n' "$said" | grep -c 'DIFFERS seed.*first differs' || true)
     last=$(printf '%s\n' "$said" | grep -c 'DIFFERS seed.*the last state differs' || true)
@@ -151,10 +172,13 @@ done
 if [ "$hung" -gt 0 ]; then
     echo "$hung of the faults run hung, past ${limit}s each" >&2
 fi
+if [ "$toolchain" -gt 0 ]; then
+    echo "$toolchain of the faults run met a toolchain that failed before building; run them again" >&2
+fi
 if [ "$missed" -gt 0 ]; then
     echo "$missed of the faults run were not caught" >&2
     exit 1
 fi
-if [ "$hung" -gt 0 ]; then
+if [ "$hung" -gt 0 ] || [ "$toolchain" -gt 0 ]; then
     exit 3
 fi
