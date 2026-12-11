@@ -157,7 +157,7 @@ fn a_point_kept_marks_what_was_taken_of_it_kept_in_its_place() {
         [taken("pnt_a", "", false), taken("pnt_b", "", false)],
     );
     let outcome = kept_sealed(&mut state, String::from("pnt_a"));
-    assert!(matches!(outcome, Ok(_)), "{outcome:?}");
+    assert!(outcome.is_ok(), "{outcome:?}");
     assert_eq!(taken_points(&state), ["pnt_a", "pnt_b"]);
     let kept: Vec<bool> = state
         .table::<Taken>()
@@ -182,7 +182,7 @@ fn a_point_with_nothing_taken_is_ready_once_kept() {
         [],
     );
     let outcome = kept_sealed(&mut state, String::from("pnt_b"));
-    assert!(matches!(outcome, Ok(_)), "{outcome:?}");
+    assert!(outcome.is_ok(), "{outcome:?}");
     let ready: Vec<bool> = state
         .table::<Points>()
         .in_order()
