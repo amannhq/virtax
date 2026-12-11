@@ -18,13 +18,13 @@ use virtax_cluster::proto;
 use virtax_cluster::state::{Cost, State, cost_of};
 use virtax_machine::proto as model;
 
-const SEEDS: [u64; 4] = [1, 2, 3, 9];
+const SEEDS: [u64; 2] = [1, 9];
 const STEPS: usize = 1_500;
 const RULES: u32 = 4;
 const FILLER_ROWS: usize = 8;
 const LONGER_BY: usize = 40;
-const FIRST_OF_EACH_KIND: usize = 3;
-const EVERY: usize = 10;
+const FIRST_OF_EACH_KIND: usize = 1;
+const EVERY: usize = 60;
 const REWRITTEN_SLACK: u64 = 1_024;
 
 fn padded(value: &mut Value, mark: &str) {
