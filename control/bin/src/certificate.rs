@@ -15,7 +15,6 @@ use virtax_control_api::certificate::{
 };
 use virtax_machine::proto::{NoSuchSecret, SecretRef};
 use x509_parser::extensions::GeneralName;
-use x509_parser::pem::parse_x509_pem;
 
 use crate::api::{Api, Kind, new_id, now};
 use crate::failure::refused;
@@ -29,13 +28,16 @@ pub struct Read {
 
 pub fn read(certificate: &[u8], key: &[u8]) -> Option<Read> {
     let key = PrivateKeyDer::from_pem_slice(key).ok()?;
-    let (_, pem) = parse_x509_pem(certificate).ok()?;
-    let parsed = pem.parse_x509().ok()?;
+    let chain = CertificateDer::pem_slice_iter(certificate)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let first = chain.first()?.clone();
+    let (_, parsed) = x509_parser::parse_x509_certificate(&first).ok()?;
     let signing = rustls::crypto::ring::default_provider()
         .key_provider
         .load_private_key(key)
         .ok()?;
-    CertifiedKey::new(vec![CertificateDer::from(pem.contents.clone())], signing)
+    CertifiedKey::new(vec![first.clone()], signing)
         .keys_match()
         .ok()?;
     let mut hostnames: Vec<String> = parsed
