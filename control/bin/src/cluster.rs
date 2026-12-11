@@ -503,20 +503,13 @@ fn table_changes<K: virtax_cluster::state::Held<Key = String>>(
     after: &virtax_cluster::state::Table<K>,
 ) {
     use virtax_control_api::cluster::Changed;
-    let changed = after
-        .scan(..)
-        .map(|row| (K::key(row), row))
-        .filter(|(key, row)| before.get(key) != Some(*row))
-        .map(|(key, _)| (key, false));
-    let gone = before
-        .scan(..)
-        .map(K::key)
-        .filter(|key| after.get(key).is_none())
-        .map(|key| (key, true));
+    let pairs = virtax_cluster::state::Table::paired(before, after);
+    let changed = pairs.changed.into_iter().map(|(id, _, _)| (id, false));
+    let gone = pairs.gone.into_iter().map(|(id, _)| (id, true));
     events.extend(changed.chain(gone).map(|(id, gone)| {
         event::What::Changed(Changed {
             of: of as i32,
-            id,
+            id: id.clone(),
             gone,
         })
     }));
