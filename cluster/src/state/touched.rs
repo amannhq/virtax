@@ -112,8 +112,8 @@ impl<Key: Ord + Clone, Row: PartialEq + Clone> Changes<Key, Row> {
 /// were is dropped.
 #[derive(Default)]
 pub struct Touched {
-    accounts: Option<Rows<Accounts>>,
     places: Option<Positions<PoolPlaces>>,
+    accounts: Option<Rows<Accounts>>,
 }
 
 impl Touched {
@@ -125,8 +125,8 @@ impl Touched {
     /// The kinds touched, by field, in order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
         [
-            self.accounts.is_some().then_some(Accounts::FIELD),
             self.places.is_some().then_some(PoolPlaces::FIELD),
+            self.accounts.is_some().then_some(Accounts::FIELD),
         ]
         .into_iter()
         .flatten()

@@ -4,6 +4,7 @@
 //! listed twice keeps both positions; the first listed is the one that
 //! counts.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rpds::RedBlackTreeMapSync;
@@ -112,18 +113,85 @@ impl std::fmt::Debug for Places {
     }
 }
 
+/// Where each place is first listed, gathered in plain maps while a whole
+/// list is read and made shared once at its end.
+#[derive(Default)]
+struct Gathering {
+    grid: BTreeMap<String, BTreeMap<u64, Box<[u32; SLOTS]>>>,
+    off: BTreeMap<String, BTreeMap<u64, u64>>,
+}
+
+impl Gathering {
+    fn note(&mut self, on: &str, at: u64, position: u64) {
+        let stored = position
+            .checked_add(1)
+            .and_then(|stored| u32::try_from(stored).ok());
+        if let Some((chunk, within)) = slot(at)
+            && let Some(slots) = self.grid.get(on).and_then(|chunks| chunks.get(&chunk))
+            && slots[within] != 0
+        {
+            return;
+        }
+        if self
+            .off
+            .get(on)
+            .is_some_and(|places| places.contains_key(&at))
+        {
+            return;
+        }
+        match (slot(at), stored) {
+            (Some((chunk, within)), Some(stored)) => {
+                let chunks = match self.grid.get_mut(on) {
+                    Some(chunks) => chunks,
+                    None => self.grid.entry(String::from(on)).or_default(),
+                };
+                chunks.entry(chunk).or_insert_with(|| Box::new([0; SLOTS]))[within] = stored;
+            }
+            (None, _) | (_, None) => {
+                let places = match self.off.get_mut(on) {
+                    Some(places) => places,
+                    None => self.off.entry(String::from(on)).or_default(),
+                };
+                places.insert(at, position);
+            }
+        }
+    }
+
+    fn shared(self) -> Firsts {
+        let mut firsts = Firsts::default();
+        for (on, chunks) in self.grid {
+            let mut held = RedBlackTreeMapSync::new_sync();
+            for (chunk, slots) in chunks {
+                held.insert_mut(chunk, Arc::from(slots));
+            }
+            firsts.grid.insert_mut(on, held);
+        }
+        for (on, places) in self.off {
+            let mut held = RedBlackTreeMapSync::new_sync();
+            for (at, position) in places {
+                held.insert_mut(at, position);
+            }
+            firsts.off.insert_mut(on, held);
+        }
+        firsts
+    }
+}
+
 impl FromIterator<proto::Segment> for Places {
     fn from_iter<I: IntoIterator<Item = proto::Segment>>(rows: I) -> Self {
-        let mut firsts = Firsts::default();
+        let mut gathering = Gathering::default();
         let mut position = 0;
         let rows = rows
             .into_iter()
             .inspect(|row| {
-                firsts.note(&row.on, row.at, position);
+                gathering.note(&row.on, row.at, position);
                 position += 1;
             })
             .collect();
-        Self { rows, firsts }
+        Self {
+            rows,
+            firsts: gathering.shared(),
+        }
     }
 }
 

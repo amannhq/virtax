@@ -13,8 +13,8 @@ use crate::proto;
 /// Every kind held as a table, and the pool's places held as a list.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tables {
-    accounts: Table<Accounts>,
     places: Places,
+    accounts: Table<Accounts>,
 }
 
 /// A kind held in [`Tables`].
@@ -182,19 +182,19 @@ impl Tables {
     /// Every kind held as a table, read from a whole agreed state written
     /// out, in the order it lists them.
     pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
-        touched.whole::<Accounts>();
         touched.places_whole();
+        touched.whole::<Accounts>();
         Ok(Self {
-            accounts: Table::of(read::<Accounts>(whole)?)?,
             places: gathered(PoolPlaces::FIELD, whole)?,
+            accounts: Table::of(read::<Accounts>(whole)?)?,
         })
     }
 
     /// Every kind taken in whole with none of its rows: the tables of an
     /// agreed state given without them.
     pub(super) fn none(touched: &mut Touched) -> Self {
-        touched.whole::<Accounts>();
         touched.places_whole();
+        touched.whole::<Accounts>();
         Self::default()
     }
 
@@ -216,13 +216,13 @@ impl Tables {
     /// The fields held as tables, each with its rows as the agreed state
     /// writes them, by field number.
     fn fields(&self) -> Vec<(u32, Vec<u8>)> {
-        let mut accounts = Vec::new();
-        written(Accounts::FIELD, self.accounts.ordered_rows(), &mut accounts);
         let mut places = Vec::new();
         written(PoolPlaces::FIELD, self.places.listed().rows(), &mut places);
+        let mut accounts = Vec::new();
+        written(Accounts::FIELD, self.accounts.ordered_rows(), &mut accounts);
         let mut fields = vec![
-            (number(Accounts::FIELD), accounts),
             (number(PoolPlaces::FIELD), places),
+            (number(Accounts::FIELD), accounts),
         ];
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
@@ -231,8 +231,8 @@ impl Tables {
 
     /// How long the fields held as tables are, written.
     pub(super) fn encoded_len(&self) -> usize {
-        length(Accounts::FIELD, self.accounts.ordered_rows())
-            + length(PoolPlaces::FIELD, self.places.listed().rows())
+        length(PoolPlaces::FIELD, self.places.listed().rows())
+            + length(Accounts::FIELD, self.accounts.ordered_rows())
     }
 
     /// The agreed state written whole: `rest` (the agreed state without the
