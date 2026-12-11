@@ -166,6 +166,8 @@ export const known = new Set([
   "no-such-key",
   "no-such-pairing",
   "no-such-exec",
+  "no-such-attempt",
+  "refused",
   "no-such-service",
   "nothing-listens",
   "exec-name-taken",

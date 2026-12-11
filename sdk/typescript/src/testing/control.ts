@@ -315,8 +315,11 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Secret.UpdateStore": ["store"],
   "Secret.RemoveStore": ["store"],
   "Secret.List": ["store"],
+  "Access.Finish": ["attempt", "answer"],
+  "Access.Pairing": ["code"],
   "Access.Approve": ["code"],
   "Access.Paired": ["pairing"],
+  "Access.GetKey": ["key"],
   "Access.UpdateKey": ["key"],
   "Access.RevokeKey": ["key"],
   "Cluster.Drain": ["node"],
@@ -443,6 +446,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     zones: new Map<string, W>(),
     certificates: new Map<string, W>(),
     keys: new Map<string, W>(),
+    attempts: new Set<string>(),
     credentials: new Map<string, W>(),
     files: new Map<string, Map<string, W>>(),
     events: [] as W[],
@@ -1701,6 +1705,28 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return { removed: request["certificate"] };
     },
 
+    "Access.Provider": () => ({ issuer: "https://accounts.virtax.example" }),
+    "Access.Begin": () => {
+      const attempt = newId("att");
+      state.attempts.add(attempt);
+      return { attempt, at: `https://accounts.virtax.example/auth?state=${attempt}` };
+    },
+    "Access.Finish": ({ request }) => {
+      if (!state.attempts.delete(request["attempt"])) throw new Failed("missing", "no such sign-in is under way; it may have taken too long", {}, "virtax.control.access.NoSuchAttempt");
+      if (!String(request["answer"]).includes("code=")) throw new Failed("invalid", "the provider's answer does not vouch for anyone", {}, "virtax.control.access.Refused");
+      return { token: "session-token", person: { id: "person-1", email: "ada@example.com", name: "Ada" }, until: { seconds: Math.floor(Date.now() / 1000) + 30 * 86400, nanos: 0 } };
+    },
+    "Access.Pairing": (call) => {
+      const proof = call.metadata.get("authorization")[0]?.toString();
+      if (proof !== undefined && proof !== "Bearer session-token") throw new Failed("forbidden", "only a person who is signed in can do this, not an API key", {});
+      if (call.request["code"] !== "ABCD-EFGH") throw new Failed("missing", "no program is waiting with this code; it may have taken too long", {}, "virtax.control.access.NoSuchPairing");
+      return { what: "vx on build-7", since: now() };
+    },
+    "Access.GetKey": ({ request }) => {
+      const key = state.keys.get(request["key"]);
+      if (!key) throw new Failed("missing", "no such API key", { key: request["key"] }, "virtax.control.access.NoSuchKey");
+      return key;
+    },
     "Access.Pair": () => ({ pairing: "pairing-1", code: "ABCD-EFGH", at: "https://console.virtax.example/pair" }),
     "Access.Paired": () => ({ token: "session-token", person: { id: "person-1", email: "ada@example.com", name: "Ada" }, until: { seconds: Math.floor(Date.now() / 1000) + 30 * 86400, nanos: 0 } }),
     "Access.Me": (call) => {
