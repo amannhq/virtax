@@ -4,12 +4,14 @@ use std::fmt::Debug;
 use prost::Message;
 
 use super::super::keys::{
-    KEPT, KEPT_KEYS, Kept, KeyBytes, KeyUnread, from_key_bytes, from_record, key_bytes, record,
+    Grown, KEPT, KEPT_KEYS, KEY_LEAVES, Kept, KeyBytes, KeyUnread, Shaped, from_key_bytes,
+    from_record, key_bytes, record,
 };
 use super::super::{Accounts, State, Tables};
 use super::account;
 use super::holdings::Numbered;
 use crate::proto;
+use crate::state::kinds::Tables as Held;
 
 struct Seeded(u64);
 
@@ -67,6 +69,25 @@ impl Drawn for String {
                 ])
             })
             .collect()
+    }
+}
+
+impl Drawn for Shaped {
+    fn drawn(seeded: &mut Seeded) -> Self {
+        match seeded.below(2) {
+            0 => Self::First(String::drawn(seeded)),
+            _ => Self::Second(String::drawn(seeded)),
+        }
+    }
+}
+
+impl Drawn for Grown {
+    fn drawn(seeded: &mut Seeded) -> Self {
+        match seeded.below(3) {
+            0 => Self::First(String::drawn(seeded)),
+            1 => Self::Between(String::drawn(seeded)),
+            _ => Self::Second(String::drawn(seeded)),
+        }
     }
 }
 
@@ -139,6 +160,11 @@ type Holds = (fn() -> TypeId, fn(u64), fn(u64));
 
 /// Every type a kind's key is, with the property test that holds it.
 const COVERED: &[Holds] = &[
+    (
+        TypeId::of::<Shaped>,
+        holds_the_format::<Shaped>,
+        refuses_what_it_did_not_write::<Shaped>,
+    ),
     (
         TypeId::of::<u64>,
         holds_the_format::<u64>,
@@ -357,4 +383,160 @@ fn the_kinds_kept_row_by_row_are_held_and_in_the_states_order() {
     println!("kept row by row: {kept:?}");
     println!("held, not yet kept row by row (kept whole with the rest): {not_yet:?}");
     assert_eq!(kept, KEPT, "every kind kept is held, in the order held");
+}
+
+/// Every key type sealed in keys.rs that is no tuple has a property test.
+#[test]
+fn every_key_type_has_a_property_test() {
+    for (leaf, name) in KEY_LEAVES {
+        assert!(
+            COVERED.iter().any(|(covered, _, _)| covered() == leaf()),
+            "the key type {} has no property test: add it to COVERED",
+            name()
+        );
+    }
+}
+
+/// The test kinds kept row by row stand in kept!'s list in the order
+/// held!'s list has them, after the kinds of the state.
+#[test]
+fn every_kind_kept_stands_in_the_order_held() {
+    let listed: Vec<&str> = KEPT_KEYS.iter().map(|(field, _, _)| *field).collect();
+    let held: Vec<&str> = Held::FIELDS
+        .iter()
+        .chain(Held::TEST_FIELDS)
+        .copied()
+        .filter(|field| listed.contains(field))
+        .collect();
+    assert_eq!(listed, held);
+}
+
+/// A part appended to a kind's key leaves every key it kept unreadable as
+/// the new key: each must be written again.
+#[test]
+fn a_part_appended_to_a_key_makes_every_old_key_unreadable() {
+    let old = key_bytes(&(String::from("m"), 7u64));
+    assert_eq!(
+        from_key_bytes::<(String, u64, String)>(&old),
+        Err(KeyUnread::Unended)
+    );
+    let old = key_bytes(&String::from("m"));
+    assert_eq!(
+        from_key_bytes::<(String, u64)>(&old),
+        Err(KeyUnread::Short { left: 0 })
+    );
+    let old = key_bytes(&7u64);
+    assert_eq!(
+        from_key_bytes::<(u64, u64)>(&old),
+        Err(KeyUnread::Short { left: 0 })
+    );
+}
+
+/// A key of several shapes sorts as its bytes while its tags follow `Ord`;
+/// a shape declared between two others with the next tag breaks that, and a
+/// tag no shape has is refused.
+#[test]
+fn a_shapes_tag_follows_ord_and_a_shape_declared_between_breaks_it() {
+    assert_eq!(
+        key_bytes(&Shaped::First(String::from("z"))),
+        [0x00, 0x7A, 0x00, 0x00]
+    );
+    assert_eq!(
+        key_bytes(&Shaped::Second(String::new())),
+        [0x01, 0x00, 0x00]
+    );
+    assert_eq!(
+        from_key_bytes::<Shaped>(&[0x02, 0x00, 0x00]),
+        Err(KeyUnread::Shape { tag: 2 })
+    );
+    assert_eq!(
+        from_key_bytes::<Shaped>(&[]),
+        Err(KeyUnread::Short { left: 0 })
+    );
+    let between = Grown::Between(String::from("a"));
+    let second = Grown::Second(String::from("a"));
+    assert!(between < second);
+    assert!(
+        key_bytes(&between) > key_bytes(&second),
+        "a shape declared between, with the next tag, sorts after as bytes"
+    );
+    let failing = std::panic::catch_unwind(|| holds_the_format::<Grown>(1));
+    assert!(failing.is_err(), "the property test finds it");
+}
+
+fn labelled(order: &[usize]) -> proto::Placed {
+    let labels = [
+        ("a", "1"),
+        ("b", "2"),
+        ("c", "3"),
+        ("d", "4"),
+        ("e", "5"),
+        ("f", "6"),
+    ];
+    proto::Placed {
+        labels: order
+            .iter()
+            .map(|at| (labels[*at].0.to_owned(), labels[*at].1.to_owned()))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// A row with a map encodes to other bytes from write to write: records are
+/// compared as the rows they decode to.
+#[test]
+fn a_record_is_not_canonical_and_is_compared_decoded() {
+    let mut seeded = Seeded(7);
+    let row = labelled(&[0, 1, 2, 3, 4, 5]);
+    let mut records = std::collections::BTreeSet::new();
+    for _ in 0..200 {
+        let mut order: Vec<usize> = (0..6).collect();
+        for at in (1..order.len()).rev() {
+            let other = usize::try_from(seeded.below(at as u64 + 1)).expect("a small index");
+            order.swap(at, other);
+        }
+        let again = labelled(&order);
+        assert_eq!(again, row);
+        let kept = record(&again);
+        assert_eq!(from_record::<proto::Placed>(&kept), Ok(row.clone()));
+        records.insert(kept);
+    }
+    assert!(records.len() > 1, "one row, {} records", records.len());
+}
+
+/// A record cut at a field's edge, or followed by a whole field, reads as
+/// another row: only the store's own framing and checksum tell. A field the
+/// build does not know is dropped, and an empty record is a row of defaults.
+#[test]
+fn a_record_cut_at_a_fields_edge_reads_as_another_row() {
+    let row = account("https://one", "d", 1);
+    let kept = record(&row);
+    let cut = &kept[..kept.len() - 3];
+    let read = from_record::<proto::AcmeAccount>(cut).expect("reads");
+    assert_ne!(read, row);
+    assert_eq!(
+        read,
+        proto::AcmeAccount {
+            issuer: String::from("https://one"),
+            directory: String::from("d"),
+            credentials: Vec::new(),
+        }
+    );
+    let mut followed = kept.clone();
+    followed.extend_from_slice(&[0x0A, 0x01, 0x78]);
+    assert_eq!(
+        from_record::<proto::AcmeAccount>(&followed)
+            .expect("reads")
+            .issuer,
+        "x"
+    );
+    let mut unknown = kept.clone();
+    unknown.extend_from_slice(&[0x98, 0x06, 0x01]);
+    let read = from_record::<proto::AcmeAccount>(&unknown).expect("reads");
+    assert_eq!(read, row);
+    assert_eq!(record(&read), kept);
+    assert_eq!(
+        from_record::<proto::AcmeAccount>(&[]),
+        Ok(proto::AcmeAccount::default())
+    );
 }
