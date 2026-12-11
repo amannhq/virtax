@@ -1,4 +1,7 @@
-//! What the pool's reads and writes cost, counted.
+//! What the pool's reads and writes cost, counted, and the pool's figures
+//! against walking every place.
+
+use std::collections::BTreeMap;
 
 use crate::proto;
 use crate::proto::segment::Use;
@@ -120,7 +123,9 @@ impl Dice {
 
 /// What the pool's figures came to by walking every place, as before the
 /// places were counted.
-fn by_scan(state: &State, worker: &str) -> (Option<u64>, BTreeMap<String, (u64, u64)>, Vec<usize>) {
+type Scanned = (Option<u64>, BTreeMap<String, (u64, u64)>, Vec<usize>);
+
+fn by_scan(state: &State, worker: &str) -> Scanned {
     let taken: Vec<(String, u64)> = state
         .segments()
         .iter()
