@@ -469,53 +469,6 @@ fn paired<'a, T: PartialEq>(
     Paired { changed, gone }
 }
 
-/// Pairs the rows of two tables of one kind keyed by id, walking both in
-/// key order: what [`paired`] gives two lists of the same rows.
-fn paired_rows<'a, K>(
-    before: &'a virtax_cluster::state::Table<K>,
-    after: &'a virtax_cluster::state::Table<K>,
-    id: impl Fn(&K::Row) -> &str,
-) -> Paired<'a, K::Row>
-where
-    K: virtax_cluster::state::Kind<Key = String>,
-{
-    let mut changed = Vec::new();
-    let mut gone = Vec::new();
-    let mut was = before.scan(..).peekable();
-    let mut now = after.scan(..).peekable();
-    loop {
-        match (was.peek(), now.peek()) {
-            (None, None) => break,
-            (Some(&one), None) => {
-                gone.push((id(one), one));
-                was.next();
-            }
-            (None, Some(&other)) => {
-                changed.push((id(other), None, other));
-                now.next();
-            }
-            (Some(&one), Some(&other)) => match id(one).cmp(id(other)) {
-                std::cmp::Ordering::Less => {
-                    gone.push((id(one), one));
-                    was.next();
-                }
-                std::cmp::Ordering::Greater => {
-                    changed.push((id(other), None, other));
-                    now.next();
-                }
-                std::cmp::Ordering::Equal => {
-                    if one != other {
-                        changed.push((id(other), Some(one), other));
-                    }
-                    was.next();
-                    now.next();
-                }
-            },
-        }
-    }
-    Paired { changed, gone }
-}
-
 fn changes<T: PartialEq>(
     events: &mut Vec<event::What>,
     of: virtax_control_api::cluster::changed::Of,
@@ -557,6 +510,8 @@ fn cannot_follow(applies: virtax_cluster::proto::Applies, agreed: u32) -> Status
 mod cannot_follow_tests;
 #[cfg(test)]
 mod differences_tests;
+#[cfg(test)]
+mod paired_rows_tests;
 #[cfg(test)]
 mod paired_tests;
 mod pool;
@@ -657,10 +612,9 @@ pub fn differences(
         }));
     }
 
-    let points = paired_rows(
+    let points = virtax_cluster::state::Table::paired(
         before.table::<virtax_cluster::state::Points>(),
         after.table::<virtax_cluster::state::Points>(),
-        |p| &p.id,
     );
     for &(id, was, point) in &points.changed {
         match was {
