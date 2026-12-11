@@ -27,8 +27,8 @@
 use prost::Message;
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to};
-use virtax_cluster::state::State;
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
+use virtax_cluster::state::State;
 use virtax_machine::proto as model;
 
 struct Dice(u64);

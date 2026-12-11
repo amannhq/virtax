@@ -19,8 +19,8 @@ use std::path::PathBuf;
 
 use prost::Message;
 use virtax_cluster::apply::{Outcome, apply_to};
-use virtax_cluster::state::State;
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
+use virtax_cluster::state::State;
 use virtax_machine::proto as model;
 
 struct Dice(u64);
