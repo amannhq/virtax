@@ -1,6 +1,7 @@
 //! The volumes and the stored layers: what the pool keeps of each disk and
 //! of each layer it holds places for.
 
+use super::derived::{Derived, LayerRef};
 use super::kinds::Feeds;
 use super::table::{Kind, NoIndexes};
 use crate::proto;
@@ -32,7 +33,20 @@ impl Kind for Volumes {
     }
 }
 
-impl Feeds for Volumes {}
+/// A volume refers to the disk layers of its chain, once for each time the
+/// chain names one.
+impl Feeds for Volumes {
+    fn feed(derived: &mut Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
+        let named = |volume: Option<&proto::Volume>| {
+            volume
+                .into_iter()
+                .flat_map(|volume| volume.chain.iter())
+                .map(|layer| LayerRef::Disk(layer.layer.clone()))
+                .collect::<Vec<_>>()
+        };
+        derived.layers.moved(named(before), named(after));
+    }
+}
 
 /// A stored layer is what is referred to, and refers to nothing.
 impl Feeds for Layers {}
