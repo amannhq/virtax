@@ -231,9 +231,11 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
             .map(|(position, _)| position)
             .collect()
     };
-    for position in freed {
-        state.use_place(position, segments::free());
-    }
+    state.use_places(
+        freed
+            .into_iter()
+            .map(|position| (position, segments::free())),
+    );
     Ok(super::Answer::of(&proto::Noted {}))
 }
 
@@ -310,9 +312,11 @@ fn collect_agreed(state: &mut State, sizes: (usize, usize, u64, usize, usize)) -
         (freed, held)
     };
     let mut changed = !freed.is_empty();
-    for position in freed {
-        state.use_place(position, segments::free());
-    }
+    state.use_places(
+        freed
+            .into_iter()
+            .map(|position| (position, segments::free())),
+    );
     let used = used(state, &held);
     let mut at = 0;
     state.layers.retain_mut(|known| {

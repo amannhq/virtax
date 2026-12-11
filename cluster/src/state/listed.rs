@@ -191,6 +191,29 @@ impl<L: Listing> Listed<L> {
         Some(std::mem::replace(held, row))
     }
 
+    /// The same rows as `other` at every position but those `written`,
+    /// listed as long: chunks shared are passed over by their pointers, so
+    /// it reads only the chunks not shared.
+    pub(crate) fn alike_but_at_each(
+        &self,
+        other: &Self,
+        written: &std::collections::BTreeSet<u64>,
+    ) -> bool {
+        self.len == other.len
+            && (0_u64..)
+                .zip(self.chunks.iter().zip(other.chunks.iter()))
+                .all(|(chunk, (one, two))| {
+                    Arc::ptr_eq(one, two)
+                        || (one.len() == two.len()
+                            && (0_u64..).zip(one.iter().zip(two.iter())).all(
+                                |(within, (mine, theirs))| {
+                                    mine == theirs
+                                        || written.contains(&(chunk * CHUNK as u64 + within))
+                                },
+                            ))
+                })
+    }
+
     /// Whether `self` and `other` hold the chunk of `position` in common: a
     /// copy shares every chunk neither has written since.
     #[cfg(test)]

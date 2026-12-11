@@ -354,6 +354,52 @@ impl State {
         });
     }
 
+    /// Gives each place its use, in the order given, as
+    /// [`State::use_place`] one position after another would: the same
+    /// rows, fed and noted touched the same, a position where no place is
+    /// listed passed over. The places are copied once for all of them, so a
+    /// chunk is copied once however many of its places are written.
+    pub(crate) fn use_places(
+        &mut self,
+        uses: impl IntoIterator<Item = (u64, Option<proto::segment::Use>)>,
+    ) {
+        let held = PoolPlaces::holding(&self.tables);
+        let mut holding = held.clone();
+        let mut derived = self.derived.clone();
+        let mut wrote = Vec::new();
+        for (position, r#use) in uses {
+            let Some(before) = holding.held(&position).cloned() else {
+                continue;
+            };
+            let mut segment = before.clone();
+            segment.r#use = r#use;
+            <PoolPlaces as Feeds>::feed(&mut derived, Some(&before), Some(&segment));
+            let replaced = holding.set(position, segment.clone());
+            assert!(
+                replaced.as_ref() == Some(&before),
+                "a write replaces the row its holding had under its key with the row it was given there"
+            );
+            wrote.push((position, before, segment));
+        }
+        if cfg!(debug_assertions) {
+            let written: std::collections::BTreeSet<u64> =
+                wrote.iter().map(|(position, ..)| *position).collect();
+            assert!(
+                holding.alike_but_at_each(held, &written),
+                "a write changes its holding at its keys alone"
+            );
+        }
+        *PoolPlaces::holding_mut(&mut self.tables) = holding;
+        self.derived = derived;
+        for (at, before, after) in wrote {
+            self.touched.wrote::<PoolPlaces>(
+                at,
+                Some(Placed { at, row: before }),
+                Some(Placed { at, row: after }),
+            );
+        }
+    }
+
     #[cfg(any(test, feature = "from-rest"))]
     /// `holding` in place of `K`'s whole: its rows noted taken in whole and
     /// what they feed worked out again, as for a state taken in. For a tool

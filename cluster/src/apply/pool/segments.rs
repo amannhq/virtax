@@ -227,9 +227,7 @@ impl State {
             })
             .map(|(position, _)| position)
             .collect();
-        for position in held {
-            self.use_place(position, sealed(layer));
-        }
+        self.use_places(held.into_iter().map(|position| (position, sealed(layer))));
     }
 
     /// Seals for `layer` the first place listed at `at` of `on`, or a new
@@ -274,9 +272,7 @@ impl State {
                 }
             })
             .collect();
-        for (position, r#use) in changed {
-            self.use_place(position, r#use);
-        }
+        self.use_places(changed);
     }
 
     /// Frees the places sealed for `layer`, and with `held_too` those held
@@ -292,9 +288,7 @@ impl State {
             })
             .map(|(position, _)| position)
             .collect();
-        for position in freed {
-            self.use_place(position, free());
-        }
+        self.use_places(freed.into_iter().map(|position| (position, free())));
     }
 
     /// Frees each place at `places` that `by` holds for `layer`.
@@ -320,9 +314,7 @@ impl State {
             })
             .map(|(position, _)| position)
             .collect();
-        for position in freed {
-            self.use_place(position, free());
-        }
+        self.use_places(freed.into_iter().map(|position| (position, free())));
     }
 
     /// Hands the places `from` holds for any of `layers` to `to`.
@@ -354,9 +346,11 @@ impl State {
                 _ => None,
             })
             .collect();
-        for (position, r#use) in handed {
-            self.use_place(position, Some(r#use));
-        }
+        self.use_places(
+            handed
+                .into_iter()
+                .map(|(position, r#use)| (position, Some(r#use))),
+        );
     }
 }
 
