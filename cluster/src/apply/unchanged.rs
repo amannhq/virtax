@@ -6,7 +6,7 @@ use proto::reported::Reported;
 /// What applying a report answers, when it is certain that applying it
 /// changes nothing but the reporter's last told sequence; `None` whenever it
 /// might change anything else.
-pub(crate) fn by(state: &proto::State, reported: &proto::Reported) -> Option<Outcome> {
+pub(crate) fn by(state: &crate::state::State, reported: &proto::Reported) -> Option<Outcome> {
     if !reported.by.is_empty() {
         let told = (reported.incarnation, reported.sequence);
         if state
@@ -32,7 +32,7 @@ pub(crate) fn by(state: &proto::State, reported: &proto::Reported) -> Option<Out
     Some(Outcome::Done(answer))
 }
 
-fn transition(state: &proto::State, transition: &proto::Transition) -> Option<Answer> {
+fn transition(state: &crate::state::State, transition: &proto::Transition) -> Option<Answer> {
     let to = transition.to();
     if !matches!(to, Phase::Running | Phase::Paused) || transition.to != to as i32 {
         return None;
@@ -60,9 +60,9 @@ fn transition(state: &proto::State, transition: &proto::Transition) -> Option<An
     let disks: HashSet<&str> = blocks(machine.shape.as_ref())
         .map(|block| block.disk.as_str())
         .collect();
-    let opened = state.volumes.iter().all(|volume| {
-        !disks.contains(volume.name.as_str())
-            || (volume.open.as_ref() == Some(on) && volume.held.as_ref() == Some(on))
+    let opened = disks.iter().all(|disk| {
+        super::volume(state, disk)
+            .is_none_or(|volume| volume.open.as_ref() == Some(on) && volume.held.as_ref() == Some(on))
     });
     (opened && !drains_settle(state)).then(|| Answer::of(machine))
 }
@@ -103,22 +103,18 @@ fn disk_waiting(state: &proto::State, waiting: &proto::reported::DiskWaiting) ->
     (disk.waiting.as_ref() == why).then(|| Answer::of(disk))
 }
 
-fn layer<'a>(state: &'a proto::State, name: &str) -> Option<&'a proto::StoredLayer> {
-    let layer = memory_layer(name);
-    state
-        .layers
-        .iter()
-        .find(|known| known.layer.as_ref() == Some(&layer))
+fn layer<'a>(state: &'a crate::state::State, name: &str) -> Option<&'a proto::StoredLayer> {
+    super::stored_layer(state, &memory_layer(name))
 }
 
-fn here(state: &proto::State, here: &proto::reported::Here) -> Option<Answer> {
+fn here(state: &crate::state::State, here: &proto::reported::Here) -> Option<Answer> {
     layer(state, &here.here)?
         .here
         .contains(&here.on)
         .then(|| Answer::of(&proto::Noted {}))
 }
 
-fn gone(state: &proto::State, gone: &proto::reported::Gone) -> Option<Answer> {
+fn gone(state: &crate::state::State, gone: &proto::reported::Gone) -> Option<Answer> {
     layer(state, &gone.gone)
         .is_none_or(|known| !known.here.contains(&gone.on))
         .then(|| Answer::of(&proto::Noted {}))

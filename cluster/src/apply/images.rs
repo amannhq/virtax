@@ -1,6 +1,6 @@
 use super::{
     Answer, Applied, Refusal, chain_layer, disk_at, disk_layer, malformed, model, noted, proto,
-    stored, volume_at,
+    stored, volume, volumes_with,
 };
 use crate::state::State;
 use proto::chain_layer::Is;
@@ -45,17 +45,12 @@ fn old_name(layer: &str) -> bool {
 }
 
 /// The images' layers that some volume's chain names.
-fn named_images(state: &proto::State) -> HashSet<&str, Quickly> {
-    let layers: HashSet<&str, Quickly> = state
+fn named_images(state: &State) -> HashSet<&str, Quickly> {
+    state
         .images
         .iter()
         .map(|image| image.layer.as_str())
-        .collect();
-    state
-        .volumes
-        .iter()
-        .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
-        .filter(|layer| layers.contains(layer))
+        .filter(|layer| volumes_with(state, layer).next().is_some())
         .collect()
 }
 
@@ -74,9 +69,8 @@ fn unsettled(state: &State) -> Vec<(usize, bool)> {
                 && !image.made
                 && old_name(&image.layer)
                 && !super::pool::has_segments(state, &super::disk_layer(&image.layer))
-                && state.volumes.iter().all(|volume| {
-                    volume.chain.iter().all(|layer| layer.layer != image.layer)
-                        || state.making.iter().any(|making| making.disk == volume.name)
+                && volumes_with(state, &image.layer).all(|volume| {
+                    state.making.iter().any(|making| making.disk == volume.name)
                 });
             (idle_reset || stuck).then_some((at, idle_reset))
         })
@@ -85,13 +79,12 @@ fn unsettled(state: &State) -> Vec<(usize, bool)> {
 
 pub fn settle(state: &mut State) {
     let unsettled = unsettled(state);
-    let state = state.agreed_mut();
     for (at, idle_reset) in unsettled {
-        let Ok(digest) = Digest::parse(&state.images[at].digest) else {
+        let Ok(stem) = Digest::parse(&state.images[at].digest).map(|digest| digest.stem()) else {
             continue;
         };
         let old = state.images[at].layer.clone();
-        let fresh = mint(&mut state.image_names, &digest.stem());
+        let fresh = mint(&mut state.image_names, &stem);
         let image = &mut state.images[at];
         image.layer.clone_from(&fresh);
         image.generation += 1;
@@ -102,18 +95,23 @@ pub fn settle(state: &mut State) {
             image.maker.clear();
             continue;
         }
-        for volume in &mut state.volumes {
-            for layer in &mut volume.chain {
-                if layer.layer == old {
-                    layer.layer.clone_from(&fresh);
+        let named: Vec<String> = volumes_with(state, &old)
+            .map(|volume| volume.name.clone())
+            .collect();
+        for name in named {
+            super::change_volume(state, &name, |volume| {
+                for layer in &mut volume.chain {
+                    if layer.layer == old {
+                        layer.layer.clone_from(&fresh);
+                    }
                 }
-            }
+            });
         }
-        super::stored(state, super::disk_layer(&fresh));
+        super::stored(state, super::disk_layer(&fresh), |_| {});
     }
 }
 
-pub fn forget_unmade(state: &mut proto::State) {
+pub fn forget_unmade(state: &mut State) {
     let making: HashSet<&str, Quickly> = state
         .making
         .iter()
@@ -141,16 +139,15 @@ fn making_at(state: &proto::State, disk: &str) -> Option<usize> {
     state.making.iter().position(|making| making.disk == disk)
 }
 
-fn frozen_first<'a>(state: &'a proto::State, disk: &str) -> Option<&'a str> {
-    let volume = &state.volumes[volume_at(state, disk)?];
-    volume
+fn frozen_first<'a>(state: &'a State, disk: &str) -> Option<&'a str> {
+    volume(state, disk)?
         .chain
         .first()
         .filter(|layer| layer.is() == Is::Frozen)
         .map(|layer| layer.layer.as_str())
 }
 
-pub fn resolved(state: &mut proto::State, resolved: proto::reported::Resolved) -> Applied {
+pub fn resolved(state: &mut State, resolved: proto::reported::Resolved) -> Applied {
     let at = disk_at(state, &resolved.disk)?;
     let digest = Digest::parse(&resolved.digest)?;
     let Some(making) = making_at(state, &resolved.disk) else {
@@ -177,10 +174,11 @@ pub fn resolved(state: &mut proto::State, resolved: proto::reported::Resolved) -
     let image = match image_at(state, &resolved.digest) {
         Some(image) => image,
         None => {
+            let layer = mint(&mut state.image_names, &digest.stem());
             state.images.push(proto::ImageLayer {
                 digest: resolved.digest.clone(),
                 generation: 1,
-                layer: mint(&mut state.image_names, &digest.stem()),
+                layer,
                 ..Default::default()
             });
             state.images.len() - 1
@@ -188,12 +186,10 @@ pub fn resolved(state: &mut proto::State, resolved: proto::reported::Resolved) -
     };
     let layer = state.images[image].layer.clone();
     state.making[making].digest.clone_from(&resolved.digest);
-    if let Some(volume) = volume_at(state, &resolved.disk) {
-        state.volumes[volume]
-            .chain
-            .insert(0, chain_layer(&layer, Is::Frozen));
-    }
-    stored(state, disk_layer(&layer));
+    super::change_volume(state, &resolved.disk, |volume| {
+        volume.chain.insert(0, chain_layer(&layer, Is::Frozen));
+    });
+    stored(state, disk_layer(&layer), |_| {});
     let image = &mut state.images[image];
     if image.made {
         let (size, says) = (image.size, image.says.clone());
@@ -206,17 +202,15 @@ pub fn resolved(state: &mut proto::State, resolved: proto::reported::Resolved) -
 }
 
 fn ready(
-    state: &mut proto::State,
+    state: &mut State,
     disk: &str,
     size: u64,
     says: Option<model::ImageSays>,
 ) -> Applied {
     let at = disk_at(state, disk)?;
     state.making.retain(|making| making.disk != disk);
-    if size != 0
-        && let Some(volume) = volume_at(state, disk)
-    {
-        state.volumes[volume].size = size;
+    if size != 0 {
+        super::change_volume(state, disk, |volume| volume.size = size);
     }
     let disk = &mut state.disks[at];
     disk.ready = true;
@@ -254,7 +248,7 @@ fn waiting(state: &proto::State, digest: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn disk_ready(state: &mut proto::State, made: proto::ReadyDisk) -> Applied {
+pub fn disk_ready(state: &mut State, made: proto::ReadyDisk) -> Applied {
     let digest = digest_of(state, &made.disk);
     let answer = ready(state, &made.disk, made.size, made.says.clone())?;
     let Some(digest) = digest else {
@@ -296,7 +290,7 @@ pub fn disk_failed(state: &mut proto::State, report: proto::reported::Failed) ->
     Ok(answer)
 }
 
-pub fn unreadable(state: &mut proto::State, report: proto::reported::Unreadable) -> Applied {
+pub fn unreadable(state: &mut State, report: proto::reported::Unreadable) -> Applied {
     let Some(image) = state
         .images
         .iter()
@@ -310,10 +304,7 @@ pub fn unreadable(state: &mut proto::State, report: proto::reported::Unreadable)
         report.why
     );
     give_up(state, image, &why)?;
-    let broken: Vec<String> = state
-        .volumes
-        .iter()
-        .filter(|volume| volume.chain.iter().any(|known| known.layer == layer))
+    let broken: Vec<String> = volumes_with(state, &layer)
         .map(|volume| volume.name.clone())
         .collect();
     for disk in broken {

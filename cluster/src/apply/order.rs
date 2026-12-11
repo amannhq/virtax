@@ -30,15 +30,11 @@ pub fn reported(state: &mut State, reported: proto::Reported) -> Applied {
 /// A freeze is taken only from the worker that has the volume: the one that
 /// holds it, or opens it, or the one its machine is moving to. A volume no
 /// worker has takes a freeze from any.
-fn its_volume(state: &proto::State, reported: &proto::Reported) -> Result<(), Refusal> {
+fn its_volume(state: &crate::state::State, reported: &proto::Reported) -> Result<(), Refusal> {
     let Some(Reported::Frozen(frozen)) = &reported.reported else {
         return Ok(());
     };
-    let Some(volume) = state
-        .volumes
-        .iter()
-        .find(|volume| volume.name == frozen.frozen)
-    else {
+    let Some(volume) = super::volume(state, &frozen.frozen) else {
         return Ok(());
     };
     let Some(holder) = volume.held.as_deref().or(volume.open.as_deref()) else {

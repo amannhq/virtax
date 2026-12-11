@@ -1,3 +1,4 @@
+use crate::state::State;
 use super::{Answer, Applied, Phase, Refusal, given, member_name, model, proto, worker_at};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -129,27 +130,15 @@ pub fn check(state: &proto::State, worker: &str, need: Need) -> Result<(), Refus
     }
 }
 
-pub fn where_open<'a>(
-    state: &proto::State,
-    disks: impl IntoIterator<Item = &'a str>,
-) -> Option<String> {
-    let disks: Vec<&str> = disks.into_iter().collect();
-    state
-        .volumes
-        .iter()
-        .filter(|volume| disks.contains(&volume.name.as_str()))
-        .find_map(|volume| volume.open.clone())
+pub fn where_open<'a>(state: &State, disks: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    super::volumes_of(state, disks).find_map(|volume| volume.open.clone())
 }
 
 pub fn where_held<'a>(
-    state: &proto::State,
+    state: &State,
     disks: impl IntoIterator<Item = &'a str>,
 ) -> Option<(String, String)> {
-    let disks: Vec<&str> = disks.into_iter().collect();
-    state
-        .volumes
-        .iter()
-        .filter(|volume| disks.contains(&volume.name.as_str()))
+    super::volumes_of(state, disks)
         .find_map(|volume| Some((volume.name.clone(), volume.held.clone()?)))
 }
 
@@ -160,7 +149,7 @@ pub enum Placing {
 }
 
 pub fn to_start(
-    state: &proto::State,
+    state: &State,
     given: &str,
     need: Need,
     disks: &[String],
