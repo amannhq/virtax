@@ -18,11 +18,14 @@ fn volume(name: &str, open: Option<&str>, held: Option<&str>) -> proto::Volume {
 }
 
 fn at(rules: u32, volumes: Vec<proto::Volume>) -> State {
-    State::from(proto::State {
-        rules,
+    crate::apply::state_of(
+        State::from(proto::State {
+            rules,
+            ..Default::default()
+        }),
         volumes,
-        ..Default::default()
-    })
+        Vec::new(),
+    )
 }
 
 /// A machine whose boot disk d-b is open on w2 and whose other disk d-a is

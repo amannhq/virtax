@@ -441,8 +441,8 @@ impl Nodes {
             .repository
             .agreed()
             .1
-            .ranges
-            .iter()
+            .table::<crate::state::Ranges>()
+            .in_order()
             .flat_map(|range| {
                 range
                     .held
@@ -484,7 +484,7 @@ fn stamped(mut change: Change) -> Change {
 /// such reports out of `change`, alone or in a batch, and says where each
 /// stood with its refusal, and what is left to propose, if anything.
 fn without_taken_of_failed(
-    state: &crate::proto::State,
+    state: &crate::state::State,
     change: Change,
 ) -> (Option<Change>, Vec<(usize, crate::apply::Refusal)>) {
     use crate::proto::change::Change as C;
@@ -954,8 +954,15 @@ impl nodes_server::Nodes for Nodes {
         }
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let agreed = self.repository.agreed().1;
-        let kept = agreed.pools.get(&request.from).cloned();
-        let sizes = agreed.pool_sizes.clone();
+        let kept = agreed
+            .table::<crate::state::Pools>()
+            .get(&request.from)
+            .map(|pool| pool.pool().clone());
+        let sizes: std::collections::HashMap<String, u64> = agreed
+            .table::<crate::state::PoolSizes>()
+            .in_order()
+            .map(|size| (size.volume.clone(), size.size))
+            .collect();
         let recorded = agreed
             .table::<crate::state::Members>()
             .get(&request.from)
@@ -1047,14 +1054,13 @@ impl nodes_server::Nodes for Nodes {
         request: Request<crate::proto::KeysRequest>,
     ) -> Result<Response<crate::proto::KeysAnswer>, Status> {
         let of = request.into_inner().of;
-        let keys = self
-            .repository
-            .agreed()
-            .1
-            .keys
-            .iter()
+        let (_, state) = self.repository.agreed();
+        let keys = state
+            .in_taken_order::<crate::state::Keys>(
+                state.table::<crate::state::Keys>().of_person(&of),
+            )
+            .into_iter()
             .filter_map(|kept| kept.key.clone())
-            .filter(|key| key.of == of)
             .collect();
         Ok(Response::new(crate::proto::KeysAnswer { keys }))
     }
@@ -1084,9 +1090,8 @@ impl nodes_server::Nodes for Nodes {
             .repository
             .agreed()
             .1
-            .listeners
-            .iter()
-            .find(|listener| listener.node == request.from)
+            .table::<crate::state::Listeners>()
+            .get(&request.from)
             .and_then(|listener| listener.dns.clone());
         if leading && (held != self.holds(&request.from) || config.dns != listens) {
             let change = Change {

@@ -1,5 +1,6 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+use crate::state::{PoolSize, PoolSizes};
 use prost::Message;
 
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
@@ -80,7 +81,7 @@ fn cluster(size: u64) -> State {
             }),
         ));
     }
-    state.pool_sizes.insert(String::from("pool-a"), size * GIB);
+    let _ = state.put::<PoolSizes>(PoolSize::new(String::from("pool-a"), size * GIB));
     state
 }
 
@@ -109,7 +110,7 @@ fn a_piece_given_back_is_handed_to_the_other_and_one_in_use_is_not_taken_back() 
     let mut state = cluster(128);
     assert_eq!(piece(&mut state, "w1"), (0, 64));
     assert_eq!(piece(&mut state, "w1"), (64, 128));
-    state.segments.push(proto::Segment {
+    state.list_place(proto::Segment {
         on: String::from("pool-a"),
         at: GIB,
         r#use: Some(proto::segment::Use::Sealed(Default::default())),
@@ -162,7 +163,13 @@ fn the_stretches_a_worker_named_are_carried_over_once_and_given_back_when_it_lea
     done::<proto::Member>(run(&mut state, Change::Capacity(named(0, 256))));
     done::<proto::Member>(run(&mut state, Change::Capacity(named(0, 64))));
     assert_eq!(
-        state.pools["w1"].stretches[0].to,
+        state
+            .table::<Pools>()
+            .get(&String::from("w1"))
+            .expect("its row")
+            .pool()
+            .stretches[0]
+            .to,
         256 * GIB,
         "carried over once, never moved"
     );
@@ -181,7 +188,7 @@ fn the_stretches_a_worker_named_are_carried_over_once_and_given_back_when_it_lea
             node: String::from("w1"),
         }),
     ));
-    assert!(!state.pools.contains_key("w1"));
+    assert!(!state.table::<Pools>().get(&String::from("w1")).is_some());
     assert_eq!(
         piece(&mut state, "w2"),
         (0, 64),

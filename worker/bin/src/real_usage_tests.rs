@@ -276,3 +276,76 @@ async fn a_worker_that_knows_no_leader_reaches_it_while_the_first_control_node_i
     down(&second).await;
     down(&third).await;
 }
+
+/// A disk being made from an image, grown while it is made: the worker's own
+/// view of the agreed state (what it acts on) makes it from the disk's size,
+/// which only the cluster's table of disks holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_worker_makes_a_disk_from_its_image_at_the_size_the_cluster_holds_for_it() {
+    use virtax_cluster::proto::{
+        Change, DiskFromImage, GrowDisk, JoinNode, NodeKind, change::Change as Kind,
+    };
+    let keep = tempfile::tempdir().unwrap();
+    let common = common(220);
+    let stop = CancellationToken::new();
+    let controls = [
+        up(&common, 0, keep.path()).await,
+        up(&common, 1, keep.path()).await,
+        up(&common, 2, keep.path()).await,
+    ];
+    let leader = leading(&controls.iter().collect::<Vec<_>>()).await;
+    let worker_at = at(223);
+    let real = start_worker(&common, worker_at, keep.path(), &stop).await;
+    joined(&leader, worker_at, &real).await;
+    for change in [
+        Kind::Join(JoinNode {
+            name: "worker-0".to_owned(),
+            at: worker_at.to_string(),
+            kind: NodeKind::Worker.into(),
+            applies: None,
+        }),
+        Kind::DiskFromImage(DiskFromImage {
+            id: "dsk_v".to_owned(),
+            image: "alpine".to_owned(),
+            live: "dsk_v-live".to_owned(),
+            ..Default::default()
+        }),
+        Kind::GrowDisk(GrowDisk {
+            disk: "dsk_v".to_owned(),
+            size: 5 << 30,
+        }),
+    ] {
+        leader
+            .proposer()
+            .propose(Change {
+                change: Some(change),
+            })
+            .await
+            .expect("the change is agreed");
+    }
+    let step = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Some(making) = real.agreed().making.get(&"dsk_v".into())
+                && let crate::state::Step::Resolve(image) = &making.step
+                && image.size != 0
+            {
+                return making.step.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the worker's view makes the disk from its size in the cluster's table");
+    assert_eq!(
+        step,
+        crate::state::Step::Resolve(crate::state::Image {
+            image: "alpine".into(),
+            size: 5 << 30,
+            credentials: None,
+        })
+    );
+    stop.cancel();
+    for control in &controls {
+        down(control).await;
+    }
+}

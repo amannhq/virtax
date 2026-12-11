@@ -1,5 +1,6 @@
 import type { Api } from "../api";
 import type { Gateway, GatewayId, NoSuchGateway, NotAKey, SshKey } from "../types/gateways";
+import type { AddressBlock, NotABlock, NotAPort, NotGiven } from "../types/ingress";
 import type { NoFreePort, NoSuchPort, NoSuchRange, NotForPorts, NotInRange, OutsideAddress, PortId, PortNumber, Ports, PortTaken, Protocol, Range, RangeName, Target } from "../types/ingress";
 import type { MachineId, NoSuchDevice } from "../types/machine";
 import type { NoInit } from "../types/model";
@@ -12,6 +13,33 @@ const noSuchRange = (range: RangeName): NoSuchRange => ({ failure: "missing", re
 const noSuchPort = (port: PortId): NoSuchPort => ({ failure: "missing", reason: "no such public port", port });
 const noSuchGateway = (gateway: GatewayId): NoSuchGateway => ({ failure: "missing", reason: "no such gateway", gateway });
 const notAKey: NotAKey = { failure: "invalid", reason: "this is not a public key in OpenSSH's form" };
+
+const leftOut = (field: string): NotGiven => ({ failure: "invalid", reason: `the request leaves out ${field}`, field });
+const notAPort = (asked: { port: number } | { ports: { from: number; to: number } }): NotAPort => ({ failure: "invalid", reason: "this is not a port, or not a span of ports", ...asked });
+
+/** What control answers at its door for the ports of a request, before anything is looked up: a port of nothing is not given (the asked port, then where it points), then a number above 65535 or a span that ends before it begins is not a port. */
+/** The first of `from` that is not a block of addresses as the cluster reads one: an IPv4 or IPv6 address, with a prefix length no longer than it. */
+export function notABlock(from: AddressBlock[] | undefined): NotABlock | undefined {
+  const wrong = (from ?? []).find((block) => {
+    const [address = "", length, ...more] = block.split("/");
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(address);
+    const family = v4 && v4.slice(1).every((part) => Number(part) <= 255) ? 4 : /^[0-9a-fA-F:.]+$/.test(address) && address.includes(":") ? 6 : 0;
+    if (more.length > 0 || family === 0) return true;
+    return length !== undefined && !(/^\d+$/.test(length) && Number(length) <= (family === 4 ? 32 : 128));
+  });
+  return wrong === undefined ? undefined : { failure: "invalid", reason: "this is not a block of addresses", block: wrong };
+}
+
+export function door(asked: PortNumber | Ports | undefined, to: { port: number } | undefined): NotGiven | NotAPort | undefined {
+  if (typeof asked === "number" && asked === 0) return leftOut("port.port");
+  if (typeof asked === "object" && asked.from === 0) return leftOut("port.ports.from");
+  if (typeof asked === "object" && asked.to === 0) return leftOut("port.ports.to");
+  if (to && to.port === 0) return leftOut("to.port");
+  if (typeof asked === "number" && asked > 65535) return notAPort({ port: asked });
+  if (typeof asked === "object" && (asked.from > 65535 || asked.to > 65535 || asked.from > asked.to)) return notAPort({ ports: { from: asked.from, to: asked.to } });
+  if (to && to.port > 65535) return notAPort({ port: to.port });
+  return undefined;
+}
 
 function taken(world: World, address: OutsideAddress, port: PortNumber, protocol: Protocol): boolean {
   return (
@@ -87,6 +115,8 @@ export function portArea(ctx: Ctx): Api["port"] {
   return {
     allocate: (request) =>
       write(ctx, (world) => {
+        const refused = door(request.port, request.to) ?? notABlock(request.from);
+        if (refused) return refused;
         const range = world.ranges.find((each) => each.name === request.range);
         if (!range) return noSuchRange(request.range);
         const at = allocated(world, range, request);
@@ -114,6 +144,8 @@ export function portArea(ctx: Ctx): Api["port"] {
       }),
     point: (request) =>
       write(ctx, (world) => {
+        const refused = door(undefined, request.to);
+        if (refused) return refused;
         const port = world.ports.find((each) => each.id === request.port);
         if (!port) return noSuchPort(request.port);
         const trouble = target(world, request.to);
@@ -125,6 +157,8 @@ export function portArea(ctx: Ctx): Api["port"] {
       }),
     allow: (request) =>
       write(ctx, (world) => {
+        const wrong = notABlock(request.from);
+        if (wrong) return wrong;
         const port = world.ports.find((each) => each.id === request.port);
         if (!port) return noSuchPort(request.port);
         if (request.from && request.from.length > 0) port.from = request.from;
@@ -147,6 +181,8 @@ export function gatewayArea(ctx: Ctx): Api["gateway"] {
   return {
     create: (request) =>
       write(ctx, (world) => {
+        const refused = door(request.port, undefined) ?? notABlock(request.from);
+        if (refused) return refused;
         const range = world.ranges.find((each) => each.name === request.range);
         if (!range) return noSuchRange(request.range);
         const at = allocated(world, range, { protocol: "tcp", address: request.address, port: request.port });
@@ -197,6 +233,8 @@ export function gatewayArea(ctx: Ctx): Api["gateway"] {
       }),
     allow: (request) =>
       write(ctx, (world) => {
+        const wrong = notABlock(request.from);
+        if (wrong) return wrong;
         const gateway = world.gateways.find((each) => each.id === request.gateway);
         if (!gateway) return noSuchGateway(request.gateway);
         if (request.from && request.from.length > 0) gateway.from = request.from;

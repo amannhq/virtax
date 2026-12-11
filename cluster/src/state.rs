@@ -4,9 +4,10 @@
 //! states are the same when their rests are and their tables hold the same
 //! rows in the same order; the indexes are never encoded nor compared.
 //!
-//! The pool's places (the state's segments) are read and written only
-//! through [`State::segments`] and the calls of `apply::pool`, so that what
-//! keeps them can change without the code that applies changes.
+//! The pool's places (the state's segments) are held as a list, each known
+//! by its position ([`places`]): read through [`State::segments`] and
+//! written only by the calls of `apply::pool`, each write through
+//! [`State::write`].
 //!
 //! The rest, the tables, what is derived from them and what the writes
 //! touched are private to the module that holds the state (`layer`), so a
@@ -113,35 +114,64 @@
 //! `assert!(cost_of(|| list()).fits(20, 0))`, at most 20 rows and no
 //! walk of a whole kind.
 
+pub mod access;
 pub mod declare;
 pub mod derived;
+pub mod disks;
+pub mod hosts_secrets_regions;
 pub mod images;
-#[allow(
-    dead_code,
-    reason = "a node keeps its state here from rules 5 alone; tests and the power-cut rig use the rest"
-)]
-pub(crate) mod keeper;
-#[allow(
-    dead_code,
-    reason = "the keeper, beside it, uses a part of it outside tests"
-)]
+mod keeper;
 mod keys;
 pub mod kinds;
 mod layer;
+pub mod listed;
+pub mod machines;
+pub mod maps;
 pub mod members;
+pub mod networks;
+pub mod places;
+pub mod points;
 #[cfg(feature = "keeper-rig")]
 pub mod rig;
 pub mod table;
 pub mod taken;
 pub mod touched;
+pub mod volumes;
 
-pub use derived::{Counted, Derived, LayerRef};
+pub use access::{
+    AttemptByUntil, AttemptIndexes, Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges,
+    OwnNameByCertificate, OwnNameIndexes, OwnNames, PairingByCode, PairingByUntil, PairingIndexes,
+    Pairings, SessionByPerson, SessionIndexes, Sessions, Until,
+};
+pub use derived::{Counted, Derived, LayerRef, Unpointed};
+pub use disks::{DiskSettling, DiskWaiting, Disks};
+pub use hosts_secrets_regions::{
+    CertificateByAlone, CertificateBySecret, CertificateByState, CertificateIndexes,
+    CertificateIssuedByExpiry, Certificates, CredentialBySecret, CredentialIndexes, Credentials,
+    HostByCertificate, HostByHostname, HostByMachine, HostByZone, HostIndexes, Hosts, KeyByHash,
+    KeyByOf, KeyIndexes, Keys, Region, Regions, Stores, ZoneByDomain, ZoneIndexes, Zones,
+};
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
+    UnmadeImage,
 };
+pub(crate) use keeper::{KEY_ORDER, Keeper, KeptAt};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
-pub use layer::State;
+pub use layer::{Refused, State};
+pub use listed::{Beside, Listed, Listing};
+pub use machines::Machines;
+pub use maps::{
+    AskOn, AskedOn, ByHidden, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,
+    ControlApplies, ControlBuild, ControlBuilds, Entry, PointOn, PointsOn, Pool, PoolSize,
+    PoolSizes, Pools,
+};
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
+pub use networks::{
+    GatewayByKey, GatewayByMachine, GatewayIndexes, Gateways, Listeners, Networks, PortByMachine,
+    PortIndexes, Ports, Ranges,
+};
+pub use places::{Places, PoolPlaces, first_places_missed};
+pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{
@@ -149,9 +179,11 @@ pub use table::{
     Order, Paged, Pairs, Table, Untaken, Values,
 };
 pub use taken::{
-    Beside, Counters, KEPT_BESIDE, ORDERED, Ordered, Taken, TakenIndexes, TakenThing, Taking,
+    Beside as KeptBeside, Counters, KEPT_BESIDE, ORDERED, Ordered, Taken as TakenOf, TakenIndexes,
+    TakenThing, Taking,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
+pub use volumes::{LayerKey, Layers, VolumeByHolder, VolumeByLayer, Volumes};
 
 #[cfg(test)]
 pub(crate) mod tests;

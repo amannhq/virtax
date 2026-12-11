@@ -7,7 +7,7 @@ use super::{Change, Repository, of_the_pool};
 use crate::apply;
 use crate::proto;
 use crate::raft::Shared;
-use crate::state::{Accounts, State};
+use crate::state::{Accounts, Carried, Machines, Points, PointsOn, PoolSizes, Pools, State, Taken};
 
 fn account(issuer: &str, credential: u8) -> Change {
     Change {
@@ -107,15 +107,11 @@ fn hold(repository: &Repository, shared: &Shared, pending: &[Change], what: &str
 /// Says how a view differs from what it must be, and fails if it does.
 #[allow(deprecated)]
 fn differs(view: &State, want: &State, what: &str) {
-    let (have, must) = (view.rest(), want.rest());
     if *view == *want {
         if view.encode() != want.encode() {
             println!("rv: {what}: the same state, written with its maps in another order");
         }
         return;
-    }
-    macro_rules! part {
-        ($($name:ident),*) => { $( if have.$name != must.$name { println!("rv: {what}: differs in {}: view has {}, must have {}", stringify!($name), have.$name.len(), must.$name.len()); } )* };
     }
     if view.table::<Accounts>() != want.table::<Accounts>() {
         println!("rv: {what}: differs in accounts");
@@ -123,32 +119,62 @@ fn differs(view: &State, want: &State, what: &str) {
     if view.table::<crate::state::Members>() != want.table::<crate::state::Members>() {
         println!("rv: {what}: differs in members");
     }
-    part!(
-        machines, networks, disks, points, volumes, segments, layers, taken, regions, carried,
-        point_on, pools, pool_sizes
-    );
+    if view.table::<crate::state::Networks>() != want.table::<crate::state::Networks>() {
+        println!("rv: {what}: differs in networks");
+    }
+    if view.table::<Points>() != want.table::<Points>() {
+        println!("rv: {what}: differs in points");
+    }
+    if view.table::<Taken>() != want.table::<Taken>() {
+        println!("rv: {what}: differs in taken");
+    }
+    if view.table::<crate::state::Volumes>() != want.table::<crate::state::Volumes>() {
+        println!("rv: {what}: differs in volumes");
+    }
+    if view.table::<crate::state::Layers>() != want.table::<crate::state::Layers>() {
+        println!("rv: {what}: differs in layers");
+    }
+    if view.table::<crate::state::Disks>() != want.table::<crate::state::Disks>() {
+        println!("rv: {what}: differs in disks");
+    }
+    if view.table::<Machines>() != want.table::<Machines>() {
+        println!("rv: {what}: differs in machines");
+    }
+    if view.table::<crate::state::Regions>() != want.table::<crate::state::Regions>() {
+        println!("rv: {what}: differs in regions");
+    }
+    macro_rules! table {
+        ($($kind:ident),*) => { $( if view.table::<$kind>() != want.table::<$kind>() { println!("rv: {what}: differs in {}", stringify!($kind)); } )* };
+    }
+    table!(Carried, PointsOn, Pools, PoolSizes);
     if view.table::<crate::state::ReportedUpTo>() != want.table::<crate::state::ReportedUpTo>() {
         println!("rv: {what}: differs in reported");
     }
-    let mut have_sorted = have.segments.clone();
-    let mut must_sorted = must.segments.clone();
+    let (have, must): (Vec<proto::Segment>, Vec<proto::Segment>) = (
+        view.segments().iter().cloned().collect(),
+        want.segments().iter().cloned().collect(),
+    );
+    if have != must {
+        println!(
+            "rv: {what}: differs in segments: view has {}, must have {}",
+            have.len(),
+            must.len()
+        );
+    }
+    let mut have_sorted = have.clone();
+    let mut must_sorted = must.clone();
     have_sorted.sort_by_key(|s| (s.on.clone(), s.at));
     must_sorted.sort_by_key(|s| (s.on.clone(), s.at));
     println!(
         "rv: {what}: the segments are the same but for their order: {}",
         have_sorted == must_sorted
     );
-    if let Some(at) = have
-        .segments
-        .iter()
-        .zip(&must.segments)
-        .position(|(a, b)| a != b)
-    {
+    if let Some(at) = have.iter().zip(&must).position(|(a, b)| a != b) {
         println!(
             "rv: first differing place at {at} of {}: view {:?}, must be {:?}",
-            have.segments.len(),
-            have.segments[at],
-            must.segments[at]
+            have.len(),
+            have[at],
+            must[at]
         );
     }
     panic!("{what}: the view is not its changes applied to the version");

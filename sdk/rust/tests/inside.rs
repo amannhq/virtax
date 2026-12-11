@@ -1,0 +1,459 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod fake;
+
+use std::time::Duration;
+
+use fake::{Fake, failure};
+use prost::Message;
+use tokio_stream::StreamExt;
+use tonic::Code;
+use virtax::{
+    Conflict, Ended, Error, Exec, Invalid, LineStream, Missing, Signal, Terminal, TunnelTo, Typed,
+    Written,
+};
+use virtax_client::api::inside as api;
+
+#[tokio::test]
+async fn exec_sends_the_command_first_then_what_is_typed_and_gives_back_what_it_writes() {
+    let (fake, client) = Fake::start().await;
+    fake.stream(
+        "Inside.Exec",
+        &[
+            api::Written {
+                written: Some(api::written::Written::Output(b"hi\n".to_vec())),
+            },
+            api::Written {
+                written: Some(api::written::Written::Errors(b"oops\n".to_vec())),
+            },
+            api::Written {
+                written: Some(api::written::Written::Exited(api::Exited {
+                    exited: Some(api::exited::Exited::Code(3)),
+                })),
+            },
+        ],
+    );
+    let exec = Exec::new(["sh", "-c", "cat"])
+        .cwd("/srv")
+        .env("A", "1")
+        .user("deploy")
+        .terminal(Terminal::new(80, 24))
+        .timeout(Duration::from_secs(30))
+        .name("shell")
+        .keep();
+    let written: Vec<Written> = client
+        .machine("mch_1")
+        .exec(
+            exec,
+            tokio_stream::iter([
+                Typed::Chunk(b"hi\n".to_vec()),
+                Typed::Resize(Terminal::new(100, 30)),
+                Typed::Signal(Signal::Term),
+                Typed::End,
+            ]),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(
+        written,
+        [
+            Written::Output(b"hi\n".to_vec()),
+            Written::Errors(b"oops\n".to_vec()),
+            Written::Exited(Ended::Code(3))
+        ]
+    );
+    let asked: Vec<Option<api::exec_request::Request>> = fake
+        .asked::<api::ExecRequest>("Inside.Exec")
+        .into_iter()
+        .map(|message| message.request)
+        .collect();
+    use api::exec_request::Request;
+    use api::typed::Typed as Wire;
+    assert_eq!(
+        asked,
+        [
+            Some(Request::Start(api::ExecStart {
+                machine: "mch_1".into(),
+                exec: Some(api::Exec {
+                    command: vec!["sh".into(), "-c".into(), "cat".into()],
+                    cwd: Some("/srv".into()),
+                    env: [("A".to_owned(), "1".to_owned())].into(),
+                    user: Some("deploy".into()),
+                    terminal: Some(api::Terminal {
+                        columns: 80,
+                        rows: 24
+                    }),
+                    timeout: Some(30),
+                    r#as: Some("shell".into()),
+                    keep: Some(true),
+                }),
+            })),
+            Some(Request::Typed(api::Typed {
+                typed: Some(Wire::Bytes(b"hi\n".to_vec()))
+            })),
+            Some(Request::Typed(api::Typed {
+                typed: Some(Wire::Resize(api::Resize {
+                    columns: 100,
+                    rows: 30
+                }))
+            })),
+            Some(Request::Typed(api::Typed {
+                typed: Some(Wire::Signal(api::Signal::Term.into()))
+            })),
+            Some(Request::Typed(api::Typed {
+                typed: Some(Wire::End(true))
+            })),
+        ]
+    );
+
+    let _ran = client
+        .machine("mch_1")
+        .exec(Exec::new(["true"]), tokio_stream::empty())
+        .await
+        .unwrap();
+    let last = fake.asked::<api::ExecRequest>("Inside.Exec").pop().unwrap();
+    assert_eq!(
+        last.request,
+        Some(Request::Start(api::ExecStart {
+            machine: "mch_1".into(),
+            exec: Some(api::Exec {
+                command: vec!["true".into()],
+                ..Default::default()
+            }),
+        })),
+        "what is not given is left out"
+    );
+}
+
+#[tokio::test]
+async fn a_timeout_finer_than_a_second_is_refused_before_anything_is_sent() {
+    let (fake, client) = Fake::start().await;
+    let error = client
+        .machine("mch_1")
+        .exec(
+            Exec::new(["true"]).timeout(Duration::from_millis(1500)),
+            tokio_stream::empty(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, Error::Invalid(Invalid::NotAsGiven { ref field, .. }) if field == "timeout"),
+        "{error:?}"
+    );
+    assert!(fake.methods().iter().all(|method| method != "Inside.Exec"));
+}
+
+#[tokio::test]
+async fn a_tunnel_a_call_and_the_logs_send_what_they_are_given_and_give_back_what_comes() {
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    fake.stream(
+        "Inside.Tunnel",
+        &[api::Chunk {
+            bytes: b"HTTP/1.1 200".to_vec(),
+        }],
+    );
+    let back: Vec<Vec<u8>> = machine
+        .tunnel(
+            TunnelTo::Port {
+                port: 8080,
+                address: Some("127.0.0.1".into()),
+            },
+            tokio_stream::iter([b"GET /".to_vec()]),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(back, [b"HTTP/1.1 200".to_vec()]);
+    let _tunnel = machine
+        .tunnel(
+            TunnelTo::Socket("/run/app.sock".into()),
+            tokio_stream::empty(),
+        )
+        .await
+        .unwrap();
+    use api::tunnel_request::Request as Tunnel;
+    let tunnels: Vec<Option<Tunnel>> = fake
+        .asked::<api::TunnelRequest>("Inside.Tunnel")
+        .into_iter()
+        .map(|message| message.request)
+        .collect();
+    assert_eq!(
+        tunnels,
+        [
+            Some(Tunnel::Start(api::TunnelStart {
+                machine: "mch_1".into(),
+                to: Some(api::tunnel_start::To::Port(api::Port {
+                    port: 8080,
+                    address: Some("127.0.0.1".into())
+                })),
+            })),
+            Some(Tunnel::Chunk(api::Chunk {
+                bytes: b"GET /".to_vec()
+            })),
+            Some(Tunnel::Start(api::TunnelStart {
+                machine: "mch_1".into(),
+                to: Some(api::tunnel_start::To::Socket("/run/app.sock".into())),
+            })),
+        ]
+    );
+
+    fake.stream("Inside.Call", &[api::Chunk { bytes: vec![1, 2] }]);
+    let answered: Vec<Vec<u8>> = machine
+        .call(
+            "metrics",
+            "/metrics.Metrics/Get",
+            tokio_stream::iter([vec![9]]),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(answered, [vec![1, 2]]);
+    use api::call_request::Request as Call;
+    let calls: Vec<Option<Call>> = fake
+        .asked::<api::CallRequest>("Inside.Call")
+        .into_iter()
+        .map(|message| message.request)
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            Some(Call::Start(api::CallStart {
+                machine: "mch_1".into(),
+                service: "metrics".into(),
+                method: "/metrics.Metrics/Get".into(),
+            })),
+            Some(Call::Chunk(api::Chunk { bytes: vec![9] })),
+        ]
+    );
+
+    fake.stream(
+        "Inside.Logs",
+        &[
+            api::Line {
+                at: Some(prost_types::Timestamp {
+                    seconds: 1_796_000_592,
+                    nanos: 0,
+                }),
+                stream: api::line::Stream::Errors.into(),
+                line: "boom".into(),
+            },
+            api::Line {
+                at: None,
+                stream: api::line::Stream::Output.into(),
+                line: "ok".into(),
+            },
+        ],
+    );
+    let lines: Vec<(LineStream, String, bool)> = machine
+        .logs(true, Some(10))
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .map(|line| (line.stream, line.line, line.at.is_some()))
+        .collect()
+        .await;
+    assert_eq!(
+        lines,
+        [
+            (LineStream::Errors, "boom".to_owned(), true),
+            (LineStream::Output, "ok".to_owned(), false)
+        ]
+    );
+    let _lines = machine.logs(false, None).await.unwrap();
+    let [follow, once] = fake
+        .asked::<api::LogsRequest>("Inside.Logs")
+        .try_into()
+        .unwrap();
+    assert_eq!((follow.follow, follow.tail), (Some(true), Some(10)));
+    assert_eq!((once.follow, once.tail), (Some(false), None));
+}
+
+#[tokio::test]
+async fn the_machines_own_refusals_come_typed() {
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    fake.fail(
+        "Inside.Tunnel",
+        failure(
+            Code::NotFound,
+            "nothing listens there inside the machine",
+            "virtax.init.NothingListens",
+            api::NothingListens {}.encode_to_vec(),
+        ),
+    );
+    let error = machine
+        .tunnel(
+            TunnelTo::Port {
+                port: 1,
+                address: None,
+            },
+            tokio_stream::empty(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, Error::Missing(Missing::NothingListens)),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "nothing listens there inside the machine"
+    );
+
+    fake.fail(
+        "Inside.Call",
+        failure(
+            Code::NotFound,
+            "the machine has no such guest service",
+            "virtax.init.NoSuchService",
+            api::NoSuchService {
+                service: "nope".into(),
+            }
+            .encode_to_vec(),
+        ),
+    );
+    let error = machine
+        .call("nope", "/x/Y", tokio_stream::empty())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, Error::Missing(Missing::NoSuchService { service }) if service == "nope"),
+        "{error:?}"
+    );
+
+    fake.fail(
+        "Inside.Exec",
+        failure(
+            Code::InvalidArgument,
+            "the machine has no such user",
+            "virtax.init.NoSuchUser",
+            api::NoSuchUser { user: "bob".into() }.encode_to_vec(),
+        ),
+    );
+    let error = machine
+        .exec(Exec::new(["id"]).user("bob"), tokio_stream::empty())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, Error::Invalid(Invalid::NoSuchUser { user }) if user == "bob"),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_kept_command_is_joined_by_its_name_and_the_caller_that_had_it_is_told_it_was_taken() {
+    let (fake, client) = Fake::start().await;
+    let machine = client.machine("mch_1");
+    fake.stream(
+        "Inside.Exec",
+        &[api::Written {
+            written: Some(api::written::Written::Taken(api::Taken {})),
+        }],
+    );
+    let had: Vec<Written> = machine
+        .exec(
+            Exec::new(["sh"]).name("shell").keep(),
+            tokio_stream::empty(),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(had, [Written::Taken]);
+
+    fake.stream(
+        "Inside.Join",
+        &[api::Written {
+            written: Some(api::written::Written::Output(b"$ ".to_vec())),
+        }],
+    );
+    let joined: Vec<Written> = machine
+        .join(
+            "shell",
+            tokio_stream::iter([Typed::Chunk(b"ls\n".to_vec())]),
+        )
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(joined, [Written::Output(b"$ ".to_vec())]);
+    use api::join_request::Request;
+    let asked: Vec<Option<Request>> = fake
+        .asked::<api::JoinRequest>("Inside.Join")
+        .into_iter()
+        .map(|message| message.request)
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            Some(Request::Start(api::JoinStart {
+                machine: "mch_1".into(),
+                exec: "shell".into(),
+            })),
+            Some(Request::Typed(api::Typed {
+                typed: Some(api::typed::Typed::Bytes(b"ls\n".to_vec())),
+            })),
+        ]
+    );
+
+    fake.fail(
+        "Inside.Join",
+        failure(
+            Code::NotFound,
+            "no command of that name is kept in the machine",
+            "virtax.init.NoSuchExec",
+            api::NoSuchExec {
+                exec: "gone".into(),
+            }
+            .encode_to_vec(),
+        ),
+    );
+    let error = machine
+        .join("gone", tokio_stream::empty())
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, Error::Missing(Missing::NoSuchExec { exec }) if exec == "gone"),
+        "{error:?}"
+    );
+
+    fake.fail(
+        "Inside.Exec",
+        failure(
+            Code::FailedPrecondition,
+            "a command of that name runs in the machine already",
+            "virtax.init.ExecNameTaken",
+            api::ExecNameTaken {
+                exec: "shell".into(),
+            }
+            .encode_to_vec(),
+        ),
+    );
+    let error = machine
+        .exec(
+            Exec::new(["sh"]).name("shell").keep(),
+            tokio_stream::empty(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, Error::Conflict(Conflict::ExecNameTaken { exec }) if exec == "shell"),
+        "{error:?}"
+    );
+}

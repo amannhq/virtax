@@ -58,12 +58,8 @@ fn at(rules: u32, state: &State) -> State {
 /// Raises `state` to the fourth rules by the change that does it, every node
 /// it knows having said its build applies them.
 fn raised(state: &mut State) {
-    state
-        .control_builds
-        .insert(String::from("ctl-0"), String::from("b"));
-    state
-        .control_applies
-        .insert(String::from("ctl-0"), crate::APPLIES);
+    let _ = state.put::<ControlBuilds>(ControlBuild::new(String::from("ctl-0"), String::from("b")));
+    let _ = state.put::<ControlApplies>(ControlApplied::new(String::from("ctl-0"), crate::APPLIES));
     for at in 0..state.table::<Members>().len() {
         crate::state::members::edit_member(state, at, |member| {
             member.health = proto::Health::Alive as i32;
@@ -246,7 +242,7 @@ fn copy(disk: &str) -> proto::Change {
 }
 
 fn capture(state: &State, machine: &str, point: &str) -> proto::Change {
-    let placed = &state.machines[machine_at(state, machine).expect("the machine")];
+    let placed = machine_at(state, machine).expect("the machine");
     change(Change::CaptureMachine(proto::CaptureMachine {
         machine: String::from(machine),
         point: String::from(point),
@@ -284,7 +280,7 @@ fn a_copy_the_door_let_through_is_refused_under_the_fourth_rules_when_a_switch_l
     let (third, refusal) = third_and_fourth(&state, &copy("d1"), |state| copy_refused(state, "d1"));
     not_let_go_by(&refusal, "w1");
     assert!(
-        third.disks.iter().any(|disk| disk.id == "d1-copy"),
+        disk_at(&third, "d1-copy").is_ok(),
         "the third rules copy it, as every build before did"
     );
 }
@@ -316,7 +312,7 @@ fn under_the_fourth_rules_a_switched_machine_is_copied_and_captured_once_the_wor
         "the leader proposes the phase the machine has while it is arriving"
     );
     done(apply(&mut state, runs));
-    assert_eq!(state.machines[0].arriving, None);
+    assert_eq!(held::machine(&state, 0).arriving, None);
     assert_eq!(copy_refused(&state, "d1"), None);
     assert_eq!(capture_refused(&state, "m1"), None);
     done(apply(&mut state, copy("d1")));
@@ -337,7 +333,12 @@ fn a_capture_the_door_let_through_is_refused_under_the_fourth_rules_when_a_switc
     let (third, refusal) =
         third_and_fourth(&state, &captured, |state| capture_refused(state, "m1"));
     not_let_go_by(&refusal, "w1");
-    assert!(third.points.iter().any(|point| point.id == "p1"));
+    assert!(
+        third
+            .table::<Points>()
+            .in_order()
+            .any(|point| point.id == "p1")
+    );
 }
 
 fn held(by: &str, layer: &str, at: u64) -> proto::Segment {
@@ -374,15 +375,15 @@ fn frozen_unfinished(machine: bool) -> State {
     };
     placed.set_phase(Phase::Hibernated);
     placed.set_wanted(Phase::Hibernated);
-    State::from(proto::State {
-        rules: 3,
-        disks: vec![model::Disk {
-            id: String::from("d1"),
-            size: 1 << 30,
-            ready: true,
-            ..Default::default()
-        }],
-        volumes: vec![proto::Volume {
+    let mut state = crate::apply::state_of(
+        State::from_ordered(
+            proto::State {
+                rules: 3,
+                ..Default::default()
+            },
+            vec![held("w1", "l0", 0), held("w1", "l0", 1)],
+        ),
+        vec![proto::Volume {
             name: String::from("d1"),
             size: 1 << 30,
             chain: vec![chain_layer("l0", Is::Frozen), chain_layer("l1", Is::Live)],
@@ -390,7 +391,7 @@ fn frozen_unfinished(machine: bool) -> State {
             held: Some(String::from("w1")),
             left: None,
         }],
-        layers: vec![
+        vec![
             proto::StoredLayer {
                 layer: Some(disk_layer("l0")),
                 ..Default::default()
@@ -400,10 +401,20 @@ fn frozen_unfinished(machine: bool) -> State {
                 ..Default::default()
             },
         ],
-        segments: vec![held("w1", "l0", 0), held("w1", "l0", 1)],
-        machines: if machine { vec![placed] } else { Vec::new() },
-        ..Default::default()
-    })
+    );
+    put_disk(
+        &mut state,
+        model::Disk {
+            id: String::from("d1"),
+            size: 1 << 30,
+            ready: true,
+            ..Default::default()
+        },
+    );
+    if machine {
+        held::put(&mut state, placed);
+    }
+    state
 }
 
 fn let_go_unwhole() -> proto::Change {
@@ -430,13 +441,15 @@ fn not_whole_by(refusal: &Refusal) {
 
 /// Whether some disk records `layer` as frozen in its chain other than d1.
 fn shared_elsewhere(state: &State, layer: &str) -> bool {
-    state.volumes.iter().any(|volume| {
-        volume.name != "d1"
-            && volume
-                .chain
-                .iter()
-                .any(|known| known.layer == layer && known.is() == Is::Frozen)
-    })
+    crate::apply::listed_volumes(state)
+        .into_iter()
+        .any(|volume| {
+            volume.name != "d1"
+                && volume
+                    .chain
+                    .iter()
+                    .any(|known| known.layer == layer && known.is() == Is::Frozen)
+        })
 }
 
 #[test]
@@ -500,14 +513,14 @@ fn the_door_and_the_change_answer_a_capture_of_an_arriving_machine_alike() {
 
 fn running() -> State {
     let mut state = moving();
-    state.machines[0].moving = None;
+    held::change(&mut state, 0, |machine| machine.moving = None);
     state
 }
 
 fn point<'a>(state: &'a State, id: &str) -> &'a model::Point {
     state
-        .points
-        .iter()
+        .table::<Points>()
+        .in_order()
         .find(|point| point.id == id)
         .expect("the point")
 }
@@ -577,7 +590,10 @@ fn a_taken_point_the_leader_let_through_is_refused_under_the_fourth_rules_when_i
         third_and_fourth(&state, &taken("p1"), |state| taken_of_failed(state, "p1"));
     assert_eq!(refusal.detail_type, "virtax.machine.PointFailed");
     assert!(
-        third.taken.iter().any(|known| known.point == "p1"),
+        third
+            .table::<Taken>()
+            .in_order()
+            .any(|known| known.point == "p1"),
         "the third rules record a failed point as taken, as every build before did"
     );
 }
