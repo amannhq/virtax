@@ -127,8 +127,8 @@ fn differs(view: &State, want: &State, what: &str) {
         println!("rv: {what}: differs in regions");
     }
     part!(
-        machines, networks, disks, points, volumes, segments, layers, taken, carried,
-        point_on, pools, pool_sizes
+        machines, networks, disks, points, volumes, segments, layers, taken, carried, point_on,
+        pools, pool_sizes
     );
     if view.table::<crate::state::ReportedUpTo>() != want.table::<crate::state::ReportedUpTo>() {
         println!("rv: {what}: differs in reported");
