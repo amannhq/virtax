@@ -559,6 +559,7 @@ const OTHER_THINGS: &[(&str, &str)] = &[
     // the ingress's and worker's views and routes of hosts, and a range's blocks for hosts
     ("cluster/src/apply/public.rs", "hosts"),
     ("ingress/bin/src/cluster.rs", "hosts"),
+    ("ingress/bin/tests/learned_names.rs", "hosts"),
     ("ingress/bin/src/cluster/nothing_tests.rs", "hosts"),
     ("ingress/bin/src/public.rs", "hosts"),
     ("ingress/bin/src/state.rs", "hosts"),
@@ -570,11 +571,13 @@ const OTHER_THINGS: &[(&str, &str)] = &[
     // the ingress's served zones and an API's answer listing zones
     ("control/bin/tests/acme.rs", "zones"),
     ("ingress/bin/src/cluster.rs", "zones"),
+    ("ingress/bin/tests/learned_names.rs", "zones"),
     ("ingress/bin/src/dns/zones.rs", "zones"),
     ("sdk/rust/src/zones.rs", "zones"),
     // a metric's name, the ingress's view and an API's answer listing certificates
     ("cluster/tests/telemetry.rs", "certificates"),
     ("ingress/bin/src/cluster.rs", "certificates"),
+    ("ingress/bin/tests/learned_names.rs", "certificates"),
     ("ingress/bin/src/state.rs", "certificates"),
     ("program/src/telemetry/metrics.rs", "certificates"),
     ("sdk/rust/src/certificates.rs", "certificates"),
