@@ -365,10 +365,16 @@ mod tests {
     use virtax_cluster::state::{Accounts, State};
 
     #[test]
-    fn the_order_run_runs_and_tries_every_list_it_can() {
-        let all = super::tallied(&[1], &[4], 120);
+    fn the_order_run_runs_and_reorders_every_held_kind() {
+        let all = super::tallied(&[7], &[4], 120);
         let tried: usize = all.values().map(|(tried, ..)| tried).sum();
         assert!(tried > 1_000, "the order run tried {tried} reorders");
+        for held in proto::HELD_FIELDS.iter().chain(super::HELD.iter()) {
+            assert!(
+                all.keys().any(|(_, list, _)| list == held),
+                "{held} is held but never reordered: give this test a seed or a length that holds two of its rows"
+            );
+        }
     }
 
     #[test]
