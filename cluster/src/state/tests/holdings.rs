@@ -96,6 +96,21 @@ impl Holding for Positions<Numbered> {
         self.rows.get(usize::try_from(*key).ok()?)
     }
 
+    fn place(&self, key: &u64) -> Option<u64> {
+        self.held(key).map(|_| *key)
+    }
+
+    fn alike_but_at(&self, other: &Self, key: &u64) -> bool {
+        let but = |rows: &[proto::Segment]| {
+            rows.iter()
+                .enumerate()
+                .filter(|(at, _)| u64::try_from(*at).ok() != Some(*key))
+                .map(|(_, row)| row.clone())
+                .collect::<Vec<_>>()
+        };
+        but(&self.rows) == but(&other.rows)
+    }
+
     fn put_again(_: &mut State, _: &[usize]) -> bool {
         false
     }
@@ -321,6 +336,101 @@ fn a_write_that_wrote_elsewhere_than_at_its_key_changes_nothing_whatever_it_answ
         assert_eq!(*state.derived(), derived, "what is derived");
         assert!(state.take_touched().is_empty(), "nothing touched");
     }
+}
+
+/// A write through `write` on a state holding the places "x" and "y":
+/// whether it panicked, and whether the state, what is derived and what is
+/// touched are as they were.
+fn refused(
+    key: u64,
+    write: impl FnOnce(
+        &mut Positions<Numbered>,
+        Option<proto::Segment>,
+    ) -> Option<(u64, Option<proto::Segment>)>,
+) -> (bool, bool) {
+    let mut state = State::from(proto::State::default());
+    append(&mut state, "x");
+    append(&mut state, "y");
+    let _ = state.take_touched();
+    let before = state.clone();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.write::<Numbered>(key, Some(place(key, "z")), write);
+    }))
+    .is_err();
+    let unchanged = Numbered::holding(state.test_tables(&super::ONLY))
+        == Numbered::holding(before.test_tables(&super::ONLY))
+        && state.derived() == before.derived()
+        && state.take_touched().is_empty();
+    (panicked, unchanged)
+}
+
+#[test]
+fn a_write_at_its_key_that_also_writes_another_place_is_refused_in_a_build_with_debug_assertions() {
+    let found = refused(2, |holding, row| {
+        holding.rows.push(row?);
+        holding.rows[0].on = String::from("elsewhere");
+        Some((2, None))
+    });
+    assert_eq!(
+        found,
+        (cfg!(debug_assertions), cfg!(debug_assertions)),
+        "(panicked, left as it was)"
+    );
+}
+
+#[test]
+fn a_write_at_its_key_that_answers_another_place_is_refused_in_a_build_with_debug_assertions() {
+    let found = refused(2, |holding, row| {
+        holding.rows.push(row?);
+        Some((99, None))
+    });
+    assert_eq!(
+        found,
+        (cfg!(debug_assertions), cfg!(debug_assertions)),
+        "(panicked, left as it was)"
+    );
+    assert_eq!(
+        refused(2, |holding, row| {
+            holding.rows.push(row?);
+            Some((2, None))
+        }),
+        (false, false),
+        "the same write answering its place is made"
+    );
+}
+
+#[test]
+fn a_table_is_alike_but_at_a_key_only_with_the_same_rows_at_the_same_places_elsewhere() {
+    let mut table = crate::state::Table::<Clashing>::default();
+    for n in 0..5 {
+        assert!(
+            table
+                .put(account(&format!("i{n}"), &format!("d{n}"), 1))
+                .is_ok()
+        );
+    }
+    let key = String::from("i2");
+    let mut written = table.clone();
+    assert!(written.put(account("i2", "d-new", 1)).is_ok());
+    assert!(written.alike_but_at(&table, &key), "the key's row alone");
+    assert!(
+        !written.alike_but_at(&table, &String::from("i3")),
+        "another key's row changed"
+    );
+    let mut moved = written.clone();
+    let _ = moved.delete(&String::from("i0"));
+    assert!(moved.put(account("i0", "d0", 1)).is_ok());
+    assert!(
+        !moved.alike_but_at(&table, &key),
+        "a row of another key taken out and put back stands at another place"
+    );
+    let mut grown = table.clone();
+    assert!(grown.put(account("i9", "d9", 1)).is_ok());
+    assert!(grown.alike_but_at(&table, &String::from("i9")));
+    assert!(
+        !grown.alike_but_at(&table, &key),
+        "a row added at another key"
+    );
 }
 
 #[test]

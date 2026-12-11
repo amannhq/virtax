@@ -253,6 +253,16 @@ pub trait Holding: Default + PartialEq + Clone {
     /// works out what that write feeds before it is made.
     fn held(&self, key: &<Self::Kind as Field>::Key) -> Option<&<Self::Kind as Field>::Row>;
 
+    /// Where the row of `key` stands, as [`Placed::at`](super::Placed)
+    /// names it; uncounted.
+    fn place(&self, key: &<Self::Kind as Field>::Key) -> Option<u64>;
+
+    /// Whether `self` holds what `other` holds under every key but `key`, at
+    /// the same places; what the two share is passed over unread. Uncounted:
+    /// [`State::write`]'s check, in a build with debug assertions, that a
+    /// write changed its holding at its key alone.
+    fn alike_but_at(&self, other: &Self, key: &<Self::Kind as Field>::Key) -> bool;
+
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -284,6 +294,14 @@ impl<K: Kind + Feeds> Holding for Table<K> {
 
     fn held(&self, key: &K::Key) -> Option<&K::Row> {
         Table::held(self, key)
+    }
+
+    fn place(&self, key: &K::Key) -> Option<u64> {
+        Table::place(self, key)
+    }
+
+    fn alike_but_at(&self, other: &Self, key: &K::Key) -> bool {
+        Table::alike_but_at(self, other, key)
     }
 
     fn put_again(state: &mut State, order: &[usize]) -> bool
