@@ -8,7 +8,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Response, Status};
 use virtax_cluster::proto::{
     Control, DrainNode, ExcludeNode, IncludeNode, JoinNode, LeaveNode, Left, Member, NodeKind,
-    State, UndrainNode, change::Change, learner,
+    UndrainNode, change::Change, learner,
 };
 use virtax_cluster::{Ingress, NodeAddress, NodeName, Worker};
 use virtax_control_api::cluster::cluster_server::Cluster as Service;
@@ -465,6 +465,53 @@ fn paired<'a, T: PartialEq>(
     Paired { changed, gone }
 }
 
+/// Pairs the rows of two tables of one kind keyed by id, walking both in
+/// key order: what [`paired`] gives two lists of the same rows.
+fn paired_rows<'a, K>(
+    before: &'a virtax_cluster::state::Table<K>,
+    after: &'a virtax_cluster::state::Table<K>,
+    id: impl Fn(&K::Row) -> &str,
+) -> Paired<'a, K::Row>
+where
+    K: virtax_cluster::state::Kind<Key = String>,
+{
+    let mut changed = Vec::new();
+    let mut gone = Vec::new();
+    let mut was = before.scan(..).peekable();
+    let mut now = after.scan(..).peekable();
+    loop {
+        match (was.peek(), now.peek()) {
+            (None, None) => break,
+            (Some(&one), None) => {
+                gone.push((id(one), one));
+                was.next();
+            }
+            (None, Some(&other)) => {
+                changed.push((id(other), None, other));
+                now.next();
+            }
+            (Some(&one), Some(&other)) => match id(one).cmp(id(other)) {
+                std::cmp::Ordering::Less => {
+                    gone.push((id(one), one));
+                    was.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    changed.push((id(other), None, other));
+                    now.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    if one != other {
+                        changed.push((id(other), Some(one), other));
+                    }
+                    was.next();
+                    now.next();
+                }
+            },
+        }
+    }
+    Paired { changed, gone }
+}
+
 fn changes<T: PartialEq>(
     events: &mut Vec<event::What>,
     of: virtax_control_api::cluster::changed::Of,
@@ -512,7 +559,10 @@ mod pool;
 #[cfg(test)]
 mod pool_tests;
 
-pub fn differences(before: &State, after: &State) -> Vec<event::What> {
+pub fn differences(
+    before: &virtax_cluster::state::State,
+    after: &virtax_cluster::state::State,
+) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
         Changed, DiskCreated, DiskReady, DiskRemoved, MachineCalledOff, MachineCreated,
@@ -603,7 +653,11 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
         }));
     }
 
-    let points = paired(&before.points, &after.points, |p| &p.id);
+    let points = paired_rows(
+        before.table::<virtax_cluster::state::Points>(),
+        after.table::<virtax_cluster::state::Points>(),
+        |p| &p.id,
+    );
     for &(id, was, point) in &points.changed {
         match was {
             None => events.push(What::PointCaptured(PointCaptured {
