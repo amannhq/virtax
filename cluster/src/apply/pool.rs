@@ -261,20 +261,7 @@ pub fn collect(state: &mut State) -> Collected {
         state.layers.len(),
     );
     forget_taken(state);
-    let points = state.table::<Points>().clone();
-    {
-        let state = state.agreed_mut();
-        if !state.point_on.is_empty() {
-            let unready: HashSet<&str, Quickly> = points
-                .in_order()
-                .filter(|point| !point.ready)
-                .map(|point| point.id.as_str())
-                .collect();
-            state
-                .point_on
-                .retain(|point, _| unready.contains(point.as_str()));
-        }
-    }
+    forget_point_on(state);
     super::images::settle(state);
     super::images::forget_unmade(state);
     let (points, taken) = (
@@ -377,6 +364,15 @@ fn collect_agreed(
 pub enum Collected {
     Nothing,
     Something,
+}
+
+/// Forgets which worker holds a point once the point is ready or gone.
+pub(super) fn forget_point_on(state: &mut State) {
+    let points = state.table::<Points>().clone();
+    state
+        .agreed_mut()
+        .point_on
+        .retain(|point, _| points.get(point).is_some_and(|point| !point.ready));
 }
 
 /// Forgets the points taken that no point, machine or carry keeps.

@@ -33,7 +33,13 @@ index!(
     pub ByDisk on Points: String = |point| point.disks.iter().map(|disk| disk.disk.clone())
 );
 
-indexes!(pub PointIndexes for Points { ByDisk });
+index!(
+    /// The points not ready yet, by whether they failed: the few a settle
+    /// looks through for those to fail or to make ready.
+    pub Unready on Points: bool = |point| (!point.ready).then_some(point.failed.is_some())
+);
+
+indexes!(pub PointIndexes for Points { ByDisk, Unready });
 
 /// A point refers to the state layer its state is kept in, named by it.
 impl Feeds for Points {

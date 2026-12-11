@@ -511,3 +511,43 @@ fn a_hibernation_dropped_keeps_what_another_machine_s_hibernation_took() {
     drop_hibernation(&mut state, 0);
     assert_eq!(taken_points(&state), ["mch_2.hibernate.1"]);
 }
+
+#[test]
+fn a_point_ready_before_what_was_taken_of_it_has_its_disk_made_ready_once_that_is_reported() {
+    let disk = |id: &str| model::Disk {
+        id: String::from(id),
+        ..Default::default()
+    };
+    let ready = |id: &str, disk: &str| model::Point {
+        ready: true,
+        disks: vec![model::PointDisk {
+            name: String::from("boot"),
+            disk: String::from(disk),
+        }],
+        ..point(id)
+    };
+    let mut state = holding(
+        proto::State {
+            rules: 4,
+            disks: vec![disk("dsk_a"), disk("dsk_b")],
+            ..Default::default()
+        },
+        [ready("pnt_a", "dsk_a"), ready("pnt_b", "dsk_b")],
+        [],
+    );
+    settle_points(&mut state);
+    assert!(
+        !state.disks[0].ready && !state.disks[1].ready,
+        "a ready point with nothing taken of it leaves its disk as it was"
+    );
+    let Ok(_) = state.put::<Taken>(taken("pnt_a", "", false));
+    settle_points(&mut state);
+    assert!(
+        state.disks[0].ready,
+        "once what was taken of it is held, its disk is ready"
+    );
+    assert!(
+        !state.disks[1].ready,
+        "the other point's disk is left as it was"
+    );
+}

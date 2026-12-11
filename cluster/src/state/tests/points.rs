@@ -6,7 +6,8 @@ use super::derived::fed_is_built_again;
 use crate::proto;
 use crate::state::table::{Kind, Table};
 use crate::state::{
-    ByDisk, ByMachine, Derived, Held, LayerRef, Placed, Points, Rows, State, Taken, Touched, Wrote,
+    ByDisk, ByMachine, Derived, Held, LayerRef, Placed, Points, Rows, State, Taken, Touched,
+    Unready, Wrote,
 };
 
 /// Dice for a random run.
@@ -43,6 +44,7 @@ fn point(dice: &mut impl Roll) -> model::Point {
             })
             .collect(),
         ready: dice.roll(2) == 0,
+        failed: (dice.roll(3) == 0).then(|| String::from("its machine was removed")),
         ..Default::default()
     }
 }
@@ -203,6 +205,24 @@ fn points_by_disk_are_what_a_walk_finds_and_writes_are_touched() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(table.entries::<ByDisk>(), scanned(table, disks));
+    });
+}
+
+#[test]
+fn unready_points_are_what_a_walk_finds_and_writes_are_touched() {
+    writes_are_touched_and_copies_kept::<Points>(point, |state| {
+        let table = state.table::<Points>();
+        let unready = |point: &model::Point| {
+            (!point.ready)
+                .then_some(point.failed.is_some())
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            table.entries::<Unready>(),
+            scanned(table, unready),
+            "a ready point is in no entry, an unready one under whether it failed"
+        );
     });
 }
 

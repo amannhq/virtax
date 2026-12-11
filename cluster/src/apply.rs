@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use virtax_machine::proto as model;
 
 use crate::proto;
-use crate::state::{ByDisk, ByMachine, Members, Points, State, Taken, is_worker, member_name};
+use crate::state::{
+    ByDisk, ByMachine, Members, Points, State, Taken, Unready, is_worker, member_name,
+};
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
 use proto::change::Change;
@@ -3898,6 +3900,9 @@ mod point_tests;
 #[cfg(test)]
 mod points_held_tests;
 
+#[cfg(test)]
+mod points_cost_tests;
+
 /// Fails every point that is not ready yet and that nothing can finish any
 /// more, and gives back what was already kept of it.
 fn fail_points(state: &mut State) {
@@ -3905,8 +3910,7 @@ fn fail_points(state: &mut State) {
     let mut failed = Vec::new();
     for point in state
         .table::<Points>()
-        .in_order()
-        .filter(|point| !point.ready && point.failed.is_none())
+        .by_in_order::<Unready>(false..=false)
     {
         let kept = state
             .table::<Taken>()
@@ -3963,11 +3967,6 @@ mod same_order_tests;
 /// A machine made from a point and waiting to start rests stopped, and says
 /// why, once that point has failed or is gone: nothing can start it from it.
 fn stop_unstartable(state: &mut State) {
-    let failed: HashMap<String, String> = state
-        .table::<Points>()
-        .in_order()
-        .filter_map(|point| Some((point.id.clone(), point.failed.clone()?)))
-        .collect();
     let starting: Vec<(usize, String)> = state
         .machines
         .iter()
@@ -3985,7 +3984,8 @@ fn stop_unstartable(state: &mut State) {
             .map(|(point, _)| point)
             .min()
             .map_or(from.clone(), Clone::clone);
-        let why = match failed.get(&named).or_else(|| failed.get(&from)) {
+        let failed = |id: &String| state.table::<Points>().get(id)?.failed.clone();
+        let why = match failed(&named).or_else(|| failed(&from)) {
             Some(why) => format!("its point {named} failed: {why}"),
             None if !pool::point_known(state, &from) => {
                 format!("the point it was to carry on from, {named}, is gone")
@@ -4039,42 +4039,44 @@ fn settle_points(state: &mut State) {
             })
         })
     };
-    let fourth = crate::rules::fourth(state);
-    let mut ready_points = Vec::new();
-    for taken in state.table::<Taken>().in_order() {
-        let memory = taken.taken.as_ref().is_none_or(|made| {
+    let memory = |taken: &proto::PointTaken| {
+        taken.taken.as_ref().is_none_or(|made| {
             made.memory
                 .iter()
                 .flat_map(|region| region.layers.iter())
                 .all(|layer| whole.contains(&memory_layer(layer)))
-        });
-        if let Some(point) = state
-            .table::<Points>()
-            .get(&taken.point)
-            .filter(|point| !(fourth && point.failed.is_some()))
-        {
-            let ready = taken.kept && memory && disks_whole(state, point);
-            ready_points.push((point.id.clone(), ready));
-        }
+        })
+    };
+    let fourth = crate::rules::fourth(state);
+    let judged = match fourth {
+        true => false..=false,
+        false => false..=true,
+    };
+    let made_ready: Vec<String> = state
+        .table::<Points>()
+        .by::<Unready>(judged)
+        .filter(|point| {
+            state
+                .table::<Taken>()
+                .get(&point.id)
+                .is_some_and(|taken| taken.kept && memory(taken) && disks_whole(state, point))
+        })
+        .map(|point| point.id.clone())
+        .collect();
+    for id in &made_ready {
+        state.update::<Points, _>(id, |point| point.ready = true);
     }
-    let mut ready_disks = HashSet::new();
-    for (id, ready) in ready_points {
-        let disks = state.update::<Points, _>(&id, |point| {
-            point.ready = point.ready || ready;
-            point.ready.then(|| {
-                point
-                    .disks
-                    .iter()
-                    .map(|disk| disk.disk.clone())
-                    .collect::<Vec<_>>()
-            })
-        });
-        if let Some(Ok(Some(disks))) = disks {
-            ready_disks.extend(disks);
-        }
-    }
-    for disk in &mut state.disks {
-        if ready_disks.contains(&disk.id) {
+    let (points, taken) = (
+        state.table::<Points>().clone(),
+        state.table::<Taken>().clone(),
+    );
+    let held_ready = |disk: &String| {
+        points.on::<ByDisk>(disk).any(|point| {
+            point.ready && !(fourth && point.failed.is_some()) && taken.get(&point.id).is_some()
+        })
+    };
+    for disk in state.disks.iter_mut().filter(|disk| !disk.ready) {
+        if held_ready(&disk.id) {
             disk.ready = true;
         }
     }
