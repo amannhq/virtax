@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use super::disks::Disks;
 use super::kinds::{Accounts, Held};
 use super::table::Kind;
 
@@ -74,6 +75,7 @@ impl<K: Kind> std::fmt::Debug for Rows<K> {
 /// were is dropped.
 #[derive(Default)]
 pub struct Touched {
+    disks: Option<Rows<Disks>>,
     accounts: Option<Rows<Accounts>>,
 }
 
@@ -85,9 +87,12 @@ impl Touched {
 
     /// The kinds touched, by field, in order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        [self.accounts.is_some().then_some(Accounts::FIELD)]
-            .into_iter()
-            .flatten()
+        [
+            self.disks.is_some().then_some(Disks::FIELD),
+            self.accounts.is_some().then_some(Accounts::FIELD),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -119,6 +124,14 @@ impl Touched {
         if changed.is_empty() {
             *rows = None;
         }
+    }
+
+    pub(super) fn disks(&self) -> &Option<Rows<Disks>> {
+        &self.disks
+    }
+
+    pub(super) fn disks_mut(&mut self) -> &mut Option<Rows<Disks>> {
+        &mut self.disks
     }
 
     pub(super) fn accounts(&self) -> &Option<Rows<Accounts>> {

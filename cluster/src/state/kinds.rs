@@ -5,6 +5,7 @@ use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::derived::Derived;
+use super::disks::Disks;
 use super::table::{Kind, NoIndexes, Table, Untaken, untallied};
 use super::touched::{Rows, Touched};
 use crate::proto;
@@ -69,7 +70,10 @@ macro_rules! held {
     };
 }
 
-held!(accounts: Table<Accounts>);
+held!(
+    disks: Table<Disks>,
+    accounts: Table<Accounts>,
+);
 
 /// A kind whose writes feed what is derived from several kinds.
 pub trait Feeds: Kind {
@@ -121,6 +125,24 @@ pub trait Held: Feeds {
     fn table_mut(tables: &mut Tables) -> &mut Table<Self>;
     fn touched(touched: &Touched) -> &Option<Rows<Self>>;
     fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>>;
+}
+
+impl Held for Disks {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.disks
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.disks
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.disks()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.disks_mut()
+    }
 }
 
 /// The ACME accounts, one per issuer: the one write puts an issuer's
