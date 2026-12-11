@@ -47,6 +47,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 const HELD: &[&str] = &[
     "members",
     "accounts",
+    "making",
+    "images",
+    "reported",
 ];
 
 /// Writes `HELD` out for the crate to name, after checking each is a field

@@ -333,6 +333,38 @@ async fn a_learner_hears_each_change_with_the_trace_it_was_proposed_with() {
     .expect("the test finishes within two minutes");
 }
 
+fn from_image(disk: &str) -> Change {
+    Change {
+        change: Some(change::Change::DiskFromImage(
+            virtax_cluster::proto::DiskFromImage {
+                id: disk.to_owned(),
+                image: String::from("alpine:3.20"),
+                live: format!("{disk}-live"),
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+/// A worker's stamped report that `disk`'s image resolved to a digest: an
+/// image, a making with its digest, and the worker's stamp.
+fn resolved(disk: &str) -> Change {
+    Change {
+        change: Some(change::Change::Reported(virtax_cluster::proto::Reported {
+            reported: Some(virtax_cluster::proto::reported::Reported::Resolved(
+                virtax_cluster::proto::reported::Resolved {
+                    disk: disk.to_owned(),
+                    digest: format!("sha256:{}", "ab".repeat(32)),
+                },
+            )),
+            by: String::from("worker-9"),
+            incarnation: 1,
+            sequence: 1,
+            made_of: None,
+        })),
+    }
+}
+
 /// A node of `name` joins: a worker, or an ingress node for a name that
 /// starts with "ingress".
 fn joined(name: &str) -> Change {
@@ -376,6 +408,10 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         for name in ["worker-9", "ingress-9"] {
             propose(&control.cluster, joined(name)).await;
         }
+        for disk in ["dsk-a", "dsk-b"] {
+            propose(&control.cluster, from_image(disk)).await;
+        }
+        propose(&control.cluster, resolved("dsk-a")).await;
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
