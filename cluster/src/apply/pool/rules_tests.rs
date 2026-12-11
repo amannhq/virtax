@@ -75,13 +75,30 @@ fn a_place_listed_twice_is_found_where_it_is_first_listed() {
 
 #[test]
 fn a_grant_of_a_listed_place_writes_it_where_it_stands_and_lists_nothing_again() {
-    let mut state = State::from_ordered(
-        proto::State::default(),
-        [
-            place("storage-1", 0, free()),
-            place("storage-1", 64 << 20, free()),
-        ],
-    );
+    let granter = proto::Member {
+        node: Some(proto::Learner {
+            kind: Some(proto::learner::Kind::Worker(proto::Worker {
+                name: String::from("w2"),
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    };
+    let rest = proto::State {
+        volumes: vec![proto::Volume {
+            name: String::from("v9"),
+            chain: vec![proto::ChainLayer {
+                layer: String::from("d9"),
+                is: proto::chain_layer::Is::Live.into(),
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut state = crate::state::members::with_members(rest, [granter]).with_places([
+        place("storage-1", 0, free()),
+        place("storage-1", 64 << 20, free()),
+    ]);
     let granted = crate::apply::apply_to(
         &mut state,
         proto::Change {
@@ -116,10 +133,14 @@ fn a_grant_of_a_listed_place_writes_it_where_it_stands_and_lists_nothing_again()
         ],
         "the listed place stays where it is, only the unlisted one is listed last"
     );
-    assert!(matches!(
-        state.segments().get(1).and_then(|place| place.r#use.clone()),
-        Some(Use::Held(held)) if held.by == "w2"
-    ));
+    assert!(
+        matches!(
+            state.segments().get(1).and_then(|place| place.r#use.clone()),
+            Some(Use::Held(held)) if held.by == "w2"
+        ),
+        "{:?}",
+        uses(&state)
+    );
 }
 
 #[test]
