@@ -70,6 +70,8 @@ pub struct Exec {
     user: Option<String>,
     terminal: Option<Terminal>,
     timeout: Option<Duration>,
+    name: Option<String>,
+    keep: Option<bool>,
 }
 
 impl Exec {
@@ -82,7 +84,23 @@ impl Exec {
             user: None,
             terminal: None,
             timeout: None,
+            name: None,
+            keep: None,
         }
+    }
+
+    /// Gives it a name by which it is joined again once the call that started it has broken, as it does when the
+    /// machine moves; it means something only with [`Exec::keep`].
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Leaves it running when whoever asked for it goes away. Unless said, a command whose caller is gone is asked
+    /// to end, and ended three seconds later if it still runs.
+    pub fn keep(mut self) -> Self {
+        self.keep = Some(true);
+        self
     }
 
     /// Runs it in this directory.
@@ -129,6 +147,8 @@ impl Exec {
                 .timeout
                 .map(|timeout| wire::as_given("timeout", Carried::Seconds(timeout)))
                 .transpose()?,
+            r#as: self.name,
+            keep: self.keep,
         })
     }
 }
@@ -181,6 +201,8 @@ pub enum Written {
     Errors(Vec<u8>),
     /// How it ended: the last thing said.
     Exited(Ended),
+    /// Another caller joined the command, which runs on: the last thing said to the caller that had it.
+    Taken,
 }
 
 impl Written {
@@ -192,6 +214,7 @@ impl Written {
                 api::exited::Exited::Code(code) => Ended::Code(code),
                 api::exited::Exited::Signal(signal) => Ended::Signal(signal),
             }),
+            api::written::Written::Taken(_) => Self::Taken,
         })
     }
 }
