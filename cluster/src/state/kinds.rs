@@ -5,12 +5,14 @@ use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::table::{Kind, NoIndexes, Table, Untaken};
+use super::members::Members;
 use super::touched::{Rows, Touched};
 use crate::proto;
 
 /// Every kind held as a table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tables {
+    members: Table<Members>,
     accounts: Table<Accounts>,
 }
 
@@ -20,6 +22,24 @@ pub trait Held: Kind {
     fn table_mut(tables: &mut Tables) -> &mut Table<Self>;
     fn touched(touched: &Touched) -> &Option<Rows<Self>>;
     fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>>;
+}
+
+impl Held for Members {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.members
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.members
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.members()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.members_mut()
+    }
 }
 
 /// The ACME accounts, one per issuer: the one write puts an issuer's
@@ -122,8 +142,10 @@ impl Tables {
     /// Every kind held as a table, read from a whole agreed state written
     /// out, in the order it lists them.
     pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
+        touched.whole::<Members>();
         touched.whole::<Accounts>();
         Ok(Self {
+            members: Table::of(read::<Members>(whole)?)?,
             accounts: Table::of(read::<Accounts>(whole)?)?,
         })
     }
@@ -131,6 +153,7 @@ impl Tables {
     /// Every kind taken in whole with none of its rows: the tables of an
     /// agreed state given without them.
     pub(super) fn none(touched: &mut Touched) -> Self {
+        touched.whole::<Members>();
         touched.whole::<Accounts>();
         Self::default()
     }
@@ -138,9 +161,14 @@ impl Tables {
     /// The fields held as tables, each with its rows as the agreed state
     /// writes them, by field number.
     fn fields(&self) -> Vec<(u32, Vec<u8>)> {
+        let mut members = Vec::new();
+        written(&self.members, &mut members);
         let mut accounts = Vec::new();
         written(&self.accounts, &mut accounts);
-        let mut fields = vec![(number(Accounts::FIELD), accounts)];
+        let mut fields = vec![
+            (number(Members::FIELD), members),
+            (number(Accounts::FIELD), accounts),
+        ];
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
         fields
@@ -148,7 +176,7 @@ impl Tables {
 
     /// How long the fields held as tables are, written.
     pub(super) fn encoded_len(&self) -> usize {
-        length(&self.accounts)
+        length(&self.members) + length(&self.accounts)
     }
 
     /// The agreed state written whole: `rest` (the agreed state without the
