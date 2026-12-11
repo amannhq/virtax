@@ -273,3 +273,27 @@ fn the_pool_s_figures_read_the_places_they_count_and_walk_none() {
         "the volumes' counts walk the volumes, not the places: {counts:?}"
     );
 }
+
+#[test]
+fn a_place_in_two_of_a_worker_s_stretches_is_counted_once() {
+    let places = (0..8).map(|n| proto::Segment {
+        on: String::from("storage-1"),
+        at: n << 26,
+        r#use: Some(held("w0", "d0")),
+    });
+    let state = State::from_ordered(proto::State::default(), places);
+    let stretch = |from: u64, to: u64| proto::PoolStretch {
+        pool: String::from("storage-1"),
+        from: from << 26,
+        to: to << 26,
+    };
+    let stretches = [stretch(0, 5), stretch(3, 8), stretch(6, 7)];
+    assert_eq!(
+        super::super::taken_in(state.segments(), &stretches, None),
+        8
+    );
+    assert_eq!(
+        super::super::taken_in(state.segments(), &stretches, Some("storage-2")),
+        0
+    );
+}
