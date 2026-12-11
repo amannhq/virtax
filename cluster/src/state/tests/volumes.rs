@@ -199,7 +199,7 @@ fn layer(roll: &mut impl FnMut(u64) -> u64) -> proto::StoredLayer {
 }
 
 #[test]
-fn the_stored_layers_feed_what_is_unkept_and_are_read_back_as_written_after_every_write() {
+fn the_stored_layers_feed_nothing_and_are_read_back_as_written_after_every_write() {
     let mut state = State::default();
     let mut dice: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut roll = |sides: u64| {
@@ -215,39 +215,9 @@ fn the_stored_layers_feed_what_is_unkept_and_are_read_back_as_written_after_ever
         } else {
             let Ok(_) = state.put::<Layers>(made);
         }
-        let layers = state.derived().layers();
-        assert!(
-            layers.is_empty(),
-            "step {step}: a stored layer refers to nothing"
-        );
-        let mut unkept: Vec<LayerRef> = state
-            .table::<Layers>()
-            .in_order()
-            .filter(|known| known.here.is_empty() || known.whole)
-            .filter_map(|known| known.layer.as_ref().and_then(LayerRef::of))
-            .collect();
-        unkept.sort();
-        assert_eq!(
-            layers.unkept().cloned().collect::<Vec<_>>(),
-            unkept,
-            "step {step}: unkept are the stored layers a collection would change, nothing referring to any"
-        );
-        assert_eq!(
-            layers.any_absent(),
-            state
-                .table::<Layers>()
-                .in_order()
-                .any(|known| known.layer.is_none()),
-            "step {step}: a stored layer of no name"
-        );
-        assert_eq!(layers.abandoned().count(), 0, "step {step}: no place");
+        assert_eq!(*state.derived(), Derived::default(), "step {step}");
         let taken_in = State::decode(&state.encode()).expect("read");
         assert!(taken_in == state, "step {step}: read back as written");
-        assert_eq!(
-            taken_in.derived(),
-            state.derived(),
-            "step {step}: built again alike"
-        );
     }
     assert!(!state.table::<Layers>().is_empty());
 }

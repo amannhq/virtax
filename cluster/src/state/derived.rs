@@ -5,9 +5,7 @@
 //! kept nor agreed, so adding one needs no migration and no raise of the
 //! rules unless an outcome comes to depend on it.
 
-use std::collections::BTreeSet;
-
-use rpds::{RedBlackTreeMapSync, RedBlackTreeSetSync};
+use rpds::RedBlackTreeMapSync;
 
 use crate::proto;
 
@@ -279,192 +277,6 @@ impl LayerRef {
     }
 }
 
-/// What the pool's collection reads of the stored layers: how many rows
-/// refer to each layer (volumes' chains and images; points taken and
-/// machines' regions; points, points taken and what is carried), how many
-/// of the pool's places are held or sealed for it, which stored layers
-/// there are, and from those two sets kept as every row is written:
-/// - unkept: the stored layers no row refers to and no place names, whose
-///   row a collection takes out or makes not whole (those with no worker
-///   holding them, or whole);
-/// - abandoned: the layers no row refers to that places still name, whose
-///   places a collection frees.
-///
-/// So a collection reads what it changes and walks no kind.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct LayerUse {
-    referred: Counted<LayerRef>,
-    placed: Counted<LayerRef>,
-    /// Each stored layer with a name, and whether a collection changes it
-    /// when nothing keeps it: no worker holds it, or it is whole.
-    stored: RedBlackTreeMapSync<LayerRef, bool>,
-    /// How many stored layers have no name at all: a collection takes
-    /// each out.
-    absent: u64,
-    unkept: RedBlackTreeSetSync<LayerRef>,
-    abandoned: RedBlackTreeSetSync<LayerRef>,
-    /// While the counts gather: the layers whose sets are worked out once
-    /// they are made.
-    deferred: Option<BTreeSet<LayerRef>>,
-}
-
-impl LayerUse {
-    fn gathering() -> Self {
-        Self {
-            referred: Counted::gathering(),
-            placed: Counted::gathering(),
-            deferred: Some(BTreeSet::new()),
-            ..Self::default()
-        }
-    }
-
-    fn gather(&mut self) {
-        self.referred.gather();
-        self.placed.gather();
-        self.deferred.get_or_insert_with(BTreeSet::new);
-    }
-
-    fn gathered(mut self) -> Self {
-        self.referred = self.referred.gathered();
-        self.placed = self.placed.gathered();
-        for layer in self.deferred.take().unwrap_or_default() {
-            self.settle(&layer);
-        }
-        self
-    }
-
-    /// `layer`'s count or row changed: its place in the two sets now, or
-    /// once the counts are made.
-    fn touch(&mut self, layer: &LayerRef) {
-        match &mut self.deferred {
-            Some(deferred) => {
-                deferred.insert(layer.clone());
-            }
-            None => self.settle(layer),
-        }
-    }
-
-    fn settle(&mut self, layer: &LayerRef) {
-        let referred = self.referred.holds(layer);
-        let placed = self.placed.holds(layer);
-        match self.stored.get(layer) == Some(&true) && !referred && !placed {
-            true => self.unkept.insert_mut(layer.clone()),
-            false => {
-                self.unkept.remove_mut(layer);
-            }
-        }
-        match placed && !referred {
-            true => self.abandoned.insert_mut(layer.clone()),
-            false => {
-                self.abandoned.remove_mut(layer);
-            }
-        }
-    }
-
-    /// One more row refers to `layer`.
-    pub fn add(&mut self, layer: LayerRef) {
-        self.referred.add(layer.clone());
-        self.touch(&layer);
-    }
-
-    /// One row fewer refers to `layer`.
-    pub fn take(&mut self, layer: &LayerRef) {
-        self.referred.take(layer);
-        self.touch(layer);
-    }
-
-    /// A row that referred to `gone` refers to `made` now.
-    pub fn moved(
-        &mut self,
-        gone: impl IntoIterator<Item = LayerRef>,
-        made: impl IntoIterator<Item = LayerRef>,
-    ) {
-        let made: Vec<LayerRef> = made.into_iter().collect();
-        let gone: Vec<LayerRef> = gone.into_iter().collect();
-        self.referred
-            .moved(gone.iter().cloned(), made.iter().cloned());
-        for layer in made.iter().chain(&gone) {
-            self.touch(layer);
-        }
-    }
-
-    /// A place held or sealed for `gone` is now for `made`.
-    pub(super) fn placed_moved(&mut self, gone: Option<LayerRef>, made: Option<LayerRef>) {
-        if gone == made {
-            return;
-        }
-        self.placed.moved(gone.clone(), made.clone());
-        for layer in gone.iter().chain(&made) {
-            self.touch(layer);
-        }
-    }
-
-    /// A stored layer's row `before` is replaced by `after`.
-    pub(super) fn stored_moved(
-        &mut self,
-        before: Option<&proto::StoredLayer>,
-        after: Option<&proto::StoredLayer>,
-    ) {
-        for (row, made) in [(before, false), (after, true)] {
-            let Some(row) = row else { continue };
-            let Some(name) = row.layer.as_ref() else {
-                match made {
-                    true => self.absent += 1,
-                    false => self.absent -= 1,
-                }
-                continue;
-            };
-            let Some(layer) = LayerRef::of(name) else {
-                continue;
-            };
-            match made {
-                true => {
-                    self.stored
-                        .insert_mut(layer.clone(), row.here.is_empty() || row.whole);
-                }
-                false => {
-                    self.stored.remove_mut(&layer);
-                }
-            }
-            self.touch(&layer);
-        }
-    }
-
-    /// How many rows refer to `layer`.
-    pub fn count(&self, layer: &LayerRef) -> u64 {
-        self.referred.count(layer)
-    }
-
-    /// Whether some row refers to `layer`.
-    pub fn holds(&self, layer: &LayerRef) -> bool {
-        self.referred.holds(layer)
-    }
-
-    /// Whether no row refers to any layer.
-    pub fn is_empty(&self) -> bool {
-        self.referred.is_empty()
-    }
-
-    /// The stored layers no row refers to and no place names, that a
-    /// collection changes, in their order: one read each.
-    pub fn unkept(&self) -> impl Iterator<Item = &LayerRef> {
-        self.unkept.iter().inspect(|_| super::table::tally(1, 0, 0))
-    }
-
-    /// The layers no row refers to whose places are still held or sealed,
-    /// in their order: one read each.
-    pub fn abandoned(&self) -> impl Iterator<Item = &LayerRef> {
-        self.abandoned
-            .iter()
-            .inspect(|_| super::table::tally(1, 0, 0))
-    }
-
-    /// Whether some stored layer has no name at all.
-    pub fn any_absent(&self) -> bool {
-        self.absent > 0
-    }
-}
-
 /// Everything worked out from the rows of several kinds: fed by every held
 /// kind's writes ([`Feeds::feed`](super::Feeds::feed)) and by every row when
 /// a state is taken in.
@@ -475,7 +287,7 @@ pub struct Derived {
     /// Fed, as their kinds become tables: disk layers by volumes' chains
     /// and images; memory layers by points taken and machines' regions;
     /// state layers by points, points taken and what is carried.
-    pub(super) layers: LayerUse,
+    pub(super) layers: Counted<LayerRef>,
     /// What was taken of points that have no row of their own.
     pub(super) unpointed: Unpointed,
     /// Accounts by directory, fed by the accounts table: the hook's own
@@ -489,7 +301,7 @@ impl Derived {
     /// read nothing of it before [`Derived::gathered`] makes it.
     pub(super) fn gathering() -> Self {
         Self {
-            layers: LayerUse::gathering(),
+            layers: Counted::gathering(),
             unpointed: Unpointed::gathering(),
             #[cfg(test)]
             directories: Counted::gathering(),
@@ -533,9 +345,14 @@ impl Derived {
         LayerRef::of(layer).is_some_and(|layer| self.layers.holds(&layer))
     }
 
-    /// The stored layers rows refer to, counted, and what of them the
-    /// collection changes.
-    pub(crate) fn layers(&self) -> &LayerUse {
+    /// Whether some row refers to the layer `layer` names.
+    pub(crate) fn refers_to(&self, layer: &LayerRef) -> bool {
+        self.layers.holds(layer)
+    }
+
+    /// The stored layers rows refer to, counted.
+    #[cfg(test)]
+    pub(crate) fn layers(&self) -> &Counted<LayerRef> {
         &self.layers
     }
 }
