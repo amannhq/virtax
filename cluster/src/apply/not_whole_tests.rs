@@ -35,8 +35,10 @@ fn with(
     holder: Option<&str>,
     segments: Vec<proto::Segment>,
 ) -> proto::State {
-    proto::State {
-        volumes: vec![proto::Volume {
+    crate::apply::state_of(proto::State {
+        segments,
+        ..Default::default()
+    }, vec![proto::Volume {
             name: String::from("d"),
             size: 1 << 30,
             chain: chain
@@ -46,10 +48,7 @@ fn with(
             open: open.map(String::from),
             held: holder.map(String::from),
             left: None,
-        }],
-        segments,
-        ..Default::default()
-    }
+        }], Vec::new())
 }
 
 #[test]

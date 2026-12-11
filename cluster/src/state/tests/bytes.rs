@@ -95,7 +95,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     fn one<T: Default>() -> Vec<T> {
         vec![T::default()]
     }
-    let mut rest = proto::State {
+    let mut rest = crate::apply::state_of(proto::State {
         members: one(),
         machines: one(),
         networks: one(),
@@ -111,9 +111,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         stores: one(),
         keys: one(),
         challenges: one(),
-        volumes: one(),
         segments: one(),
-        layers: one(),
         taken: one(),
         regions: one(),
         sessions: one(),
@@ -127,7 +125,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         credentials: one(),
         rules: 4,
         ..Default::default()
-    };
+    }, one(), one());
     rest.control_builds.insert("c".into(), "b".into());
     rest.carried.insert("k".into(), "v".into());
     rest.point_on.insert("p".into(), "w".into());

@@ -14,9 +14,10 @@ fn reported(reported: Reported) -> proto::Change {
 }
 
 fn held_volume(rules: u32) -> proto::State {
-    proto::State {
+    crate::apply::state_of(proto::State {
         rules,
-        volumes: vec![proto::Volume {
+        ..Default::default()
+    }, vec![proto::Volume {
             name: String::from("d1"),
             chain: vec![
                 chain_layer("never-written", Is::Frozen),
@@ -25,9 +26,7 @@ fn held_volume(rules: u32) -> proto::State {
             open: None,
             held: Some(String::from("w1")),
             ..Default::default()
-        }],
-        ..Default::default()
-    }
+        }], Vec::new())
 }
 
 #[test]

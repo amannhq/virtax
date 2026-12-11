@@ -45,22 +45,20 @@ fn free() -> Option<Use> {
 /// Disk d1 whose frozen layer l0 has the places `segments`, and its live
 /// layer l1, open on `open`.
 fn with(open: &str, segments: Vec<proto::Segment>) -> proto::State {
-    proto::State {
-        volumes: vec![proto::Volume {
+    crate::apply::state_of(proto::State {
+        segments,
+        ..Default::default()
+    }, vec![proto::Volume {
             name: String::from("d1"),
             size: 1 << 30,
             chain: vec![chain_layer(LAYER, Is::Frozen), chain_layer("l1", Is::Live)],
             open: Some(String::from(open)),
             held: Some(String::from(open)),
             left: None,
-        }],
-        layers: vec![proto::StoredLayer {
+        }], vec![proto::StoredLayer {
             layer: Some(disk_layer(LAYER)),
             ..Default::default()
-        }],
-        segments,
-        ..Default::default()
-    }
+        }])
 }
 
 fn whole(by: &str, of: Option<&[u64]>) -> proto::Change {
@@ -296,23 +294,21 @@ fn a_whole_told_twice_frees_only_what_was_granted_since_and_unnamed() {
 
 #[test]
 fn a_live_layer_written_by_two_workers_in_turn_is_sealed_whole_when_the_second_names_every_place() {
-    let mut state = proto::State {
+    let mut state = crate::apply::state_of(proto::State {
         rules: 4,
-        volumes: vec![proto::Volume {
+        segments: vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
+        ..Default::default()
+    }, vec![proto::Volume {
             name: String::from("d1"),
             size: 1 << 30,
             chain: vec![chain_layer(LAYER, Is::Live)],
             open: Some(String::from("w1")),
             held: Some(String::from("w1")),
             left: None,
-        }],
-        layers: vec![proto::StoredLayer {
+        }], vec![proto::StoredLayer {
             layer: Some(disk_layer(LAYER)),
             ..Default::default()
-        }],
-        segments: vec![place(1, held("w1", LAYER)), place(2, held("w1", LAYER))],
-        ..Default::default()
-    };
+        }]);
     state.volumes[0].open = Some(String::from("w2"));
     state.volumes[0].held = Some(String::from("w2"));
     for segment in &mut state.segments {
@@ -347,12 +343,8 @@ fn done_whole(state: &mut proto::State, by: &str, live: &str) {
 #[test]
 fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones() {
     let layer = memory_layer("m1.0");
-    let mut state = proto::State {
+    let mut state = crate::apply::state_of(proto::State {
         rules: 4,
-        layers: vec![proto::StoredLayer {
-            layer: Some(layer.clone()),
-            ..Default::default()
-        }],
         regions: vec![proto::MachineRegion {
             machine: String::from("m1"),
             layers: vec![String::from("m1.0")],
@@ -379,7 +371,10 @@ fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones(
             },
         ],
         ..Default::default()
-    };
+    }, Vec::new(), vec![proto::StoredLayer {
+            layer: Some(layer.clone()),
+            ..Default::default()
+        }]);
     let report = change(Change::Reported(proto::Reported {
         reported: Some(Reported::Whole(layer.clone())),
         by: String::from("w1"),
@@ -448,22 +443,21 @@ fn sealed_state() -> Option<Use> {
 
 /// Point p1 whose state has the places `segments`.
 fn point_with(segments: Vec<proto::Segment>) -> proto::State {
-    proto::State {
+    crate::apply::state_of(proto::State {
         points: vec![model::Point {
             id: String::from("p1"),
             ..Default::default()
         }],
-        volumes: vec![proto::Volume {
+        segments,
+        ..Default::default()
+    }, vec![proto::Volume {
             name: String::from("d2"),
             size: 1 << 30,
             chain: vec![chain_layer("other", Is::Live)],
             open: Some(String::from("w1")),
             held: Some(String::from("w1")),
             left: None,
-        }],
-        segments,
-        ..Default::default()
-    }
+        }], Vec::new())
 }
 
 fn kept_both(state: &proto::State, report: &proto::Change) -> (proto::State, proto::State) {

@@ -62,7 +62,7 @@ fn agreed() -> proto::State {
     };
     machine.set_phase(model::Phase::Running);
     machine.set_wanted(model::Phase::Running);
-    proto::State {
+    crate::apply::state_of(proto::State {
         rules: 4,
         reported: vec![proto::ReportsUpTo {
             node: String::from("w1"),
@@ -79,28 +79,6 @@ fn agreed() -> proto::State {
                 ..Default::default()
             })
             .collect(),
-        volumes: vec![
-            proto::Volume {
-                name: String::from("d1"),
-                size: 1 << 30,
-                chain: chain(&[("l0", Is::Frozen), ("l1", Is::Live)]),
-                open: Some(String::from("w1")),
-                held: Some(String::from("w1")),
-                left: None,
-            },
-            proto::Volume {
-                name: String::from("c1"),
-                size: 1 << 30,
-                chain: chain(&[("l0", Is::Frozen), ("c1-live", Is::Live)]),
-                open: None,
-                held: None,
-                left: None,
-            },
-        ],
-        layers: vec![proto::StoredLayer {
-            layer: Some(disk_layer("l0")),
-            ..Default::default()
-        }],
         points: vec![model::Point {
             id: String::from("p1"),
             of: String::from("m1"),
@@ -119,7 +97,27 @@ fn agreed() -> proto::State {
             held(4, state_of("p1")),
         ],
         ..Default::default()
-    }
+    }, vec![
+            proto::Volume {
+                name: String::from("d1"),
+                size: 1 << 30,
+                chain: chain(&[("l0", Is::Frozen), ("l1", Is::Live)]),
+                open: Some(String::from("w1")),
+                held: Some(String::from("w1")),
+                left: None,
+            },
+            proto::Volume {
+                name: String::from("c1"),
+                size: 1 << 30,
+                chain: chain(&[("l0", Is::Frozen), ("c1-live", Is::Live)]),
+                open: None,
+                held: None,
+                left: None,
+            },
+        ], vec![proto::StoredLayer {
+            layer: Some(disk_layer("l0")),
+            ..Default::default()
+        }])
 }
 
 /// The report naming the written place `at`: as w1 registers it, with no

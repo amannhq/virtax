@@ -1950,12 +1950,14 @@ impl Log {
 /// places listed twice (some with the same holder and use, some free),
 /// places held by a worker that is no member, and for seeds 7 and 8 a place
 /// off the grid of every worker's segments and one beyond a pebibyte.
-pub fn start(rules: u32, seed: u64) -> proto::State {
+pub fn start(rules: u32, seed: u64) -> Vec<u8> {
+    use prost::Message;
     if !(5..=8).contains(&seed) && seed < 10 {
         return proto::State {
             rules,
             ..Default::default()
-        };
+        }
+        .encode_to_vec();
     }
     let place = |on: &str, at: u64, r#use: proto::segment::Use| proto::Segment {
         on: String::from(on),
@@ -1997,17 +1999,30 @@ pub fn start(rules: u32, seed: u64) -> proto::State {
         segments,
         ..Default::default()
     };
+    let mut volumes = Vec::new();
     if matches!(seed, 6..=8) || seed >= 10 {
-        seeded_beside(&mut state);
+        volumes = seeded_beside(&mut state);
     }
-    state
+    let mut whole = state.encode_to_vec();
+    let number = proto::STATE_FIELDS
+        .iter()
+        .find(|(name, _)| *name == "volumes")
+        .map(|(_, number)| *number)
+        .expect("the agreed state has volumes");
+    for volume in &volumes {
+        prost::encoding::message::encode(number, volume, &mut whole);
+    }
+    whole
 }
 
 /// What a state kept by builds before the refusals that keep them out may
 /// hold beside its places: two images made and named by no volume, so that
 /// both get a fresh name in one pass; two zones, one inside the other; and
-/// every address of a range for ports held by two nodes.
-fn seeded_beside(state: &mut proto::State) {
+/// every address of a range for ports held by two nodes. The images'
+/// volumes, which the agreed state's Rust type has no field for, are given
+/// back.
+fn seeded_beside(state: &mut proto::State) -> Vec<proto::Volume> {
+    let mut volumes = Vec::new();
     for name in ["a", "b", "c"] {
         let digest = format!("sha256:{}", name.repeat(64));
         let layer = format!("image{name}-1");
@@ -2026,7 +2041,7 @@ fn seeded_beside(state: &mut proto::State) {
             size: 1 << 30,
             ..Default::default()
         });
-        state.volumes.push(proto::Volume {
+        volumes.push(proto::Volume {
             name: disk.clone(),
             size: 1 << 30,
             chain: vec![
@@ -2075,4 +2090,5 @@ fn seeded_beside(state: &mut proto::State) {
             ..Default::default()
         });
     }
+    volumes
 }

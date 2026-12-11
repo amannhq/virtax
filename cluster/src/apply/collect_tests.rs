@@ -58,7 +58,7 @@ fn is_free(state: &proto::State, at: u64) -> bool {
 
 #[test]
 fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
-    let state = collected(proto::State {
+    let state = collected(crate::apply::state_of(proto::State {
         members: vec![worker("w1")],
         segments: vec![
             held(0, "w1", Name::Disk(String::from("lyr_gone"))),
@@ -66,13 +66,12 @@ fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
             held(2, "w1", Name::Memory(String::from("mem_coming"))),
             held(3, "w1", Name::Disk(String::from("lyr_kept"))),
         ],
-        volumes: vec![proto::Volume {
+        ..Default::default()
+    }, vec![proto::Volume {
             name: String::from("dsk_1"),
             chain: vec![chain_layer("lyr_kept", proto::chain_layer::Is::Live)],
             ..Default::default()
-        }],
-        ..Default::default()
-    });
+        }], Vec::new()));
     assert!(is_free(&state, 0));
     assert!(
         !is_free(&state, 1),
@@ -87,7 +86,7 @@ fn a_live_worker_s_segment_of_a_disk_layer_nothing_names_is_given_back() {
 
 #[test]
 fn an_image_that_is_not_made_and_that_no_disk_makes_or_names_is_forgotten() {
-    let state = collected(proto::State {
+    let state = collected(crate::apply::state_of(proto::State {
         images: vec![
             image("sha256:aa", "image-aa-n9", false),
             image("sha256:bb", "image-bb-n10", false),
@@ -99,7 +98,8 @@ fn an_image_that_is_not_made_and_that_no_disk_makes_or_names_is_forgotten() {
             digest: String::from("sha256:bb"),
             ..Default::default()
         }],
-        volumes: vec![
+        ..Default::default()
+    }, vec![
             proto::Volume {
                 name: String::from("dsk_2"),
                 chain: vec![chain_layer("image-bb-n10", proto::chain_layer::Is::Frozen)],
@@ -113,9 +113,7 @@ fn an_image_that_is_not_made_and_that_no_disk_makes_or_names_is_forgotten() {
                 ],
                 ..Default::default()
             },
-        ],
-        ..Default::default()
-    });
+        ], Vec::new()));
     let left: Vec<&str> = state
         .images
         .iter()
