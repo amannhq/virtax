@@ -43,8 +43,7 @@ fn member_name(member: &Member) -> &str {
 
 fn given(state: &virtax_cluster::state::State) -> Vec<Member> {
     state
-        .table::<virtax_cluster::state::Members>()
-        .in_order()
+        .taken_order::<virtax_cluster::state::Members>()
         .cloned()
         .map(|mut member| {
             if matches!(
@@ -229,8 +228,7 @@ impl Service for Api {
             .filter(|(_, theirs)| theirs.as_str() != build)
             .map(|(name, _)| name.clone());
         let members = state
-            .table::<virtax_cluster::state::Members>()
-            .in_order()
+            .taken_order::<virtax_cluster::state::Members>()
             .filter(|member| {
                 member
                     .build
@@ -511,6 +509,8 @@ fn cannot_follow(applies: virtax_cluster::proto::Applies, agreed: u32) -> Status
 mod cannot_follow_tests;
 #[cfg(test)]
 mod differences_tests;
+#[cfg(test)]
+mod taken_order_tests;
 #[cfg(test)]
 mod paired_rows_tests;
 #[cfg(test)]

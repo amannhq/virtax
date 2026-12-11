@@ -116,17 +116,23 @@
 pub mod declare;
 pub mod derived;
 pub mod images;
+mod keeper;
+mod keys;
 pub mod kinds;
 mod layer;
 pub mod machines;
 pub mod members;
+#[cfg(feature = "keeper-rig")]
+pub mod rig;
 pub mod table;
+pub mod taken;
 pub mod touched;
 
 pub use derived::{Counted, Derived, LayerRef, Summed};
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
 };
+pub(crate) use keeper::{KEY_ORDER, Keeper, KeptAt};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
 pub use machines::{
@@ -139,7 +145,10 @@ pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_
 pub use table::cost_of;
 pub use table::{
     Changed, Clash, ClashOf, Cost, Cursor, Entries, Field, Has, Index, Indexes, Kind, NoIndexes,
-    Paged, Pairs, Table, Untaken, Values,
+    Order, Paged, Pairs, Table, Untaken, Values,
+};
+pub use taken::{
+    Beside, Counters, KEPT_BESIDE, ORDERED, Ordered, Taken, TakenIndexes, TakenThing, Taking,
 };
 pub use touched::{Placed, Rows, Touched, Written, Wrote};
 
