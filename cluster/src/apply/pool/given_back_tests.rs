@@ -51,7 +51,7 @@ fn give_back(state: &mut State, ats: &[u64]) {
 
 fn free(state: &State, at: u64) -> bool {
     state
-        .segments
+        .segments()
         .iter()
         .find(|segment| segment.at == at)
         .is_some_and(|segment| matches!(segment.r#use, Some(Use::Free(_))))
@@ -59,8 +59,18 @@ fn free(state: &State, at: u64) -> bool {
 
 #[test]
 fn a_live_layer_gives_back_single_segments_once_and_a_repeat_changes_nothing() {
-    let mut state = State::from(proto::State {
-        volumes: vec![proto::Volume {
+    let mut state = crate::apply::state_of(
+        State::from_ordered(
+            proto::State {
+                ..Default::default()
+            },
+            vec![
+                held(0, "w1", "live-1"),
+                held(64, "w1", "live-1"),
+                held(128, "w1", "live-1"),
+            ],
+        ),
+        vec![proto::Volume {
             name: String::from("d1"),
             chain: vec![proto::ChainLayer {
                 layer: String::from("live-1"),
@@ -68,13 +78,8 @@ fn a_live_layer_gives_back_single_segments_once_and_a_repeat_changes_nothing() {
             }],
             ..Default::default()
         }],
-        segments: vec![
-            held(0, "w1", "live-1"),
-            held(64, "w1", "live-1"),
-            held(128, "w1", "live-1"),
-        ],
-        ..Default::default()
-    });
+        Vec::new(),
+    );
     give_back(&mut state, &[64]);
     assert!(!free(&state, 0) && free(&state, 64) && !free(&state, 128));
     let before = state.clone();
@@ -84,8 +89,24 @@ fn a_live_layer_gives_back_single_segments_once_and_a_repeat_changes_nothing() {
 
 #[test]
 fn a_segment_of_another_layer_or_node_or_a_sealed_one_is_left_alone() {
-    let mut state = State::from(proto::State {
-        volumes: ["live-1", "live-2"]
+    let mut state = crate::apply::state_of(
+        State::from_ordered(
+            proto::State {
+                ..Default::default()
+            },
+            vec![
+                held(0, "w2", "live-1"),
+                held(64, "w1", "live-2"),
+                proto::Segment {
+                    on: String::from("pool-a"),
+                    at: 128,
+                    r#use: Some(Use::Sealed(proto::segment::Sealed {
+                        layer: Some(layer("live-1")),
+                    })),
+                },
+            ],
+        ),
+        ["live-1", "live-2"]
             .iter()
             .map(|live| proto::Volume {
                 name: format!("disk-{live}"),
@@ -96,20 +117,9 @@ fn a_segment_of_another_layer_or_node_or_a_sealed_one_is_left_alone() {
                 ..Default::default()
             })
             .collect(),
-        segments: vec![
-            held(0, "w2", "live-1"),
-            held(64, "w1", "live-2"),
-            proto::Segment {
-                on: String::from("pool-a"),
-                at: 128,
-                r#use: Some(Use::Sealed(proto::segment::Sealed {
-                    layer: Some(layer("live-1")),
-                })),
-            },
-        ],
-        ..Default::default()
-    });
-    let before = state.segments.clone();
+        Vec::new(),
+    );
+    let before: Vec<proto::Segment> = state.segments().iter().cloned().collect();
     give_back(&mut state, &[0, 64, 128, 192]);
-    assert_eq!(state.segments, before);
+    assert_eq!(state.segments().iter().cloned().collect::<Vec<_>>(), before);
 }

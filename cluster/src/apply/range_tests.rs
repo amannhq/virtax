@@ -197,9 +197,8 @@ fn a_range_shares_nothing_with_another_and_holds_no_address_a_net_has() {
         Outcome::Done(_)
     ));
     let made = state
-        .networks
-        .iter()
-        .find(|network| network.id == "n-beside")
+        .table::<Networks>()
+        .get(&String::from("n-beside"))
         .unwrap();
     assert_eq!(made.range.as_deref(), Some("10.1.0.8/30"));
 }

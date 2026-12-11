@@ -165,19 +165,20 @@ fn a_transition_is_skipped_only_when_applying_it_changes_nothing() {
                     (None, false, Some("w2")),
                 ] {
                     let mut state = base.clone();
-                    let at = machine_at(&state, "m1").unwrap();
-                    let placed = &mut state.machines[at];
-                    placed.set_phase(phase);
-                    placed.set_wanted(wanted);
-                    placed.on = named(on);
-                    placed.moving = named(moving);
-                    placed.from = named(from);
-                    placed.arriving = arriving.map(|from| proto::Arriving {
-                        from: String::from(from),
+                    held::change_of(&mut state, "m1", |placed| {
+                        placed.set_phase(phase);
+                        placed.set_wanted(wanted);
+                        placed.on = named(on);
+                        placed.moving = named(moving);
+                        placed.from = named(from);
+                        placed.arriving = arriving.map(|from| proto::Arriving {
+                            from: String::from(from),
+                        });
                     });
-                    let at = volume_at(&state, "d1").unwrap();
-                    state.volumes[at].open = named(open);
-                    state.volumes[at].held = named(held);
+                    crate::apply::edit_volume(&mut state, "d1", |volume| {
+                        volume.open = named(open);
+                        volume.held = named(held);
+                    });
                     if draining {
                         let mut member = worker_at(&state, "w2").unwrap().clone();
                         member.set_membership(proto::Membership::Draining);
@@ -221,13 +222,14 @@ fn a_machine_that_runs_where_it_says_is_skipped_and_one_that_arrives_is_not() {
         &state,
         &transition("w1", "m1", Phase::Running, "w2")
     ));
-    let at = machine_at(&state, "m1").unwrap();
-    state.machines[at].moving = Some(String::from("w1"));
+    held::change_of(&mut state, "m1", |machine| {
+        machine.moving = Some(String::from("w1"))
+    });
     assert!(!agrees(
         &state,
         &transition("w1", "m1", Phase::Running, "w1")
     ));
-    state.machines[at].moving = None;
+    held::change_of(&mut state, "m1", |machine| machine.moving = None);
     let mut member = worker_at(&state, "w2").unwrap().clone();
     member.set_membership(proto::Membership::Draining);
     let Ok(_) = state.put::<Members>(member);
@@ -278,12 +280,12 @@ fn a_reason_to_wait_is_skipped_only_when_it_is_the_one_kept() {
         for on in [None, Some("w1")] {
             for ready in [true, false] {
                 let mut state = base.clone();
-                let at = machine_at(&state, "m1").unwrap();
-                state.machines[at].waiting = named(kept);
-                state.machines[at].on = named(on);
-                let at = disk_at(&state, "d1").unwrap();
-                state.disks[at].ready = ready;
-                state.disks[at].waiting = named(kept);
+                held::change_of(&mut state, "m1", |machine| machine.waiting = named(kept));
+                held::change_of(&mut state, "m1", |machine| machine.on = named(on));
+                let mut disk = disk_at(&state, "d1").unwrap().clone();
+                disk.ready = ready;
+                disk.waiting = named(kept);
+                put_disk(&mut state, disk);
                 let state = settled(state);
                 for why in whys {
                     for by in ["", "w1", "w2"] {
@@ -326,11 +328,15 @@ fn a_memory_layer_here_or_gone_is_skipped_only_when_the_record_says_so_already()
     for kept in [None, Some(vec![]), Some(vec!["w1"]), Some(vec!["w1", "w2"])] {
         let mut state = base.clone();
         if let Some(here) = kept {
-            state.layers.push(proto::StoredLayer {
-                layer: Some(memory_layer("m1.mem")),
-                whole: false,
-                here: here.into_iter().map(String::from).collect(),
-            });
+            assert!(
+                state
+                    .put::<crate::state::Layers>(proto::StoredLayer {
+                        layer: Some(memory_layer("m1.mem")),
+                        whole: false,
+                        here: here.into_iter().map(String::from).collect(),
+                    })
+                    .is_ok_and(|before| before.is_none())
+            );
         }
         let state = settled(state);
         for name in ["m1.mem", "other"] {

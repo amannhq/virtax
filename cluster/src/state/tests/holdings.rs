@@ -111,6 +111,7 @@ impl Holding for Positions<Numbered> {
         but(&self.rows) == but(&other.rows)
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     fn put_again(_: &mut State, _: &[usize]) -> bool {
         false
     }
@@ -168,6 +169,29 @@ fn a_put_the_table_refuses_leaves_the_rows_what_is_derived_and_touched_as_they_w
     assert_eq!(*state.derived(), derived, "what is derived");
     assert!(state.take_touched().is_empty(), "nothing touched");
     assert_eq!(directories(&state), [(String::from("d"), 1)]);
+}
+
+#[test]
+fn an_update_the_table_refuses_leaves_the_rows_what_is_derived_and_touched_as_they_were() {
+    let mut state = State::from(proto::State::default());
+    assert!(state.put::<Clashing>(account("a", "d", 1)).is_ok());
+    assert!(state.put::<Clashing>(account("b", "e", 2)).is_ok());
+    let _ = state.take_touched();
+    let before = state.clone();
+    let derived = state.derived().clone();
+    let refused = state.update::<Clashing, _>(&String::from("b"), |row| {
+        row.directory = String::from("d");
+    });
+    assert!(
+        matches!(refused, Some(Err(_))),
+        "b changed to a directory a holds"
+    );
+    assert!(
+        state.table::<Clashing>() == before.table::<Clashing>(),
+        "the rows"
+    );
+    assert_eq!(*state.derived(), derived, "what is derived");
+    assert!(state.take_touched().is_empty(), "nothing touched");
 }
 
 #[test]

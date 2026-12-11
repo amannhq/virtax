@@ -37,16 +37,28 @@ fn listed(rest: proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
 /// What prost writes for the agreed state with every field (the Rust type
 /// has no field for the accounts any more): written through the protocol's
 /// own descriptors, field by field.
-fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
+pub(crate) fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
     prost_whole_with(rest, accounts, &[])
 }
 
 /// [`prost_whole`] with the rows of other kinds held as tables, each field
 /// by name with its rows written out.
-fn prost_whole_with(
+pub(crate) fn prost_whole_with(
     rest: &proto::State,
     accounts: &[proto::AcmeAccount],
     others: &[(&str, Vec<Vec<u8>>)],
+) -> Vec<u8> {
+    prost_whole_of(rest, accounts, others, &[])
+}
+
+/// [`prost_whole_with`] with map entries too, each a field's name and its
+/// entry as the entry message's own bytes (one entry a map, so that the
+/// order prost writes a map's entries in is not in question).
+fn prost_whole_of(
+    rest: &proto::State,
+    accounts: &[proto::AcmeAccount],
+    others: &[(&str, Vec<Vec<u8>>)],
+    entries: &[(&str, Vec<u8>)],
 ) -> Vec<u8> {
     use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value};
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -62,8 +74,12 @@ fn prost_whole_with(
     let account = pool
         .get_message_by_name("virtax.cluster.AcmeAccount")
         .expect("an account");
-    let mut whole =
-        DynamicMessage::decode(state.clone(), rest.encode_to_vec().as_slice()).expect("read");
+    let mut given = rest.encode_to_vec();
+    for (name, entry) in entries {
+        let number = state.get_field_by_name(name).expect("a map field").number();
+        prost::encoding::bytes::encode(number, entry, &mut given);
+    }
+    let mut whole = DynamicMessage::decode(state.clone(), given.as_slice()).expect("read");
     let field = state
         .get_field_by_name("accounts")
         .expect("the accounts field");
@@ -429,28 +445,22 @@ fn the_cost_counts_reads_writes_and_walks() {
 }
 
 /// The agreed state's other fields around the accounts (24): prost writes
-/// fields by number, not as the descriptor lists them (own_names, 25, is
-/// declared before stores, 12). One map entry only, as the reference writes
-/// a map's entries in an order of its own.
+/// fields by number, not as the descriptor lists them. One map entry only,
+/// as the reference writes a map's entries in an order of its own.
 fn around() -> proto::State {
     let mut rest = proto::State {
         rules: 4,
+        image_names: 3,
         ..Default::default()
     };
-    rest.machines.push(proto::Placed::default());
-    rest.challenges.push(proto::Http01::default());
-    rest.volumes.push(proto::Volume::default());
-    rest.own_names.push(proto::OwnName::default());
-    rest.stores.push(proto::KeptStore::default());
-    rest.control_builds.insert("ctl-0".into(), "b".into());
+    rest.regions.push(proto::MachineRegion::default());
     rest
 }
 
 /// Fields below the accounts' number alone: nothing follows them.
 fn below() -> proto::State {
     let mut rest = proto::State::default();
-    rest.machines.push(proto::Placed::default());
-    rest.challenges.push(proto::Http01::default());
+    rest.regions.push(proto::MachineRegion::default());
     rest
 }
 
@@ -1631,14 +1641,19 @@ pub(in crate::state) struct Only(());
 
 const ONLY: Only = Only(());
 
+mod access;
 mod bulk;
 mod bytes;
 mod derived;
 pub(in crate::state) mod holdings;
+mod hosts_secrets_regions;
 mod images;
 mod indexes;
+mod maps;
 mod members;
 mod paired;
+mod points;
+mod volumes;
 mod walk;
 mod writes;
 
@@ -1661,11 +1676,11 @@ fn a_kind_is_reached_by_its_field_for_its_length_its_order_and_how_two_states_di
         let Ok(_) = state.put::<Accounts>(account(issuer, "x", 1));
     }
     assert_eq!(state.rows_of("accounts"), Some(3));
-    assert_eq!(state.rows_of("machines"), None, "a field of the rest");
+    assert_eq!(state.rows_of("rules"), None, "a field of the rest");
     let before = state.clone();
     let _ = state.take_touched();
     assert_eq!(state.put_again("accounts", &[2, 0, 1]), Some(true));
-    assert_eq!(state.put_again("machines", &[0]), None);
+    assert_eq!(state.put_again("rules", &[0]), None);
     assert_eq!(
         issuers(state.table::<Accounts>()),
         ["c", "a", "b"],
@@ -1831,24 +1846,20 @@ fn a_state_made_from_anything_but_a_literal_is_found_however_it_is_spelled() {
 fn a_state_is_made_only_from_a_literal_but_where_listed() {
     let listed: &[(&str, &str)] = &[
         (
-            "cluster/src/apply/pool_tests.rs",
-            "a rest built a field at a time",
+            "cluster/src/apply/held.rs",
+            "a test's rest, with its machines put after",
         ),
         (
             "cluster/src/raft/machine/versions_tests.rs",
             "a start rest, applied to two ways",
         ),
         (
-            "worker/bin/src/link/gone_tests.rs",
-            "a rest built a field at a time",
+            "control/bin/src/machines_held.rs",
+            "a test's rest, with its machines put after",
         ),
         (
-            "worker/bin/src/real_judged_tests.rs",
-            "rests built by helpers",
-        ),
-        (
-            "worker/bin/src/real_unnamed_tests.rs",
-            "a measurement's staged rest",
+            "worker/bin/src/machines_held.rs",
+            "a test's rest, with its machines put after",
         ),
     ];
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))

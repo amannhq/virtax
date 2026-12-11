@@ -81,14 +81,86 @@ fn kind(change: &proto::Change) -> String {
 struct Run {
     marks: Vec<u8>,
     done: std::collections::BTreeMap<String, (usize, usize)>,
+    taken: std::collections::BTreeSet<String>,
     last: adapter::Whole,
 }
 
-fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change]) -> Run {
+/// Each variant of a oneof, as `message.oneof=field`, that `message` or
+/// anything inside it takes.
+fn variants_taken(
+    message: &prost_reflect::DynamicMessage,
+    into: &mut std::collections::BTreeSet<String>,
+) {
+    use prost_reflect::{ReflectMessage, Value};
+    let descriptor = message.descriptor();
+    for oneof in descriptor.oneofs().filter(|oneof| !oneof.is_synthetic()) {
+        for field in oneof.fields().filter(|field| message.has_field(field)) {
+            into.insert(format!(
+                "{}.{}={}",
+                descriptor.full_name(),
+                oneof.name(),
+                field.name()
+            ));
+        }
+    }
+    for (_, value) in message.fields() {
+        let inner: Vec<&prost_reflect::DynamicMessage> = match value {
+            Value::Message(inner) => vec![inner],
+            Value::List(items) => items.iter().filter_map(Value::as_message).collect(),
+            Value::Map(entries) => entries.values().filter_map(Value::as_message).collect(),
+            _ => Vec::new(),
+        };
+        for inner in inner {
+            variants_taken(inner, into);
+        }
+    }
+}
+
+/// Every variant of every oneof a change can hold, at any depth, as
+/// `message.oneof=field`: the kinds of change and of report, and every
+/// choice inside them, read from the protocol's descriptors.
+fn every_variant(change: &prost_reflect::MessageDescriptor) -> std::collections::BTreeSet<String> {
+    fn walk(
+        message: &prost_reflect::MessageDescriptor,
+        seen: &mut std::collections::BTreeSet<String>,
+        found: &mut std::collections::BTreeSet<String>,
+    ) {
+        if !seen.insert(message.full_name().to_owned()) {
+            return;
+        }
+        for oneof in message.oneofs().filter(|oneof| !oneof.is_synthetic()) {
+            for field in oneof.fields() {
+                found.insert(format!(
+                    "{}.{}={}",
+                    message.full_name(),
+                    oneof.name(),
+                    field.name()
+                ));
+            }
+        }
+        for field in message.fields() {
+            if let prost_reflect::Kind::Message(inner) = field.kind() {
+                walk(&inner, seen, found);
+            }
+        }
+    }
+    let mut found = std::collections::BTreeSet::new();
+    walk(change, &mut Default::default(), &mut found);
+    found
+}
+
+fn run(
+    shape: &canonical::Shape,
+    described: &prost_reflect::MessageDescriptor,
+    seed: u64,
+    rules: u32,
+    changes: &[proto::Change],
+) -> Run {
     let mut state = adapter::hold_whole(&generator::start(rules, seed));
     let mut chain = [0u8; 32];
     let mut marks = Vec::with_capacity(changes.len() * 4);
     let mut done = std::collections::BTreeMap::new();
+    let mut taken = std::collections::BTreeSet::new();
     for change in changes {
         let tally: &mut (usize, usize) = done.entry(kind(change)).or_default();
         let mut next = Sha256::new();
@@ -96,6 +168,12 @@ fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change
         match adapter::apply(&mut state, change.clone()) {
             Outcome::Done(answer) => {
                 tally.0 += 1;
+                let bytes = prost::Message::encode_to_vec(change);
+                variants_taken(
+                    &prost_reflect::DynamicMessage::decode(described.clone(), bytes.as_slice())
+                        .expect("a change reads as itself"),
+                    &mut taken,
+                );
                 next.update(b"done");
                 next.update(answer.type_name.as_bytes());
                 next.update(canonical::canonical_message(
@@ -123,6 +201,7 @@ fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change
     Run {
         marks,
         done,
+        taken,
         last: adapter::whole(&state),
     }
 }
@@ -133,19 +212,24 @@ fn name(seed: u64, rules: u32) -> String {
 
 #[test]
 fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() {
-    let shape = canonical::Shape::of(&canonical::descriptors());
+    let pool = canonical::descriptors();
+    let shape = canonical::Shape::of(&pool);
+    let described = pool
+        .get_message_by_name("virtax.cluster.Change")
+        .expect("the protocol has its change");
     let writing = std::env::var_os(WRITE).map(std::path::PathBuf::from);
+    let mut taken = std::collections::BTreeSet::new();
     let mut differ = Vec::new();
     let mut tally: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
     let runs: Vec<(u64, u32, Vec<proto::Change>, Run)> = std::thread::scope(|scope| {
-        let shape = &shape;
+        let (shape, described) = (&shape, &described);
         let started: Vec<_> = SEEDS
             .iter()
             .flat_map(|seed| RULES.iter().map(move |rules| (*seed, *rules)))
             .map(|(seed, rules)| {
                 scope.spawn(move || {
-                    let changes = generator::generated(seed, steps(seed));
-                    let ran = run(shape, seed, rules, &changes);
+                    let changes = generator::generated(seed, steps(seed), rules);
+                    let ran = run(shape, described, seed, rules, &changes);
                     (seed, rules, changes, ran)
                 })
             })
@@ -157,6 +241,7 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
     });
     for (seed, rules, changes, ran) in runs {
         {
+            taken.extend(ran.taken.iter().cloned());
             for (kind, (done, refused)) in &ran.done {
                 let all = tally.entry(kind.clone()).or_default();
                 all.0 += done;
@@ -232,6 +317,39 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
         never_refused.is_empty(),
         "kinds of change made but never refused in any run, and not listed as kinds no state refuses: {never_refused:?}"
     );
+    let every = every_variant(&described);
+    let never_taken: Vec<&String> = every
+        .iter()
+        .filter(|variant| {
+            !taken.contains(*variant)
+                && !generator::NESTED_NOT_MADE
+                    .iter()
+                    .any(|(listed, _)| listed == variant)
+        })
+        .collect();
+    assert!(
+        never_taken.is_empty(),
+        "choices a change can hold that no change that went through took: {never_taken:?}"
+    );
+    let listed_and_taken: Vec<&str> = generator::NESTED_NOT_MADE
+        .iter()
+        .map(|(listed, _)| *listed)
+        .filter(|listed| taken.contains(*listed) || !every.contains(*listed))
+        .collect();
+    assert!(
+        listed_and_taken.is_empty(),
+        "choices listed as never made that are taken, or that no change can hold: {listed_and_taken:?}"
+    );
+    println!(
+        "virtax-try: {} choices of {} oneofs a change can hold, {} taken by a change that went through",
+        every.len(),
+        every
+            .iter()
+            .map(|variant| variant.split('=').next().unwrap_or_default())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        every.intersection(&taken).count()
+    );
 }
 
 /// Every kind of change the cluster's protocol has, by the name `kind`
@@ -282,8 +400,10 @@ fn every_kind_of_change_the_protocol_has_is_made_over_the_fixtures_seeds() {
     );
     let mut made: std::collections::BTreeMap<String, usize> = Default::default();
     for seed in SEEDS {
-        for change in generator::generated(seed, steps(seed)) {
-            *made.entry(kind(&change)).or_default() += 1;
+        for rules in RULES {
+            for change in generator::generated(seed, steps(seed), rules) {
+                *made.entry(kind(&change)).or_default() += 1;
+            }
         }
     }
     let unknown: Vec<&String> = made.keys().filter(|kind| !kinds.contains(kind)).collect();
@@ -313,38 +433,54 @@ fn every_kind_of_change_the_protocol_has_is_made_over_the_fixtures_seeds() {
     );
 }
 
+/// An entry of a map of strings to strings, as prost writes one.
+#[derive(Clone, PartialEq, prost::Message)]
+struct Entry {
+    #[prost(string, tag = "1")]
+    point: String,
+    #[prost(string, tag = "2")]
+    hidden: String,
+}
+
 #[test]
 fn the_canonical_form_is_the_same_however_the_maps_were_filled() {
-    let shape = canonical::Shape::of(&canonical::descriptors());
-    let mut one = proto::State::default();
-    let mut two = proto::State::default();
-    for at in 0..50 {
-        one.carried.insert(format!("m{at}"), format!("p{at}"));
-        two.carried
-            .insert(format!("m{}", 49 - at), format!("p{}", 49 - at));
-    }
-    one.machines.push(proto::Placed {
-        labels: (0..20)
-            .map(|at| (format!("k{at}"), format!("v{at}")))
-            .collect(),
-        ..Default::default()
-    });
-    two.machines.push(proto::Placed {
-        labels: (0..20)
-            .rev()
-            .map(|at| (format!("k{at}"), format!("v{at}")))
-            .collect(),
-        ..Default::default()
-    });
+    let descriptors = canonical::descriptors();
+    let shape = canonical::Shape::of(&descriptors);
+    let number = |name: &str| {
+        descriptors
+            .get_message_by_name("virtax.cluster.State")
+            .and_then(|state| state.get_field_by_name(name))
+            .expect("a field of the state")
+            .number()
+    };
+    let (carried, machines) = (number("carried"), number("machines"));
+    let whole = |entries: &mut dyn Iterator<Item = (String, String)>, labels: Vec<usize>| {
+        let mut bytes = prost::Message::encode_to_vec(&proto::State::default());
+        for (point, hidden) in entries {
+            prost::encoding::message::encode(carried, &Entry { point, hidden }, &mut bytes);
+        }
+        let machine = proto::Placed {
+            labels: labels
+                .into_iter()
+                .map(|at| (format!("k{at}"), format!("v{at}")))
+                .collect(),
+            ..Default::default()
+        };
+        prost::encoding::message::encode(machines, &machine, &mut bytes);
+        canonical::canonical_message(&shape, "virtax.cluster.State", &bytes)
+    };
+    let forwards = || (0..50).map(|at| (format!("m{at}"), format!("p{at}")));
+    let backwards = || forwards().collect::<Vec<_>>().into_iter().rev();
     assert_eq!(
-        canonical::canonical(&shape, &one),
-        canonical::canonical(&shape, &two)
+        whole(&mut forwards(), (0..20).collect()),
+        whole(&mut backwards(), (0..20).rev().collect())
     );
-    two.carried
-        .insert(String::from("m0"), String::from("other"));
     assert_ne!(
-        canonical::canonical(&shape, &one),
-        canonical::canonical(&shape, &two)
+        whole(&mut forwards(), (0..20).collect()),
+        whole(
+            &mut backwards().chain([(String::from("m0"), String::from("other"))]),
+            (0..20).rev().collect()
+        )
     );
 }
 
@@ -400,7 +536,7 @@ const NEVER_CHANGED: &[(&str, &str)] = &[
     ),
     (
         "asked_on",
-        "not reached: it takes a start that waits for a disk another worker holds, a stop, and a start that names another worker before the first lets go",
+        "a machine's entry lives only while it waits, and only a start or a wake writes one, neither of which a waiting machine takes",
     ),
 ];
 
@@ -481,7 +617,7 @@ fn every_part_of_the_state_is_written_changed_and_taken_out_by_the_fixtures() {
                             Default::default();
                         let mut state = adapter::hold_whole(&generator::start(rules, seed));
                         let mut before = parts(pool, shape, &state.encode());
-                        for change in generator::generated(seed, steps(seed)) {
+                        for change in generator::generated(seed, steps(seed), rules) {
                             adapter::apply(&mut state, change);
                             let after = parts(pool, shape, &state.encode());
                             for (name, (part, rows, entries)) in &after {
@@ -560,4 +696,175 @@ fn every_part_of_the_state_is_written_changed_and_taken_out_by_the_fixtures() {
         .flatten()
         .collect();
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+/// A value of a field of the kind `kind` other than its default, and
+/// another other than both, for the self-tests of the canonical form.
+fn two_values(kind: &prost_reflect::Kind) -> Option<(prost_reflect::Value, prost_reflect::Value)> {
+    use prost_reflect::{Kind, Value};
+    Some(match kind {
+        Kind::Bool => (Value::Bool(true), Value::Bool(false)),
+        Kind::String => (Value::String("one".into()), Value::String("two".into())),
+        Kind::Bytes => (Value::Bytes(vec![1].into()), Value::Bytes(vec![2].into())),
+        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => (Value::I32(1), Value::I32(2)),
+        Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => (Value::I64(1), Value::I64(2)),
+        Kind::Uint32 | Kind::Fixed32 => (Value::U32(1), Value::U32(2)),
+        Kind::Uint64 | Kind::Fixed64 => (Value::U64(1), Value::U64(2)),
+        Kind::Float => (Value::F32(1.0), Value::F32(2.0)),
+        Kind::Double => (Value::F64(1.0), Value::F64(2.0)),
+        Kind::Enum(values) => {
+            let mut numbers = values
+                .values()
+                .map(|value| value.number())
+                .filter(|number| *number != 0);
+            let one = numbers.next()?;
+            let two = numbers.next().unwrap_or(0);
+            (Value::EnumNumber(one), Value::EnumNumber(two))
+        }
+        Kind::Message(_) => return None,
+    })
+}
+
+#[test]
+fn the_canonical_form_tells_apart_two_states_that_differ_in_one_field_of_one_row() {
+    use prost_reflect::{DynamicMessage, Kind, MapKey, Value};
+    let pool = canonical::descriptors();
+    let shape = canonical::Shape::of(&pool);
+    let state = pool
+        .get_message_by_name("virtax.cluster.State")
+        .expect("the state");
+    let mut told = 0;
+    let mut parts_told = std::collections::BTreeSet::new();
+    let mut parts = std::collections::BTreeSet::new();
+    for part in state.fields() {
+        let Kind::Message(row) = part.kind() else {
+            continue;
+        };
+        let value_kind = match part.is_map() {
+            true => row.map_entry_value_field().kind(),
+            false => Kind::Message(row.clone()),
+        };
+        let Kind::Message(row) = value_kind else {
+            continue;
+        };
+        parts.insert(part.name().to_owned());
+        for field in row
+            .fields()
+            .filter(|field| !field.is_list() && !field.is_map())
+        {
+            let inner = match field.kind() {
+                Kind::Message(inner) => inner
+                    .fields()
+                    .filter(|inner| !inner.is_list() && !inner.is_map())
+                    .find(|inner| two_values(&inner.kind()).is_some()),
+                _ => None,
+            };
+            let kind = inner.as_ref().map_or(field.kind(), |inner| inner.kind());
+            let Some((one, two)) = two_values(&kind) else {
+                continue;
+            };
+            let whole = |value: &Value| {
+                let mut written = DynamicMessage::new(row.clone());
+                let value = match (&inner, field.kind()) {
+                    (Some(inner), Kind::Message(nested)) => {
+                        let mut nested = DynamicMessage::new(nested);
+                        nested.set_field(inner, value.clone());
+                        Value::Message(nested)
+                    }
+                    _ => value.clone(),
+                };
+                written.set_field(&field, value);
+                let mut whole = DynamicMessage::new(state.clone());
+                match part.is_map() {
+                    true => whole.set_field(
+                        &part,
+                        Value::Map([(MapKey::String("k".into()), Value::Message(written))].into()),
+                    ),
+                    false => whole.set_field(&part, Value::List(vec![Value::Message(written)])),
+                }
+                canonical::canonical_message(
+                    &shape,
+                    "virtax.cluster.State",
+                    &prost::Message::encode_to_vec(&whole),
+                )
+            };
+            assert_ne!(
+                whole(&one),
+                whole(&two),
+                "{}: {} in {}",
+                part.name(),
+                field.name(),
+                row.full_name()
+            );
+            told += 1;
+            parts_told.insert(part.name().to_owned());
+        }
+    }
+    let untold: Vec<&String> = parts.difference(&parts_told).collect();
+    assert!(
+        untold.is_empty(),
+        "parts of the state with no field told apart: {untold:?}"
+    );
+    println!(
+        "virtax-try: {told} fields of {} parts of the state told apart",
+        parts.len()
+    );
+}
+
+#[test]
+fn the_canonical_form_tells_apart_two_answers_inside_a_reported_many() {
+    let shape = canonical::Shape::of(&canonical::descriptors());
+    let outcomes = |size: u64, labels: &[(&str, &str)]| {
+        let disk = model::Disk {
+            id: String::from("d1"),
+            size,
+            labels: labels
+                .iter()
+                .map(|(key, value)| (String::from(*key), String::from(*value)))
+                .collect(),
+            ..Default::default()
+        };
+        let answered = proto::ReportOutcomes {
+            outcomes: vec![proto::report_outcomes::Outcome {
+                outcome: Some(proto::report_outcomes::outcome::Outcome::Answered(
+                    proto::report_outcomes::Answered {
+                        type_name: String::from("virtax.machine.Disk"),
+                        bytes: prost::Message::encode_to_vec(&disk),
+                    },
+                )),
+            }],
+        };
+        canonical::canonical_message(
+            &shape,
+            "virtax.cluster.ReportOutcomes",
+            &prost::Message::encode_to_vec(&answered),
+        )
+    };
+    let labels: Vec<(String, String)> = (0..20)
+        .map(|at| (format!("k{at}"), format!("v{at}")))
+        .collect();
+    let forwards: Vec<(&str, &str)> = labels
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let backwards: Vec<(&str, &str)> = forwards.iter().rev().copied().collect();
+    assert_eq!(
+        outcomes(1, &forwards),
+        outcomes(1, &backwards),
+        "an inner answer's map filled in another order is the same"
+    );
+    assert_ne!(
+        outcomes(1, &forwards),
+        outcomes(2, &forwards),
+        "an inner answer that differs in one field is not the same"
+    );
+    assert_ne!(
+        outcomes(1, &[]),
+        canonical::canonical_message(
+            &shape,
+            "virtax.cluster.ReportOutcomes",
+            &prost::Message::encode_to_vec(&proto::ReportOutcomes::default()),
+        ),
+        "an inner answer left out is not the same"
+    );
 }

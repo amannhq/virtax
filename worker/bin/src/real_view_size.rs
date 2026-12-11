@@ -45,8 +45,11 @@ fn a_kept_state_what_it_holds_and_what_its_view_costs() {
             "members",
             table(state.table::<virtax_cluster::state::Members>()),
         ),
-        ("machines", each(&state.machines)),
-        ("disks", each(&state.disks)),
+        (
+            "machines",
+            table(state.table::<virtax_cluster::state::Machines>()),
+        ),
+        ("disks", table(state.table::<virtax_cluster::state::Disks>())),
         ("points", each(&state.points)),
         ("volumes", each(&state.volumes)),
         ("segments", each(&state.segments)),
@@ -55,7 +58,10 @@ fn a_kept_state_what_it_holds_and_what_its_view_costs() {
         ("regions", each(&state.regions)),
         ("making", table(state.table::<virtax_cluster::state::Makings>())),
         ("images", table(state.table::<virtax_cluster::state::Images>())),
-        ("sessions", each(&state.sessions)),
+        (
+            "sessions",
+            table(state.table::<virtax_cluster::state::Sessions>()),
+        ),
         ("reported", table(state.table::<virtax_cluster::state::ReportedUpTo>())),
     ] {
         println!("virtax-try: {what:<9} {count:>8} items {size:>10} bytes");

@@ -4,9 +4,11 @@
 
 use std::ops::{Deref, DerefMut};
 
+#[cfg(any(test, feature = "from-rest"))]
+use super::kinds;
 use super::{
-    ClashOf, Derived, Feeds, Held, Holding, Placed, Registered, Table, Tables, Touched, Unreadable,
-    kinds,
+    ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Touched,
+    Unreadable,
 };
 use crate::proto;
 
@@ -149,6 +151,12 @@ impl State {
         prost::Message::encoded_len(&self.agreed) + self.tables.encoded_len()
     }
 
+    /// The holding of a kind of the list, whatever holds it.
+    #[cfg(any(test, feature = "from-rest"))]
+    pub(in crate::state) fn holding<K: Registered>(&self) -> &K::Holding {
+        K::holding(&self.tables)
+    }
+
     /// A kind held as a table.
     pub fn table<K: Held>(&self) -> &Table<K> {
         K::table(&self.tables)
@@ -171,6 +179,7 @@ impl State {
         self.tables.rows_of(field)
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     /// Puts the rows of the kind held under `field` again by its own writes,
     /// taking them in the order `order` gives by their places in the blob (a
     /// permutation of `0..rows`), for the tools that show an order decides
@@ -273,10 +282,6 @@ impl State {
     /// ([`Holding::place`]). A release build lets through a write that also
     /// changes another key's row, or answers another place, and notes it
     /// under `key` alone.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the pool's places are its first holding")
-    )]
     pub(crate) fn write<K: Registered>(
         &mut self,
         key: K::Key,
@@ -319,12 +324,40 @@ impl State {
 
     /// The pool's places as the state lists them, in the state's order.
     pub fn segments(&self) -> crate::apply::Segments<'_> {
-        crate::apply::Segments::of(&self.agreed)
+        crate::apply::Segments::of(PoolPlaces::holding(&self.tables))
     }
 
-    /// The agreed state, for the pool's own calls to write its places.
-    pub(crate) fn agreed_mut(&mut self) -> &mut proto::State {
-        &mut self.agreed
+    /// Lists `segment` last and answers its position.
+    pub(crate) fn list_place(&mut self, segment: proto::Segment) -> u64 {
+        let position = PoolPlaces::holding(&self.tables).listed();
+        self.write::<PoolPlaces>(position, Some(segment), |places, segment| {
+            Some((places.push(segment?), None))
+        });
+        position
+    }
+
+    /// Gives the place at `position` the use `r#use`; nothing changes when
+    /// no place is listed there.
+    pub(crate) fn use_place(&mut self, position: u64, r#use: Option<proto::segment::Use>) {
+        let Some(mut segment) = PoolPlaces::holding(&self.tables).held(&position).cloned() else {
+            return;
+        };
+        segment.r#use = r#use;
+        self.write::<PoolPlaces>(position, Some(segment), |places, segment| {
+            let before = places.set(position, segment?)?;
+            Some((position, Some(before)))
+        });
+    }
+
+    #[cfg(any(test, feature = "from-rest"))]
+    /// `holding` in place of `K`'s whole: its rows noted taken in whole and
+    /// what they feed worked out again, as for a state taken in. For a tool
+    /// or a test that puts a kind's rows in another order, never for
+    /// applying a change.
+    pub(crate) fn hold_anew<K: Registered>(&mut self, holding: K::Holding) {
+        *K::holding_mut(&mut self.tables) = holding;
+        self.touched.whole::<K>();
+        self.derived = self.tables.derived();
     }
 }
 
@@ -339,9 +372,25 @@ impl State {
         rest: proto::State,
         segments: impl IntoIterator<Item = proto::Segment>,
     ) -> Self {
-        let mut agreed = rest;
-        crate::apply::replace_all(&mut agreed, segments);
-        Self::from(agreed)
+        let mut state = Self::from(rest);
+        state.list_places_anew(segments);
+        state
+    }
+
+    /// This state with the pool's places listed anew as `segments`, in
+    /// their order: [`State::list_places_anew`] for a state built in one
+    /// expression.
+    pub fn with_places(mut self, segments: impl IntoIterator<Item = proto::Segment>) -> Self {
+        self.list_places_anew(segments);
+        self
+    }
+
+    /// Lists the pool's places anew as `segments`, in their order, each at
+    /// its position among them: for a tool or a test that puts the places in
+    /// another order, never for applying a change, which only lists a place
+    /// last or writes one where it stands.
+    pub fn list_places_anew(&mut self, segments: impl IntoIterator<Item = proto::Segment>) {
+        self.hold_anew::<PoolPlaces>(segments.into_iter().collect());
     }
 }
 
@@ -387,9 +436,8 @@ impl Deref for State {
     }
 }
 
-/// Writes every part of the agreed state but its segments, which are
-/// written only by the pool's calls (`apply::pool`); the kinds held as tables
-/// have no field here at all.
+/// Writes every part of the agreed state but the kinds held as tables,
+/// which have no field here at all.
 impl DerefMut for State {
     fn deref_mut(&mut self) -> &mut proto::State {
         &mut self.agreed

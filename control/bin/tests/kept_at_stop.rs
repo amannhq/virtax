@@ -54,8 +54,8 @@ async fn a_control_node_that_stops_keeps_every_change_it_applied() {
             .unwrap();
         let state = virtax_cluster::state::State::decode(&state).unwrap();
         let held: Vec<String> = state
-            .keys
-            .iter()
+            .table::<virtax_cluster::state::Keys>()
+            .in_order()
             .filter_map(|kept| kept.key.as_ref())
             .map(|key| key.name.clone())
             .collect();

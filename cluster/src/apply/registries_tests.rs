@@ -96,7 +96,13 @@ fn a_credential_is_made_read_changed_and_removed_and_never_shows_its_password() 
         (changed.username.as_str(), changed.registry.as_str()),
         ("bot", "ghcr.io")
     );
-    assert_eq!(state.credentials[0].sealed, [9, 9]);
+    assert!(
+        state
+            .table::<Credentials>()
+            .get(&String::from("crd_1"))
+            .is_some_and(|kept| kept.sealed == [9, 9]),
+        "the sealed password is the one given last"
+    );
     let kept: model::RegistryCredential = done(run(
         &mut state,
         Change::UpdateCredential(proto::UpdateCredential {
@@ -105,7 +111,13 @@ fn a_credential_is_made_read_changed_and_removed_and_never_shows_its_password() 
         }),
     ));
     assert_eq!(kept.username, "bot", "what is not given stays");
-    assert_eq!(state.credentials[0].sealed, [9, 9]);
+    assert!(
+        state
+            .table::<Credentials>()
+            .get(&String::from("crd_1"))
+            .is_some_and(|kept| kept.sealed == [9, 9]),
+        "the sealed password is the one given last"
+    );
     done::<proto::Removed>(run(
         &mut state,
         Change::RemoveCredential(proto::RemoveCredential {

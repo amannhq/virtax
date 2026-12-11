@@ -26,10 +26,13 @@ fn member(kind: learner::Kind, cpus: u32, memory: u64, used: u64) -> Member {
 #[test]
 fn the_totals_add_up_the_workers_and_the_machines_and_leave_out_other_nodes() {
     let state = with_members(
-        virtax_cluster::state::State::from(virtax_cluster::proto::State {
-            machines: vec![Placed::default(), Placed::default(), Placed::default()],
-            ..Default::default()
-        }),
+        crate::machines_held::with(
+            virtax_cluster::proto::State::default(),
+            ["mch_1", "mch_2", "mch_3"].map(|id| Placed {
+                id: id.to_owned(),
+                ..Default::default()
+            }),
+        ),
         vec![
             member(
                 learner::Kind::Worker(virtax_cluster::proto::Worker {
