@@ -465,6 +465,11 @@ fn paired<'a, T: PartialEq>(
     Paired { changed, gone }
 }
 
+/// A kind's rows in blob order, as the list of the agreed state held them.
+fn rows<K: virtax_cluster::state::Held>(state: &virtax_cluster::state::State) -> Vec<K::Row> {
+    state.table::<K>().in_order().cloned().collect()
+}
+
 fn changes<T: PartialEq>(
     events: &mut Vec<event::What>,
     of: virtax_control_api::cluster::changed::Of,
@@ -512,7 +517,10 @@ mod pool;
 #[cfg(test)]
 mod pool_tests;
 
-pub fn differences(before: &State, after: &State) -> Vec<event::What> {
+pub fn differences(
+    before: &virtax_cluster::state::State,
+    after: &virtax_cluster::state::State,
+) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
         Changed, DiskCreated, DiskReady, DiskRemoved, MachineCalledOff, MachineCreated,
@@ -636,7 +644,11 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
         }));
     }
 
-    let networks = paired(&before.networks, &after.networks, |n| &n.id);
+    let (networks_before, networks_after) = (
+        rows::<virtax_cluster::state::Networks>(before),
+        rows::<virtax_cluster::state::Networks>(after),
+    );
+    let networks = paired(&networks_before, &networks_after, |n| &n.id);
     for &(id, was, network) in &networks.changed {
         match was {
             None => events.push(What::NetworkCreated(NetworkCreated {
@@ -750,15 +762,15 @@ pub fn differences(before: &State, after: &State) -> Vec<event::What> {
     changes(
         &mut events,
         changed::Of::Port,
-        &before.ports,
-        &after.ports,
+        &rows::<virtax_cluster::state::Ports>(before),
+        &rows::<virtax_cluster::state::Ports>(after),
         |port| &port.id,
     );
     changes(
         &mut events,
         changed::Of::Gateway,
-        &before.gateways,
-        &after.gateways,
+        &rows::<virtax_cluster::state::Gateways>(before),
+        &rows::<virtax_cluster::state::Gateways>(after),
         |kept| {
             kept.gateway
                 .as_ref()
