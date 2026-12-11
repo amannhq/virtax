@@ -12,7 +12,12 @@ set -euo pipefail
 base=$(git rev-parse --verify "${1:-b4289598}^{commit}")
 root=$(git rev-parse --show-toplevel)
 here="$root/cluster/tests/takes-in"
-seed=1 rules=4 applied=1200
+# Each fixture: its name, seed, rules, changes applied and kept, and mode.
+fixtures=(
+    "keep 1 4 1200 plain"
+    "keep-wide 8 4 3150 plain"
+    "keep-aside 1 4 1200 aside"
+)
 work=$(mktemp -d)
 tree="$work/tree"
 cleanup() {
@@ -42,10 +47,16 @@ for crate in prost-reflect protox; do
 done
 cp "$here/keep_seed.rs" "$tree/cluster/examples/"
 CARGO_TARGET_DIR="${TAKES_IN_TARGET:-$root/target/takes-in-base}" \
-    cargo run --quiet --release --manifest-path "$tree/Cargo.toml" -p virtax-cluster --example keep_seed \
-    -- "$seed" "$rules" "$applied" "$work/keep"
-
-# The log's journal is a sparse file of 64 MiB: kept as a sparse tar.
-tar -C "$work" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cSzf "$here/keep.tar.gz" keep
-printf '%s seed %s rules %s applied %s\n' "$base" "$seed" "$rules" "$applied" > "$here/written-by"
-echo "the keep is written by $base"
+    cargo build --quiet --release --manifest-path "$tree/Cargo.toml" -p virtax-cluster --example keep_seed
+: > "$work/written-by"
+for fixture in "${fixtures[@]}"; do
+    read -r name seed rules applied mode <<< "$fixture"
+    rm -rf "$work/keep"
+    "${TAKES_IN_TARGET:-$root/target/takes-in-base}/release/examples/keep_seed" \
+        "$seed" "$rules" "$applied" "$mode" "$work/keep"
+    # The log's journal is a sparse file of 64 MiB: kept as a sparse tar.
+    tar -C "$work" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cSzf "$here/$name.tar.gz" keep
+    printf '%s %s seed %s rules %s applied %s mode %s\n' "$name" "$base" "$seed" "$rules" "$applied" "$mode" >> "$work/written-by"
+done
+cp "$work/written-by" "$here/written-by"
+echo "the keeps are written by $base"

@@ -1,30 +1,41 @@
-//! Whether this build takes in what a node keeps: given a COPY of a node's
-//! keep (state.sqlite and log/, as control keeps them under
-//! /var/lib/virtax/control and a worker under /var/lib/virtax/worker), it
-//! copies the copy once more into a scratch directory of its own and opens
-//! that the way a node opens its keep at start (`Log::open`, then
-//! `Machine::open`, which takes in the kept state and replays the log after
-//! it), so that nothing is ever written into the copy it was given: every
-//! file of the copy is hashed before and after, and a difference fails it.
+//! Whether this build takes in what a node keeps. Given a COPY of a node's
+//! keep (state.sqlite and log/, in the directory the node's configuration
+//! names: the packaged defaults are /var/lib/virtax/control for control and
+//! /var/lib/virtax/worker for a worker), it copies the copy once more into a
+//! scratch directory of its own and opens that the way a node opens its keep
+//! at start (`Log::open`, then `Machine::open`, which takes in the kept state
+//! and replays the log after it), so that nothing is ever written into the
+//! copy it was given: every file of the copy is hashed before and after, and
+//! a difference fails it. Run it as the user the node runs as; root only
+//! where the keep is root's.
 //!
 //! It prints, for the kept state, the replay base and a snapshot set aside,
 //! the rows taken in of each kind, or the refusal in the node's words with
-//! every key replaced by its length; how many entries the start replayed;
-//! and, where the keep has a replay base before its kept state, whether this
-//! build, replaying the log from that base, comes to the state the node
-//! kept. It never prints a row, a key, a name, a secret or a certificate:
-//! counts, lengths, indexes and the names of fields and kinds of change only.
+//! every key replaced by its length; whether this build, replaying the log
+//! from the replay base, comes to the state the node kept; how many entries
+//! the start replayed; and last, the kinds of the state no state it read has
+//! a row of, which the run did not exercise. It never prints a row, a key, a
+//! name, a secret or a certificate: counts, lengths, indexes and the names
+//! of fields only. The node's own words are printed as they are only where
+//! they carry no key by construction (why a build is held up on rules or on
+//! a change it does not know, and the errors of opening the files); the
+//! words of a state that is not taken in, kept or set aside, are rebuilt
+//! from their typed refusal with each key replaced by its length.
 //!
-//!   cargo run --release -p virtax-cluster --example takes_in -- COPY [SCRATCH]
-//!   takes_in copy LIVE OUT    a copy of a running node's keep: state.sqlite by
-//!                             SQLite's online backup, then log/ file by file
+//!   takes_in [--strict] COPY [SCRATCH]
+//!   takes_in copy LIVE OUT    a copy of a running node's keep: state.sqlite
+//!                             by VACUUM INTO, then log/ file by file
 //!
-//! Exit 0 when every state is taken in, the start opens, and the copy is
-//! unchanged; 1 otherwise.
+//! Exit 0 when the kept state is taken in, the start opens and is not held
+//! up, the replay from the base comes to the kept state, and the copy is
+//! unchanged; 1 otherwise. A replay from the base that cannot be done (no
+//! base, or a log that does not hold every entry from it to the kept state)
+//! is said and fails it only with --strict: a node never purges past its
+//! replay base, but a keep can lawfully have none.
 
 #![allow(dead_code, reason = "the test reaches the same calls")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -63,10 +74,9 @@ fn length(key: &str) -> String {
     format!("<a key of {} bytes>", key.len())
 }
 
-/// The node's own words for a state it does not take in, with every key
-/// replaced by its length.
-pub fn words(unread: &Unreadable) -> String {
-    let unread = match unread {
+/// `unread` with every key replaced by its length.
+fn redacted(unread: &Unreadable) -> Unreadable {
+    match unread {
         Unreadable::Rows(Untaken::SameKey { field, key }) => Unreadable::Rows(Untaken::SameKey {
             field,
             key: length(key),
@@ -85,10 +95,22 @@ pub fn words(unread: &Unreadable) -> String {
         Unreadable::Rows(Untaken::NoKey { field }) => Unreadable::Rows(Untaken::NoKey { field }),
         Unreadable::Bytes(error) => Unreadable::Bytes(error.clone()),
         Unreadable::Wire { field, wire } => Unreadable::Wire { field, wire: *wire },
-    };
+    }
+}
+
+/// The node's own words for a kept state it does not take in
+/// (`Machine::open`), with every key replaced by its length.
+pub fn words(unread: &Unreadable) -> String {
     format!(
-        "the kept state cannot be read: {unread}; it is not opened, and a person must look at it"
+        "the kept state cannot be read: {}; it is not opened, and a person must look at it",
+        redacted(unread)
     )
+}
+
+/// The node's own words for why it is held up on a snapshot set aside that
+/// does not read (`Machine::open`), with every key replaced by its length.
+pub fn held_words(unread: &Unreadable) -> String {
+    format!("the snapshot: {}", redacted(unread))
 }
 
 fn files(under: &Path, into: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -144,7 +166,7 @@ fn index_of(applied: &str) -> Option<u64> {
 
 /// Which of the states a keep holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Which {
+pub enum Which {
     Kept,
     Base,
     Aside,
@@ -201,15 +223,34 @@ fn held(sqlite: &Path) -> io::Result<Vec<Held>> {
     Ok(found)
 }
 
+/// What became of the replay from the replay base to the kept state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FromBase {
+    /// It came to the state the node kept.
+    Same,
+    /// It came to another state.
+    Differs,
+    /// It could not be done: no base before the kept state, or a log purged
+    /// past it.
+    NotDone,
+}
+
 /// What the start of this build made of a keep.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Report {
     pub lines: Vec<String>,
+    /// The rows of each state the keep holds that is taken in, by field.
+    pub rows_of: BTreeMap<Which, BTreeMap<&'static str, usize>>,
     /// The rows of the state the start came to, by field.
     pub started: Option<BTreeMap<&'static str, usize>>,
     /// The words of each state not taken in.
     pub refused: Vec<String>,
+    /// Why the start is held up, as printed.
+    pub held_up: Option<String>,
+    pub from_base: FromBase,
     pub replayed: u64,
+    /// The kinds no state read has a row of.
+    pub never: Vec<&'static str>,
     /// Whether every file of the copy has the hash it had before.
     pub unchanged: bool,
     pub failed: bool,
@@ -231,9 +272,21 @@ fn counted(report: &mut Report, what: &str, rows: &BTreeMap<&'static str, usize>
     report.say(format!("{what}: rows: {}", line.join(", ")));
 }
 
-/// Takes in the keep at `copy` through a copy of it under `scratch`.
-pub async fn take_in(copy: &Path, scratch: &Path) -> io::Result<Report> {
-    let mut report = Report::default();
+/// Takes in the keep at `copy` through a copy of it under `scratch`. With
+/// `strict`, a replay from the base that cannot be done fails it.
+pub async fn take_in(copy: &Path, scratch: &Path, strict: bool) -> io::Result<Report> {
+    let mut report = Report {
+        lines: Vec::new(),
+        rows_of: BTreeMap::new(),
+        started: None,
+        refused: Vec::new(),
+        held_up: None,
+        from_base: FromBase::NotDone,
+        replayed: 0,
+        never: Vec::new(),
+        unchanged: false,
+        failed: false,
+    };
     let before = hashes(copy)?;
     report.say(format!("the copy holds {} files", before.len()));
     let own = scratch.join("keep");
@@ -243,33 +296,41 @@ pub async fn take_in(copy: &Path, scratch: &Path) -> io::Result<Report> {
     copied(copy, &own)?;
     let states = held(&own.join("state.sqlite"))?;
     let mut decoded = BTreeMap::new();
+    let mut unread = BTreeMap::new();
+    let mut seen: BTreeSet<&'static str> = BTreeSet::new();
     for state in &states {
         match State::decode(&state.bytes) {
             Ok(taken) => {
+                let rows = rows(&taken.encode());
+                seen.extend(rows.iter().filter(|(_, n)| **n > 0).map(|(k, _)| *k));
                 counted(
                     &mut report,
                     &format!("{} at {:?}", state.what, state.at),
-                    &rows(&taken.encode()),
+                    &rows,
                 );
+                report.rows_of.insert(state.what, rows);
                 decoded.insert(state.what, taken);
             }
-            Err(unread) => {
-                let said = words(&unread);
+            Err(refusal) => {
+                let said = match state.what {
+                    Which::Aside => format!(
+                        "the snapshot set aside cannot be read: {}",
+                        redacted(&refusal)
+                    ),
+                    Which::Kept | Which::Base => words(&refusal),
+                };
                 report.say(format!("{} at {:?}: REFUSED: {said}", state.what, state.at));
                 report.refused.push(said);
-                report.failed = true;
+                if state.what == Which::Kept {
+                    report.failed = true;
+                }
+                unread.insert(state.what, refusal);
             }
         }
     }
-    let kept_at = states
-        .iter()
-        .find(|s| s.what == Which::Kept)
-        .and_then(|s| s.at);
-    let base_at = states
-        .iter()
-        .find(|s| s.what == Which::Base)
-        .and_then(|s| s.at);
-    let aside = states.iter().any(|s| s.what == Which::Aside);
+    let at_of = |which: Which| states.iter().find(|s| s.what == which).and_then(|s| s.at);
+    let (kept_at, base_at, aside_at) =
+        (at_of(Which::Kept), at_of(Which::Base), at_of(Which::Aside));
     let mut log = Log::open(&own.join("log"))?;
     let log_state = log.get_log_state().await?;
     let purged = log_state.last_purged_log_id.map(|id| id.index);
@@ -280,65 +341,115 @@ pub async fn take_in(copy: &Path, scratch: &Path) -> io::Result<Report> {
     ));
     // This build replaying the log from the replay base to the kept state
     // must come to the state the node kept.
-    if let (Some(base), Some(kept), Some(from), Some(to)) = (
+    let not_done = match (
         base_at,
         kept_at,
         decoded.get(&Which::Base),
         decoded.get(&Which::Kept),
-    ) && base < kept
-        && purged.is_none_or(|purged| purged <= base)
-    {
-        let mut state = from.clone();
-        let (mut done, mut refused) = (0u64, 0u64);
-        for entry in log.try_get_log_entries(base + 1..=kept).await? {
-            if let openraft::EntryPayload::Normal(proposal) = entry.payload {
-                let change = <proto::Change as prost::Message>::decode(proposal.change.as_slice())
-                    .map_err(io::Error::other)?;
-                match apply_to(&mut state, change) {
-                    Outcome::Done(_) => done += 1,
-                    Outcome::Refused(_) => refused += 1,
+    ) {
+        (None, ..) => Some(String::from("the keep has no replay base")),
+        (Some(base), Some(kept), Some(from), Some(to)) if base < kept => {
+            let wanted = kept - base;
+            let entries = if purged.is_some_and(|purged| purged > base) {
+                Vec::new()
+            } else {
+                log.try_get_log_entries(base + 1..=kept)
+                    .await
+                    .unwrap_or_default()
+            };
+            let holds = entries.len() as u64 == wanted
+                && entries
+                    .first()
+                    .is_some_and(|entry| entry.log_id.index == base + 1);
+            if !holds {
+                Some(format!(
+                    "the log (purged to {purged:?}) does not hold every entry from the replay base at {base} to the kept state at {kept}"
+                ))
+            } else {
+                let mut state = from.clone();
+                let (mut done, mut refused) = (0u64, 0u64);
+                for entry in entries {
+                    if let openraft::EntryPayload::Normal(proposal) = entry.payload {
+                        let change =
+                            <proto::Change as prost::Message>::decode(proposal.change.as_slice())
+                                .map_err(io::Error::other)?;
+                        match apply_to(&mut state, change) {
+                            Outcome::Done(_) => done += 1,
+                            Outcome::Refused(_) => refused += 1,
+                        }
+                    }
                 }
+                let same = state == *to;
+                report.from_base = if same {
+                    FromBase::Same
+                } else {
+                    FromBase::Differs
+                };
+                report.say(format!(
+                    "replayed from the replay base at {base} to the kept state at {kept}: {done} done, {refused} refused; the state the node kept: {}",
+                    if same { "the same" } else { "DIFFERS" }
+                ));
+                if !same {
+                    let (now, then) = (rows(&state.encode()), rows(&to.encode()));
+                    for (name, n) in &now {
+                        if then.get(name) != Some(n) {
+                            report.say(format!("  {name}: {n} replayed, {} kept", then[name]));
+                        }
+                    }
+                    report.failed = true;
+                }
+                None
             }
         }
-        let same = state == *to;
-        report.say(format!(
-            "replayed from the replay base at {base} to the kept state at {kept}: {done} done, {refused} refused; the state the node kept: {}",
-            if same { "the same" } else { "DIFFERS" }
-        ));
-        if !same {
-            let (now, then) = (rows(&state.encode()), rows(&to.encode()));
-            for (name, n) in &now {
-                if then.get(name) != Some(n) {
-                    report.say(format!("  {name}: {n} replayed, {} kept", then[name]));
-                }
-            }
+        (Some(base), Some(kept), Some(_), Some(_)) => Some(format!(
+            "the replay base at {base} is not before the kept state at {kept}"
+        )),
+        _ => Some(String::from(
+            "the replay base or the kept state is not taken in",
+        )),
+    };
+    if let Some(why) = not_done {
+        report.say(format!("replay from the base: NOT DONE: {why}"));
+        if strict {
             report.failed = true;
         }
     }
-    if report.refused.is_empty() {
+    if unread.contains_key(&Which::Kept) {
+        report.say(String::from(
+            "the start: not tried, since the kept state the node would read is refused",
+        ));
+    } else {
+        // The only words of `Machine::open` that carry a key are those of a
+        // kept state that does not read, which is not tried here: what it
+        // can say is about the files.
         match Machine::open(&own.join("state.sqlite"), &mut log).await {
             Ok(machine) => {
                 let shared = machine.shared();
                 let current = shared.current();
                 let at = current.at.0;
-                let from = if aside {
-                    states
-                        .iter()
-                        .find(|s| s.what == Which::Aside)
-                        .and_then(|s| s.at)
-                } else {
-                    kept_at
-                };
+                // A snapshot set aside that this build can follow is
+                // installed at the start, which then replays from it.
+                let installed = decoded.contains_key(&Which::Aside) && shared.held().is_none();
+                let from = if installed { aside_at } else { kept_at };
                 report.replayed = at.saturating_sub(from.unwrap_or(0));
                 report.say(format!(
                     "the start: opened at {at}, {} entries replayed after the state it started from at {from:?}",
                     report.replayed
                 ));
                 if let Some(why) = shared.held() {
-                    report.say(format!("the start: HELD UP: {why}"));
+                    // Held up on a snapshot set aside that does not read is
+                    // said in the words of that refusal, keys replaced; every
+                    // other hold is on rules or a kind of change, with no key.
+                    let said = match unread.get(&Which::Aside) {
+                        Some(refusal) => held_words(refusal),
+                        None => why,
+                    };
+                    report.say(format!("the start: HELD UP: {said}"));
+                    report.held_up = Some(said);
                     report.failed = true;
                 }
                 let started = rows(&current.state.encode());
+                seen.extend(started.iter().filter(|(_, n)| **n > 0).map(|(k, _)| *k));
                 counted(&mut report, "the start", &started);
                 report.started = Some(started);
             }
@@ -347,10 +458,6 @@ pub async fn take_in(copy: &Path, scratch: &Path) -> io::Result<Report> {
                 report.failed = true;
             }
         }
-    } else {
-        report.say(String::from(
-            "the start: not tried, since a state the node would read is refused",
-        ));
     }
     drop(log);
     std::fs::remove_dir_all(&own)?;
@@ -365,16 +472,28 @@ pub async fn take_in(copy: &Path, scratch: &Path) -> io::Result<Report> {
         report.say(String::from("THE COPY CHANGED"));
         report.failed = true;
     }
+    report.never = proto::STATE_FIELDS
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !seen.contains(name))
+        .collect();
+    report.say(format!(
+        "kinds with no row in any state read (not exercised): {}",
+        if report.never.is_empty() {
+            String::from("none")
+        } else {
+            report.never.join(", ")
+        }
+    ));
     Ok(report)
 }
 
 /// A copy of the keep of a running node: state.sqlite by `VACUUM INTO`,
 /// which writes one consistent state of it from a read-only connection, then
-/// log/ file by file.
-/// The log is copied after the state, so that it holds every entry the
-/// copied state was kept at; a log purged past it meanwhile is said when the
-/// copy is taken in, and the copy is then taken again.
-fn copy_live(live: &Path, out: &Path) -> io::Result<()> {
+/// log/ file by file. The log is copied after the state, so that it holds
+/// every entry the copied state was kept at; a log purged past it meanwhile
+/// is said when the copy is taken in, and the copy is then taken again.
+pub fn copy_live(live: &Path, out: &Path) -> io::Result<()> {
     std::fs::create_dir_all(out)?;
     let from = rusqlite::Connection::open_with_flags(
         live.join("state.sqlite"),
@@ -382,6 +501,9 @@ fn copy_live(live: &Path, out: &Path) -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
     let into = out.join("state.sqlite");
+    if into.exists() {
+        std::fs::remove_file(&into)?;
+    }
     from.execute(
         "VACUUM INTO ?1",
         [into
@@ -390,21 +512,21 @@ fn copy_live(live: &Path, out: &Path) -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
     drop(from);
+    let listed = |at: &Path| -> io::Result<Vec<(PathBuf, u64)>> {
+        let mut found = Vec::new();
+        files(at, &mut found)?;
+        let mut sized = found
+            .into_iter()
+            .map(|path| Ok((path.clone(), std::fs::metadata(&path)?.len())))
+            .collect::<io::Result<Vec<_>>>()?;
+        sized.sort();
+        Ok(sized)
+    };
     for attempt in 1..=5 {
         let log = out.join("log");
         if log.exists() {
             std::fs::remove_dir_all(&log)?;
         }
-        let listed = |at: &Path| -> io::Result<Vec<(PathBuf, u64)>> {
-            let mut found = Vec::new();
-            files(at, &mut found)?;
-            let mut sized = found
-                .into_iter()
-                .map(|path| Ok((path.clone(), std::fs::metadata(&path)?.len())))
-                .collect::<io::Result<Vec<_>>>()?;
-            sized.sort();
-            Ok(sized)
-        };
         let before = listed(&live.join("log"))?;
         match copied(&live.join("log"), &log) {
             Ok(()) if listed(&live.join("log"))? == before => {
@@ -425,24 +547,26 @@ fn copy_live(live: &Path, out: &Path) -> io::Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let failed = match args
+    let strict = args.iter().any(|arg| arg == "--strict");
+    let rest: Vec<&str> = args
         .iter()
         .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+        .filter(|arg| *arg != "--strict")
+        .collect();
+    let failed = match rest.as_slice() {
         ["copy", live, out] => copy_live(Path::new(live), Path::new(out)).map(|()| false),
         [copy] => take_in(
             Path::new(copy),
             &std::env::temp_dir().join(format!("takes-in-{}", std::process::id())),
+            strict,
         )
         .await
         .map(|report| report.failed),
-        [copy, scratch] => take_in(Path::new(copy), Path::new(scratch))
+        [copy, scratch] => take_in(Path::new(copy), Path::new(scratch), strict)
             .await
             .map(|report| report.failed),
         _ => Err(io::Error::other(
-            "takes_in COPY [SCRATCH] | takes_in copy LIVE OUT",
+            "takes_in [--strict] COPY [SCRATCH] | takes_in copy LIVE OUT",
         )),
     };
     match failed {

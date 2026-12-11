@@ -2,10 +2,13 @@
 //! as an example of its own: that build's node keeps the run of a
 //! same_state seed, through its own `Log` and `Machine`. The seed's start is
 //! installed as a snapshot at index 1, the first APPLIED changes are applied
-//! (so the node keeps its state as it goes), and every change is in the log
-//! and committed, so a start after it replays the rest.
+//! and the state kept there (as a node keeps before a snapshot of it), and
+//! every change is in the log and committed, so a start after it replays the
+//! rest. MODE then: `plain`, nothing more; `aside`, a snapshot at rules 5,
+//! which no build applies, is sent to the node at the kept index, and the
+//! node sets it aside.
 //!
-//!   keep_seed SEED RULES APPLIED OUT
+//!   keep_seed SEED RULES APPLIED MODE OUT
 
 #![allow(deprecated, reason = "the harness's modules build agreed states whole")]
 #![allow(dead_code, reason = "the harness's modules, of which this uses a part")]
@@ -38,7 +41,8 @@ async fn main() -> std::io::Result<()> {
         args[1].parse().expect("RULES"),
         args[2].parse().expect("APPLIED"),
     );
-    let out = std::path::PathBuf::from(&args[3]);
+    let mode = args[3].as_str();
+    let out = std::path::PathBuf::from(&args[4]);
     std::fs::create_dir_all(&out)?;
     let changes = generator::generated(seed, 1_500);
     let entries = || {
@@ -71,9 +75,26 @@ async fn main() -> std::io::Result<()> {
             .apply(tokio_stream::iter(chunk.iter().cloned().map(|entry| Ok((entry, None)))))
             .await?;
     }
+    machine.get_current_snapshot().await?;
+    match mode {
+        "plain" => {}
+        "aside" => {
+            let meta = SnapshotMetaOf::<Types> {
+                last_log_id: Some(id(applied as u64 + 1)),
+                last_membership: Default::default(),
+            };
+            machine
+                .install_snapshot(&meta, generator::start(5, seed))
+                .await?;
+        }
+        other => panic!("no mode {other}"),
+    }
     drop(machine);
     drop(log);
-    println!("kept seed {seed} rules {rules}: {} changes in the log, {applied} applied", changes.len());
+    println!(
+        "kept seed {seed} rules {rules} mode {mode}: {} changes in the log, {applied} applied",
+        changes.len()
+    );
     let _ = (std::any::type_name::<proto::State>(), std::any::type_name::<model::Size>(), adapter::apply);
     Ok(())
 }
