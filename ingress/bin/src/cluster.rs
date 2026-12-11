@@ -467,7 +467,7 @@ mod tests {
 
     fn state() -> virtax_cluster::state::State {
         let kek = kek();
-        let mut state = virtax_cluster::state::State::from(rest());
+        let mut state = rest();
         let Ok(_) = state.put::<virtax_cluster::state::Ranges>(proto::Range {
             name: "web".to_owned(),
             r#use: proto::RangeUse::Hosts.into(),
@@ -497,9 +497,9 @@ mod tests {
     }
 
     /// The state but its kinds held as tables.
-    fn rest() -> proto::State {
+    fn rest() -> virtax_cluster::state::State {
         let kek = kek();
-        proto::State {
+        virtax_cluster::state::State::from(proto::State {
             members: vec![proto::Member {
                 node: Some(proto::Learner {
                     kind: Some(learner::Kind::Worker(proto::Worker {
@@ -588,7 +588,7 @@ mod tests {
                 },
             ],
             ..Default::default()
-        }
+        })
     }
 
     #[test]

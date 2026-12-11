@@ -364,7 +364,7 @@ mod tests {
             ),
         ];
         for (rules, at) in unread {
-            let state = cluster::State {
+            let state = virtax_cluster::state::State::from(cluster::State {
                 members: vec![worker("worker-0", "10.1.0.1")],
                 machines: vec![
                     with_rules(machine("mch_a", "worker-0", "10.64.0.2"), rules.clone()),
@@ -379,13 +379,10 @@ mod tests {
                     machine("mch_c", "worker-0", "10.64.0.4"),
                 ],
                 ..Default::default()
-            };
-            let routes = routes(
-                &virtax_cluster::state::State::from(state.clone()),
-                7,
-                &"worker-0".into(),
-                &|machine, net| format!("t-{machine}-{net}"),
-            );
+            });
+            let routes = routes(&state, 7, &"worker-0".into(), &|machine, net| {
+                format!("t-{machine}-{net}")
+            });
             assert!(
                 matches!(&routes.nets[0].egress, Egress::Unread { rule, .. } if *rule == at),
                 "{rules:?} gives {:?}",
@@ -470,17 +467,14 @@ mod tests {
             {
                 net.egress = egress;
             }
-            let state = cluster::State {
+            let state = virtax_cluster::state::State::from(cluster::State {
                 members: vec![worker("worker-0", "10.1.0.1")],
                 machines: vec![placed],
                 ..Default::default()
-            };
-            routes(
-                &virtax_cluster::state::State::from(state.clone()),
-                7,
-                &"worker-0".into(),
-                &|machine, net| format!("t-{machine}-{net}"),
-            )
+            });
+            routes(&state, 7, &"worker-0".into(), &|machine, net| {
+                format!("t-{machine}-{net}")
+            })
             .nets[0]
                 .egress
                 .clone()
@@ -497,7 +491,7 @@ mod tests {
 
     #[test]
     fn a_rule_about_ipv6_addresses_is_read_as_matching_nothing_a_machine_sends() {
-        let state = cluster::State {
+        let state = virtax_cluster::state::State::from(cluster::State {
             members: vec![worker("worker-0", "10.1.0.1")],
             machines: vec![with_rules(
                 machine("mch_a", "worker-0", "10.64.0.2"),
@@ -507,13 +501,10 @@ mod tests {
                 ],
             )],
             ..Default::default()
-        };
-        let routes = routes(
-            &virtax_cluster::state::State::from(state.clone()),
-            7,
-            &"worker-0".into(),
-            &|machine, net| format!("t-{machine}-{net}"),
-        );
+        });
+        let routes = routes(&state, 7, &"worker-0".into(), &|machine, net| {
+            format!("t-{machine}-{net}")
+        });
         let Egress::Rules(rules) = &routes.nets[0].egress else {
             panic!("{:?}", routes.nets[0].egress);
         };
@@ -525,7 +516,7 @@ mod tests {
 
     #[test]
     fn a_net_here_goes_to_its_tap_and_one_elsewhere_to_its_worker() {
-        let state = cluster::State {
+        let state = virtax_cluster::state::State::from(cluster::State {
             members: vec![
                 worker("worker-0", "10.1.0.1"),
                 worker("worker-1", "10.1.0.2"),
@@ -535,13 +526,10 @@ mod tests {
                 machine("mch_b", "worker-1", "10.64.0.3"),
             ],
             ..Default::default()
-        };
-        let routes = routes(
-            &virtax_cluster::state::State::from(state.clone()),
-            7,
-            &"worker-0".into(),
-            &|machine, net| format!("t-{machine}-{net}"),
-        );
+        });
+        let routes = routes(&state, 7, &"worker-0".into(), &|machine, net| {
+            format!("t-{machine}-{net}")
+        });
         assert_eq!(routes.nets.len(), 2);
         assert_eq!(
             routes.nets[0].place,
@@ -567,7 +555,7 @@ mod tests {
 
     #[test]
     fn what_a_public_port_points_at_answers_back_through_its_ingress_node() {
-        let state = cluster::State {
+        let state = virtax_cluster::state::State::from(cluster::State {
             members: vec![
                 worker("worker-0", "10.1.0.1"),
                 cluster::Member {
@@ -582,8 +570,8 @@ mod tests {
             ],
             machines: vec![machine("mch_a", "worker-0", "10.64.0.2")],
             ..Default::default()
-        };
-        let mut state = virtax_cluster::state::State::from(state);
+        });
+        let mut state = state;
         let Ok(_) = state.put::<virtax_cluster::state::Ranges>(cluster::Range {
             held: vec![cluster::range::Held {
                 address: "203.0.113.7".into(),
