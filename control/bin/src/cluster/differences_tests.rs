@@ -311,9 +311,7 @@ fn a_change_of_any_part_of_a_thing_is_said() {
             Of::Network,
             "net_1",
             Box::new(|s| {
-                edit::<Networks>(s, "net_1", |network| {
-                    network.name = String::from("front")
-                })
+                edit::<Networks>(s, "net_1", |network| network.name = String::from("front"))
             }),
         ),
         (

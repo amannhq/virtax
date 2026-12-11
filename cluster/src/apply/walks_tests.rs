@@ -23,7 +23,9 @@ fn settle_drains_before(state: &mut State) {
             member.set_membership(proto::Membership::Drained);
         }
     }
-    *state = crate::state::members::with_members(state.rest(), members);
+    for member in members {
+        let Ok(_) = state.put::<Members>(member);
+    }
 }
 
 /// Picks a free address of a network's range as the build before did.
