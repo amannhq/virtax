@@ -429,6 +429,8 @@ fn about(event: &Event, machine: Option<&str>, node: Option<&str>) -> bool {
 
 /// What changed between two lists of things that each have an id no other
 /// thing of its list has, as the state's lists do.
+/// Kept for the tests alone: their oracle of what control told before the
+/// kinds were held as tables.
 #[cfg(test)]
 struct Paired<'a, T> {
     /// What is new or no longer the same, with what it was if it was there,
