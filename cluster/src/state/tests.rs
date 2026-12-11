@@ -499,8 +499,11 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// field's name through reflection (`prost_reflect`, as the same_state
 /// harness's canonical form and this module's `prost_whole` do on
 /// purpose); code generated for the package and kept in the sources
-/// without naming it; and code behind a `cfg` or a feature that `./check`
-/// never builds.
+/// without naming it; a build script whose roots do not spell
+/// `cluster/proto` (built with `Path::join`, or a vendored copy of the
+/// protocol's files); and code behind a `cfg` or a feature that `./check`
+/// never builds. A State made anew from another's rest is held apart by
+/// [`a_state_is_made_anew_from_another_s_rest_only_where_it_is_meant_to_be`].
 /// Why `text` would generate the protocol's package again, if it would:
 /// `build_script` when it is a crate's build script (`build.rs`, or the
 /// file its `Cargo.toml` names as `build`).
@@ -687,6 +690,31 @@ fn reaches_the_rest_only_apply(relative: &Path, text: &str) -> bool {
     if imported || (text.contains("apply::*") && bare_calls(text)) {
         return true;
     }
+    let renamed = text
+        .match_indices("::apply as ")
+        .filter(|(at, _)| !text[..*at].ends_with("::apply"))
+        .chain(text.match_indices("apply::{self as "))
+        .map(|(at, found)| {
+            text[at + found.len()..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|module| !module.is_empty())
+        .any(|module| {
+            let call = format!("{module}::apply");
+            text.match_indices(&call).any(|(at, found)| {
+                let before = text[..at].chars().next_back();
+                !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    && !text[at + found.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+        });
+    if renamed {
+        return true;
+    }
     if relative == Path::new("cluster/src/apply.rs") {
         return false;
     }
@@ -709,6 +737,9 @@ fn a_reach_of_the_rest_only_apply_is_found_however_it_is_spelled() {
         "use virtax_cluster::apply::{apply as rest, Outcome};",
         "use virtax_cluster::apply;\napply::apply(state.deref_mut(), c);",
         "use virtax_cluster::apply::*;\napply(DerefMut::deref_mut(&mut state), c);",
+        "use virtax_cluster::apply as ap;\nap::apply(&mut **state, c);",
+        "use virtax_cluster::apply::{self as ap, Outcome};\nap::apply::<proto::State>(&mut state, c);",
+        "use virtax_cluster::apply::apply as run;\nrun(&mut *state, c);",
     ];
     for spelling in reaching {
         assert!(
@@ -730,6 +761,7 @@ fn a_reach_of_the_rest_only_apply_is_found_however_it_is_spelled() {
         "fn apply(x: u8) {}\nlet _ = super::super::apply(&mut rest, change);"
     ));
     let fine = [
+        "use virtax_cluster::apply as ap;\nap::apply_to(&mut state, c);",
         "/// Applies `change` as [`crate::apply::apply`] does.",
         "let _ = virtax_cluster::apply::apply_to(&mut state, change);",
         "use virtax_cluster::apply::{Outcome, apply_to};",
@@ -744,6 +776,88 @@ fn a_reach_of_the_rest_only_apply_is_found_however_it_is_spelled() {
     }
 }
 
+/// Whether `text` makes a [`State`] anew from the rest of another, which
+/// leaves the new one's tables empty whatever the other held: from its
+/// `rest()` or `into_rest()`, a copy of what it dereferences to
+/// (`(*state).clone()`), or what is taken out from behind it
+/// (`mem::take(&mut *state)`).
+fn rebuilds_a_state_from_its_rest(text: &str) -> bool {
+    let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    squeezed.match_indices("State::from(").any(|(at, found)| {
+        let given = &squeezed[at + found.len()..];
+        let mut depth = 1usize;
+        let end = given
+            .char_indices()
+            .find(|(_, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            })
+            .map_or(given.len(), |(end, _)| end);
+        let given = &given[..end];
+        given.contains(".rest()")
+            || given.contains(".into_rest()")
+            || given.starts_with("(*")
+            || given.contains("mem::take(&mut*")
+    })
+}
+
+#[test]
+fn a_state_made_anew_from_another_s_rest_is_found_however_it_is_spelled() {
+    for spelling in [
+        "let next = State::from(current.state.rest());",
+        "let next = State::from(\n    shared.current().state.into_rest(),\n);",
+        "let copy = State::from((*state).clone());",
+        "let taken = State::from(std::mem::take(&mut *state));",
+    ] {
+        assert!(
+            rebuilds_a_state_from_its_rest(spelling),
+            "not found: {spelling}"
+        );
+    }
+    for fine in [
+        "let state = State::from(proto::State::default());",
+        "let state = State::from(proto::State { rules: 4, ..Default::default() });",
+        "let next = State::clone(&shared.current().state);",
+        "let held = State::from(std::mem::take(rest));",
+    ] {
+        assert!(!rebuilds_a_state_from_its_rest(fine), "{fine}");
+    }
+}
+
+/// A [`State`] made anew from another's rest holds none of the other's
+/// rows, so outside the state layer it is made only where it is meant to
+/// be, listed here on purpose (none today), and a state is copied whole
+/// (`State::clone`) instead.
+#[test]
+fn a_state_is_made_anew_from_another_s_rest_only_where_it_is_meant_to_be() {
+    let meant: &[&str] = &[];
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    let mut files = Vec::new();
+    sources(workspace, &mut files);
+    let rebuilding: Vec<String> = files
+        .iter()
+        .filter_map(|file| {
+            let relative = file.strip_prefix(workspace).expect("under it");
+            let layer = relative.starts_with("cluster/src/state")
+                || relative == Path::new("cluster/src/state.rs");
+            let text = std::fs::read_to_string(file).expect("read");
+            (!layer && rebuilds_a_state_from_its_rest(&text))
+                .then(|| relative.display().to_string())
+        })
+        .filter(|file| !meant.contains(&file.as_str()))
+        .collect();
+    assert!(
+        rebuilding.is_empty(),
+        "these make a State anew from another's rest, its tables left empty: copy the State whole, or list them on purpose: {rebuilding:#?}"
+    );
+}
+
 /// The rest-only apply takes the generated agreed state alone, but a
 /// [`State`] reaches it through an explicit dereference (`&mut *state`),
 /// which no bound can tell apart. So it is called only from the files that
@@ -752,10 +866,7 @@ fn a_reach_of_the_rest_only_apply_is_found_however_it_is_spelled() {
 /// here. A file that no longer calls it leaves the list.
 #[test]
 fn the_rest_only_apply_is_called_only_where_it_was() {
-    let callers: &[&str] = &[
-        "cluster/examples/raise_copy.rs",
-        "cluster/src/apply/public.rs",
-    ];
+    let callers: &[&str] = &["cluster/src/apply/public.rs"];
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the workspace");

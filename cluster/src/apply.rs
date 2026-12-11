@@ -411,8 +411,10 @@ impl Rest for proto::State {
 /// applied to with its tables read as empty. Other spellings still reach
 /// the rest of a [`State`]: an explicit dereference (`&mut *state`,
 /// `state.deref_mut()`), a turbofish (`apply::<proto::State>(&mut state,
-/// ..)`, which brings the coercion back with nothing written), and a helper
-/// that takes the generated state and is handed a [`State`]. So the files
+/// ..)`, which brings the coercion back with nothing written), a helper
+/// that takes the generated state and is handed a [`State`], and any of
+/// these through a renamed import of this module or of this function. So
+/// the files
 /// that call this are listed (the state's test
 /// `the_rest_only_apply_is_called_only_where_it_was`) until the rest is no
 /// longer reached through a [`State`]:
