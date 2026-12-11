@@ -207,6 +207,13 @@ fn a_point_made_ready_makes_its_disks_ready_even_one_said_failed() {
             ..Default::default()
         },
     );
+    put_disk(
+        &mut state,
+        model::Disk {
+            id: String::from("dsk_q"),
+            ..Default::default()
+        },
+    );
     settle_copies(&mut state);
     assert!(
         !disk_at(&state, "dsk_p").expect("the disk").ready,
@@ -217,6 +224,16 @@ fn a_point_made_ready_makes_its_disks_ready_even_one_said_failed() {
     assert!(
         disk_at(&state, "dsk_p").expect("the disk").ready,
         "the point's settle writes its disk ready"
+    );
+    let order: Vec<&str> = state
+        .table::<Disks>()
+        .in_order()
+        .map(|disk| disk.id.as_str())
+        .collect();
+    assert_eq!(
+        order,
+        ["dsk_p", "dsk_q"],
+        "a disk the point's settle makes ready keeps its place"
     );
 }
 

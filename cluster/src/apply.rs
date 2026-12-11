@@ -4763,6 +4763,58 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_takes_the_facts_of_the_block_s_own_disk_second_in_blob_order() {
+        let mut state = cluster();
+        done::<model::Disk>(apply(
+            &mut state,
+            change(Change::CreateDisk(proto::CreateDisk {
+                id: String::from("d2"),
+                made: None,
+                size: 3 << 30,
+                described: named("data"),
+                live: String::from("l2"),
+                base: String::from("base2"),
+            })),
+        ));
+        done::<model::Disk>(apply(
+            &mut state,
+            change(Change::Reported(proto::Reported {
+                reported: Some(Reported::Ready(proto::ReadyDisk {
+                    disk: String::from("d2"),
+                    size: 0,
+                    says: None,
+                })),
+                ..Default::default()
+            })),
+        ));
+        let order: Vec<&str> = state
+            .table::<Disks>()
+            .in_order()
+            .map(|disk| disk.id.as_str())
+            .collect();
+        assert_eq!(order, ["d1", "d2"], "the machine's disk is the second");
+        done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d2", "10.1.0.2")));
+        transition(&mut state, "m1", Phase::Running);
+        done::<model::Point>(apply(
+            &mut state,
+            change(Change::CaptureMachine(proto::CaptureMachine {
+                machine: String::from("m1"),
+                point: String::from("p1"),
+                made: None,
+                described: None,
+                disks: vec![proto::CapturedDisk {
+                    name: String::from(BOOT_BLOCK),
+                    disk: String::from("d9"),
+                    live: String::from("l9"),
+                }],
+            })),
+        ));
+        let frozen = disk_at(&state, "d9").unwrap();
+        assert_eq!(frozen.size, 3 << 30, "the size of d2, not of d1");
+        assert!(frozen.frozen);
+    }
+
+    #[test]
     fn a_capture_freezes_the_disks_and_the_point_holds_them() {
         let mut state = cluster();
         done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));

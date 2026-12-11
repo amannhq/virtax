@@ -1461,3 +1461,106 @@ async fn a_most_that_gives_one_half_lets_that_half_grow_and_keeps_the_other_at_i
     .await
     .expect("the test ends in time");
 }
+
+/// Disks made out of the order of their ids, asked of the service itself:
+/// it answers each by its id, lists them in the order they were made, and
+/// waits for one until it is ready, all from the disks the cluster holds.
+#[tokio::test]
+async fn the_disk_service_answers_from_the_disks_the_cluster_holds_in_the_order_they_were_made() {
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        let directory = tempfile::tempdir().unwrap();
+        let address = loopback();
+        let config = configure(directory.path(), address);
+        let mut running = start(&config);
+        let api = tcp(&mut running, SocketAddr::new(address.into(), PORT)).await;
+        let proof = common::operator(&config).await;
+        led(&api, &proof).await;
+        let key: NodeKey = toml::Value::String("node-key".to_owned())
+            .try_into()
+            .unwrap();
+        let nodes_at = tcp(&mut running, SocketAddr::new(address.into(), ports::NODES)).await;
+        let mut up =
+            NodesClient::with_interceptor(nodes_at.clone(), NodeProof::new(Some(&key)).carry());
+        ClusterClient::with_interceptor(api.clone(), proof.clone())
+            .join(cluster::JoinRequest {
+                node: Some(Learner {
+                    kind: Some(learner::Kind::Worker(Worker {
+                        name: "worker-0".to_owned(),
+                        at: "127.0.0.1".to_owned(),
+                    })),
+                }),
+                applies: None,
+            })
+            .await
+            .unwrap();
+
+        let mut disks = DiskClient::with_interceptor(api.clone(), proof.clone());
+        let mut made: Vec<String> = Vec::new();
+        while made.len() < 2 || made.is_sorted() {
+            assert!(made.len() < 16, "ids are minted at random: {made:?}");
+            let disk = disks
+                .create(disk::CreateRequest {
+                    size: 1 << 30,
+                    described: None,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            made.push(disk.id);
+        }
+
+        let listed: Vec<String> = disks
+            .list(disk::ListRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .disks
+            .into_iter()
+            .map(|disk| disk.id)
+            .collect();
+        assert_eq!(listed, made, "in the order they were made, not by id");
+        for id in &made {
+            let got = disks
+                .get(disk::GetRequest { disk: id.clone() })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(&got.id, id);
+        }
+        let missing = disks
+            .get(disk::GetRequest {
+                disk: "dsk_none".to_owned(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), Code::NotFound);
+
+        let first = made[0].clone();
+        report(
+            &mut up,
+            reported::Reported::Ready(ReadyDisk {
+                disk: first.clone(),
+                size: 0,
+                says: None,
+            }),
+        )
+        .await;
+        let ready = disks
+            .ready(disk::ReadyRequest {
+                disk: first.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((ready.id, ready.ready), (first, true));
+        let missing = disks
+            .ready(disk::ReadyRequest {
+                disk: "dsk_none".to_owned(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), Code::NotFound);
+    })
+    .await
+    .expect("the test finishes in time");
+}
