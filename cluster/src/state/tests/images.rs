@@ -470,3 +470,25 @@ fn a_new_making_or_image_goes_last_and_every_later_write_leaves_it_where_it_stan
         "da and the disk waiting on its image are made"
     );
 }
+
+#[test]
+fn looking_for_images_nothing_makes_reads_the_images_not_made_alone_however_many_are_made() {
+    let cost = |made: u64| {
+        let mut state = State::default();
+        for at in 0..made {
+            let Ok(_) = state.put::<Images>(proto::ImageLayer {
+                made: true,
+                ..image(&format!("sha256:{at:064x}"), &format!("l{at}"))
+            });
+        }
+        let Ok(_) = state.put::<Images>(image(&digest(15), "unmade"));
+        waits_for(&mut state, "d1", &digest(15));
+        crate::state::cost_of(|| crate::apply::images::forget_unmade(&mut state))
+    };
+    let (few, many) = (cost(1_000), cost(100_000));
+    assert_eq!(
+        few, many,
+        "the same reads with a hundred times the images made"
+    );
+    assert!(few.fits(4, 0), "{few:?}: no walk of the images");
+}
