@@ -18,16 +18,70 @@ use crate::state::{
     SshKey, SshKeyId, View, Worker, Zone, ZoneId,
 };
 
-/// What the view made of each host, zone and certificate, by key, and the
-/// state it made them from: a view of a later state makes again only the
-/// rows written since, and every certificate when a store was written, as a
+/// What the view made of each row of one kind, by the row's key.
+struct Kept<T>(HashMap<String, Option<T>>);
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<T: Clone> Kept<T> {
+    /// Forgets what was made of every row of `K` written from `before` to
+    /// `now`.
+    fn forget<K: virtax_cluster::state::Held<Key = String>>(
+        &mut self,
+        before: &virtax_cluster::state::State,
+        now: &virtax_cluster::state::State,
+    ) {
+        let pairs = virtax_cluster::state::Table::paired(before.table::<K>(), now.table::<K>());
+        for (key, _, _) in pairs.changed {
+            self.0.remove(key);
+        }
+        for (key, _) in pairs.gone {
+            self.0.remove(key);
+        }
+    }
+
+    /// What each row of `K` in `state` makes, in the rows' order: kept, or
+    /// made by `make` and kept.
+    fn made<K: virtax_cluster::state::Held<Key = String>>(
+        &mut self,
+        state: &virtax_cluster::state::State,
+        make: impl Fn(&K::Row) -> Option<T>,
+    ) -> Vec<T> {
+        state
+            .table::<K>()
+            .in_order()
+            .filter_map(|row| {
+                self.0
+                    .entry(K::key(row))
+                    .or_insert_with(|| make(row))
+                    .clone()
+            })
+            .collect()
+    }
+}
+
+/// What the view made of each row it shows, by kind and key, and the state
+/// it made them from: a view of a later state makes again only the rows
+/// written since, and every certificate when a store was written, as a
 /// certificate kept in secrets is read from its store.
 #[derive(Default)]
 struct Made {
     from: Option<Arc<virtax_cluster::state::State>>,
-    hosts: HashMap<String, Option<Host>>,
-    zones: HashMap<String, Option<Zone>>,
-    certificates: HashMap<String, Option<Certificate>>,
+    ranges: Kept<Range>,
+    workers: Kept<Worker>,
+    machines: Kept<Machine>,
+    hosts: Kept<Host>,
+    zones: Kept<Zone>,
+    certificates: Kept<Certificate>,
+    gateways: Kept<Gateway>,
+    challenges: Kept<Challenge>,
+    ports: Kept<PublicPort>,
+    ingresses: Kept<Worker>,
+    own_names: Kept<OwnName>,
 }
 
 impl Made {
@@ -37,42 +91,30 @@ impl Made {
         before: &virtax_cluster::state::State,
         now: &virtax_cluster::state::State,
     ) {
-        use virtax_cluster::state::{Certificates, Hosts, Stores, Table, Zones};
-        forget(
-            &mut self.hosts,
-            Table::paired(before.table::<Hosts>(), now.table::<Hosts>()),
-        );
-        forget(
-            &mut self.zones,
-            Table::paired(before.table::<Zones>(), now.table::<Zones>()),
-        );
+        use virtax_cluster::state::{
+            Certificates, Challenges, Gateways, Hosts, Machines, Members, OwnNames, Ports, Ranges,
+            Stores, Table, Zones,
+        };
+        self.ranges.forget::<Ranges>(before, now);
+        self.workers.forget::<Members>(before, now);
+        self.machines.forget::<Machines>(before, now);
+        self.hosts.forget::<Hosts>(before, now);
+        self.zones.forget::<Zones>(before, now);
+        self.gateways.forget::<Gateways>(before, now);
+        self.challenges.forget::<Challenges>(before, now);
+        self.ports.forget::<Ports>(before, now);
+        self.ingresses.forget::<Members>(before, now);
+        self.own_names.forget::<OwnNames>(before, now);
         let stores = Table::paired(before.table::<Stores>(), now.table::<Stores>());
         if stores.changed.is_empty() && stores.gone.is_empty() {
-            forget(
-                &mut self.certificates,
-                Table::paired(before.table::<Certificates>(), now.table::<Certificates>()),
-            );
+            self.certificates.forget::<Certificates>(before, now);
         } else {
-            self.certificates.clear();
+            self.certificates = Kept::default();
         }
     }
 
     fn clear(&mut self) {
-        self.hosts.clear();
-        self.zones.clear();
-        self.certificates.clear();
-    }
-}
-
-fn forget<K: virtax_cluster::state::Kind<Key = String>, T>(
-    made: &mut HashMap<String, Option<T>>,
-    pairs: virtax_cluster::state::Pairs<'_, K>,
-) {
-    for (key, _, _) in pairs.changed {
-        made.remove(key);
-    }
-    for (key, _) in pairs.gone {
-        made.remove(key);
+        *self = Self::default();
     }
 }
 
@@ -166,87 +208,34 @@ fn made_view(
     kek: Option<&SecretKey>,
     made: &mut Made,
 ) -> View {
+    use virtax_cluster::state::{
+        Certificates, Challenges, Gateways, Hosts, Machines, Members, OwnNames, Ports, Ranges,
+        Stores, Zones,
+    };
+    let stores = state.table::<Stores>();
     View {
-        ranges: state
-            .table::<virtax_cluster::state::Ranges>()
-            .in_order()
-            .filter_map(range)
-            .collect(),
-        workers: state
-            .table::<virtax_cluster::state::Members>()
-            .in_order()
-            .filter_map(worker)
-            .collect(),
-        machines: state
-            .table::<virtax_cluster::state::Machines>()
-            .in_order()
-            .map(machine)
-            .collect(),
-        hosts: state
-            .table::<virtax_cluster::state::Hosts>()
-            .in_order()
-            .filter_map(|row| {
-                made.hosts
-                    .entry(row.id.clone())
-                    .or_insert_with(|| host(row))
-                    .clone()
-            })
-            .collect(),
-        zones: state
-            .table::<virtax_cluster::state::Zones>()
-            .in_order()
-            .filter_map(|row| {
-                made.zones
-                    .entry(row.id.clone())
-                    .or_insert_with(|| zone(row))
-                    .clone()
-            })
-            .collect(),
-        certificates: state
-            .table::<virtax_cluster::state::Certificates>()
-            .in_order()
-            .filter_map(|kept| {
-                let key = kept
-                    .certificate
-                    .as_ref()
-                    .map(|certificate| certificate.id.clone())
-                    .unwrap_or_default();
-                made.certificates
-                    .entry(key)
-                    .or_insert_with(|| {
-                        certificate(kept, state.table::<virtax_cluster::state::Stores>(), kek)
-                    })
-                    .clone()
-            })
-            .collect(),
-        gateways: state
-            .table::<virtax_cluster::state::Gateways>()
-            .in_order()
-            .filter_map(|kept| gateway(kept, kek))
-            .collect(),
-        challenges: state
-            .table::<virtax_cluster::state::Challenges>()
-            .in_order()
-            .map(|challenge| Challenge {
+        ranges: made.ranges.made::<Ranges>(state, range),
+        workers: made.workers.made::<Members>(state, worker),
+        machines: made
+            .machines
+            .made::<Machines>(state, |placed| Some(machine(placed))),
+        hosts: made.hosts.made::<Hosts>(state, host),
+        zones: made.zones.made::<Zones>(state, zone),
+        certificates: made
+            .certificates
+            .made::<Certificates>(state, |kept| certificate(kept, stores, kek)),
+        gateways: made
+            .gateways
+            .made::<Gateways>(state, |kept| gateway(kept, kek)),
+        challenges: made.challenges.made::<Challenges>(state, |challenge| {
+            Some(Challenge {
                 token: challenge.token.clone(),
                 answer: challenge.answer.clone(),
             })
-            .collect(),
-        ports: state
-            .table::<virtax_cluster::state::Ports>()
-            .in_order()
-            .filter_map(port)
-            .collect(),
-        ingresses: state
-            .table::<virtax_cluster::state::Members>()
-            .in_order()
-            .filter_map(ingress)
-            .collect(),
-        own_names: state
-            .table::<virtax_cluster::state::OwnNames>()
-            .in_order()
-            .filter_map(own_name)
-            .collect(),
+        }),
+        ports: made.ports.made::<Ports>(state, port),
+        ingresses: made.ingresses.made::<Members>(state, ingress),
+        own_names: made.own_names.made::<OwnNames>(state, own_name),
         at: 0,
         keyed: virtax_cluster::rules::fifth(state),
     }
