@@ -3668,6 +3668,35 @@ mod tests {
     }
 
     #[test]
+    fn a_memory_layer_a_machine_s_region_names_has_the_region_s_size() {
+        let mut agreed = Agreed::from(cluster::State {
+            machines: vec![cluster::Placed {
+                id: "mch_a".into(),
+                ..Default::default()
+            }],
+            layers: vec![cluster::StoredLayer {
+                layer: Some(cluster::StoredLayerName {
+                    name: Some(stored_layer_name::Name::Memory("mem_a".into())),
+                }),
+                whole: true,
+                here: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        let Ok(_) = agreed.put::<virtax_cluster::state::Regions>(virtax_cluster::state::Region {
+            ordinal: 0,
+            region: cluster::MachineRegion {
+                machine: "mch_a".into(),
+                at: 0,
+                size: 1 << 30,
+                layers: vec!["mem_a".into()],
+            },
+        });
+        let state = from_cluster(&agreed, &fitted());
+        assert_eq!(state.memory[&MemoryLayerName::from("mem_a")].size, 1 << 30);
+    }
+
+    #[test]
     fn a_point_a_move_took_is_known_here_so_that_its_state_can_be_kept() {
         let agreed = Agreed::from(cluster::State {
             machines: vec![cluster::Placed {
