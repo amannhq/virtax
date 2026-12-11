@@ -279,7 +279,7 @@ impl<L: Listing> Holding for Listed<L> {
 
     fn of(rows: impl Iterator<Item = Result<L::Row, Unreadable>>) -> Result<Self, Unreadable> {
         let mut failed = None;
-        let listed = rows
+        let listed: Self = rows
             .map_while(|read| read.map_err(|unread| failed = Some(unread)).ok())
             .collect();
         match failed {

@@ -173,18 +173,20 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
     for (_, pass) in passes {
         pass(state);
     }
-    let mut before = state.rest();
-    let mut before_places: Vec<proto::Segment> = state.segments().iter().cloned().collect();
-    collect_at_f18a98c6(&mut before, &mut before_places);
+    let mut rest = state.rest();
+    let mut places: Vec<proto::Segment> = state.segments().iter().cloned().collect();
+    collect_at_f18a98c6(&mut rest, &mut places);
+    let before = State::from_ordered(rest, places);
     let start = state.clone();
-    collect(state);
+    let mut now = state.clone();
+    collect(&mut now);
     assert!(
-        state.rest() == before && state.segments().iter().eq(before_places.iter()),
+        now == before,
         "{case}: the collection leaves the state as before"
     );
     seen.changes += 1;
     seen.taken_empty += u64::from(start.taken.is_empty());
-    seen.taken_kept += u64::from(!state.taken.is_empty());
+    seen.taken_kept += u64::from(!now.taken.is_empty());
     let referenced = Referenced::of(Referrers {
         volumes: &start.volumes,
         images: &start.images,
@@ -200,7 +202,8 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
             .filter_map(|known| known.layer.as_ref())
             .any(|layer| !referenced.holds(layer)),
     );
-    seen.changed += u64::from(*state != start);
+    seen.changed += u64::from(now != start);
+    *state = now;
 }
 
 fn reported(reported: Reported) -> Change {

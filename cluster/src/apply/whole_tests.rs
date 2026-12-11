@@ -6,17 +6,16 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 
 use super::*;
+use proto::segment::Use;
 
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
 }
 
-fn ruled(rules: u32, state: State) -> State {
-    let mut state = state;
+fn ruled(rules: u32, mut state: State) -> State {
     state.rules = rules;
     state
 }
-use proto::segment::Use;
 
 const LAYER: &str = "l0";
 
@@ -566,17 +565,12 @@ fn a_whole_naming_hundreds_of_places_among_thousands_of_segments_seals_as_a_smal
     const SEGMENTS: u64 = 6000;
     const WRITTEN: u64 = 400;
     let segments = |state: &mut State| {
-        *state = State::from_ordered(
-            state.rest(),
-            (0..SEGMENTS)
-                .map(|at| match at {
-                    at if at < WRITTEN => place(at, held("w1", LAYER)),
-                    at if at < WRITTEN + 20 => place(at, held("w1", LAYER)),
-                    at if at.is_multiple_of(2) => place(at, sealed("other")),
-                    at => place(at, free()),
-                })
-                .collect::<Vec<_>>(),
-        );
+        state.list_places_anew((0..SEGMENTS).map(|at| match at {
+            at if at < WRITTEN => place(at, held("w1", LAYER)),
+            at if at < WRITTEN + 20 => place(at, held("w1", LAYER)),
+            at if at.is_multiple_of(2) => place(at, sealed("other")),
+            at => place(at, free()),
+        }));
     };
     let mut state = with("w1", Vec::new());
     state.volumes.push(proto::Volume {
