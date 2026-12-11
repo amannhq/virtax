@@ -51,9 +51,9 @@ fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
                         .any(|region| region.layers.contains(name))
                 })
             }) || state
-                .regions
-                .iter()
-                .any(|region| region.layers.contains(name))
+                .table::<crate::state::Regions>()
+                .in_order()
+                .any(|row| row.region.layers.contains(name))
         }
         Some(Name::State(point)) => point_known(state, point),
         None => true,
@@ -127,7 +127,7 @@ struct Referrers<'a> {
     volumes: &'a Table<Volumes>,
     images: &'a Table<Images>,
     taken: &'a Table<Taken>,
-    regions: &'a [proto::MachineRegion],
+    regions: &'a Table<crate::state::Regions>,
     points: &'a Table<Points>,
     hidden: &'a [String],
 }
@@ -138,7 +138,7 @@ impl<'a> Referrers<'a> {
             volumes: state.table::<Volumes>(),
             images: state.table::<Images>(),
             taken: state.table::<Taken>(),
-            regions: &state.regions,
+            regions: state.table::<crate::state::Regions>(),
             points: state.table::<Points>(),
             hidden,
         }
@@ -160,8 +160,8 @@ impl<'a> Referenced<'a> {
             .flat_map(|region| region.layers.iter().map(String::as_str))
             .chain(
                 by.regions
-                    .iter()
-                    .flat_map(|region| region.layers.iter().map(String::as_str)),
+                    .in_order()
+                    .flat_map(|row| row.region.layers.iter().map(String::as_str)),
             )
             .collect();
         let states = by

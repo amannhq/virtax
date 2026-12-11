@@ -124,7 +124,6 @@ const MAPS: &[&str] = &[
 
 lists!(
     rest:
-    regions,
 );
 
 fn reordered<T>(items: &mut [T], how: How, dice: &mut u64) {

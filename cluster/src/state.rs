@@ -141,7 +141,8 @@ pub use derived::{Counted, Derived, LayerRef};
 pub use disks::Disks;
 pub use hosts_secrets_regions::{
     CertificateByAlone, CertificateIndexes, Certificates, Credentials, HostByHostname,
-    HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Stores, Zones,
+    HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Region, Regions,
+    Stores, Zones,
 };
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,

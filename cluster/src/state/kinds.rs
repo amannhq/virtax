@@ -10,7 +10,9 @@ use super::State;
 use super::access::{Attempts, Challenges, OwnNames, Pairings, Sessions};
 use super::derived::{Derived, LayerRef};
 use super::disks::Disks;
-use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
+use super::hosts_secrets_regions::{
+    Certificates, Credentials, Hosts, Keys, Regions, Stores, Zones,
+};
 use super::images::{Images, Makings, ReportedUpTo};
 use super::listed::Listed;
 use super::maps::{
@@ -221,6 +223,7 @@ held!(
     segments: Listed<PoolPlaces>,
     layers: Table<Layers>,
     taken: Table<Taken>,
+    regions: Table<Regions>,
     sessions: Table<Sessions>,
     attempts: Table<Attempts>,
     pairings: Table<Pairings>,

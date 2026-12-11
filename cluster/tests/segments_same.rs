@@ -720,14 +720,8 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
 /// The parts of `state` that hold no map, as a state of their own, as
 /// `apply_log` digests them: a map is encoded in no set order.
 fn without_maps(state: &State) -> State {
-    use virtax_cluster::state::{Layers, Volumes};
-    let mut parts = State::from_ordered(
-        proto::State {
-            regions: state.regions.clone(),
-            ..Default::default()
-        },
-        state.segments().iter().cloned(),
-    );
+    use virtax_cluster::state::{Layers, Regions, Volumes};
+    let mut parts = State::from_ordered(proto::State::default(), state.segments().iter().cloned());
     for taken in state.table::<Taken>().in_order() {
         let Ok(_) = parts.put::<Taken>(taken.clone());
     }
@@ -736,6 +730,9 @@ fn without_maps(state: &State) -> State {
     }
     for volume in state.table::<Volumes>().in_order() {
         let Ok(_) = parts.put::<Volumes>(volume.clone());
+    }
+    for region in state.table::<Regions>().in_order() {
+        let Ok(_) = parts.put::<Regions>(region.clone());
     }
     parts
 }

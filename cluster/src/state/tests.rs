@@ -448,20 +448,16 @@ fn the_cost_counts_reads_writes_and_walks() {
 /// fields by number, not as the descriptor lists them. One map entry only,
 /// as the reference writes a map's entries in an order of its own.
 fn around() -> proto::State {
-    let mut rest = proto::State {
+    proto::State {
         rules: 4,
         image_names: 3,
-        ..Default::default()
-    };
-    rest.regions.push(proto::MachineRegion::default());
-    rest
+    }
 }
 
-/// Fields below the accounts' number alone: nothing follows them.
+/// No field of the rest is below the accounts' number now: an empty rest,
+/// the accounts alone.
 fn below() -> proto::State {
-    let mut rest = proto::State::default();
-    rest.regions.push(proto::MachineRegion::default());
-    rest
+    proto::State::default()
 }
 
 #[test]
