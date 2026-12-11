@@ -7,17 +7,27 @@
 //! put in one order (`canonical_unordered`): a difference is a place where
 //! where a thing sits in a list, not what the list holds, decides.
 //!
+//! A kind held as a table is put in another order the way its own writes
+//! would: every row taken out, then put back in the other order.
+//!
 //! cargo run --release -p virtax-cluster --example order [STEPS]
 //!
 //! It prints, for each kind of change and each list, how many of the changes
 //! tried came out otherwise, with the first such change, and the lists that
-//! never decided anything.
+//! never decided anything. Its test (`cargo test -p virtax-cluster --example
+//! order`) runs one seed briefly, so that a build where it cannot run fails.
 
 #![allow(
     deprecated,
     reason = "a tool that puts the agreed state's own lists in other orders"
 )]
 
+#[allow(
+    dead_code,
+    reason = "the harness's adapter: this tool uses only its writing out"
+)]
+#[path = "../tests/same_state/adapter.rs"]
+mod adapter;
 #[path = "../tests/same_state/canonical.rs"]
 mod canonical;
 #[path = "../tests/same_state/generator.rs"]
@@ -26,8 +36,9 @@ mod generator;
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest, Sha256};
-use virtax_cluster::apply::{Outcome, apply};
+use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto;
+use virtax_cluster::state::{Accounts, Held, State};
 use virtax_machine::proto as model;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -40,18 +51,28 @@ enum How {
     MapsAnew,
 }
 
+/// The rest's own lists, by field, and the kinds held as tables, by kind: a
+/// kind that becomes a table leaves the first (its field leaves the rest)
+/// for the second.
 macro_rules! lists {
-    ($($list:ident),* $(,)?) => {
-        const LISTS: &[&str] = &[$(stringify!($list)),*];
+    (rest: $($list:ident),* $(,)?; held: $($kind:ty),* $(,)?) => {
+        const NAMES: &[&str] = &[$(stringify!($list),)* $(<$kind as virtax_cluster::state::Kind>::FIELD,)*];
+        const HELD: &[&str] = &[$(<$kind as virtax_cluster::state::Kind>::FIELD,)*];
 
-        fn length(state: &proto::State, list: &str) -> usize {
+        fn length(state: &State, list: &str) -> usize {
+            $(if list == <$kind as virtax_cluster::state::Kind>::FIELD {
+                return state.table::<$kind>().len();
+            })*
             match list {
                 $(stringify!($list) => state.$list.len(),)*
                 _ => 0,
             }
         }
 
-        fn reorder(state: &mut proto::State, list: &str, how: How, dice: &mut u64) {
+        fn reorder(state: &mut State, list: &str, how: How, dice: &mut u64) {
+            $(if list == <$kind as virtax_cluster::state::Kind>::FIELD {
+                return put_again::<$kind>(state, how, dice);
+            })*
             match list {
                 $(stringify!($list) => reordered(&mut state.$list, how, dice),)*
                 _ => {}
@@ -60,7 +81,34 @@ macro_rules! lists {
     };
 }
 
+/// The lists in the order the agreed state declares its fields, whether a
+/// kind is in the rest or held as a table, so that every list draws the same
+/// dice before and after a kind becomes a table, and two builds' runs can be
+/// compared line by line.
+fn lists() -> Vec<&'static str> {
+    proto::STATE_FIELDS
+        .iter()
+        .filter_map(|(field, _)| NAMES.iter().find(|name| *name == field).copied())
+        .collect()
+}
+
+/// Every row of `K` taken out and put back in another order, as its own
+/// writes would leave it.
+fn put_again<K: Held>(state: &mut State, how: How, dice: &mut u64) {
+    let mut rows: Vec<K::Row> = state.table::<K>().in_order().cloned().collect();
+    reordered(&mut rows, how, dice);
+    for row in &rows {
+        state.delete::<K>(&K::key(row));
+    }
+    for row in rows {
+        if state.put::<K>(row).is_err() {
+            panic!("a row taken out is put back without a clash");
+        }
+    }
+}
+
 lists!(
+    rest:
     members,
     machines,
     networks,
@@ -88,7 +136,9 @@ lists!(
     images,
     listeners,
     reported,
-    credentials,
+    credentials;
+    held:
+    Accounts,
 );
 
 fn reordered<T>(items: &mut [T], how: How, dice: &mut u64) {
@@ -124,7 +174,7 @@ fn maps_anew(state: &mut proto::State) {
     anew(&mut state.control_applies);
 }
 
-fn maps(state: &proto::State) -> usize {
+fn maps(state: &State) -> usize {
     [
         state.control_builds.len(),
         state.carried.len(),
@@ -194,18 +244,18 @@ fn run(
     steps: usize,
 ) -> Tally {
     let mut tally = Tally::new();
-    let mut state = generator::start(rules, seed);
+    let mut state = State::from(generator::start(rules, seed));
     let mut dice = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     for (at, change) in generator::generated(seed, steps).into_iter().enumerate() {
         let mut after = state.clone();
-        let outcome = apply(&mut after, change.clone());
+        let outcome = apply_to(&mut after, change.clone());
         let want = (
             told(shape, &outcome),
-            canonical::canonical_unordered(unordered, &after),
+            canonical::canonical_unordered(unordered, &adapter::whole(&after)),
         );
         let kind = kind(&change);
         let mut tries: Vec<(&'static str, How)> = Vec::new();
-        for list in LISTS {
+        for list in lists() {
             if length(&state, list) >= 2 {
                 tries.push((list, How::Reversed));
                 tries.push((list, How::Shuffled));
@@ -220,9 +270,10 @@ fn run(
                 How::MapsAnew => maps_anew(&mut other),
                 _ => reorder(&mut other, list, how, &mut dice),
             }
-            let outcome = apply(&mut other, change.clone());
+            let outcome = apply_to(&mut other, change.clone());
             let told_differs = told(shape, &outcome) != want.0;
-            let state_differs = canonical::canonical_unordered(unordered, &other) != want.1;
+            let state_differs =
+                canonical::canonical_unordered(unordered, &adapter::whole(&other)) != want.1;
             let entry = tally.entry((kind.clone(), list, how)).or_default();
             entry.0 += 1;
             entry.1 += usize::from(told_differs);
@@ -236,19 +287,28 @@ fn run(
     tally
 }
 
-fn main() {
-    let steps: usize = std::env::args()
-        .nth(1)
-        .and_then(|steps| steps.parse().ok())
-        .unwrap_or(1_500);
+/// Every kind held as a table is reordered as one: a kind that becomes a
+/// table and is not listed under `held:` would never be put in another
+/// order.
+fn every_held_kind_is_reordered() {
+    for held in proto::HELD_FIELDS {
+        assert!(
+            HELD.contains(held),
+            "{held} is held as a table: list its kind under held: in lists!"
+        );
+    }
+}
+
+fn tallied(seeds: &[u64], rules: &[u32], steps: usize) -> Tally {
+    every_held_kind_is_reordered();
     let shape = canonical::Shape::of(&canonical::descriptors());
     let unordered = shape.unordered();
     let _ = model::Phase::Running;
     let tallies: Vec<Tally> = std::thread::scope(|scope| {
         let (shape, unordered) = (&shape, &unordered);
-        let started: Vec<_> = SEEDS
+        let started: Vec<_> = seeds
             .iter()
-            .flat_map(|seed| RULES.iter().map(move |rules| (*seed, *rules)))
+            .flat_map(|seed| rules.iter().map(move |rules| (*seed, *rules)))
             .map(|(seed, rules)| scope.spawn(move || run(shape, unordered, seed, rules, steps)))
             .collect();
         started
@@ -268,6 +328,15 @@ fn main() {
             }
         }
     }
+    all
+}
+
+fn main() {
+    let steps: usize = std::env::args()
+        .nth(1)
+        .and_then(|steps| steps.parse().ok())
+        .unwrap_or(1_500);
+    let all = tallied(&SEEDS, &RULES, steps);
     let mut deciding: BTreeSet<&'static str> = BTreeSet::new();
     let mut tried_lists: BTreeSet<&'static str> = BTreeSet::new();
     println!("change kind | list | how | tried | outcome otherwise | state otherwise | first");
@@ -282,10 +351,49 @@ fn main() {
         }
     }
     let never: Vec<&&str> = tried_lists.difference(&deciding).collect();
-    let untried: Vec<&&str> = LISTS
-        .iter()
-        .filter(|list| !tried_lists.contains(*list))
+    let untried: Vec<&str> = lists()
+        .into_iter()
+        .filter(|list| !tried_lists.contains(list))
         .collect();
     println!("lists whose order decided nothing: {never:?}");
     println!("lists never long enough to try: {untried:?}");
+}
+
+#[cfg(test)]
+mod tests {
+    use virtax_cluster::proto;
+    use virtax_cluster::state::{Accounts, State};
+
+    #[test]
+    fn the_order_run_runs_and_reorders_every_held_kind() {
+        let all = super::tallied(&[7], &[4], 120);
+        let tried: usize = all.values().map(|(tried, ..)| tried).sum();
+        assert!(tried > 1_000, "the order run tried {tried} reorders");
+        for held in proto::HELD_FIELDS.iter().chain(super::HELD.iter()) {
+            assert!(
+                all.keys().any(|(_, list, _)| list == held),
+                "{held} is held but never reordered: give this test a seed or a length that holds two of its rows"
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_is_put_in_another_order_by_its_own_writes() {
+        let mut state = State::from(proto::State::default());
+        for issuer in ["a", "b", "c"] {
+            let Ok(_) = state.put::<Accounts>(proto::AcmeAccount {
+                issuer: issuer.into(),
+                directory: String::from("https://x.example/dir"),
+                credentials: vec![1],
+            });
+        }
+        let mut dice = 1;
+        super::put_again::<Accounts>(&mut state, super::How::Reversed, &mut dice);
+        let issuers: Vec<String> = state
+            .table::<Accounts>()
+            .in_order()
+            .map(|account| account.issuer.clone())
+            .collect();
+        assert_eq!(issuers, ["c", "b", "a"]);
+    }
 }
