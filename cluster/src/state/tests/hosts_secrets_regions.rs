@@ -1245,7 +1245,17 @@ fn regions_feed_the_memory_layers_they_name() {
                 ..Default::default()
             },
         },
-        |_, _| {},
+        |state| {
+            let mut wanted = crate::state::Derived::default();
+            for row in state.table::<Regions>().in_order() {
+                for layer in &row.region.layers {
+                    wanted
+                        .layers
+                        .add(crate::state::LayerRef::Memory(layer.clone()));
+                }
+            }
+            wanted
+        },
     );
 }
 
@@ -1408,5 +1418,27 @@ fn a_region_report_is_skipped_exactly_when_the_list_skipped_it() {
     assert!(
         skipped > 100 && proposed > 100,
         "{skipped} skipped, {proposed} proposed"
+    );
+}
+
+/// Forgetting a machine's regions takes every row under its keys, a gap in
+/// its ordinals or not, and leaves every other machine's rows where they are.
+#[test]
+fn forgetting_a_machine_s_regions_takes_every_row_of_it_a_gap_or_not() {
+    let mut state = machines(&["m1", "m2"]);
+    for (ordinal, region) in [
+        (0, machine_region("m2", 5, &["b"])),
+        (0, machine_region("m1", 1, &["a"])),
+        (1, machine_region("m1", 2, &["a"])),
+        (1, machine_region("m2", 6, &["b"])),
+        (3, machine_region("m1", 4, &["a"])),
+    ] {
+        let Ok(_) = state.put::<Regions>(Region { ordinal, region });
+    }
+    crate::apply::forget_regions(&mut state, "m1");
+    assert_eq!(state.table::<Regions>().of_machine("m1").count(), 0);
+    assert_eq!(
+        regions_in_order(&state),
+        [(String::from("m2"), 5, 0), (String::from("m2"), 6, 1)]
     );
 }
