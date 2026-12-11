@@ -514,7 +514,10 @@ fn settle(state: &mut State) -> Collected {
 }
 
 fn tell_stranded(state: &mut State) {
-    for machine in machines(state).filter(|machine| stranded(machine)) {
+    for machine in state
+        .table::<Machines>()
+        .by_in_order::<crate::state::MachineStranded>(..)
+    {
         tracing::error!(
             machine = machine.id,
             phase = ?machine.phase(),
@@ -525,10 +528,10 @@ fn tell_stranded(state: &mut State) {
 }
 
 fn forget_asked_on(state: &mut State) {
-    let waiting: HashSet<String> = machines(state)
-        .filter(|machine| {
-            machine.on.is_none() && matches!(machine.wanted(), Phase::Running | Phase::Paused)
-        })
+    let waiting: HashSet<String> = state
+        .table::<Machines>()
+        .by::<crate::state::MachineUnsettled>(..)
+        .filter(|machine| crate::state::waits_for_room(machine))
         .map(|machine| machine.id.clone())
         .collect();
     state
@@ -1127,8 +1130,10 @@ fn device_name(kind: &model::device::Kind) -> &str {
 
 fn remove_network(state: &mut State, change: proto::RemoveNetwork) -> Applied {
     let at = network_at(state, &change.network)?;
-    if machines(state)
-        .any(|machine| nets(machine.shape.as_ref()).any(|net| net.network == change.network))
+    if state
+        .table::<Machines>()
+        .count::<crate::state::MachineNetwork>(&change.network)
+        > 0
     {
         return Err(model::NetworkInUse {
             network: change.network,
@@ -2666,19 +2671,16 @@ fn wanted(machine: &proto::Placed) -> Answer {
 }
 
 fn settle_unplaced(state: &mut State) {
-    let stopping: Vec<String> = machines(state)
-        .filter(|machine| {
-            machine.phase() == Phase::Hibernated
-                && machine.wanted() == Phase::Stopped
-                && machine.on.is_none()
-        })
+    let stopping: Vec<String> = state
+        .table::<Machines>()
+        .by_in_order::<crate::state::MachineHibernatedToStop>(..)
         .map(|machine| machine.id.clone())
         .collect();
     for machine in stopping {
         let _ = stop_hibernated(state, machine);
     }
     let made = state.table::<Machines>().clone();
-    for machine in made.in_order() {
+    for machine in made.by_in_order::<crate::state::MachineUnsettled>(..) {
         let id = machine.id.as_str();
         let stuck = machine.on.is_none()
             || machine.phase() == Phase::Hibernated
@@ -2692,19 +2694,34 @@ fn settle_unplaced(state: &mut State) {
         let need = place::Need::of(machine.shape.as_ref());
         let disks = disks_of(machine);
         let named = state.asked_on.get(id).cloned().unwrap_or_default();
+        let says = |state: &State, why: &str| {
+            state
+                .table::<Machines>()
+                .get(&String::from(id))
+                .is_some_and(|machine| {
+                    machine.on.is_none() && machine.waiting.as_deref() == Some(why)
+                })
+        };
         let _ = match place::to_start(state, &named, need, &disks) {
+            Ok(place::Placing::Waits(why)) if says(state, &why) => Ok(()),
             Ok(placing) => {
                 if matches!(placing, place::Placing::On(_)) {
                     state.asked_on.remove(id);
                 }
                 change_machine(state, id, |machine| placed(machine, placing))
             }
-            Err(_) if named.is_empty() => change_machine(state, id, |machine| {
-                machine.waiting = Some(String::from("no worker has room for it"));
-            }),
-            Err(_) => change_machine(state, id, |machine| {
-                machine.waiting = Some(format!("{named} has no room for it"));
-            }),
+            Err(_) => {
+                let why = if named.is_empty() {
+                    String::from("no worker has room for it")
+                } else {
+                    format!("{named} has no room for it")
+                };
+                if says(state, &why) {
+                    Ok(())
+                } else {
+                    change_machine(state, id, |machine| machine.waiting = Some(why))
+                }
+            }
         };
     }
 }
@@ -3391,14 +3408,11 @@ fn remove_point(state: &mut State, change: proto::RemovePoint) -> Applied {
 }
 
 fn refers_to_secret(state: &State, secret: &model::SecretRef) -> bool {
-    machines(state).any(|machine| {
-        let Some(environment) = machine.inside.as_ref().and_then(|inside| inside.environment.as_ref()) else {
-            return false;
-        };
-        environment.env.values().any(|value| {
-            matches!(&value.env_value, Some(model::env_value::EnvValue::Secret(named)) if named == secret)
-        }) || environment.files.iter().any(|file| file.secret.as_ref() == Some(secret))
-    }) || registries::refers_to(state, secret)
+    state
+        .table::<Machines>()
+        .count::<crate::state::MachineSecret>(&(secret.store.clone(), secret.name.clone()))
+        > 0
+        || registries::refers_to(state, secret)
         || state
             .certificates
             .iter()
@@ -3418,13 +3432,10 @@ fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {
         .secrets
         .iter()
         .any(|name| refers_to_secret(state, &named(name)))
-        || machines(state).any(|machine| {
-            machine
-                .inside
-                .as_ref()
-                .and_then(|inside| inside.environment.as_ref())
-                .is_some_and(|environment| environment.env_from.contains(&store.id))
-        })
+        || state
+            .table::<Machines>()
+            .count::<crate::state::MachineEnvFrom>(&store.id)
+            > 0
 }
 
 fn store_mut(kept: &mut proto::KeptStore) -> &mut model::SecretStore {
@@ -3993,8 +4004,9 @@ fn stop_unstartable(state: &mut State) {
         .iter()
         .filter_map(|point| Some((point.id.clone(), point.failed.clone()?)))
         .collect();
-    let starting: Vec<(String, String)> = machines(state)
-        .filter(|machine| machine.phase() == Phase::Stopped && machine.wanted() == Phase::Running)
+    let starting: Vec<(String, String)> = state
+        .table::<Machines>()
+        .by_in_order::<crate::state::MachineStartingFrom>(..)
         .filter_map(|machine| Some((machine.id.clone(), machine.from.clone()?)))
         .collect();
     for (id, from) in starting {

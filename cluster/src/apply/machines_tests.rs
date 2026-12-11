@@ -686,3 +686,38 @@ fn a_change_that_writes_a_machine_in_place_answers_the_machine_as_it_wrote_it() 
         }),
     );
 }
+
+#[test]
+fn a_pass_that_stops_a_hibernated_machine_places_one_waiting_where_room_is_free() {
+    let mut state = cluster();
+    done(made_on(&mut state, "mch_z", None, "w1"));
+    by_w1(&mut state, 1, transition("mch_z", model::Phase::Running));
+    done(made_on(&mut state, "mch_h", None, "w1"));
+    held::change_of(&mut state, "mch_h", |machine| {
+        machine.set_phase(model::Phase::Hibernated);
+        machine.set_wanted(model::Phase::Stopped);
+        machine.on = None;
+    });
+    held::change_of(&mut state, "mch_z", |machine| {
+        machine.on = None;
+        machine.waiting = Some(String::from("no worker has room for it"));
+    });
+    done(apply_to(
+        &mut state,
+        change(Change::Health(proto::FoundHealth {
+            node: String::from("w1"),
+            found: proto::Found::Alive as i32,
+        })),
+    ));
+    let stopped = machine_of(&state, "mch_h").expect("h").clone();
+    assert_eq!(
+        (stopped.phase(), stopped.on),
+        (model::Phase::Stopped, None),
+        "the pass stops the hibernated machine"
+    );
+    assert_eq!(
+        on(&state, "mch_z").as_deref(),
+        Some("w1"),
+        "and in the same pass places the machine waiting, w1 having room for it"
+    );
+}
