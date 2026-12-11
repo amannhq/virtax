@@ -810,8 +810,15 @@ fn a_settle_with_nothing_to_change_touches_nothing() {
     );
     assert!(matches!(noted.outcome, Outcome::Done(_)));
     assert!(
-        noted.touched.is_empty(),
+        noted.touched.of::<Hosts>().is_none()
+            && noted.touched.of::<Zones>().is_none()
+            && noted.touched.of::<Certificates>().is_none(),
         "the settle that follows a change of no host touches no host, zone or certificate"
+    );
+    assert_eq!(
+        noted.touched.kinds().collect::<Vec<_>>(),
+        ["networks"],
+        "the network made is the one row touched"
     );
     let after = State::decode(&state.encode()).expect("reads");
     let expected = State::decode(&before).expect("reads");

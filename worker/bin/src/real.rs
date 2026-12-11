@@ -3326,7 +3326,7 @@ mod tests {
         for change in 0..CHANGES {
             let mut places: Vec<cluster::Segment> = agreed.segments().iter().cloned().collect();
             places[change].at += 1 << 40;
-            agreed = Agreed::from_ordered(agreed.rest(), places);
+            agreed.list_places_anew(places);
             let state = Arc::new(agreed.clone());
             for _ in 0..MACHINES {
                 let view = shared_view(&made, Arc::clone(&state), |state| {

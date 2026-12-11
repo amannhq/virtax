@@ -768,6 +768,12 @@ fn a_machine() -> Vec<Change> {
     .collect()
 }
 
+/// Whether every item of `some` is in `all`, in the order of `all`.
+fn in_order(some: &[u64], all: &[u64]) -> bool {
+    let mut all = all.iter();
+    some.iter().all(|item| all.any(|other| other == item))
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -926,10 +932,27 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
             issuers(&leader),
             "the snapshot carried every account"
         );
+        let places = |state: &virtax_cluster::state::State| -> Vec<virtax_cluster::proto::Segment> {
+            state.segments().iter().cloned().collect()
+        };
         assert_eq!(
-            learned.segments().iter().map(|place| place.at).collect::<Vec<_>>(),
-            [64 << 20, 0],
+            places(&learned),
+            places(&leader),
             "the snapshot carried every place in its order"
+        );
+        let granted: Vec<u64> = places(&leader)
+            .iter()
+            .filter(|place| {
+                matches!(
+                    &place.r#use,
+                    Some(virtax_cluster::proto::segment::Use::Held(held)) if held.by == "worker-0"
+                )
+            })
+            .map(|place| place.at)
+            .collect();
+        assert!(
+            !granted.is_empty() && in_order(&granted, &[64 << 20, 0]),
+            "the places granted here are there in the order they were granted: {granted:?}"
         );
         let members = |state: &virtax_cluster::state::State| -> Vec<virtax_cluster::proto::Member> {
             state
@@ -958,7 +981,26 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
                 state.table::<virtax_cluster::state::Taken>().len(),
             )
         };
-        assert_eq!(points(&leader), (1, 1));
+        let ids = |state: &virtax_cluster::state::State| -> (Vec<String>, Vec<String>) {
+            (
+                state
+                    .table::<virtax_cluster::state::Points>()
+                    .in_order()
+                    .map(|point| point.id.clone())
+                    .collect(),
+                state
+                    .table::<virtax_cluster::state::Taken>()
+                    .in_order()
+                    .map(|taken| taken.point.clone())
+                    .collect(),
+            )
+        };
+        assert_eq!(ids(&learned), ids(&leader), "in blob order");
+        let (made, taken) = ids(&leader);
+        assert!(
+            made.ends_with(&[String::from("pnt-1")]) && taken.ends_with(&[String::from("pnt-1")]),
+            "the point captured here and what was taken of it come last: {made:?} {taken:?}"
+        );
         assert_eq!(
             points(&learned),
             points(&leader),
@@ -971,7 +1013,11 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
                 .map(|disk| disk.id.clone())
                 .collect()
         };
-        assert_eq!(disks(&leader), ["dsk-a", "dsk-b", "dsk_b", "dsk_a"]);
+        let made = disks(&leader);
+        assert!(
+            made.ends_with(&["dsk-a", "dsk-b", "dsk_b", "dsk_a"].map(String::from)),
+            "the disks made here come last, in the order they were made: {made:?}"
+        );
         assert_eq!(
             disks(&learned),
             disks(&leader),

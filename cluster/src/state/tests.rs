@@ -1850,14 +1850,6 @@ fn a_state_is_made_only_from_a_literal_but_where_listed() {
             "a test's rest, with its machines put after",
         ),
         (
-            "cluster/src/apply/pool_tests.rs",
-            "a rest built a field at a time",
-        ),
-        (
-            "cluster/src/apply/pool/collect_once_tests.rs",
-            "a pass of f18a98c6 that took the rest alone",
-        ),
-        (
             "cluster/src/raft/machine/versions_tests.rs",
             "a start rest, applied to two ways",
         ),
@@ -1866,16 +1858,8 @@ fn a_state_is_made_only_from_a_literal_but_where_listed() {
             "a test's rest, with its machines put after",
         ),
         (
-            "worker/bin/src/link/gone_tests.rs",
-            "a rest built a field at a time",
-        ),
-        (
             "worker/bin/src/machines_held.rs",
             "a test's rest, with its machines put after",
-        ),
-        (
-            "worker/bin/src/real_judged_tests.rs",
-            "rests built by helpers",
         ),
     ];
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))

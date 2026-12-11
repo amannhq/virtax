@@ -97,11 +97,22 @@ fn a_change_of_a_disk_touches_its_row_and_no_other() {
         }),
     );
     let after = disk_at(&state, "dsk_a").cloned().expect("the disk");
-    assert_eq!(noted.touched.kinds().collect::<Vec<_>>(), ["disks"]);
+    assert_eq!(
+        noted.touched.kinds().collect::<Vec<_>>(),
+        ["disks", "volumes"]
+    );
     let Some(Rows::Changed(changed)) = noted.touched.of::<Disks>() else {
         panic!("the disk's row is touched: {:?}", noted.touched);
     };
     assert_eq!(changed.len(), 1, "{changed:?}");
+    let Some(Rows::Changed(volumes)) = noted.touched.of::<Volumes>() else {
+        panic!("the disk's volume is touched: {:?}", noted.touched);
+    };
+    assert_eq!(
+        volumes.keys().collect::<Vec<_>>(),
+        [&String::from("dsk_a")],
+        "of the volumes, only this disk's"
+    );
     let wrote = changed.get(&String::from("dsk_a")).expect("its row");
     let Wrote {
         before: Some(was),
