@@ -1100,6 +1100,9 @@ mod fourth_tests;
 mod fifth_tests;
 
 #[cfg(test)]
+mod kept_rows_tests;
+
+#[cfg(test)]
 mod replay_tests;
 
 #[cfg(test)]

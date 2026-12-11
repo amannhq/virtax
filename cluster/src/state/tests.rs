@@ -1640,6 +1640,7 @@ mod indexes;
 mod keeper;
 mod kept_logs;
 pub(super) mod keys;
+mod killed;
 mod members;
 mod paired;
 mod taken;
