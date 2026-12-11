@@ -2286,6 +2286,7 @@ impl Log {
             if round + 1 == ROUNDS {
                 self.covered_volumes_out_of_key_order();
                 self.covered_waiting_start(&machine, &on);
+                self.covered_failed_disk_under_ready_point();
             }
         }
     }
@@ -2308,6 +2309,68 @@ impl Log {
             machine: String::from(machine),
             on: String::from(other),
         }));
+    }
+
+    /// A point captured with its disk, the disk told failed before the
+    /// point is whole and kept: the point made ready makes its disk ready
+    /// too, failed as it is (apply.rs `settle_points`).
+    fn covered_failed_disk_under_ready_point(&mut self) {
+        let on = WORKERS[0];
+        let disk = format!("d{}", self.disks);
+        let i = self.whole_disk(&disk, on);
+        let machine = self.running_from(&disk, on);
+        let live = disk_layer(&format!("{disk}-live"));
+        let written = self.own_places(i, 9, 1);
+        self.grant_these(live.clone(), on, written.clone());
+        let point = String::from("fpoint");
+        self.push(C::CaptureMachine(proto::CaptureMachine {
+            machine,
+            point: point.clone(),
+            disks: vec![proto::CapturedDisk {
+                name: String::from("boot"),
+                disk: format!("{point}-boot"),
+                live: format!("{point}-live"),
+            }],
+            ..Default::default()
+        }));
+        let memory = format!("{point}-mem");
+        let in_memory = self.own_places(i, 10, 1);
+        self.grant_these(memory_layer(&memory), on, in_memory.clone());
+        self.report(Reported::Taken(proto::TakenHere {
+            point: point.clone(),
+            of: Some(proto::Taken {
+                memory: vec![proto::MemoryRegion {
+                    at: 0,
+                    size: 1 << 30,
+                    layers: vec![memory.clone()],
+                }],
+                disks: Vec::new(),
+            }),
+            machine: String::new(),
+        }));
+        self.report(Reported::Failed(proto::reported::Failed {
+            failed: format!("{point}-boot"),
+            why: String::from("could not be made"),
+        }));
+        for (layer, places) in [(memory_layer(&memory), in_memory), (live, written)] {
+            self.stamped(
+                on,
+                Reported::Whole(layer),
+                Some(proto::Places {
+                    places: places.iter().map(Log::at).collect(),
+                }),
+            );
+        }
+        let kept = state_layer(&point);
+        let places = self.own_places(i, 11, 1);
+        self.grant_these(kept, on, places.clone());
+        self.stamped(
+            on,
+            Reported::Kept(point),
+            Some(proto::Places {
+                places: places.iter().map(Log::at).collect(),
+            }),
+        );
     }
 
     /// `on` alive, a member that takes machines, with room for any.
