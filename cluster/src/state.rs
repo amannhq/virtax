@@ -310,11 +310,18 @@ impl State {
         rest: proto::State,
         segments: impl IntoIterator<Item = proto::Segment>,
     ) -> Self {
-        let state = Self::from(rest);
-        Self {
-            tables: state.tables.with_places(segments.into_iter().collect()),
-            ..state
-        }
+        let mut state = Self::from(rest);
+        state.list_places_anew(segments);
+        state
+    }
+
+    /// Lists the pool's places anew as `segments`, in their order, each at
+    /// its position among them, and notes them taken in whole: for a tool or
+    /// a test that puts the places in another order, never for applying a
+    /// change, which only lists a place last or writes one where it stands.
+    pub fn list_places_anew(&mut self, segments: impl IntoIterator<Item = proto::Segment>) {
+        self.tables = std::mem::take(&mut self.tables).with_places(segments.into_iter().collect());
+        self.touched.places_whole();
     }
 }
 
