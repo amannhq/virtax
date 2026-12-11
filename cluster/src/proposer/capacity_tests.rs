@@ -299,7 +299,7 @@ fn joined_worker() -> State {
 }
 
 fn record(state: &mut State, usage: &crate::proto::Usage) -> bool {
-    let member = crate::state::members::member_at(&state, 0).clone();
+    let member = crate::state::members::member_at(state, 0).clone();
     let Some(capacity) = capacity_told(&member, None, &Default::default(), "w", usage) else {
         return false;
     };
