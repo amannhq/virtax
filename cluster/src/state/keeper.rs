@@ -58,8 +58,9 @@ enum Taking {
     FromKeyOrder,
     /// Any, each kind's rows in the order of their keys whatever order the
     /// state they were kept from had them in: for the tests of rules below
-    /// [`KEY_ORDER`], which compare each kind's rows as a set.
-    #[cfg(test)]
+    /// [`KEY_ORDER`], which compare each kind's rows as a set, and for the
+    /// power-cut rig, which keeps their logs.
+    #[cfg(any(test, feature = "keeper-rig"))]
     InKeyOrder,
 }
 
@@ -70,9 +71,9 @@ const JOURNAL: u64 = 64 << 20;
 /// The position a keep stands for: the last entry applied, and the
 /// membership as of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct KeptAt {
-    pub(crate) applied: Option<LogIdOf<Types>>,
-    pub(crate) membership: StoredMembershipOf<Types>,
+pub struct KeptAt {
+    pub applied: Option<LogIdOf<Types>>,
+    pub membership: StoredMembershipOf<Types>,
 }
 
 /// What a keep wrote.
@@ -145,6 +146,9 @@ pub(crate) struct Keeper {
     kinds: BTreeMap<&'static str, Keyspace>,
     #[cfg(test)]
     fail_before_commit: bool,
+    /// How a keep's write is made durable before it is said kept: synced,
+    /// but for the power-cut rig's seeded fault.
+    durability: PersistMode,
 }
 
 fn io(error: fjall::Error) -> io::Error {
@@ -197,6 +201,7 @@ impl Keeper {
             database,
             meta,
             kinds,
+            durability: PersistMode::SyncAll,
             #[cfg(test)]
             fail_before_commit: false,
         })
@@ -243,7 +248,7 @@ impl Keeper {
         touched: &Touched,
         state: &State,
     ) -> io::Result<Wrote> {
-        let mut batch = self.database.batch().durability(Some(PersistMode::SyncAll));
+        let mut batch = self.database.batch().durability(Some(self.durability));
         let mut writing = Writing {
             kinds: &self.kinds,
             batch: &mut batch,
@@ -273,6 +278,13 @@ impl Keeper {
     #[cfg(test)]
     pub(crate) fn failing(&mut self) {
         self.fail_before_commit = true;
+    }
+
+    /// Makes the next keeps say they are kept before their write is synced:
+    /// the power-cut rig's seeded fault, which its run must find.
+    #[cfg(feature = "keeper-rig")]
+    pub(crate) fn unsynced(&mut self) {
+        self.durability = PersistMode::Buffer;
     }
 
     /// Writes what the memtables hold into the store's tables, for the
@@ -315,7 +327,7 @@ impl Keeper {
     /// [`Keeper::read`] at any rules, each kind's rows in the order of their
     /// keys whatever order the state that was kept had them in: equal to that
     /// state only when each kind's rows are compared as a set.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "keeper-rig"))]
     pub(crate) fn read_in_key_order(&self) -> Result<Option<(KeptAt, State)>, StoreUnreadable> {
         self.read_taking(Taking::InKeyOrder)
     }
@@ -339,7 +351,7 @@ impl Keeper {
                 return Err(StoreUnreadable::BeforeKeyOrder { rules });
             }
             Taking::FromKeyOrder => {}
-            #[cfg(test)]
+            #[cfg(any(test, feature = "keeper-rig"))]
             Taking::InKeyOrder => {}
         }
         for field in KEPT {

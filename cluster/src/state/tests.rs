@@ -1947,6 +1947,111 @@ fn the_dev_only_features_are_turned_on_by_dev_dependencies_alone() {
     );
 }
 
+/// Every place the workspace turns on the cluster crate's `keeper-rig`
+/// feature, read from cargo's own account of its packages (`cargo
+/// metadata`): a dependency on the crate with it, a feature of any package
+/// that turns it on (a default included), a target that requires it.
+fn keeper_rig_turned_on(metadata: &serde_json::Value) -> Vec<String> {
+    let each = |value: &serde_json::Value, field: &str| -> Vec<serde_json::Value> {
+        value[field].as_array().cloned().unwrap_or_default()
+    };
+    let mut found = Vec::new();
+    for package in each(metadata, "packages") {
+        let name = package["name"].as_str().unwrap_or_default();
+        for dependency in each(&package, "dependencies") {
+            if dependency["name"] == "virtax-cluster"
+                && each(&dependency, "features")
+                    .iter()
+                    .any(|feature| feature == "keeper-rig")
+            {
+                found.push(format!("{name} depends on virtax-cluster with it"));
+            }
+        }
+        for (feature, turns) in package["features"].as_object().into_iter().flatten() {
+            for turned in turns.as_array().into_iter().flatten() {
+                if turned
+                    .as_str()
+                    .is_some_and(|turned| turned.ends_with("keeper-rig"))
+                {
+                    found.push(format!("{name}'s feature {feature} turns it on"));
+                }
+            }
+        }
+        for target in each(&package, "targets") {
+            if each(&target, "required-features")
+                .iter()
+                .any(|feature| feature == "keeper-rig")
+            {
+                found.push(format!(
+                    "{name}'s target {} requires it",
+                    target["name"].as_str().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// The cluster crate's `keeper-rig` feature, which lets a program outside
+/// the crate reach the keeper, is turned on by nothing but the power-cut
+/// rig, the one example that requires it: turned on anywhere else it would
+/// be unified into every program's plain build. Read from `cargo metadata`,
+/// not from the manifests' text, so that no spelling of a manifest passes
+/// it by.
+#[test]
+fn the_keeper_rig_feature_is_required_by_the_power_cut_example_alone() {
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("cargo metadata runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cargo metadata's JSON");
+    let cluster = metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|package| package["name"] == "virtax-cluster")
+        .expect("the cluster crate");
+    assert_eq!(
+        cluster["features"]["keeper-rig"],
+        serde_json::json!([]),
+        "the feature is declared and turns nothing else on"
+    );
+    assert_eq!(
+        keeper_rig_turned_on(&metadata),
+        ["virtax-cluster's target powercut requires it"]
+    );
+}
+
+#[test]
+fn the_keeper_rig_feature_is_found_wherever_else_cargo_says_it_is_on() {
+    let leaks = [
+        serde_json::json!({"packages": [{"name": "virtax-control", "dependencies": [
+            {"name": "virtax-cluster", "rename": "cluster", "features": ["keeper-rig"]}]}]}),
+        serde_json::json!({"packages": [{"name": "virtax-cluster", "features": {
+            "default": ["keeper-rig"], "keeper-rig": []}}]}),
+        serde_json::json!({"packages": [{"name": "virtax-control", "features": {
+            "testing": ["cluster?/keeper-rig"]}}]}),
+        serde_json::json!({"packages": [{"name": "virtax-cluster", "targets": [
+            {"name": "same", "required-features": ["keeper-rig"]}]}]}),
+    ];
+    for leak in leaks {
+        assert_eq!(keeper_rig_turned_on(&leak).len(), 1, "not found: {leak}");
+    }
+}
+
 #[test]
 fn the_dev_only_features_are_found_wherever_else_a_manifest_turns_one_on() {
     for feature in DEV_ONLY {
