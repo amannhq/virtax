@@ -81,14 +81,86 @@ fn kind(change: &proto::Change) -> String {
 struct Run {
     marks: Vec<u8>,
     done: std::collections::BTreeMap<String, (usize, usize)>,
+    taken: std::collections::BTreeSet<String>,
     last: adapter::Whole,
 }
 
-fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change]) -> Run {
+/// Each variant of a oneof, as `message.oneof=field`, that `message` or
+/// anything inside it takes.
+fn variants_taken(
+    message: &prost_reflect::DynamicMessage,
+    into: &mut std::collections::BTreeSet<String>,
+) {
+    use prost_reflect::{ReflectMessage, Value};
+    let descriptor = message.descriptor();
+    for oneof in descriptor.oneofs().filter(|oneof| !oneof.is_synthetic()) {
+        for field in oneof.fields().filter(|field| message.has_field(field)) {
+            into.insert(format!(
+                "{}.{}={}",
+                descriptor.full_name(),
+                oneof.name(),
+                field.name()
+            ));
+        }
+    }
+    for (_, value) in message.fields() {
+        let inner: Vec<&prost_reflect::DynamicMessage> = match value {
+            Value::Message(inner) => vec![inner],
+            Value::List(items) => items.iter().filter_map(Value::as_message).collect(),
+            Value::Map(entries) => entries.values().filter_map(Value::as_message).collect(),
+            _ => Vec::new(),
+        };
+        for inner in inner {
+            variants_taken(inner, into);
+        }
+    }
+}
+
+/// Every variant of every oneof a change can hold, at any depth, as
+/// `message.oneof=field`: the kinds of change and of report, and every
+/// choice inside them, read from the protocol's descriptors.
+fn every_variant(change: &prost_reflect::MessageDescriptor) -> std::collections::BTreeSet<String> {
+    fn walk(
+        message: &prost_reflect::MessageDescriptor,
+        seen: &mut std::collections::BTreeSet<String>,
+        found: &mut std::collections::BTreeSet<String>,
+    ) {
+        if !seen.insert(message.full_name().to_owned()) {
+            return;
+        }
+        for oneof in message.oneofs().filter(|oneof| !oneof.is_synthetic()) {
+            for field in oneof.fields() {
+                found.insert(format!(
+                    "{}.{}={}",
+                    message.full_name(),
+                    oneof.name(),
+                    field.name()
+                ));
+            }
+        }
+        for field in message.fields() {
+            if let prost_reflect::Kind::Message(inner) = field.kind() {
+                walk(&inner, seen, found);
+            }
+        }
+    }
+    let mut found = std::collections::BTreeSet::new();
+    walk(change, &mut Default::default(), &mut found);
+    found
+}
+
+fn run(
+    shape: &canonical::Shape,
+    described: &prost_reflect::MessageDescriptor,
+    seed: u64,
+    rules: u32,
+    changes: &[proto::Change],
+) -> Run {
     let mut state = adapter::hold_whole(&generator::start(rules, seed));
     let mut chain = [0u8; 32];
     let mut marks = Vec::with_capacity(changes.len() * 4);
     let mut done = std::collections::BTreeMap::new();
+    let mut taken = std::collections::BTreeSet::new();
     for change in changes {
         let tally: &mut (usize, usize) = done.entry(kind(change)).or_default();
         let mut next = Sha256::new();
@@ -96,6 +168,12 @@ fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change
         match adapter::apply(&mut state, change.clone()) {
             Outcome::Done(answer) => {
                 tally.0 += 1;
+                let bytes = prost::Message::encode_to_vec(change);
+                variants_taken(
+                    &prost_reflect::DynamicMessage::decode(described.clone(), bytes.as_slice())
+                        .expect("a change reads as itself"),
+                    &mut taken,
+                );
                 next.update(b"done");
                 next.update(answer.type_name.as_bytes());
                 next.update(canonical::canonical_message(
@@ -123,6 +201,7 @@ fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change
     Run {
         marks,
         done,
+        taken,
         last: adapter::whole(&state),
     }
 }
@@ -133,19 +212,24 @@ fn name(seed: u64, rules: u32) -> String {
 
 #[test]
 fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() {
-    let shape = canonical::Shape::of(&canonical::descriptors());
+    let pool = canonical::descriptors();
+    let shape = canonical::Shape::of(&pool);
+    let described = pool
+        .get_message_by_name("virtax.cluster.Change")
+        .expect("the protocol has its change");
     let writing = std::env::var_os(WRITE).map(std::path::PathBuf::from);
+    let mut taken = std::collections::BTreeSet::new();
     let mut differ = Vec::new();
     let mut tally: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
     let runs: Vec<(u64, u32, Vec<proto::Change>, Run)> = std::thread::scope(|scope| {
-        let shape = &shape;
+        let (shape, described) = (&shape, &described);
         let started: Vec<_> = SEEDS
             .iter()
             .flat_map(|seed| RULES.iter().map(move |rules| (*seed, *rules)))
             .map(|(seed, rules)| {
                 scope.spawn(move || {
                     let changes = generator::generated(seed, steps(seed));
-                    let ran = run(shape, seed, rules, &changes);
+                    let ran = run(shape, described, seed, rules, &changes);
                     (seed, rules, changes, ran)
                 })
             })
@@ -157,6 +241,7 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
     });
     for (seed, rules, changes, ran) in runs {
         {
+            taken.extend(ran.taken.iter().cloned());
             for (kind, (done, refused)) in &ran.done {
                 let all = tally.entry(kind.clone()).or_default();
                 all.0 += done;
@@ -231,6 +316,39 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
     assert!(
         never_refused.is_empty(),
         "kinds of change made but never refused in any run, and not listed as kinds no state refuses: {never_refused:?}"
+    );
+    let every = every_variant(&described);
+    let never_taken: Vec<&String> = every
+        .iter()
+        .filter(|variant| {
+            !taken.contains(*variant)
+                && !generator::NESTED_NOT_MADE
+                    .iter()
+                    .any(|(listed, _)| listed == variant)
+        })
+        .collect();
+    assert!(
+        never_taken.is_empty(),
+        "choices a change can hold that no change that went through took: {never_taken:?}"
+    );
+    let listed_and_taken: Vec<&str> = generator::NESTED_NOT_MADE
+        .iter()
+        .map(|(listed, _)| *listed)
+        .filter(|listed| taken.contains(*listed) || !every.contains(*listed))
+        .collect();
+    assert!(
+        listed_and_taken.is_empty(),
+        "choices listed as never made that are taken, or that no change can hold: {listed_and_taken:?}"
+    );
+    println!(
+        "virtax-try: {} choices of {} oneofs a change can hold, {} taken by a change that went through",
+        every.len(),
+        every
+            .iter()
+            .map(|variant| variant.split('=').next().unwrap_or_default())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        every.intersection(&taken).count()
     );
 }
 

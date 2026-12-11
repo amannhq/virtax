@@ -1859,6 +1859,19 @@ impl Log {
         }
     }
 
+    /// An allocation of a port from a range of them.
+    fn ranged_allocation(&self) -> proto::Allocation {
+        proto::Allocation {
+            port: Some(model::PortOrRange {
+                port_or_range: Some(model::port_or_range::PortOrRange::Ports(model::PortRange {
+                    from: 3000,
+                    to: 3015,
+                })),
+            }),
+            ..self.allocation()
+        }
+    }
+
     fn issuer(&self) -> proto::IssuerChosen {
         proto::IssuerChosen {
             name: String::from("issuer"),
@@ -2144,6 +2157,27 @@ pub const NEVER_REFUSED: &[(&str, &str)] = &[
     ),
 ];
 
+/// The choices inside a change that no change the generator makes takes in
+/// one that goes through, each as `message.oneof=field`, with why.
+#[allow(
+    dead_code,
+    reason = "read by same_state alone of the generator's users"
+)]
+pub const NESTED_NOT_MADE: &[(&str, &str)] = &[
+    (
+        "virtax.cluster.Segment.use=free",
+        "a change names a place by its pool and offset; what the place is used for is the state's, and no change's is read",
+    ),
+    (
+        "virtax.cluster.Segment.use=held",
+        "a change names a place by its pool and offset; what the place is used for is the state's, and no change's is read",
+    ),
+    (
+        "virtax.cluster.Segment.use=sealed",
+        "a change names a place by its pool and offset; what the place is used for is the state's, and no change's is read",
+    ),
+];
+
 /// How many times the coverage that ends every log goes round its kinds of
 /// change.
 const ROUNDS: u64 = 3;
@@ -2166,7 +2200,7 @@ impl Log {
             self.covered_disks(round);
             let (machine, on) = self.covered_machine(round);
             self.covered_machine_changes(round, &machine, &on);
-            self.covered_secrets(round);
+            self.covered_secrets(round, &machine);
             self.covered_ports(round, &machine);
             self.covered_gateways(round, &machine);
             self.covered_zones_and_hosts(round, &machine, &on);
@@ -2260,6 +2294,12 @@ impl Log {
             node: node("w8"),
             cpus: 4,
             memory_total: 8 << 30,
+            overcommit: Some(proto::Overcommit {
+                most: Some(match round % 2 {
+                    0 => proto::overcommit::Most::Disabled(true),
+                    _ => proto::overcommit::Most::Times(1.5),
+                }),
+            }),
             segment: 64 << 20,
             pool: vec![proto::PoolStretch {
                 pool: String::from(POOLS[0]),
@@ -2621,6 +2661,36 @@ impl Log {
             ..Default::default()
         }));
         self.captured.push((point.clone(), String::from(on)));
+        let from_point = self.machines;
+        self.machines += 1;
+        self.push(C::CopyDisk(proto::CopyDisk {
+            id: format!("{point}-copy"),
+            made: None,
+            disk: format!("{point}-boot"),
+            described: None,
+            live: format!("{point}-copylive"),
+            source_live: format!("{point}-live"),
+        }));
+        self.push(C::CreateMachine(proto::CreateMachine {
+            id: format!("m{from_point}"),
+            made: None,
+            start: Some(model::Start {
+                from: Some(model::start::From::Point(model::FromPoint {
+                    point: point.clone(),
+                    disk: format!("{point}-copy"),
+                })),
+            }),
+            described: None,
+            devices: vec![proto::NewDevice {
+                kind: Some(proto::new_device::Kind::Net(proto::NewNet {
+                    name: String::from("eth0"),
+                    network: String::from("n1"),
+                    address: format!("10.4.{round}.{}", 2 + from_point % 200),
+                    ..Default::default()
+                })),
+            }],
+            on: String::from(on),
+        }));
         self.push(C::RemovePoint(proto::RemovePoint { point }));
         self.push(C::WakeMachine(proto::WakeMachine {
             machine: m(),
@@ -2652,27 +2722,83 @@ impl Log {
         }
     }
 
-    fn covered_secrets(&mut self, round: u64) {
+    fn covered_secrets(&mut self, round: u64, machine: &str) {
         let id = self.another(STORES);
         let store = format!("s{id}");
+        let sealed = |names: &[&str], value: u8| -> std::collections::HashMap<String, Vec<u8>> {
+            names
+                .iter()
+                .map(|name| (String::from(*name), vec![value; 12]))
+                .collect()
+        };
         self.push(C::CreateStore(proto::CreateStore {
             id: store.clone(),
             made: self.time(),
-            sealed: [(String::from("CERT"), vec![1; 12])].into_iter().collect(),
+            sealed: sealed(&["CERT", "OLD"], 1),
             described: None,
         }));
         for target in [store.clone(), String::from("nostore")] {
             self.push(C::SetAllSecrets(proto::SetAllSecrets {
                 store: target,
-                sealed: [
-                    (String::from("CERT"), vec![2 + round as u8; 12]),
-                    (String::from("KEY"), vec![3; 12]),
-                ]
-                .into_iter()
-                .collect(),
+                sealed: sealed(&["CERT", "KEY"], 2 + round as u8),
                 made: self.time(),
             }));
         }
+        let secret = |name: &str| model::SecretRef {
+            store: store.clone(),
+            name: String::from(name),
+        };
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            String::from("TOKEN"),
+            model::EnvValue {
+                env_value: Some(model::env_value::EnvValue::Secret(secret("KEY"))),
+            },
+        );
+        self.push(C::SetEnvironment(proto::SetEnvironment {
+            machine: String::from(machine),
+            environment: Some(model::Environment {
+                env,
+                ..Default::default()
+            }),
+        }));
+        self.push(C::SetAllSecrets(proto::SetAllSecrets {
+            store: store.clone(),
+            sealed: sealed(&["CERT"], 9),
+            made: self.time(),
+        }));
+        self.push(C::RemoveSecret(proto::RemoveSecret {
+            secret: Some(secret("KEY")),
+        }));
+        self.push(C::RemoveStore(proto::RemoveStore {
+            store: store.clone(),
+        }));
+        self.push(C::SetEgress(proto::SetEgress {
+            machine: String::from(machine),
+            net: String::from("eth0"),
+            egress: Some(model::Egress {
+                egress: Some(model::egress::Egress::Rules(model::Rules {
+                    rules: vec![model::Rule {
+                        action: model::rule::Action::Allow as i32,
+                        to: format!("10.{}.0.0/16", 9 + round),
+                        protocol: Some(model::rule::Protocol::Tcp as i32),
+                        ports: vec![
+                            model::PortOrRange {
+                                port_or_range: Some(model::port_or_range::PortOrRange::Port(443)),
+                            },
+                            model::PortOrRange {
+                                port_or_range: Some(model::port_or_range::PortOrRange::Ports(
+                                    model::PortRange {
+                                        from: 8000,
+                                        to: 8099,
+                                    },
+                                )),
+                            },
+                        ],
+                    }],
+                })),
+            }),
+        }));
     }
 
     fn covered_ports(&mut self, round: u64, machine: &str) {
@@ -2682,13 +2808,17 @@ impl Log {
             port: 8080 + round as u32,
         };
         let mut ports = Vec::new();
-        for _ in 0..2 {
+        for ranged in [false, true] {
             let id = self.another(PORTS);
             let port = format!("port{id}");
+            let ask = match ranged {
+                true => self.ranged_allocation(),
+                false => self.allocation(),
+            };
             self.push(C::AllocatePort(proto::AllocatePort {
                 id: port.clone(),
                 made: self.time(),
-                ask: Some(self.allocation()),
+                ask: Some(ask),
                 to: Some(target("eth0")),
                 from: None,
                 described: None,
@@ -2704,7 +2834,10 @@ impl Log {
             }));
             self.push(C::PointPort(proto::PointPort {
                 port: which.clone(),
-                to: Some(target("eth0")),
+                to: Some(proto::Target {
+                    port: 9000 + round as u32,
+                    ..target("eth0")
+                }),
             }));
             self.push(C::AllowPort(proto::AllowPort {
                 port: which,
@@ -2746,7 +2879,7 @@ impl Log {
         self.push(C::CreateGateway(proto::CreateGateway {
             id: format!("gw{second}"),
             made: self.time(),
-            ask: Some(self.allocation()),
+            ask: Some(self.ranged_allocation()),
             to: Some(String::from(machine)),
             from: None,
             keys: Vec::new(),
@@ -2775,10 +2908,12 @@ impl Log {
                 gateway: which.clone(),
                 described,
             }));
-            self.push(C::PointGateway(proto::PointGateway {
-                gateway: which.clone(),
-                to: Some(String::from(machine)),
-            }));
+            for to in [None, Some(String::from(machine))] {
+                self.push(C::PointGateway(proto::PointGateway {
+                    gateway: which.clone(),
+                    to,
+                }));
+            }
             self.push(C::AllowGateway(proto::AllowGateway {
                 gateway: which.clone(),
                 from: Some(model::AddressBlocks {
@@ -2980,6 +3115,54 @@ impl Log {
                 described,
             }));
         }
+        let store = format!("s{}", self.made[STORES].saturating_sub(1));
+        let secret = || model::SecretRef {
+            store: store.clone(),
+            name: String::from("CERT"),
+        };
+        self.push(C::UpdateCredential(proto::UpdateCredential {
+            credential: credential.clone(),
+            username: None,
+            password: Some(proto::update_credential::Password::Secret(secret())),
+            described: None,
+        }));
+        let passwords = [
+            proto::image_credentials::Password::Sealed(vec![4; 12]),
+            proto::image_credentials::Password::Secret(secret()),
+        ];
+        for password in passwords {
+            let at = self.disks;
+            self.disks += 1;
+            self.push(C::DiskFromImage(proto::DiskFromImage {
+                id: format!("d{at}"),
+                made: self.time(),
+                image: format!("registry0.example/private{round}:1"),
+                credentials: Some(proto::ImageCredentials {
+                    username: format!("user{id}"),
+                    password: Some(password),
+                }),
+                described: None,
+                live: format!("d{at}-live"),
+                credential: String::new(),
+            }));
+        }
+        let at = self.disks;
+        self.disks += 1;
+        self.push(C::DiskFromImage(proto::DiskFromImage {
+            id: format!("d{at}"),
+            made: self.time(),
+            image: format!("registry0.example/private{round}:1"),
+            credentials: None,
+            described: None,
+            live: format!("d{at}-live"),
+            credential: credential.clone(),
+        }));
+        self.push(C::RemoveCredential(proto::RemoveCredential {
+            credential: credential.clone(),
+        }));
+        self.push(C::RemoveDisk(proto::RemoveDisk {
+            disk: format!("d{at}"),
+        }));
         self.push(C::RemoveCredential(proto::RemoveCredential { credential }));
     }
 
@@ -3016,8 +3199,15 @@ impl Log {
             issuer: Some(self.issuer()),
             described: None,
         }));
+        let host = self.made[HOSTS].saturating_sub(2);
         for (key, hostnames) in [
-            ("KEY", vec![format!("given{round}.zone{zone}.example")]),
+            (
+                "KEY",
+                vec![
+                    format!("given{round}.zone{zone}.example"),
+                    format!("h{host}.zone{zone}.example"),
+                ],
+            ),
             ("NOKEY", vec![format!("given{round}.zone{zone}.example")]),
             ("KEY", Vec::new()),
         ] {
@@ -3031,6 +3221,12 @@ impl Log {
                 described: None,
             }));
         }
+        self.push(C::CertifyHost(proto::CertifyHost {
+            host: format!("host{host}"),
+            certificate: Some(proto::HostCertificate {
+                choice: Some(proto::host_certificate::Choice::Certificate(given.clone())),
+            }),
+        }));
         for which in [issued.clone(), given.clone(), String::from("nocert")] {
             let described = self.described();
             self.push(C::UpdateCertificate(proto::UpdateCertificate {
