@@ -952,3 +952,51 @@ fn the_places_listed_in_a_stretch_are_every_listing_a_scan_finds_however_the_lis
         }
     }
 }
+
+#[test]
+fn many_writes_into_one_chunk_in_one_change_copy_it_once() {
+    use crate::state::tests::allocations::counted;
+    const WRITES: u64 = 32;
+    const ROWS_OF_A_CHUNK: u64 = 64;
+    let places: Vec<proto::Segment> = (0..1_000_u64)
+        .map(|n| place("storage-1", n * GRID, held("w1", &format!("d{n}"))))
+        .collect();
+    let sealed = || {
+        Some(Use::Sealed(proto::segment::Sealed {
+            layer: Some(proto::StoredLayerName {
+                name: Some(proto::stored_layer_name::Name::Disk(String::from("d0"))),
+            }),
+        }))
+    };
+    let mut one_at_a_time = State::from_ordered(around(), places.clone());
+    let mut at_once = State::from_ordered(around(), places);
+    let _ = one_at_a_time.take_touched();
+    let _ = at_once.take_touched();
+    let single = counted(|| {
+        for position in 0..WRITES {
+            one_at_a_time.use_place(position, sealed());
+        }
+    });
+    let batched = counted(|| at_once.use_places((0..WRITES).map(|position| (position, sealed()))));
+    assert!(
+        one_at_a_time
+            .segments()
+            .iter()
+            .eq(at_once.segments().iter()),
+        "the same places"
+    );
+    assert_eq!(
+        one_at_a_time.derived(),
+        at_once.derived(),
+        "the same counts"
+    );
+    assert_eq!(
+        one_at_a_time.take_touched().of::<PoolPlaces>(),
+        at_once.take_touched().of::<PoolPlaces>(),
+        "the same writes noted"
+    );
+    assert!(
+        batched + (WRITES - 1) * ROWS_OF_A_CHUNK <= single,
+        "{WRITES} writes into one chunk at once copy it once, one at a time {WRITES} times: at once {batched}, one at a time {single} allocations"
+    );
+}

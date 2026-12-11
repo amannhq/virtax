@@ -427,6 +427,44 @@ impl State {
         });
     }
 
+    /// Gives each place at a position of `uses` its use, in turn, as
+    /// [`State::use_place`] of each would: the same rows, what is derived and
+    /// what is touched, with the places' list copied once for the whole call
+    /// (so each chunk written is copied at most once) and what is derived fed
+    /// once; a position no place is listed at changes nothing.
+    pub(crate) fn use_places(
+        &mut self,
+        uses: impl IntoIterator<Item = (u64, Option<proto::segment::Use>)>,
+    ) {
+        let mut places = PoolPlaces::holding(&self.tables).clone();
+        let mut derived = self.derived.clone().gather();
+        let mut wrote = Vec::new();
+        for (position, r#use) in uses {
+            let Some(before) = places.held(&position).cloned() else {
+                continue;
+            };
+            let mut row = before.clone();
+            row.r#use = r#use;
+            PoolPlaces::feed(&mut derived, Some(&before), Some(&row));
+            let Some(replaced) = places.set(position, row.clone()) else {
+                continue;
+            };
+            wrote.push((
+                position,
+                Some(Placed {
+                    at: position,
+                    row: replaced,
+                }),
+                Some(Placed { at: position, row }),
+            ));
+        }
+        *PoolPlaces::holding_mut(&mut self.tables) = places;
+        self.derived = derived.gathered();
+        for (position, before, after) in wrote {
+            self.touched.wrote::<PoolPlaces>(position, before, after);
+        }
+    }
+
     #[cfg(any(test, feature = "from-rest"))]
     /// `holding` in place of `K`'s whole: its rows noted taken in whole and
     /// what they feed worked out again, as for a state taken in. For a tool

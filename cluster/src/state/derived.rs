@@ -288,6 +288,9 @@ impl Derived {
         self.layers.gather();
         #[cfg(test)]
         self.directories.gather();
+        self.pool_volumes.gather();
+        self.pool_uses.gather();
+        self.pool_chunks.gather();
         self
     }
 
