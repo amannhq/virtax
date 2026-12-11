@@ -106,6 +106,14 @@ ids! {
     GatewayId;
     /// The id of a key that may sign in at an SSH gateway.
     SshKeyId;
+    /// An API key's id; the key's secret is an [`ApiKey`](crate::ApiKey).
+    KeyId;
+    /// The provider's own lasting name for a person: it stays the same when their address changes.
+    PersonId;
+    /// A program waiting to be paired, by the id it waits with.
+    PairingId;
+    /// A sign-in at a browser that has begun.
+    AttemptId;
 }
 
 macro_rules! of_things {
@@ -131,4 +139,5 @@ of_things! {
     crate::Certificate => CertificateId;
     crate::Gateway => GatewayId;
     crate::SshKey => SshKeyId;
+    crate::Key => KeyId;
 }

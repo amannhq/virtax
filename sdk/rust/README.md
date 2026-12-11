@@ -87,7 +87,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   stream of what the machine writes.
   [`Client::version`] says which build the cluster runs and which rules it applies changes by; [`Client::nodes`],
   [`Client::node`], [`Client::join`], [`Client::pool`], [`Client::totals`] and [`Client::leadership`] are the rest of
-  the cluster's own calls.
+  the cluster's own calls. [`Client::access`] signs a person in (at a browser, or by pairing a program) and keeps
+  their API keys: a key's record is a [`Key`], its secret an [`ApiKey`].
 - Ids are their own types ([`MachineId`], [`DiskId`], …) that parse from and print as the cluster's own ids. Every
   choice of the API is an enum ([`Phase`], [`Kind`], [`WhenItEnds`], …), written in kebab-case by `Display` and
   `FromStr`.

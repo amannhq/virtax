@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
+mod access;
 mod certificates;
 mod client;
 mod cluster;
@@ -28,6 +29,9 @@ mod wire;
 mod words;
 mod zones;
 
+pub use access::{
+    Access, Begin, CreateKey, Key, ListKeys, Me, Pair, Pairing, Person, Session, UpdateKey, With,
+};
 pub use certificates::{
     AcmeIssuer, CaIssuer, Certificate, CertificateHandle, CertificateSource, CertificateState,
     Certificates, Challenge, GivenCertificate, IssueCertificate, Issuer, IssuerFound, IssuerList,
@@ -53,8 +57,9 @@ pub use hosts::{
     ListHosts, UpdateHost,
 };
 pub use ids::{
-    CertificateId, CredentialId, DiskId, GatewayId, HostId, IssuerName, MachineId, NetworkId,
-    NodeName, PointId, PortId, RangeName, SshKeyId, StoreId, ZoneId,
+    AttemptId, CertificateId, CredentialId, DiskId, GatewayId, HostId, IssuerName, KeyId,
+    MachineId, NetworkId, NodeName, PairingId, PersonId, PointId, PortId, RangeName, SshKeyId,
+    StoreId, ZoneId,
 };
 pub use inside::{Exec, Line, LineStream, Signal, Terminal, TunnelTo, Typed, Written};
 pub use machine::{

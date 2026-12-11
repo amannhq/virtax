@@ -401,10 +401,12 @@ impl Serialize for Error {
             | Self::Forbidden(
                 Forbidden::Unproven | Forbidden::NeedsPerson | Forbidden::Other { .. },
             )
+            | Self::Unavailable(Unavailable::NoProvider)
             | Self::Unavailable(
                 Unavailable::NoLeader | Unavailable::NotInApi | Unavailable::Other { .. },
             )
             | Self::Transport(_) => {}
+            Self::Forbidden(Forbidden::NotAdmitted { email }) => out.field("email", email)?,
             Self::Forbidden(Forbidden::Denied { path })
             | Self::Exhausted(Exhausted::NoSpace { path })
             | Self::Unavailable(Unavailable::IoError { path }) => {
@@ -525,6 +527,7 @@ fn invalid<M: SerializeMap>(failure: &Invalid, out: &mut Object<M>) -> Result<()
             out.field("arrived", arrived)
         }
         Invalid::NoSuchUser { user } => out.field("user", user),
+        Invalid::Refused => Ok(()),
         Invalid::Other { .. } => Ok(()),
     }
 }
@@ -557,6 +560,9 @@ fn missing<M: SerializeMap>(failure: &Missing, out: &mut Object<M>) -> Result<()
         | Missing::NoSuchHostService { service }
         | Missing::NoSuchService { service } => out.field("service", service),
         Missing::NotFound { path } => out.field("path", &Base64(path)),
+        Missing::NoSuchAttempt => Ok(()),
+        Missing::NoSuchPairing => Ok(()),
+        Missing::NoSuchKey { key } => out.field("key", key),
         Missing::Other { .. } => Ok(()),
     }
 }

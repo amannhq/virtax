@@ -142,6 +142,7 @@ impl Fake {
                     fake.clone(),
                 ))
                 .add_service(api::fs::fs_server::FsServer::new(fake.clone()))
+                .add_service(api::access::access_server::AccessServer::new(fake.clone()))
                 .add_service(
                     api::guest_service::guest_service_server::GuestServiceServer::new(fake.clone()),
                 )
@@ -1119,6 +1120,23 @@ canned!(api::port::port_server::Port, "Port" => {
     point(api::port::PointRequest) -> cluster::PublicPort, "Point";
     allow(api::port::AllowRequest) -> cluster::PublicPort, "Allow";
     release(api::port::ReleaseRequest) -> api::port::ReleaseAnswer, "Release";
+});
+
+canned!(api::access::access_server::Access, "Access" => {
+    provider(api::access::ProviderRequest) -> api::access::ProviderAnswer, "Provider";
+    begin(api::access::BeginRequest) -> api::access::BeginAnswer, "Begin";
+    finish(api::access::FinishRequest) -> api::access::Session, "Finish";
+    pair(api::access::PairRequest) -> api::access::PairAnswer, "Pair";
+    pairing(api::access::PairingRequest) -> api::access::PairingAnswer, "Pairing";
+    approve(api::access::ApproveRequest) -> api::access::ApproveAnswer, "Approve";
+    paired(api::access::PairedRequest) -> api::access::Session, "Paired";
+    me(api::access::MeRequest) -> api::access::MeAnswer, "Me";
+    sign_out(api::access::SignOutRequest) -> api::access::SignOutAnswer, "SignOut";
+    create_key(api::access::CreateKeyRequest) -> api::access::CreateKeyAnswer, "CreateKey";
+    get_key(api::access::GetKeyRequest) -> cluster::ApiKey, "GetKey";
+    list_keys(api::access::ListKeysRequest) -> api::access::ListKeysAnswer, "ListKeys";
+    update_key(api::access::UpdateKeyRequest) -> cluster::ApiKey, "UpdateKey";
+    revoke_key(api::access::RevokeKeyRequest) -> api::access::RevokeKeyAnswer, "RevokeKey";
 });
 
 canned!(api::guest_service::guest_service_server::GuestService, "GuestService" => {

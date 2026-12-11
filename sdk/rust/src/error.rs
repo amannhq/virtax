@@ -32,8 +32,8 @@ use virtax_control_api as api;
 use virtax_machine::proto as model;
 
 use crate::ids::{
-    CertificateId, CredentialId, DiskId, GatewayId, HostId, IssuerName, MachineId, NetworkId,
-    NodeName, PointId, PortId, RangeName, SshKeyId, StoreId, ZoneId,
+    CertificateId, CredentialId, DiskId, GatewayId, HostId, IssuerName, KeyId, MachineId,
+    NetworkId, NodeName, PointId, PortId, RangeName, SshKeyId, StoreId, ZoneId,
 };
 use crate::machine::{Most, Phase, SecretRef};
 use crate::units::Bytes;
@@ -440,6 +440,8 @@ pub enum Invalid {
         /// The user given.
         user: String,
     },
+    /// The provider's answer does not vouch for anyone.
+    Refused,
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure, such as `virtax.machine.Something`; empty when it sent none.
@@ -512,6 +514,7 @@ impl Invalid {
                 "fewer or more bytes arrived than the write said it would send"
             }
             Self::NoSuchUser { .. } => "the machine has no such user",
+            Self::Refused { .. } => "the provider's answer does not vouch for anyone",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -629,6 +632,7 @@ impl fmt::Display for Invalid {
                 .field("said", said)
                 .field("arrived", arrived),
             Self::NoSuchUser { user } => Said::new(self.reason()).field("user", user),
+            Self::Refused => Said::new(self.reason()),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -753,6 +757,15 @@ pub enum Missing {
         /// The path, as bytes.
         path: Vec<u8>,
     },
+    /// No such sign-in is under way; it may have taken too long.
+    NoSuchAttempt,
+    /// No program is waiting with this code; it may have taken too long.
+    NoSuchPairing,
+    /// No such API key.
+    NoSuchKey {
+        /// The id given.
+        key: KeyId,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -790,6 +803,13 @@ impl Missing {
             Self::NoSuchGuestService { .. } => "the configuration has no such guest service",
             Self::NoSuchHostService { .. } => "the configuration has no such host service",
             Self::NotFound { .. } => "nothing is at this path",
+            Self::NoSuchAttempt { .. } => {
+                "no such sign-in is under way; it may have taken too long"
+            }
+            Self::NoSuchPairing { .. } => {
+                "no program is waiting with this code; it may have taken too long"
+            }
+            Self::NoSuchKey { .. } => "no such API key",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -829,6 +849,9 @@ impl fmt::Display for Missing {
             Self::NotFound { path } => {
                 Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
+            Self::NoSuchAttempt => Said::new(self.reason()),
+            Self::NoSuchPairing => Said::new(self.reason()),
+            Self::NoSuchKey { key } => Said::new(self.reason()).field("key", key),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1325,6 +1348,11 @@ pub enum Forbidden {
         /// The path, as bytes.
         path: Vec<u8>,
     },
+    /// The provider vouches for this person, and the configuration does not let them in.
+    NotAdmitted {
+        /// Their address.
+        email: String,
+    },
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -1344,6 +1372,9 @@ impl Forbidden {
                 "only a person who is signed in can do this, not an API key"
             }
             Self::Denied { .. } => "the machine's user may not do this here",
+            Self::NotAdmitted { .. } => {
+                "the provider vouches for this person, and the configuration does not let them in"
+            }
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1357,6 +1388,7 @@ impl fmt::Display for Forbidden {
             Self::Denied { path } => {
                 Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
+            Self::NotAdmitted { email } => Said::new(self.reason()).field("email", email),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1417,6 +1449,8 @@ pub enum Unavailable {
         /// The path, as bytes.
         path: Vec<u8>,
     },
+    /// The configuration names no provider to sign in with.
+    NoProvider,
     /// A failure of this class that this SDK does not know by name, with the API's own words.
     Other {
         /// The API's name for the failure; empty when it sent none.
@@ -1450,6 +1484,7 @@ impl Unavailable {
                 "the cluster's nodes do not all run a build that can do this yet"
             }
             Self::IoError { .. } => "the disk under the file system failed",
+            Self::NoProvider { .. } => "the configuration names no provider to sign in with",
             Self::Other { reason, .. } => reason,
         }
     }
@@ -1485,6 +1520,7 @@ impl fmt::Display for Unavailable {
             Self::IoError { path } => {
                 Said::new(self.reason()).field("path", String::from_utf8_lossy(path))
             }
+            Self::NoProvider => Said::new(self.reason()),
             Self::Other { .. } => Said::new(self.reason()),
         }
         .fmt(f)
@@ -1581,6 +1617,30 @@ fn limited(value: i32) -> Option<Limited> {
 
 fn known(name: &str, bytes: &[u8]) -> Option<Error> {
     let failure = match name {
+        "virtax.control.access.NotAdmitted" => {
+            let it: api::access::NotAdmitted = decoded(bytes)?;
+            Error::Forbidden(Forbidden::NotAdmitted { email: it.email })
+        }
+        "virtax.control.access.NoSuchKey" => {
+            let it: api::access::NoSuchKey = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchKey { key: it.key.into() })
+        }
+        "virtax.control.access.NoSuchPairing" => {
+            let _: api::access::NoSuchPairing = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchPairing)
+        }
+        "virtax.control.access.NoSuchAttempt" => {
+            let _: api::access::NoSuchAttempt = decoded(bytes)?;
+            Error::Missing(Missing::NoSuchAttempt)
+        }
+        "virtax.control.access.NoProvider" => {
+            let _: api::access::NoProvider = decoded(bytes)?;
+            Error::Unavailable(Unavailable::NoProvider)
+        }
+        "virtax.control.access.Refused" => {
+            let _: api::access::Refused = decoded(bytes)?;
+            Error::Invalid(Invalid::Refused)
+        }
         "virtax.control.fs.IoError" => {
             let it: api::fs::IoError = decoded(bytes)?;
             Error::Unavailable(Unavailable::IoError { path: it.path })
