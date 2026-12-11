@@ -16,7 +16,29 @@ function now(): { seconds: number; nanos: number } {
   return { seconds: Math.floor(Date.now() / 1000), nanos: 0 };
 }
 
+const limits = { name: 128, labels: 64, key: 63, value: 255, tags: 64, tag: 63 } as const;
+
+/** What control's apply refuses of a name, labels and tags, in its order: the name, how many labels, a key, a value, how many tags, a tag. */
+function limited(described: W | null | undefined): void {
+  if (!described) return;
+  const over = (what: string) => new Failed("invalid", "a name, a label or a tag is longer than it may be, or there are too many of something", { what }, "virtax.machine.OverLimit");
+  const long = (text: string, most: number) => [...text].length > most;
+  if (typeof described["name"] === "string" && long(described["name"], limits.name)) throw over("WHAT_NAME");
+  const labels: Record<string, string> | undefined = described["labels"]?.["labels"];
+  if (labels) {
+    if (Object.keys(labels).length > limits.labels) throw over("WHAT_LABELS");
+    if (Object.keys(labels).some((key) => long(key, limits.key))) throw over("WHAT_KEY");
+    if (Object.values(labels).some((value) => long(value, limits.value))) throw over("WHAT_VALUE");
+  }
+  const tags: string[] | undefined = described["tags"]?.["tags"];
+  if (tags) {
+    if (new Set(tags).size > limits.tags) throw over("WHAT_TAGS");
+    if (tags.some((tag) => long(tag, limits.tag))) throw over("WHAT_TAG");
+  }
+}
+
 function describedOf(request: W): W {
+  limited(request["described"]);
   const given: W = request["described"] ?? {};
   return { name: given["name"] ?? "", labels: given["labels"]?.["labels"] ?? {}, tags: given["tags"]?.["tags"] ?? [] };
 }
@@ -29,6 +51,7 @@ function inherit(given: W, from: W): W {
 }
 
 function redescribe(thing: W, request: W): W {
+  limited(request["described"]);
   const given: W = request["described"] ?? {};
   if (given["name"] !== undefined && given["name"] !== null) thing["name"] = given["name"];
   if (given["labels"]) thing["labels"] = { ...given["labels"]["labels"] };
@@ -751,6 +774,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       }),
 
     "Network.Create": ({ request }) => {
+      limited(request["described"]);
       const range: string | undefined = request["range"] ?? undefined;
       if (range !== undefined) {
         const taken = [...state.networks.values()].find((other) => other["range"] !== undefined && overlap(other["range"], range));
@@ -823,6 +847,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Machine.Create": ({ request }) => {
+      limited(request["described"]);
       const start: W = request["start"];
       const m: W = {
         id: newId("mch"),
@@ -1069,6 +1094,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "RegistryCredential.Create": ({ request }) => {
+      limited(request["described"]);
       if (request["secret"]) secretOf(request["secret"]);
       const made: W = { id: newId("rgc"), registry: registryNamed(request["registry"]), username: request["username"], ...describedOf(request), made: now() };
       if (request["secret"]) made["secret"] = { ...request["secret"] };
@@ -1237,6 +1263,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       fromWithin(request);
       const protocol = request["protocol"];
       const range = rangeOf(request);
+      limited(request["described"]);
       const to = target(request["to"]);
       const from = blocksOf(request);
       const { address, port } = allocate(range, request, protocol);
@@ -1256,6 +1283,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return p;
     },
     "Port.Allow": ({ request }) => {
+      fromWithin(request);
       const p = get("port", state.ports, request["port"]);
       p["from"] = request["from"]?.["blocks"] ?? [];
       return p;
@@ -1268,10 +1296,13 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
 
     "Gateway.Create": ({ request }) => {
       askedAPort(request);
+      fromWithin(request);
       const range = rangeOf(request);
       if ((request["keys"] ?? []).some((key: W) => !aKey(key["key"]))) throw notAKey();
+      limited(request["described"]);
       if (request["to"]) oci(machine(request["to"]));
       blocksOf(request);
+      for (const key of request["keys"] ?? []) limited(key["name"] === undefined || key["name"] === null ? undefined : { name: key["name"] });
       const { address, port } = allocate(range, request, "PROTOCOL_TCP");
       const made = {
         id: newId("gtw"),
@@ -1315,6 +1346,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Gateway.Update": ({ request }) => redescribe(get("gateway", state.gateways, request["gateway"]), request),
     "Gateway.Allow": ({ request }) => {
+      fromWithin(request);
       const g = get("gateway", state.gateways, request["gateway"]);
       g["from"] = request["from"]?.["blocks"] ?? [];
       return g;
@@ -1333,6 +1365,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       if (mode === "MODE_PASS" && choice) throw new Failed("invalid", "a host that passes TLS through has no certificate", {});
       const issuer: string | undefined = mode === "MODE_PASS" || choice?.["choice"] === "certificate" ? undefined : (choice?.["issuer"] ?? "letsencrypt-http");
       if (issuer !== undefined && !issuers.includes(issuer)) throw new Failed("missing", "the configuration has no such issuer", { issuer });
+      limited(request["described"]);
       if ([...state.hosts.values()].some((h) => h["hostname"] === request["hostname"])) throw new Failed("conflict", "another host has this name in DNS", { hostname: request["hostname"] });
       if (request["to"]) {
         machine(request["to"]["machine"]);
@@ -1383,6 +1416,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       return h;
     },
     "Host.Allow": ({ request }) => {
+      fromWithin(request);
       const h = get("host", state.hosts, request["host"]);
       h["from"] = request["from"]?.["blocks"] ?? [];
       return h;
@@ -1407,6 +1441,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
 
     "Zone.Create": ({ request }) => {
+      limited(request["described"]);
       const domain: string = request["domain"];
       const other = [...state.zones.values()].find((z) => domain === z["domain"] || domain.endsWith(`.${z["domain"]}`) || z["domain"].endsWith(`.${domain}`));
       if (other) throw new Failed("conflict", "another zone already covers this name, or a name under it", { zone: other["id"] });
