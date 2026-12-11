@@ -7,8 +7,9 @@ use hickory_proto::rr::{Name, RData, RecordType};
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 use virtax_cluster::proto::{
-    Host, HostResolved, RangeUse, State, Zone, ZoneDelegated, change::Change, host,
+    Host, HostResolved, RangeUse, Zone, ZoneDelegated, change::Change, host,
 };
+use virtax_cluster::state::State;
 
 use crate::api::Api;
 
@@ -143,8 +144,8 @@ async fn addresses(hostname: &str) -> Option<BTreeSet<IpAddr>> {
 
 fn held_for_hosts(state: &State) -> BTreeSet<IpAddr> {
     state
-        .ranges
-        .iter()
+        .table::<virtax_cluster::state::Ranges>()
+        .in_order()
         .filter(|range| range.r#use() == RangeUse::Hosts)
         .flat_map(|range| &range.held)
         .filter_map(|held| held.address.parse().ok())

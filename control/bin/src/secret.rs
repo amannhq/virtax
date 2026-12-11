@@ -45,20 +45,23 @@ fn no_such_secret(secret: SecretRef) -> Status {
 fn used_by(state: &virtax_cluster::state::State, secret: &SecretRef) -> Vec<String> {
     use virtax_cluster::proto::certificate::Source;
     use virtax_machine::proto::env_value::EnvValue;
-    let machines = state.machines.iter().filter(|machine| {
-        machine
-            .inside
-            .as_ref()
-            .and_then(|inside| inside.environment.as_ref())
-            .is_some_and(|environment| {
-                environment.env.values().any(|value| {
+    let machines = state
+        .table::<virtax_cluster::state::Machines>()
+        .in_order()
+        .filter(|machine| {
+            machine
+                .inside
+                .as_ref()
+                .and_then(|inside| inside.environment.as_ref())
+                .is_some_and(|environment| {
+                    environment.env.values().any(|value| {
                     matches!(&value.env_value, Some(EnvValue::Secret(named)) if named == secret)
                 }) || environment
                     .files
                     .iter()
                     .any(|file| file.secret.as_ref() == Some(secret))
-            })
-    });
+                })
+        });
     let certificates = state
         .table::<virtax_cluster::state::Certificates>()
         .in_order()

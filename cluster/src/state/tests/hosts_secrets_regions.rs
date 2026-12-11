@@ -138,8 +138,9 @@ fn refused(state: &mut State, change: Change) -> String {
 }
 
 fn cluster() -> State {
-    State::from(proto::State {
-        machines: vec![proto::Placed {
+    crate::apply::held::with(
+        proto::State::default(),
+        vec![proto::Placed {
             id: String::from("m-1"),
             shape: Some(model::Shape {
                 kind: model::Kind::Oci as i32,
@@ -153,8 +154,7 @@ fn cluster() -> State {
             }),
             ..Default::default()
         }],
-        ..Default::default()
-    })
+    )
 }
 
 fn issuer(proof: proto::Proof) -> proto::IssuerChosen {
@@ -811,8 +811,15 @@ fn a_settle_with_nothing_to_change_touches_nothing() {
     );
     assert!(matches!(noted.outcome, Outcome::Done(_)));
     assert!(
-        noted.touched.is_empty(),
+        noted.touched.of::<Hosts>().is_none()
+            && noted.touched.of::<Zones>().is_none()
+            && noted.touched.of::<Certificates>().is_none(),
         "the settle that follows a change of no host touches no host, zone or certificate"
+    );
+    assert_eq!(
+        noted.touched.kinds().collect::<Vec<_>>(),
+        ["networks"],
+        "the network made is the one row touched"
     );
     let after = State::decode(&state.encode()).expect("reads");
     let expected = State::decode(&before).expect("reads");
@@ -1191,16 +1198,13 @@ fn regions_in_order(state: &State) -> Vec<(String, u64, u64)> {
 }
 
 fn machines(ids: &[&str]) -> State {
-    State::from(proto::State {
-        machines: ids
-            .iter()
-            .map(|id| proto::Placed {
-                id: String::from(*id),
-                ..Default::default()
-            })
-            .collect(),
-        ..Default::default()
-    })
+    crate::apply::held::with(
+        proto::State::default(),
+        ids.iter().map(|id| proto::Placed {
+            id: String::from(*id),
+            ..Default::default()
+        }),
+    )
 }
 
 fn report_regions(machine: &str, ats: &[u64]) -> Change {

@@ -1,5 +1,6 @@
 use super::super::{Outcome, apply_to};
 use super::*;
+use crate::apply::held;
 use crate::state::State;
 use proto::change::Change;
 use proto::own_name::Program;
@@ -21,8 +22,11 @@ fn run(state: &mut State, change: Change) {
 }
 
 fn cluster() -> State {
-    State::from(proto::State {
-        machines: vec![proto::Placed {
+    let mut state = held::with(
+        proto::State {
+            ..Default::default()
+        },
+        vec![proto::Placed {
             id: String::from("m-1"),
             shape: Some(model::Shape {
                 kind: model::Kind::Oci as i32,
@@ -36,18 +40,18 @@ fn cluster() -> State {
             }),
             ..Default::default()
         }],
-        ranges: vec![proto::Range {
-            name: String::from("web"),
-            r#use: proto::RangeUse::Hosts as i32,
-            blocks: vec![String::from("198.51.100.10")],
-            held: vec![proto::range::Held {
-                address: String::from("198.51.100.10"),
-                by: String::from("ingress-0"),
-            }],
-            only: Vec::new(),
+    );
+    let Ok(_) = state.put::<crate::state::Ranges>(proto::Range {
+        name: String::from("web"),
+        r#use: proto::RangeUse::Hosts as i32,
+        blocks: vec![String::from("198.51.100.10")],
+        held: vec![proto::range::Held {
+            address: String::from("198.51.100.10"),
+            by: String::from("ingress-0"),
         }],
-        ..Default::default()
-    })
+        only: Vec::new(),
+    });
+    state
 }
 
 fn own(program: Program, hostname: &str, certificate: &str) -> proto::set_own_names::Named {

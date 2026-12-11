@@ -18,9 +18,12 @@ fn reported(reported: Reported) -> proto::Change {
 }
 
 fn held_volume(rules: u32) -> State {
-    State::from(proto::State {
-        rules,
-        volumes: vec![proto::Volume {
+    crate::apply::state_of(
+        State::from(proto::State {
+            rules,
+            ..Default::default()
+        }),
+        vec![proto::Volume {
             name: String::from("d1"),
             chain: vec![
                 chain_layer("never-written", Is::Frozen),
@@ -30,8 +33,8 @@ fn held_volume(rules: u32) -> State {
             held: Some(String::from("w1")),
             ..Default::default()
         }],
-        ..Default::default()
-    })
+        Vec::new(),
+    )
 }
 
 #[test]
@@ -40,9 +43,8 @@ fn a_layer_of_a_volume_a_worker_still_holds_is_recorded_empty_under_the_first_ru
     let mut first = held_volume(1);
     assert!(matches!(apply(&mut first, empty()), Outcome::Done(_)));
     assert!(
-        first
-            .layers
-            .iter()
+        crate::apply::listed_layers(&first)
+            .into_iter()
             .any(|known| known.whole && known.layer == Some(disk_layer("never-written")))
     );
     let mut second = held_volume(2);

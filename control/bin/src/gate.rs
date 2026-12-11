@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use sha2::{Digest, Sha256};
 use tonic::codegen::http;
 use tower::{Layer, Service};
-use virtax_cluster::state::State;
+use virtax_cluster::state::{Sessions, State};
 use virtax_control_api::access::Unproven;
 
 use crate::api::Api;
@@ -47,9 +47,9 @@ pub fn caller(state: &State, proof: Option<&str>) -> Option<Caller> {
     let proof = proof?;
     let hashed = hash(proof);
     if let Some(session) = state
-        .sessions
-        .iter()
-        .find(|session| session.hash == hashed && later(session.until.as_ref(), now))
+        .table::<Sessions>()
+        .get(&hashed)
+        .filter(|session| later(session.until.as_ref(), now))
     {
         return Some(Caller {
             person: session
@@ -190,13 +190,12 @@ mod tests {
     fn gate() -> Gate {
         Gate {
             state: Arc::new(|| {
-                Arc::new(State::from(virtax_cluster::proto::State {
-                    sessions: vec![KeptSession {
-                        hash: hash("signed-in"),
-                        ..Default::default()
-                    }],
+                let mut state = State::default();
+                let Ok(_) = state.put::<Sessions>(KeptSession {
+                    hash: hash("signed-in"),
                     ..Default::default()
-                }))
+                });
+                Arc::new(state)
             }),
         }
     }

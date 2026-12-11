@@ -2,11 +2,13 @@
 //! what the writes touched, private to this module, so that a kind's own
 //! module beside it reads and writes only through [`State`]'s calls.
 
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, RangeBounds};
 
+#[cfg(any(test, feature = "from-rest"))]
+use super::kinds;
 use super::{
-    ClashOf, Derived, Feeds, Held, Holding, Placed, Registered, Table, Tables, Touched, Unreadable,
-    kinds,
+    ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Touched,
+    Unreadable,
 };
 use crate::proto;
 
@@ -27,6 +29,20 @@ pub struct State {
     derived: Derived,
     touched: Touched,
 }
+
+/// A write of many rows refused: the clash of the row at `position` in the
+/// rows given, where a put of each in turn would have been refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused<C> {
+    pub position: usize,
+    pub clash: C,
+}
+
+type Wrote<K> = (
+    <K as super::Field>::Key,
+    Option<Placed<<K as super::Field>::Row>>,
+    Option<Placed<<K as super::Field>::Row>>,
+);
 
 /// A copy shares every part of the tables it did not change, and carries
 /// nothing of what the writes to the original touched.
@@ -149,6 +165,12 @@ impl State {
         prost::Message::encoded_len(&self.agreed) + self.tables.encoded_len()
     }
 
+    /// The holding of a kind of the list, whatever holds it.
+    #[cfg(any(test, feature = "from-rest"))]
+    pub(in crate::state) fn holding<K: Registered>(&self) -> &K::Holding {
+        K::holding(&self.tables)
+    }
+
     /// A kind held as a table.
     pub fn table<K: Held>(&self) -> &Table<K> {
         K::table(&self.tables)
@@ -171,6 +193,7 @@ impl State {
         self.tables.rows_of(field)
     }
 
+    #[cfg(any(test, feature = "from-rest"))]
     /// Puts the rows of the kind held under `field` again by its own writes,
     /// taking them in the order `order` gives by their places in the blob (a
     /// permutation of `0..rows`), for the tools that show an order decides
@@ -253,6 +276,70 @@ impl State {
         Some(before)
     }
 
+    /// Puts each of `rows` in turn, as [`State::put`] of each would: the
+    /// same rows, places, what is derived and what is touched, with what is
+    /// derived fed once for the whole call. All or nothing: refused at the
+    /// first row a put of each in turn would refuse, with its clash and its
+    /// position in `rows`, and nothing changed.
+    pub fn put_many<K: Held>(
+        &mut self,
+        rows: impl IntoIterator<Item = K::Row>,
+    ) -> Result<(), Refused<ClashOf<K>>> {
+        let mut table = K::table(&self.tables).clone();
+        let mut derived = self.derived.clone().gather();
+        let mut wrote = Vec::new();
+        for (position, row) in rows.into_iter().enumerate() {
+            let key = K::key(&row);
+            K::feed(&mut derived, table.held(&key), Some(&row));
+            let (at, before) = table
+                .put(row.clone())
+                .map_err(|clash| Refused { position, clash })?;
+            wrote.push((
+                key,
+                before.map(|row| Placed { at, row }),
+                Some(Placed { at, row }),
+            ));
+        }
+        self.wrote_many::<K>(table, derived, wrote);
+        Ok(())
+    }
+
+    /// Takes out the row of each of `keys` in turn, as [`State::delete`] of
+    /// each would, with what is derived fed once for the whole call; answers
+    /// how many rows were taken out.
+    pub fn delete_many<K: Held>(&mut self, keys: impl IntoIterator<Item = K::Key>) -> usize {
+        let mut table = K::table(&self.tables).clone();
+        let mut derived = self.derived.clone().gather();
+        let mut wrote = Vec::new();
+        for key in keys {
+            if let Some(held) = table.held(&key) {
+                K::feed(&mut derived, Some(held), None);
+            }
+            if let Some((at, row)) = table.delete(&key) {
+                wrote.push((key, Some(Placed { at, row }), None));
+            }
+        }
+        let taken = wrote.len();
+        self.wrote_many::<K>(table, derived, wrote);
+        taken
+    }
+
+    /// Takes out every row whose key is in `keys`, in key order, as a scan
+    /// of them and [`State::delete_many`] of their keys would; answers how
+    /// many.
+    pub fn delete_range<K: Held>(&mut self, keys: impl RangeBounds<K::Key>) -> usize {
+        let keys: Vec<K::Key> = self.table::<K>().scan(keys).map(K::key).collect();
+        self.delete_many::<K>(keys)
+    }
+
+    fn wrote_many<K: Held>(&mut self, table: Table<K>, derived: Derived, wrote: Vec<Wrote<K>>) {
+        *K::table_mut(&mut self.tables) = table;
+        self.derived = derived.gathered();
+        for (key, before, after) in wrote {
+            self.touched.wrote::<K>(key, before, after);
+        }
+    }
+
     /// A write to a kind whose holding is not a [`Table`]: `row` under `key`
     /// (`None`: taken out), made by `write` on a copy of the holding, which
     /// answers the place of the row it wrote and the row it replaced, or
@@ -272,11 +359,8 @@ impl State {
     /// stands in its copy, or where the row taken out stood
     /// ([`Holding::place`]). A release build lets through a write that also
     /// changes another key's row, or answers another place, and notes it
-    /// under `key` alone.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the pool's places are its first holding")
-    )]
+    /// under `key` alone, and what is derived is then out of step with the
+    /// rows (it was fed by `key`'s row alone).
     pub(crate) fn write<K: Registered>(
         &mut self,
         key: K::Key,
@@ -286,6 +370,7 @@ impl State {
         let held = K::holding(&self.tables);
         let derived = self.fed::<K>(held.held(&key), row.as_ref());
         let mut holding = held.clone();
+        holding.mark_for_a_write();
         let (at, before) = write(&mut holding, row.clone())?;
         assert!(
             before.as_ref() == held.held(&key) && holding.held(&key) == row.as_ref(),
@@ -319,12 +404,86 @@ impl State {
 
     /// The pool's places as the state lists them, in the state's order.
     pub fn segments(&self) -> crate::apply::Segments<'_> {
-        crate::apply::Segments::of(&self.agreed)
+        crate::apply::Segments::of(PoolPlaces::holding(&self.tables))
     }
 
-    /// The agreed state, for the pool's own calls to write its places.
-    pub(crate) fn agreed_mut(&mut self) -> &mut proto::State {
-        &mut self.agreed
+    /// Lists `segment` last and answers its position.
+    pub(crate) fn list_place(&mut self, segment: proto::Segment) -> u64 {
+        let position = PoolPlaces::holding(&self.tables).listed();
+        self.write::<PoolPlaces>(position, Some(segment), |places, segment| {
+            Some((places.push(segment?), None))
+        });
+        position
+    }
+
+    /// Gives the place at `position` the use `r#use`; nothing changes when
+    /// no place is listed there.
+    pub(crate) fn use_place(&mut self, position: u64, r#use: Option<proto::segment::Use>) {
+        let Some(mut segment) = PoolPlaces::holding(&self.tables).held(&position).cloned() else {
+            return;
+        };
+        segment.r#use = r#use;
+        self.write::<PoolPlaces>(position, Some(segment), |places, segment| {
+            let before = places.set(position, segment?)?;
+            Some((position, Some(before)))
+        });
+    }
+
+    /// Gives each place its use, in the order given, as
+    /// [`State::use_place`] one position after another would: the same
+    /// rows, fed and noted touched the same, a position where no place is
+    /// listed passed over. The places are copied once for all of them, so a
+    /// chunk is copied once however many of its places are written.
+    pub(crate) fn use_places(
+        &mut self,
+        uses: impl IntoIterator<Item = (u64, Option<proto::segment::Use>)>,
+    ) {
+        let held = PoolPlaces::holding(&self.tables);
+        let mut holding = held.clone();
+        let mut derived = self.derived.clone();
+        let mut wrote = Vec::new();
+        for (position, r#use) in uses {
+            let Some(before) = holding.held(&position).cloned() else {
+                continue;
+            };
+            let mut segment = before.clone();
+            segment.r#use = r#use;
+            <PoolPlaces as Feeds>::feed(&mut derived, Some(&before), Some(&segment));
+            let replaced = holding.set(position, segment.clone());
+            assert!(
+                replaced.as_ref() == Some(&before),
+                "a write replaces the row its holding had under its key with the row it was given there"
+            );
+            wrote.push((position, before, segment));
+        }
+        if cfg!(debug_assertions) {
+            let written: std::collections::BTreeSet<u64> =
+                wrote.iter().map(|(position, ..)| *position).collect();
+            assert!(
+                holding.alike_but_at_each(held, &written),
+                "a write changes its holding at its keys alone"
+            );
+        }
+        *PoolPlaces::holding_mut(&mut self.tables) = holding;
+        self.derived = derived;
+        for (at, before, after) in wrote {
+            self.touched.wrote::<PoolPlaces>(
+                at,
+                Some(Placed { at, row: before }),
+                Some(Placed { at, row: after }),
+            );
+        }
+    }
+
+    #[cfg(any(test, feature = "from-rest"))]
+    /// `holding` in place of `K`'s whole: its rows noted taken in whole and
+    /// what they feed worked out again, as for a state taken in. For a tool
+    /// or a test that puts a kind's rows in another order, never for
+    /// applying a change.
+    pub(crate) fn hold_anew<K: Registered>(&mut self, holding: K::Holding) {
+        *K::holding_mut(&mut self.tables) = holding;
+        self.touched.whole::<K>();
+        self.derived = self.tables.derived();
     }
 }
 
@@ -339,9 +498,25 @@ impl State {
         rest: proto::State,
         segments: impl IntoIterator<Item = proto::Segment>,
     ) -> Self {
-        let mut agreed = rest;
-        crate::apply::replace_all(&mut agreed, segments);
-        Self::from(agreed)
+        let mut state = Self::from(rest);
+        state.list_places_anew(segments);
+        state
+    }
+
+    /// This state with the pool's places listed anew as `segments`, in
+    /// their order: [`State::list_places_anew`] for a state built in one
+    /// expression.
+    pub fn with_places(mut self, segments: impl IntoIterator<Item = proto::Segment>) -> Self {
+        self.list_places_anew(segments);
+        self
+    }
+
+    /// Lists the pool's places anew as `segments`, in their order, each at
+    /// its position among them: for a tool or a test that puts the places in
+    /// another order, never for applying a change, which only lists a place
+    /// last or writes one where it stands.
+    pub fn list_places_anew(&mut self, segments: impl IntoIterator<Item = proto::Segment>) {
+        self.hold_anew::<PoolPlaces>(segments.into_iter().collect());
     }
 }
 
@@ -387,9 +562,8 @@ impl Deref for State {
     }
 }
 
-/// Writes every part of the agreed state but its segments, which are
-/// written only by the pool's calls (`apply::pool`); the kinds held as tables
-/// have no field here at all.
+/// Writes every part of the agreed state but the kinds held as tables,
+/// which have no field here at all.
 impl DerefMut for State {
     fn deref_mut(&mut self) -> &mut proto::State {
         &mut self.agreed

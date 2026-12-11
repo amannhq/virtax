@@ -1,7 +1,49 @@
 use prost::Message;
 
-use super::{Accounts, State, account, around, issuers, prost_whole, prost_whole_with, written};
+use super::{Accounts, State, account, around, issuers, prost_whole_of, prost_whole_with, written};
 use crate::proto;
+use crate::state::{
+    AskOn, CallOff, CarriedPoint, ControlApplied, ControlBuild, PointOn, Pool, PoolSize,
+};
+use virtax_machine::proto as model;
+
+/// `whole` with `places` as its pool's places, as prost writes the agreed
+/// state with every field, through the protocol's own descriptors.
+fn with_places(whole: Vec<u8>, places: &[proto::Segment]) -> Vec<u8> {
+    use prost_reflect::{DescriptorPool, DynamicMessage, Value};
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = protox::compile(
+        ["virtax/cluster/cluster.proto"],
+        [here.join("proto"), here.join("../machine/proto")],
+    )
+    .expect("the protocol compiles");
+    let pool = DescriptorPool::from_file_descriptor_set(files).expect("its descriptors");
+    let state = pool
+        .get_message_by_name("virtax.cluster.State")
+        .expect("the state");
+    let segment = pool
+        .get_message_by_name("virtax.cluster.Segment")
+        .expect("a place");
+    let mut message = DynamicMessage::decode(state.clone(), whole.as_slice()).expect("read");
+    let field = state
+        .get_field_by_name("segments")
+        .expect("the places' field");
+    message.set_field(
+        &field,
+        Value::List(
+            places
+                .iter()
+                .map(|row| {
+                    Value::Message(
+                        DynamicMessage::decode(segment.clone(), row.encode_to_vec().as_slice())
+                            .expect("read"),
+                    )
+                })
+                .collect(),
+        ),
+    );
+    message.encode_to_vec()
+}
 
 fn read(rest: proto::State, accounts: Vec<proto::AcmeAccount>) -> State {
     State::decode(&written(rest, accounts)).expect("read")
@@ -63,7 +105,8 @@ fn every_shape_of_rows_is_written_as_prost_writes_it() {
     ];
     for (shape, accounts) in shapes.into_iter().enumerate() {
         for (named, rest) in [("no rest", proto::State::default()), ("around", around())] {
-            let reference = prost_whole(&rest, &accounts);
+            let machines = vec![proto::Placed::default().encode_to_vec()];
+            let reference = prost_whole_with(&rest, &accounts, &[("machines", machines)]);
             let state = State::decode(&reference).expect("read");
             assert_eq!(state.encode(), reference, "shape {shape}, {named}");
             assert_eq!(
@@ -90,53 +133,62 @@ fn every_shape_of_rows_is_written_as_prost_writes_it() {
 /// empty message value where prost leaves it out, both of which read the
 /// same.
 #[test]
-#[allow(deprecated, reason = "every field is filled, the pool's places too")]
 fn with_every_field_filled_each_is_written_once_in_number_order() {
     fn one<T: Default>() -> Vec<T> {
         vec![T::default()]
     }
-    let mut rest = proto::State {
-        machines: one(),
-        networks: one(),
-        disks: one(),
-        points: one(),
-        ranges: one(),
-        ports: one(),
-        gateways: one(),
-        own_names: one(),
-        challenges: one(),
-        volumes: one(),
-        segments: one(),
-        layers: one(),
-        taken: one(),
-        sessions: one(),
-        attempts: one(),
-        pairings: one(),
+    let rest = proto::State {
         image_names: 3,
-        listeners: one(),
         rules: 4,
-        ..Default::default()
     };
-    rest.control_builds.insert("c".into(), "b".into());
-    rest.carried.insert("k".into(), "v".into());
-    rest.point_on.insert("p".into(), "w".into());
-    rest.pools.insert(
-        "pool".into(),
-        proto::WorkerPool {
-            segment: 1,
-            ..Default::default()
-        },
-    );
-    rest.pool_sizes.insert("pool".into(), 1 << 30);
-    rest.called_off.insert(
-        "m".into(),
-        proto::CalledOff {
-            times: 1,
-            ..Default::default()
-        },
-    );
-    rest.asked_on.insert("m".into(), "w".into());
-    rest.control_applies.insert("c".into(), crate::APPLIES);
+    let entries = [
+        (
+            "control_builds",
+            ControlBuild::new("c".into(), "b".into()).encode_to_vec(),
+        ),
+        (
+            "carried",
+            CarriedPoint::new("k".into(), "v".into()).encode_to_vec(),
+        ),
+        (
+            "point_on",
+            PointOn::new("p".into(), "w".into()).encode_to_vec(),
+        ),
+        (
+            "pools",
+            Pool::new(
+                "pool".into(),
+                proto::WorkerPool {
+                    segment: 1,
+                    ..Default::default()
+                },
+            )
+            .encode_to_vec(),
+        ),
+        (
+            "pool_sizes",
+            PoolSize::new("pool".into(), 1 << 30).encode_to_vec(),
+        ),
+        (
+            "called_off",
+            CallOff::new(
+                "m".into(),
+                proto::CalledOff {
+                    times: 1,
+                    ..Default::default()
+                },
+            )
+            .encode_to_vec(),
+        ),
+        (
+            "asked_on",
+            AskOn::new("m".into(), "w".into()).encode_to_vec(),
+        ),
+        (
+            "control_applies",
+            ControlApplied::new("c".into(), crate::APPLIES).encode_to_vec(),
+        ),
+    ];
     let accounts = vec![
         account("b", "x", 1),
         account("a", "x", 2),
@@ -147,6 +199,36 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             "members",
             vec![super::members::worker("w1").encode_to_vec()],
         ),
+        (
+            "networks",
+            vec![virtax_machine::proto::Network::default().encode_to_vec()],
+        ),
+        ("ranges", vec![proto::Range::default().encode_to_vec()]),
+        ("ports", vec![proto::PublicPort::default().encode_to_vec()]),
+        (
+            "gateways",
+            vec![
+                proto::KeptGateway {
+                    gateway: Some(proto::Gateway::default()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "sessions",
+            vec![proto::KeptSession::default().encode_to_vec()],
+        ),
+        (
+            "attempts",
+            vec![proto::SignInAttempt::default().encode_to_vec()],
+        ),
+        (
+            "pairings",
+            vec![proto::WaitingPairing::default().encode_to_vec()],
+        ),
+        ("challenges", vec![proto::Http01::default().encode_to_vec()]),
+        ("own_names", vec![proto::OwnName::default().encode_to_vec()]),
         ("hosts", vec![proto::Host::default().encode_to_vec()]),
         ("zones", vec![proto::Zone::default().encode_to_vec()]),
         (
@@ -179,8 +261,24 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
                 .encode_to_vec(),
             ],
         ),
+        (
+            "points",
+            vec![virtax_machine::proto::Point::default().encode_to_vec()],
+        ),
+        ("taken", vec![proto::PointTaken::default().encode_to_vec()]),
+        ("volumes", vec![proto::Volume::default().encode_to_vec()]),
+        (
+            "layers",
+            vec![proto::StoredLayer::default().encode_to_vec()],
+        ),
+        ("disks", vec![model::Disk::default().encode_to_vec()]),
+        ("machines", vec![proto::Placed::default().encode_to_vec()]),
         ("making", vec![proto::Making::default().encode_to_vec()]),
         ("images", vec![proto::ImageLayer::default().encode_to_vec()]),
+        (
+            "listeners",
+            vec![proto::Listener::default().encode_to_vec()],
+        ),
         (
             "reported",
             vec![proto::ReportsUpTo::default().encode_to_vec()],
@@ -200,7 +298,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
             ],
         ),
     ];
-    let reference = prost_whole_with(&rest, &accounts, &others);
+    let reference = with_places(prost_whole_of(&rest, &accounts, &others, &entries), &one());
     let state = State::decode(&reference).expect("read");
     let bytes = state.encode();
     assert_eq!(bytes, reference, "exactly prost's bytes");
@@ -228,7 +326,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
     assert_eq!(
         <proto::State as Message>::decode(bytes.as_slice()).expect("prost reads it"),
         rest,
-        "prost's own type reads the rest and skips the accounts"
+        "prost's own type reads the rest and skips the accounts, the maps and the places"
     );
 }
 

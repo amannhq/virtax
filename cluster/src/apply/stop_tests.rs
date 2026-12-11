@@ -129,9 +129,9 @@ fn a_stop_that_is_not_forced_carries_how_long_the_machine_is_given() {
     };
     let gentle: proto::Wanted = done(apply(&mut state, stop("m1", false, 30)));
     assert_eq!(gentle.gently, Some(30));
-    assert_eq!(state.machines[0].gently, Some(30));
+    assert_eq!(held::machine(&state, 0).gently, Some(30));
     transition(&mut state, "m1", Phase::Stopped);
-    assert_eq!(state.machines[0].gently, None);
+    assert_eq!(held::machine(&state, 0).gently, None);
     done::<proto::Removed>(apply(
         &mut state,
         change(Change::RemoveMachine(proto::RemoveMachine {
@@ -144,7 +144,8 @@ fn a_stop_that_is_not_forced_carries_how_long_the_machine_is_given() {
     assert_eq!(forced.gently, None);
     done::<proto::Wanted>(apply(&mut state, stop("m2", false, 10)));
     assert_eq!(
-        state.machines[0].gently, None,
+        held::machine(&state, 0).gently,
+        None,
         "a gentle stop never slows a forced one under way"
     );
 }
@@ -165,16 +166,16 @@ fn a_second_stop_is_taken_and_a_forced_one_ends_a_gentle_one_at_once() {
     done::<proto::Wanted>(apply(&mut state, stop(false, 30)));
     done::<proto::Wanted>(apply(&mut state, stop(false, 60)));
     assert_eq!(
-        state.machines[0].gently,
+        held::machine(&state, 0).gently,
         Some(30),
         "the shorter grace stands"
     );
     done::<proto::Wanted>(apply(&mut state, stop(true, 0)));
-    assert_eq!(state.machines[0].gently, None);
+    assert_eq!(held::machine(&state, 0).gently, None);
     transition(&mut state, "m1", Phase::Stopped);
     done::<proto::Wanted>(apply(&mut state, stop(false, 10)));
     assert_eq!(
-        state.machines[0].wanted(),
+        held::machine(&state, 0).wanted(),
         Phase::Stopped,
         "a stop of a stopped machine changes nothing"
     );

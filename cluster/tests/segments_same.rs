@@ -28,6 +28,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to as apply};
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
+use virtax_cluster::state::{State, Taken};
 use virtax_machine::proto as model;
 
 struct Dice(u64);
@@ -695,7 +696,7 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
             Outcome::Refused(refusal) => refusal.detail_type,
         };
         let now: Vec<(String, u64)> = state
-            .segments
+            .segments()
             .iter()
             .map(|segment| (segment.on.clone(), segment.at))
             .collect();
@@ -707,7 +708,7 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
         let mut next = Sha256::new();
         next.update(chain);
         next.update(line.as_bytes());
-        next.update(without_maps(&state));
+        next.update(without_maps(&state).encode());
         chain = next.finalize().into();
     }
     (
@@ -718,24 +719,22 @@ fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
 
 /// The parts of `state` that hold no map, as a state of their own, as
 /// `apply_log` digests them: a map is encoded in no set order.
-fn without_maps(state: &virtax_cluster::state::State) -> Vec<u8> {
-    let mut whole = proto::State {
-        segments: state.segments.clone(),
-        layers: state.layers.clone(),
-        volumes: state.volumes.clone(),
-        taken: state.taken.clone(),
-        ..Default::default()
+fn without_maps(state: &State) -> State {
+    use virtax_cluster::state::{Layers, Regions, Volumes};
+    let mut parts = State::from_ordered(proto::State::default(), state.segments().iter().cloned());
+    for taken in state.table::<Taken>().in_order() {
+        let Ok(_) = parts.put::<Taken>(taken.clone());
     }
-    .encode_to_vec();
-    let regions = proto::STATE_FIELDS
-        .iter()
-        .find(|(name, _)| *name == "regions")
-        .map(|(_, number)| *number)
-        .expect("the agreed state has its regions");
-    for row in state.table::<virtax_cluster::state::Regions>().in_order() {
-        prost::encoding::message::encode(regions, &row.region, &mut whole);
+    for layer in state.table::<Layers>().in_order() {
+        let Ok(_) = parts.put::<Layers>(layer.clone());
     }
-    whole
+    for volume in state.table::<Volumes>().in_order() {
+        let Ok(_) = parts.put::<Volumes>(volume.clone());
+    }
+    for region in state.table::<Regions>().in_order() {
+        let Ok(_) = parts.put::<Regions>(region.clone());
+    }
+    parts
 }
 
 const STEPS: usize = 1_200;

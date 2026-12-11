@@ -6,6 +6,7 @@ use virtax_cluster::proto::own_name::Program;
 use virtax_cluster::proto::{
     Noted, OwnName, SetOwnNames, certificate, change::Change, set_own_names::Named,
 };
+use virtax_cluster::state::OwnNames;
 
 use crate::api::{Api, Kind, new_id, now};
 
@@ -36,9 +37,9 @@ fn wanted(api: &Api) -> Result<Vec<Named>, String> {
             .chosen(issuer_name.as_str())
             .map_err(|status| format!("{hostname}: {}", status.message()))?;
         let kept = state
-            .own_names
-            .iter()
-            .find(|own| own.program() == program && own.hostname == hostname)
+            .table::<OwnNames>()
+            .get(&hostname)
+            .filter(|own| own.program() == program)
             .map(|own| own.certificate.clone())
             .filter(|id| {
                 state
@@ -86,12 +87,13 @@ pub async fn keep(api: Api, stop: CancellationToken) {
                 continue;
             }
         };
-        let current = api.state().own_names.clone();
+        let state = api.state();
+        let current = state.table::<OwnNames>();
         let same = current.len() == names.len()
             && names
                 .iter()
                 .filter_map(|named| named.name.as_ref())
-                .all(|name| current.contains(name));
+                .all(|name| current.get(&name.hostname) == Some(name));
         if same {
             continue;
         }

@@ -2,85 +2,59 @@ use std::collections::BTreeMap;
 
 use super::*;
 use virtax_cluster::proto::{
-    CalledOff, Certificate, Gateway, Host, KeptCertificate, KeptCredential, KeptGateway, KeptStore,
-    Member, Placed, PublicPort, State, Zone,
+    CalledOff, Certificate, Gateway, Host, KeptCertificate, KeptGateway, Member, Placed,
+    PublicPort, Zone,
 };
-use virtax_cluster::state::{Certificates, Credentials, Hosts, Members, Stores, Zones};
+use virtax_cluster::state::{
+    CallOff, CallsOff, Certificates, ControlBuild, ControlBuilds, Credentials, Disks, Gateways,
+    Held, Hosts, Machines, Members, Networks, Points, Ports, State, Stores, Zones,
+};
 
-/// A state with the kinds a node holds as tables listed beside the rest, in
-/// their order, as the reference below reads them.
-#[derive(Debug, Clone, Default)]
-struct Lists {
-    rest: State,
-    members: Vec<Member>,
-    hosts: Vec<Host>,
-    zones: Vec<Zone>,
-    certificates: Vec<KeptCertificate>,
-    stores: Vec<KeptStore>,
-    credentials: Vec<KeptCredential>,
+/// A kind's rows in blob order, as the list of the agreed state held them.
+fn rows<K: Held>(state: &State) -> Vec<K::Row> {
+    state.table::<K>().in_order().cloned().collect()
 }
 
-impl std::ops::Deref for Lists {
-    type Target = State;
-
-    fn deref(&self) -> &State {
-        &self.rest
+/// Puts `rows` in place of every row of `K`, in their order.
+fn replace<K: Held<Key = String>>(state: &mut State, rows: Vec<K::Row>) {
+    let keys: Vec<String> = state.table::<K>().in_order().map(K::key).collect();
+    for key in &keys {
+        state.delete::<K>(key);
+    }
+    for row in rows {
+        assert!(state.put::<K>(row).is_ok());
     }
 }
 
-impl std::ops::DerefMut for Lists {
-    fn deref_mut(&mut self) -> &mut State {
-        &mut self.rest
+/// The members of `state` in blob order, as the list was.
+fn members_of(state: &State) -> Vec<Member> {
+    state.table::<Members>().in_order().cloned().collect()
+}
+
+/// `state` with its members replaced by `members`, in their order.
+fn set_members(state: &mut State, members: Vec<Member>) {
+    for member in members_of(state) {
+        state.delete::<Members>(&String::from(member_name(&member)));
+    }
+    for member in members {
+        let Ok(_) = state.put::<Members>(member);
     }
 }
 
-impl Lists {
-    /// The lists of the state a node holds, each in its blob order.
-    fn of(held: &virtax_cluster::state::State) -> Self {
-        Self {
-            rest: held.rest(),
-            members: held.table::<Members>().in_order().cloned().collect(),
-            hosts: held.table::<Hosts>().in_order().cloned().collect(),
-            zones: held.table::<Zones>().in_order().cloned().collect(),
-            certificates: held.table::<Certificates>().in_order().cloned().collect(),
-            stores: held.table::<Stores>().in_order().cloned().collect(),
-            credentials: held.table::<Credentials>().in_order().cloned().collect(),
-        }
-    }
-
-    /// The state a node holds with these lists, each row put in its order.
-    fn held(&self) -> virtax_cluster::state::State {
-        let mut held = virtax_cluster::state::State::from(self.rest.clone());
-        for member in &self.members {
-            let Ok(_) = held.put::<Members>(member.clone());
-        }
-        for host in &self.hosts {
-            held.put::<Hosts>(host.clone()).expect("hostnames differ");
-        }
-        for zone in &self.zones {
-            let Ok(_) = held.put::<Zones>(zone.clone());
-        }
-        for kept in &self.certificates {
-            let Ok(_) = held.put::<Certificates>(kept.clone());
-        }
-        for kept in &self.stores {
-            let Ok(_) = held.put::<Stores>(kept.clone());
-        }
-        for kept in &self.credentials {
-            let Ok(_) = held.put::<Credentials>(kept.clone());
-        }
-        held
-    }
+/// The points of `state` in blob order, as the list was.
+fn points_of(state: &State) -> Vec<virtax_machine::proto::Point> {
+    state.table::<Points>().in_order().cloned().collect()
 }
 
-/// The members of `lists`, in their order.
-fn members_of(lists: &Lists) -> Vec<Member> {
-    lists.members.clone()
-}
-
-/// `lists` with its members replaced by `members`, in their order.
-fn set_members(lists: &mut Lists, members: Vec<Member>) {
-    lists.members = members;
+/// `state` with its points replaced by `points`, put in their order: the
+/// points' blob order is theirs, whatever the order of their ids.
+fn set_points(state: &mut State, points: Vec<virtax_machine::proto::Point>) {
+    for point in points_of(state) {
+        state.delete::<Points>(&point.id);
+    }
+    for point in points {
+        let Ok(_) = state.put::<Points>(point);
+    }
 }
 
 // The pairing as it was at d6666079, by ordered maps of every thing: the
@@ -120,7 +94,12 @@ fn changes_at_d6666079<T: PartialEq>(
     }
 }
 
-fn differences_at_d6666079(before: &Lists, after: &Lists) -> Vec<event::What> {
+/// The machines of `state`, in blob order, copied.
+fn machines_of(state: &State) -> Vec<Placed> {
+    state.table::<Machines>().in_order().cloned().collect()
+}
+
+fn differences_at_d6666079(before: &State, after: &State) -> Vec<event::What> {
     use event::What;
     use virtax_control_api::cluster::{
         Changed, DiskCreated, DiskReady, DiskRemoved, MachineCalledOff, MachineCreated,
@@ -131,9 +110,11 @@ fn differences_at_d6666079(before: &Lists, after: &Lists) -> Vec<event::What> {
     };
     let mut events = Vec::new();
 
+    let before_machines = machines_of(before);
+    let after_machines = machines_of(after);
     let (old, new) = (
-        by_id_at_d6666079(&before.machines, |m| &m.id),
-        by_id_at_d6666079(&after.machines, |m| &m.id),
+        by_id_at_d6666079(&before_machines, |m| &m.id),
+        by_id_at_d6666079(&after_machines, |m| &m.id),
     );
     for (id, machine) in &new {
         match old.get(id) {
@@ -172,11 +153,12 @@ fn differences_at_d6666079(before: &Lists, after: &Lists) -> Vec<event::What> {
             machine: id.to_string(),
         }));
     }
-    for (machine, off) in &after.called_off {
+    for row in after.table::<CallsOff>().in_order() {
+        let (machine, off) = (&row.machine, row.off());
         let told = before
-            .called_off
+            .table::<CallsOff>()
             .get(machine)
-            .is_some_and(|was| was.times == off.times);
+            .is_some_and(|was| was.off().times == off.times);
         if !told {
             let doing = match off.doing() {
                 virtax_cluster::proto::Doing::Move => machine_called_off::Doing::Move,
@@ -191,9 +173,13 @@ fn differences_at_d6666079(before: &Lists, after: &Lists) -> Vec<event::What> {
         }
     }
 
+    let (before_disks, after_disks): (Vec<_>, Vec<_>) = (
+        before.table::<Disks>().in_order().cloned().collect(),
+        after.table::<Disks>().in_order().cloned().collect(),
+    );
     let (old, new) = (
-        by_id_at_d6666079(&before.disks, |d| &d.id),
-        by_id_at_d6666079(&after.disks, |d| &d.id),
+        by_id_at_d6666079(&before_disks, |d| &d.id),
+        by_id_at_d6666079(&after_disks, |d| &d.id),
     );
     for (id, disk) in &new {
         match old.get(id) {
@@ -217,9 +203,10 @@ fn differences_at_d6666079(before: &Lists, after: &Lists) -> Vec<event::What> {
         }));
     }
 
+    let (before_points, after_points) = (points_of(before), points_of(after));
     let (old, new) = (
-        by_id_at_d6666079(&before.points, |p| &p.id),
-        by_id_at_d6666079(&after.points, |p| &p.id),
+        by_id_at_d6666079(&before_points, |p| &p.id),
+        by_id_at_d6666079(&after_points, |p| &p.id),
     );
     for (id, point) in &new {
         match old.get(id) {
@@ -253,9 +240,10 @@ fn differences_at_d6666079(before: &Lists, after: &Lists) -> Vec<event::What> {
         }));
     }
 
+    let (networks_before, networks_after) = (rows::<Networks>(before), rows::<Networks>(after));
     let (old, new) = (
-        by_id_at_d6666079(&before.networks, |n| &n.id),
-        by_id_at_d6666079(&after.networks, |n| &n.id),
+        by_id_at_d6666079(&networks_before, |n| &n.id),
+        by_id_at_d6666079(&networks_after, |n| &n.id),
     );
     for (id, network) in &new {
         match old.get(id) {
@@ -344,8 +332,14 @@ fn differences_at_d6666079(before: &Lists, after: &Lists) -> Vec<event::What> {
         }));
     }
 
-    for (name, build) in &after.control_builds {
-        if before.control_builds.get(name) != Some(build) {
+    for row in after.table::<ControlBuilds>().in_order() {
+        let (name, build) = (&row.node, &row.build);
+        if before
+            .table::<ControlBuilds>()
+            .get(name)
+            .map(|was| &was.build)
+            != Some(build)
+        {
             events.push(What::Changed(Changed {
                 of: changed::Of::Node as i32,
                 id: name.clone(),
@@ -356,15 +350,15 @@ fn differences_at_d6666079(before: &Lists, after: &Lists) -> Vec<event::What> {
     changes_at_d6666079(
         &mut events,
         changed::Of::Store,
-        &before.stores,
-        &after.stores,
+        &rows::<Stores>(before),
+        &rows::<Stores>(after),
         |kept| kept.store.as_ref().map_or("", |store| store.id.as_str()),
     );
     changes_at_d6666079(
         &mut events,
         changed::Of::Credential,
-        &before.credentials,
-        &after.credentials,
+        &rows::<Credentials>(before),
+        &rows::<Credentials>(after),
         |kept| {
             kept.credential
                 .as_ref()
@@ -374,15 +368,15 @@ fn differences_at_d6666079(before: &Lists, after: &Lists) -> Vec<event::What> {
     changes_at_d6666079(
         &mut events,
         changed::Of::Port,
-        &before.ports,
-        &after.ports,
+        &rows::<Ports>(before),
+        &rows::<Ports>(after),
         |port| &port.id,
     );
     changes_at_d6666079(
         &mut events,
         changed::Of::Gateway,
-        &before.gateways,
-        &after.gateways,
+        &rows::<Gateways>(before),
+        &rows::<Gateways>(after),
         |kept| {
             kept.gateway
                 .as_ref()
@@ -392,22 +386,22 @@ fn differences_at_d6666079(before: &Lists, after: &Lists) -> Vec<event::What> {
     changes_at_d6666079(
         &mut events,
         changed::Of::Host,
-        &before.hosts,
-        &after.hosts,
+        &rows::<Hosts>(before),
+        &rows::<Hosts>(after),
         |host| &host.id,
     );
     changes_at_d6666079(
         &mut events,
         changed::Of::Zone,
-        &before.zones,
-        &after.zones,
+        &rows::<Zones>(before),
+        &rows::<Zones>(after),
         |zone| &zone.id,
     );
     changes_at_d6666079(
         &mut events,
         changed::Of::Certificate,
-        &before.certificates,
-        &after.certificates,
+        &rows::<Certificates>(before),
+        &rows::<Certificates>(after),
         |kept| {
             kept.certificate
                 .as_ref()
@@ -460,8 +454,8 @@ fn member(dice: &mut Dice, name: String) -> Member {
 
 /// One of every kind of thing the events tell of, each list with its own
 /// ids, cast by `dice`.
-fn state(dice: &mut Dice) -> Lists {
-    let mut state = Lists::default();
+fn state(dice: &mut Dice) -> State {
+    let mut state = State::default();
     let count = |dice: &mut Dice| dice.roll(8);
     let mut seen = std::collections::HashSet::new();
     let mut fresh = |dice: &mut Dice, prefix: &str| loop {
@@ -480,7 +474,7 @@ fn state(dice: &mut Dice) -> Lists {
     };
     for _ in 0..count(dice) {
         let id = fresh(dice, "mch");
-        state.machines.push(Placed {
+        let Ok(_) = state.put::<Machines>(Placed {
             id,
             on: dice.chance(70).then(|| format!("w{}", dice.roll(3))),
             phase: i32::try_from(dice.roll(4)).expect("small"),
@@ -490,7 +484,7 @@ fn state(dice: &mut Dice) -> Lists {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "dsk");
-        state.disks.push(virtax_machine::proto::Disk {
+        let Ok(_) = state.put::<Disks>(virtax_machine::proto::Disk {
             id,
             ready: dice.chance(50),
             size: dice.roll(3),
@@ -499,7 +493,7 @@ fn state(dice: &mut Dice) -> Lists {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "pnt");
-        state.points.push(virtax_machine::proto::Point {
+        let Ok(_) = state.put::<Points>(virtax_machine::proto::Point {
             id,
             of: format!("mch_{}", dice.roll(4)),
             ready: dice.chance(50),
@@ -509,7 +503,7 @@ fn state(dice: &mut Dice) -> Lists {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "net");
-        state.networks.push(virtax_machine::proto::Network {
+        let _ = state.put::<Networks>(virtax_machine::proto::Network {
             id,
             range: dice.chance(50).then(|| String::from("r")),
             ..Default::default()
@@ -517,11 +511,11 @@ fn state(dice: &mut Dice) -> Lists {
     }
     for _ in 0..count(dice) {
         let name = fresh(dice, "w");
-        state.members.push(member(dice, name));
+        let Ok(_) = state.put::<Members>(member(dice, name));
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "prt");
-        state.ports.push(PublicPort {
+        let _ = state.put::<Ports>(PublicPort {
             id,
             port: u32::try_from(dice.roll(3)).expect("small"),
             ..Default::default()
@@ -529,7 +523,7 @@ fn state(dice: &mut Dice) -> Lists {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "gtw");
-        state.gateways.push(KeptGateway {
+        let _ = state.put::<Gateways>(KeptGateway {
             gateway: Some(Gateway {
                 id,
                 port: u32::try_from(dice.roll(3)).expect("small"),
@@ -541,15 +535,19 @@ fn state(dice: &mut Dice) -> Lists {
     for _ in 0..count(dice) {
         let id = fresh(dice, "hst");
         let hostname = format!("{id}.h{}", dice.roll(3));
-        state.hosts.push(Host {
-            id,
-            hostname,
-            ..Default::default()
-        });
+        assert!(
+            state
+                .put::<Hosts>(Host {
+                    id,
+                    hostname,
+                    ..Default::default()
+                })
+                .is_ok()
+        );
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "zon");
-        state.zones.push(Zone {
+        let _ = state.put::<Zones>(Zone {
             id,
             delegated: dice.chance(50),
             ..Default::default()
@@ -557,7 +555,7 @@ fn state(dice: &mut Dice) -> Lists {
     }
     for _ in 0..count(dice) {
         let id = fresh(dice, "crt");
-        state.certificates.push(KeptCertificate {
+        let _ = state.put::<Certificates>(KeptCertificate {
             certificate: Some(Certificate {
                 id,
                 state: i32::try_from(dice.roll(3)).expect("small"),
@@ -567,22 +565,61 @@ fn state(dice: &mut Dice) -> Lists {
         });
     }
     for _ in 0..dice.roll(3) {
-        state.called_off.insert(
+        let _ = state.put::<CallsOff>(CallOff::new(
             format!("mch_{}", dice.roll(4)),
             CalledOff {
                 times: dice.roll(3),
                 why: String::from("why"),
                 ..Default::default()
             },
-        );
+        ));
     }
     state
+}
+
+/// The disks of `state` changed by `dice` as `changed`'s shake changes a
+/// list, with the writes a table takes: a disk changed in place, one taken
+/// out, one made (which goes last whatever place the list would give it),
+/// and two swapped (each taken out and put back, so both go last).
+fn shake_disks(dice: &mut Dice, state: &mut State, fresh: impl Fn(&mut Dice) -> String) {
+    use virtax_machine::proto::Disk;
+    let listed: Vec<Disk> = state.table::<Disks>().in_order().cloned().collect();
+    for disk in &listed {
+        if dice.chance(15) {
+            let edit = dice.roll(2);
+            state.update::<Disks, _>(&disk.id, |disk| match edit {
+                0 => disk.ready = !disk.ready,
+                _ => disk.size += 1,
+            });
+        }
+    }
+    if !listed.is_empty() && dice.chance(25) {
+        let at = usize::try_from(dice.roll(listed.len() as u64)).expect("small");
+        state.delete::<Disks>(&listed[at].id);
+    }
+    let listed: Vec<Disk> = state.table::<Disks>().in_order().cloned().collect();
+    if dice.chance(25) {
+        let _ = dice.roll(listed.len() as u64 + 1);
+        let Ok(_) = state.put::<Disks>(Disk {
+            id: fresh(dice),
+            ..Default::default()
+        });
+    }
+    let listed: Vec<Disk> = state.table::<Disks>().in_order().cloned().collect();
+    if listed.len() > 1 && dice.chance(10) {
+        for _ in 0..2 {
+            let at = usize::try_from(dice.roll(listed.len() as u64)).expect("small");
+            if let Some(disk) = state.delete::<Disks>(&listed[at].id) {
+                let Ok(_) = state.put::<Disks>(disk);
+            }
+        }
+    }
 }
 
 /// `before` changed by `dice` as changes and their passes change a state:
 /// things changed in place, made at the end or in the middle, removed, and
 /// now and then a list in another order.
-fn changed(dice: &mut Dice, before: &Lists) -> Lists {
+fn changed(dice: &mut Dice, before: &State) -> State {
     fn shake<T: Clone>(
         dice: &mut Dice,
         list: &mut Vec<T>,
@@ -614,9 +651,10 @@ fn changed(dice: &mut Dice, before: &Lists) -> Lists {
     let fresh = |prefix: &'static str| {
         move |dice: &mut Dice| format!("{prefix}_new{}", dice.roll(1_000_000_000))
     };
+    let mut machines = machines_of(&after);
     shake(
         dice,
-        &mut after.machines,
+        &mut machines,
         |dice| Placed {
             id: fresh("mch")(dice),
             ..Default::default()
@@ -627,21 +665,17 @@ fn changed(dice: &mut Dice, before: &Lists) -> Lists {
             _ => machine.wanted = (machine.wanted + 1) % 4,
         },
     );
+    for machine in machines_of(&after) {
+        after.delete::<Machines>(&machine.id);
+    }
+    for machine in machines {
+        let Ok(_) = after.put::<Machines>(machine);
+    }
+    shake_disks(dice, &mut after, |dice| fresh("dsk")(dice));
+    let mut points = points_of(&after);
     shake(
         dice,
-        &mut after.disks,
-        |dice| virtax_machine::proto::Disk {
-            id: fresh("dsk")(dice),
-            ..Default::default()
-        },
-        |dice, disk| match dice.roll(2) {
-            0 => disk.ready = !disk.ready,
-            _ => disk.size += 1,
-        },
-    );
-    shake(
-        dice,
-        &mut after.points,
+        &mut points,
         |dice| virtax_machine::proto::Point {
             id: fresh("pnt")(dice),
             of: String::from("mch_1"),
@@ -653,9 +687,11 @@ fn changed(dice: &mut Dice, before: &Lists) -> Lists {
             _ => point.of.push('x'),
         },
     );
+    set_points(&mut after, points);
+    let mut networks = rows::<Networks>(&after);
     shake(
         dice,
-        &mut after.networks,
+        &mut networks,
         |dice| virtax_machine::proto::Network {
             id: fresh("net")(dice),
             ..Default::default()
@@ -664,6 +700,7 @@ fn changed(dice: &mut Dice, before: &Lists) -> Lists {
             network.range = Some(String::from("other"));
         },
     );
+    replace::<Networks>(&mut after, networks);
     let mut members = members_of(&after);
     shake(
         dice,
@@ -680,18 +717,21 @@ fn changed(dice: &mut Dice, before: &Lists) -> Lists {
         },
     );
     set_members(&mut after, members);
+    let mut ports = rows::<Ports>(&after);
     shake(
         dice,
-        &mut after.ports,
+        &mut ports,
         |dice| PublicPort {
             id: fresh("prt")(dice),
             ..Default::default()
         },
         |_, port| port.port += 1,
     );
+    replace::<Ports>(&mut after, ports);
+    let mut gateways = rows::<Gateways>(&after);
     shake(
         dice,
-        &mut after.gateways,
+        &mut gateways,
         |dice| KeptGateway {
             gateway: Some(Gateway {
                 id: fresh("gtw")(dice),
@@ -705,27 +745,33 @@ fn changed(dice: &mut Dice, before: &Lists) -> Lists {
             }
         },
     );
+    replace::<Gateways>(&mut after, gateways);
+    let mut hosts = rows::<Hosts>(&after);
     shake(
         dice,
-        &mut after.hosts,
+        &mut hosts,
         |dice| Host {
             id: fresh("hst")(dice),
             ..Default::default()
         },
         |_, host| host.hostname.push('x'),
     );
+    replace::<Hosts>(&mut after, hosts);
+    let mut zones = rows::<Zones>(&after);
     shake(
         dice,
-        &mut after.zones,
+        &mut zones,
         |dice| Zone {
             id: fresh("zon")(dice),
             ..Default::default()
         },
         |_, zone| zone.delegated = !zone.delegated,
     );
+    replace::<Zones>(&mut after, zones);
+    let mut certificates = rows::<Certificates>(&after);
     shake(
         dice,
-        &mut after.certificates,
+        &mut certificates,
         |dice| KeptCertificate {
             certificate: Some(Certificate {
                 id: fresh("crt")(dice),
@@ -739,21 +785,22 @@ fn changed(dice: &mut Dice, before: &Lists) -> Lists {
             }
         },
     );
+    replace::<Certificates>(&mut after, certificates);
     if dice.chance(30) {
-        after.called_off.insert(
+        let _ = after.put::<CallsOff>(CallOff::new(
             format!("mch_{}", dice.roll(4)),
             CalledOff {
                 times: dice.roll(3),
                 why: String::from("again"),
                 ..Default::default()
             },
-        );
+        ));
     }
     if dice.chance(20) {
-        after.control_builds.insert(
+        let _ = after.put::<ControlBuilds>(ControlBuild::new(
             format!("ctl-{}", dice.roll(2)),
             format!("b{}", dice.roll(3)),
-        );
+        ));
     }
     after
 }
@@ -768,13 +815,13 @@ fn every_pair_of_states_gives_the_events_it_gave_before() {
         let before = state(&mut dice);
         let after = changed(&mut dice, &before);
         let then = differences_at_d6666079(&before, &after);
-        let now = differences(&before.held(), &after.held());
+        let now = differences(&before, &after);
         assert_eq!(now, then, "before {before:?}\nafter {after:?}");
         told += usize::from(!now.is_empty());
-        let order = |state: &Lists| {
+        let order = |state: &State| {
             state
-                .machines
-                .iter()
+                .table::<Machines>()
+                .in_order()
                 .map(|m| m.id.clone())
                 .collect::<Vec<_>>()
         };
@@ -860,7 +907,7 @@ fn pairing_finds_what_ordered_maps_found() {
 #[test]
 fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
     use virtax_cluster::proto::{change::Change as Kind, reported::Reported};
-    let apply = |state: &mut virtax_cluster::state::State, change: Kind| {
+    let apply = |state: &mut State, change: Kind| {
         virtax_cluster::apply::apply_to(
             state,
             virtax_cluster::proto::Change {
@@ -875,14 +922,15 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
         })
     };
     let mut dice = Dice(3);
-    let mut state = virtax_cluster::state::State::default();
+    let mut state = State::default();
     let mut told = 0;
     for step in 0..3_000u64 {
-        let machines = state.machines.len() as u64;
+        let machines = state.table::<Machines>().len() as u64;
         let some_machine = |dice: &mut Dice, state: &virtax_cluster::state::State| {
             state
-                .machines
-                .get(usize::try_from(dice.roll(machines)).expect("small"))
+                .table::<Machines>()
+                .in_order()
+                .nth(usize::try_from(dice.roll(machines)).expect("small"))
                 .map(|machine| machine.id.clone())
         };
         let changes: Vec<Kind> = match dice.roll(10) {
@@ -983,13 +1031,92 @@ fn a_run_of_applied_changes_gives_the_events_it_gave_before() {
             let before = state.clone();
             let _ = apply(&mut state, change);
             let now = differences(&before, &state);
-            assert_eq!(
-                now,
-                differences_at_d6666079(&Lists::of(&before), &Lists::of(&state)),
-                "step {step}"
-            );
+            assert_eq!(now, differences_at_d6666079(&before, &state), "step {step}");
             told += usize::from(!now.is_empty());
         }
     }
     assert!(told > 1_000, "only {told} changes told anything");
+}
+
+/// Points held in an order other than their ids' give the events the
+/// pairing of two lists gave: what is new, ready, changed and gone.
+#[test]
+fn points_held_in_another_order_than_their_ids_give_the_events_paired_gave() {
+    let point = |id: &str, ready: bool| virtax_machine::proto::Point {
+        id: String::from(id),
+        of: String::from("mch_1"),
+        ready,
+        ..Default::default()
+    };
+    let mut before = State::default();
+    set_points(
+        &mut before,
+        vec![
+            point("pnt_c", false),
+            point("pnt_a", false),
+            point("pnt_b", false),
+        ],
+    );
+    let mut after = State::default();
+    set_points(
+        &mut after,
+        vec![
+            point("pnt_d", false),
+            point("pnt_c", true),
+            point("pnt_b", false),
+        ],
+    );
+    let now = differences(&before, &after);
+    assert_eq!(now, differences_at_d6666079(&before, &after));
+    let said: Vec<&str> = now
+        .iter()
+        .filter_map(|what| match what {
+            event::What::PointCaptured(captured) => Some(captured.point.as_str()),
+            event::What::PointReady(ready) => Some(ready.point.as_str()),
+            event::What::PointRemoved(removed) => Some(removed.point.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, ["pnt_c", "pnt_d", "pnt_a"]);
+}
+
+/// Two points changed in one change are told in the order of their ids,
+/// as the pairing of two lists sorted what it gave, whatever order the
+/// state holds them in.
+#[test]
+fn two_points_changed_in_one_change_are_told_in_the_order_of_their_ids() {
+    let point = |id: &str, ready: bool| virtax_machine::proto::Point {
+        id: String::from(id),
+        of: String::from("mch_1"),
+        ready,
+        ..Default::default()
+    };
+    let mut before = State::default();
+    set_points(
+        &mut before,
+        vec![
+            point("pnt_c", false),
+            point("pnt_b", false),
+            point("pnt_a", false),
+        ],
+    );
+    let mut after = State::default();
+    set_points(
+        &mut after,
+        vec![
+            point("pnt_c", true),
+            point("pnt_b", false),
+            point("pnt_a", true),
+        ],
+    );
+    let now = differences(&before, &after);
+    assert_eq!(now, differences_at_d6666079(&before, &after));
+    let ready: Vec<&str> = now
+        .iter()
+        .filter_map(|what| match what {
+            event::What::PointReady(ready) => Some(ready.point.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ready, ["pnt_a", "pnt_c"]);
 }
