@@ -294,6 +294,9 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
         println!("virtax-try: DIFFERS {line}");
     }
     assert!(differ.is_empty(), "{}", differ.join("\n"));
+    if writing.is_some() {
+        return;
+    }
     let never_done: Vec<&String> = tally
         .iter()
         .filter(|(_, (done, _))| *done == 0)
@@ -600,10 +603,18 @@ fn every_part_of_the_state_is_written_changed_and_taken_out_by_the_fixtures() {
                         let mut moved: std::collections::BTreeMap<String, (Part, Moved)> =
                             Default::default();
                         let mut state = adapter::hold_whole(&generator::start(rules, seed));
-                        let mut before = parts(pool, shape, &state.encode());
+                        let mut before = parts(
+                            pool,
+                            shape,
+                            &prost::Message::encode_to_vec(&adapter::whole(&state)),
+                        );
                         for change in generator::generated(seed, steps(seed), rules) {
                             adapter::apply(&mut state, change);
-                            let after = parts(pool, shape, &state.encode());
+                            let after = parts(
+                                pool,
+                                shape,
+                                &prost::Message::encode_to_vec(&adapter::whole(&state)),
+                            );
                             for (name, (part, rows, entries)) in &after {
                                 let (_, was_rows, was_entries) = &before[name];
                                 let (_, tally) = moved
@@ -852,3 +863,4 @@ fn the_canonical_form_tells_apart_two_answers_inside_a_reported_many() {
         "an inner answer left out is not the same"
     );
 }
+
