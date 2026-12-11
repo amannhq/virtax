@@ -27,13 +27,31 @@ pub fn is_worker(member: &proto::Member) -> bool {
     )
 }
 
+/// Whether a member takes machines: serving, alive, not held, and included
+/// in placement or never told.
+pub fn takes_machines(member: &proto::Member) -> bool {
+    member.membership() == proto::Membership::Serving
+        && member.health() == proto::Health::Alive
+        && member.held.is_none()
+        && member
+            .placement
+            .is_none_or(|placement| placement == proto::Placement::Included as i32)
+}
+
+crate::index!(
+    /// The workers that take machines, under `true`: placement walks these
+    /// alone, in blob order (`apply::place::pick`), not every member.
+    pub MemberTakingMachines on Members: bool = |member: &proto::Member| (is_worker(member)
+        && takes_machines(member))
+    .then_some(true)
+);
 crate::index!(
     /// A member by its membership: those draining are what a drain settles.
     pub MemberByMembership on Members: proto::Membership = |member: &proto::Member| Some(
         member.membership()
     )
 );
-crate::indexes!(pub MemberIndexes for Members { MemberByMembership });
+crate::indexes!(pub MemberIndexes for Members { MemberByMembership, MemberTakingMachines });
 
 /// A member names no layer: it feeds nothing derived.
 impl Feeds for Members {}

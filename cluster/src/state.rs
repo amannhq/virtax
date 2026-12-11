@@ -152,13 +152,16 @@ pub use images::{
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
 pub use listed::{Beside, Listed, Listing};
-pub use machines::Machines;
+pub use machines::{MachineGivenOn, MachineIndexes, Machines};
 pub use maps::{
     AskOn, AskedOn, ByHidden, CallOff, CallsOff, Carried, CarriedPoint, ControlApplied,
     ControlApplies, ControlBuild, ControlBuilds, Entry, PointOn, PointsOn, Pool, PoolSize,
     PoolSizes, Pools,
 };
-pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
+pub use members::{
+    MemberByMembership, MemberIndexes, MemberTakingMachines, Members, is_worker, member_name,
+    takes_machines,
+};
 pub use networks::{
     GatewayByKey, GatewayByMachine, GatewayIndexes, Gateways, Listeners, Networks, PortByMachine,
     PortIndexes, Ports, Ranges,
