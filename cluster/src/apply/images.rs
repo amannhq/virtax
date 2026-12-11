@@ -146,12 +146,28 @@ pub(crate) fn unsettled(state: &State) -> Vec<(String, bool)> {
             .filter_map(|image| unsettled_one(state, image))
             .collect(),
     };
-    debug_assert_eq!(
-        found,
-        walked(state),
-        "the images a change touched are the walk's"
-    );
+    #[cfg(debug_assertions)]
+    if SETTLED_BEFORE.get() {
+        assert_eq!(
+            found,
+            walked(state),
+            "the images a change touched are the walk's; touched {:?}",
+            state.touched().kinds().collect::<Vec<_>>()
+        );
+    }
     found
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    /// Whether the state was settled when the change being applied began:
+    /// only then are the images a change touched all it can leave to settle.
+    pub(crate) static SETTLED_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn settled(state: &State) -> bool {
+    walked(state).is_empty()
 }
 
 pub fn settle(state: &mut State) {
