@@ -1,4 +1,4 @@
-import type { CertificateId, CredentialId, DiskId, GatewayId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, StoreId, ZoneId } from "./common.js";
+import type { CertificateId, SshKeyId, CredentialId, DiskId, GatewayId, HostId, MachineId, NetworkId, NodeName, PointId, PortId, StoreId, ZoneId } from "./common.js";
 import type { Phase } from "./machine.js";
 import type { SecretRef } from "./secret.js";
 
@@ -89,6 +89,24 @@ export type Failure = { readonly message: string } & (
   | { class: "unavailable"; code: "no-leader" }
   | { class: "unavailable"; code: "not-settled"; machine: MachineId; on: NodeName }
   | { class: "unavailable"; code: "disks-not-said"; machine: MachineId }
+  | { class: "missing"; code: "no-such-guest-service"; service: string }
+  | { class: "missing"; code: "no-such-host-service"; service: string }
+  | { class: "missing"; code: "no-such-ssh-key"; key: SshKeyId }
+  | { class: "conflict"; code: "key-twice"; key: SshKeyId }
+  | { class: "conflict"; code: "name-in-use"; name: string }
+  | { class: "conflict"; code: "boot-block-stays"; block: string }
+  | { class: "invalid"; code: "not-smaller"; size: number }
+  | { class: "invalid"; code: "nothing-to-run"; disk: DiskId }
+  | { class: "invalid"; code: "no-such-user"; user: string }
+  | { class: "missing"; code: "not-found"; path: string }
+  | { class: "forbidden"; code: "denied"; path: string }
+  | { class: "conflict"; code: "exists" | "is-directory" | "not-directory" | "not-empty" | "not-regular" | "busy" | "cross-device" | "read-only"; path: string }
+  | { class: "invalid"; code: "loop" | "too-long"; path: string }
+  | { class: "invalid"; code: "bad-path" }
+  | { class: "invalid"; code: "size-mismatch"; said: number; arrived: number }
+  | { class: "exhausted"; code: "no-space"; path: string }
+  | { class: "unavailable"; code: "io-error"; path: string }
+  | { class: "unavailable"; code: "unreachable"; machine: MachineId }
   | { class: "unavailable"; code: "no-provider" }
   | { class: "unavailable"; code: "api-unreachable" | "connection-lost" | "certificate-refused" | "timed-out" | "outcome-unknown" | "cancelled" | "closed" }
   | { class: FailureClass; code: string; proposed: true }
