@@ -107,3 +107,29 @@ fn a_disk_is_got_and_waited_for_by_its_id_from_the_table() {
         Some(Err(tonic::Code::NotFound))
     );
 }
+
+#[test]
+fn from_rules_5_disks_are_listed_in_the_order_they_were_taken_in_not_by_id() {
+    let mut state = made(&["dsk_z", "dsk_m", "dsk_af"]);
+    virtax_cluster::rules::fifth::raised(&mut state);
+    for id in ["dsk_b", "dsk_a"] {
+        let Ok(_) = state.put::<Disks>(Disk {
+            id: id.to_owned(),
+            ..Default::default()
+        });
+    }
+    assert_eq!(
+        ids(&listed(&state, &ListRequest::default())),
+        ["dsk_z", "dsk_m", "dsk_af", "dsk_b", "dsk_a"]
+    );
+    state.delete::<Disks>(&String::from("dsk_z"));
+    let Ok(_) = state.put::<Disks>(Disk {
+        id: String::from("dsk_z"),
+        ..Default::default()
+    });
+    assert_eq!(
+        ids(&listed(&state, &ListRequest::default())),
+        ["dsk_m", "dsk_af", "dsk_b", "dsk_a", "dsk_z"],
+        "a disk made again goes last"
+    );
+}
