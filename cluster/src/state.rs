@@ -118,6 +118,11 @@ pub mod derived;
 pub mod images;
 #[cfg_attr(
     not(test),
+    expect(dead_code, reason = "no node keeps its state here until rules 5")
+)]
+mod keeper;
+#[cfg_attr(
+    not(test),
     expect(dead_code, reason = "the keeper, beside it, is its first user")
 )]
 mod keys;

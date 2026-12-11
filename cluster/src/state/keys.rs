@@ -17,8 +17,8 @@
 
 use prost::Message;
 
-use super::kinds::Registered;
-use super::table::Field;
+use super::kinds::{Feeds, Holding, Registered};
+use super::table::{Field, Kind, Table};
 
 /// A key that is written as bytes which sort as the key does. Implemented
 /// in this file alone (it is sealed): a key type of its own leaves joins
@@ -225,8 +225,10 @@ pub(crate) fn from_record<R: Message + Default>(record: &[u8]) -> Result<R, pros
 }
 
 /// A kind held in [`super::Tables`] that a store keeps row by row: its key
-/// is written as [`KeyBytes`]. Only [`kept!`]'s list implements it; a kind
-/// held and not listed there is kept whole with the rest.
+/// is written as [`KeyBytes`], and its holding gives each row with its key
+/// and is made again from rows read in key order. Only [`kept!`]'s list
+/// implements it; a kind held and not listed there is kept whole with the
+/// rest.
 ///
 /// A store keeps no order of its own: a kind read back stands in the order
 /// of its keys. Below rules 5 a table stands in the order its rows were
@@ -237,7 +239,67 @@ pub(crate) fn from_record<R: Message + Default>(record: &[u8]) -> Result<R, pros
 /// rules 5 every table stands in the order of its keys, in memory as in the
 /// store, and an order that decides an outcome is carried by the rows
 /// themselves: the frame of that raise is not this module's.
-pub(crate) trait Kept: Registered + Field<Key: KeyBytes> {}
+pub(crate) trait Kept: Registered<Holding: KeptRows> + Field<Key: KeyBytes> {}
+
+type KeyOf<H> = <<H as Holding>::Kind as Field>::Key;
+type RowOf<H> = <<H as Holding>::Kind as Field>::Row;
+
+/// A holding whose rows a store keeps under their keys.
+pub(crate) trait KeptRows: Holding {
+    /// Every row with its key: a walk of the whole kind.
+    fn keyed(&self) -> impl Iterator<Item = (KeyOf<Self>, &RowOf<Self>)>;
+
+    /// The holding of `rows`, each under the key a store kept it under, in
+    /// key order; refused when a row is not one the holding can have under
+    /// its key.
+    fn from_keyed(rows: Vec<(KeyOf<Self>, RowOf<Self>)>) -> Result<Self, NotHeld>;
+}
+
+/// Why rows a store kept under their keys are not a holding.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NotHeld {
+    #[error("the row kept under key {key} has key {own}")]
+    OtherKey { key: String, own: String },
+    #[error("the row kept under key {key} has no key")]
+    NoKey { key: String },
+    #[error("no row is kept at place {at}, and the places of a list follow one another from 0")]
+    Hole { at: u64 },
+    #[error("{0}")]
+    Unreadable(#[from] super::Unreadable),
+}
+
+impl<K: Kind + Feeds> KeptRows for Table<K> {
+    fn keyed(&self) -> impl Iterator<Item = (K::Key, &K::Row)> {
+        self.ordered_rows().map(|row| (K::key(row), row))
+    }
+
+    fn from_keyed(rows: Vec<(K::Key, K::Row)>) -> Result<Self, NotHeld> {
+        for (key, row) in &rows {
+            if !K::keyed(row) {
+                return Err(NotHeld::NoKey {
+                    key: format!("{key:?}"),
+                });
+            }
+            let own = K::key(row);
+            if own != *key {
+                return Err(NotHeld::OtherKey {
+                    key: format!("{key:?}"),
+                    own: format!("{own:?}"),
+                });
+            }
+        }
+        Ok(<Self as Holding>::of(
+            rows.into_iter().map(|(_, row)| Ok(row)),
+        )?)
+    }
+}
+
+/// Each kind of [`kept!`]'s list in turn, given to `kind`.
+pub(crate) trait EachKept {
+    type Error;
+
+    fn kind<K: Kept>(&mut self) -> Result<(), Self::Error>;
+}
 
 /// The one list of the kinds held that are kept row by row, one line a
 /// kind, in the order the agreed state declares their fields, test kinds in
@@ -252,6 +314,14 @@ macro_rules! kept {
     ) => {
         $(impl Kept for $kind {})+
         $($(#[cfg(test)] impl Kept for $test {})+)?
+
+        /// Gives `visit` each kind kept row by row, in the order of the
+        /// list, test kinds last.
+        pub(crate) fn each_kept<V: EachKept>(visit: &mut V) -> Result<(), V::Error> {
+            $(visit.kind::<$kind>()?;)+
+            $($(#[cfg(test)] visit.kind::<$test>()?;)+)?
+            Ok(())
+        }
 
         /// The fields of the kinds kept row by row, in the order of the list.
         pub(crate) const KEPT: &[&str] = &[$(<$kind as Field>::FIELD,)+];

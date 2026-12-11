@@ -314,6 +314,30 @@ impl State {
         before
     }
 
+    /// [`State::encode`] without the rows of the kinds held under the
+    /// fields in `but`.
+    pub(super) fn encode_but(&self, but: &[&str]) -> Vec<u8> {
+        self.tables.encoded_but(&self.agreed, but)
+    }
+
+    /// The holding of kind `K`.
+    pub(super) fn holding<K: Registered>(&self) -> &K::Holding {
+        K::holding(&self.tables)
+    }
+
+    /// This state with holdings that `fill` puts in place of its own, and
+    /// what is derived worked out again from every holding: for a store
+    /// that keeps some kinds apart from the rest. What is touched is left
+    /// as the state was taken in.
+    pub(super) fn with_holdings<E>(
+        mut self,
+        fill: impl FnOnce(&mut Tables) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        fill(&mut self.tables)?;
+        self.derived = self.tables.derived();
+        Ok(self)
+    }
+
     /// What the writes touched since the last take, or since the state was
     /// taken in whole.
     pub fn take_touched(&mut self) -> Touched {
