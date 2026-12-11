@@ -4,8 +4,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 use super::proto;
 use crate::state::places::LayerKey as PlaceKey;
 use crate::state::{
-    ByHidden, Carried, Images, LayerKey, Layers, Machines, Points, PointsOn, State, Table, Taken,
-    Volumes,
+    ByHidden, Carried, Derived, Images, LayerKey, LayerRef, Layers, Machines, Points, PointsOn,
+    State, Taken,
 };
 use proto::segment::Use;
 use proto::stored_layer_name::Name;
@@ -40,14 +40,7 @@ fn hidden_points(state: &State) -> Vec<String> {
 }
 
 fn referenced(state: &State, layer: &proto::StoredLayerName) -> bool {
-    match layer.name.as_ref() {
-        Some(Name::Disk(name)) => {
-            super::volumes_with(state, name).next().is_some() || state.table::<Images>().names(name)
-        }
-        Some(Name::Memory(name)) => state.derived().names_memory(name),
-        Some(Name::State(point)) => point_known(state, point),
-        None => true,
-    }
+    layer.name.is_none() || state.derived().referenced(layer)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,15 +59,15 @@ pub fn release(state: &mut State, layers: &[proto::StoredLayerName], release: Re
         match state
             .table::<Layers>()
             .get(&key)
-            .map(|known| known.here.is_empty())
+            .map(|known| (known.here.is_empty(), known.whole))
         {
-            Some(true) => {
+            Some((true, _)) => {
                 state.delete::<Layers>(&key);
             }
-            Some(false) => {
+            Some((false, true)) => {
                 state.update::<Layers, _>(&key, |known| known.whole = false);
             }
-            None => {}
+            Some((false, false)) | None => {}
         }
     }
 }
@@ -105,75 +98,32 @@ impl Hasher for Quick {
 
 pub(super) type Quickly = BuildHasherDefault<Quick>;
 
+/// Which stored layers some row refers to, as the state's derived count
+/// has them: read by key, walking no kind.
 struct Referenced<'a> {
-    disks: HashSet<&'a str, Quickly>,
-    images: &'a Table<Images>,
-    derived: &'a crate::state::Derived,
-    states: HashSet<&'a str, Quickly>,
-}
-
-/// The parts of the state that say which layers are referenced.
-struct Referrers<'a> {
-    volumes: &'a Table<Volumes>,
-    images: &'a Table<Images>,
-    taken: &'a Table<Taken>,
-    derived: &'a crate::state::Derived,
-    points: &'a Table<Points>,
-    hidden: &'a [String],
-}
-
-impl<'a> Referrers<'a> {
-    fn of(state: &'a State, hidden: &'a [String]) -> Self {
-        Self {
-            volumes: state.table::<Volumes>(),
-            images: state.table::<Images>(),
-            taken: state.table::<Taken>(),
-            derived: state.derived(),
-            points: state.table::<Points>(),
-            hidden,
-        }
-    }
+    derived: &'a Derived,
 }
 
 impl<'a> Referenced<'a> {
-    fn of(by: Referrers<'a>) -> Self {
-        let disks = by
-            .volumes
-            .in_order()
-            .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.as_str()))
-            .collect();
-        let states = by
-            .points
-            .in_order()
-            .map(|point| point.id.as_str())
-            .chain(by.taken.in_order().map(|taken| taken.point.as_str()))
-            .chain(by.hidden.iter().map(String::as_str))
-            .collect();
+    fn of(state: &'a State) -> Self {
         Self {
-            disks,
-            images: by.images,
-            derived: by.derived,
-            states,
+            derived: state.derived(),
         }
     }
 
     /// [`Referenced::holds`] for a layer as the places' index names it.
     fn holds_key(&self, layer: &PlaceKey) -> bool {
-        match layer {
-            PlaceKey::Disk(name) => self.disks.contains(name.as_str()) || self.images.names(name),
-            PlaceKey::Memory(name) => self.derived.names_memory(name),
-            PlaceKey::State(point) => self.states.contains(point.as_str()),
-            PlaceKey::Unnamed => true,
-        }
+        let layer = match layer {
+            PlaceKey::Disk(name) => LayerRef::Disk(name.clone()),
+            PlaceKey::Memory(name) => LayerRef::Memory(name.clone()),
+            PlaceKey::State(point) => LayerRef::State(point.clone()),
+            PlaceKey::Unnamed => return true,
+        };
+        self.derived.refers_to(&layer)
     }
 
     fn holds(&self, layer: &proto::StoredLayerName) -> bool {
-        match layer.name.as_ref() {
-            Some(Name::Disk(name)) => self.disks.contains(name.as_str()) || self.images.names(name),
-            Some(Name::Memory(name)) => self.derived.names_memory(name),
-            Some(Name::State(point)) => self.states.contains(point.as_str()),
-            None => true,
-        }
+        layer.name.is_none() || self.derived.referenced(layer)
     }
 }
 
@@ -214,9 +164,8 @@ pub fn local(state: &mut State, by: &str, local: &proto::reported::Local) -> sup
             "the worker whose storage tells what it keeps",
         ));
     }
-    let carried = hidden_points(state);
     let freed: Vec<u64> = {
-        let referenced = Referenced::of(Referrers::of(state, &carried));
+        let referenced = Referenced::of(state);
         let kept: HashSet<&proto::StoredLayerName> = local.layers.iter().collect();
         state
             .segments()
@@ -261,20 +210,14 @@ pub fn collect(state: &mut State) -> Collected {
     forget_point_on(state);
     super::images::settle(state);
     super::images::forget_unmade(state);
-    collect_agreed(state, sizes, &carried)
+    collect_agreed(state, sizes)
 }
 
 /// The collection of what nothing keeps, once the points and images are
 /// settled: `sizes` is what the state's sizes were before.
-/// `carried` is every hidden point something carries, which the collection
-/// does not change.
-fn collect_agreed(
-    state: &mut State,
-    sizes: (usize, usize, u64, usize, usize),
-    carried: &[String],
-) -> Collected {
+fn collect_agreed(state: &mut State, sizes: (usize, usize, u64, usize, usize)) -> Collected {
     let (freed, held) = {
-        let referenced = Referenced::of(Referrers::of(state, carried));
+        let referenced = Referenced::of(state);
         let members = state.table::<crate::state::Members>();
         let places = state.segments();
         let freed: Vec<u64> = places

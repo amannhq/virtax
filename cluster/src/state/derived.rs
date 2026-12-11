@@ -335,30 +335,24 @@ impl Derived {
     }
 }
 
-/// Asked only by the state's own tests until every kind that refers to a
-/// stored layer feeds `layers`: before that a layer counted as referred to
-/// by no row may still be referred to by a kind not yet a table. The pull
-/// request of P8 that converts the last such kind opens both to the crate,
-/// for the pool's collection.
+/// What the pool's collection asks: every kind that refers to a stored
+/// layer feeds `layers` (volumes' chains and images, points taken and
+/// machines' regions, points, points taken and what is carried), so a layer
+/// no row counts is referred to by none.
 impl Derived {
-    /// Whether a row names the memory layer `name`: a machine's region or a
-    /// point taken does, counted as they are written, so nothing walks
-    /// either to ask.
-    pub(crate) fn names_memory(&self, name: &str) -> bool {
-        self.layers.holds(&LayerRef::Memory(name.to_owned()))
-    }
-}
-
-impl Derived {
-    /// Whether some row of a converted kind refers to `layer`.
-    #[cfg(test)]
-    pub(super) fn referenced(&self, layer: &proto::StoredLayerName) -> bool {
+    /// Whether some row refers to `layer`.
+    pub(crate) fn referenced(&self, layer: &proto::StoredLayerName) -> bool {
         LayerRef::of(layer).is_some_and(|layer| self.layers.holds(&layer))
+    }
+
+    /// Whether some row refers to the layer `layer` names.
+    pub(crate) fn refers_to(&self, layer: &LayerRef) -> bool {
+        self.layers.holds(layer)
     }
 
     /// The stored layers rows refer to, counted.
     #[cfg(test)]
-    pub(super) fn layers(&self) -> &Counted<LayerRef> {
+    pub(crate) fn layers(&self) -> &Counted<LayerRef> {
         &self.layers
     }
 }
