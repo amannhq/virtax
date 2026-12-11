@@ -2069,7 +2069,8 @@ fn growable_size() -> model::Size {
     prost::encoding::uint32::encode(1, &1, &mut size);
     prost::encoding::uint64::encode(2, &(1 << 30), &mut size);
     prost::encoding::bytes::encode(3, &most, &mut size);
-    prost::Message::decode(size.as_slice()).expect("a size reads from its own bytes")
+    <model::Size as prost::Message>::decode(size.as_slice())
+        .expect("a size reads from its own bytes")
 }
 
 /// The agreed state's field number of its places.
