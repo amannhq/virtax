@@ -1,12 +1,12 @@
 //! The disks through every change that writes one: after every change the
-//! settling and waiting indexes agree with a scan, and what the change
+//! settling, waiting and by-state indexes agree with a scan, and what the change
 //! touched turns a copy of the rows before into the rows after.
 
 use super::images::{agrees, follows};
 use crate::proto;
 use crate::proto::change::Change;
 use crate::proto::reported::Reported;
-use crate::state::{DiskSettling, DiskWaiting, Disks, State};
+use crate::state::{DiskByState, DiskSettling, DiskWaiting, Disks, State};
 use virtax_machine::proto as model;
 
 fn xorshift(dice: &mut u64) -> u64 {
@@ -101,6 +101,7 @@ fn the_settling_and_waiting_disks_agree_with_a_scan_after_every_change_that_writ
         done += usize::from(matches!(noted.outcome, crate::apply::Outcome::Done(_)));
         agrees::<Disks, DiskSettling>(state.table::<Disks>(), &what);
         agrees::<Disks, DiskWaiting>(state.table::<Disks>(), &what);
+        agrees::<Disks, DiskByState>(state.table::<Disks>(), &what);
         follows::<Disks>(&before, &state, &noted.touched, &what);
         settling += usize::from(state.table::<Disks>().settling().next().is_some());
         waiting += before

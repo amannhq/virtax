@@ -605,3 +605,71 @@ fn of_workers_with_the_same_room_the_pick_is_the_one_that_joined_first_and_a_rej
         .collect();
     assert_eq!(order, ["wc", "wa", "wb"]);
 }
+
+/// What a worker's machines are given, as a walk of every machine counted
+/// it before the index.
+fn given_by_walk(state: &State, worker: &str) -> u64 {
+    state
+        .table::<Machines>()
+        .in_order()
+        .filter(|machine| {
+            let here = machine.on.as_deref() == Some(worker)
+                && matches!(machine.wanted(), Phase::Running | Phase::Paused);
+            here || machine.moving.as_deref() == Some(worker)
+        })
+        .filter_map(|machine| machine.shape.as_ref())
+        .map(|shape| shape.memory)
+        .fold(0, u64::saturating_add)
+}
+
+#[test]
+fn what_a_worker_is_given_is_counted_by_its_index_as_a_walk_of_every_machine_counted_it() {
+    let mut state = two_workers();
+    let agree = |state: &State, what: &str| {
+        for name in ["big", "small", "other"] {
+            assert_eq!(
+                place::given_to(state, name),
+                given_by_walk(state, name),
+                "{what}: {name}"
+            );
+        }
+    };
+    make(&mut state, 6);
+    agree(&state, "made");
+    done::<proto::Placed>(report(
+        &mut state,
+        Reported::Transition(proto::Transition {
+            machine: String::from("m0"),
+            to: Phase::Running as i32,
+            on: String::from("big"),
+        }),
+    ));
+    agree(&state, "one running");
+    worker(&mut state, "other", 16, 20 << 30);
+    strict(&mut state);
+    let _ = apply(
+        &mut state,
+        change(Change::MoveMachine(proto::MoveMachine {
+            machine: String::from("m0"),
+            to: String::from("other"),
+            held_still_at_most: None,
+        })),
+    );
+    agree(&state, "one moving");
+    let _ = apply(
+        &mut state,
+        change(Change::StopMachine(proto::StopMachine {
+            machine: String::from("m1"),
+            force: true,
+            grace: 0,
+        })),
+    );
+    agree(&state, "one stopped");
+    let _ = apply(
+        &mut state,
+        change(Change::RemoveMachine(proto::RemoveMachine {
+            machine: String::from("m2"),
+        })),
+    );
+    agree(&state, "one removed");
+}
