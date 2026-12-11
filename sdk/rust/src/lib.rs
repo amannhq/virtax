@@ -16,6 +16,7 @@ mod inside;
 mod json;
 mod machine;
 mod machines;
+mod moving;
 mod network;
 mod nodes;
 mod point;
@@ -72,6 +73,7 @@ pub use machines::{
     ListMachines, MachineHandle, Machines, Move, RemoveDisks, RemoveMachine, Removed, Resize, Stop,
     UpdateMachine,
 };
+pub use moving::{MoveProgress, MoveStep};
 pub use network::{CreateNetwork, ListNetworks, Network, NetworkHandle, Networks, UpdateNetwork};
 pub use nodes::{
     Control, Drain, Health, Ingress, Learner, Member, Membership, Node, NodeHandle, Nodes,

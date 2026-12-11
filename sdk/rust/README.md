@@ -83,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Inside a running oci machine: [`MachineHandle::exec`] runs a command, [`MachineHandle::tunnel`] reaches a port or a
   socket, [`MachineHandle::logs`] reads its command's lines and [`MachineHandle::call`] calls one of its guest
   services. Each takes a stream of what goes in, where something does, and answers a stream of what comes back.
+- [`MachineHandle::moving`] follows a machine's move step by step ([`MoveProgress`]), as the worker it leaves tells it.
 - [`MachineHandle::console`] is a running machine's serial port: it takes a stream of what is typed and answers a
   stream of what the machine writes.
   [`Client::version`] says which build the cluster runs and which rules it applies changes by; [`Client::nodes`],

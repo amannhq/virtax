@@ -505,6 +505,14 @@ impl c::cluster_server::Cluster for Fake {
 
 #[async_trait]
 impl m::machine_server::Machine for Fake {
+    async fn moving(
+        &self,
+        request: Request<m::MovingRequest>,
+    ) -> Result<Response<BoxStream<m::MoveProgress>>, Status> {
+        self.state.asked("Machine.Moving", request.get_ref())?;
+        Ok(Response::new(self.streamed("Machine.Moving")))
+    }
+
     async fn console(
         &self,
         request: Request<tonic::Streaming<m::ConsoleRequest>>,

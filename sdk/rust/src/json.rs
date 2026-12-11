@@ -640,6 +640,7 @@ fn conflict<M: SerializeMap>(failure: &Conflict, out: &mut Object<M>) -> Result<
             out.maybe("address", address.as_ref())
         }
         Conflict::KeyTwice { key } => out.field("key", key),
+        Conflict::NotMoving { machine } => out.field("machine", machine),
         Conflict::CannotFollow { applies, agreed } => {
             out.field("applies", applies)?;
             out.field("agreed", agreed)

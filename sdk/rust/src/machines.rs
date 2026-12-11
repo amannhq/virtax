@@ -263,6 +263,35 @@ impl MachineHandle {
             .await
     }
 
+    /// How the machine's move goes, as the worker it is leaving tells it: where it stands now, then each step and
+    /// each round of its memory as it ends, with how much is left to send, and at the end how long the machine was
+    /// held still, or why the move was called off.
+    ///
+    /// # Errors
+    ///
+    /// [`Missing::NoSuchMachine`](crate::Missing::NoSuchMachine), [`Conflict::NotMoving`](crate::Conflict::NotMoving)
+    /// when it is not moving, and [`Unavailable::Unreachable`](crate::Unavailable::Unreachable) when the worker does
+    /// not answer, at once or in the stream.
+    pub async fn moving(
+        &self,
+    ) -> Result<
+        std::pin::Pin<
+            Box<dyn tokio_stream::Stream<Item = Result<crate::MoveProgress, Error>> + Send>,
+        >,
+        Error,
+    > {
+        use tokio_stream::StreamExt;
+        let request = api::MovingRequest {
+            machine: self.id.clone().into(),
+        };
+        let progress = self.client.services.machine.clone().moving(request).await?;
+        Ok(Box::pin(progress.into_inner().map(|progress| {
+            progress
+                .map(crate::moving::MoveProgress::from_wire)
+                .map_err(Error::from)
+        })))
+    }
+
     /// The files inside the machine, an oci machine, as its user sees them.
     #[must_use]
     pub fn fs(&self) -> crate::Fs {
