@@ -367,6 +367,22 @@ impl Cost {
     }
 }
 
+/// A row new or not the same, with the row of its key before if there was
+/// one.
+pub type Changed<'a, K> = (
+    &'a <K as Kind>::Key,
+    Option<&'a <K as Kind>::Row>,
+    &'a <K as Kind>::Row,
+);
+
+/// What differs between two tables of a kind, as [`Table::paired`] finds it.
+pub struct Pairs<'a, K: Kind> {
+    /// Each row new or not the same, in key order.
+    pub changed: Vec<Changed<'a, K>>,
+    /// Each row whose key is gone, in key order.
+    pub gone: Vec<(&'a K::Key, &'a K::Row)>,
+}
+
 /// A kind's rows by key, in blob order, with the indexes it declares.
 pub struct Table<K: Kind> {
     rows: RedBlackTreeMapSync<K::Key, (u64, K::Row)>,
@@ -623,6 +639,58 @@ impl<K: Kind> Table<K> {
     pub fn in_order(&self) -> impl Iterator<Item = &K::Row> {
         self.tallied(0, 0, 1);
         self.ordered()
+    }
+
+    /// What differs from `before` to `after`: both walked side by side in
+    /// key order, a row that is the very row in both (a version shares every
+    /// row it did not write) passed over unread, and any other row of a key
+    /// in both compared whole. Two versions of one table compare only the
+    /// rows written between them; two unrelated tables compare every row of
+    /// a key they share.
+    pub fn paired<'a>(before: &'a Self, after: &'a Self) -> Pairs<'a, K> {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        before.tallied(0, 0, 1);
+        after.tallied(0, 0, 1);
+        let mut pairs = Pairs {
+            changed: Vec::new(),
+            gone: Vec::new(),
+        };
+        let mut was = before.rows.iter().peekable();
+        let mut now = after.rows.iter().peekable();
+        loop {
+            match (was.peek().copied(), now.peek().copied()) {
+                (None, None) => break,
+                (Some((key, (_, row))), None) => {
+                    pairs.gone.push((key, row));
+                    was.next();
+                }
+                (None, Some((key, (_, row)))) => {
+                    pairs.changed.push((key, None, row));
+                    now.next();
+                }
+                (Some((old_key, (_, old))), Some((key, (_, new)))) => match old_key.cmp(key) {
+                    Less => {
+                        pairs.gone.push((old_key, old));
+                        was.next();
+                    }
+                    Greater => {
+                        pairs.changed.push((key, None, new));
+                        now.next();
+                    }
+                    Equal => {
+                        was.next();
+                        now.next();
+                        if !std::ptr::eq(old, new) {
+                            before.tallied(1, 0, 0);
+                            if old != new {
+                                pairs.changed.push((key, Some(old), new));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        pairs
     }
 
     /// Puts `row` under its key: one already held keeps its place in blob
