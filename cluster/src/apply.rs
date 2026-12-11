@@ -731,7 +731,7 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::UpdatePoint(change) => {
             let mut point = point_of(state, &change.point)?.clone();
             let answer = update(&mut point, change.described)?;
-            let _ = state.put::<Points>(point);
+            let Ok(_) = state.put::<Points>(point);
             Ok(answer)
         }
         Change::RemovePoint(change) => remove_point(state, change),
