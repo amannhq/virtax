@@ -33,8 +33,8 @@
 # the worker refuses to start so; with none, the worker's default /var/lib/virtax/worker/held.json is the place.
 # (4) A place counts only where it shows the worker ran there: its record, or its held.json, which the worker
 # writes whenever it holds a machine and never removes, and which counts only as a file, not a link, that reads,
-# is not empty and parses as what the worker writes there (machines, each with regions and taps, and perhaps
-# volumes and left, as lists). No file the worker writes at every start exists, so a directory with neither is
+# is not empty and parses as what the worker writes there (machines, each with regions and taps as lists, and
+# volumes and left as lists where given; a field the tool does not know is let through, as the worker does). No file the worker writes at every start exists, so a directory with neither is
 # refused, never read as nothing kept. No record beside such a held.json means nothing is kept, and the line says
 # that held.json alone vouches for it and when it was last written. A record that is a link (the worker writes
 # its record as a file it renames into place), that is not a file that reads, of any shape other than the one the
@@ -184,10 +184,10 @@ try:
     if not isinstance(held, dict):
         raise ValueError
     for machine, kept in held.items():
-        if not isinstance(kept, dict) or not {"regions", "taps"} <= set(kept) or not set(kept) <= {"regions", "taps", "volumes", "left"} or not all(isinstance(value, list) for value in kept.values()):
+        if not isinstance(kept, dict) or not all(isinstance(kept.get(key), list) for key in ("regions", "taps")) or not all(isinstance(kept[key], list) for key in ("volumes", "left") if key in kept):
             raise ValueError
 except ValueError:
-    refused("held.json does not parse as what the worker writes there (machines, each with regions and taps, and perhaps volumes and left, as lists)")
+    refused("held.json does not parse as what the worker writes there (machines, each with regions and taps as lists, and volumes and left as lists where given)")
 age = max(0, int(time.time() - found.st_mtime))
 for unit, seconds in (("days", 86400), ("hours", 3600), ("minutes", 60), ("seconds", 1)):
     if age >= seconds or unit == "seconds":

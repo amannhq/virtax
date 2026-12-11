@@ -145,7 +145,7 @@ eval "$real_node_holds"
 unit_argv=""
 record "$kept_and_left"
 record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
-result "with the worker's unit not loaded, the record is not guessed at and that is warned of" 'grep -q "^WARN	node: where the worker.s record is cannot be told (its unit is not loaded, or" "$here/out" && ! grep -q "layers kept for" "$here/out"'
+result "with the worker's unit not loaded, the record is not guessed at and that is warned of" 'grep -q "^WARN	node: the worker.s record: its unit is not loaded, so where its record is cannot be told: what it keeps cannot be told" "$here/out" && ! grep -q "layers kept for" "$here/out"'
 unit_argv="$here/bin/virtax-worker --config /node/node.toml --held $here/worker/held.json --taps vx"
 
 record '{"mch_aaaaaaaaaaaaaaaaaaaa": [{"region": "kept", "own": "", "under": ["'$a'", "'$a'"], "kept": "on its way here"}]}'
@@ -179,7 +179,7 @@ eval "$real_systemctl"
 
 rm "$here/worker/left-over.json" "$here/worker/held.json"
 record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
-unplaced() { grep -q "^WARN	node: where the worker.s record is cannot be told (its unit is not loaded, or $here/worker has neither" "$here/out" && grep -q "what the worker keeps cannot be told: name them" "$here/out" && ! grep -q "have no keeper" "$here/out"; }
+unplaced() { grep -q "^WARN	node: the worker.s record: $here/worker has neither a held.json that reads as the worker writes it nor a record, so nothing shows the worker ran there: what it keeps cannot be told" "$here/out" && grep -q "what the worker keeps cannot be told: name them" "$here/out" && ! grep -q "have no keeper" "$here/out"; }
 result "a place with neither held.json nor a record is not read as nothing kept" 'unplaced'
 echo '{}' > "$here/elsewhere.json" && ln -s "$here/elsewhere.json" "$here/worker/held.json"
 record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
@@ -195,6 +195,21 @@ else
     result "a held.json that does not read is no proof" 'unplaced'
     chmod 600 "$here/worker/held.json"
 fi
+echo '{"m": {"regions": "r", "taps": []}}' > "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a held.json whose known field is of the wrong kind is no proof" 'unplaced'
+echo '{"m": {"regions": [], "taps": [], "volumes": [], "left": [], "later": {"a": 1}}}' > "$here/worker/held.json"
+record_lines worker-0 "$(holds_with 0 3)" > "$here/out"
+result "a held.json with a field the tool does not know is still proof" '! grep -q "the worker.s record:" "$here/out" && grep -q "names 0 distinct layers, 0 of them held, so 3 have no keeper" "$here/out"'
+echo '[]' > "$here/worker/held.json"
+holds_with 0 3 > "$here/out"
+result "a held.json that is a list gives one held line" '[ "$(grep -c "^held	" "$here/out")" = 1 ] && grep -q "^held	?	$here/worker/held.json does not read" "$here/out"'
+: > "$here/worker/held.json"
+saved_holds=$(declare -f node_holds)
+node_holds() { holds_with 0 0; }
+drained worker-0 > "$here/out" 2>&1; status=$?
+result "drained says NO, and is not drained, on a held.json that does not read" '[ $status != 0 ] && grep -q "  NO   node: machines in the worker.s held.json: ?: $here/worker/held.json does not read" "$here/out" && ! grep -q "is DRAINED" "$here/out"'
+eval "$saved_holds"
 echo '{}' > "$here/worker/held.json"
 echo '{}' > "$here/other-record.json" && ln -s "$here/other-record.json" "$here/worker/left-over.json"
 record_lines worker-0 "$(holds_with 0 3)" > "$here/out"

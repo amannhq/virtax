@@ -117,13 +117,22 @@
 #   worker and is never read. A --held given twice is refused, as the worker
 #   refuses it. A place counts only with the worker's record or its held.json
 #   there, the latter a file, not a link, that reads, is not empty and parses
-#   as the worker's: no file is written at every start, so a directory with
-#   neither is refused, never read as nothing kept, and nothing kept on the
-#   word of held.json alone is said with its age. It refuses too, offering
+#   as the worker's (fields the tool does not know let through): no file
+#   is written at every start, so a directory with neither is refused, never
+#   read as nothing kept, and nothing kept on the word of held.json alone is
+#   said with its age. It refuses too, offering
 #   nothing, a record that is a link, that it cannot read, of a shape the
 #   worker does not write, or naming anything outside printable ASCII.
 #   drained and verify warn instead. worker_down keeps no empty argv: with a
 #   unit not loaded it says so and leaves before-HOST where it was.
+# - drained, and so a roll (which undrains and stops), says NO on a node
+#   whose held.json does not read (empty, not JSON, not a file): "machines in
+#   the worker's held.json: ?". The worker itself would not start with such a
+#   file (it reads held.json first), and a power loss can leave it empty (the
+#   worker does not sync it). A worker running now holds what the file should
+#   say in memory and writes it whole at its next change of what it holds;
+#   once it reads, roll again. With the worker stopped, a person looks at the
+#   file and puts it right before the worker can start.
 # - A roll back to a worker built before 66268cef turns kept layers into
 #   orphans again: the older build reads a kept entry as a region named
 #   "kept", finds no such region and drops it, and drops the layers listed
@@ -1058,9 +1067,13 @@ path, known, program = sys.argv[1], sys.argv[2] == "known", sys.argv[3]
 try:
     held = json.load(open(path)) if os.path.exists(path) else {}
     names = sorted(held)
-    print("held\t%d\t%s" % (len(names), " ".join(names[:5])))
-    print("held_taps\t%s" % " ".join(t for m in held.values() for t in m.get("taps", [])))
+    taps = " ".join(t for m in held.values() for t in m.get("taps", []))
+    shown = ["held\t%d\t%s" % (len(names), " ".join(names[:5])), "held_taps\t%s" % taps]
 except Exception:
+    shown = None
+if shown:
+    print("\n".join(shown))
+else:
     print("held\t?\t%s does not read" % path)
     print("held_taps\t")
 FIELDS = {"region", "own", "under", "attempt", "kept", "refused_at"}
@@ -1106,12 +1119,14 @@ def proved(path):
         if os.path.islink(path) or not os.path.isfile(path):
             return False
         held = json.loads(open(path, "rb").read() or b"x", object_pairs_hook=pairs)
-        return isinstance(held, dict) and all(isinstance(kept, dict) and {"regions", "taps"} <= set(kept) <= {"regions", "taps", "volumes", "left"} and all(isinstance(value, list) for value in kept.values()) for kept in held.values())
+        return isinstance(held, dict) and all(isinstance(kept, dict) and all(isinstance(kept.get(key), list) for key in ("regions", "taps")) and all(isinstance(kept[key], list) for key in ("volumes", "left") if key in kept) for kept in held.values())
     except Exception:
         return False
-if not known or not (os.path.lexists(record) or proved(path)):
+if not known:
+    print("left_over_unplaced\t%s\tits unit is not loaded, so where its record is cannot be told" % os.path.dirname(record))
+elif not (os.path.lexists(record) or proved(path)):
     known = False
-    print("left_over_unplaced\t%s" % os.path.dirname(record))
+    print("left_over_unplaced\t%s\t%s has neither a held.json that reads as the worker writes it nor a record, so nothing shows the worker ran there" % ((os.path.dirname(record),) * 2))
 else:
     try:
         if os.path.islink(record):
@@ -1181,7 +1196,7 @@ for line in holds.splitlines():
     elif parts[0] == "left_over_unread":
         unread = parts[1] if len(parts) > 1 else "left-over.json"
     elif parts[0] == "left_over_unplaced":
-        unplaced = parts[1] if len(parts) > 1 else "left-over.json"
+        unplaced = parts[2] if len(parts) > 2 else "where its record is cannot be told"
     elif parts[0] in ("kept", "left_over"):
         unread = "left-over.json"
 for machine, reason, count in kept:
@@ -1191,7 +1206,7 @@ for machine, region, count in left:
 if unread:
     print("WARN\tnode: the worker'"'"'s %s does not parse: what it keeps cannot be told" % unread)
 elif unplaced:
-    print("WARN\tnode: where the worker'"'"'s record is cannot be told (its unit is not loaded, or %s has neither its held.json nor a record): what it keeps cannot be told" % unplaced)
+    print("WARN\tnode: the worker'"'"'s record: %s: what it keeps cannot be told" % unplaced)
 if layers and regions == 0:
     if unread or unplaced:
         print("WARN\tnode: the host module holds %d layers with no region, and what the worker keeps cannot be told: name them with worker/try/leftover-layers %s (a module change refuses while any is held)" % (layers, worker))
