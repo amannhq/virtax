@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use prost::Message;
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
-use virtax_cluster::state::State;
 use virtax_machine::proto as model;
 
 struct Dice(u64);
@@ -370,8 +369,8 @@ fn encoded(changes: &[Change]) -> Vec<u8> {
         .collect()
 }
 
-fn applied(rules: u32, changes: &[Change]) -> (State, Vec<String>) {
-    let mut state = State::from(proto::State {
+fn applied(rules: u32, changes: &[Change]) -> (virtax_cluster::state::State, Vec<String>) {
+    let mut state = virtax_cluster::state::State::from(proto::State {
         rules,
         ..Default::default()
     });
@@ -411,8 +410,11 @@ fn under_the_third_rules_the_log_ends_where_the_build_before_the_fourth_ended() 
 /// What each change of `changes` came to at `rules`, with whether it was a
 /// copy or a capture that went through for a disk not let go or not whole
 /// in the state it landed on.
-fn marked_unready(rules: u32, changes: &[Change]) -> (State, Vec<String>, usize) {
-    let mut state = State::from(proto::State {
+fn marked_unready(
+    rules: u32,
+    changes: &[Change],
+) -> (virtax_cluster::state::State, Vec<String>, usize) {
+    let mut state = virtax_cluster::state::State::from(proto::State {
         rules,
         ..Default::default()
     });
@@ -462,7 +464,7 @@ fn under_the_fourth_rules_the_same_log_marks_no_disk_not_let_go_or_whole_readies
             .iter()
             .all(|point| point.failed.is_none() || !point.ready)
     );
-    let free = |state: &State| {
+    let free = |state: &virtax_cluster::state::State| {
         state
             .segments()
             .iter()

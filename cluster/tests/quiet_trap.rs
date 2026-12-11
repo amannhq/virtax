@@ -9,9 +9,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use tracing::level_filters::LevelFilter;
-use virtax_cluster::apply::{Outcome, apply_to};
+use virtax_cluster::apply::{Outcome, apply_to as apply};
 use virtax_cluster::proto::{self, Change, change::Change as Kind, reported::Reported};
-use virtax_cluster::state::State;
 use virtax_cluster::{Cluster, Common, Node};
 const FREE_NAMED: &str = "a whole or kept report names a place the cluster has as free: it is sealed for the layer, and the report frees nothing";
 
@@ -150,12 +149,12 @@ async fn a_line_first_reached_in_a_view_is_logged_when_the_agreed_change_reaches
     node.repository().merged();
     assert_eq!(said(FREE_NAMED), 0, "a view logs nothing");
 
-    let mut agreed = State::default();
+    let mut agreed = virtax_cluster::state::State::default();
     for one in before() {
-        let applied = apply_to(&mut agreed, change(one));
+        let applied = apply(&mut agreed, change(one));
         assert!(matches!(applied, Outcome::Done(_)), "{applied:?}");
     }
-    let applied = apply_to(&mut agreed, change(misfit("ctl-0")));
+    let applied = apply(&mut agreed, change(misfit("ctl-0")));
     assert!(matches!(applied, Outcome::Done(_)), "{applied:?}");
     assert_eq!(
         said(FREE_NAMED),

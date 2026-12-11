@@ -67,7 +67,7 @@ fn a_disk_let_go_unfrozen_with_places_held_by_another_worker_is_not_whole() {
         vec![held("w1", "l0"), held("w1", "l0")],
     );
     assert_eq!(
-        not_whole(&let_go, "d"),
+        not_whole(&let_go.clone(), "d"),
         Some(model::DiskNotWhole {
             disk: String::from("d"),
             worker: None,
@@ -81,7 +81,7 @@ fn a_disk_let_go_unfrozen_with_places_held_by_another_worker_is_not_whole() {
         vec![held("w1", "l0")],
     );
     assert!(
-        not_whole(&held_elsewhere, "d").is_some(),
+        not_whole(&held_elsewhere.clone(), "d").is_some(),
         "open on w2, its places held by w1, which has it no more"
     );
 }
@@ -139,9 +139,13 @@ fn healthy_disks_are_never_refused() {
         ),
     ];
     for (case, state) in cases {
-        assert_eq!(not_whole(&state, "d"), None, "{case}");
+        assert_eq!(not_whole(&state.clone(), "d"), None, "{case}");
     }
-    assert_eq!(not_whole(&State::default(), "d"), None, "no such disk");
+    assert_eq!(
+        not_whole(&(State::default()).clone(), "d"),
+        None,
+        "no such disk"
+    );
 }
 
 /// Whoever reports a layer whole seals every place of it, whoever held it:
@@ -187,7 +191,7 @@ fn a_frozen_layer_never_sealed_anywhere_in_the_chain_is_not_whole() {
         vec![sealed("l0"), held("w1", "l1")],
     );
     assert_eq!(
-        not_whole(&middle, "d"),
+        not_whole(&middle.clone(), "d"),
         Some(model::DiskNotWhole {
             disk: String::from("d"),
             worker: Some(String::from("w1")),
@@ -213,7 +217,7 @@ fn a_frozen_layer_being_sealed_by_the_writer_of_a_volume_sharing_it_is_not_refus
         left: None,
     });
     assert_eq!(
-        not_whole(&state, "d"),
+        not_whole(&state.clone(), "d"),
         None,
         "w1 froze l0 for the source it has open and is sealing it"
     );
@@ -249,7 +253,7 @@ fn a_disk_whose_machine_is_arriving_or_whose_let_go_is_under_way_is_not_let_go()
     );
     arriving.machines.push(arriving_machine("d", "w1"));
     assert_eq!(
-        not_let_go(&arriving, "d"),
+        not_let_go(&arriving.clone(), "d"),
         Some(model::DiskNotLetGo {
             disk: String::from("d"),
             worker: String::from("w1"),
@@ -263,7 +267,7 @@ fn a_disk_whose_machine_is_arriving_or_whose_let_go_is_under_way_is_not_let_go()
         vec![held("w1", "l0")],
     );
     assert_eq!(
-        not_let_go(&letting_go, "d"),
+        not_let_go(&letting_go.clone(), "d"),
         Some(model::DiskNotLetGo {
             disk: String::from("d"),
             worker: String::from("w1"),
@@ -299,7 +303,7 @@ fn a_disk_whose_machine_is_arriving_or_whose_let_go_is_under_way_is_not_let_go()
         ),
     ];
     for (case, state) in cases {
-        assert_eq!(not_let_go(&state, "d"), None, "{case}");
+        assert_eq!(not_let_go(&state.clone(), "d"), None, "{case}");
     }
 }
 
@@ -329,35 +333,50 @@ fn a_disk_whose_machine_is_being_stopped_or_hibernated_is_not_let_go_yet() {
         worker: String::from("w1"),
     });
     assert_eq!(
-        not_let_go(&stopping(Phase::Running, Phase::Stopped, Some("w1")), "d"),
+        not_let_go(
+            &(stopping(Phase::Running, Phase::Stopped, Some("w1"))).clone(),
+            "d"
+        ),
         refused,
         "wanted stopped, still running, its disk open on w1"
     );
     assert_eq!(
         not_let_go(
-            &stopping(Phase::Running, Phase::Hibernated, Some("w1")),
+            &(stopping(Phase::Running, Phase::Hibernated, Some("w1"))).clone(),
             "d"
         ),
         refused,
         "wanted hibernated, not hibernated yet"
     );
     assert_eq!(
-        not_let_go(&stopping(Phase::Stopped, Phase::Stopped, Some("w1")), "d"),
+        not_let_go(
+            &(stopping(Phase::Stopped, Phase::Stopped, Some("w1"))).clone(),
+            "d"
+        ),
         refused,
         "said stopped while its disk is still open on w1"
     );
     assert_eq!(
-        not_let_go(&stopping(Phase::Stopped, Phase::Stopped, None), "d"),
+        not_let_go(
+            &(stopping(Phase::Stopped, Phase::Stopped, None)).clone(),
+            "d"
+        ),
         None,
         "stopped and let go: the copy goes through"
     );
     assert_eq!(
-        not_let_go(&stopping(Phase::Running, Phase::Running, Some("w1")), "d"),
+        not_let_go(
+            &(stopping(Phase::Running, Phase::Running, Some("w1"))).clone(),
+            "d"
+        ),
         None,
         "running: copied as the machine's worker marks it"
     );
     assert_eq!(
-        not_let_go(&stopping(Phase::Hibernated, Phase::Hibernated, None), "d"),
+        not_let_go(
+            &(stopping(Phase::Hibernated, Phase::Hibernated, None)).clone(),
+            "d"
+        ),
         None,
         "hibernated and let go"
     );
