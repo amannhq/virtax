@@ -152,6 +152,7 @@ async fn coming_shaped(built: Option<vmm::AsBuilt>, shape: impl FnOnce(&mut Stat
     .unwrap()
     .answering(asked);
     let steps = Arc::new(durable::recording::Recording::default());
+    local.written_with(steps.clone());
     let worker = worker.with_steps(steps.clone());
     let shared = worker.shared();
     let working = tokio::spawn(worker.work(stop.clone()));
@@ -396,9 +397,14 @@ async fn a_machine_whose_last_came_runs_on_being_told_with_the_memory_and_state_
         coming.local.state().machines[&MachineId::from("m")].phase,
         Phase::Running
     );
-    coming
+    let held = coming._directory.path().join("held.json");
+    let windows = coming
         .steps
-        .held_still_window_holds(&coming._directory.path().join("held.json"));
+        .windows_hold(&held, &allowed_in_a_window(&held));
+    assert!(
+        wrote_in_a_window(&windows, &held),
+        "held.json is written in the window: {windows:?}"
+    );
     coming.ran_from_its_last();
     coming.end().await;
 }
@@ -1235,4 +1241,170 @@ async fn a_machine_whose_sending_again_cannot_be_held_is_never_started_from_its_
     );
     restarted.stop.cancel();
     let _ = restarted.working.await;
+}
+
+impl Coming {
+    fn held(&self) -> std::path::PathBuf {
+        self._directory.path().join("held.json")
+    }
+
+    fn left_over(&self) -> std::path::PathBuf {
+        super::super::left_over::path(&self.held())
+    }
+
+    /// Every held-still window here, each checked: nothing in it but what a
+    /// window may take, and what was written in it synced as it ended.
+    fn windows(&self) -> Vec<Vec<durable::recording::Step>> {
+        let held = self.held();
+        self.steps.windows_hold(&held, &allowed_in_a_window(&held))
+    }
+}
+
+/// Whether `file` is on disk as it was last put in place or removed: synced
+/// before its rename (a synced write) or after it, and its directory after.
+fn synced_after_written(steps: &[durable::recording::Step], file: &std::path::Path) -> bool {
+    use durable::recording::Step;
+    let Some(written) = steps.iter().rposition(|step| match step {
+        Step::Rename(_, to) => to == file,
+        Step::Remove(path) => path == file,
+        _ => false,
+    }) else {
+        return false;
+    };
+    let aside = std::path::PathBuf::from(format!("{}.new", file.display()));
+    let before = written
+        .checked_sub(1)
+        .is_some_and(|before| steps[before] == Step::Sync(aside));
+    let after = &steps[written + 1..];
+    let directory = file.parent().unwrap().to_owned();
+    let synced = match (before, steps[written] == Step::Remove(file.to_owned())) {
+        (true, _) | (_, true) => Some(0),
+        (false, false) => after
+            .iter()
+            .position(|step| *step == Step::Sync(file.to_owned())),
+    };
+    synced.is_some_and(|synced| after[synced..].contains(&Step::Sync(directory)))
+}
+
+async fn until_steps(
+    coming: &Coming,
+    what: &str,
+    done: impl Fn(&[durable::recording::Step]) -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done(&coming.steps.steps()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}: {:?}", coming.steps.steps()));
+}
+
+/// The last in two parts, of which only the first is sent: its regions are
+/// made here and named in the record of the regions left over inside the
+/// window, and its call fails once the other part is not laid in time. By
+/// the time it answers, that record is synced, though no forget came.
+#[tokio::test]
+async fn a_last_whose_other_part_never_comes_has_its_left_over_record_synced_by_its_answer() {
+    let mut coming = coming().await;
+    let answered = coming
+        .client
+        .last(tokio_stream::iter(vec![
+            crate::proto::LastChunk {
+                machine: "m".into(),
+                state: vec![9, 9],
+                part: 0,
+                parts: 2,
+                ..Default::default()
+            },
+            crate::proto::LastChunk {
+                machine: "m".into(),
+                at: 4096,
+                data: vec![0xcd; 4096].into(),
+                ..Default::default()
+            },
+        ]))
+        .await;
+    assert!(answered.is_err(), "the other part never comes");
+    let left = coming.left_over();
+    let windows = coming.windows();
+    assert!(wrote_in_a_window(&windows, &left), "{windows:?}");
+    assert!(
+        synced_after_written(&coming.steps.steps(), &left),
+        "{:?}",
+        coming.steps.steps()
+    );
+    coming.end().await;
+}
+
+/// A last that came with no pages before it, whose move is then called
+/// off: its window ends with the forget, and what was written in it is
+/// synced.
+#[tokio::test]
+async fn a_move_called_off_after_a_last_with_no_pages_before_it_ends_its_window() {
+    let mut coming = coming().await;
+    coming
+        .client
+        .last(tokio_stream::iter(last(&[9, 9], 4096, 0xcd)))
+        .await
+        .expect("the last is taken");
+    coming
+        .client
+        .forget(crate::proto::ForgetRequest {
+            attempt: String::new(),
+            machine: "m".into(),
+            from: "worker-0".into(),
+        })
+        .await
+        .expect("a move called off is forgotten");
+    let left = coming.left_over();
+    let windows = coming.windows();
+    assert!(wrote_in_a_window(&windows, &left), "{windows:?}");
+    assert!(synced_after_written(&coming.steps.steps(), &left));
+    coming.end().await;
+}
+
+/// The machine whose last came cannot start here, as this worker said it
+/// does not run it: the start fails after the regions are taken as the
+/// machine's own (held.json written in the window), and the window still
+/// ends with what was written in it synced.
+#[tokio::test]
+async fn a_start_that_fails_after_the_last_was_taken_ends_its_window() {
+    let mut coming = coming().await;
+    coming
+        .processes
+        .starts
+        .refusing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    coming
+        .client
+        .last(tokio_stream::iter(last(&[9, 9], 4096, 0xcd)))
+        .await
+        .expect("the last is taken");
+    coming.agreed(Phase::Running);
+    let ran = coming
+        .client
+        .run(crate::proto::RunRequest {
+            machine: "m".into(),
+            at: 1,
+            ..Default::default()
+        })
+        .await;
+    assert!(ran.is_err(), "the start fails here: {ran:?}");
+    let (held, left) = (coming.held(), coming.left_over());
+    until_steps(&coming, "the window ends", |steps| {
+        steps.contains(&durable::recording::Step::HeldStill(durable::Edge::Ends))
+    })
+    .await;
+    let windows = coming.windows();
+    assert!(wrote_in_a_window(&windows, &left), "{windows:?}");
+    let steps = coming.steps.steps();
+    for file in [&held, &left] {
+        assert!(
+            !wrote_in_a_window(&windows, file) || synced_after_written(&steps, file),
+            "{} is synced after the failed start: {steps:?}",
+            file.display()
+        );
+    }
+    coming.end().await;
 }

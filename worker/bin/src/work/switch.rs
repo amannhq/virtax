@@ -164,11 +164,21 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
             }
         };
         let still = Instant::now();
-        self.steps.held_still(durable::Edge::Starts);
+        let mut window = Some(self.window_opens());
         self.progress(id, to, crate::progress::Step::SwitchingOver);
         tracing::info!(%id, %to, "moving the machine: it is held still for the switch, with no point");
         match self
-            .switch_over(id, wanted, to, still, left, built, disks, carrying)
+            .switch_over(
+                id,
+                wanted,
+                to,
+                still,
+                left,
+                built,
+                disks,
+                carrying,
+                &mut window,
+            )
             .await
         {
             Switched::Agreed(took) => {
@@ -225,6 +235,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         built: Option<vmm::AsBuilt>,
         disks: Option<disks::DisksTold>,
         carrying: redirect::Carrying,
+        window: &mut Option<durable::Window>,
     ) -> Switched {
         let at_most = wanted.held_still_at_most.unwrap_or(self.still_at_most);
         let ready = match self
@@ -291,9 +302,11 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
         self.keep_held(durable::Keeping::InHeldStill);
         let ran = self.tell_run(id, to, at).await;
         let held = still.elapsed();
-        self.held_still_ends();
         if ran.is_some() && carrying == redirect::Carrying::Ahead {
             self.shared.catch_up(id, wanted, to).await;
+        }
+        if let Some(window) = window.take() {
+            window.end();
         }
         let still_us = ran
             .and_then(|ran| ran.ran_ago_us)

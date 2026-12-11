@@ -87,22 +87,6 @@ pub fn load(path: &Path) -> LeftOvers {
     })
 }
 
-fn store(
-    left: &LeftOvers,
-    path: &Path,
-    steps: &dyn durable::Steps,
-    keeping: durable::Keeping,
-) -> anyhow::Result<()> {
-    if left.is_empty() {
-        return Ok(durable::remove(steps, path, keeping)?);
-    }
-    if let Some(directory) = path.parent() {
-        std::fs::create_dir_all(directory)?;
-    }
-    durable::replace(steps, path, &serde_json::to_vec_pretty(left)?, keeping)?;
-    Ok(())
-}
-
 /// The region name of the one entry a machine has for what is kept for it:
 /// no region has it, and the entry is found by its machine, never by it.
 const KEPT: &str = "kept";
@@ -192,9 +176,24 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         Ok(outcome)
     }
 
-    pub(super) fn keep_left_over(&self, left: &LeftOvers, keeping: durable::Keeping) {
-        if let Err(error) = store(left, &left_over_path(self), &*self.steps, keeping) {
-            tracing::error!("cannot keep the regions left over: {error:#}");
+    /// Keeps the record as `left` has it: its bytes and generation taken
+    /// under the guard, the file written once the guard is let go.
+    pub(super) fn keep_left_over(
+        &self,
+        left: std::sync::MutexGuard<'_, LeftOvers>,
+        keeping: durable::Keeping,
+    ) {
+        let generation = self.left_over_file.generation();
+        let content = match left.is_empty() {
+            true => Ok(durable::Content::Gone),
+            false => serde_json::to_vec_pretty(&*left).map(durable::Content::Bytes),
+        };
+        drop(left);
+        match content {
+            Ok(content) => self
+                .left_over_file
+                .keep(&*self.steps, generation, content, keeping),
+            Err(error) => tracing::error!("cannot keep the regions left over: {error:#}"),
         }
     }
 
@@ -218,7 +217,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             kept: None,
             refused_at: None,
         });
-        self.keep_left_over(&left, keeping);
+        self.keep_left_over(left, keeping);
     }
 
     /// Keeps `layers` for machine `id`, with why: added to the machine's one
@@ -285,7 +284,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
             }
         };
         if changed {
-            self.keep_left_over(&left, durable::Keeping::Synced);
+            self.keep_left_over(left, durable::Keeping::Synced);
         }
         changed
     }
@@ -367,10 +366,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if entries.is_empty() {
             left.remove(id);
         }
-        if changed {
-            self.keep_left_over(&left, durable::Keeping::Synced);
+        match changed {
+            true => self.keep_left_over(left, durable::Keeping::Synced),
+            false => drop(left),
         }
-        drop(left);
         if !outcome.forgotten.is_empty() {
             tracing::info!(%id, layers = ?outcome.forgotten, reason = self.given_up_because(id), "the layers of memory kept for the machine are given up");
         }
@@ -450,7 +449,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
 
     /// No longer keeps `regions` of machine `id` as left over: the machine
     /// holds them now, having run on what came in them.
-    pub(super) fn not_left_over(&self, id: &MachineId, regions: &[HeldRegion]) {
+    pub(super) fn not_left_over(
+        &self,
+        id: &MachineId,
+        regions: &[HeldRegion],
+        keeping: durable::Keeping,
+    ) {
         let mut left = lock(&self.left_over);
         let Some(kept) = left.get_mut(id) else {
             return;
@@ -459,7 +463,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         if kept.is_empty() {
             left.remove(id);
         }
-        self.keep_left_over(&left, durable::Keeping::Synced);
+        self.keep_left_over(left, keeping);
     }
 
     /// Whether `left` was made for the attempt machine `id` is expected under
@@ -511,7 +515,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                 left.remove(id);
             }
         }
-        self.keep_left_over(&left, keeping);
+        self.keep_left_over(left, keeping);
     }
 
     /// Removes what is left over of regions made for an earlier attempt's
@@ -610,8 +614,4 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
         }
         self.settle_kept(id, &entry.under.iter().cloned().collect(), None);
     }
-}
-
-fn left_over_path<C: Cluster, P: Processes>(shared: &Shared<C, P>) -> PathBuf {
-    path(&shared.parts.paths.held)
 }
