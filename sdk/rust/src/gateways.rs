@@ -224,7 +224,7 @@ impl GatewayHandle {
     /// # Errors
     ///
     /// [`Missing::NoSuchMachine`](crate::Missing::NoSuchMachine) when there is no such machine, and
-    /// [`Invalid::NoInit`](crate::Invalid::NoInit) when it is an efi machine.
+    /// [`Conflict::NoInit`](crate::Conflict::NoInit) when it is an efi machine.
     pub async fn point(&self, to: Option<MachineId>) -> Result<Gateway, Error> {
         let request = api::PointRequest {
             gateway: self.id.clone().into(),
