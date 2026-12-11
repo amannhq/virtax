@@ -159,7 +159,7 @@ pub fn write(
     }
     let mut state = start(plan)?;
     let mut pending = state.take_touched();
-    let changes = generator::generated(plan.seed, plan.ops);
+    let changes = generator::generated(plan.seed, plan.ops, plan.rules);
     let points = keeps(plan, changes.len());
     let mut next = points.iter().peekable();
     for (index, change) in (1..).zip(changes) {
@@ -223,7 +223,7 @@ pub fn check(dir: &Path, plan: &Plan, acknowledged: u64) -> Result<Found, String
             "LOST: holds the keep at change {holds}, the keep at change {acknowledged} was acknowledged"
         ))));
     }
-    let changes = generator::generated(plan.seed, plan.ops);
+    let changes = generator::generated(plan.seed, plan.ops, plan.rules);
     let points = keeps(plan, changes.len());
     let Ok(at_change) = usize::try_from(holds) else {
         return Ok(found(Some(format!(
