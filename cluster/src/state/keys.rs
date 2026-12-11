@@ -25,13 +25,29 @@ use super::table::Field;
 /// [`key_leaves!`]'s list, which a test holds to the property tests.
 ///
 /// What writes every key of a kind again, since the bytes kept no longer
-/// read as its keys or no longer sort as they do: a part appended to its key
-/// or taken from it (old bytes read as a longer key are unended or short);
-/// its key's type changed, a number widened included; a shape's tag changed,
-/// or a shape declared between two others (tags are fixed for good and
-/// given in the order of the key's `Ord`, so a new shape is declared last
-/// with the next tag). What writes nothing again: a new kind, a keyspace that
-/// starts empty, and a new key type.
+/// read as its keys or no longer sort as they do:
+/// - a part appended to its key (old bytes are unended or short) or taken
+///   from it (old bytes leave bytes trailing);
+/// - its key's type changed for one of another form: a number read as a
+///   string leaves bytes trailing, a string read as a number is short. A
+///   string and a run of bytes share one form and one order, so between
+///   them nothing is written again: a string read as bytes is the same key,
+///   and bytes read as a string are refused unless every key kept is UTF-8;
+/// - a number made wider or narrower: every number part is a `u64`, and
+///   bytes of another width are short or leave bytes trailing;
+/// - a shape's tag changed: old bytes read, with no error, as the shape that
+///   now has the tag. Nothing in a read can tell; what stops it is the test
+///   that names each tag as its byte, so tags are fixed for good;
+/// - two parts of one type swapped: old bytes read, with no error, with the
+///   two meanings swapped. Nothing in a read or in a test of the bytes can
+///   tell: a key's parts keep their order for good;
+/// - the key type's `Ord` changed, as by a shape declared between two others
+///   (tags are given in the order of `Ord`, so a new shape is declared last
+///   with the next tag): the bytes no longer sort as the keys, which the
+///   key type's property test finds.
+///
+/// What writes nothing again: a new kind, a keyspace that starts empty, and
+/// a new key type.
 pub(crate) trait KeyBytes: sealed::Sealed + Ord + Sized {
     /// Appends this key's bytes to `into`.
     fn write_key(&self, into: &mut Vec<u8>);
