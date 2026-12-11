@@ -13,7 +13,7 @@ fn later(until: Option<&prost_types::Timestamp>, made: Option<&prost_types::Time
 fn prune(state: &mut State, made: Option<&prost_types::Timestamp>) {
     let gone: Vec<String> = state
         .table::<Attempts>()
-        .in_order()
+        .scan(..)
         .filter(|attempt| !later(attempt.until.as_ref(), made))
         .map(|attempt| attempt.id.clone())
         .collect();
@@ -22,7 +22,7 @@ fn prune(state: &mut State, made: Option<&prost_types::Timestamp>) {
     }
     let gone: Vec<String> = state
         .table::<Pairings>()
-        .in_order()
+        .scan(..)
         .filter(|pairing| !later(pairing.until.as_ref(), made))
         .map(|pairing| pairing.id.clone())
         .collect();

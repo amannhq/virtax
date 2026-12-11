@@ -1,4 +1,4 @@
-# Sessions, attempts, pairings, challenges and own names as tables (P2): name[@tests it must fail]|file|what it does|perl substitution (no @: the same_state run)
+# Sessions, attempts, pairings, challenges and own names as tables: name[@tests it must fail]|file|what it does|perl substitution (no @: the same_state run)
 session-start-in-place|cluster/src/apply.rs|a session started again keeps its place instead of going last|s/    state\.delete::<crate::state::Sessions>\(&change\.hash\);\n(    let Ok\(_\) = state\.put::<crate::state::Sessions>)/$1/
 session-start-in-place-unit@state::tests::kinds|cluster/src/apply.rs|a session started again keeps its place instead of going last|s/    state\.delete::<crate::state::Sessions>\(&change\.hash\);\n(    let Ok\(_\) = state\.put::<crate::state::Sessions>)/$1/
 session-keyed-by-person@state::tests::kinds|cluster/src/state/kinds.rs|sessions are keyed by their person, not their hash|s/(fn key\(row: &proto::KeptSession\) -> Vec<u8> \{\n        )row\.hash\.clone\(\)/$1row.person.as_ref().map(|person| person.id.clone().into_bytes()).unwrap_or_default()/

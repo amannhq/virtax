@@ -705,3 +705,75 @@ fn a_state_read_whole_or_given_without_its_tables_touches_every_kind_whole() {
         whole::<OwnNames>(&touched);
     }
 }
+
+/// A state with `waiting` sign-ins and as many pairings, none of whose time
+/// is up before `1_000_000`, and as many sessions.
+fn waiting(waiting: u32) -> State {
+    let mut state = State::default();
+    for n in 0..waiting {
+        let Ok(_) = state.put::<crate::state::Attempts>(proto::SignInAttempt {
+            id: format!("a{n}"),
+            nonce: format!("n{n}"),
+            until: at(1_000_000),
+        });
+        state
+            .put::<crate::state::Pairings>(proto::WaitingPairing {
+                id: format!("p{n}"),
+                code: format!("C{n}"),
+                until: at(1_000_000),
+                ..Default::default()
+            })
+            .expect("a code of its own");
+        let Ok(_) = state.put::<Sessions>(proto::KeptSession {
+            person: Some(person("ada")),
+            hash: n.to_be_bytes().to_vec(),
+            until: None,
+        });
+    }
+    let _ = state.take_touched();
+    state
+}
+
+fn begin(id: &str) -> proto::Change {
+    proto::Change {
+        change: Some(Change::BeginSignIn(proto::BeginSignIn {
+            attempt: Some(proto::SignInAttempt {
+                id: id.into(),
+                nonce: "n".into(),
+                until: at(2_000_000),
+            }),
+            made: at(10),
+        })),
+    }
+}
+
+#[test]
+fn a_waiting_change_reads_the_sign_ins_and_the_pairings_once_each_and_no_other_kind() {
+    let mut state = waiting(40);
+    let cost = crate::state::cost_of(|| {
+        let _ = crate::apply::apply_to(&mut state, begin("new"));
+    });
+    assert_eq!(cost.walks, 0, "no walk in blob order: {cost:?}");
+    assert!(
+        cost.read >= 80,
+        "the prune reads every sign-in and pairing: {cost:?}"
+    );
+    assert!(cost.read <= 90, "and little else: {cost:?}");
+    assert_eq!(state.table::<crate::state::Attempts>().len(), 41);
+}
+
+#[test]
+#[ignore = "a measurement, run in release"]
+fn what_a_waiting_change_costs_by_how_many_wait() {
+    for count in [0, 1_000, 10_000] {
+        let mut state = waiting(count);
+        let started = std::time::Instant::now();
+        for n in 0..100 {
+            let _ = crate::apply::apply_to(&mut state, begin(&format!("b{}", n % 10)));
+        }
+        println!(
+            "{count} sign-ins and {count} pairings waiting: a sign-in begun takes {:?}",
+            started.elapsed() / 100
+        );
+    }
+}
