@@ -307,3 +307,25 @@ fn a_grown_disk_s_volume_takes_the_new_size_where_it_stands() {
         [("d-b", 2 << 30), ("d-a", 1 << 30)]
     );
 }
+
+#[test]
+fn of_two_disks_open_on_two_workers_the_first_listed_says_where_the_machine_goes() {
+    let open = |name: &str, on: &str| proto::Volume {
+        name: String::from(name),
+        open: Some(String::from(on)),
+        ..Default::default()
+    };
+    for (listed, goes) in [
+        (vec![open("d-b", "w2"), open("d-a", "w1")], "w2"),
+        (vec![open("d-a", "w1"), open("d-b", "w2")], "w1"),
+    ] {
+        let state = state_of(State::default(), listed, Vec::new());
+        for disks in [["d-a", "d-b"], ["d-b", "d-a"]] {
+            assert_eq!(
+                place::where_open(&state, disks),
+                Some(String::from(goes)),
+                "the volume listed first, not the first by name nor the first asked"
+            );
+        }
+    }
+}
