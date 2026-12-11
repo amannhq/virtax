@@ -171,6 +171,7 @@ export const known = new Set([
   "disk-held-by-point",
   "disk-not-let-go",
   "never-ready",
+  "not-moving",
   "not-arriving",
   "runs-there",
   "not-heard",

@@ -175,6 +175,7 @@ export const givenOrder: Readonly<Record<string, readonly string[]>> = {
   "Machine.Hibernate": ["machine"],
   "Machine.Wake": ["machine"],
   "Machine.Capture": ["machine"],
+  "Machine.Moving": ["machine"],
   "Inside.Logs": ["machine"],
   "Host.Get": ["host"],
   "Host.Update": ["host"],
@@ -1046,6 +1047,17 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       if (!net) throw new Failed("missing", "the machine has no block or net of this name", { name: request["net"] });
       net["net"]["names"] = [...(request["names"] ?? [])];
       return m;
+    },
+    "Machine.Moving": (call) => {
+      const m = machine(call.request["machine"]);
+      if (!m["moving"]) throw new Failed("conflict", "the machine is not moving", { machine: m["id"] }, "virtax.machine.NotMoving");
+      const going = { machine: m["id"], from: m["on"], to: m["moving"] };
+      const memory = Number(m["shape"]["memory"]);
+      call.write({ ...going, step: "STEP_PREPARING" });
+      call.write({ ...going, step: "STEP_COPYING_MEMORY", round: 0, remaining: memory });
+      call.write({ ...going, step: "STEP_COPYING_MEMORY", round: 1, remaining: memory / 64 });
+      call.write({ ...going, step: "STEP_SWITCHING_OVER", round: 2, remaining: 0 });
+      call.write({ ...going, step: "STEP_DONE", held_still: 40 });
     },
     "Machine.Console": (call) =>
       new Promise<void>((resolve) => {
