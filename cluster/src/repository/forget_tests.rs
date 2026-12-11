@@ -124,9 +124,12 @@ fn differs(view: &State, want: &State, what: &str) {
         println!("rv: {what}: differs in members");
     }
     part!(
-        machines, networks, disks, points, volumes, segments, layers, taken, regions, reported,
-        carried, point_on, pools, pool_sizes
+        machines, networks, disks, points, volumes, segments, layers, taken, regions, carried,
+        point_on, pools, pool_sizes
     );
+    if view.table::<crate::state::ReportedUpTo>() != want.table::<crate::state::ReportedUpTo>() {
+        println!("rv: {what}: differs in reported");
+    }
     let mut have_sorted = have.segments.clone();
     let mut must_sorted = must.segments.clone();
     have_sorted.sort_by_key(|s| (s.on.clone(), s.at));
