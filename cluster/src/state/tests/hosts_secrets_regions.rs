@@ -1024,3 +1024,139 @@ fn a_host_certified_again_with_its_own_certificate_keeps_it() {
         Some(String::from("c-b"))
     );
 }
+
+/// `change` is done, and its answer is the row of `key` in `K` as the
+/// change left it, `shown` of it, which the row before was not.
+fn answers_as_written<K: Held<Key = String>>(
+    state: &mut State,
+    change: Change,
+    key: &str,
+    shown: impl Fn(&K::Row) -> Vec<u8>,
+    what: &str,
+) {
+    let key = String::from(key);
+    let before = state.table::<K>().get(&key).map(&shown);
+    let Outcome::Done(answer) = applied(state, change) else {
+        panic!("{what}: refused");
+    };
+    let after = state.table::<K>().get(&key).map(&shown);
+    assert!(
+        after.as_deref() == Some(answer.bytes.as_slice()),
+        "{what}: the answer is the row as the change left it"
+    );
+    assert!(
+        before != after,
+        "{what}: the change writes what the answer shows"
+    );
+}
+
+#[test]
+fn a_record_set_or_unset_answers_the_zone_as_written() {
+    let mut state = cluster();
+    done(&mut state, zone("z-b", "b.example"));
+    done(&mut state, zone("z-a", "a.example"));
+    let zone_shown = |zone: &proto::Zone| prost::Message::encode_to_vec(zone);
+    let set = |values: &[&str]| {
+        Change::SetRecord(proto::SetRecord {
+            zone: String::from("z-a"),
+            name: String::from("www.a.example"),
+            kind: proto::RecordKind::A as i32,
+            values: values.iter().map(|value| String::from(*value)).collect(),
+            ttl: 60,
+        })
+    };
+    answers_as_written::<Zones>(
+        &mut state,
+        set(&["198.51.100.7"]),
+        "z-a",
+        zone_shown,
+        "a record set",
+    );
+    answers_as_written::<Zones>(
+        &mut state,
+        set(&["198.51.100.8"]),
+        "z-a",
+        zone_shown,
+        "a record set again",
+    );
+    answers_as_written::<Zones>(
+        &mut state,
+        Change::UnsetRecord(proto::UnsetRecord {
+            zone: String::from("z-a"),
+            name: String::from("www.a.example"),
+            kind: proto::RecordKind::A as i32,
+        }),
+        "z-a",
+        zone_shown,
+        "a record unset",
+    );
+}
+
+#[test]
+fn a_store_written_in_place_answers_the_store_as_written() {
+    let mut state = State::default();
+    let sealed = |names: &[&str]| -> HashMap<String, Vec<u8>> {
+        names
+            .iter()
+            .map(|name| (String::from(*name), vec![1, 2, 3]))
+            .collect()
+    };
+    let secret = |name: &str| model::SecretRef {
+        store: String::from("s-1"),
+        name: String::from(name),
+    };
+    let store_shown = |kept: &proto::KeptStore| {
+        prost::Message::encode_to_vec(kept.store.as_ref().expect("a store"))
+    };
+    for id in ["s-1", "s-0"] {
+        done(
+            &mut state,
+            Change::CreateStore(proto::CreateStore {
+                id: String::from(id),
+                sealed: sealed(&["a", "b"]),
+                ..Default::default()
+            }),
+        );
+    }
+    answers_as_written::<Stores>(
+        &mut state,
+        Change::UpdateStore(proto::UpdateStore {
+            store: String::from("s-1"),
+            described: named("vault"),
+        }),
+        "s-1",
+        store_shown,
+        "a store updated",
+    );
+    answers_as_written::<Stores>(
+        &mut state,
+        Change::SetSecret(proto::SetSecret {
+            secret: Some(secret("c")),
+            sealed: vec![4],
+            made: None,
+        }),
+        "s-1",
+        store_shown,
+        "a secret set",
+    );
+    answers_as_written::<Stores>(
+        &mut state,
+        Change::SetAllSecrets(proto::SetAllSecrets {
+            store: String::from("s-1"),
+            sealed: sealed(&["a", "d"]),
+            made: None,
+        }),
+        "s-1",
+        store_shown,
+        "every secret set",
+    );
+    answers_as_written::<Stores>(
+        &mut state,
+        Change::RemoveSecret(proto::RemoveSecret {
+            secret: Some(secret("d")),
+        }),
+        "s-1",
+        store_shown,
+        "a secret removed",
+    );
+}
