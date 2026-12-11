@@ -125,7 +125,7 @@ async fn open(directory: &std::path::Path) -> (Log, Machine) {
 
 /// One generated log at `rules`, through every way a node holds the state.
 async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<String> {
-    let changes = generator::generated(seed, STEPS);
+    let changes = generator::generated(seed, STEPS, rules);
     let afresh = oracle(shape, seed, rules, &changes);
     let mut differ = Vec::new();
 

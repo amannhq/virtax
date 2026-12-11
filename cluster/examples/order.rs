@@ -240,7 +240,10 @@ fn run(
     let mut tally = Tally::new();
     let mut state = adapter::hold_whole(&generator::start(rules, seed));
     let mut dice = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    for (at, change) in generator::generated(seed, steps).into_iter().enumerate() {
+    for (at, change) in generator::generated(seed, steps, rules)
+        .into_iter()
+        .enumerate()
+    {
         let mut after = state.clone();
         let outcome = apply_to(&mut after, change.clone());
         let want = (

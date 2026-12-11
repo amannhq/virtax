@@ -72,6 +72,9 @@ struct Log {
     made: [u64; 10],
     /// The time the next change is made at, in seconds.
     now: i64,
+    /// The rules the log is made for: what a build that applies them says
+    /// it applies.
+    rules: u32,
     /// Every disk asked to be made from an image, with the image.
     from_image: Vec<(String, u64)>,
     /// Every point a capture was asked for, with the worker it was taken on.
@@ -79,6 +82,12 @@ struct Log {
 }
 
 impl Log {
+    /// The newest rules a node of this log's build applies: the fourth, or
+    /// the rules the log is made for when they are newer.
+    fn newest(&self) -> u32 {
+        self.rules.max(4)
+    }
+
     fn push(&mut self, change: C) {
         self.changes.push(Change {
             change: Some(change),
@@ -732,7 +741,10 @@ impl Log {
             name: String::from(name),
             at: format!("10.0.0.{}", 1 + at),
             kind: proto::NodeKind::Worker as i32,
-            applies: Some(proto::Applies { from: 1, to: 4 }),
+            applies: Some(proto::Applies {
+                from: 1,
+                to: self.newest(),
+            }),
         }));
         self.push(C::Health(proto::FoundHealth {
             node: String::from(name),
@@ -742,8 +754,9 @@ impl Log {
 }
 
 /// The log of `seed`: workers joined, a network, then `steps` things done.
-pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
+pub fn generated(seed: u64, steps: usize, rules: u32) -> Vec<Change> {
     let mut log = Log {
+        rules,
         changes: Vec::new(),
         sequence: 0,
         disks: 0,
@@ -758,10 +771,14 @@ pub fn generated(seed: u64, steps: usize) -> Vec<Change> {
     };
     for (at, worker) in WORKERS.iter().enumerate() {
         log.join(worker);
+        let newest = log.newest();
         log.push(C::Built(proto::Built {
             node: String::from(*worker),
             build: String::from("build0"),
-            applies: Some(proto::Applies { from: 1, to: 4 }),
+            applies: Some(proto::Applies {
+                from: 1,
+                to: newest,
+            }),
         }));
         log.push(C::Capacity(proto::Capacity {
             node: String::from(*worker),
@@ -932,7 +949,7 @@ impl Log {
                     from: 1,
                     to: match self.dice.roll(4) {
                         0 => 3,
-                        _ => 4,
+                        _ => self.newest(),
                     },
                 }),
             })),
@@ -1730,7 +1747,10 @@ impl Log {
             name: String::from(node),
             at: String::from("10.0.0.6"),
             kind: proto::NodeKind::Worker as i32,
-            applies: Some(proto::Applies { from: 1, to: 4 }),
+            applies: Some(proto::Applies {
+                from: 1,
+                to: self.newest(),
+            }),
         }));
         self.push(C::Health(proto::FoundHealth {
             node: String::from(node),
@@ -1894,7 +1914,10 @@ impl Log {
                     name: node.clone(),
                     at: format!("10.0.1.{}", 1 + self.dice.roll(9)),
                     kind: kind as i32,
-                    applies: Some(proto::Applies { from: 1, to: 4 }),
+                    applies: Some(proto::Applies {
+                        from: 1,
+                        to: self.newest(),
+                    }),
                 }));
                 self.push(C::Health(proto::FoundHealth {
                     node,
@@ -2262,8 +2285,19 @@ impl Log {
             name: node("i9"),
             at: String::from("10.0.9.19"),
             kind: proto::NodeKind::Ingress as i32,
-            applies: Some(proto::Applies { from: 1, to: 4 }),
+            applies: Some(proto::Applies {
+                from: 1,
+                to: self.newest(),
+            }),
         }));
+        if self.rules > 4 {
+            self.push(C::Join(proto::JoinNode {
+                name: node("w7"),
+                at: String::from("10.0.9.7"),
+                kind: proto::NodeKind::Worker as i32,
+                applies: Some(proto::Applies { from: 1, to: 4 }),
+            }));
+        }
         for name in ["nobody", "i9"] {
             self.push(C::Exclude(proto::ExcludeNode { node: node(name) }));
             self.push(C::Include(proto::IncludeNode { node: node(name) }));
@@ -2318,7 +2352,10 @@ impl Log {
             name: node("w8"),
             at: String::from("10.0.9.8"),
             kind: proto::NodeKind::Worker as i32,
-            applies: Some(proto::Applies { from: 1, to: 4 }),
+            applies: Some(proto::Applies {
+                from: 1,
+                to: self.newest(),
+            }),
         }));
         self.push(C::Capacity(proto::Capacity {
             node: node("w8"),
@@ -2369,7 +2406,10 @@ impl Log {
         for (build, applies) in [
             (
                 format!("ctl-build{round}"),
-                Some(proto::Applies { from: 1, to: 4 }),
+                Some(proto::Applies {
+                    from: 1,
+                    to: self.newest(),
+                }),
             ),
             (
                 format!("ctl-build{round}"),
@@ -2387,7 +2427,10 @@ impl Log {
             self.push(C::Built(proto::Built {
                 node: String::from("ctl-0"),
                 build: String::from("ctl-last"),
-                applies: Some(proto::Applies { from: 1, to: 4 }),
+                applies: Some(proto::Applies {
+                    from: 1,
+                    to: self.newest(),
+                }),
             }));
         }
         self.push(C::Leave(proto::LeaveNode { node: node("i9") }));

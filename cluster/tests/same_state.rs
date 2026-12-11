@@ -228,7 +228,7 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
             .flat_map(|seed| RULES.iter().map(move |rules| (*seed, *rules)))
             .map(|(seed, rules)| {
                 scope.spawn(move || {
-                    let changes = generator::generated(seed, steps(seed));
+                    let changes = generator::generated(seed, steps(seed), rules);
                     let ran = run(shape, described, seed, rules, &changes);
                     (seed, rules, changes, ran)
                 })
@@ -400,8 +400,10 @@ fn every_kind_of_change_the_protocol_has_is_made_over_the_fixtures_seeds() {
     );
     let mut made: std::collections::BTreeMap<String, usize> = Default::default();
     for seed in SEEDS {
-        for change in generator::generated(seed, steps(seed)) {
-            *made.entry(kind(&change)).or_default() += 1;
+        for rules in RULES {
+            for change in generator::generated(seed, steps(seed), rules) {
+                *made.entry(kind(&change)).or_default() += 1;
+            }
         }
     }
     let unknown: Vec<&String> = made.keys().filter(|kind| !kinds.contains(kind)).collect();
@@ -599,7 +601,7 @@ fn every_part_of_the_state_is_written_changed_and_taken_out_by_the_fixtures() {
                             Default::default();
                         let mut state = adapter::hold_whole(&generator::start(rules, seed));
                         let mut before = parts(pool, shape, &state.encode());
-                        for change in generator::generated(seed, steps(seed)) {
+                        for change in generator::generated(seed, steps(seed), rules) {
                             adapter::apply(&mut state, change);
                             let after = parts(pool, shape, &state.encode());
                             for (name, (part, rows, entries)) in &after {
