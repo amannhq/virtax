@@ -1246,5 +1246,6 @@ pub(crate) mod allocations {
 mod bytes;
 mod derived;
 mod indexes;
+mod paired;
 mod walk;
 mod writes;

@@ -12,12 +12,6 @@ fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
 }
 
-fn ruled(rules: u32, state: State) -> State {
-    let mut state = state;
-    state.rules = rules;
-    state
-}
-
 fn change(change: Change) -> proto::Change {
     proto::Change {
         change: Some(change),
@@ -56,7 +50,9 @@ fn by(by: &str, sequence: u64, reported: Reported) -> proto::Change {
 }
 
 fn at(rules: u32, state: &State) -> State {
-    ruled(rules, state.clone())
+    let mut state = state.clone();
+    state.rules = rules;
+    state
 }
 
 /// Raises `state` to the fourth rules by the change that does it, every node

@@ -1,8 +1,12 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
-use super::super::{Outcome, apply_to as apply};
+use super::super::{Outcome, apply_to};
 use super::*;
 use proto::change::Change;
 use proto::reported::Reported;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 
 fn change(change: Change) -> proto::Change {
     proto::Change {
@@ -75,16 +79,14 @@ fn state() -> State {
         }],
         ..Default::default()
     });
-    State::from_ordered(
-        state.rest(),
-        [
-            held(1, "w1", memory("m-half")),
-            held(2, "w1", memory("m-half")),
-            held(3, "w1", point_state("p-half")),
-            held(4, "w1", disk("d-live")),
-            held(5, "w2", memory("m-half")),
-        ],
-    )
+    state.list_places_anew(vec![
+        held(1, "w1", memory("m-half")),
+        held(2, "w1", memory("m-half")),
+        held(3, "w1", point_state("p-half")),
+        held(4, "w1", disk("d-live")),
+        held(5, "w2", memory("m-half")),
+    ]);
+    state
 }
 
 fn holders(state: &State) -> Vec<u64> {

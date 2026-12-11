@@ -1,11 +1,11 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+use proto::segment::Use;
+use proto::stored_layer_name::Name;
 
 fn apply(state: &mut State, change: proto::Change) -> Outcome {
     apply_to(state, change)
 }
-use proto::segment::Use;
-use proto::stored_layer_name::Name;
 
 fn layer(name: Name) -> proto::StoredLayerName {
     proto::StoredLayerName { name: Some(name) }
