@@ -437,12 +437,13 @@ impl Nodes {
     }
 
     fn holds(&self, node: &str) -> Vec<crate::proto::RangeHeld> {
+        let holder = String::from(node);
         let mut held: Vec<crate::proto::RangeHeld> = self
             .repository
             .agreed()
             .1
             .table::<crate::state::Ranges>()
-            .in_order()
+            .by_in_order::<crate::state::RangeByHolder>(&holder..=&holder)
             .flat_map(|range| {
                 range
                     .held
@@ -1054,12 +1055,12 @@ impl nodes_server::Nodes for Nodes {
         request: Request<crate::proto::KeysRequest>,
     ) -> Result<Response<crate::proto::KeysAnswer>, Status> {
         let of = request.into_inner().of;
-        let keys = self
-            .repository
-            .agreed()
-            .1
-            .table::<crate::state::Keys>()
-            .of_person(&of)
+        let (_, state) = self.repository.agreed();
+        let keys = state
+            .in_taken_order::<crate::state::Keys>(
+                state.table::<crate::state::Keys>().of_person(&of),
+            )
+            .into_iter()
             .filter_map(|kept| kept.key.clone())
             .collect();
         Ok(Response::new(crate::proto::KeysAnswer { keys }))
