@@ -134,20 +134,23 @@ pub mod touched;
 pub mod volumes;
 
 pub use access::{
-    Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges, OwnNames, PairingByCode,
-    PairingIndexes, Pairings, SessionByPerson, SessionIndexes, Sessions,
+    AttemptByUntil, AttemptIndexes, Attempts, ChallengeByCertificate, ChallengeIndexes, Challenges,
+    OwnNameByCertificate, OwnNameIndexes, OwnNames, PairingByCode, PairingByUntil, PairingIndexes,
+    Pairings, SessionByPerson, SessionIndexes, Sessions, Until,
 };
-pub use derived::{Counted, Derived, LayerRef};
-pub use disks::Disks;
+pub use derived::{Counted, Derived, LayerRef, Unpointed};
+pub use disks::{DiskSettling, DiskWaiting, Disks};
 pub use hosts_secrets_regions::{
     CertificateByAlone, CertificateIndexes, Certificates, Credentials, HostByHostname,
-    HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Stores, Zones,
+    HostByMachine, HostIndexes, Hosts, KeyByHash, KeyByOf, KeyIndexes, Keys, Region, Regions,
+    Stores, Zones,
 };
 pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
+    UnmadeImage,
 };
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
-pub use layer::State;
+pub use layer::{Refused, State};
 pub use listed::{Beside, Listed, Listing};
 pub use machines::Machines;
 pub use maps::{
@@ -161,7 +164,7 @@ pub use networks::{
     PortIndexes, Ports, Ranges,
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
-pub use points::{ByDisk, ByMachine, Points, Taken};
+pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;
 pub use table::{

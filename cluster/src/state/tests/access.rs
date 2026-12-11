@@ -265,6 +265,10 @@ fn sign_ins_begun_taken_and_pruned_are_the_list_they_were_row_for_row() {
         };
         list.retain(|attempt| lasts(attempt.until.as_ref(), made.as_ref()));
         let outcome = applied(&mut state, change.clone(), |before, after, touched| {
+            agrees::<crate::state::Attempts, crate::state::AttemptByUntil>(
+                after.table::<crate::state::Attempts>(),
+                "attempts",
+            );
             follows::<crate::state::Attempts>(before, after, touched, "attempts");
         });
         match change {
@@ -357,6 +361,7 @@ fn pairings_made_approved_taken_and_pruned_are_the_list_they_were_row_for_row() 
         list.retain(|pairing| lasts(pairing.until.as_ref(), made.as_ref()));
         let outcome = applied(&mut state, change.clone(), |before, after, touched| {
             agrees::<Pairings, PairingByCode>(after.table::<Pairings>(), "pairings");
+            agrees::<Pairings, crate::state::PairingByUntil>(after.table::<Pairings>(), "pairings");
             follows::<Pairings>(before, after, touched, "pairings");
             follows::<Sessions>(before, after, touched, "sessions");
         });
@@ -655,7 +660,13 @@ fn own_names_set_again_and_again_are_the_change_s_list_and_give_records_in_its_o
         let outcome = applied(
             &mut state,
             Change::SetOwnNames(proto::SetOwnNames { names, made: None }),
-            |before, after, touched| follows::<OwnNames>(before, after, touched, "own names"),
+            |before, after, touched| {
+                agrees::<OwnNames, crate::state::OwnNameByCertificate>(
+                    after.table::<OwnNames>(),
+                    "own names",
+                );
+                follows::<OwnNames>(before, after, touched, "own names");
+            },
         );
         let now: Vec<proto::OwnName> = state.table::<OwnNames>().in_order().cloned().collect();
         match refusal(&outcome) {
@@ -748,29 +759,116 @@ fn begin(id: &str) -> proto::Change {
     }
 }
 
-#[test]
-fn a_waiting_change_reads_the_sign_ins_and_the_pairings_once_each_and_no_other_kind() {
-    let mut none = waiting(0);
-    let baseline = crate::state::cost_of(|| {
-        let _ = crate::apply::apply_to(&mut none, begin("new"));
-    });
-    let mut state = waiting(40);
-    let cost = crate::state::cost_of(|| {
+/// `ended` sign-ins and as many pairings put in `state`, each of whose time
+/// is up at `5`.
+fn ended(mut state: State, ended: u32) -> State {
+    for n in 0..ended {
+        let Ok(_) = state.put::<crate::state::Attempts>(proto::SignInAttempt {
+            id: format!("e{n}"),
+            nonce: format!("n{n}"),
+            until: at(5),
+        });
+        state
+            .put::<crate::state::Pairings>(proto::WaitingPairing {
+                id: format!("q{n}"),
+                code: format!("E{n}"),
+                until: at(5),
+                ..Default::default()
+            })
+            .expect("a code of its own");
+    }
+    let _ = state.take_touched();
+    state
+}
+
+fn begun(mut state: State) -> crate::state::Cost {
+    crate::state::cost_of(|| {
         let _ = crate::apply::apply_to(&mut state, begin("new"));
-    });
-    assert_eq!(
-        cost.walks, baseline.walks,
-        "no walk in blob order of a waiting kind: {cost:?} against the baseline, what every change costs for other kinds: {baseline:?}"
-    );
-    assert!(
-        cost.read >= baseline.read + 80,
-        "the prune reads every sign-in and pairing: {cost:?} against {baseline:?}"
-    );
-    assert!(
-        cost.read <= baseline.read + 90,
-        "and little else: {cost:?} against {baseline:?}"
-    );
-    assert_eq!(state.table::<crate::state::Attempts>().len(), 41);
+    })
+}
+
+#[test]
+fn a_waiting_change_reads_the_sign_ins_and_the_pairings_whose_time_is_up_and_no_other() {
+    let baseline = begun(waiting(0));
+    for (waits, gone) in [(40, 0), (4_000, 0), (0, 1), (40, 40), (4_000, 40)] {
+        let cost = begun(ended(waiting(waits), gone));
+        let both = 2 * u64::from(gone);
+        assert_eq!(
+            cost,
+            crate::state::Cost {
+                read: baseline.read + both,
+                written: baseline.written + both,
+                walks: baseline.walks,
+            },
+            "{waits} waiting and {gone} ended: a read and a delete for each sign-in and pairing whose time is up, \
+             against the baseline, what every change costs for other kinds: {baseline:?}"
+        );
+    }
+}
+
+#[test]
+fn a_waiting_row_is_forgotten_as_the_walk_of_every_row_forgot_it() {
+    use crate::state::{Attempts, Pairings};
+    let time = |seconds: i64, nanos: i32| Some(prost_types::Timestamp { seconds, nanos });
+    let untils = [
+        None,
+        time(-1, 0),
+        time(99, 999_999_999),
+        time(100, 0),
+        time(100, 1),
+        time(101, 0),
+        time(i64::MAX, i32::MAX),
+    ];
+    for made in [None, time(100, 0), time(i64::MIN, i32::MIN)] {
+        let mut state = State::default();
+        for (n, until) in untils.iter().enumerate() {
+            let Ok(_) = state.put::<Attempts>(proto::SignInAttempt {
+                id: format!("a{n}"),
+                nonce: "n".into(),
+                until: *until,
+            });
+            state
+                .put::<Pairings>(proto::WaitingPairing {
+                    id: format!("p{n}"),
+                    code: format!("C{n}"),
+                    until: *until,
+                    ..Default::default()
+                })
+                .expect("a code of its own");
+        }
+        let kept: Vec<_> = untils
+            .iter()
+            .filter(|until| lasts(until.as_ref(), made.as_ref()))
+            .copied()
+            .collect();
+        let _ = crate::apply::apply_to(
+            &mut state,
+            proto::Change {
+                change: Some(Change::TakeSignIn(proto::TakeSignIn {
+                    attempt: "nobody".into(),
+                    made,
+                })),
+            },
+        );
+        assert_eq!(
+            state
+                .table::<Attempts>()
+                .in_order()
+                .map(|attempt| attempt.until)
+                .collect::<Vec<_>>(),
+            kept,
+            "the sign-ins kept by a change made at {made:?}"
+        );
+        assert_eq!(
+            state
+                .table::<Pairings>()
+                .in_order()
+                .map(|pairing| pairing.until)
+                .collect::<Vec<_>>(),
+            kept,
+            "the pairings kept by a change made at {made:?}"
+        );
+    }
 }
 
 #[test]
@@ -790,14 +888,15 @@ fn what_a_waiting_change_costs_by_how_many_wait() {
 }
 
 #[test]
-fn the_prune_by_key_leaves_the_bytes_and_touched_a_prune_in_blob_order_leaves() {
+fn the_prune_by_time_leaves_the_bytes_and_touched_a_prune_in_blob_order_leaves() {
     use crate::state::{Attempts, Pairings};
     let mut state = State::default();
     for (n, id) in ["z9", "a1", "m5", "b2", "y8", "c3", "x7", "d4"]
         .into_iter()
         .enumerate()
     {
-        let until = at(if n % 3 == 0 { 50 } else { 500 });
+        let ends = 50 - n as i64;
+        let until = at(if n % 3 == 0 { ends } else { 500 });
         let Ok(_) = state.put::<Attempts>(proto::SignInAttempt {
             id: id.into(),
             nonce: "n".into(),
@@ -807,7 +906,7 @@ fn the_prune_by_key_leaves_the_bytes_and_touched_a_prune_in_blob_order_leaves() 
             .put::<Pairings>(proto::WaitingPairing {
                 id: format!("p{id}"),
                 code: format!("C{}", 7 - n),
-                until: at(if n % 2 == 0 { 50 } else { 500 }),
+                until: at(if n % 2 == 0 { ends } else { 500 }),
                 ..Default::default()
             })
             .expect("a code of its own");

@@ -4,13 +4,21 @@
 //! and the cluster's own names.
 
 use super::kinds::Feeds;
-use super::table::{Field, Kind, NoIndexes, Table};
+use super::table::{Field, Kind, Table};
 use crate::proto;
 
 /// The names the cluster's own programs are served under, by hostname: a
 /// change of them takes every one out and puts the new ones in its order
 /// (`apply::public::set_own_names`).
 pub struct OwnNames;
+
+crate::index!(
+    /// An own name by the certificate it is served with.
+    pub OwnNameByCertificate on OwnNames: String = |own: &proto::OwnName| Some(
+        own.certificate.clone()
+    )
+);
+crate::indexes!(pub OwnNameIndexes for OwnNames { OwnNameByCertificate });
 
 impl Field for OwnNames {
     const FIELD: &'static str = "own_names";
@@ -19,7 +27,7 @@ impl Field for OwnNames {
 }
 
 impl Kind for OwnNames {
-    type Indexes = NoIndexes;
+    type Indexes = OwnNameIndexes;
 
     fn key(row: &proto::OwnName) -> String {
         row.hostname.clone()
@@ -107,6 +115,26 @@ impl Feeds for Sessions {}
 /// up (`apply::waiting`).
 pub struct Attempts;
 
+/// When a waiting row is forgotten, as seconds and nanoseconds, ordered so
+/// that a row with no time comes before every time: any waiting change
+/// forgets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Until(Option<(i64, i32)>);
+
+impl Until {
+    pub fn of(time: Option<&prost_types::Timestamp>) -> Self {
+        Self(time.map(|time| (time.seconds, time.nanos)))
+    }
+}
+
+crate::index!(
+    /// A sign-in by when it is forgotten.
+    pub AttemptByUntil on Attempts: Until = |attempt: &proto::SignInAttempt| Some(
+        Until::of(attempt.until.as_ref())
+    )
+);
+crate::indexes!(pub AttemptIndexes for Attempts { AttemptByUntil });
+
 impl Field for Attempts {
     const FIELD: &'static str = "attempts";
     type Key = String;
@@ -114,7 +142,7 @@ impl Field for Attempts {
 }
 
 impl Kind for Attempts {
-    type Indexes = NoIndexes;
+    type Indexes = AttemptIndexes;
 
     fn key(row: &proto::SignInAttempt) -> String {
         row.id.clone()
@@ -136,7 +164,13 @@ crate::index!(
         pairing.code.clone()
     )
 );
-crate::indexes!(pub PairingIndexes for Pairings { ; unique PairingByCode });
+crate::index!(
+    /// A pairing by when it is forgotten.
+    pub PairingByUntil on Pairings: Until = |pairing: &proto::WaitingPairing| Some(
+        Until::of(pairing.until.as_ref())
+    )
+);
+crate::indexes!(pub PairingIndexes for Pairings { PairingByUntil; unique PairingByCode });
 
 impl Field for Pairings {
     const FIELD: &'static str = "pairings";

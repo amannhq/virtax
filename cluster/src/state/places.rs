@@ -14,6 +14,7 @@ use super::kinds::Feeds;
 use super::listed::{Beside, Listed, Listing};
 use super::table::{Field, untallied};
 use crate::proto;
+use crate::proto::segment::Use;
 
 /// The pool's places, as the agreed state lists them, each known by its
 /// position.
@@ -29,7 +30,58 @@ impl Feeds for PoolPlaces {}
 
 impl Listing for PoolPlaces {
     type Beside = Firsts;
+    type Indexes = PlaceIndexes;
 }
+
+/// A layer a place is held or sealed for, ordered so that an index can find
+/// its places: the name of a disk, memory or state layer, or a layer named
+/// without a name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LayerKey {
+    Unnamed,
+    Disk(String),
+    Memory(String),
+    State(String),
+}
+
+impl LayerKey {
+    pub fn of(layer: &proto::StoredLayerName) -> Self {
+        use proto::stored_layer_name::Name;
+        match &layer.name {
+            None => Self::Unnamed,
+            Some(Name::Disk(name)) => Self::Disk(name.clone()),
+            Some(Name::Memory(name)) => Self::Memory(name.clone()),
+            Some(Name::State(point)) => Self::State(point.clone()),
+        }
+    }
+}
+
+/// The layer a place is held or sealed for; none for a free place, or one
+/// held or sealed for no layer.
+fn layer_of(place: &proto::Segment) -> Option<&proto::StoredLayerName> {
+    match place.r#use.as_ref()? {
+        Use::Held(held) => held.layer.as_ref(),
+        Use::Sealed(sealed) => sealed.layer.as_ref(),
+        Use::Free(_) => None,
+    }
+}
+
+crate::index!(
+    /// The places held or sealed for each layer.
+    pub ByLayer on PoolPlaces: LayerKey = |place| layer_of(place).map(LayerKey::of)
+);
+crate::index!(
+    /// The places each worker holds, by worker and the layer it holds them
+    /// for, if it names one.
+    pub ByHolder on PoolPlaces: (String, Option<LayerKey>) = |place| match &place.r#use {
+        Some(Use::Held(held)) => Some((held.by.clone(), held.layer.as_ref().map(LayerKey::of))),
+        _ => None,
+    }
+);
+crate::indexes!(
+    /// The pool's places' indexes: only places held or sealed are in them.
+    pub PlaceIndexes for PoolPlaces { ByLayer, ByHolder }
+);
 
 /// The pool's places as a node holds them.
 pub type Places = Listed<PoolPlaces>;
@@ -118,6 +170,8 @@ impl Chunk {
 pub struct Firsts {
     grid: RedBlackTreeMapSync<String, RedBlackTreeMapSync<u64, Chunk>>,
     off: RedBlackTreeMapSync<String, RedBlackTreeMapSync<u64, u64>>,
+    /// How many listings name a place listed before them.
+    again: u64,
 }
 
 /// The chunk of a place on the grid and its slot in it.
@@ -143,6 +197,7 @@ impl Firsts {
     /// it is listed before.
     fn note(&mut self, on: &str, at: u64, position: u64) {
         if self.first(on, at).is_some() {
+            self.again += 1;
             return;
         }
         let stored = position
@@ -186,6 +241,7 @@ impl Firsts {
 pub struct Gathering {
     volumes: Vec<(String, Volume)>,
     last: usize,
+    again: u64,
 }
 
 /// A volume's chunks of slots, made shared.
@@ -216,27 +272,34 @@ impl Volume {
         &mut self.filling.insert(filling).1
     }
 
-    fn note(&mut self, at: u64, position: u64) {
+    /// Notes `position` for the place at `at` unless it is listed before,
+    /// and answers whether it is.
+    fn note(&mut self, at: u64, position: u64) -> bool {
         let stored = position
             .checked_add(1)
             .and_then(|stored| u32::try_from(stored).ok());
         if self.off.contains_key(&at) {
-            return;
+            return true;
         }
         match (slot(at), stored) {
             (Some((chunk, within)), Some(stored)) => {
                 let slots = self.slots(chunk);
                 if slots.get(within) == 0 {
                     slots.set(within, stored);
+                    return false;
                 }
+                true
             }
             (Some((chunk, within)), None) => {
                 if self.slots(chunk).get(within) == 0 {
                     self.off.insert(at, position);
+                    return false;
                 }
+                true
             }
             (None, _) => {
                 self.off.insert(at, position);
+                false
             }
         }
     }
@@ -272,13 +335,18 @@ impl Gathering {
                 }
             };
         }
-        if let Some((_, volume)) = self.volumes.get_mut(self.last) {
-            volume.note(at, position);
+        if let Some((_, volume)) = self.volumes.get_mut(self.last)
+            && volume.note(at, position)
+        {
+            self.again += 1;
         }
     }
 
     fn shared(self) -> Firsts {
-        let mut firsts = Firsts::default();
+        let mut firsts = Firsts {
+            again: self.again,
+            ..Firsts::default()
+        };
         for (on, volume) in self.volumes {
             let (grid, off) = volume.shared();
             if !grid.is_empty() {
@@ -347,7 +415,7 @@ impl Firsts {
 
     /// Makes the place at `at` of `on` look listed nowhere: for the tests
     /// that hold [`Listed::first`] to its check of an empty answer.
-    #[cfg(test)]
+    #[cfg(all(test, debug_assertions))]
     pub(crate) fn forget(&mut self, on: &str, at: u64) {
         if let Some((chunk, within)) = slot(at)
             && let Some(slots) = self
@@ -377,13 +445,34 @@ impl Listed<PoolPlaces> {
             return None;
         };
         match self.get(position) {
-            Some(row) if row.on == on && row.at == at => Some((position, row)),
+            Some(row) if row.on == on && row.at == at => match self.listed_before(on, at, position)
+            {
+                Some(earlier) => {
+                    missed(on, at, position, Some(row));
+                    Some(earlier)
+                }
+                None => Some((position, row)),
+            },
             named => {
                 missed(on, at, position, named);
                 self.positioned()
                     .find(|(_, row)| row.on == on && row.at == at)
             }
         }
+    }
+}
+
+impl Listed<PoolPlaces> {
+    /// Where the place at `at` of `on` is listed before `position`, when
+    /// any listing names a place listed before it: never in a state the
+    /// writes made, which list a place once, so read only then.
+    fn listed_before(&self, on: &str, at: u64, position: u64) -> Option<(u64, &proto::Segment)> {
+        if self.beside().again == 0 {
+            return None;
+        }
+        self.positioned()
+            .take(usize::try_from(position).unwrap_or(usize::MAX))
+            .find(|(_, row)| row.on == on && row.at == at)
     }
 }
 
@@ -438,6 +527,7 @@ fn on_purpose() -> bool {
 /// failure where debug assertions are on.
 fn missed(on: &str, at: u64, position: u64, named: Option<&proto::Segment>) {
     MISSED.fetch_add(1, Ordering::Relaxed);
+    crate::raft::metrics::places_first_missed();
     #[cfg(test)]
     MISSED_HERE.set(MISSED_HERE.get() + 1);
     tracing::error!(

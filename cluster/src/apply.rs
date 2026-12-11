@@ -9,8 +9,8 @@ use crate::state::{
     AskOn, AskedOn, ByDisk, ByHidden, ByMachine, CallOff, CallsOff, Carried, CarriedPoint,
     Certificates, ControlApplied, ControlApplies, ControlBuild, ControlBuilds, Credentials, Disks,
     Keys, LayerKey, Layers, Listeners, Machines, Members, Networks, PointOn, Points, PointsOn,
-    Pools, Ranges, State, Stores, Taken, VolumeByHolder, VolumeByLayer, Volumes, is_worker,
-    member_name,
+    Pools, Ranges, Region, Regions, State, Stores, Taken, Unready, VolumeByHolder, VolumeByLayer,
+    Volumes, is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -561,8 +561,7 @@ fn forget_called_off(state: &mut State) {
 fn forget_disks_waiting(state: &mut State) {
     let waiting: Vec<String> = state
         .table::<Disks>()
-        .in_order()
-        .filter(|disk| disk.ready && disk.waiting.is_some())
+        .waiting()
         .map(|disk| disk.id.clone())
         .collect();
     for id in waiting {
@@ -1143,6 +1142,12 @@ fn settle_drains(state: &mut State) {
 /// servers takes out before it writes them again.
 fn listeners(state: &State) -> Vec<proto::Listener> {
     state.table::<Listeners>().in_order().cloned().collect()
+}
+
+/// Takes every region of `machine` out, as a retain of the list did: every
+/// row under the machine's keys, whatever their ordinals.
+pub(crate) fn forget_regions(state: &mut State, machine: &str) {
+    state.delete_range::<Regions>((machine.to_owned(), 0)..=(machine.to_owned(), u64::MAX));
 }
 
 fn fresh_id(state: &State, id: &str) -> Result<(), Refusal> {
@@ -1975,8 +1980,8 @@ fn settle_copies(state: &mut State) {
     let making = state.table::<crate::state::Makings>();
     let waiting: Vec<&model::Disk> = state
         .table::<Disks>()
-        .in_order()
-        .filter(|disk| !disk.ready && disk.failed.is_none() && making.get(&disk.id).is_none())
+        .settling()
+        .filter(|disk| making.get(&disk.id).is_none())
         .collect();
     if waiting.is_empty() {
         return;
@@ -2770,9 +2775,7 @@ fn remove_machine(state: &mut State, change: proto::RemoveMachine) -> Applied {
     for disk in &disks {
         state.update::<Volumes, _>(&String::from(disk), |volume| volume.open = None);
     }
-    state
-        .regions
-        .retain(|region| region.machine != change.machine);
+    forget_regions(state, &change.machine);
     let carried: HashSet<String> = state
         .table::<Carried>()
         .in_order()
@@ -3091,9 +3094,7 @@ fn moved(state: &mut State, moved: proto::reported::Moved) -> Applied {
     state.update::<Taken, _>(&moved.from, |taken| {
         taken.machine.clone_from(&moved.machine);
     });
-    state
-        .regions
-        .retain(|region| region.machine != moved.machine);
+    forget_regions(state, &moved.machine);
     Ok(answer)
 }
 
@@ -3904,19 +3905,6 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             let of = taken
                 .of
                 .ok_or_else(|| malformed("what the point is made of"))?;
-            match state.table::<Taken>().get(&taken.point) {
-                Some(_) => {
-                    state.update::<Taken, _>(&taken.point, |known| known.taken = Some(of));
-                }
-                None => {
-                    let Ok(_) = state.put::<Taken>(proto::PointTaken {
-                        point: taken.point.clone(),
-                        taken: Some(of),
-                        kept: false,
-                        machine: String::new(),
-                    });
-                }
-            }
             let hidden = state.table::<Points>().get(&taken.point).is_none();
             let taken_of = match taken.machine.as_str() {
                 "" => taken
@@ -3935,8 +3923,27 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                     "a hidden point is tied to no hibernating machine"
                 );
             }
-            if hidden && let Some(owner) = owner {
-                change_machine(state, &owner, |machine| {
+            let tied = owner.filter(|_| hidden);
+            match state.table::<Taken>().get(&taken.point) {
+                Some(_) => {
+                    state.update::<Taken, _>(&taken.point, |known| {
+                        known.taken = Some(of);
+                        if let Some(owner) = &tied {
+                            known.machine.clone_from(owner);
+                        }
+                    });
+                }
+                None => {
+                    let Ok(_) = state.put::<Taken>(proto::PointTaken {
+                        point: taken.point.clone(),
+                        taken: Some(of),
+                        kept: false,
+                        machine: tied.clone().unwrap_or_default(),
+                    });
+                }
+            }
+            if let Some(tied) = tied {
+                change_machine(state, &tied, |machine| {
                     machine.from = Some(taken.point.clone());
                 })?;
                 let carried: HashSet<String> = state
@@ -3944,26 +3951,27 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                     .in_order()
                     .map(|carried| carried.hidden.clone())
                     .collect();
-                drop_taken_of(state, &owner, |known| {
+                drop_taken_of(state, &tied, |known| {
                     known.point == taken.point || carried.contains(&known.point)
                 });
-                state.update::<Taken, _>(&taken.point, |known| known.machine = owner);
             }
             settle_points(state);
             noted()
         }
         Some(Reported::Regions(regions)) => {
             machine_at(state, &regions.machine)?;
-            state
-                .regions
-                .retain(|region| region.machine != regions.machine);
-            state
-                .regions
-                .extend(regions.are.into_iter().map(|region| proto::MachineRegion {
-                    machine: regions.machine.clone(),
-                    at: region.at,
-                    size: region.size,
-                    layers: region.layers,
+            forget_regions(state, &regions.machine);
+            let Ok(()) =
+                state.put_many::<Regions>((0u64..).zip(regions.are).map(|(ordinal, region)| {
+                    Region {
+                        ordinal,
+                        region: proto::MachineRegion {
+                            machine: regions.machine.clone(),
+                            at: region.at,
+                            size: region.size,
+                            layers: region.layers,
+                        },
+                    }
                 }));
             noted()
         }
@@ -4054,6 +4062,9 @@ mod point_tests;
 #[cfg(test)]
 mod points_held_tests;
 
+#[cfg(test)]
+mod points_cost_tests;
+
 /// Fails every point that is not ready yet and that nothing can finish any
 /// more, and gives back what was already kept of it.
 fn fail_points(state: &mut State) {
@@ -4061,8 +4072,7 @@ fn fail_points(state: &mut State) {
     let mut failed = Vec::new();
     for point in state
         .table::<Points>()
-        .in_order()
-        .filter(|point| !point.ready && point.failed.is_none())
+        .by_in_order::<Unready>(false..=false)
     {
         let kept = state
             .table::<Taken>()
@@ -4120,11 +4130,6 @@ mod same_order_tests;
 /// A machine made from a point and waiting to start rests stopped, and says
 /// why, once that point has failed or is gone: nothing can start it from it.
 fn stop_unstartable(state: &mut State) {
-    let failed: HashMap<String, String> = state
-        .table::<Points>()
-        .in_order()
-        .filter_map(|point| Some((point.id.clone(), point.failed.clone()?)))
-        .collect();
     let starting: Vec<(String, String)> = machines(state)
         .filter(|machine| machine.phase() == Phase::Stopped && machine.wanted() == Phase::Running)
         .filter_map(|machine| Some((machine.id.clone(), machine.from.clone()?)))
@@ -4136,7 +4141,8 @@ fn stop_unstartable(state: &mut State) {
             .map(|carried| carried.point.clone())
             .next()
             .unwrap_or_else(|| from.clone());
-        let why = match failed.get(&named).or_else(|| failed.get(&from)) {
+        let failed = |id: &String| state.table::<Points>().get(id)?.failed.clone();
+        let why = match failed(&named).or_else(|| failed(&from)) {
             Some(why) => format!("its point {named} failed: {why}"),
             None if !pool::point_known(state, &from) => {
                 format!("the point it was to carry on from, {named}, is gone")
@@ -4180,40 +4186,48 @@ fn settle_points(state: &mut State) {
             })
         })
     };
-    let fourth = crate::rules::fourth(state);
-    let mut ready_points = Vec::new();
-    for taken in state.table::<Taken>().in_order() {
-        let memory = taken.taken.as_ref().is_none_or(|made| {
+    let memory = |taken: &proto::PointTaken| {
+        taken.taken.as_ref().is_none_or(|made| {
             made.memory
                 .iter()
                 .flat_map(|region| region.layers.iter())
                 .all(|layer| whole_layer(state, &memory_layer(layer)))
-        });
-        if let Some(point) = state
-            .table::<Points>()
-            .get(&taken.point)
-            .filter(|point| !(fourth && point.failed.is_some()))
-        {
-            let ready = taken.kept && memory && disks_whole(state, point);
-            ready_points.push((point.id.clone(), ready));
-        }
+        })
+    };
+    let fourth = crate::rules::fourth(state);
+    let judged = match fourth {
+        true => false..=false,
+        false => false..=true,
+    };
+    let made_ready: Vec<String> = state
+        .table::<Points>()
+        .by::<Unready>(judged)
+        .filter(|point| {
+            state
+                .table::<Taken>()
+                .get(&point.id)
+                .is_some_and(|taken| taken.kept && memory(taken) && disks_whole(state, point))
+        })
+        .map(|point| point.id.clone())
+        .collect();
+    for id in &made_ready {
+        state.update::<Points, _>(id, |point| point.ready = true);
     }
-    let mut ready_disks = HashSet::new();
-    for (id, ready) in ready_points {
-        let disks = state.update::<Points, _>(&id, |point| {
-            point.ready = point.ready || ready;
-            point.ready.then(|| {
-                point
-                    .disks
-                    .iter()
-                    .map(|disk| disk.disk.clone())
-                    .collect::<Vec<_>>()
-            })
-        });
-        if let Some(Ok(Some(disks))) = disks {
-            ready_disks.extend(disks);
-        }
-    }
+    let (points, taken) = (
+        state.table::<Points>().clone(),
+        state.table::<Taken>().clone(),
+    );
+    let held_ready = |disk: &String| {
+        points.on::<ByDisk>(disk).any(|point| {
+            point.ready && !(fourth && point.failed.is_some()) && taken.get(&point.id).is_some()
+        })
+    };
+    let ready_disks: Vec<String> = state
+        .table::<Disks>()
+        .in_order()
+        .filter(|disk| !disk.ready && held_ready(&disk.id))
+        .map(|disk| disk.id.clone())
+        .collect();
     for id in ready_disks {
         update_disk(state, &id, |disk| disk.ready = true);
     }
@@ -4396,9 +4410,7 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
         ));
     }
     if matches!(to, Phase::Stopped | Phase::Hibernated) {
-        state
-            .regions
-            .retain(|region| region.machine != transition.machine);
+        forget_regions(state, &transition.machine);
     }
     if to == Phase::Stopped {
         let carried: HashSet<String> = state
@@ -4431,7 +4443,7 @@ fn transitioned(state: &mut State, transition: proto::Transition) -> Applied {
 mod collect_tests;
 #[cfg(test)]
 mod granted_set_tests;
-mod images;
+pub(crate) mod images;
 mod order;
 #[cfg(test)]
 mod order_tests;
@@ -6376,7 +6388,7 @@ mod tests {
                 }],
             }),
         ));
-        assert_eq!(state.regions.len(), 1);
+        assert_eq!(state.table::<Regions>().len(), 1);
         let ended = done::<proto::Placed>(report(
             &mut state,
             Reported::Ended(proto::Ended {

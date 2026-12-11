@@ -2784,17 +2784,21 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         .in_order()
         .filter_map(|taken| taken.taken.as_ref())
         .flat_map(|taken| taken.memory.iter().map(region))
-        .chain(agreed.regions.iter().map(|found| {
-            Region {
-                at: found.at,
-                size: found.size,
-                layers: found
-                    .layers
-                    .iter()
-                    .map(|layer| layer.as_str().into())
-                    .collect(),
-            }
-        }))
+        .chain(
+            agreed
+                .table::<virtax_cluster::state::Regions>()
+                .in_order()
+                .map(|row| &row.region)
+                .map(|found| Region {
+                    at: found.at,
+                    size: found.size,
+                    layers: found
+                        .layers
+                        .iter()
+                        .map(|layer| layer.as_str().into())
+                        .collect(),
+                }),
+        )
         .flat_map(|region| {
             let size = region.size;
             region.layers.into_iter().map(move |layer| (layer, size))
@@ -2898,9 +2902,8 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
                     .map(|arriving| NodeName::from(arriving.from.as_str())),
                 begin: begin(placed, &secrets),
                 regions: agreed
-                    .regions
-                    .iter()
-                    .filter(|region| region.machine == placed.id)
+                    .table::<virtax_cluster::state::Regions>()
+                    .of_machine(&placed.id)
                     .map(|found| Region {
                         at: found.at,
                         size: found.size,
@@ -3905,6 +3908,40 @@ mod tests {
             .unwrap();
         assert_ne!(placed.at, 0);
         assert_eq!(state.state_segments(&point).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_memory_layer_a_machine_s_region_names_has_the_region_s_size() {
+        let mut agreed = agreed_of(
+            crate::machines_held::with(
+                cluster::State {
+                    ..Default::default()
+                },
+                vec![cluster::Placed {
+                    id: "mch_a".into(),
+                    ..Default::default()
+                }],
+            ),
+            Vec::new(),
+            vec![cluster::StoredLayer {
+                layer: Some(cluster::StoredLayerName {
+                    name: Some(stored_layer_name::Name::Memory("mem_a".into())),
+                }),
+                whole: true,
+                here: Vec::new(),
+            }],
+        );
+        let Ok(_) = agreed.put::<virtax_cluster::state::Regions>(virtax_cluster::state::Region {
+            ordinal: 0,
+            region: cluster::MachineRegion {
+                machine: "mch_a".into(),
+                at: 0,
+                size: 1 << 30,
+                layers: vec!["mem_a".into()],
+            },
+        });
+        let state = from_cluster(&agreed, &fitted());
+        assert_eq!(state.memory[&MemoryLayerName::from("mem_a")].size, 1 << 30);
     }
 
     #[test]

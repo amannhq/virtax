@@ -132,9 +132,7 @@ pub fn switch(state: &mut State, switch: proto::Switch) -> Applied {
     if let Some(point) = carried {
         super::drop_taken_tied(state, &point, &switch.machine);
     }
-    state
-        .regions
-        .retain(|region| region.machine != switch.machine);
+    super::forget_regions(state, &switch.machine);
     settle_drains(state);
     Ok(answer)
 }

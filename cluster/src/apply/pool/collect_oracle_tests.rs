@@ -2,6 +2,7 @@
 use super::*;
 use crate::apply::held;
 use crate::state::{CarriedPoint, PointOn, PointsOn, State};
+use crate::state::{Region, Regions};
 
 /// A state as the oracle holds it: the volumes, the stored layers, the
 /// images and the disks being made in lists of their own beside the rest.
@@ -44,6 +45,12 @@ fn before(old: &mut Old) {
         .table::<Carried>()
         .in_order()
         .map(|row| row.hidden.clone())
+        .collect();
+    let regions: Vec<proto::MachineRegion> = old
+        .rest
+        .table::<Regions>()
+        .in_order()
+        .map(|row| row.region.clone())
         .collect();
     let unready: HashSet<String> = old
         .rest
@@ -100,7 +107,7 @@ fn before(old: &mut Old) {
         &places,
     );
     old_images::forget_unmade(volumes, &mut old.images, &old.making);
-    let referenced = OldReferenced::of(state, volumes, &old.images, &carried);
+    let referenced = OldReferenced::of(state, volumes, &old.images, &carried, &regions);
     for segment in places.iter_mut() {
         let free = match &segment.r#use {
             Some(Use::Sealed(sealed)) => sealed
@@ -337,6 +344,7 @@ impl OldReferenced {
         volumes: &[proto::Volume],
         images: &[proto::ImageLayer],
         carried: &[String],
+        regions: &[proto::MachineRegion],
     ) -> Self {
         let disks = volumes
             .iter()
@@ -350,8 +358,7 @@ impl OldReferenced {
             .flat_map(|made| made.memory.iter())
             .flat_map(|region| region.layers.iter().cloned())
             .chain(
-                state
-                    .regions
+                regions
                     .iter()
                     .flat_map(|region| region.layers.iter().cloned()),
             )
@@ -571,10 +578,15 @@ fn state(dice: &mut Dice) -> Old {
         });
     }
     for _ in 0..dice.roll(3) {
-        state.regions.push(proto::MachineRegion {
-            machine: String::from(dice.of(&["x0", "x1"])),
-            layers: vec![String::from(dice.of(&MEMORY))],
-            ..Default::default()
+        let machine = String::from(dice.of(&["x0", "x1"]));
+        let ordinal = state.table::<Regions>().of_machine(&machine).count();
+        let Ok(_) = state.put::<Regions>(Region {
+            ordinal: u64::try_from(ordinal).expect("small"),
+            region: proto::MachineRegion {
+                machine,
+                layers: vec![String::from(dice.of(&MEMORY))],
+                ..Default::default()
+            },
         });
     }
     for _ in 0..dice.roll(3) {

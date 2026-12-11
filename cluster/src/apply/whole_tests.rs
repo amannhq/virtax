@@ -358,11 +358,6 @@ fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones(
         State::from_ordered(
             proto::State {
                 rules: 4,
-                regions: vec![proto::MachineRegion {
-                    machine: String::from("m1"),
-                    layers: vec![String::from("m1.0")],
-                    ..Default::default()
-                }],
                 ..Default::default()
             },
             vec![
@@ -392,6 +387,11 @@ fn a_memory_layer_told_whole_with_its_places_frees_the_reporters_unwritten_ones(
             ..Default::default()
         }],
     );
+    state.put_regions([proto::MachineRegion {
+        machine: String::from("m1"),
+        layers: vec![String::from("m1.0")],
+        ..Default::default()
+    }]);
     let report = change(Change::Reported(proto::Reported {
         reported: Some(Reported::Whole(layer.clone())),
         by: String::from("w1"),

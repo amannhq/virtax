@@ -33,6 +33,8 @@ Everything sent carries `service.name` (the program, such as `virtax-worker`), `
 
 Every node hands what reads the cluster's state a copy of the state it applied, and brings a copy it gets back up to date by applying again the changes it lacks. `virtax.raft.copy.brought_up` counts the copies brought up to date, and `virtax.raft.copy.copied` the times the state was copied whole instead. `virtax.raft.copy.differed` counts the copies that, brought up to date, were found to differ from the state the same changes made the first time. That means applying a change does not end the same way twice, so two nodes could disagree as well: the node logs it as an error, copies the state whole, and brings no copy up to date again until it is started again. It should stay at zero.
 
+Every node finds a place of the pool in its copy of the state through a map of where each place is first listed. `virtax.raft.places.first_missed` counts the times that map named another place: the node then reads every place to find it, and logs it as an error with the volume and where the place lies. It should stay at zero.
+
 ## Dashboards
 
 The repository has four Grafana dashboards for what virtax sends, in `monitoring/dashboards`:

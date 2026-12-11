@@ -2,7 +2,7 @@ use super::{
     Answer, Applied, Refusal, chain_layer, changed_disk, disk_at, disk_layer, malformed, model,
     noted, proto, stored, update_disk, volume, volumes_with,
 };
-use crate::state::{Images, Makings, State, Volumes};
+use crate::state::{Images, Makings, State, UnmadeImage, Volumes};
 use proto::chain_layer::Is;
 use std::collections::HashSet;
 
@@ -118,16 +118,20 @@ pub fn settle(state: &mut State) {
 
 pub fn forget_unmade(state: &mut State) {
     let making = state.table::<Makings>();
-    let unsure = |image: &proto::ImageLayer| !image.made && !making.resolves(&image.digest);
-    if !state.table::<Images>().in_order().any(unsure) {
+    let unsure: Vec<(String, String)> = state
+        .table::<Images>()
+        .by::<UnmadeImage>(..)
+        .filter(|image| !making.resolves(&image.digest))
+        .map(|image| (image.digest.clone(), image.layer.clone()))
+        .collect();
+    if unsure.is_empty() {
         return;
     }
     let named = named_images(state);
-    let gone: Vec<String> = state
-        .table::<Images>()
-        .in_order()
-        .filter(|image| unsure(image) && !named.contains(image.layer.as_str()))
-        .map(|image| image.digest.clone())
+    let gone: Vec<String> = unsure
+        .into_iter()
+        .filter(|(_, layer)| !named.contains(layer.as_str()))
+        .map(|(digest, _)| digest)
         .collect();
     for digest in gone {
         state.delete::<Images>(&digest);
