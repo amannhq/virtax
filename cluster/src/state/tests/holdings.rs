@@ -170,12 +170,14 @@ fn a_list_keyed_by_place_joins_the_state_and_feeds_from_its_own_writes() {
         matches!(touched.of::<Numbered>(), Some(crate::state::Rows::Changed(changed)) if changed.len() == 1),
         "the one place set: {touched:?}"
     );
+    let derived = state.derived().clone();
     assert_eq!(
         set(&mut state, 9, "w"),
         None,
         "no row at 9: nothing written"
     );
     assert!(state.take_touched().is_empty());
+    assert_eq!(*state.derived(), derived, "nor fed");
     assert_eq!(
         state.rows_of("numbered"),
         None,
