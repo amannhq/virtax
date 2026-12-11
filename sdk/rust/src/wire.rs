@@ -64,11 +64,20 @@ impl std::fmt::Display for NotAPort {
 
 impl std::error::Error for NotAPort {}
 
+/// A time the cluster answered, before 1970 as after it: whole seconds from the epoch, then the nanoseconds within
+/// that second, which a timestamp keeps from 0 to 999 999 999.
 pub(crate) fn time(at: Option<&prost_types::Timestamp>) -> Option<SystemTime> {
     let at = at?;
-    let seconds = u64::try_from(at.seconds).ok()?;
-    let nanos = u32::try_from(at.nanos).ok()?;
-    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
+    let nanos = u32::try_from(at.nanos)
+        .ok()
+        .filter(|nanos| *nanos < 1_000_000_000)?;
+    let second = match u64::try_from(at.seconds) {
+        Ok(after) => SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(after))?,
+        Err(_) => {
+            SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(at.seconds.unsigned_abs()))?
+        }
+    };
+    second.checked_add(Duration::from_nanos(u64::from(nanos)))
 }
 
 pub(crate) fn labels(labels: HashMap<String, String>) -> BTreeMap<String, String> {

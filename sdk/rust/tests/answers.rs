@@ -242,3 +242,40 @@ async fn over_limit_says_which_limit_and_one_this_sdk_does_not_know_comes_untype
         "{unknown:?}"
     );
 }
+
+#[tokio::test]
+async fn a_time_before_1970_reads_back_as_that_time() {
+    use std::time::{Duration, SystemTime};
+    let (fake, client) = Fake::start().await;
+    let epoch = SystemTime::UNIX_EPOCH;
+    for (seconds, nanos, read) in [
+        (-1, 999_000_000, epoch.checked_sub(Duration::from_millis(1))),
+        (-1, 0, epoch.checked_sub(Duration::from_secs(1))),
+        (
+            -2_208_988_800,
+            1_000_000,
+            epoch
+                .checked_sub(Duration::from_secs(2_208_988_800))
+                .and_then(|at| at.checked_add(Duration::from_millis(1))),
+        ),
+        (0, 0, Some(epoch)),
+        (
+            1_796_990_400,
+            250_000_000,
+            epoch.checked_add(Duration::new(1_796_990_400, 250_000_000)),
+        ),
+        (-1, -1, None),
+        (0, 1_000_000_000, None),
+    ] {
+        fake.answer(
+            "Host.Get",
+            &c::Host {
+                id: "hst_1".into(),
+                made: Some(prost_types::Timestamp { seconds, nanos }),
+                ..Default::default()
+            },
+        );
+        let host = client.hosts().get("hst_1").await.unwrap();
+        assert_eq!(host.made, read, "{seconds} s and {nanos} ns");
+    }
+}
