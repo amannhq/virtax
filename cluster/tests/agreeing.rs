@@ -345,6 +345,61 @@ fn account(issuer: &str, credential: u8) -> Change {
     }
 }
 
+/// A row of each kind held as a table beside the accounts: the rules raised
+/// first, so that a host may go nowhere.
+fn a_row_of_each_kind() -> Vec<Change> {
+    use virtax_cluster::proto as cluster;
+    use virtax_machine::proto as model;
+    [
+        change::Change::RaiseRules(cluster::RaiseRules { to: 4 }),
+        change::Change::CreateZone(cluster::CreateZone {
+            id: String::from("zon-1"),
+            domain: String::from("example.test"),
+            ..Default::default()
+        }),
+        change::Change::CreateHost(cluster::CreateHost {
+            id: String::from("hst-1"),
+            hostname: String::from("www.example.test"),
+            mode: cluster::Mode::Pass as i32,
+            ..Default::default()
+        }),
+        change::Change::IssueCertificate(cluster::IssueCertificate {
+            id: String::from("crt-1"),
+            hostnames: vec![String::from("api.example.test")],
+            issuer: Some(cluster::IssuerChosen {
+                name: String::from("le"),
+                proof: cluster::Proof::Http01 as i32,
+            }),
+            ..Default::default()
+        }),
+        change::Change::CreateStore(cluster::CreateStore {
+            id: String::from("sto-1"),
+            sealed: std::collections::HashMap::from([(String::from("token"), vec![1])]),
+            ..Default::default()
+        }),
+        change::Change::CreateKey(cluster::CreateKey {
+            id: String::from("key-1"),
+            of: String::from("ann"),
+            hash: vec![1],
+            ..Default::default()
+        }),
+        change::Change::CreateCredential(cluster::CreateCredential {
+            credential: Some(model::RegistryCredential {
+                id: String::from("rgc-1"),
+                registry: String::from("ghcr.io"),
+                username: String::from("someone"),
+                ..Default::default()
+            }),
+            sealed: vec![2],
+        }),
+    ]
+    .into_iter()
+    .map(|change| Change {
+        change: Some(change),
+    })
+    .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_every_held_kind() {
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
@@ -356,6 +411,9 @@ async fn a_learner_given_the_leader_s_state_by_a_snapshot_holds_every_row_of_eve
         let worker = learner(&common, at, keep.path()).await;
         propose(&control.cluster, account("le", 1)).await;
         propose(&control.cluster, account("zs", 2)).await;
+        for change in a_row_of_each_kind() {
+            propose(&control.cluster, change).await;
+        }
         control
             .cluster
             .learns(&virtax_cluster::Learner::Worker(virtax_cluster::Worker {
