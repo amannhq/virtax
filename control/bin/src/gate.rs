@@ -61,8 +61,10 @@ pub fn caller(state: &State, proof: Option<&str>) -> Option<Caller> {
         });
     }
     state
-        .table::<virtax_cluster::state::Keys>()
-        .hashed(&hashed)
+        .in_taken_order::<virtax_cluster::state::Keys>(
+            state.table::<virtax_cluster::state::Keys>().hashed(&hashed),
+        )
+        .into_iter()
         .filter_map(|kept| kept.key.as_ref())
         .find(|key| later(key.expires.as_ref(), now))
         .map(|key| Caller {

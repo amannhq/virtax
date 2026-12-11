@@ -104,11 +104,6 @@ pub const WAITING: &[Waiting] = &[
         owner: "networks, gateways, listeners, ports, ranges",
     },
     Waiting {
-        kind: "keys",
-        carrier: "a kind beside it: the number it was taken in under, for the keys list; and one key a hash, refused at the change, for which key signs a caller in",
-        owner: "hosts, zones, certificates, stores, keys, credentials, regions; only one, at the change",
-    },
-    Waiting {
         kind: "images",
         carrier: "the key, the digest: which image a fresh layer name goes to",
         owner: "images and making",

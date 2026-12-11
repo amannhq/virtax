@@ -970,6 +970,15 @@ pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Ap
             Some(_) => return Err(malformed("a certificate of the own name's alone")),
             None => {
                 fresh(state, &name.certificate)?;
+                if crate::rules::fifth(state)
+                    && new.iter().any(|made| {
+                        made.certificate
+                            .as_ref()
+                            .is_some_and(|made| made.id == name.certificate)
+                    })
+                {
+                    return Err(malformed("a new certificate of its own for each own name"));
+                }
                 let hostnames = vec![name.hostname.clone()];
                 provable(state, &hostnames, &issuer)?;
                 new.push(proto::KeptCertificate {

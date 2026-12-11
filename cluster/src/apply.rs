@@ -6,7 +6,7 @@ use virtax_machine::proto as model;
 
 use crate::proto;
 use crate::state::{
-    Certificates, Credentials, Keys, Members, State, Stores, is_worker, member_name,
+    Certificates, Credentials, KeyByHash, Keys, Members, State, Stores, is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -3567,6 +3567,9 @@ fn create_key(state: &mut State, change: proto::CreateKey) -> Applied {
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
     given(&change.of, "the person the key is of")?;
+    if crate::rules::fifth(state) && state.table::<Keys>().count::<KeyByHash>(&change.hash) > 0 {
+        return Err(malformed("a key whose hash no other key has"));
+    }
     let mut key = proto::ApiKey {
         id: change.id,
         of: change.of,
