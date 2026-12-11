@@ -15,7 +15,8 @@
 //! It prints, for each kind of change and each list, how many of the changes
 //! tried came out otherwise, with the first such change, and the lists that
 //! never decided anything. Its test (`cargo test -p virtax-cluster --example
-//! order`) runs one seed briefly, so that a build where it cannot run fails.
+//! order`) runs two seeds briefly, so that a build where it cannot run
+//! fails: seeds whose first changes hold two rows of every held kind.
 
 #![allow(
     deprecated,
@@ -366,7 +367,7 @@ mod tests {
 
     #[test]
     fn the_order_run_runs_and_reorders_every_held_kind() {
-        let all = super::tallied(&[7], &[4], 120);
+        let all = super::tallied(&[29, 141], &[4], 140);
         let tried: usize = all.values().map(|(tried, ..)| tried).sum();
         assert!(tried > 1_000, "the order run tried {tried} reorders");
         for held in proto::HELD_FIELDS.iter().chain(super::HELD.iter()) {
