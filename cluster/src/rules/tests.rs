@@ -190,3 +190,36 @@ fn the_leader_raises_past_no_configured_control_node_that_has_not_said_its_build
         }])
     );
 }
+
+#[test]
+fn a_raise_waits_for_control_builds_by_name_then_members_as_listed_then_unsaid_controls_as_configured()
+ {
+    let mut state = cluster(
+        (1, 1),
+        vec![
+            member("w2", Some((1, 1)), true),
+            member("w0", Some((1, 4)), true),
+            member("w1", Some((1, 1)), true),
+        ],
+    );
+    for node in ["ctl-2", "ctl-1"] {
+        let _ =
+            state.put::<ControlBuilds>(ControlBuild::new(String::from(node), String::from("b")));
+    }
+    let _ = state.put::<ControlApplies>(ControlApplied::new(
+        String::from("ctl-1"),
+        Applies { from: 1, to: 1 },
+    ));
+    let controls = ["ctl-0", "ctl-9", "ctl-3"].map(String::from);
+    let raise = raise(&state, &controls).expect("a raise to 4 waits");
+    assert_eq!(raise.to, 4);
+    assert_eq!(
+        raise
+            .waits_for
+            .iter()
+            .map(|waiting| waiting.node.as_str())
+            .collect::<Vec<_>>(),
+        ["ctl-0", "ctl-1", "ctl-2", "w2", "w1", "ctl-9", "ctl-3"],
+        "the control builds in key order, the members in the state's order, the controls not said in the configuration's order"
+    );
+}

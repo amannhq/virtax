@@ -107,7 +107,9 @@ fn lists() -> Vec<&'static str> {
 
 /// The agreed state's maps, held as tables whose rows stand in key order:
 /// no order of theirs is tried one by one, and all of them are put again by
-/// their own writes together, as "(maps)".
+/// their own writes together, as "(maps)". That try cannot change their
+/// order, since a table in key order puts its rows back where they were: it
+/// stays to show that no hash order is left for an outcome to depend on.
 const MAPS: &[&str] = &[
     "control_builds",
     "carried",

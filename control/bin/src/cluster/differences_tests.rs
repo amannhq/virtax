@@ -441,3 +441,48 @@ fn each_move_or_hibernation_called_off_is_told_once_with_why() {
         )]
     );
 }
+
+#[test]
+fn machines_called_off_and_control_builds_are_told_by_name_whatever_order_they_were_written_in() {
+    use virtax_cluster::proto::{CalledOff, Doing};
+    let before = Held::from(State {
+        machines: ["mch_a", "mch_b", "mch_c"]
+            .map(|id| Placed {
+                id: String::from(id),
+                ..Default::default()
+            })
+            .to_vec(),
+        ..Default::default()
+    });
+    let mut after = before.clone();
+    for machine in ["mch_c", "mch_a", "mch_b"] {
+        let _ = after.put::<CallsOff>(CallOff::new(
+            String::from(machine),
+            CalledOff {
+                doing: Doing::Move.into(),
+                why: String::from("the other worker is full"),
+                times: 1,
+                at: None,
+            },
+        ));
+    }
+    for node in ["ctl-2", "ctl-0", "ctl-1"] {
+        let _ =
+            after.put::<ControlBuilds>(ControlBuild::new(String::from(node), String::from("b")));
+    }
+    let events = differences(&before, &after);
+    let called_off: Vec<String> = events
+        .iter()
+        .filter_map(|what| match what {
+            What::MachineCalledOff(off) => Some(off.machine.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(called_off, ["mch_a", "mch_b", "mch_c"]);
+    let nodes: Vec<String> = changed(&events)
+        .into_iter()
+        .filter(|(of, _, _)| *of == Of::Node)
+        .map(|(_, id, _)| id)
+        .collect();
+    assert_eq!(nodes, ["ctl-0", "ctl-1", "ctl-2"]);
+}
