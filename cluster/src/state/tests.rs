@@ -505,6 +505,31 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
     }
 }
 
+/// The names of the fields of every message of the protocol but the agreed
+/// state: a field held as a table whose name another message has too (a
+/// switch's volumes, a memory region's layers) cannot be told apart from it
+/// in the text, and is left to the compiler, which finds every read of it on
+/// the generated state.
+fn named_elsewhere() -> std::collections::BTreeSet<String> {
+    use prost_reflect::DescriptorPool;
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = protox::compile(
+        ["virtax/cluster/cluster.proto"],
+        [here.join("proto"), here.join("../machine/proto")],
+    )
+    .expect("the protocol compiles");
+    let pool = DescriptorPool::from_file_descriptor_set(files).expect("its descriptors");
+    pool.all_messages()
+        .filter(|message| message.full_name() != "virtax.cluster.State")
+        .flat_map(|message| {
+            message
+                .fields()
+                .map(|field| String::from(field.name()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// The fields of the agreed state held as tables, as the protocol's build
 /// takes them out of the generated state.
 const HELD: &[&str] = proto::HELD_FIELDS;
@@ -522,6 +547,7 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         "cluster/src/state/tests.rs",
         "cluster/protocol/build.rs",
     ];
+    let shared = named_elsewhere();
     let mut named = Vec::new();
     for file in files {
         let relative = file.strip_prefix(workspace).expect("under it");
@@ -530,7 +556,7 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         }
         let text = std::fs::read_to_string(&file).expect("read");
         for (at, line) in text.lines().enumerate() {
-            for field in HELD {
+            for field in HELD.iter().filter(|field| !shared.contains(**field)) {
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {
@@ -1249,4 +1275,5 @@ pub(crate) mod allocations {
 mod bytes;
 mod derived;
 mod indexes;
+mod volumes;
 mod writes;
