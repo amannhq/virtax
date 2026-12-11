@@ -121,11 +121,6 @@ pub const WAITING: &[Waiting] = &[
         owner: "points and taken",
     },
     Waiting {
-        kind: "images",
-        carrier: "the key, the digest: which image a fresh layer name goes to",
-        owner: "images and making",
-    },
-    Waiting {
         kind: "segments",
         carrier: "the pool's places as runs: which place listed twice counts",
         owner: "the pool's places",

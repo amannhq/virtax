@@ -144,6 +144,7 @@ fn moved() -> Change {
         machine: String::from("m1"),
         to: String::new(),
         held_still_at_most: None,
+        draining: String::new(),
     })
 }
 

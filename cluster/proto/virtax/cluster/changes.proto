@@ -261,6 +261,10 @@ message MoveMachine {
   // The longest the machine may be held still for the switch, in
   // milliseconds, when the move asks for a span of its own.
   optional uint64 held_still_at_most = 3;
+  // The draining worker a drain asks the machine off, set only from the
+  // fifth rules: the move is refused unless the machine is still on it and
+  // it still drains. Empty for a move a caller asked for.
+  string draining = 4;
 }
 
 message ResizeMachine {
