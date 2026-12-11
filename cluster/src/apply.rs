@@ -407,8 +407,11 @@ impl Rest for proto::State {
 /// apply(&mut rest, proto::Change::default());
 /// ```
 ///
-/// A [`State`] is refused where it is written, not applied to with its
-/// tables read as empty:
+/// A [`State`] handed as `&mut state` is refused where it is written, not
+/// applied to with its tables read as empty. An explicit dereference
+/// (`&mut *state`) still reaches the rest, so the files that call this are
+/// listed (the state's test `the_rest_only_apply_is_called_only_where_it_was`)
+/// until the rest is no longer reached through a [`State`]:
 ///
 /// ```compile_fail
 /// use virtax_cluster::{apply::apply, proto, state::State};

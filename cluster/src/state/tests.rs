@@ -481,10 +481,18 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// and wherever the read is: the compiler is the check, and no search of
 /// the sources by a field's name is (those names are common words, fields
 /// of other messages and of the nodes' own types). That holds while it is
-/// the only type generated for the agreed state: every other build that
-/// generates the protocol's package drops the agreed state from what it
-/// generates (`without_the_agreed_state(files)` in its build script), or
-/// names the protocol crate's types instead.
+/// the only type generated for the agreed state: every build that compiles
+/// the protocol's files to Rust names the protocol crate's types for its
+/// package (`extern_path(".virtax.cluster", "::virtax_cluster_proto")`), so
+/// no type of the package is generated twice, and no source includes code
+/// generated for it.
+///
+/// Neither the compiler nor this test refuses: reading a state's bytes by a
+/// field's name through reflection (`prost_reflect`, as the same_state
+/// harness's canonical form and this module's `prost_whole` do on
+/// purpose); code generated for the package and kept in the sources
+/// without naming it; and code behind a `cfg` or a feature that `./check`
+/// never builds.
 #[test]
 fn only_the_protocol_crate_generates_the_agreed_state() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -492,6 +500,7 @@ fn only_the_protocol_crate_generates_the_agreed_state() {
         .expect("the workspace");
     let mut files = Vec::new();
     sources(workspace, &mut files);
+    let extern_cluster = "extern_path(\".virtax.cluster\", \"::virtax_cluster_proto\")";
     let mut generating = Vec::new();
     for file in files {
         let relative = file.strip_prefix(workspace).expect("under it");
@@ -501,24 +510,176 @@ fn only_the_protocol_crate_generates_the_agreed_state() {
             continue;
         }
         let text = std::fs::read_to_string(&file).expect("read");
-        if !text.contains("include_proto!(\"virtax.cluster\")")
-            && !text.contains("virtax.cluster.rs")
+        let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if squeezed.contains("include_proto!(\"virtax.cluster\")")
+            || squeezed.contains("/virtax.cluster.rs")
         {
-            continue;
+            generating.push(format!(
+                "{}: includes the package's generated code",
+                relative.display()
+            ));
         }
-        let build = file
-            .ancestors()
-            .find(|dir| dir.join("Cargo.toml").is_file())
-            .map(|crate_dir| crate_dir.join("build.rs"))
-            .and_then(|build| std::fs::read_to_string(build).ok())
-            .unwrap_or_default();
-        if !build.contains("without_the_agreed_state(files)") {
-            generating.push(relative.display().to_string());
+        let builds_rust =
+            squeezed.contains("prost_build") || squeezed.contains("tonic_prost_build");
+        if relative.ends_with("build.rs")
+            && builds_rust
+            && text.contains("cluster/proto")
+            && !squeezed.contains(&extern_cluster.replace(' ', ""))
+        {
+            generating.push(format!(
+                "{}: compiles the cluster's protocol without {extern_cluster}",
+                relative.display()
+            ));
         }
     }
     assert!(
         generating.is_empty(),
-        "these generate the agreed state again, with the kinds held as tables in it: {generating:?}"
+        "the protocol's package would be generated again, its agreed state with the kinds held as tables in it: {generating:#?}"
+    );
+}
+
+/// Whether `text`, the source at `relative`, reaches the rest-only
+/// [`crate::apply::apply`]: by its path, an import of it, or a call of it
+/// in the apply module's own tree, which has it in scope.
+fn reaches_the_rest_only_apply(relative: &Path, text: &str) -> bool {
+    let bare_calls = |text: &str| {
+        text.match_indices("apply(").any(|(at, _)| {
+            let before = text[..at].chars().next_back();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                && !text[..at].ends_with("fn ")
+        })
+    };
+    if ["apply::apply(", "apply::apply;", "apply::apply as"]
+        .iter()
+        .any(|path| text.contains(path))
+    {
+        return true;
+    }
+    let imported = text.match_indices("apply::{").any(|(at, _)| {
+        let group = &text[at + "apply::{".len()..];
+        let group = &group[..group.find('}').unwrap_or(group.len())];
+        group.split(',').any(|name| name.trim() == "apply")
+    });
+    if imported {
+        return true;
+    }
+    if relative == Path::new("cluster/src/apply.rs") {
+        return bare_calls(&text.replace("pub fn apply<", ""));
+    }
+    relative.starts_with("cluster/src/apply") && bare_calls(text)
+}
+
+/// The rest-only apply takes the generated agreed state alone, but a
+/// [`State`] reaches it through an explicit dereference (`&mut *state`),
+/// which no bound can tell apart. So it is called only from the files that
+/// call it today, tests and tools that hold a real rest, and a new caller
+/// is an exception made on purpose, whatever its spelling: it is added
+/// here. A file that no longer calls it leaves the list.
+#[test]
+fn the_rest_only_apply_is_called_only_where_it_was() {
+    let callers: &[&str] = &[
+        "cluster/examples/raise_copy.rs",
+        "cluster/src/apply.rs",
+        "cluster/src/apply/address_tests.rs",
+        "cluster/src/apply/between_phases_tests.rs",
+        "cluster/src/apply/built_tests.rs",
+        "cluster/src/apply/collect_tests.rs",
+        "cluster/src/apply/copy_tests.rs",
+        "cluster/src/apply/disk_waiting_tests.rs",
+        "cluster/src/apply/fourth_tests.rs",
+        "cluster/src/apply/frozen_from_holder_tests.rs",
+        "cluster/src/apply/granted_set_tests.rs",
+        "cluster/src/apply/held_tests.rs",
+        "cluster/src/apply/hibernated_stop_tests.rs",
+        "cluster/src/apply/hibernation_called_off_tests.rs",
+        "cluster/src/apply/memory_given_back_tests.rs",
+        "cluster/src/apply/move_called_off_tests.rs",
+        "cluster/src/apply/move_held_tests.rs",
+        "cluster/src/apply/not_whole_tests.rs",
+        "cluster/src/apply/order_tests.rs",
+        "cluster/src/apply/overlap_tests.rs",
+        "cluster/src/apply/phase_table_tests.rs",
+        "cluster/src/apply/placement_tests.rs",
+        "cluster/src/apply/point_carried_tests.rs",
+        "cluster/src/apply/point_failed_tests.rs",
+        "cluster/src/apply/point_inside_tests.rs",
+        "cluster/src/apply/point_tests.rs",
+        "cluster/src/apply/pool/given_back_tests.rs",
+        "cluster/src/apply/pool/local_tests.rs",
+        "cluster/src/apply/public.rs",
+        "cluster/src/apply/public/host_removed_tests.rs",
+        "cluster/src/apply/public/resolves_tests.rs",
+        "cluster/src/apply/public/zone_later_tests.rs",
+        "cluster/src/apply/raise_tests.rs",
+        "cluster/src/apply/range_tests.rs",
+        "cluster/src/apply/ranges_tests.rs",
+        "cluster/src/apply/registries_tests.rs",
+        "cluster/src/apply/remove_tests.rs",
+        "cluster/src/apply/reported_many_tests.rs",
+        "cluster/src/apply/room/segment_tests.rs",
+        "cluster/src/apply/room_tests.rs",
+        "cluster/src/apply/rules_tests.rs",
+        "cluster/src/apply/same_order_tests.rs",
+        "cluster/src/apply/second_tests.rs",
+        "cluster/src/apply/secret_set_tests.rs",
+        "cluster/src/apply/start_tests.rs",
+        "cluster/src/apply/steps_tests.rs",
+        "cluster/src/apply/stop_tests.rs",
+        "cluster/src/apply/stuck_move_tests.rs",
+        "cluster/src/apply/switch_tests.rs",
+        "cluster/src/apply/taken_tests.rs",
+        "cluster/src/apply/unchanged_tests.rs",
+        "cluster/src/apply/waiting.rs",
+        "cluster/src/apply/waiting_tests.rs",
+        "cluster/src/apply/wake_for_host_tests.rs",
+        "cluster/src/apply/walks_tests.rs",
+        "cluster/src/apply/whole_tests.rs",
+        "cluster/src/proposer/capacity_tests.rs",
+        "cluster/src/proposer/unchanged_tests.rs",
+        "cluster/src/repository/own_tests.rs",
+        "cluster/src/told_tests.rs",
+        "cluster/tests/quiet_trap.rs",
+        "cluster/tests/rules_four.rs",
+        "cluster/tests/segments_same.rs",
+        "control/bin/src/api/lagging.rs",
+        "control/bin/src/cluster/cannot_follow_tests.rs",
+        "control/bin/src/cluster/paired_tests.rs",
+        "control/bin/src/machine/not_arriving_tests.rs",
+        "worker/bin/src/real_judged_tests.rs",
+    ];
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the workspace");
+    let mut files = Vec::new();
+    sources(workspace, &mut files);
+    let mut reaching: Vec<String> = files
+        .iter()
+        .filter_map(|file| {
+            let relative = file.strip_prefix(workspace).expect("under it");
+            let text = std::fs::read_to_string(file).expect("read");
+            (relative != Path::new("cluster/src/state/tests.rs")
+                && reaches_the_rest_only_apply(relative, &text))
+            .then(|| relative.display().to_string())
+        })
+        .collect();
+    reaching.sort();
+    let mut listed: Vec<String> = callers.iter().map(|caller| String::from(*caller)).collect();
+    listed.sort();
+    let new: Vec<&String> = reaching
+        .iter()
+        .filter(|file| !listed.contains(file))
+        .collect();
+    let gone: Vec<&String> = listed
+        .iter()
+        .filter(|file| !reaching.contains(file))
+        .collect();
+    assert!(
+        new.is_empty(),
+        "these reach the rest-only apply and are not listed: hold a State and apply with apply_to, or list them on purpose: {new:#?}"
+    );
+    assert!(
+        gone.is_empty(),
+        "these no longer reach it: take them out of the list: {gone:#?}"
     );
 }
 
