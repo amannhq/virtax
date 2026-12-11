@@ -1634,6 +1634,7 @@ const ONLY: Only = Only(());
 mod bulk;
 mod bytes;
 mod derived;
+mod disks;
 pub(in crate::state) mod holdings;
 mod images;
 mod indexes;
