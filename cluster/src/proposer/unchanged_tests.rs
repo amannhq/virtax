@@ -1,6 +1,11 @@
 use super::*;
-use crate::apply::apply;
+use crate::apply::{Outcome, apply_to};
 use crate::proto::{self, change, reported};
+use crate::state::State;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 
 fn waiting(sequence: u64, why: &str) -> Change {
     Change {
@@ -19,14 +24,14 @@ fn waiting(sequence: u64, why: &str) -> Change {
 
 #[test]
 fn the_same_reason_said_a_hundred_times_is_one_entry_in_the_log() {
-    let mut state = proto::State {
+    let mut state = State::from(proto::State {
         machines: vec![proto::Placed {
             id: String::from("mch_1"),
             on: Some(String::from("worker-0")),
             ..Default::default()
         }],
         ..Default::default()
-    };
+    });
     let mut entries = 0;
     let mut changed = 0;
     for sequence in 1..=100 {

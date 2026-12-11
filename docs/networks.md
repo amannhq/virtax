@@ -60,7 +60,7 @@ $ vx machine create dsk_18d4e2a7c06b4f93a5e1 --net eth0=net_7c1e5a90b2d44f0e8a31
 $ vx machine plug mch_4e2d81f6a09c4b37d512 net eth1 net_7c1e5a90b2d44f0e8a31 --rule 'allow 10.0.0.0/8'
 ```
 
-A rule is `allow` or `deny`, a block of addresses, and optionally a protocol (`tcp`, `udp` or `icmp`) and ports, such as `allow 10.0.0.0/8 tcp 80,443,8000-8099`. Rules are tried in order, the first that matches decides, and what no rule matches is let out. Rules only judge what goes to the outside. Machines on the same network always reach each other. The cluster's own hosts are not the outside: a machine can open nothing to them, whatever its rules say, beyond asking its gateway for names. It reaches the cluster's public addresses as anyone outside does.
+A rule is `allow` or `deny`, a block of addresses, and optionally a protocol (`tcp`, `udp` or `icmp`) and ports, such as `allow 10.0.0.0/8 tcp 80,443,8000-8099`. Rules are tried in order, the first that matches decides, and what no rule matches is let out. A net has at most 32 rules, a rule counting once for each port or span of ports it names and once when it names none: `allow 10.0.0.0/8 tcp 80,443,8000-8099` counts as 3. A list that counts more is refused. Rules only judge what goes to the outside. Machines on the same network always reach each other. The cluster's own hosts are not the outside: a machine can open nothing to them, whatever its rules say, beyond asking its gateway for names. It reaches the cluster's public addresses as anyone outside does.
 
 ## Coming in
 

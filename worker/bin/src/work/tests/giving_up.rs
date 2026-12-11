@@ -240,7 +240,7 @@ async fn a_forget_that_panics_leaves_no_task_waiting_for_it() {
     memory.0.lock().unwrap().forget_panics = true;
     let forgetting = {
         let (shared, layer) = (Arc::clone(&shared), layer.clone());
-        std::thread::spawn(move || shared.forget_unused(&layer, &BTreeSet::new()))
+        std::thread::spawn(move || shared.forget_unused(&layer, &BTreeSet::new(), None))
     };
     assert!(forgetting.join().is_err(), "the forget panicked");
     let started = Instant::now();
@@ -382,7 +382,7 @@ async fn a_coming_machines_layer_being_forgotten_is_lacking_and_brought_again() 
     let marked = Marked::new(&shared.using, needed.iter().cloned());
     assert!(
         shared
-            .forget_unused(&layer, &BTreeSet::new())
+            .forget_unused(&layer, &BTreeSet::new(), None)
             .unwrap()
             .is_none(),
         "no forget begins while the coming machine's layers are marked"
@@ -473,7 +473,7 @@ async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_m
     );
     assert!(
         shared
-            .forget_unused(&needed, &BTreeSet::new())
+            .forget_unused(&needed, &BTreeSet::new(), None)
             .unwrap()
             .is_none(),
         "a forget of a layer the coming machine needs is refused while its regions are made"
@@ -483,7 +483,7 @@ async fn a_layer_a_coming_machine_needs_is_not_forgotten_while_its_regions_are_m
     let _ = receiving.await;
     assert!(
         shared
-            .forget_unused(&needed, &BTreeSet::new())
+            .forget_unused(&needed, &BTreeSet::new(), None)
             .unwrap()
             .is_some(),
         "once the receive has let go, the forget goes through"

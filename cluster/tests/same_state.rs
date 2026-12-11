@@ -71,11 +71,11 @@ fn kind(change: &proto::Change) -> String {
 struct Run {
     marks: Vec<u8>,
     done: std::collections::BTreeMap<String, (usize, usize)>,
-    last: proto::State,
+    last: adapter::Whole,
 }
 
 fn run(shape: &canonical::Shape, seed: u64, rules: u32, changes: &[proto::Change]) -> Run {
-    let mut state = adapter::hold(generator::start(rules, seed));
+    let mut state = adapter::hold_whole(&generator::start(rules, seed));
     let mut chain = [0u8; 32];
     let mut marks = Vec::with_capacity(changes.len() * 4);
     let mut done = std::collections::BTreeMap::new();

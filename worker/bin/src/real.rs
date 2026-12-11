@@ -3350,7 +3350,7 @@ mod tests {
             Box::new(|| {
                 let mut state = agreed.clone();
                 for change in &pending {
-                    let _ = virtax_cluster::apply::apply(&mut state, change.clone());
+                    let _ = virtax_cluster::apply::apply_to(&mut state, change.clone());
                 }
                 drop(std::hint::black_box(state));
             }),
@@ -3702,7 +3702,7 @@ mod tests {
         let segment = from_cluster(&agreed, &fitted()).segment;
         let agreed = Agreed::from(cluster::State {
             segments: vec![held(0, "pnt_gone"), held(segment, "pnt_a")],
-            ..agreed.into_proto()
+            ..agreed.into_rest()
         });
         let mut state = from_cluster(&agreed, &fitted());
         state.pools = vec![Stretch {

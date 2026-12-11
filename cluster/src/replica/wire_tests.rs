@@ -1,0 +1,52 @@
+use prost::Message;
+
+use crate::proto::RestoreRequest;
+use crate::state::{Accounts, State};
+
+fn bytes(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// A state with two accounts, a member and an own name, at rules 4, as
+/// main's build (bbd0fea9) writes it, and the RestoreRequest that build sent
+/// with it (at 7, raft `{}`), when the request's state was a State message.
+const MAINS_STATE: &str = "0a00c201230a026c65121868747470733a2f2f61636d652e6578616d706c652f6469721a03010203c2011f0a027a73121668747470733a2f2f7a732e6578616d706c652f6469721a0104ca0100b80204";
+const MAINS_REQUEST: &str = "0a500a00c201230a026c65121868747470733a2f2f61636d652e6578616d706c652f6469721a03010203c2011f0a027a73121668747470733a2f2f7a732e6578616d706c652f6469721a0104ca0100b8020410071a027b7d";
+
+#[test]
+fn a_snapshot_sent_by_the_build_before_is_read_with_every_account() {
+    let request = RestoreRequest::decode(bytes(MAINS_REQUEST).as_slice()).expect("read");
+    assert_eq!(
+        request.state,
+        bytes(MAINS_STATE),
+        "the state's bytes, untouched"
+    );
+    assert_eq!((request.at, request.raft.as_slice()), (7, b"{}".as_slice()));
+    let state = State::decode(&request.state).expect("taken in");
+    let issuers: Vec<String> = state
+        .table::<Accounts>()
+        .in_order()
+        .map(|account| account.issuer.clone())
+        .collect();
+    assert_eq!(issuers, ["le", "zs"]);
+    assert_eq!(
+        state.encode(),
+        bytes(MAINS_STATE),
+        "and written back the same"
+    );
+}
+
+#[test]
+fn a_snapshot_sent_to_the_build_before_is_the_request_it_sent_itself() {
+    let request = RestoreRequest {
+        state: State::decode(&bytes(MAINS_STATE))
+            .expect("taken in")
+            .encode(),
+        at: 7,
+        raft: b"{}".to_vec(),
+    };
+    assert_eq!(request.encode_to_vec(), bytes(MAINS_REQUEST));
+}

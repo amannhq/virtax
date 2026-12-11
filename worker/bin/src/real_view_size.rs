@@ -30,8 +30,8 @@ fn a_kept_state_what_it_holds_and_what_its_view_costs() {
         return;
     };
     let bytes = std::fs::read(path).expect("the state is read");
-    let decode = timed(10, || cluster::State::decode(bytes.as_slice()).expect("a state"));
-    let state = cluster::State::decode(bytes.as_slice()).expect("a state");
+    let decode = timed(10, || virtax_cluster::state::State::decode(&bytes).expect("a state"));
+    let state = virtax_cluster::state::State::decode(&bytes).expect("a state");
     println!("virtax-try: state {} bytes encoded", bytes.len());
     for (what, (count, size)) in [
         ("members", each(&state.members)),

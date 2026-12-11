@@ -46,6 +46,8 @@ export type Failure = { readonly message: string } & (
   | { class: "conflict"; code: "store-in-use"; store: StoreId }
   | { class: "conflict"; code: "no-init-inside"; machine: MachineId }
   | { class: "invalid"; code: "name-twice"; name: string }
+  | { class: "invalid"; code: "rule-not-read"; rule: number; what: "action" | "to" | "protocol" | "ports" }
+  | { class: "invalid"; code: "not-given"; field: string }
   | { class: "invalid"; code: "not-a-worker"; node: NodeName }
   | { class: "invalid"; code: "not-in-range"; address: string }
   | { class: "invalid"; code: "not-for-ports"; range: string }

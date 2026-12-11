@@ -45,11 +45,12 @@ export function phaseOut(wire: unknown): Phase {
   return word(wire, "phase") as Phase;
 }
 
+/** A net's egress as the cluster keeps it. One that says nothing, which an older build could keep, is shown as what a worker does with it: nothing. */
 export function egressOut(wire: W | undefined): Egress {
   if (wire === undefined || wire === null) return true;
   if (present(wire, "rules")) return (wire["rules"]["rules"] ?? []).map(ruleOut);
   if (present(wire, "everything")) return Boolean(wire["everything"]);
-  return true;
+  return false;
 }
 
 export function portOrRangeOut(wire: W): number | { from: number; to: number } {
@@ -622,7 +623,9 @@ export class Machines$ implements Machines {
   }
 
   async addDevice(machine: Ref<Machine>, device: Device): Promise<Machine> {
-    return this.out(await this.wire.unary("Machine", "Plug", { machine: inward("machine", ref(machine)), device: deviceIn(device) }));
+    const id = ref(machine);
+    const named = device.name === "" ? { ...device, name: await this.#nextName(id, device.kind) } : device;
+    return this.out(await this.wire.unary("Machine", "Plug", { machine: inward("machine", id), device: deviceIn(named) }));
   }
 
   async addBlock(machine: Ref<Machine>, options: { disk: Ref<Disk>; mountAt?: string }): Promise<Machine> {

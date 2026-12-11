@@ -11,9 +11,13 @@ use openraft::type_config::alias::CommittedLeaderIdOf;
 use openraft::vote::RaftLeaderId;
 
 use super::*;
-use crate::apply::apply;
+use crate::apply::{Outcome, apply_to};
 use crate::proto::{self, change::Change as Kind};
 use crate::raft::Proposal;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 
 const THIRD: proto::Applies = proto::Applies { from: 1, to: 3 };
 
@@ -139,6 +143,11 @@ async fn a_build_of_the_third_rules_and_one_of_the_fourth_agree_up_to_the_raise_
     for change in &changes[raised + 1..] {
         apply(&mut third, change.clone());
     }
+    assert_eq!(
+        crate::rules_of(&third),
+        3,
+        "the rest of the log applied by the third rules"
+    );
     assert!(
         newer != third,
         "the rest of the log ends elsewhere by the fourth rules than by the third"

@@ -69,9 +69,9 @@ async fn an_oci_machine_is_asked_for_with_everything_its_builder_was_given() {
     assert_eq!((size.cpus, size.memory), (4, 8 << 30));
     assert_eq!(
         size.most.unwrap(),
-        model::Most {
-            cpus: 16,
-            memory: 64 << 30
+        model::MostGiven {
+            cpus: Some(16),
+            memory: Some(64 << 30)
         }
     );
     let inside = oci.inside.unwrap();
@@ -449,4 +449,23 @@ async fn getting_or_listing_machines_is_one_call() {
     assert_eq!(machine.shape.nets().count(), 1);
     assert_eq!(client.machines().list().await.unwrap().len(), 2);
     assert_eq!(fake.methods(), ["Machine.Get", "Machine.List"]);
+}
+
+#[tokio::test]
+async fn a_net_whose_kept_egress_says_nothing_is_shown_as_letting_nothing_out() {
+    let (fake, client) = Fake::start().await;
+    let mut kept = placed("mch_1", model::Phase::Running);
+    for device in kept
+        .shape
+        .iter_mut()
+        .flat_map(|shape| shape.devices.iter_mut())
+    {
+        if let Some(model::device::Kind::Net(net)) = device.kind.as_mut() {
+            net.egress = Some(model::Egress { egress: None });
+        }
+    }
+    fake.state.put(kept);
+    let machine = client.machines().get("mch_1").await.unwrap();
+    let egress: Vec<&Egress> = machine.shape.nets().map(|net| &net.egress).collect();
+    assert_eq!(egress, [&Egress::Nothing]);
 }

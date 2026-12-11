@@ -17,7 +17,7 @@ use virtax_control_api::machine::{
     ResizeRequest, ResumeRequest, StartRequest, StopRequest, UnplugRequest, UpdateRequest,
     WakeRequest, console_request,
 };
-use virtax_machine::proto::{Device, NoSuchMachine, Point, device, start};
+use virtax_machine::proto::{Device, NoSuchMachine, Point, Size, Start, device, start};
 
 use crate::api::{Agrees, Api, Kind, new_id, now};
 use crate::failure;
@@ -52,7 +52,11 @@ fn addresses(block: &str) -> Result<(Ipv4Addr, u32), Status> {
 }
 
 impl Api {
-    fn new_devices(&self, _state: &State, devices: Vec<Device>) -> Result<Vec<NewDevice>, Status> {
+    fn new_devices(
+        &self,
+        _state: &State,
+        devices: Vec<device::Kind>,
+    ) -> Result<Vec<NewDevice>, Status> {
         let common = self.cluster.common();
         let block = common.addresses.as_str().to_owned();
         addresses(&block)?;
@@ -67,9 +71,9 @@ impl Api {
         devices
             .into_iter()
             .map(|device| {
-                let kind = match device.kind {
-                    Some(device::Kind::Block(block)) => new_device::Kind::Block(block),
-                    Some(device::Kind::Net(net)) => new_device::Kind::Net(NewNet {
+                let kind = match device {
+                    device::Kind::Block(block) => new_device::Kind::Block(block),
+                    device::Kind::Net(net) => new_device::Kind::Net(NewNet {
                         name: net.name,
                         network: net.network,
                         address: net.address.unwrap_or_default(),
@@ -78,7 +82,6 @@ impl Api {
                         pick_from: block.clone(),
                         kept: kept.clone(),
                     }),
-                    None => return Err(Status::invalid_argument("a device is a block or a net")),
                 };
                 Ok(NewDevice { kind: Some(kind) })
             })
@@ -340,10 +343,41 @@ fn as_back_answers(refused: Status) -> Status {
 
 type Typed = Pin<Box<dyn Stream<Item = Result<Chunk, Status>> + Send>>;
 
+/// Each device's kind; a device without one is refused before this.
+fn kinds(devices: &[Device]) -> Vec<device::Kind> {
+    devices
+        .iter()
+        .filter_map(|device| device.kind.clone())
+        .collect()
+}
+
+/// A start whose size gives a most with a half left out, with that half the
+/// start's own value: that half does not grow.
+fn most_filled(start: Option<Start>) -> Option<Start> {
+    let fill = |size: &mut Option<Size>| {
+        if let Some(size) = size
+            && let Some(most) = &mut size.most
+        {
+            most.cpus = Some(most.cpus.unwrap_or(size.cpus));
+            most.memory = Some(most.memory.unwrap_or(size.memory));
+        }
+    };
+    start.map(|mut start| {
+        match &mut start.from {
+            Some(start::From::Oci(oci)) => fill(&mut oci.size),
+            Some(start::From::Efi(efi)) => fill(&mut efi.size),
+            Some(start::From::Point(_)) | None => {}
+        }
+        start
+    })
+}
+
 #[tonic::async_trait]
 impl Service for Api {
     async fn create(&self, request: Request<CreateRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
+        let kinds = kinds(&request.devices);
         let state = self.state();
         crate::limits::devices(&request.devices)?;
         if let Some(start::From::Oci(oci)) =
@@ -351,11 +385,11 @@ impl Service for Api {
         {
             self.known_services(oci.inside.iter().flat_map(|inside| &inside.services))?;
         }
-        let devices = self.new_devices(&state, request.devices)?;
+        let devices = self.new_devices(&state, kinds)?;
         self.propose(Change::CreateMachine(CreateMachine {
             id: new_id(Kind::Machine)?,
             made: Some(now()),
-            start: request.start,
+            start: most_filled(request.start),
             described: request.described,
             devices,
             on: request.on.unwrap_or_default(),
@@ -365,12 +399,14 @@ impl Service for Api {
     }
 
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Placed>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         self.machine(&request.into_inner().machine)
             .map(Response::new)
     }
 
     async fn list(&self, request: Request<ListRequest>) -> Result<Response<ListAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let machines = self
             .state()
             .machines
@@ -394,6 +430,7 @@ impl Service for Api {
 
     async fn update(&self, request: Request<UpdateRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::UpdateMachine(UpdateMachine {
             machine: request.machine,
             described: request.described,
@@ -407,6 +444,7 @@ impl Service for Api {
         request: Request<RemoveRequest>,
     ) -> Result<Response<RemoveAnswer>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let repository = self.cluster.repository();
         let watching = Watching::start(repository);
         let (at, removed) = self
@@ -422,6 +460,7 @@ impl Service for Api {
     }
 
     async fn start(&self, request: Request<StartRequest>) -> Result<Response<Wanted>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let machine = request.into_inner().machine;
         self.propose(Change::StartMachine(StartMachine {
             machine,
@@ -433,6 +472,7 @@ impl Service for Api {
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<Wanted>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::StopMachine(StopMachine {
             machine: request.machine,
             force: request.force.unwrap_or(false),
@@ -443,6 +483,7 @@ impl Service for Api {
     }
 
     async fn pause(&self, request: Request<PauseRequest>) -> Result<Response<Wanted>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let machine = request.into_inner().machine;
         self.propose(Change::PauseMachine(PauseMachine { machine }))
             .await
@@ -450,6 +491,7 @@ impl Service for Api {
     }
 
     async fn resume(&self, request: Request<ResumeRequest>) -> Result<Response<Wanted>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let machine = request.into_inner().machine;
         self.propose(Change::ResumeMachine(ResumeMachine { machine }))
             .await
@@ -460,6 +502,7 @@ impl Service for Api {
         &self,
         request: Request<HibernateRequest>,
     ) -> Result<Response<Wanted>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let machine = request.into_inner().machine;
         self.propose(Change::HibernateMachine(HibernateMachine { machine }))
             .await
@@ -467,6 +510,7 @@ impl Service for Api {
     }
 
     async fn wake(&self, request: Request<WakeRequest>) -> Result<Response<Wanted>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let machine = request.into_inner().machine;
         self.propose(Change::WakeMachine(WakeMachine {
             machine,
@@ -477,17 +521,20 @@ impl Service for Api {
     }
 
     async fn capture(&self, request: Request<CaptureRequest>) -> Result<Response<Point>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         captured(self, request.into_inner())
             .await
             .map(Response::new)
     }
 
     async fn r#move(&self, request: Request<MoveRequest>) -> Result<Response<Placed>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         moved(self, request.into_inner()).await.map(Response::new)
     }
 
     async fn back(&self, request: Request<BackRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let machine = self.machine(&request.machine)?;
         let state = self.state();
         if !virtax_cluster::rules::second(&state) {
@@ -555,6 +602,7 @@ impl Service for Api {
 
     async fn resize(&self, request: Request<ResizeRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::ResizeMachine(ResizeMachine {
             machine: request.machine,
             cpus: request.cpus,
@@ -566,11 +614,11 @@ impl Service for Api {
 
     async fn plug(&self, request: Request<PlugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
+        let kinds = kinds(request.device.as_slice());
         crate::limits::devices(&request.device)?;
         let state = self.state();
-        let device = self
-            .new_devices(&state, request.device.into_iter().collect())?
-            .pop();
+        let device = self.new_devices(&state, kinds)?.pop();
         self.propose(Change::PlugDevice(PlugDevice {
             machine: request.machine,
             device,
@@ -581,6 +629,7 @@ impl Service for Api {
 
     async fn unplug(&self, request: Request<UnplugRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         self.propose(Change::UnplugDevice(UnplugDevice {
             machine: request.machine,
             name: request.name,
@@ -591,6 +640,7 @@ impl Service for Api {
 
     async fn names(&self, request: Request<NamesRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         let names = crate::limits::names(&request.names)?;
         self.propose(Change::SetNames(SetNames {
             machine: request.machine,
@@ -603,6 +653,7 @@ impl Service for Api {
 
     async fn egress(&self, request: Request<EgressRequest>) -> Result<Response<Placed>, Status> {
         let request = request.into_inner();
+        crate::given::Given::given(&request)?;
         crate::limits::rules(request.egress.as_ref())?;
         self.propose(Change::SetEgress(SetEgress {
             machine: request.machine,
@@ -617,6 +668,7 @@ impl Service for Api {
         &self,
         request: Request<MovingRequest>,
     ) -> Result<Response<crate::reach::Progress>, Status> {
+        crate::given::Given::given(request.get_ref())?;
         let machine = request.into_inner().machine;
         let progress = self.progress(&machine).await?;
         Ok(Response::new(Box::pin(self.ending(progress))))
@@ -627,24 +679,26 @@ impl Service for Api {
         request: Request<Streaming<ConsoleRequest>>,
     ) -> Result<Response<Typed>, Status> {
         let mut incoming = request.into_inner();
-        let Some(console_request::Request::Machine(machine)) =
-            incoming.message().await?.and_then(|first| first.request)
-        else {
-            return Err(Status::invalid_argument(
-                "a console starts with the machine it is of",
-            ));
+        let machine = match incoming.message().await?.and_then(|first| first.request) {
+            Some(console_request::Request::Machine(machine)) => Some(machine),
+            Some(console_request::Request::Typed(_)) | None => None,
         };
-        let typed: crate::reach::Pieces = Box::pin(incoming.filter_map(|piece| match piece {
-            Ok(ConsoleRequest {
-                request: Some(console_request::Request::Typed(chunk)),
-            }) => Some(Ok(chunk.bytes)),
-            Ok(_) => None,
-            Err(status) => Some(Err(status)),
-        }));
+        crate::given::console_start(machine.as_ref())?;
+        let machine = machine.unwrap_or_default();
+        let (typed, refusals) = crate::given::after_opening(incoming, |message: ConsoleRequest| {
+            Ok(match crate::given::more(message.request)? {
+                console_request::Request::Typed(chunk) => Some(chunk.bytes),
+                console_request::Request::Machine(_) => None,
+            })
+        });
         let written = self.serial(&machine, typed).await?;
-        Ok(Response::new(Box::pin(self.ending(
-            written.map(|piece| piece.map(|bytes| Chunk { bytes })),
-        ))))
+        Ok(Response::new(Box::pin(
+            self.ending(
+                written
+                    .map(|piece| piece.map(|bytes| Chunk { bytes }))
+                    .merge(refusals.map(Err)),
+            ),
+        )))
     }
 }
 

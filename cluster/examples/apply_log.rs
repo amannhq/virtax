@@ -18,8 +18,9 @@
 )]
 use prost::Message;
 use sha2::{Digest, Sha256};
-use virtax_cluster::apply::{Outcome, apply};
-use virtax_cluster::proto::{Change, State};
+use virtax_cluster::apply::{Outcome, apply_to};
+use virtax_cluster::proto::{self, Change};
+use virtax_cluster::state::State;
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,47 +34,75 @@ fn main() -> std::io::Result<()> {
         }
     };
     let rules: u32 = rules.parse().map_err(std::io::Error::other)?;
-    let bytes = std::fs::read(log)?;
-    let mut rest = bytes.as_slice();
-    let mut state = State {
-        rules,
-        ..Default::default()
-    };
-    let mut outcomes = String::new();
-    let mut chain = [0u8; 32];
-    while !rest.is_empty() {
-        let change = Change::decode_length_delimited(&mut rest).map_err(std::io::Error::other)?;
-        let line = match apply(&mut state, change) {
-            Outcome::Done(_) => String::from("done"),
-            Outcome::Refused(refusal) => refusal.detail_type,
-        };
-        if chain_at.is_some() {
-            let mut next = Sha256::new();
-            next.update(chain);
-            next.update(line.as_bytes());
-            next.update(without_maps(&state).encode_to_vec());
-            chain = next.finalize().into();
-        }
-        outcomes.push_str(&line);
-        outcomes.push('\n');
-    }
+    let (state, outcomes, chain) = applied(&std::fs::read(log)?, rules)?;
     if let Some(chain_at) = chain_at {
         let hex: String = chain.iter().map(|byte| format!("{byte:02x}")).collect();
         std::fs::write(chain_at, hex)?;
     }
-    std::fs::write(state_at, state.encode_to_vec())?;
+    std::fs::write(state_at, state.encode())?;
     std::fs::write(outcomes_at, outcomes)?;
     Ok(())
 }
 
+/// The state `log` leaves applied to an empty one at `rules`, what each
+/// change came to, a line each, and the chain of digests.
+fn applied(log: &[u8], rules: u32) -> std::io::Result<(State, String, [u8; 32])> {
+    let mut rest = log;
+    let mut state = State::from(proto::State {
+        rules,
+        ..Default::default()
+    });
+    let mut outcomes = String::new();
+    let mut chain = [0u8; 32];
+    while !rest.is_empty() {
+        let change = Change::decode_length_delimited(&mut rest).map_err(std::io::Error::other)?;
+        let line = match apply_to(&mut state, change) {
+            Outcome::Done(_) => String::from("done"),
+            Outcome::Refused(refusal) => refusal.detail_type,
+        };
+        let mut next = Sha256::new();
+        next.update(chain);
+        next.update(line.as_bytes());
+        next.update(without_maps(&state).encode_to_vec());
+        chain = next.finalize().into();
+        outcomes.push_str(&line);
+        outcomes.push('\n');
+    }
+    Ok((state, outcomes, chain))
+}
+
 /// The parts of `state` that hold no map, as a state of their own.
-fn without_maps(state: &State) -> State {
-    State {
+fn without_maps(state: &State) -> proto::State {
+    proto::State {
         segments: state.segments.clone(),
         layers: state.layers.clone(),
         volumes: state.volumes.clone(),
         taken: state.taken.clone(),
         regions: state.regions.clone(),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+    use virtax_cluster::proto::{self, Change, change};
+    use virtax_cluster::state::Accounts;
+
+    #[test]
+    fn a_log_with_an_account_leaves_the_account_and_says_done() {
+        let mut log = Vec::new();
+        Change {
+            change: Some(change::Change::AcmeAccount(proto::AcmeAccount {
+                issuer: String::from("le"),
+                directory: String::from("https://x.example/dir"),
+                credentials: vec![1],
+            })),
+        }
+        .encode_length_delimited(&mut log)
+        .expect("room");
+        let (state, outcomes, _) = super::applied(&log, 4).expect("applied");
+        assert_eq!(outcomes, "done\n");
+        assert_eq!(state.table::<Accounts>().len(), 1);
     }
 }

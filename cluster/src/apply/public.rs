@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::{
-    Answer, Applied, Refusal, described, fresh_id, given, inside_of, machine_at, malformed, model,
-    nets, proto, removed, secret_exists, update, within_limits,
+    Answer, Applied, Refusal, State, described, fresh_id, given, inside_of, machine_at, malformed,
+    model, nets, proto, removed, secret_exists, update, within_limits,
 };
 use proto::certificate::{FromIssuer, FromSecrets, Source};
 use proto::dns_record::By;
@@ -378,7 +378,7 @@ fn from_blocks(from: Option<model::AddressBlocks>) -> Result<Vec<String>, Refusa
     Ok(blocks)
 }
 
-fn fresh(state: &proto::State, id: &str) -> Result<(), Refusal> {
+fn fresh(state: &State, id: &str) -> Result<(), Refusal> {
     fresh_id(state, id)?;
     let gateways = state
         .gateways
@@ -423,7 +423,7 @@ fn port_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
         })
 }
 
-pub(super) fn allocate_port(state: &mut proto::State, change: proto::AllocatePort) -> Applied {
+pub(super) fn allocate_port(state: &mut State, change: proto::AllocatePort) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -526,7 +526,7 @@ fn ssh_key(key: proto::NewSshKey) -> Result<proto::SshKey, Refusal> {
     Ok(kept)
 }
 
-pub(super) fn create_gateway(state: &mut proto::State, change: proto::CreateGateway) -> Applied {
+pub(super) fn create_gateway(state: &mut State, change: proto::CreateGateway) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -593,7 +593,7 @@ pub(super) fn allow_gateway(state: &mut proto::State, change: proto::AllowGatewa
     Ok(gateway_answer(state, at))
 }
 
-pub(super) fn authorize(state: &mut proto::State, change: proto::AuthorizeSshKey) -> Applied {
+pub(super) fn authorize(state: &mut State, change: proto::AuthorizeSshKey) -> Applied {
     let at = gateway_at(state, &change.gateway)?;
     let key = change
         .key
@@ -685,7 +685,7 @@ fn zone_of<'a>(state: &'a proto::State, name: &str) -> Option<&'a proto::Zone> {
     state.zones.iter().find(|zone| under(name, &zone.domain))
 }
 
-pub(super) fn create_zone(state: &mut proto::State, change: proto::CreateZone) -> Applied {
+pub(super) fn create_zone(state: &mut State, change: proto::CreateZone) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -821,7 +821,7 @@ fn refresh_own_names(state: &mut proto::State, before: &[proto::OwnName]) {
     }
 }
 
-pub(super) fn set_own_names(state: &mut proto::State, change: proto::SetOwnNames) -> Applied {
+pub(super) fn set_own_names(state: &mut State, change: proto::SetOwnNames) -> Applied {
     let mut names = Vec::with_capacity(change.names.len());
     let mut new: Vec<proto::KeptCertificate> = Vec::new();
     for named in change.names {
@@ -1158,7 +1158,7 @@ impl Shown {
 }
 
 fn shown(
-    state: &proto::State,
+    state: &State,
     host: &str,
     hostname: &str,
     mode: proto::Mode,
@@ -1368,7 +1368,7 @@ pub(super) fn refresh_hosts(state: &mut proto::State) {
     }
 }
 
-pub(super) fn create_host(state: &mut proto::State, change: proto::CreateHost) -> Applied {
+pub(super) fn create_host(state: &mut State, change: proto::CreateHost) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -1450,7 +1450,7 @@ fn drop_alone(state: &mut proto::State, host: &str, keep: Option<&str>) {
     });
 }
 
-pub(super) fn certify_host(state: &mut proto::State, change: proto::CertifyHost) -> Applied {
+pub(super) fn certify_host(state: &mut State, change: proto::CertifyHost) -> Applied {
     let at = host_at(state, &change.host)?;
     let host = &state.hosts[at];
     let shown = shown(
@@ -1496,10 +1496,7 @@ pub(super) fn remove_host(state: &mut proto::State, change: proto::RemoveHost) -
     Ok(removed(change.host))
 }
 
-pub(super) fn given_certificate(
-    state: &mut proto::State,
-    change: proto::GivenCertificate,
-) -> Applied {
+pub(super) fn given_certificate(state: &mut State, change: proto::GivenCertificate) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -1543,10 +1540,7 @@ pub(super) fn given_certificate(
     Ok(Answer::of(&kept))
 }
 
-pub(super) fn issue_certificate(
-    state: &mut proto::State,
-    change: proto::IssueCertificate,
-) -> Applied {
+pub(super) fn issue_certificate(state: &mut State, change: proto::IssueCertificate) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh(state, &change.id)?;
@@ -1640,16 +1634,17 @@ pub fn proof_name(hostname: &str) -> String {
     )
 }
 
-pub(super) fn acme_account(state: &mut proto::State, account: proto::AcmeAccount) -> Applied {
+pub(super) fn acme_account(
+    state: &mut crate::state::State,
+    account: proto::AcmeAccount,
+) -> Applied {
     given(&account.issuer, "the issuer the account is made with")?;
     given(&account.directory, "the directory the account is made with")?;
     if account.credentials.is_empty() {
         return Err(malformed("the account's sealed credentials"));
     }
-    state
-        .accounts
-        .retain(|known| known.issuer != account.issuer);
-    state.accounts.push(account);
+    state.delete::<crate::state::Accounts>(&account.issuer);
+    let Ok(_) = state.put::<crate::state::Accounts>(account);
     Ok(Answer::of(&proto::Noted {}))
 }
 
@@ -1746,12 +1741,26 @@ pub(super) fn forget_machine(state: &mut proto::State, machine: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Outcome, apply};
+    use super::super::{Outcome, apply_to};
     use super::*;
+    use crate::state::State;
     use proto::change::Change;
 
-    fn run(state: &mut proto::State, change: Change) -> Outcome {
+    fn apply(state: &mut State, change: proto::Change) -> Outcome {
+        apply_to(state, change)
+    }
+
+    fn run(state: &mut State, change: Change) -> Outcome {
         apply(
+            state,
+            proto::Change {
+                change: Some(change),
+            },
+        )
+    }
+
+    fn run_held(state: &mut crate::state::State, change: Change) -> Outcome {
+        super::super::apply_to(
             state,
             proto::Change {
                 change: Some(change),
@@ -1790,8 +1799,8 @@ mod tests {
         }
     }
 
-    fn cluster() -> proto::State {
-        let mut state = proto::State::default();
+    fn cluster() -> State {
+        let mut state = State::default();
         state.machines.push(machine("m-1", model::Kind::Oci));
         state.machines.push(machine("m-efi", model::Kind::Efi));
         state.ranges.push(proto::Range {
@@ -2280,7 +2289,7 @@ mod tests {
 
     #[test]
     fn an_acme_proof_is_kept_in_the_zone_and_the_challenges_until_the_certificate_is_proved() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         done::<proto::Zone>(run(
             &mut state,
             Change::CreateZone(proto::CreateZone {
@@ -2348,24 +2357,56 @@ mod tests {
         ));
         assert!(state.zones[0].records.is_empty());
         assert!(state.challenges.is_empty());
-        done::<proto::Noted>(run(
-            &mut state,
+        let mut held = state.clone();
+        done::<proto::Noted>(run_held(
+            &mut held,
             Change::AcmeAccount(proto::AcmeAccount {
                 issuer: String::from("le"),
                 directory: String::from("https://acme.example/dir"),
                 credentials: vec![1, 2, 3],
             }),
         ));
-        done::<proto::Noted>(run(
-            &mut state,
+        done::<proto::Noted>(run_held(
+            &mut held,
             Change::AcmeAccount(proto::AcmeAccount {
                 issuer: String::from("le"),
                 directory: String::from("https://other.example/dir"),
                 credentials: vec![4],
             }),
         ));
-        assert_eq!(state.accounts.len(), 1);
-        assert_eq!(state.accounts[0].credentials, [4]);
+        let accounts = held.table::<crate::state::Accounts>();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(
+            accounts
+                .get(&String::from("le"))
+                .map(|account| account.credentials.clone()),
+            Some(vec![4])
+        );
+    }
+
+    #[test]
+    fn an_account_made_again_for_its_issuer_goes_last() {
+        let mut held = crate::state::State::default();
+        for (issuer, credential) in [("a", 1u8), ("b", 2), ("a", 3)] {
+            done::<proto::Noted>(run_held(
+                &mut held,
+                Change::AcmeAccount(proto::AcmeAccount {
+                    issuer: String::from(issuer),
+                    directory: String::from("https://x.example/dir"),
+                    credentials: vec![credential],
+                }),
+            ));
+        }
+        let order: Vec<(String, Vec<u8>)> = held
+            .table::<crate::state::Accounts>()
+            .in_order()
+            .map(|account| (account.issuer.clone(), account.credentials.clone()))
+            .collect();
+        assert_eq!(
+            order,
+            [(String::from("b"), vec![2]), (String::from("a"), vec![3])],
+            "the account made again replaces the old one and goes last"
+        );
     }
 
     fn own(
@@ -2409,7 +2450,7 @@ mod tests {
             .map(|known| known.id.as_str())
             .collect();
         assert_eq!(pending, ["c-api", "c-app"]);
-        let records = |state: &proto::State, name: &str| {
+        let records = |state: &State, name: &str| {
             state.zones[0]
                 .records
                 .iter()

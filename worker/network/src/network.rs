@@ -112,6 +112,9 @@ pub struct Network {
     device: u32,
     /// The machine each address belonged to at the last apply.
     owners: HashMap<Ipv4Addr, String>,
+    /// The nets here that let nothing out because their rules cannot be
+    /// carried out, as the last apply left them.
+    pub(crate) shut: crate::shut::Shut,
     /// Each tap set up here since this network was opened, and what for: the
     /// device it was set up on and the address its net carries. A tap asked
     /// for again as it was set up is left as it is.
@@ -204,6 +207,7 @@ impl Network {
             device,
             settings,
             owners: HashMap::new(),
+            shut: crate::shut::Shut::default(),
             tapped: HashMap::new(),
             dropped: Vec::new(),
         };
@@ -437,7 +441,7 @@ impl Network {
         }
         let public = entries::public_ports(&routes.public)?;
         let mut nets = HashMap::new();
-        let mut egresses = HashMap::new();
+        let mut located_nets = Vec::new();
         let mut untapped = None;
         for net in &routes.nets {
             let address = net.address.octets();
@@ -453,8 +457,10 @@ impl Network {
                 address,
                 entries::net(entries::number(&net.network), located, net.at, false),
             );
-            egresses.insert(address, entries::egress(net.address, &net.egress)?);
+            located_nets.push(net);
         }
+        let (egresses, closed) = entries::egresses(located_nets);
+        self.shut.say(&closed);
         let this = maps::Host {
             underlay: self.settings.underlay.octets(),
             kind: maps::host::THIS,

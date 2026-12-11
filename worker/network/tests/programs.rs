@@ -224,6 +224,11 @@ impl Kernel {
         ] {
             nets.insert(&address, &net, 0).expect("net");
         }
+        let mut everything = rules(&[]);
+        everything.verdict = verdict::EVERYTHING;
+        for address in [SENDER, NEIGHBOUR, REMOTE, MOVED, FOREIGN, FOREIGN_REMOTE] {
+            self.egress(address, everything);
+        }
 
         let hosts = [
             (THIS_HOST, host::THIS),
@@ -994,6 +999,27 @@ fn to_the_outside_without_rules_is_allowed() {
     let run = kernel.sent_by_the_machine(&packet);
     into_the_host(&run);
     assert_eq!(run.packet, packet);
+}
+
+#[test]
+#[ignore = "needs CAP_BPF: ./check runs it with sudo"]
+fn a_net_whose_verdict_is_not_there_yet_lets_nothing_out() {
+    let mut kernel = Kernel::new();
+    for address in [SENDER, MOVED] {
+        kernel
+            .hash::<Address, Egress>(names::EGRESS)
+            .remove(&address)
+            .expect("the verdict is taken out");
+    }
+    dropped(
+        &kernel.sent_by_the_machine(&tcp_from_sender(OUTSIDE, 443)),
+        reason::EGRESS,
+    );
+    dropped(
+        &kernel.sent_by_another_host(&left_from(MOVED, OUTSIDE), NEW_WORKER, wrapped::LEFT),
+        reason::EGRESS,
+    );
+    into_the_host(&kernel.sent_by_the_machine(&tcp_from_sender(SERVICE, 53)));
 }
 
 #[test]

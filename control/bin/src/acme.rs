@@ -129,11 +129,9 @@ async fn account(api: &Api, issuer: &Acme) -> Result<Account, String> {
     let _one_at_a_time = ACCOUNTS.lock().await;
     let kept = api
         .state()
-        .accounts
-        .iter()
-        .find(|account| {
-            account.issuer == issuer.name.as_str() && account.directory == issuer.directory
-        })
+        .table::<virtax_cluster::state::Accounts>()
+        .get(&issuer.name.to_string())
+        .filter(|account| account.directory == issuer.directory)
         .cloned();
     if let Some(kept) = kept {
         let plain = api

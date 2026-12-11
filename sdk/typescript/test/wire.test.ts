@@ -305,3 +305,55 @@ test("a host that points nowhere reads with no target, as the control API answer
   expect((await c.host.get("hst_h1")).to).toBeUndefined();
   expect((await c.host.point("hst_h1", undefined)).to).toBeUndefined();
 });
+
+test("a host reads whether its name resolves and when it was made, as the control API answers it", async () => {
+  const waiting = { id: "hst_h1", hostname: "a.example.com", mode: "MODE_HTTP", to: { machine: "mch_m1", port: 80 }, from: [], wakes: false, dns: "owner", owner: { addresses: ["192.0.2.1"] }, resolves: false, ready: false, labels: {}, tags: [], made: { seconds: 1796900000, nanos: 500000000 } };
+  const resolved = { ...waiting, id: "hst_h2", hostname: "b.example.com", resolves: true };
+  await serve({
+    "Host.List": () => ({ hosts: [waiting, resolved] }),
+    "Host.Get": () => resolved,
+  });
+  const c = await client();
+  const hosts = await c.host.list();
+  expect(hosts.map((host) => [host.resolves, host.ready, host.made.getTime()])).toEqual([
+    [false, false, 1796900000500],
+    [true, false, 1796900000500],
+  ]);
+  expect((await c.host.get("hst_h2")).resolves).toBe(true);
+});
+
+test("a net's rule that cannot be read and a request that leaves out a field are typed failures, as the control API answers them", async () => {
+  const answers = [
+    new Failed("invalid", "a part of a rule cannot be read", { rule: 1, what: "WHAT_PORTS" }, "virtax.machine.RuleNotRead"),
+    new Failed("invalid", "a part of a rule cannot be read", { rule: 0, what: "WHAT_ACTION" }, "virtax.machine.RuleNotRead"),
+    new Failed("invalid", "the request leaves out egress", { field: "egress" }, "virtax.NotGiven"),
+  ];
+  await serve({
+    "Machine.Egress": () => {
+      throw answers.shift();
+    },
+  });
+  const c = await client();
+  const failure = async () => ((await c.machine.setEgress("mch_m1", "eth0", [{ action: "allow", to: "10.0.0.0/8" }]).catch((caught: unknown) => caught)) as VirtaxError).failure as unknown;
+  expect(await failure()).toEqual({ class: "invalid", code: "rule-not-read", rule: 1, what: "ports", message: "a part of a rule cannot be read" });
+  expect(await failure()).toEqual({ class: "invalid", code: "rule-not-read", rule: 0, what: "action", message: "a part of a rule cannot be read" });
+  expect(await failure()).toEqual({ class: "invalid", code: "not-given", field: "egress", message: "the request leaves out egress" });
+});
+
+test("a net whose kept egress says nothing reads as letting nothing out, as a worker carries it out", async () => {
+  const net = (name: string, egress: unknown) => ({ net: { name, network: "net_n1", address: "10.64.0.2", egress, names: [] } });
+  await serve({
+    "Machine.Get": () => ({
+      id: "mch_m1",
+      shape: { cpus: 1, memory: 1 << 30, kind: "KIND_OCI", devices: [net("said-nothing", {}), net("all", { everything: true }), net("none", { everything: false })] },
+      phase: "PHASE_RUNNING",
+      wanted: "PHASE_RUNNING",
+    }),
+  });
+  const machine = await (await client()).machine.get("mch_m1");
+  expect(machine.devices.map((device) => (device.kind === "net" ? [device.name, device.egress] : []))).toEqual([
+    ["said-nothing", false],
+    ["all", true],
+    ["none", false],
+  ]);
+});

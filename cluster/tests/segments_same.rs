@@ -26,7 +26,7 @@
 
 use prost::Message;
 use sha2::{Digest, Sha256};
-use virtax_cluster::apply::{Outcome, apply};
+use virtax_cluster::apply::{Outcome, apply_to as apply};
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
 use virtax_machine::proto as model;
 
@@ -679,10 +679,10 @@ fn generated(seed: u64, steps: usize) -> Vec<Change> {
 /// The chain of digests over what each change of `changes` came to at
 /// `rules`, and the state it left, encoded, as `apply_log` makes it.
 fn chained(rules: u32, changes: &[Change]) -> (String, usize) {
-    let mut state = proto::State {
+    let mut state = virtax_cluster::state::State::from(proto::State {
         rules,
         ..Default::default()
-    };
+    });
     let mut chain = [0u8; 32];
     let mut done = 0;
     let mut places: Vec<(String, u64)> = Vec::new();
@@ -811,29 +811,30 @@ fn every_change_of_long_generated_logs_leaves_the_state_the_build_before_left() 
 }
 
 /// The state a log leaves at `rules` after all of it, by this build.
-fn left(rules: u32, changes: &[Change]) -> proto::State {
-    let mut state = proto::State {
+fn left(rules: u32, changes: &[Change]) -> virtax_cluster::state::State {
+    let mut state = virtax_cluster::state::State::from(proto::State {
         rules,
         ..Default::default()
-    };
+    });
     for change in changes {
         apply(&mut state, change.clone());
     }
     state
 }
 
-fn fixture(name: &str) -> proto::State {
+fn fixture(name: &str) -> virtax_cluster::state::State {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("segments-same")
         .join(name);
-    proto::State::decode(std::fs::read(path).expect("the fixture").as_slice()).expect("a state")
+    virtax_cluster::state::State::decode(&std::fs::read(path).expect("the fixture"))
+        .expect("a state")
 }
 
 /// Whole, maps and all, two logs end where they ended at ef19b9f8: its
 /// `apply_log` example wrote the fixtures.
 #[test]
 fn two_generated_logs_end_in_the_whole_state_the_build_before_left() {
-    assert!(left(4, &generated(1, STEPS)) == fixture("seed-1.fourth"));
-    assert!(left(3, &generated(2, STEPS)) == fixture("seed-2.third"));
+    assert!(fixture("seed-1.fourth") == left(4, &generated(1, STEPS)));
+    assert!(fixture("seed-2.third") == left(3, &generated(2, STEPS)));
 }

@@ -143,6 +143,8 @@ pub struct NetRoute {
     /// connection this worker keeps for it forgotten: a machine never
     /// inherits the connections of one that had its address before.
     pub owner: String,
+    /// The net's name in its machine; empty when the routes do not say.
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +158,15 @@ pub enum Egress {
     Everything,
     Nothing,
     Rules(Vec<Rule>),
+    /// Rules of which the one at `rule`, counted from 0, cannot be read:
+    /// the net lets nothing out rather than carry out a part of them.
+    Unread {
+        rule: usize,
+        why: String,
+    },
+    /// An egress that says nothing, which an older build could store: the
+    /// net lets nothing out, and is said to.
+    Unsaid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -536,3 +536,25 @@ async fn a_layer_whose_save_failed_is_kept_though_nothing_names_it() {
     );
     bench.end().await;
 }
+
+/// A merge counts as a region going for what the module refused to forget:
+/// the worker's count is the module's removals and merges together.
+#[tokio::test]
+async fn merges_count_with_removals_for_refused_forgets() {
+    let bench = Bench::new().await;
+    bench.create("m-merges-count", "10.64.0.9").await;
+    want(&bench.local, phase_of("m-merges-count", Phase::Running)).await;
+    made_short(&bench, "m-merges-count").await;
+    let (removed, merged) = {
+        let module = bench.memory.0.lock().unwrap();
+        (module.removed, module.merged)
+    };
+    assert!(merged > 0, "the machine's layers were merged");
+    assert_eq!(
+        bench
+            .shared
+            .regions_removed
+            .load(std::sync::atomic::Ordering::Acquire),
+        removed + merged
+    );
+}

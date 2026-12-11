@@ -17,6 +17,8 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+rpds.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
@@ -43,6 +45,19 @@ sha2.workspace = true
 
 [features]
 telemetry = ["dep:opentelemetry", "virtax-program/otel"]
+counted = []
 
 [lints]
 workspace = true
+
+[[example]]
+name = "same"
+test = true
+
+[[example]]
+name = "apply_log"
+test = true
+
+[[example]]
+name = "order"
+test = true

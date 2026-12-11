@@ -4,6 +4,20 @@ pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/virtax.machine.rs"));
 }
 
+/// What every operation of the API refuses alike.
+pub mod refused {
+    include!(concat!(env!("OUT_DIR"), "/virtax.rs"));
+}
+
+/// The most rules a net may have, counted as [`rules_counted`] counts them.
+pub const MOST_RULES: usize = 32;
+
+/// How many rules a list counts as: a rule once for each port or span of
+/// ports it names, and once when it names none.
+pub fn rules_counted(rules: &[proto::Rule]) -> usize {
+    rules.iter().map(|rule| rule.ports.len().max(1)).sum()
+}
+
 macro_rules! name {
     ($($name:ident),*) => {$(
         #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
