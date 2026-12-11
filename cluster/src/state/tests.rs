@@ -1641,6 +1641,7 @@ pub(in crate::state) struct Only(());
 const ONLY: Only = Only(());
 
 mod access;
+mod batch;
 mod bulk;
 mod bytes;
 mod derived;

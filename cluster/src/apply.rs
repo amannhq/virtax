@@ -1146,14 +1146,7 @@ fn listeners(state: &State) -> Vec<proto::Listener> {
 /// Takes every region of `machine` out, as a retain of the list did: every
 /// row under the machine's keys, whatever their ordinals.
 pub(crate) fn forget_regions(state: &mut State, machine: &str) {
-    let keys: Vec<(String, u64)> = state
-        .table::<Regions>()
-        .scan((machine.to_owned(), 0)..=(machine.to_owned(), u64::MAX))
-        .map(<Regions as crate::state::Kind>::key)
-        .collect();
-    for key in keys {
-        state.delete::<Regions>(&key);
-    }
+    state.delete_range::<Regions>((machine.to_owned(), 0)..=(machine.to_owned(), u64::MAX));
 }
 
 fn fresh_id(state: &State, id: &str) -> Result<(), Refusal> {
@@ -3967,17 +3960,18 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
         Some(Reported::Regions(regions)) => {
             machine_at(state, &regions.machine)?;
             forget_regions(state, &regions.machine);
-            for (ordinal, region) in (0u64..).zip(regions.are) {
-                let Ok(_) = state.put::<Regions>(Region {
-                    ordinal,
-                    region: proto::MachineRegion {
-                        machine: regions.machine.clone(),
-                        at: region.at,
-                        size: region.size,
-                        layers: region.layers,
-                    },
-                });
-            }
+            let Ok(()) =
+                state.put_many::<Regions>((0u64..).zip(regions.are).map(|(ordinal, region)| {
+                    Region {
+                        ordinal,
+                        region: proto::MachineRegion {
+                            machine: regions.machine.clone(),
+                            at: region.at,
+                            size: region.size,
+                            layers: region.layers,
+                        },
+                    }
+                }));
             noted()
         }
         Some(Reported::Ended(ended)) => change_machine(state, &ended.machine, |machine| {

@@ -150,7 +150,7 @@ pub use images::{
     UnmadeImage,
 };
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
-pub use layer::State;
+pub use layer::{Refused, State};
 pub use listed::{Beside, Listed, Listing};
 pub use machines::Machines;
 pub use maps::{

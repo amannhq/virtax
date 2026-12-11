@@ -2,7 +2,7 @@
 //! what the writes touched, private to this module, so that a kind's own
 //! module beside it reads and writes only through [`State`]'s calls.
 
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, RangeBounds};
 
 #[cfg(any(test, feature = "from-rest"))]
 use super::kinds;
@@ -29,6 +29,20 @@ pub struct State {
     derived: Derived,
     touched: Touched,
 }
+
+/// A write of many rows refused: the clash of the row at `position` in the
+/// rows given, where a put of each in turn would have been refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused<C> {
+    pub position: usize,
+    pub clash: C,
+}
+
+type Wrote<K> = (
+    <K as super::Field>::Key,
+    Option<Placed<<K as super::Field>::Row>>,
+    Option<Placed<<K as super::Field>::Row>>,
+);
 
 /// A copy shares every part of the tables it did not change, and carries
 /// nothing of what the writes to the original touched.
@@ -260,6 +274,70 @@ impl State {
             None,
         );
         Some(before)
+    }
+
+    /// Puts each of `rows` in turn, as [`State::put`] of each would: the
+    /// same rows, places, what is derived and what is touched, with what is
+    /// derived fed once for the whole call. All or nothing: refused at the
+    /// first row a put of each in turn would refuse, with its clash and its
+    /// position in `rows`, and nothing changed.
+    pub fn put_many<K: Held>(
+        &mut self,
+        rows: impl IntoIterator<Item = K::Row>,
+    ) -> Result<(), Refused<ClashOf<K>>> {
+        let mut table = K::table(&self.tables).clone();
+        let mut derived = self.derived.clone().gather();
+        let mut wrote = Vec::new();
+        for (position, row) in rows.into_iter().enumerate() {
+            let key = K::key(&row);
+            K::feed(&mut derived, table.held(&key), Some(&row));
+            let (at, before) = table
+                .put(row.clone())
+                .map_err(|clash| Refused { position, clash })?;
+            wrote.push((
+                key,
+                before.map(|row| Placed { at, row }),
+                Some(Placed { at, row }),
+            ));
+        }
+        self.wrote_many::<K>(table, derived, wrote);
+        Ok(())
+    }
+
+    /// Takes out the row of each of `keys` in turn, as [`State::delete`] of
+    /// each would, with what is derived fed once for the whole call; answers
+    /// how many rows were taken out.
+    pub fn delete_many<K: Held>(&mut self, keys: impl IntoIterator<Item = K::Key>) -> usize {
+        let mut table = K::table(&self.tables).clone();
+        let mut derived = self.derived.clone().gather();
+        let mut wrote = Vec::new();
+        for key in keys {
+            if let Some(held) = table.held(&key) {
+                K::feed(&mut derived, Some(held), None);
+            }
+            if let Some((at, row)) = table.delete(&key) {
+                wrote.push((key, Some(Placed { at, row }), None));
+            }
+        }
+        let taken = wrote.len();
+        self.wrote_many::<K>(table, derived, wrote);
+        taken
+    }
+
+    /// Takes out every row whose key is in `keys`, in key order, as a scan
+    /// of them and [`State::delete_many`] of their keys would; answers how
+    /// many.
+    pub fn delete_range<K: Held>(&mut self, keys: impl RangeBounds<K::Key>) -> usize {
+        let keys: Vec<K::Key> = self.table::<K>().scan(keys).map(K::key).collect();
+        self.delete_many::<K>(keys)
+    }
+
+    fn wrote_many<K: Held>(&mut self, table: Table<K>, derived: Derived, wrote: Vec<Wrote<K>>) {
+        *K::table_mut(&mut self.tables) = table;
+        self.derived = derived.gathered();
+        for (key, before, after) in wrote {
+            self.touched.wrote::<K>(key, before, after);
+        }
     }
 
     /// A write to a kind whose holding is not a [`Table`]: `row` under `key`
