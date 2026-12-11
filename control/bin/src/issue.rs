@@ -9,6 +9,7 @@ use virtax_cluster::proto::{
     Certificate, CertificateFailed, CertificateIssued, Health, KeptCertificate, RangeUse, State,
     certificate, change::Change, learner,
 };
+use virtax_cluster::state::{Certificates, Hosts, State as Whole, Zones};
 use x509_parser::pem::parse_x509_pem;
 
 use crate::acme;
@@ -110,7 +111,7 @@ fn ingress_alive(state: &State) -> HashSet<&str> {
         .collect()
 }
 
-fn provable(state: &State, hostnames: &[String], challenge: configuration::Challenge) -> bool {
+fn provable(state: &Whole, hostnames: &[String], challenge: configuration::Challenge) -> bool {
     let alive = ingress_alive(state);
     match challenge {
         configuration::Challenge::Dns01 => {
@@ -121,7 +122,12 @@ fn provable(state: &State, hostnames: &[String], challenge: configuration::Chall
             answered
                 && hostnames
                     .iter()
-                    .all(|name| state.zones.iter().any(|zone| under(name, &zone.domain)))
+                    .all(|name| {
+                        state
+                            .table::<Zones>()
+                            .in_order()
+                            .any(|zone| under(name, &zone.domain))
+                    })
         }
         configuration::Challenge::Http01 => {
             let held = state
@@ -132,15 +138,15 @@ fn provable(state: &State, hostnames: &[String], challenge: configuration::Chall
                 .any(|held| alive.contains(held.by.as_str()));
             held && hostnames.iter().all(|name| {
                 state
-                    .hosts
-                    .iter()
-                    .any(|host| host.hostname == *name && host.resolves)
+                    .table::<Hosts>()
+                    .named(name)
+                    .is_some_and(|host| host.resolves)
             })
         }
     }
 }
 
-fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challenge) -> Vec<bool> {
+fn grounds(state: &Whole, hostnames: &[String], challenge: configuration::Challenge) -> Vec<bool> {
     let alive = ingress_alive(state);
     match challenge {
         configuration::Challenge::Dns01 => {
@@ -151,8 +157,8 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
             std::iter::once(answered)
                 .chain(hostnames.iter().map(|name| {
                     state
-                        .zones
-                        .iter()
+                        .table::<Zones>()
+                        .in_order()
                         .any(|zone| zone.delegated && under(name, &zone.domain))
                 }))
                 .collect()
@@ -167,9 +173,9 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
             std::iter::once(held)
                 .chain(hostnames.iter().map(|name| {
                     state
-                        .hosts
-                        .iter()
-                        .any(|host| host.hostname == *name && host.resolves)
+                        .table::<Hosts>()
+                        .named(name)
+                        .is_some_and(|host| host.resolves)
                 }))
                 .collect()
         }
@@ -177,7 +183,7 @@ fn grounds(state: &State, hostnames: &[String], challenge: configuration::Challe
 }
 
 fn way(
-    state: &State,
+    state: &Whole,
     hostnames: &[String],
     acme: &configuration::Acme,
 ) -> configuration::Challenge {
@@ -190,8 +196,8 @@ fn way(
     }
     let handed = hostnames.iter().all(|name| {
         state
-            .zones
-            .iter()
+            .table::<Zones>()
+            .in_order()
             .any(|zone| zone.delegated && under(name, &zone.domain))
     });
     let wildcard = hostnames.iter().any(|name| name.starts_with("*."));
@@ -224,7 +230,8 @@ pub async fn obtain(api: Api, stop: CancellationToken) {
         }
         let now = SystemTime::now();
         let whole = api.state();
-        for kept in whole.certificates.clone() {
+        let certificates = whole.table::<Certificates>().clone();
+        for kept in certificates.in_order().cloned() {
             let running_out = running_out(&kept, now);
             let Some(Certificate {
                 id,

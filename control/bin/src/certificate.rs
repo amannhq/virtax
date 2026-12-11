@@ -66,13 +66,8 @@ impl Api {
         };
         let state = self.state();
         let sealed = state
-            .stores
-            .iter()
-            .find(|kept| {
-                kept.store
-                    .as_ref()
-                    .is_some_and(|store| store.id == secret.store)
-            })
+            .table::<virtax_cluster::state::Stores>()
+            .get(&secret.store)
             .and_then(|kept| kept.sealed.get(&secret.name))
             .ok_or_else(missing)?;
         let key = self.cluster.common().kek.as_ref().ok_or_else(|| {
@@ -131,11 +126,9 @@ impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Certificate>, Status> {
         let request = request.into_inner();
         self.state()
-            .certificates
-            .iter()
-            .cloned()
-            .filter_map(|kept| kept.certificate)
-            .find(|certificate| certificate.id == request.certificate)
+            .table::<virtax_cluster::state::Certificates>()
+            .get(&request.certificate)
+            .and_then(|kept| kept.certificate.clone())
             .map(Response::new)
             .ok_or_else(|| {
                 refused(&NoSuchCertificate {
@@ -153,9 +146,9 @@ impl Service for Api {
         Ok(Response::new(ListAnswer {
             certificates: self
                 .state()
-                .certificates
-                .iter().cloned()
-                .filter_map(|kept| kept.certificate)
+                .table::<virtax_cluster::state::Certificates>()
+                .in_order()
+                .filter_map(|kept| kept.certificate.clone())
                 .filter(|certificate| {
                     request.issuer.as_ref().is_none_or(|issuer| {
                         matches!(&certificate.source, Some(Source::Issuer(from)) if from.issuer == *issuer)
@@ -191,10 +184,9 @@ impl Service for Api {
         let request = request.into_inner();
         self.until_found(|state| {
             match state
-                .certificates
-                .iter()
-                .filter_map(|kept| kept.certificate.as_ref())
-                .find(|certificate| certificate.id == request.certificate)
+                .table::<virtax_cluster::state::Certificates>()
+                .get(&request.certificate)
+                .and_then(|kept| kept.certificate.as_ref())
             {
                 None => Some(Err(refused(&NoSuchCertificate {
                     certificate: request.certificate.clone(),

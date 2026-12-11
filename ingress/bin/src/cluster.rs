@@ -22,7 +22,7 @@ fn current(repository: &Repository, kek: Option<&SecretKey>, ranges: &[RangeConf
     configured(
         View {
             at: at.0,
-            ..view(&repository.state(), kek)
+            ..view(&repository.merged(), kek)
         },
         ranges,
     )
@@ -86,17 +86,31 @@ pub fn learn(
     learned
 }
 
-pub fn view(state: &proto::State, kek: Option<&SecretKey>) -> View {
+pub fn view(state: &virtax_cluster::state::State, kek: Option<&SecretKey>) -> View {
     View {
         ranges: state.ranges.iter().filter_map(range).collect(),
         workers: state.members.iter().filter_map(worker).collect(),
         machines: state.machines.iter().map(machine).collect(),
-        hosts: state.hosts.iter().filter_map(host).collect(),
-        zones: state.zones.iter().filter_map(zone).collect(),
+        hosts: state
+            .table::<virtax_cluster::state::Hosts>()
+            .in_order()
+            .filter_map(host)
+            .collect(),
+        zones: state
+            .table::<virtax_cluster::state::Zones>()
+            .in_order()
+            .filter_map(zone)
+            .collect(),
         certificates: state
-            .certificates
-            .iter()
-            .filter_map(|kept| certificate(kept, &state.stores, kek))
+            .table::<virtax_cluster::state::Certificates>()
+            .in_order()
+            .filter_map(|kept| {
+                certificate(
+                    kept,
+                    state.table::<virtax_cluster::state::Stores>(),
+                    kek,
+                )
+            })
             .collect(),
         gateways: state
             .gateways
@@ -369,18 +383,13 @@ fn opened(kek: Option<&SecretKey>, sealed: &[u8]) -> Result<String, String> {
 }
 
 fn secret(
-    stores: &[proto::KeptStore],
+    stores: &virtax_cluster::state::Table<virtax_cluster::state::Stores>,
     kek: Option<&SecretKey>,
     reference: Option<&virtax_machine::proto::SecretRef>,
 ) -> Result<String, String> {
     let reference = reference.ok_or_else(|| "a secret is not named".to_owned())?;
     let sealed = stores
-        .iter()
-        .find(|kept| {
-            kept.store
-                .as_ref()
-                .is_some_and(|store| store.id == reference.store)
-        })
+        .get(&reference.store)
         .and_then(|kept| kept.sealed.get(&reference.name))
         .ok_or_else(|| format!("no secret {}/{}", reference.store, reference.name))?;
     opened(kek, sealed)
@@ -388,7 +397,7 @@ fn secret(
 
 fn certificate(
     kept: &proto::KeptCertificate,
-    stores: &[proto::KeptStore],
+    stores: &virtax_cluster::state::Table<virtax_cluster::state::Stores>,
     kek: Option<&SecretKey>,
 ) -> Option<Certificate> {
     let described = kept.certificate.as_ref()?;
@@ -457,7 +466,58 @@ mod tests {
         toml::Value::String("kek".to_owned()).try_into().unwrap()
     }
 
-    fn state() -> proto::State {
+    fn state() -> virtax_cluster::state::State {
+        let kek = kek();
+        let mut state = virtax_cluster::state::State::from(rest());
+        for host in [
+            proto::Host {
+                id: "h1".to_owned(),
+                hostname: "*.app.example.test".to_owned(),
+                mode: proto::Mode::Http.into(),
+                to: Some(proto::HostTarget {
+                    machine: "m1".to_owned(),
+                    port: 8080,
+                }),
+                certificate: Some("c1".to_owned()),
+                ..Default::default()
+            },
+            proto::Host {
+                id: "h2".to_owned(),
+                hostname: "broken.example.test".to_owned(),
+                mode: proto::Mode::Tls.into(),
+                ..Default::default()
+            },
+        ] {
+            state.put::<virtax_cluster::state::Hosts>(host).unwrap();
+        }
+        let Ok(_) = state.put::<virtax_cluster::state::Certificates>(proto::KeptCertificate {
+            certificate: Some(proto::Certificate {
+                id: "c1".to_owned(),
+                hostnames: vec!["*.app.example.test".to_owned()],
+                ..Default::default()
+            }),
+            key: kek::seal(&kek, b"KEY PEM").unwrap(),
+            chain: "CHAIN PEM".to_owned(),
+            ..Default::default()
+        });
+        let Ok(_) = state.put::<virtax_cluster::state::Zones>(proto::Zone {
+            id: "z1".to_owned(),
+            domain: "example.test".to_owned(),
+            name_servers: vec!["ns1.example.test".to_owned()],
+            records: vec![proto::DnsRecord {
+                name: "*.app.example.test".to_owned(),
+                kind: proto::RecordKind::A.into(),
+                values: vec!["198.51.100.1".to_owned()],
+                ttl: 60,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        state
+    }
+
+    /// The state but its kinds held as tables.
+    fn rest() -> proto::State {
         let kek = kek();
         proto::State {
             ranges: vec![proto::Range {
@@ -495,35 +555,6 @@ mod tests {
                 phase: virtax_machine::proto::Phase::Running.into(),
                 ..Default::default()
             }],
-            hosts: vec![
-                proto::Host {
-                    id: "h1".to_owned(),
-                    hostname: "*.app.example.test".to_owned(),
-                    mode: proto::Mode::Http.into(),
-                    to: Some(proto::HostTarget {
-                        machine: "m1".to_owned(),
-                        port: 8080,
-                    }),
-                    certificate: Some("c1".to_owned()),
-                    ..Default::default()
-                },
-                proto::Host {
-                    id: "h2".to_owned(),
-                    hostname: "broken.example.test".to_owned(),
-                    mode: proto::Mode::Tls.into(),
-                    ..Default::default()
-                },
-            ],
-            certificates: vec![proto::KeptCertificate {
-                certificate: Some(proto::Certificate {
-                    id: "c1".to_owned(),
-                    hostnames: vec!["*.app.example.test".to_owned()],
-                    ..Default::default()
-                }),
-                key: kek::seal(&kek, b"KEY PEM").unwrap(),
-                chain: "CHAIN PEM".to_owned(),
-                ..Default::default()
-            }],
             gateways: vec![proto::KeptGateway {
                 gateway: Some(proto::Gateway {
                     id: "g1".to_owned(),
@@ -538,19 +569,6 @@ mod tests {
                     ..Default::default()
                 }),
                 host_key: kek::seal(&kek, b"HOST KEY PEM").unwrap(),
-            }],
-            zones: vec![proto::Zone {
-                id: "z1".to_owned(),
-                domain: "example.test".to_owned(),
-                name_servers: vec!["ns1.example.test".to_owned()],
-                records: vec![proto::DnsRecord {
-                    name: "*.app.example.test".to_owned(),
-                    kind: proto::RecordKind::A.into(),
-                    values: vec!["198.51.100.1".to_owned()],
-                    ttl: 60,
-                    ..Default::default()
-                }],
-                ..Default::default()
             }],
             challenges: vec![proto::Http01 {
                 token: "t".to_owned(),
@@ -645,9 +663,14 @@ mod tests {
     fn reads_a_certificate_made_elsewhere_from_its_secrets() {
         let kek = kek();
         let mut state = state();
-        state.certificates[0].chain.clear();
-        state.certificates[0].key.clear();
-        state.certificates[0].certificate.as_mut().unwrap().source = Some(
+        let mut kept = state
+            .table::<virtax_cluster::state::Certificates>()
+            .get(&"c1".to_owned())
+            .cloned()
+            .unwrap();
+        kept.chain.clear();
+        kept.key.clear();
+        kept.certificate.as_mut().unwrap().source = Some(
             proto::certificate::Source::Secrets(proto::certificate::FromSecrets {
                 certificate: Some(virtax_machine::proto::SecretRef {
                     store: "sto_1".to_owned(),
@@ -659,7 +682,8 @@ mod tests {
                 }),
             }),
         );
-        state.stores.push(proto::KeptStore {
+        let Ok(_) = state.put::<virtax_cluster::state::Certificates>(kept);
+        let Ok(_) = state.put::<virtax_cluster::state::Stores>(proto::KeptStore {
             store: Some(virtax_machine::proto::SecretStore {
                 id: "sto_1".to_owned(),
                 ..Default::default()

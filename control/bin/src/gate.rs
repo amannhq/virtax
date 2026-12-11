@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use sha2::{Digest, Sha256};
 use tonic::codegen::http;
 use tower::{Layer, Service};
-use virtax_cluster::proto::State;
+use virtax_cluster::state::State;
 use virtax_control_api::access::Unproven;
 
 use crate::api::Api;
@@ -61,9 +61,8 @@ pub fn caller(state: &State, proof: Option<&str>) -> Option<Caller> {
         });
     }
     state
-        .keys
-        .iter()
-        .filter(|kept| kept.hash == hashed)
+        .table::<virtax_cluster::state::Keys>()
+        .hashed(&hashed)
         .filter_map(|kept| kept.key.as_ref())
         .find(|key| later(key.expires.as_ref(), now))
         .map(|key| Caller {

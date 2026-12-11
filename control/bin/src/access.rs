@@ -184,11 +184,10 @@ impl Api {
 
     fn key(&self, person: &str, id: &str) -> Result<ApiKey, Status> {
         self.state()
-            .keys
-            .iter()
-            .cloned()
-            .filter_map(|kept| kept.key)
-            .find(|key| key.id == id && key.of == person)
+            .table::<virtax_cluster::state::Keys>()
+            .get(&id.to_owned())
+            .and_then(|kept| kept.key.clone())
+            .filter(|key| key.of == person)
             .ok_or_else(|| no_such_key(id))
     }
 }
@@ -480,11 +479,9 @@ impl Service for Api {
         let matching = request.into_inner().matching;
         let keys = self
             .state()
-            .keys
-            .iter()
-            .cloned()
-            .filter_map(|kept| kept.key)
-            .filter(|key| key.of == caller.person)
+            .table::<virtax_cluster::state::Keys>()
+            .of_person(&caller.person)
+            .filter_map(|kept| kept.key.clone())
             .filter(|key| matches(key, matching.as_ref()))
             .collect();
         Ok(Response::new(ListKeysAnswer { keys }))

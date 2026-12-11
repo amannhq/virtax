@@ -1,6 +1,6 @@
 use prost::Message;
 
-use super::{Accounts, State, account, around, issuers, prost_whole, written};
+use super::{Accounts, State, account, around, issuers, prost_whole, prost_whole_with, written};
 use crate::proto;
 
 fn read(rest: proto::State, accounts: Vec<proto::AcmeAccount>) -> State {
@@ -104,12 +104,7 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         ranges: one(),
         ports: one(),
         gateways: one(),
-        hosts: one(),
-        zones: one(),
-        certificates: one(),
         own_names: one(),
-        stores: one(),
-        keys: one(),
         challenges: one(),
         volumes: one(),
         segments: one(),
@@ -124,7 +119,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         image_names: 3,
         listeners: one(),
         reported: one(),
-        credentials: one(),
         rules: 4,
         ..Default::default()
     };
@@ -153,7 +147,51 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         account("a", "x", 2),
         account("c", "x", 3),
     ];
-    let reference = prost_whole(&rest, &accounts);
+    let others = [
+        ("hosts", vec![proto::Host::default().encode_to_vec()]),
+        ("zones", vec![proto::Zone::default().encode_to_vec()]),
+        (
+            "certificates",
+            vec![
+                proto::KeptCertificate {
+                    certificate: Some(proto::Certificate::default()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "stores",
+            vec![
+                proto::KeptStore {
+                    store: Some(virtax_machine::proto::SecretStore::default()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "keys",
+            vec![
+                proto::KeptKey {
+                    key: Some(proto::ApiKey::default()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ],
+        ),
+        (
+            "credentials",
+            vec![
+                proto::KeptCredential {
+                    credential: Some(virtax_machine::proto::RegistryCredential::default()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ],
+        ),
+    ];
+    let reference = prost_whole_with(&rest, &accounts, &others);
     let state = State::decode(&reference).expect("read");
     let bytes = state.encode();
     assert_eq!(bytes, reference, "exactly prost's bytes");

@@ -541,7 +541,7 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                 }
                 let (_, state) = repository.agreed();
                 let (mut pending, mut issued, mut failed, mut expired) = (0u64, 0u64, 0u64, 0u64);
-                for kept in &state.certificates {
+                for kept in state.table::<crate::state::Certificates>().in_order() {
                     let Some(cert) = &kept.certificate else {
                         continue;
                     };
@@ -579,8 +579,8 @@ pub fn observe(raft: &Raft, controls: &[Control], repository: Arc<Repository>) -
                     .duration_since(UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f64());
                 let min_remaining = state
-                    .certificates
-                    .iter()
+                    .table::<crate::state::Certificates>()
+                    .in_order()
                     .filter_map(|kept| kept.certificate.as_ref())
                     .filter(|cert| cert.state() == certificate::State::Issued)
                     .filter_map(|cert| cert.expires.as_ref())

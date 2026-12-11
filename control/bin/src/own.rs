@@ -42,12 +42,11 @@ fn wanted(api: &Api) -> Result<Vec<Named>, String> {
             .map(|own| own.certificate.clone())
             .filter(|id| {
                 state
-                    .certificates
-                    .iter()
-                    .filter_map(|kept| kept.certificate.as_ref())
-                    .any(|known| {
-                        known.id == *id
-                            && matches!(
+                    .table::<virtax_cluster::state::Certificates>()
+                    .get(id)
+                    .and_then(|kept| kept.certificate.as_ref())
+                    .is_some_and(|known| {
+                        matches!(
                                 &known.source,
                                 Some(certificate::Source::Issuer(from)) if from.issuer == issuer.name
                             )

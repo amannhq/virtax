@@ -88,9 +88,8 @@ impl Service for Api {
     async fn get(&self, request: Request<GetRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
         self.state()
-            .hosts
-            .iter()
-            .find(|host| host.id == request.host)
+            .table::<virtax_cluster::state::Hosts>()
+            .get(&request.host)
             .cloned()
             .map(Response::new)
             .ok_or_else(|| refused(&NoSuchHost { host: request.host }))
@@ -101,8 +100,8 @@ impl Service for Api {
         Ok(Response::new(ListAnswer {
             hosts: self
                 .state()
-                .hosts
-                .iter()
+                .table::<virtax_cluster::state::Hosts>()
+                .in_order()
                 .filter(|&host| {
                     request.machine.as_ref().is_none_or(|machine| {
                         host.to.as_ref().is_some_and(|to| to.machine == *machine)
@@ -182,7 +181,10 @@ impl Service for Api {
     async fn ready(&self, request: Request<ReadyRequest>) -> Result<Response<Host>, Status> {
         let request = request.into_inner();
         self.until_found(
-            |state| match state.hosts.iter().find(|host| host.id == request.host) {
+            |state| match state
+                .table::<virtax_cluster::state::Hosts>()
+                .get(&request.host)
+            {
                 None => Some(Err(refused(&NoSuchHost {
                     host: request.host.clone(),
                 }))),

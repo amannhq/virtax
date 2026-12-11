@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use virtax_machine::proto as model;
 
 use crate::proto;
-use crate::state::State;
+use crate::state::{Certificates, Credentials, Keys, State, Stores};
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
 use proto::change::Change;
@@ -735,8 +735,10 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::RemovePoint(change) => remove_point(state, change),
         Change::CreateStore(change) => create_store(state, change),
         Change::UpdateStore(change) => {
-            let at = store_at(state, &change.store)?;
-            update(store_mut(&mut state.stores[at]), change.described)
+            let mut kept = store_at(state, &change.store)?.clone();
+            let answer = update(store_mut(&mut kept), change.described)?;
+            let Ok(_) = state.put::<Stores>(kept);
+            Ok(answer)
         }
         Change::SetSecret(change) => set_secret(state, change),
         Change::SetAllSecrets(change) => set_all_secrets(state, change),
@@ -744,12 +746,14 @@ fn applied(state: &mut State, change: Change) -> Applied {
         Change::RemoveStore(change) => remove_store(state, change),
         Change::CreateKey(change) => create_key(state, change),
         Change::UpdateKey(change) => {
-            let at = key_at(state, &change.key, &change.of)?;
-            update(key_mut(&mut state.keys[at]), change.described)
+            let mut kept = key_at(state, &change.key, &change.of)?.clone();
+            let answer = update(key_mut(&mut kept), change.described)?;
+            let Ok(_) = state.put::<Keys>(kept);
+            Ok(answer)
         }
         Change::RevokeKey(change) => {
-            let at = key_at(state, &change.key, &change.of)?;
-            state.keys.remove(at);
+            key_at(state, &change.key, &change.of)?;
+            state.delete::<Keys>(&change.key);
             Ok(Answer::of(&proto::Revoked {
                 revoked: change.key,
             }))
@@ -878,11 +882,10 @@ fn point_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
         })
 }
 
-fn store_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
+fn store_at<'a>(state: &'a State, id: &str) -> Result<&'a proto::KeptStore, Refusal> {
     state
-        .stores
-        .iter()
-        .position(|kept| kept.store.as_ref().is_some_and(|store| store.id == id))
+        .table::<Stores>()
+        .get(&id.to_owned())
         .ok_or_else(|| {
             model::NoSuchStore {
                 store: String::from(id),
@@ -891,15 +894,11 @@ fn store_at(state: &proto::State, id: &str) -> Result<usize, Refusal> {
         })
 }
 
-fn key_at(state: &proto::State, id: &str, of: &str) -> Result<usize, Refusal> {
+fn key_at<'a>(state: &'a State, id: &str, of: &str) -> Result<&'a proto::KeptKey, Refusal> {
     state
-        .keys
-        .iter()
-        .position(|kept| {
-            kept.key
-                .as_ref()
-                .is_some_and(|key| key.id == id && key.of == of)
-        })
+        .table::<Keys>()
+        .get(&id.to_owned())
+        .filter(|kept| kept.key.as_ref().is_some_and(|key| key.of == of))
         .ok_or_else(|| {
             proto::NoSuchKey {
                 key: String::from(id),
@@ -1002,7 +1001,7 @@ fn placement(state: &mut proto::State, node: &str, to: proto::Placement) -> Appl
     Ok(Answer::of(&state.members[at]))
 }
 
-fn leave(state: &mut proto::State, change: proto::LeaveNode) -> Applied {
+fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     let at = member_at(state, &change.node)?;
     let member = &state.members[at];
     if is_worker(member) && member.membership() != proto::Membership::Drained {
@@ -1062,31 +1061,22 @@ fn settle_drains(state: &mut proto::State) {
     }
 }
 
-fn fresh_id(state: &proto::State, id: &str) -> Result<(), Refusal> {
+fn fresh_id(state: &State, id: &str) -> Result<(), Refusal> {
     given(id, "a new id")?;
     let taken = state.networks.iter().any(|thing| thing.id == id)
-        || state
-            .credentials
-            .iter()
-            .any(|kept| kept.credential.as_ref().is_some_and(|thing| thing.id == id))
+        || state.table::<Credentials>().get(&id.to_owned()).is_some()
         || state.disks.iter().any(|thing| thing.id == id)
         || state.machines.iter().any(|thing| thing.id == id)
         || state.points.iter().any(|thing| thing.id == id)
-        || state
-            .stores
-            .iter()
-            .any(|kept| kept.store.as_ref().is_some_and(|thing| thing.id == id))
-        || state
-            .keys
-            .iter()
-            .any(|kept| kept.key.as_ref().is_some_and(|thing| thing.id == id));
+        || state.table::<Stores>().get(&id.to_owned()).is_some()
+        || state.table::<Keys>().get(&id.to_owned()).is_some();
     if taken {
         return Err(malformed("a new id that nothing has"));
     }
     Ok(())
 }
 
-fn create_network(state: &mut proto::State, change: proto::CreateNetwork) -> Applied {
+fn create_network(state: &mut State, change: proto::CreateNetwork) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -1217,7 +1207,7 @@ fn new_disk(
     answer
 }
 
-fn create_disk(state: &mut proto::State, change: proto::CreateDisk) -> Applied {
+fn create_disk(state: &mut State, change: proto::CreateDisk) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -1246,7 +1236,7 @@ fn create_disk(state: &mut proto::State, change: proto::CreateDisk) -> Applied {
     ))
 }
 
-fn disk_from_image(state: &mut proto::State, change: proto::DiskFromImage) -> Applied {
+fn disk_from_image(state: &mut State, change: proto::DiskFromImage) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -1286,7 +1276,7 @@ fn disk_from_image(state: &mut proto::State, change: proto::DiskFromImage) -> Ap
     ))
 }
 
-fn disk_from_url(state: &mut proto::State, change: proto::DiskFromUrl) -> Applied {
+fn disk_from_url(state: &mut State, change: proto::DiskFromUrl) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -1762,7 +1752,7 @@ mod second_tests;
 #[cfg(test)]
 mod built_tests;
 
-fn hold_addresses(state: &mut proto::State, hold: proto::HoldAddresses) -> Applied {
+fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
     given(&hold.node, "the node that holds the addresses")?;
     let before = state.listeners.clone();
     state
@@ -2241,8 +2231,8 @@ fn placed_device(
     }
 }
 
-fn secret_exists(state: &proto::State, secret: &model::SecretRef) -> Result<(), Refusal> {
-    let store = &state.stores[store_at(state, &secret.store)?];
+fn secret_exists(state: &State, secret: &model::SecretRef) -> Result<(), Refusal> {
+    let store = store_at(state, &secret.store)?;
     if !store_of(store).secrets.contains(&secret.name) {
         return Err(model::NoSuchSecret {
             secret: Some(secret.clone()),
@@ -2253,7 +2243,7 @@ fn secret_exists(state: &proto::State, secret: &model::SecretRef) -> Result<(), 
 }
 
 fn environment_refers(
-    state: &proto::State,
+    state: &State,
     environment: &model::Environment,
 ) -> Result<(), Refusal> {
     let mut keys: Vec<&String> = environment.env.keys().collect();
@@ -2391,7 +2381,7 @@ fn a_step(now: u64, asked: u64, most: u64) -> Result<(), Refusal> {
 #[cfg(test)]
 mod steps_tests;
 
-fn started(state: &proto::State, start: Option<model::Start>) -> Result<Started, Refusal> {
+fn started(state: &State, start: Option<model::Start>) -> Result<Started, Refusal> {
     let sized = |size: Option<model::Size>| {
         let size = size.unwrap_or_default();
         let mut most = size.most.unwrap_or(model::Most {
@@ -2517,7 +2507,7 @@ fn lines_up(point: &model::Point, ours: &[model::device::Kind]) -> Result<(), Re
 #[cfg(test)]
 mod placement_tests;
 
-fn create_machine(state: &mut proto::State, change: proto::CreateMachine) -> Applied {
+fn create_machine(state: &mut State, change: proto::CreateMachine) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -2623,7 +2613,7 @@ fn on_its_way(machine: &proto::Placed) -> Refusal {
     .into()
 }
 
-fn remove_machine(state: &mut proto::State, change: proto::RemoveMachine) -> Applied {
+fn remove_machine(state: &mut State, change: proto::RemoveMachine) -> Applied {
     let at = machine_at(state, &change.machine)?;
     let machine = &state.machines[at];
     if !worker_gone(state, machine.on.as_deref()) {
@@ -3211,7 +3201,7 @@ fn boot_says(state: &proto::State, machine: &proto::Placed) -> Option<model::Ima
         .clone()
 }
 
-fn environment(state: &mut proto::State, change: proto::SetEnvironment) -> Applied {
+fn environment(state: &mut State, change: proto::SetEnvironment) -> Applied {
     let at = machine_at(state, &change.machine)?;
     inside_of(state, at)?;
     let environment = change.environment.unwrap_or_default();
@@ -3385,7 +3375,7 @@ fn remove_point(state: &mut State, change: proto::RemovePoint) -> Applied {
     Ok(removed(point.id))
 }
 
-fn refers_to_secret(state: &proto::State, secret: &model::SecretRef) -> bool {
+fn refers_to_secret(state: &State, secret: &model::SecretRef) -> bool {
     state.machines.iter().any(|machine| {
         let Some(environment) = machine.inside.as_ref().and_then(|inside| inside.environment.as_ref()) else {
             return false;
@@ -3395,8 +3385,8 @@ fn refers_to_secret(state: &proto::State, secret: &model::SecretRef) -> bool {
         }) || environment.files.iter().any(|file| file.secret.as_ref() == Some(secret))
     }) || registries::refers_to(state, secret)
         || state
-            .certificates
-            .iter()
+            .table::<Certificates>()
+            .in_order()
             .filter_map(|kept| kept.certificate.as_ref())
             .any(|certificate| {
                 matches!(&certificate.source, Some(proto::certificate::Source::Secrets(from))
@@ -3404,7 +3394,7 @@ fn refers_to_secret(state: &proto::State, secret: &model::SecretRef) -> bool {
             })
 }
 
-fn refers_to_store(state: &proto::State, store: &model::SecretStore) -> bool {
+fn refers_to_store(state: &State, store: &model::SecretStore) -> bool {
     let named = |name: &String| model::SecretRef {
         store: store.id.clone(),
         name: name.clone(),
@@ -3440,7 +3430,7 @@ fn names(sealed: &HashMap<String, Vec<u8>>) -> Vec<String> {
     names
 }
 
-fn create_store(state: &mut proto::State, change: proto::CreateStore) -> Applied {
+fn create_store(state: &mut State, change: proto::CreateStore) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -3462,7 +3452,7 @@ fn create_store(state: &mut proto::State, change: proto::CreateStore) -> Applied
                 .collect()
         })
         .unwrap_or_default();
-    state.stores.push(proto::KeptStore {
+    let Ok(_) = state.put::<Stores>(proto::KeptStore {
         store: Some(store),
         sealed: change.sealed,
         set,
@@ -3470,30 +3460,31 @@ fn create_store(state: &mut proto::State, change: proto::CreateStore) -> Applied
     Ok(answer)
 }
 
-fn set_secret(state: &mut proto::State, change: proto::SetSecret) -> Applied {
+fn set_secret(state: &mut State, change: proto::SetSecret) -> Applied {
     let Some(secret) = change.secret else {
         return Err(malformed("the secret"));
     };
     given(&secret.name, "the secret's name")?;
-    let at = store_at(state, &secret.store)?;
-    let kept = &mut state.stores[at];
+    let mut kept = store_at(state, &secret.store)?.clone();
     kept.sealed.insert(secret.name.clone(), change.sealed);
     match change.made {
         Some(made) => kept.set.insert(secret.name.clone(), made),
         None => kept.set.remove(&secret.name),
     };
-    let store = store_mut(kept);
+    let store = store_mut(&mut kept);
     if !store.secrets.contains(&secret.name) {
         store.secrets.push(secret.name);
         store.secrets.sort();
     }
-    Ok(Answer::of(store))
+    let answer = Answer::of(store);
+    let Ok(_) = state.put::<Stores>(kept);
+    Ok(answer)
 }
 
-fn set_all_secrets(state: &mut proto::State, change: proto::SetAllSecrets) -> Applied {
-    let at = store_at(state, &change.store)?;
+fn set_all_secrets(state: &mut State, change: proto::SetAllSecrets) -> Applied {
+    let mut store = store_at(state, &change.store)?.clone();
     let kept = names(&change.sealed);
-    let before = store_of(&state.stores[at]);
+    let before = store_of(&store);
     if let Some(name) = before
         .secrets
         .iter()
@@ -3516,7 +3507,6 @@ fn set_all_secrets(state: &mut proto::State, change: proto::SetAllSecrets) -> Ap
         }
         .into());
     }
-    let store = &mut state.stores[at];
     store.set = change
         .made
         .map(|made| {
@@ -3528,12 +3518,13 @@ fn set_all_secrets(state: &mut proto::State, change: proto::SetAllSecrets) -> Ap
         })
         .unwrap_or_default();
     store.sealed = change.sealed;
-    let store = store_mut(store);
-    store.secrets = kept;
-    Ok(Answer::of(store))
+    store_mut(&mut store).secrets = kept;
+    let answer = Answer::of(store_mut(&mut store));
+    let Ok(_) = state.put::<Stores>(store);
+    Ok(answer)
 }
 
-fn remove_secret(state: &mut proto::State, change: proto::RemoveSecret) -> Applied {
+fn remove_secret(state: &mut State, change: proto::RemoveSecret) -> Applied {
     let Some(secret) = change.secret else {
         return Err(malformed("the secret"));
     };
@@ -3544,28 +3535,29 @@ fn remove_secret(state: &mut proto::State, change: proto::RemoveSecret) -> Appli
         }
         .into());
     }
-    let at = store_at(state, &secret.store)?;
-    let kept = &mut state.stores[at];
+    let mut kept = store_at(state, &secret.store)?.clone();
     kept.sealed.remove(&secret.name);
     kept.set.remove(&secret.name);
-    let store = store_mut(kept);
+    let store = store_mut(&mut kept);
     store.secrets.retain(|name| *name != secret.name);
-    Ok(Answer::of(store))
+    let answer = Answer::of(store);
+    let Ok(_) = state.put::<Stores>(kept);
+    Ok(answer)
 }
 
-fn remove_store(state: &mut proto::State, change: proto::RemoveStore) -> Applied {
-    let at = store_at(state, &change.store)?;
-    if refers_to_store(state, &store_of(&state.stores[at])) {
+fn remove_store(state: &mut State, change: proto::RemoveStore) -> Applied {
+    let store = store_of(store_at(state, &change.store)?);
+    if refers_to_store(state, &store) {
         return Err(model::StoreInUse {
             store: change.store,
         }
         .into());
     }
-    state.stores.remove(at);
+    state.delete::<Stores>(&change.store);
     Ok(removed(change.store))
 }
 
-fn create_key(state: &mut proto::State, change: proto::CreateKey) -> Applied {
+fn create_key(state: &mut State, change: proto::CreateKey) -> Applied {
     let by = change.described.unwrap_or_default();
     within_limits(&by)?;
     fresh_id(state, &change.id)?;
@@ -3579,7 +3571,7 @@ fn create_key(state: &mut proto::State, change: proto::CreateKey) -> Applied {
     };
     described(&mut key, by);
     let answer = Answer::of(&key);
-    state.keys.push(proto::KeptKey {
+    let Ok(_) = state.put::<Keys>(proto::KeptKey {
         key: Some(key),
         hash: change.hash,
     });
@@ -4969,8 +4961,8 @@ mod tests {
         assert_eq!(refusal.detail_type, "virtax.machine.NoSuchPoint");
     }
 
-    fn hold(state: &mut proto::State, node: &str, dns: Option<(&str, &str)>) {
-        done::<proto::Noted>(apply(
+    fn hold(state: &mut State, node: &str, dns: Option<(&str, &str)>) {
+        done::<proto::Noted>(apply_to(
             state,
             change(Change::HoldAddresses(proto::HoldAddresses {
                 node: String::from(node),
@@ -4990,15 +4982,23 @@ mod tests {
             .collect()
     }
 
+    fn first_zone(state: &State) -> &proto::Zone {
+        state
+            .table::<crate::state::Zones>()
+            .in_order()
+            .next()
+            .expect("a zone")
+    }
+
     #[test]
     fn a_zones_name_servers_are_the_ingress_nodes_listeners() {
-        let mut state = proto::State::default();
+        let mut state = State::default();
         hold(
             &mut state,
             "ingress-0",
             Some(("109.94.97.83", "NS1.staging.virtax.dev.")),
         );
-        let zone: proto::Zone = done(apply(
+        let zone: proto::Zone = done(apply_to(
             &mut state,
             change(Change::CreateZone(proto::CreateZone {
                 id: String::from("z1"),
@@ -5021,21 +5021,21 @@ mod tests {
             Some(("192.0.2.7", "ns2.example.net")),
         );
         assert_eq!(
-            state.zones[0].name_servers,
+            first_zone(&state).name_servers,
             ["ns1.staging.virtax.dev", "ns2.example.net"]
         );
-        assert!(records_of(&state.zones[0], "ns2.example.net").is_empty());
+        assert!(records_of(&first_zone(&state), "ns2.example.net").is_empty());
 
         hold(
             &mut state,
             "ingress-0",
             Some(("109.94.97.84", "ns1.staging.virtax.dev")),
         );
-        let records = records_of(&state.zones[0], "ns1.staging.virtax.dev");
+        let records = records_of(&first_zone(&state), "ns1.staging.virtax.dev");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].values, ["109.94.97.84"]);
 
-        done::<proto::Member>(apply(
+        done::<proto::Member>(apply_to(
             &mut state,
             change(Change::Join(proto::JoinNode {
                 name: String::from("ingress-0"),
@@ -5044,17 +5044,17 @@ mod tests {
                 applies: None,
             })),
         ));
-        done::<proto::Left>(apply(
+        done::<proto::Left>(apply_to(
             &mut state,
             change(Change::Leave(proto::LeaveNode {
                 node: String::from("ingress-0"),
             })),
         ));
-        assert_eq!(state.zones[0].name_servers, ["ns2.example.net"]);
-        assert!(records_of(&state.zones[0], "ns1.staging.virtax.dev").is_empty());
+        assert_eq!(first_zone(&state).name_servers, ["ns2.example.net"]);
+        assert!(records_of(&first_zone(&state), "ns1.staging.virtax.dev").is_empty());
 
         hold(&mut state, "ingress-1", None);
-        assert!(state.zones[0].name_servers.is_empty());
+        assert!(first_zone(&state).name_servers.is_empty());
     }
 
     fn written(state: &mut proto::State, at: &mut u64, layer: &proto::StoredLayerName) {
@@ -5648,8 +5648,8 @@ mod tests {
 
     #[test]
     fn a_secret_in_use_stays() {
-        let mut state = proto::State::default();
-        done::<model::SecretStore>(apply(
+        let mut state = State::default();
+        done::<model::SecretStore>(apply_to(
             &mut state,
             change(Change::CreateStore(proto::CreateStore {
                 id: String::from("s1"),
@@ -5678,34 +5678,35 @@ mod tests {
             }),
             ..Default::default()
         });
-        let refusal = refused(apply(
+        let refusal = refused(apply_to(
             &mut state,
             change(Change::RemoveSecret(proto::RemoveSecret {
                 secret: Some(secret.clone()),
             })),
         ));
         assert_eq!(refusal.detail_type, "virtax.machine.SecretInUse");
-        let refusal = refused(apply(
+        let refusal = refused(apply_to(
             &mut state,
             change(Change::RemoveStore(proto::RemoveStore {
                 store: String::from("s1"),
             })),
         ));
         assert_eq!(refusal.detail_type, "virtax.machine.StoreInUse");
-        assert_eq!(
-            store_of(&state.stores[0]).secrets,
-            vec![String::from("token")]
-        );
-        assert_eq!(
-            state.stores[0].sealed.get("token").map(Vec::as_slice),
-            Some(&[1, 2, 3][..])
+        let kept = state
+            .table::<Stores>()
+            .get(&String::from("s1"))
+            .expect("the store stays");
+        assert_eq!(store_of(kept).secrets, vec![String::from("token")]);
+        assert!(
+            kept.sealed.get("token").map(Vec::as_slice) == Some(&[1, 2, 3][..]),
+            "the secret's sealed value stays"
         );
     }
 
     #[test]
     fn a_key_is_seen_only_by_its_person() {
-        let mut state = proto::State::default();
-        done::<proto::ApiKey>(apply(
+        let mut state = State::default();
+        done::<proto::ApiKey>(apply_to(
             &mut state,
             change(Change::CreateKey(proto::CreateKey {
                 id: String::from("k1"),
@@ -5716,8 +5717,8 @@ mod tests {
                 hash: vec![9],
             })),
         ));
-        let revoke = |state: &mut proto::State, of: &str| {
-            apply(
+        let revoke = |state: &mut State, of: &str| {
+            apply_to(
                 state,
                 change(Change::RevokeKey(proto::RevokeKey {
                     key: String::from("k1"),
@@ -5725,14 +5726,20 @@ mod tests {
                 })),
             )
         };
-        assert_eq!(state.keys[0].hash, vec![9]);
+        assert_eq!(
+            state
+                .table::<Keys>()
+                .get(&String::from("k1"))
+                .map(|kept| kept.hash.clone()),
+            Some(vec![9])
+        );
         assert_eq!(
             refused(revoke(&mut state, "bob")).detail_type,
             "virtax.cluster.NoSuchKey"
         );
         let revoked: proto::Revoked = done(revoke(&mut state, "ann"));
         assert_eq!(revoked.revoked, "k1");
-        assert!(state.keys.is_empty());
+        assert!(state.table::<Keys>().is_empty());
     }
 
     #[test]
