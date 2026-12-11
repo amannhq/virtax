@@ -177,3 +177,24 @@ fn a_place_listed_twice_takes_its_first_listing_s_use() {
     assert_eq!(runs.use_at("storage-1", PLACE), None);
     assert_eq!(runs.use_at("storage-1", 2 * PLACE), sealed.as_ref());
 }
+
+#[test]
+fn places_named_by_runs_are_the_places_the_runs_were_made_of() {
+    for seed in 1..=32_u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let places: std::collections::BTreeSet<(String, u64)> = (0..dice.roll(200))
+            .map(|_| (format!("storage-{}", dice.roll(2)), dice.roll(80) * PLACE))
+            .collect();
+        let runs = super::runs_of(places.iter().cloned().chain(places.iter().cloned()));
+        let named: std::collections::BTreeSet<(String, u64)> = super::places_of(&runs)
+            .map(|(on, at)| (String::from(on), at))
+            .collect();
+        assert_eq!(named, places, "seed {seed}");
+        assert!(
+            runs.windows(2)
+                .all(|pair| pair[0].on != pair[1].on
+                    || pair[0].at + pair[0].length * PLACE < pair[1].at),
+            "seed {seed}: runs side by side are joined: {runs:?}"
+        );
+    }
+}

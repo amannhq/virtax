@@ -184,3 +184,154 @@ fn a_hand_over_hands_only_the_places_held_by_the_giver_for_those_layers() {
         ]
     );
 }
+
+/// A state at `rules` where worker w2, a member, may be granted places of
+/// disk layer d9, which volume v9 names, with every place of `free` free.
+fn grantable(rules: u32, free_places: u64) -> State {
+    let granter = proto::Member {
+        node: Some(proto::Learner {
+            kind: Some(proto::learner::Kind::Worker(proto::Worker {
+                name: String::from("w2"),
+                ..Default::default()
+            })),
+        }),
+        ..Default::default()
+    };
+    let rest = proto::State {
+        rules,
+        ..Default::default()
+    };
+    let mut state = crate::state::members::with_members(rest, [granter]).with_places(
+        (0..free_places)
+            .map(|n| place("storage-1", n << 26, free()))
+            .collect::<Vec<_>>(),
+    );
+    let _ = state.put::<crate::state::Volumes>(proto::Volume {
+        name: String::from("v9"),
+        chain: vec![proto::ChainLayer {
+            layer: String::from("d9"),
+            is: proto::chain_layer::Is::Live.into(),
+        }],
+        ..Default::default()
+    });
+    state
+}
+
+fn reported(reported: proto::reported::Reported) -> proto::Change {
+    proto::Change {
+        change: Some(proto::change::Change::Reported(proto::Reported {
+            reported: Some(reported),
+            ..Default::default()
+        })),
+    }
+}
+
+/// What every place is used as, by where it lies.
+fn by_place(state: &State) -> std::collections::BTreeMap<(String, u64), Option<Use>> {
+    let mut uses = std::collections::BTreeMap::new();
+    for place in state.segments().iter() {
+        uses.entry((place.on.clone(), place.at))
+            .or_insert_with(|| place.r#use.clone());
+    }
+    uses
+}
+
+#[test]
+fn from_the_fifth_rules_a_grant_and_a_give_back_by_runs_do_what_they_do_by_lists() {
+    let listed = proto::reported::Granted {
+        granted: Some(place("storage-1", 0, None)),
+        to: Some(disk("d9")),
+        by: String::from("w2"),
+        also: (1..12).map(|n| place("storage-1", n << 26, None)).collect(),
+        runs: Vec::new(),
+    };
+    let mut by_runs = proto::Reported {
+        reported: Some(proto::reported::Reported::Granted(listed.clone())),
+        ..Default::default()
+    };
+    crate::state::runs::by_runs(&mut by_runs);
+    let Some(proto::reported::Reported::Granted(as_runs)) = by_runs.reported else {
+        panic!("a grant stays a grant");
+    };
+    assert!(
+        as_runs.also.is_empty() && as_runs.runs.len() == 1,
+        "{as_runs:?}"
+    );
+    let mut lists = grantable(5, 8);
+    let mut runs = grantable(5, 8);
+    let _ = crate::apply::apply_to(
+        &mut lists,
+        reported(proto::reported::Reported::Granted(listed)),
+    );
+    let _ = crate::apply::apply_to(
+        &mut runs,
+        reported(proto::reported::Reported::Granted(as_runs)),
+    );
+    assert_eq!(by_place(&lists), by_place(&runs), "granted the same places");
+    let given = proto::reported::GivenBack {
+        layer: Some(disk("d9")),
+        segments: (3..9)
+            .map(|n| proto::SegmentAt {
+                on: String::from("storage-1"),
+                at: n << 26,
+            })
+            .collect(),
+        node: String::from("w2"),
+        runs: Vec::new(),
+    };
+    let mut given_by_runs = proto::Reported {
+        reported: Some(proto::reported::Reported::GivenBack(given.clone())),
+        ..Default::default()
+    };
+    crate::state::runs::by_runs(&mut given_by_runs);
+    let Some(proto::reported::Reported::GivenBack(given_as_runs)) = given_by_runs.reported else {
+        panic!("a give-back stays a give-back");
+    };
+    let _ = crate::apply::apply_to(
+        &mut lists,
+        reported(proto::reported::Reported::GivenBack(given)),
+    );
+    let _ = crate::apply::apply_to(
+        &mut runs,
+        reported(proto::reported::Reported::GivenBack(given_as_runs)),
+    );
+    assert_eq!(
+        by_place(&lists),
+        by_place(&runs),
+        "given back the same places"
+    );
+}
+
+#[test]
+fn below_the_fifth_rules_a_report_s_runs_are_read_as_nothing() {
+    let mut state = grantable(4, 4);
+    let before = by_place(&state);
+    let _ = crate::apply::apply_to(
+        &mut state,
+        reported(proto::reported::Reported::Granted(
+            proto::reported::Granted {
+                granted: Some(place("storage-1", 0, None)),
+                to: Some(disk("d9")),
+                by: String::from("w2"),
+                also: Vec::new(),
+                runs: vec![proto::PlaceRun {
+                    on: String::from("storage-1"),
+                    at: 1 << 26,
+                    length: 3,
+                }],
+            },
+        )),
+    );
+    let after = by_place(&state);
+    assert_ne!(
+        before.get(&(String::from("storage-1"), 0)),
+        after.get(&(String::from("storage-1"), 0))
+    );
+    for n in 1..4_u64 {
+        assert_eq!(
+            before.get(&(String::from("storage-1"), n << 26)),
+            after.get(&(String::from("storage-1"), n << 26)),
+            "the place at {n} named only by a run is not granted below the fifth rules"
+        );
+    }
+}

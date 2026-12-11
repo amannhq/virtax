@@ -225,6 +225,63 @@ impl Runs {
     }
 }
 
+/// `places` as runs: sorted by volume and where they lie, each run as many
+/// places side by side as there are, a place named twice once.
+pub fn runs_of(places: impl IntoIterator<Item = (String, u64)>) -> Vec<proto::PlaceRun> {
+    let places: std::collections::BTreeSet<(String, u64)> = places.into_iter().collect();
+    let mut runs: Vec<proto::PlaceRun> = Vec::new();
+    for (on, at) in places {
+        match runs.last_mut() {
+            Some(run)
+                if run.on == on
+                    && run
+                        .length
+                        .checked_mul(PLACE)
+                        .and_then(|length| run.at.checked_add(length))
+                        == Some(at) =>
+            {
+                run.length += 1;
+            }
+            _ => runs.push(proto::PlaceRun { on, at, length: 1 }),
+        }
+    }
+    runs
+}
+
+/// The places `runs` name, each run's one by one; a place past the end of a
+/// volume is not named.
+pub fn places_of(runs: &[proto::PlaceRun]) -> impl Iterator<Item = (&str, u64)> {
+    runs.iter().flat_map(|run| {
+        (0..run.length).map_while(move |n| {
+            n.checked_mul(PLACE)
+                .and_then(|from| run.at.checked_add(from))
+                .map(|at| (run.on.as_str(), at))
+        })
+    })
+}
+
+/// `reported` with the places of a grant (but its first) and of a
+/// give-back named by runs, as the fifth rules read them: for a build whose
+/// cluster agreed the fifth rules, before it proposes the report.
+pub fn by_runs(reported: &mut proto::Reported) {
+    use proto::reported::Reported as R;
+    match &mut reported.reported {
+        Some(R::Granted(granted)) => {
+            let also = std::mem::take(&mut granted.also);
+            granted
+                .runs
+                .extend(runs_of(also.into_iter().map(|place| (place.on, place.at))));
+        }
+        Some(R::GivenBack(given)) => {
+            let segments = std::mem::take(&mut given.segments);
+            given.runs.extend(runs_of(
+                segments.into_iter().map(|place| (place.on, place.at)),
+            ));
+        }
+        _ => {}
+    }
+}
+
 /// What a write did, each row once as it ends: a row put and then gone is
 /// gone, a row gone and then put is put.
 fn settled(wrote: Vec<Wrote>) -> Vec<Wrote> {

@@ -276,12 +276,18 @@ fn held_unnamed(
                 for segment in &given.segments {
                     held.remove(&(PoolVolumeName::from(segment.on.as_str()), segment.at));
                 }
+                for (on, at) in virtax_cluster::state::runs::places_of(&given.runs) {
+                    held.remove(&(PoolVolumeName::from(on), at));
+                }
             }
             Some(R::Granted(granted))
                 if granted.by == node.0 && granted.to.as_ref() == Some(layer) =>
             {
                 for segment in granted.granted.iter().chain(&granted.also) {
                     held.insert((PoolVolumeName::from(segment.on.as_str()), segment.at));
+                }
+                for (on, at) in virtax_cluster::state::runs::places_of(&granted.runs) {
+                    held.insert((PoolVolumeName::from(on), at));
                 }
             }
             _ => {}
@@ -852,6 +858,12 @@ async fn propose_in_order(
     TooLarge,
 > {
     let count = stamped.len();
+    let mut stamped = stamped;
+    if virtax_cluster::rules_of(&repository.agreed().1) >= 5 {
+        stamped
+            .iter_mut()
+            .for_each(virtax_cluster::state::runs::by_runs);
+    }
     let change = match <[cluster::Reported; 1]>::try_from(stamped) {
         Ok([one]) => cluster::change::Change::Reported(one),
         Err(many) => cluster::change::Change::ReportedMany(cluster::ReportedMany { reports: many }),
@@ -950,6 +962,11 @@ fn judged(
                     .holds(&place.on, place.at, &granted.by, granted.to.as_ref())
             };
             granted.granted.iter().chain(&granted.also).all(held)
+                && virtax_cluster::state::runs::places_of(&granted.runs).all(|(on, at)| {
+                    agreed
+                        .segments()
+                        .holds(on, at, &granted.by, granted.to.as_ref())
+                })
         }
         Some(cluster::reported::Reported::Moved(moved)) => !agreed
             .table::<virtax_cluster::state::Machines>()
