@@ -276,6 +276,7 @@ macro_rules! kept {
 }
 
 kept!(
+    super::Members,
     super::Accounts;
     #[cfg(test)] tests:
     super::tests::holdings::Clashing,
