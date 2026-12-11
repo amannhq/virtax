@@ -1968,12 +1968,13 @@ impl Log {
 /// off the grid of every worker's segments and one beyond a pebibyte.
 pub fn start(rules: u32, seed: u64) -> Vec<u8> {
     if seed == 9 {
-        return prost::Message::encode_to_vec(&proto::State {
+        let mut state = proto::State {
             rules,
-            images: idle_out_of_key_order(),
             image_names: 3,
             ..Default::default()
-        });
+        };
+        stuck_images(&mut state, &["b", "a", "c"]);
+        return prost::Message::encode_to_vec(&state);
     }
     if !(5..=8).contains(&seed) && seed < 10 {
         return prost::Message::encode_to_vec(&proto::State {
@@ -2033,32 +2034,12 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
 /// The agreed state's field number of its places.
 const PLACES_FIELD: u32 = 16;
 
-/// Three images made and named by no volume, listed out of the order of
-/// their digests (b, a, c), for seed 9's start: the first settle gives each
-/// a fresh name in one pass, in the order the images are listed.
-fn idle_out_of_key_order() -> Vec<proto::ImageLayer> {
-    ["b", "a", "c"]
-        .iter()
-        .enumerate()
-        .map(|(at, hex)| {
-            let digest = hex.repeat(64);
-            proto::ImageLayer {
-                digest: format!("sha256:{digest}"),
-                layer: format!("image-{}-n{}", &digest[..24], at + 1),
-                made: true,
-                generation: 1,
-                ..Default::default()
-            }
-        })
-        .collect()
-}
-
-/// What a state kept by builds before the refusals that keep them out may
-/// hold beside its places: two images made and named by no volume, so that
-/// both get a fresh name in one pass; two zones, one inside the other; and
-/// every address of a range for ports held by two nodes.
-fn seeded_beside(state: &mut proto::State) {
-    for name in ["a", "b", "c"] {
+/// Images made by no disk yet, each named by the frozen layer of a disk
+/// still being made from it, under the names builds before gave them: the
+/// first settle gives each a fresh name in one pass, in the order listed,
+/// and moves their volumes to it.
+fn stuck_images(state: &mut proto::State, names: &[&str]) {
+    for name in names {
         let digest = format!("sha256:{}", name.repeat(64));
         let layer = format!("image{name}-1");
         let disk = format!("dimage-{name}");
@@ -2100,6 +2081,14 @@ fn seeded_beside(state: &mut proto::State) {
             digest,
         });
     }
+}
+
+/// What a state kept by builds before the refusals that keep them out may
+/// hold beside its places: two images made and named by no volume, so that
+/// both get a fresh name in one pass; two zones, one inside the other; and
+/// every address of a range for ports held by two nodes.
+fn seeded_beside(state: &mut proto::State) {
+    stuck_images(state, &["a", "b", "c"]);
     state.image_names = 3;
     for (id, domain) in [
         ("zone-outer", "zone2.example"),
@@ -2148,20 +2137,8 @@ pub const NEVER_REFUSED: &[(&str, &str)] = &[
         "a leader's election is noted whatever the state",
     ),
     (
-        "Reported::RoomWanted",
-        "a worker asking for room is answered from the free places, or with none",
-    ),
-    (
-        "Reported::Local",
-        "a worker's own list of what it keeps is taken as it is",
-    ),
-    (
         "Reported::GivenBack",
         "places given back that are not the worker's are passed over",
-    ),
-    (
-        "Reported::Dropped",
-        "volumes a worker let go that it never had are passed over",
     ),
     (
         "SignOut",
@@ -2331,16 +2308,34 @@ impl Log {
                 }),
             }),
             segment: 64 << 20,
-            pool: vec![proto::PoolStretch {
-                pool: String::from(POOLS[0]),
-                from: 7 << 40,
-                to: (7 << 40) + (1 << 30),
-            }],
+            pool: POOLS
+                .iter()
+                .map(|pool| proto::PoolStretch {
+                    pool: String::from(*pool),
+                    from: 0,
+                    to: 1 << 44,
+                })
+                .collect(),
             volumes: vec![proto::PoolSeen {
                 pool: String::from(POOLS[0]),
                 size: (4 << 40) + ((1 + round) << 30),
             }],
             ..Default::default()
+        }));
+        let wanting = String::from(self.worker());
+        for wants in [wanting.clone(), String::new(), node("nobody"), node("i9")] {
+            self.report(Reported::RoomWanted(proto::reported::RoomWanted {
+                node: wants,
+            }));
+        }
+        self.report(Reported::Dropped(proto::reported::Dropped {
+            node: String::new(),
+            volumes: vec![format!("cdisk{round}")],
+        }));
+        self.report(Reported::Local(proto::reported::Local {
+            layers: Vec::new(),
+            incarnation: 1,
+            sequence: self.sequence,
         }));
         self.push(C::Drain(proto::DrainNode { node: node("w8") }));
         self.push(C::Leave(proto::LeaveNode { node: node("w8") }));

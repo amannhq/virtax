@@ -114,7 +114,7 @@ for fault in "${faults[@]}"; do
     elif [ -n "$first" ] || [ "$last" -gt 0 ]; then
         echo "$name: caught in $runs of 36 runs (and $last of 2 last states), first at change ${first:-none}: $what"
     elif [ -n "$panicked" ]; then
-        echo "$name: caught before any change was compared, the run stopping on: $panicked: $what"
+        echo "$name: caught: a run panicked before any change was found different, saying: $panicked: $what"
     else
         echo "$name: NOT CAUGHT: $what"
         missed=$((missed + 1))

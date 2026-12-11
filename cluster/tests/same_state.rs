@@ -679,3 +679,174 @@ fn every_part_of_the_state_is_written_changed_and_taken_out_by_the_fixtures() {
         .collect();
     assert!(missing.is_empty(), "{missing:?}");
 }
+
+/// A value of a field of the kind `kind` other than its default, and
+/// another other than both, for the self-tests of the canonical form.
+fn two_values(kind: &prost_reflect::Kind) -> Option<(prost_reflect::Value, prost_reflect::Value)> {
+    use prost_reflect::{Kind, Value};
+    Some(match kind {
+        Kind::Bool => (Value::Bool(true), Value::Bool(false)),
+        Kind::String => (Value::String("one".into()), Value::String("two".into())),
+        Kind::Bytes => (Value::Bytes(vec![1].into()), Value::Bytes(vec![2].into())),
+        Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => (Value::I32(1), Value::I32(2)),
+        Kind::Int64 | Kind::Sint64 | Kind::Sfixed64 => (Value::I64(1), Value::I64(2)),
+        Kind::Uint32 | Kind::Fixed32 => (Value::U32(1), Value::U32(2)),
+        Kind::Uint64 | Kind::Fixed64 => (Value::U64(1), Value::U64(2)),
+        Kind::Float => (Value::F32(1.0), Value::F32(2.0)),
+        Kind::Double => (Value::F64(1.0), Value::F64(2.0)),
+        Kind::Enum(values) => {
+            let mut numbers = values
+                .values()
+                .map(|value| value.number())
+                .filter(|number| *number != 0);
+            let one = numbers.next()?;
+            let two = numbers.next().unwrap_or(0);
+            (Value::EnumNumber(one), Value::EnumNumber(two))
+        }
+        Kind::Message(_) => return None,
+    })
+}
+
+#[test]
+fn the_canonical_form_tells_apart_two_states_that_differ_in_one_field_of_one_row() {
+    use prost_reflect::{DynamicMessage, Kind, MapKey, Value};
+    let pool = canonical::descriptors();
+    let shape = canonical::Shape::of(&pool);
+    let state = pool
+        .get_message_by_name("virtax.cluster.State")
+        .expect("the state");
+    let mut told = 0;
+    let mut parts_told = std::collections::BTreeSet::new();
+    let mut parts = std::collections::BTreeSet::new();
+    for part in state.fields() {
+        let Kind::Message(row) = part.kind() else {
+            continue;
+        };
+        let value_kind = match part.is_map() {
+            true => row.map_entry_value_field().kind(),
+            false => Kind::Message(row.clone()),
+        };
+        let Kind::Message(row) = value_kind else {
+            continue;
+        };
+        parts.insert(part.name().to_owned());
+        for field in row
+            .fields()
+            .filter(|field| !field.is_list() && !field.is_map())
+        {
+            let inner = match field.kind() {
+                Kind::Message(inner) => inner
+                    .fields()
+                    .filter(|inner| !inner.is_list() && !inner.is_map())
+                    .find(|inner| two_values(&inner.kind()).is_some()),
+                _ => None,
+            };
+            let kind = inner.as_ref().map_or(field.kind(), |inner| inner.kind());
+            let Some((one, two)) = two_values(&kind) else {
+                continue;
+            };
+            let whole = |value: &Value| {
+                let mut written = DynamicMessage::new(row.clone());
+                let value = match (&inner, field.kind()) {
+                    (Some(inner), Kind::Message(nested)) => {
+                        let mut nested = DynamicMessage::new(nested);
+                        nested.set_field(inner, value.clone());
+                        Value::Message(nested)
+                    }
+                    _ => value.clone(),
+                };
+                written.set_field(&field, value);
+                let mut whole = DynamicMessage::new(state.clone());
+                match part.is_map() {
+                    true => whole.set_field(
+                        &part,
+                        Value::Map([(MapKey::String("k".into()), Value::Message(written))].into()),
+                    ),
+                    false => whole.set_field(&part, Value::List(vec![Value::Message(written)])),
+                }
+                canonical::canonical_message(
+                    &shape,
+                    "virtax.cluster.State",
+                    &prost::Message::encode_to_vec(&whole),
+                )
+            };
+            assert_ne!(
+                whole(&one),
+                whole(&two),
+                "{}: {} in {}",
+                part.name(),
+                field.name(),
+                row.full_name()
+            );
+            told += 1;
+            parts_told.insert(part.name().to_owned());
+        }
+    }
+    let untold: Vec<&String> = parts.difference(&parts_told).collect();
+    assert!(
+        untold.is_empty(),
+        "parts of the state with no field told apart: {untold:?}"
+    );
+    println!(
+        "virtax-try: {told} fields of {} parts of the state told apart",
+        parts.len()
+    );
+}
+
+#[test]
+fn the_canonical_form_tells_apart_two_answers_inside_a_reported_many() {
+    let shape = canonical::Shape::of(&canonical::descriptors());
+    let outcomes = |size: u64, labels: &[(&str, &str)]| {
+        let disk = model::Disk {
+            id: String::from("d1"),
+            size,
+            labels: labels
+                .iter()
+                .map(|(key, value)| (String::from(*key), String::from(*value)))
+                .collect(),
+            ..Default::default()
+        };
+        let answered = proto::ReportOutcomes {
+            outcomes: vec![proto::report_outcomes::Outcome {
+                outcome: Some(proto::report_outcomes::outcome::Outcome::Answered(
+                    proto::report_outcomes::Answered {
+                        type_name: String::from("virtax.machine.Disk"),
+                        bytes: prost::Message::encode_to_vec(&disk),
+                    },
+                )),
+            }],
+        };
+        canonical::canonical_message(
+            &shape,
+            "virtax.cluster.ReportOutcomes",
+            &prost::Message::encode_to_vec(&answered),
+        )
+    };
+    let labels: Vec<(String, String)> = (0..20)
+        .map(|at| (format!("k{at}"), format!("v{at}")))
+        .collect();
+    let forwards: Vec<(&str, &str)> = labels
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let backwards: Vec<(&str, &str)> = forwards.iter().rev().copied().collect();
+    assert_eq!(
+        outcomes(1, &forwards),
+        outcomes(1, &backwards),
+        "an inner answer's map filled in another order is the same"
+    );
+    assert_ne!(
+        outcomes(1, &forwards),
+        outcomes(2, &forwards),
+        "an inner answer that differs in one field is not the same"
+    );
+    assert_ne!(
+        outcomes(1, &[]),
+        canonical::canonical_message(
+            &shape,
+            "virtax.cluster.ReportOutcomes",
+            &prost::Message::encode_to_vec(&proto::ReportOutcomes::default()),
+        ),
+        "an inner answer left out is not the same"
+    );
+}
