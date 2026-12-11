@@ -213,7 +213,9 @@ impl State {
     /// or the put's refusal, with nothing changed; `None` when there is no
     /// row of `key`. `change` cannot reach the state, so nothing reads it
     /// while the row is half written. A `change` that alters the row's key
-    /// panics, before anything is written.
+    /// panics, before anything is written. A row that is not equal to
+    /// itself (a NaN in a double, as a usage or an overcommit can hold) is
+    /// put back even when nothing changed.
     pub fn update<K: Held, T>(
         &mut self,
         key: &K::Key,
