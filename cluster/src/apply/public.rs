@@ -2406,7 +2406,7 @@ mod tests {
         ));
         assert!(first_zone(&state).records.is_empty());
         assert!(state.challenges.is_empty());
-        let mut held = crate::state::State::from(state.clone());
+        let mut held = state.clone();
         done::<proto::Noted>(run_held(
             &mut held,
             Change::AcmeAccount(proto::AcmeAccount {
@@ -2516,7 +2516,7 @@ mod tests {
             .collect();
         assert_eq!(pending, ["c-api", "c-app"]);
         let records = |state: &State, name: &str| {
-            first_zone(&state)
+            first_zone(state)
                 .records
                 .iter()
                 .filter(|record| record.name == name && record.by() == By::Cluster)

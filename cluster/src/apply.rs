@@ -5018,14 +5018,14 @@ mod tests {
             first_zone(&state).name_servers,
             ["ns1.staging.virtax.dev", "ns2.example.net"]
         );
-        assert!(records_of(&first_zone(&state), "ns2.example.net").is_empty());
+        assert!(records_of(first_zone(&state), "ns2.example.net").is_empty());
 
         hold(
             &mut state,
             "ingress-0",
             Some(("109.94.97.84", "ns1.staging.virtax.dev")),
         );
-        let records = records_of(&first_zone(&state), "ns1.staging.virtax.dev");
+        let records = records_of(first_zone(&state), "ns1.staging.virtax.dev");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].values, ["109.94.97.84"]);
 
@@ -5045,7 +5045,7 @@ mod tests {
             })),
         ));
         assert_eq!(first_zone(&state).name_servers, ["ns2.example.net"]);
-        assert!(records_of(&first_zone(&state), "ns1.staging.virtax.dev").is_empty());
+        assert!(records_of(first_zone(&state), "ns1.staging.virtax.dev").is_empty());
 
         hold(&mut state, "ingress-1", None);
         assert!(first_zone(&state).name_servers.is_empty());
