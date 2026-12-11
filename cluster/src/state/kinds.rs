@@ -5,13 +5,20 @@ use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::table::{Kind, NoIndexes, Table, Untaken};
+use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
 use super::touched::{Rows, Touched};
 use crate::proto;
 
 /// Every kind held as a table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Tables {
+    hosts: Table<Hosts>,
+    zones: Table<Zones>,
+    certificates: Table<Certificates>,
+    stores: Table<Stores>,
+    keys: Table<Keys>,
     accounts: Table<Accounts>,
+    credentials: Table<Credentials>,
 }
 
 /// A kind held in [`Tables`].
@@ -52,6 +59,114 @@ impl Held for Accounts {
 
     fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
         touched.accounts_mut()
+    }
+}
+
+impl Held for Hosts {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.hosts
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.hosts
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.hosts()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.hosts_mut()
+    }
+}
+
+impl Held for Zones {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.zones
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.zones
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.zones()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.zones_mut()
+    }
+}
+
+impl Held for Certificates {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.certificates
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.certificates
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.certificates()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.certificates_mut()
+    }
+}
+
+impl Held for Stores {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.stores
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.stores
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.stores()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.stores_mut()
+    }
+}
+
+impl Held for Keys {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.keys
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.keys
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.keys()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.keys_mut()
+    }
+}
+
+impl Held for Credentials {
+    fn table(tables: &Tables) -> &Table<Self> {
+        &tables.credentials
+    }
+
+    fn table_mut(tables: &mut Tables) -> &mut Table<Self> {
+        &mut tables.credentials
+    }
+
+    fn touched(touched: &Touched) -> &Option<Rows<Self>> {
+        touched.credentials()
+    }
+
+    fn touched_mut(touched: &mut Touched) -> &mut Option<Rows<Self>> {
+        touched.credentials_mut()
     }
 }
 
@@ -122,25 +237,63 @@ impl Tables {
     /// Every kind held as a table, read from a whole agreed state written
     /// out, in the order it lists them.
     pub(super) fn read(whole: &[u8], touched: &mut Touched) -> Result<Self, Unreadable> {
+        touched.whole::<Hosts>();
+        touched.whole::<Zones>();
+        touched.whole::<Certificates>();
+        touched.whole::<Stores>();
+        touched.whole::<Keys>();
         touched.whole::<Accounts>();
+        touched.whole::<Credentials>();
         Ok(Self {
+            hosts: Table::of(read::<Hosts>(whole)?)?,
+            zones: Table::of(read::<Zones>(whole)?)?,
+            certificates: Table::of(read::<Certificates>(whole)?)?,
+            stores: Table::of(read::<Stores>(whole)?)?,
+            keys: Table::of(read::<Keys>(whole)?)?,
             accounts: Table::of(read::<Accounts>(whole)?)?,
+            credentials: Table::of(read::<Credentials>(whole)?)?,
         })
     }
 
     /// Every kind taken in whole with none of its rows: the tables of an
     /// agreed state given without them.
     pub(super) fn none(touched: &mut Touched) -> Self {
+        touched.whole::<Hosts>();
+        touched.whole::<Zones>();
+        touched.whole::<Certificates>();
+        touched.whole::<Stores>();
+        touched.whole::<Keys>();
         touched.whole::<Accounts>();
+        touched.whole::<Credentials>();
         Self::default()
     }
 
     /// The fields held as tables, each with its rows as the agreed state
     /// writes them, by field number.
     fn fields(&self) -> Vec<(u32, Vec<u8>)> {
+        let mut hosts = Vec::new();
+        written(&self.hosts, &mut hosts);
+        let mut zones = Vec::new();
+        written(&self.zones, &mut zones);
+        let mut certificates = Vec::new();
+        written(&self.certificates, &mut certificates);
+        let mut stores = Vec::new();
+        written(&self.stores, &mut stores);
+        let mut keys = Vec::new();
+        written(&self.keys, &mut keys);
         let mut accounts = Vec::new();
         written(&self.accounts, &mut accounts);
-        let mut fields = vec![(number(Accounts::FIELD), accounts)];
+        let mut credentials = Vec::new();
+        written(&self.credentials, &mut credentials);
+        let mut fields = vec![
+            (number(Hosts::FIELD), hosts),
+            (number(Zones::FIELD), zones),
+            (number(Certificates::FIELD), certificates),
+            (number(Stores::FIELD), stores),
+            (number(Keys::FIELD), keys),
+            (number(Accounts::FIELD), accounts),
+            (number(Credentials::FIELD), credentials),
+        ];
         fields.retain(|(_, bytes)| !bytes.is_empty());
         fields.sort_by_key(|(number, _)| *number);
         fields
@@ -148,7 +301,13 @@ impl Tables {
 
     /// How long the fields held as tables are, written.
     pub(super) fn encoded_len(&self) -> usize {
-        length(&self.accounts)
+        length(&self.hosts)
+            + length(&self.zones)
+            + length(&self.certificates)
+            + length(&self.stores)
+            + length(&self.keys)
+            + length(&self.accounts)
+            + length(&self.credentials)
     }
 
     /// The agreed state written whole: `rest` (the agreed state without the

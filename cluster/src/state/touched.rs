@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use super::hosts_secrets_regions::{Certificates, Credentials, Hosts, Keys, Stores, Zones};
 use super::kinds::{Accounts, Held};
 use super::table::Kind;
 
@@ -74,7 +75,13 @@ impl<K: Kind> std::fmt::Debug for Rows<K> {
 /// were is dropped.
 #[derive(Default)]
 pub struct Touched {
+    hosts: Option<Rows<Hosts>>,
+    zones: Option<Rows<Zones>>,
+    certificates: Option<Rows<Certificates>>,
+    stores: Option<Rows<Stores>>,
+    keys: Option<Rows<Keys>>,
     accounts: Option<Rows<Accounts>>,
+    credentials: Option<Rows<Credentials>>,
 }
 
 impl Touched {
@@ -85,9 +92,17 @@ impl Touched {
 
     /// The kinds touched, by field, in order.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        [self.accounts.is_some().then_some(Accounts::FIELD)]
-            .into_iter()
-            .flatten()
+        [
+            self.hosts.is_some().then_some(Hosts::FIELD),
+            self.zones.is_some().then_some(Zones::FIELD),
+            self.certificates.is_some().then_some(Certificates::FIELD),
+            self.stores.is_some().then_some(Stores::FIELD),
+            self.keys.is_some().then_some(Keys::FIELD),
+            self.accounts.is_some().then_some(Accounts::FIELD),
+            self.credentials.is_some().then_some(Credentials::FIELD),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -127,6 +142,54 @@ impl Touched {
 
     pub(super) fn accounts_mut(&mut self) -> &mut Option<Rows<Accounts>> {
         &mut self.accounts
+    }
+
+    pub(super) fn hosts(&self) -> &Option<Rows<Hosts>> {
+        &self.hosts
+    }
+
+    pub(super) fn hosts_mut(&mut self) -> &mut Option<Rows<Hosts>> {
+        &mut self.hosts
+    }
+
+    pub(super) fn zones(&self) -> &Option<Rows<Zones>> {
+        &self.zones
+    }
+
+    pub(super) fn zones_mut(&mut self) -> &mut Option<Rows<Zones>> {
+        &mut self.zones
+    }
+
+    pub(super) fn certificates(&self) -> &Option<Rows<Certificates>> {
+        &self.certificates
+    }
+
+    pub(super) fn certificates_mut(&mut self) -> &mut Option<Rows<Certificates>> {
+        &mut self.certificates
+    }
+
+    pub(super) fn stores(&self) -> &Option<Rows<Stores>> {
+        &self.stores
+    }
+
+    pub(super) fn stores_mut(&mut self) -> &mut Option<Rows<Stores>> {
+        &mut self.stores
+    }
+
+    pub(super) fn keys(&self) -> &Option<Rows<Keys>> {
+        &self.keys
+    }
+
+    pub(super) fn keys_mut(&mut self) -> &mut Option<Rows<Keys>> {
+        &mut self.keys
+    }
+
+    pub(super) fn credentials(&self) -> &Option<Rows<Credentials>> {
+        &self.credentials
+    }
+
+    pub(super) fn credentials_mut(&mut self) -> &mut Option<Rows<Credentials>> {
+        &mut self.credentials
     }
 }
 

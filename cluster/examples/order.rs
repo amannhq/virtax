@@ -38,7 +38,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto;
-use virtax_cluster::state::{Accounts, Held, State};
+use virtax_cluster::state::{
+    Accounts, Certificates, Credentials, Held, Hosts, Keys, State, Stores, Zones,
+};
 use virtax_machine::proto as model;
 
 const SEEDS: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -117,12 +119,7 @@ lists!(
     ranges,
     ports,
     gateways,
-    hosts,
-    zones,
-    certificates,
     own_names,
-    stores,
-    keys,
     challenges,
     volumes,
     segments,
@@ -135,10 +132,15 @@ lists!(
     making,
     images,
     listeners,
-    reported,
-    credentials;
+    reported;
     held:
+    Hosts,
+    Zones,
+    Certificates,
+    Stores,
+    Keys,
     Accounts,
+    Credentials,
 );
 
 fn reordered<T>(items: &mut [T], how: How, dice: &mut u64) {
@@ -244,7 +246,7 @@ fn run(
     steps: usize,
 ) -> Tally {
     let mut tally = Tally::new();
-    let mut state = State::from(generator::start(rules, seed));
+    let mut state = State::decode(&generator::start(rules, seed)).expect("a start reads");
     let mut dice = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     for (at, change) in generator::generated(seed, steps).into_iter().enumerate() {
         let mut after = state.clone();
