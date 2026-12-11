@@ -361,6 +361,11 @@ fn hosts_zones_and_certificates_through_every_change_keep_their_indexes_touched_
             described: named("www"),
         }),
     );
+    assert_eq!(
+        ids::<Hosts>(&state),
+        ["h-2", "h-1", "h-3"],
+        "hosts written in place keep their places"
+    );
     done(
         &mut state,
         Change::SetRecord(proto::SetRecord {
@@ -931,6 +936,37 @@ fn zones_written_in_place_keep_their_places() {
             .table::<Zones>()
             .in_order()
             .all(|zone| zone.name_servers == ["ns1.a.org"])
+    );
+    done(
+        &mut state,
+        Change::IssueCertificate(proto::IssueCertificate {
+            id: String::from("c-1"),
+            hostnames: vec![String::from("www.b.org")],
+            issuer: Some(issuer(proto::Proof::Dns01)),
+            ..Default::default()
+        }),
+    );
+    done(
+        &mut state,
+        Change::Prove(proto::Prove {
+            certificate: String::from("c-1"),
+            dns: vec![proto::DnsProof {
+                name: String::from("_acme-challenge.www.b.org"),
+                value: String::from("proof"),
+            }],
+            http: Vec::new(),
+        }),
+    );
+    done(
+        &mut state,
+        Change::Proved(proto::Proved {
+            certificate: String::from("c-1"),
+        }),
+    );
+    assert_eq!(
+        ids::<Zones>(&state),
+        ["z-b", "z-a"],
+        "the one zone whose proof is let go keeps its place"
     );
 }
 
