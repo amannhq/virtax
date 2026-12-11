@@ -1945,7 +1945,7 @@ impl Log {
 }
 
 /// The state a run of `seed` begins from, at `rules`, whole as a keep
-/// writes it (the ranges beside the rest, at their field's number, since
+/// writes it (the places and ranges beside the rest, at their fields' numbers, since
 /// the agreed state's Rust type may have no field for them): an empty one for
 /// seeds 1 to 4 (and every seed below 10 but those), and for seeds 5 to 8 a
 /// state as builds before the cluster held each place once may have left:
@@ -1996,7 +1996,6 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
     }
     let mut state = proto::State {
         rules,
-        segments,
         ..Default::default()
     };
     let ranges = if matches!(seed, 6..=8) || seed >= 10 {
@@ -2005,11 +2004,17 @@ pub fn start(rules: u32, seed: u64) -> Vec<u8> {
         Vec::new()
     };
     let mut whole = prost::Message::encode_to_vec(&state);
+    for segment in &segments {
+        prost::encoding::message::encode(PLACES_FIELD, segment, &mut whole);
+    }
     for range in &ranges {
         prost::encoding::message::encode(RANGES_FIELD, range, &mut whole);
     }
     whole
 }
+
+/// The agreed state's field number of its places.
+const PLACES_FIELD: u32 = 16;
 
 /// The agreed state's field number of its ranges.
 const RANGES_FIELD: u32 = 6;
