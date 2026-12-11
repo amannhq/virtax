@@ -463,10 +463,9 @@ mod tests {
 
     /// A state of `rest` with `members` put in their order.
     fn with_members(
-        rest: proto::State,
+        mut state: virtax_cluster::state::State,
         members: impl IntoIterator<Item = proto::Member>,
     ) -> virtax_cluster::state::State {
-        let mut state = virtax_cluster::state::State::from(rest);
         for member in members {
             let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
         }
@@ -480,7 +479,7 @@ mod tests {
     fn state() -> virtax_cluster::state::State {
         let kek = kek();
         with_members(
-            proto::State {
+            virtax_cluster::state::State::from(proto::State {
                 ranges: vec![proto::Range {
                     name: "web".to_owned(),
                     r#use: proto::RangeUse::Hosts.into(),
@@ -585,7 +584,7 @@ mod tests {
                     },
                 ],
                 ..Default::default()
-            },
+            }),
             vec![proto::Member {
                 node: Some(proto::Learner {
                     kind: Some(learner::Kind::Worker(proto::Worker {

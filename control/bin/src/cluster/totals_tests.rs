@@ -4,10 +4,9 @@ use super::totals;
 
 /// A state of `rest` with `members` put in their order.
 fn with_members(
-    rest: virtax_cluster::proto::State,
+    mut state: virtax_cluster::state::State,
     members: impl IntoIterator<Item = virtax_cluster::proto::Member>,
 ) -> virtax_cluster::state::State {
-    let mut state = virtax_cluster::state::State::from(rest);
     for member in members {
         let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
     }
@@ -27,10 +26,10 @@ fn member(kind: learner::Kind, cpus: u32, memory: u64, used: u64) -> Member {
 #[test]
 fn the_totals_add_up_the_workers_and_the_machines_and_leave_out_other_nodes() {
     let state = with_members(
-        virtax_cluster::proto::State {
+        virtax_cluster::state::State::from(virtax_cluster::proto::State {
             machines: vec![Placed::default(), Placed::default(), Placed::default()],
             ..Default::default()
-        },
+        }),
         vec![
             member(
                 learner::Kind::Worker(virtax_cluster::proto::Worker {

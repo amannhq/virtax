@@ -20,10 +20,9 @@ fn first_member(state: &mut State, edit: impl FnOnce(&mut virtax_cluster::proto:
 
 /// A state of `rest` with `members` put in their order.
 fn with_members(
-    rest: virtax_cluster::proto::State,
+    mut state: virtax_cluster::state::State,
     members: impl IntoIterator<Item = virtax_cluster::proto::Member>,
 ) -> virtax_cluster::state::State {
-    let mut state = virtax_cluster::state::State::from(rest);
     for member in members {
         let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
     }
@@ -152,7 +151,7 @@ fn everything() -> State {
     };
     member.set_membership(virtax_cluster::proto::Membership::Serving);
     with_members(
-        virtax_cluster::proto::State {
+        virtax_cluster::state::State::from(virtax_cluster::proto::State {
             machines: vec![Placed {
                 id: String::from("mch_1"),
                 on: Some(String::from("worker-0")),
@@ -197,7 +196,7 @@ fn everything() -> State {
                 ..Default::default()
             }],
             ..Default::default()
-        },
+        }),
         vec![member],
     )
 }

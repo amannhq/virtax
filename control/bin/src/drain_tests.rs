@@ -3,10 +3,9 @@ use virtax_cluster::proto::Worker;
 
 /// A state of `rest` with `members` put in their order.
 fn with_members(
-    rest: virtax_cluster::proto::State,
+    mut state: virtax_cluster::state::State,
     members: impl IntoIterator<Item = virtax_cluster::proto::Member>,
 ) -> virtax_cluster::state::State {
-    let mut state = virtax_cluster::state::State::from(rest);
     for member in members {
         let Ok(_) = state.put::<virtax_cluster::state::Members>(member);
     }
@@ -49,10 +48,10 @@ fn stuck(id: &str) -> Placed {
 
 fn cluster(machines: Vec<Placed>) -> State {
     with_members(
-        virtax_cluster::proto::State {
+        virtax_cluster::state::State::from(virtax_cluster::proto::State {
             machines,
             ..Default::default()
-        },
+        }),
         vec![
             worker("w1", Membership::Draining),
             worker("w2", Membership::Serving),
@@ -138,13 +137,13 @@ async fn a_machine_still_starting_is_not_asked_to_move() {
 #[tokio::test]
 async fn draining_workers_have_their_machines_moved_in_the_order_they_joined_not_by_name() {
     let mut state = with_members(
-        virtax_cluster::proto::State {
+        virtax_cluster::state::State::from(virtax_cluster::proto::State {
             machines: vec![
                 settled("a1", "w1", Phase::Running),
                 settled("b1", "w0", Phase::Running),
             ],
             ..Default::default()
-        },
+        }),
         vec![
             worker("w1", Membership::Draining),
             worker("w2", Membership::Serving),
