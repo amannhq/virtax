@@ -88,7 +88,11 @@ crate::index!(
         .ok()
         .map(|address| (address, port.port, port.protocol))
 );
-crate::indexes!(pub PortIndexes for Ports { PortByMachine, PortByAddress });
+crate::index!(
+    /// A port by the range it was taken from.
+    pub PortByRange on Ports: String = |port: &proto::PublicPort| Some(port.range.clone())
+);
+crate::indexes!(pub PortIndexes for Ports { PortByMachine, PortByAddress, PortByRange });
 
 impl Field for Ports {
     const FIELD: &'static str = "ports";
@@ -132,7 +136,19 @@ crate::index!(
         .as_ref()
         .and_then(|gateway| Some((gateway.address.parse().ok()?, gateway.port)))
 );
-crate::indexes!(pub GatewayIndexes for Gateways { GatewayByMachine, GatewayByKey, GatewayByAddress });
+crate::index!(
+    /// A gateway by the range it was taken from.
+    pub GatewayByRange on Gateways: String = |kept: &proto::KeptGateway| kept
+        .gateway
+        .as_ref()
+        .map(|gateway| gateway.range.clone())
+);
+crate::indexes!(pub GatewayIndexes for Gateways {
+    GatewayByMachine,
+    GatewayByKey,
+    GatewayByAddress,
+    GatewayByRange,
+});
 
 impl Field for Gateways {
     const FIELD: &'static str = "gateways";

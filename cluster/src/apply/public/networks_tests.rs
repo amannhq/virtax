@@ -10,8 +10,8 @@ use super::super::{Outcome, apply_noting};
 use super::*;
 use crate::state::table::{Field, Has, Index};
 use crate::state::{
-    GatewayByKey, GatewayByMachine, Gateways, Held, Kind, Listeners, Networks, PortByMachine,
-    Ports, RangeByHolder, Ranges, Rows, State, Table, Touched,
+    GatewayByKey, GatewayByMachine, GatewayByRange, Gateways, Held, Kind, Listeners, Networks,
+    PortByMachine, PortByRange, Ports, RangeByHolder, Ranges, Rows, State, Table, Touched,
 };
 use proto::change::Change;
 
@@ -100,6 +100,8 @@ fn holds(before: &State, after: &State, touched: &Touched, what: &str) {
     agrees::<Ranges, RangeByAddress>(after.table::<Ranges>(), what);
     agrees::<Ranges, RangeByHolder>(after.table::<Ranges>(), what);
     agrees::<Ranges, RangeByUse>(after.table::<Ranges>(), what);
+    agrees::<Ports, PortByRange>(after.table::<Ports>(), what);
+    agrees::<Gateways, GatewayByRange>(after.table::<Gateways>(), what);
     follows::<Networks>(before, after, touched, what);
     follows::<Ranges>(before, after, touched, what);
     follows::<Ports>(before, after, touched, what);
