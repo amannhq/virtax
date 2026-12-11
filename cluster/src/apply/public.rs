@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::{
@@ -1339,7 +1339,95 @@ fn keep_shown(state: &mut State, host: &str, shown: Shown) {
     }
 }
 
+/// Settles each host's resolves and ready: from the fifth rules only the
+/// hosts the change could have moved (those it touched, those of a
+/// certificate or a zone it touched), every host otherwise and whenever a
+/// kind was taken in whole. Every host was settled at the raise.
 pub(super) fn settle_hosts(state: &mut State) {
+    if crate::rules::fifth(state)
+        && let Some(ids) = hosts_touched(state)
+    {
+        settle_these(state, ids);
+        return;
+    }
+    settle_all_hosts(state);
+}
+
+/// The hosts whose resolves or ready the writes since the last take could
+/// have moved, or `None` when hosts, certificates or zones were taken in
+/// whole.
+fn hosts_touched(state: &State) -> Option<BTreeSet<String>> {
+    use crate::state::Rows;
+    let touched = state.touched();
+    let hosts = state.table::<Hosts>();
+    let mut ids = BTreeSet::new();
+    match touched.of::<Hosts>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => ids.extend(written.keys().cloned()),
+        None => {}
+    }
+    match touched.of::<Certificates>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => {
+            for certificate in written.keys() {
+                ids.extend(
+                    hosts
+                        .on::<HostByCertificate>(certificate)
+                        .map(|host| host.id.clone()),
+                );
+            }
+        }
+        None => {}
+    }
+    match touched.of::<Zones>() {
+        Some(Rows::Whole) => return None,
+        Some(Rows::Changed(written)) => {
+            for zone in written.keys() {
+                ids.extend(hosts.on::<HostByZone>(zone).map(|host| host.id.clone()));
+            }
+        }
+        None => {}
+    }
+    Some(ids)
+}
+
+/// Settles the hosts of `ids` that are there, each by its own certificate
+/// and zone.
+fn settle_these(state: &mut State, ids: BTreeSet<String>) {
+    let moved: Vec<(String, (bool, bool))> = ids
+        .iter()
+        .filter_map(|id| state.table::<Hosts>().get(id))
+        .filter_map(|host| {
+            let resolves = match &host.dns {
+                Some(proto::host::Dns::Cluster(by)) => state
+                    .table::<Zones>()
+                    .get(&by.zone)
+                    .is_some_and(|zone| zone.delegated),
+                _ => host.resolves,
+            };
+            let shown = host.mode() == proto::Mode::Pass
+                || host.certificate.as_ref().is_some_and(|certificate| {
+                    state
+                        .table::<Certificates>()
+                        .get(certificate)
+                        .and_then(|kept| kept.certificate.as_ref())
+                        .is_some_and(|known| known.state() == proto::certificate::State::Issued)
+                });
+            let now = (resolves, resolves && shown);
+            (now != (host.resolves, host.ready)).then(|| (host.id.clone(), now))
+        })
+        .collect();
+    for (id, (resolves, ready)) in moved {
+        change_host(state, &id, |host| {
+            host.resolves = resolves;
+            host.ready = ready;
+        });
+    }
+}
+
+/// Settles every host: below the fifth rules after every change, and at the
+/// raise to them.
+pub(crate) fn settle_all_hosts(state: &mut State) {
     let issued: HashSet<String> = certificates(state)
         .filter(|certificate| certificate.state() == proto::certificate::State::Issued)
         .map(|certificate| certificate.id.clone())

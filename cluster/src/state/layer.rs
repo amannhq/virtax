@@ -346,6 +346,11 @@ impl State {
 
     /// What the writes touched since the last take, or since the state was
     /// taken in whole.
+    pub fn touched(&self) -> &Touched {
+        &self.touched
+    }
+
+    /// What the writes touched since the last take, taken out.
     pub fn take_touched(&mut self) -> Touched {
         std::mem::take(&mut self.touched)
     }
