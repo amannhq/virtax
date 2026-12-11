@@ -1,6 +1,6 @@
 use prost::Message;
 
-use super::{Accounts, State, account, around, issuers, prost_whole, written};
+use super::{Accounts, State, account, around, issuers, prost_whole, prost_whole_with, written};
 use crate::proto;
 
 /// `whole` with `places` as its pool's places, as prost writes the agreed
@@ -133,7 +133,6 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         vec![T::default()]
     }
     let mut rest = proto::State {
-        members: one(),
         machines: one(),
         networks: one(),
         disks: one(),
@@ -189,7 +188,11 @@ fn with_every_field_filled_each_is_written_once_in_number_order() {
         account("a", "x", 2),
         account("c", "x", 3),
     ];
-    let reference = with_places(prost_whole(&rest, &accounts), &one());
+    let others = [(
+        "members",
+        vec![super::members::worker("w1").encode_to_vec()],
+    )];
+    let reference = with_places(prost_whole_with(&rest, &accounts, &others), &one());
     let state = State::decode(&reference).expect("read");
     let bytes = state.encode();
     assert_eq!(bytes, reference, "exactly prost's bytes");

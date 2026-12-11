@@ -119,6 +119,7 @@ pub mod derived;
 pub mod kinds;
 mod layer;
 pub mod listed;
+pub mod members;
 pub mod places;
 pub mod table;
 pub mod touched;
@@ -127,6 +128,7 @@ pub use derived::{Counted, Derived, LayerRef};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::State;
 pub use listed::{Beside, Listed, Listing};
+pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
 pub use places::{Places, PoolPlaces};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;

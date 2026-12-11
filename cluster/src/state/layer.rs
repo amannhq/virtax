@@ -382,6 +382,14 @@ impl State {
         state
     }
 
+    /// This state with the pool's places listed anew as `segments`, in
+    /// their order: [`State::list_places_anew`] for a state built in one
+    /// expression.
+    pub fn with_places(mut self, segments: impl IntoIterator<Item = proto::Segment>) -> Self {
+        self.list_places_anew(segments);
+        self
+    }
+
     /// Lists the pool's places anew as `segments`, in their order, each at
     /// its position among them: for a tool or a test that puts the places in
     /// another order, never for applying a change, which only lists a place
