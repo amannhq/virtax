@@ -114,64 +114,124 @@ impl std::fmt::Debug for Places {
 }
 
 /// Where each place is first listed, gathered in plain maps while a whole
-/// list is read and made shared once at its end.
+/// list is read and made shared once at its end: the volumes numbered as
+/// they are first seen and the last one remembered, and the chunk of slots
+/// being filled kept at hand, so that a row costs no lookup by a volume's
+/// name nor, while rows stay in one chunk, by its chunk.
 #[derive(Default)]
 struct Gathering {
-    grid: BTreeMap<String, BTreeMap<u64, Box<[u32; SLOTS]>>>,
-    off: BTreeMap<String, BTreeMap<u64, u64>>,
+    volumes: Vec<(String, Volume)>,
+    last: usize,
 }
 
-impl Gathering {
-    fn note(&mut self, on: &str, at: u64, position: u64) {
+/// One volume's first positions while a whole list is read.
+#[derive(Default)]
+struct Volume {
+    grid: BTreeMap<u64, Box<[u32; SLOTS]>>,
+    filling: Option<(u64, Box<[u32; SLOTS]>)>,
+    off: BTreeMap<u64, u64>,
+}
+
+impl Volume {
+    /// The slots of `chunk`, made the chunk being filled.
+    fn slots(&mut self, chunk: u64) -> &mut [u32; SLOTS] {
+        let filling = match self.filling.take() {
+            Some((filled, slots)) if filled == chunk => (filled, slots),
+            Some((filled, slots)) => {
+                self.grid.insert(filled, slots);
+                let slots = self
+                    .grid
+                    .remove(&chunk)
+                    .unwrap_or_else(|| Box::new([0; SLOTS]));
+                (chunk, slots)
+            }
+            None => {
+                let slots = self
+                    .grid
+                    .remove(&chunk)
+                    .unwrap_or_else(|| Box::new([0; SLOTS]));
+                (chunk, slots)
+            }
+        };
+        &mut self.filling.insert(filling).1
+    }
+
+    fn note(&mut self, at: u64, position: u64) {
         let stored = position
             .checked_add(1)
             .and_then(|stored| u32::try_from(stored).ok());
-        if let Some((chunk, within)) = slot(at)
-            && let Some(slots) = self.grid.get(on).and_then(|chunks| chunks.get(&chunk))
-            && slots[within] != 0
-        {
-            return;
-        }
-        if self
-            .off
-            .get(on)
-            .is_some_and(|places| places.contains_key(&at))
-        {
+        if self.off.contains_key(&at) {
             return;
         }
         match (slot(at), stored) {
             (Some((chunk, within)), Some(stored)) => {
-                let chunks = match self.grid.get_mut(on) {
-                    Some(chunks) => chunks,
-                    None => self.grid.entry(String::from(on)).or_default(),
-                };
-                chunks.entry(chunk).or_insert_with(|| Box::new([0; SLOTS]))[within] = stored;
+                let slot = &mut self.slots(chunk)[within];
+                if *slot == 0 {
+                    *slot = stored;
+                }
             }
-            (None, _) | (_, None) => {
-                let places = match self.off.get_mut(on) {
-                    Some(places) => places,
-                    None => self.off.entry(String::from(on)).or_default(),
-                };
-                places.insert(at, position);
+            (Some((chunk, within)), None) => {
+                if self.slots(chunk)[within] == 0 {
+                    self.off.insert(at, position);
+                }
             }
+            (None, _) => {
+                self.off.insert(at, position);
+            }
+        }
+    }
+
+    fn shared(
+        mut self,
+    ) -> (
+        RedBlackTreeMapSync<u64, Arc<[u32; SLOTS]>>,
+        RedBlackTreeMapSync<u64, u64>,
+    ) {
+        if let Some((chunk, slots)) = self.filling.take() {
+            self.grid.insert(chunk, slots);
+        }
+        let mut grid = RedBlackTreeMapSync::new_sync();
+        for (chunk, slots) in self.grid {
+            grid.insert_mut(chunk, Arc::from(slots));
+        }
+        let mut off = RedBlackTreeMapSync::new_sync();
+        for (at, position) in self.off {
+            off.insert_mut(at, position);
+        }
+        (grid, off)
+    }
+}
+
+impl Gathering {
+    fn note(&mut self, on: &str, at: u64, position: u64) {
+        let known = self
+            .volumes
+            .get(self.last)
+            .is_some_and(|(name, _)| name == on);
+        if !known {
+            self.last = match self.volumes.iter().position(|(name, _)| name == on) {
+                Some(at) => at,
+                None => {
+                    self.volumes.push((String::from(on), Volume::default()));
+                    self.volumes.len() - 1
+                }
+            };
+        }
+        if let Some((_, volume)) = self.volumes.get_mut(self.last) {
+            volume.note(at, position);
         }
     }
 
     fn shared(self) -> Firsts {
         let mut firsts = Firsts::default();
-        for (on, chunks) in self.grid {
-            let mut held = RedBlackTreeMapSync::new_sync();
-            for (chunk, slots) in chunks {
-                held.insert_mut(chunk, Arc::from(slots));
+        for (on, volume) in self.volumes {
+            let (grid, off) = volume.shared();
+            if !grid.is_empty() {
+                firsts.grid.insert_mut(on.clone(), grid);
             }
-            firsts.grid.insert_mut(on, held);
-        }
-        for (on, places) in self.off {
-            let mut held = RedBlackTreeMapSync::new_sync();
-            for (at, position) in places {
-                held.insert_mut(at, position);
+            if !off.is_empty() {
+                firsts.off.insert_mut(on, off);
             }
-            firsts.off.insert_mut(on, held);
         }
         firsts
     }
