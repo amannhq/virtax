@@ -63,7 +63,7 @@ fn block(name: &str, disk: &str) -> model::Device {
 
 /// A state shaped like staging's during the walk, `history` times what
 /// history leaves and `pool` times the segments.
-fn generated(history: usize, pool: usize) -> proto::State {
+fn generated(history: usize, pool: usize) -> State {
     let mut state = proto::State {
         members: WORKERS
             .iter()
@@ -173,8 +173,8 @@ fn generated(history: usize, pool: usize) -> proto::State {
             layers,
         });
     }
-    let points = POINTS * history;
-    for at in 0..points {
+    let (mut points, mut taken) = (Vec::new(), Vec::new());
+    for at in 0..POINTS * history {
         let id = format!("pnt_{at:020x}");
         let of = &state.machines[at % machines];
         let disks: Vec<String> = blocks(of.shape.as_ref())
@@ -182,7 +182,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
             .collect();
         let memory = format!("mem_p{at:011x}00000000");
         memory_layers.push(memory.clone());
-        state.taken.push(proto::PointTaken {
+        taken.push(proto::PointTaken {
             point: id.clone(),
             taken: Some(proto::Taken {
                 memory: vec![proto::MemoryRegion {
@@ -202,7 +202,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
             kept: true,
             machine: of.id.clone(),
         });
-        state.points.push(model::Point {
+        points.push(model::Point {
             id,
             of: of.id.clone(),
             ready: true,
@@ -236,10 +236,9 @@ fn generated(history: usize, pool: usize) -> proto::State {
         sealed.extend((0..SEALED_PER_MEMORY_LAYER).map(|_| named(Name::Memory(layer.clone()))));
     }
     sealed.extend(
-        state
-            .points
+        points
             .iter()
-            .map(|point| named(Name::State(point.id.clone()))),
+            .map(|point: &model::Point| named(Name::State(point.id.clone()))),
     );
     let segments = (SEGMENTS * pool).max(sealed.len());
     let mut sealed = sealed.into_iter();
@@ -255,7 +254,7 @@ fn generated(history: usize, pool: usize) -> proto::State {
             r#use: Some(r#use),
         });
     }
-    state
+    crate::state::points::holding(state, points, taken)
 }
 
 /// The fastest and the median of `work` over enough runs to fill `budget`,
@@ -312,8 +311,8 @@ fn measure_apply_against_the_state_s_size() {
             encoded.len(),
             state.volumes.len(),
             state.layers.len(),
-            state.points.len(),
-            state.taken.len(),
+            state.table::<Points>().len(),
+            state.table::<Taken>().len(),
             state.segments.len(),
         );
         let mut rows: Vec<(String, (Duration, Duration))> = vec![(

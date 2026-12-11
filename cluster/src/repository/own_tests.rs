@@ -53,7 +53,7 @@ fn chain(layers: &[(&str, proto::chain_layer::Is)]) -> Vec<proto::ChainLayer> {
 /// (written) and 2 (granted, never written); disk c1, copied from d1, waits
 /// for l0 to be whole. Point p1 of m1 is taken and not kept yet; its state
 /// is at places 3 (written) and 4 (granted, never written).
-fn agreed() -> proto::State {
+fn agreed() -> State {
     use proto::chain_layer::Is;
     let mut machine = proto::Placed {
         id: String::from("m1"),
@@ -62,7 +62,7 @@ fn agreed() -> proto::State {
     };
     machine.set_phase(model::Phase::Running);
     machine.set_wanted(model::Phase::Running);
-    proto::State {
+    let rest = proto::State {
         rules: 4,
         reported: vec![proto::ReportsUpTo {
             node: String::from("w1"),
@@ -101,17 +101,6 @@ fn agreed() -> proto::State {
             layer: Some(disk_layer("l0")),
             ..Default::default()
         }],
-        points: vec![model::Point {
-            id: String::from("p1"),
-            of: String::from("m1"),
-            ..Default::default()
-        }],
-        taken: vec![proto::PointTaken {
-            point: String::from("p1"),
-            taken: Some(proto::Taken::default()),
-            kept: false,
-            machine: String::from("m1"),
-        }],
         segments: vec![
             held(1, disk_layer("l0")),
             held(2, disk_layer("l0")),
@@ -119,7 +108,19 @@ fn agreed() -> proto::State {
             held(4, state_of("p1")),
         ],
         ..Default::default()
-    }
+    };
+    let point = model::Point {
+        id: String::from("p1"),
+        of: String::from("m1"),
+        ..Default::default()
+    };
+    let taken = proto::PointTaken {
+        point: String::from("p1"),
+        taken: Some(proto::Taken::default()),
+        kept: false,
+        machine: String::from("m1"),
+    };
+    crate::state::points::holding(rest, [point], [taken])
 }
 
 /// The report naming the written place `at`: as w1 registers it, with no
@@ -165,12 +166,12 @@ fn a_pending_whole_or_kept_naming_its_places_is_in_both_views_as_the_agreed_chan
     ];
     for (case, reported, at) in cases {
         let mut expected = agreed();
-        let applied = apply::apply(&mut expected, report(reported.clone(), at, true));
+        let applied = apply::apply_to(&mut expected, report(reported.clone(), at, true));
         assert!(
             matches!(applied, apply::Outcome::Done(_)),
             "{case}: {applied:?}"
         );
-        expected.reported = agreed().reported;
+        expected.reported = agreed().reported.clone();
         assert!(
             expected != agreed(),
             "{case}: the agreed change changes the state"
@@ -224,7 +225,7 @@ fn the_views_log_nothing_of_a_pending_report_the_agreed_apply_says_something_of(
     let counting = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
     let misfit = report(proto::reported::Reported::Whole(disk_layer("l0")), 9, true);
     tracing::subscriber::with_default(Arc::clone(&counting), || {
-        apply::apply(&mut agreed(), misfit);
+        apply::apply_to(&mut agreed(), misfit);
     });
     let agreed_says = counting.0.swap(0, std::sync::atomic::Ordering::SeqCst);
     assert!(

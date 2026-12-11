@@ -1069,8 +1069,8 @@ fn a_second_copy_right_after_the_first_while_its_worker_still_holds_the_disk_wai
 /// capture goes through.
 #[test]
 fn a_point_of_a_hibernated_machine_waits_for_its_worker_to_let_its_disks_go() {
-    let mut state = plugged();
-    done(apply(
+    let mut state = State::from(plugged());
+    done(apply_to(
         &mut state,
         change(Change::HibernateMachine(proto::HibernateMachine {
             machine: String::from("m1"),
@@ -1093,13 +1093,18 @@ fn a_point_of_a_hibernated_machine_waits_for_its_worker_to_let_its_disks_go() {
         }))
     };
     let before = state.clone();
-    let outcome = apply(&mut state, capture());
+    let outcome = apply_to(&mut state, capture());
     not_let_go(&outcome, "d2");
     assert_eq!(state, before);
     dropped(&mut state, "w1", 4, "d1");
     dropped(&mut state, "w1", 5, "d2");
-    done(apply(&mut state, capture()));
-    assert!(state.points.iter().any(|point| point.id == "p1"));
+    done(apply_to(&mut state, capture()));
+    assert!(
+        state
+            .table::<Points>()
+            .in_order()
+            .any(|point| point.id == "p1")
+    );
 }
 
 /// The volumes looked at for an operator: those of a disk, or those whose

@@ -53,3 +53,22 @@ index!(
 );
 
 indexes!(pub TakenIndexes for Taken { ByMachine });
+
+/// `rest` with `points` and `taken` put in their order, for the tests that
+/// build a state by hand.
+#[cfg(test)]
+pub(crate) fn holding(
+    rest: proto::State,
+    points: impl IntoIterator<Item = model::Point>,
+    taken: impl IntoIterator<Item = proto::PointTaken>,
+) -> super::State {
+    let mut state = super::State::from(rest);
+    for point in points {
+        let Ok(_) = state.put::<Points>(point);
+    }
+    for taken in taken {
+        let Ok(_) = state.put::<Taken>(taken);
+    }
+    let _ = state.take_touched();
+    state
+}

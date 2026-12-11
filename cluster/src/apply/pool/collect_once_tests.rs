@@ -8,10 +8,10 @@ use virtax_machine::proto::Phase;
 
 /// The collection as it was at f18a98c6, before it skipped what is empty and
 /// asked each layer once: the reference the cheaper one is compared against.
-fn collect_at_f18a98c6(state: &mut proto::State) {
-    let points: HashSet<&str, Quickly> = state
-        .points
-        .iter()
+fn collect_at_f18a98c6(state: &mut State) {
+    let held = state.table::<Points>().clone();
+    let points: HashSet<&str, Quickly> = held
+        .in_order()
         .map(|point| point.id.as_str())
         .chain(state.carried.values().map(String::as_str))
         .collect();
@@ -29,33 +29,41 @@ fn collect_at_f18a98c6(state: &mut proto::State) {
         .machines
         .iter()
         .any(|machine| machine.moving.is_some());
-    state.taken.retain(|taken| {
-        points.contains(taken.point.as_str())
-            || (moving && taken.machine.is_empty())
-            || (!taken.machine.is_empty() && machines.contains(taken.machine.as_str()))
-            || carried_on.contains(taken.point.as_str())
-    });
-    let unready: HashSet<&str, Quickly> = state
-        .points
-        .iter()
+    let gone: Vec<String> = state
+        .table::<Taken>()
+        .in_order()
+        .filter(|taken| {
+            !(points.contains(taken.point.as_str())
+                || (moving && taken.machine.is_empty())
+                || (!taken.machine.is_empty() && machines.contains(taken.machine.as_str()))
+                || carried_on.contains(taken.point.as_str()))
+        })
+        .map(|taken| taken.point.clone())
+        .collect();
+    for point in gone {
+        state.delete::<Taken>(&point);
+    }
+    let unready: HashSet<&str, Quickly> = held
+        .in_order()
         .filter(|point| !point.ready)
         .map(|point| point.id.as_str())
         .collect();
     state
         .point_on
         .retain(|point, _| unready.contains(point.as_str()));
-    {
-        let mut held = State::from(std::mem::take(state));
-        crate::apply::images::settle(&mut held);
-        *state = held.into_rest();
-    }
+    crate::apply::images::settle(state);
     crate::apply::images::forget_unmade(state);
+    let (points, taken) = (
+        state.table::<Points>().clone(),
+        state.table::<Taken>().clone(),
+    );
+    let state = state.agreed_mut();
     let referenced = Referenced::of(Referrers {
         volumes: &state.volumes,
         images: &state.images,
-        taken: &state.taken,
+        taken: &taken,
         regions: &state.regions,
-        points: &state.points,
+        points: &points,
         carried: &state.carried,
     });
     let members: HashSet<&str, Quickly> = state
@@ -159,40 +167,34 @@ struct Seen {
 /// Applies `change` as [`crate::apply::apply`] does, but runs both
 /// collections on the state the passes before the collection leave, and
 /// fails when they differ.
-fn step(state: &mut proto::State, change: Change, seen: &mut Seen, case: &str) {
-    let mut held = State::from(std::mem::take(state));
-    let applied = applied(&mut held, change);
-    *state = held.into_rest();
-    if applied.is_err() {
+fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
+    if applied(state, change).is_err() {
         return;
     }
     let (_, passes) = SETTLE
         .split_last()
         .expect("the collection is the last pass");
-    let mut held = State::from(std::mem::take(state));
     for (_, pass) in passes {
-        pass(&mut held);
+        pass(state);
     }
-    *state = held.into_rest();
     let mut before = state.clone();
     collect_at_f18a98c6(&mut before);
     let start = std::mem::take(state);
-    let mut now = State::from(start.clone());
+    let mut now = start.clone();
     collect(&mut now);
-    let now = now.into_rest();
     assert!(
         now == before,
         "{case}: the collection leaves the state as before"
     );
     seen.changes += 1;
-    seen.taken_empty += u64::from(start.taken.is_empty());
-    seen.taken_kept += u64::from(!now.taken.is_empty());
+    seen.taken_empty += u64::from(start.table::<Taken>().is_empty());
+    seen.taken_kept += u64::from(!now.table::<Taken>().is_empty());
     let referenced = Referenced::of(Referrers {
         volumes: &start.volumes,
         images: &start.images,
-        taken: &start.taken,
+        taken: start.table::<Taken>(),
         regions: &start.regions,
-        points: &start.points,
+        points: start.table::<Points>(),
         carried: &start.carried,
     });
     seen.unreferenced_layer += u64::from(
@@ -291,7 +293,7 @@ fn made(n: u64) -> [Change; 4] {
     ]
 }
 
-fn joined(state: &mut proto::State, seen: &mut Seen) {
+fn joined(state: &mut State, seen: &mut Seen) {
     step(
         state,
         Change::Join(proto::JoinNode {
@@ -318,7 +320,7 @@ fn joined(state: &mut proto::State, seen: &mut Seen) {
 
 /// One change of the run, picked at random among making, granting, regions,
 /// points taken, hibernating and waking, stopping and removing.
-fn next(state: &proto::State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
+fn next(state: &State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Change> {
     let machine = (!state.machines.is_empty())
         .then(|| state.machines[dice.below(state.machines.len())].id.clone());
     let memory_name = format!("mem{}", dice.roll(12));
@@ -389,7 +391,7 @@ fn next(state: &proto::State, dice: &mut Dice, made_so_far: &mut u64) -> Vec<Cha
 fn over_a_random_run_of_changes_the_collection_leaves_every_state_as_f18a98c6_did() {
     for seed in 1..=3 {
         let mut dice = Dice(seed);
-        let mut state = proto::State::default();
+        let mut state = State::default();
         let mut seen = Seen::default();
         joined(&mut state, &mut seen);
         let mut made_so_far = 0;
@@ -416,7 +418,7 @@ fn over_a_random_run_of_changes_the_collection_leaves_every_state_as_f18a98c6_di
 
 #[test]
 fn a_state_with_nothing_taken_and_every_layer_referenced_is_collected_as_before() {
-    let mut state = proto::State::default();
+    let mut state = State::default();
     let mut seen = Seen::default();
     joined(&mut state, &mut seen);
     for n in 0..20 {
@@ -430,7 +432,7 @@ fn a_state_with_nothing_taken_and_every_layer_referenced_is_collected_as_before(
             "granted",
         );
     }
-    assert!(state.taken.is_empty() && state.point_on.is_empty());
+    assert!(state.table::<Taken>().is_empty() && state.point_on.is_empty());
     assert_eq!(seen.unreferenced_layer, 0, "every layer is referenced");
     assert_eq!(state.layers.len(), 40, "both layers of every disk are kept");
 }

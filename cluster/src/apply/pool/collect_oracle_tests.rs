@@ -4,10 +4,10 @@ use super::*;
 /// The collection as it was before it was made cheap, with the images'
 /// functions and the references of 0d586ddf: the oracle every state is
 /// compared against.
-fn before(state: &mut proto::State) {
+fn before(state: &mut State) {
     let points: HashSet<String> = state
-        .points
-        .iter()
+        .table::<Points>()
+        .in_order()
         .map(|point| point.id.clone())
         .chain(state.carried.values().cloned())
         .collect();
@@ -20,18 +20,26 @@ fn before(state: &mut proto::State) {
         .machines
         .iter()
         .any(|machine| machine.moving.is_some());
-    state.taken.retain(|taken| {
-        points.contains(&taken.point)
-            || (moving && taken.machine.is_empty())
-            || (!taken.machine.is_empty() && machines.contains(&taken.machine))
-            || state
-                .machines
-                .iter()
-                .any(|machine| machine.from.as_deref() == Some(taken.point.as_str()))
-    });
+    let gone: Vec<String> = state
+        .table::<Taken>()
+        .in_order()
+        .filter(|taken| {
+            !(points.contains(&taken.point)
+                || (moving && taken.machine.is_empty())
+                || (!taken.machine.is_empty() && machines.contains(&taken.machine))
+                || state
+                    .machines
+                    .iter()
+                    .any(|machine| machine.from.as_deref() == Some(taken.point.as_str())))
+        })
+        .map(|taken| taken.point.clone())
+        .collect();
+    for point in gone {
+        state.delete::<Taken>(&point);
+    }
     let unready: HashSet<String> = state
-        .points
-        .iter()
+        .table::<Points>()
+        .in_order()
         .filter(|point| !point.ready)
         .map(|point| point.id.clone())
         .collect();
@@ -73,7 +81,7 @@ fn before(state: &mut proto::State) {
     });
 }
 
-fn members(state: &proto::State) -> HashSet<&str> {
+fn members(state: &State) -> HashSet<&str> {
     state
         .members
         .iter()
@@ -261,7 +269,7 @@ struct OldReferenced {
 }
 
 impl OldReferenced {
-    fn of(state: &proto::State) -> Self {
+    fn of(state: &State) -> Self {
         let disks = state
             .volumes
             .iter()
@@ -269,8 +277,8 @@ impl OldReferenced {
             .chain(state.images.iter().map(|image| image.layer.clone()))
             .collect();
         let memory = state
-            .taken
-            .iter()
+            .table::<Taken>()
+            .in_order()
             .filter_map(|taken| taken.taken.as_ref())
             .flat_map(|made| made.memory.iter())
             .flat_map(|region| region.layers.iter().cloned())
@@ -282,10 +290,15 @@ impl OldReferenced {
             )
             .collect();
         let states = state
-            .points
-            .iter()
+            .table::<Points>()
+            .in_order()
             .map(|point| point.id.clone())
-            .chain(state.taken.iter().map(|taken| taken.point.clone()))
+            .chain(
+                state
+                    .table::<Taken>()
+                    .in_order()
+                    .map(|taken| taken.point.clone()),
+            )
             .chain(state.carried.values().cloned())
             .collect();
         Self {
@@ -307,7 +320,7 @@ impl OldReferenced {
 
 /// What followed every applied change at 0d586ddf, pass by pass; the passes
 /// that have not changed since are called as they are.
-fn settled_before(state: &mut proto::State) {
+fn settled_before(state: &mut State) {
     crate::apply::public::settle_hosts(state);
     old_copies::settle_copies(state);
     on_state(state, crate::apply::settle_unplaced);
@@ -320,10 +333,8 @@ fn settled_before(state: &mut proto::State) {
 }
 
 /// Runs a pass that takes the node's [`State`] on a bare agreed state.
-fn on_state(state: &mut proto::State, pass: impl FnOnce(&mut State)) {
-    let mut held = State::from(std::mem::take(state));
-    pass(&mut held);
-    *state = held.into_rest();
+fn on_state(state: &mut State, pass: impl FnOnce(&mut State)) {
+    pass(state);
 }
 
 struct Dice(u64);
@@ -387,7 +398,7 @@ fn worker(name: &str) -> proto::Member {
     }
 }
 
-fn state(dice: &mut Dice) -> proto::State {
+fn state(dice: &mut Dice) -> State {
     let mut state = proto::State {
         members: vec![worker("w1"), worker("w2")],
         ..Default::default()
@@ -463,8 +474,9 @@ fn state(dice: &mut Dice) -> proto::State {
         });
     }
     state.image_names = dice.roll(5);
+    let (mut points, mut taken) = (Vec::new(), Vec::<proto::PointTaken>::new());
     for _ in 0..dice.roll(3) {
-        state.taken.push(proto::PointTaken {
+        taken.push(proto::PointTaken {
             point: String::from(dice.of(&POINTS)),
             taken: dice.chance(70).then(|| proto::Taken {
                 memory: vec![proto::MemoryRegion {
@@ -485,7 +497,7 @@ fn state(dice: &mut Dice) -> proto::State {
         });
     }
     for _ in 0..dice.roll(3) {
-        state.points.push(virtax_machine::proto::Point {
+        points.push(virtax_machine::proto::Point {
             id: String::from(dice.of(&POINTS)),
             ready: dice.chance(50),
             ..Default::default()
@@ -504,7 +516,11 @@ fn state(dice: &mut Dice) -> proto::State {
             ..Default::default()
         });
     }
-    state
+    let mut ids = HashSet::new();
+    points.retain(|point: &virtax_machine::proto::Point| ids.insert(point.id.clone()));
+    let mut ids = HashSet::new();
+    taken.retain(|taken| ids.insert(taken.point.clone()));
+    crate::state::points::holding(state, points, taken)
 }
 
 #[test]
@@ -515,7 +531,7 @@ fn the_cheap_collection_leaves_every_state_as_the_old_one_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         before(&mut old);
-        let mut new = State::from(start.clone());
+        let mut new = start.clone();
         collect(&mut new);
         assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
@@ -534,7 +550,7 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
         let start = state(&mut dice);
         let mut old = start.clone();
         settled_before(&mut old);
-        let mut new = State::from(start.clone());
+        let mut new = start.clone();
         crate::apply::settle(&mut new);
         assert!(new == old, "{start:?}\nold {old:?}\nnew {new:?}");
         changed += usize::from(old != start);
@@ -553,10 +569,9 @@ fn every_pass_after_a_change_leaves_every_state_as_0d586ddf_did() {
 
 /// Whether a collection changed the state, as it says, and the state it
 /// was given and left.
-fn said_and_did(start: &proto::State) -> (bool, proto::State) {
-    let mut state = State::from(start.clone());
+fn said_and_did(start: &State) -> (bool, State) {
+    let mut state = start.clone();
     let said = collect(&mut state);
-    let state = state.into_rest();
     let differs = state != *start;
     assert_eq!(
         said == Collected::Something,

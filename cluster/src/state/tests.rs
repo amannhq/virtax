@@ -38,6 +38,16 @@ fn listed(rest: proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
 /// has no field for the accounts any more): written through the protocol's
 /// own descriptors, field by field.
 fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> {
+    prost_whole_with(rest, accounts, &[])
+}
+
+/// [`prost_whole`] with the rows of other kinds held as tables, each field
+/// by name with its rows written out.
+fn prost_whole_with(
+    rest: &proto::State,
+    accounts: &[proto::AcmeAccount],
+    others: &[(&str, Vec<Vec<u8>>)],
+) -> Vec<u8> {
     use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value};
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let files = protox::compile(
@@ -71,6 +81,26 @@ fn prost_whole(rest: &proto::State, accounts: &[proto::AcmeAccount]) -> Vec<u8> 
                 .collect(),
         ),
     );
+    for (name, rows) in others {
+        let field = state.get_field_by_name(name).expect("a field of the state");
+        let row = field
+            .kind()
+            .as_message()
+            .expect("a field of records")
+            .clone();
+        whole.set_field(
+            &field,
+            Value::List(
+                rows.iter()
+                    .map(|bytes| {
+                        Value::Message(
+                            DynamicMessage::decode(row.clone(), bytes.as_slice()).expect("read"),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+    }
     let _ = whole.descriptor();
     whole.encode_to_vec()
 }
@@ -480,6 +510,74 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// takes them out of the generated state.
 const HELD: &[&str] = proto::HELD_FIELDS;
 
+/// Files where a field named as a kind held as a table is another thing,
+/// which no state ever held: each file with that field.
+const OTHER_THINGS: &[(&str, &str)] = &[
+    // what was taken of a point inside its row (a PointTaken's own taken), and the pool's referrers
+    ("cluster/src/apply.rs", "taken"),
+    ("cluster/src/apply/pool.rs", "points"),
+    ("cluster/src/apply/pool.rs", "taken"),
+    ("cluster/src/apply/pool/collect_oracle_tests.rs", "taken"),
+    // the cluster's gauge of points, as the telemetry names it
+    ("cluster/tests/telemetry.rs", "points"),
+    ("program/src/telemetry/metrics.rs", "points"),
+    // the control API's points, as the SDK and its fake hold them
+    ("sdk/rust/src/point.rs", "points"),
+    ("sdk/rust/tests/boot_disk.rs", "points"),
+    ("sdk/rust/tests/capture_wait.rs", "points"),
+    ("sdk/rust/tests/fake/mod.rs", "points"),
+    ("sdk/rust/tests/json.rs", "points"),
+    // a follower's count of what it took, in control's tests
+    ("control/bin/src/access/paired_tests.rs", "taken"),
+    // the worker's own points and what it took of them
+    ("worker/bin/src/cluster.rs", "points"),
+    ("worker/bin/src/cluster.rs", "taken"),
+    ("worker/bin/src/control.rs", "points"),
+    ("worker/bin/src/control.rs", "taken"),
+    ("worker/bin/src/link.rs", "points"),
+    ("worker/bin/src/link/gone_tests.rs", "points"),
+    ("worker/bin/src/link/known_tests.rs", "points"),
+    ("worker/bin/src/real.rs", "points"),
+    ("worker/bin/src/real.rs", "taken"),
+    ("worker/bin/src/real_view_size.rs", "points"),
+    ("worker/bin/src/real_view_size.rs", "taken"),
+    ("worker/bin/src/services/hooks.rs", "points"),
+    ("worker/bin/src/state.rs", "points"),
+    ("worker/bin/src/state.rs", "taken"),
+    ("worker/bin/src/work.rs", "points"),
+    ("worker/bin/src/work.rs", "taken"),
+    ("worker/bin/src/work/tests.rs", "points"),
+    ("worker/bin/src/work/tests.rs", "taken"),
+    ("worker/bin/src/work/tests/ahead.rs", "points"),
+    ("worker/bin/src/work/tests/hibernation.rs", "points"),
+    ("worker/bin/src/work/tests/last.rs", "points"),
+    ("worker/bin/src/work/tests/layers.rs", "points"),
+    ("worker/bin/src/work/tests/machines.rs", "points"),
+    ("worker/bin/src/work/tests/machines.rs", "taken"),
+    ("worker/bin/src/work/tests/pages.rs", "points"),
+    ("worker/bin/src/work/tests/pool/questions.rs", "points"),
+    ("worker/bin/src/work/tests/regions.rs", "points"),
+    ("worker/bin/src/work/tests/straight.rs", "points"),
+    ("worker/bin/src/work/tests/straight.rs", "taken"),
+    ("worker/bin/src/work/tests/switch.rs", "points"),
+    ("worker/bin/src/work/tests/way.rs", "points"),
+    ("worker/bin/src/work/tests/way.rs", "taken"),
+    // the stand-in worker's record of points
+    ("worker/try/stand-in/src/import.rs", "points"),
+    ("worker/try/stand-in/src/record.rs", "points"),
+    ("worker/try/stand-in/src/worker.rs", "points"),
+    // pages and frames taken, in the host module, the vmm, the pool's fake and the guest's init
+    ("worker/kernel/build.rs", "taken"),
+    ("worker/kernel/src/bin/virtax-module-look.rs", "taken"),
+    ("worker/kernel/src/control.rs", "taken"),
+    ("worker/kernel/src/frames.rs", "taken"),
+    ("worker/kernel/tests/memory/away.rs", "taken"),
+    ("worker/vmm/src/orders.rs", "taken"),
+    ("worker/vmm/src/orders/tests.rs", "taken"),
+    ("worker/storage/pool/src/fake.rs", "taken"),
+    ("guest/init/tests/join.rs", "taken"),
+];
+
 #[test]
 fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -502,6 +600,12 @@ fn a_kind_held_as_a_table_is_named_nowhere_but_in_its_own_kind() {
         let text = std::fs::read_to_string(&file).expect("read");
         for (at, line) in text.lines().enumerate() {
             for field in HELD {
+                if OTHER_THINGS
+                    .iter()
+                    .any(|(other, named)| relative == Path::new(other) && named == field)
+                {
+                    continue;
+                }
                 let reads = line
                     .match_indices(&format!(".{field}"))
                     .any(|(start, found)| {

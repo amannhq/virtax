@@ -1,5 +1,5 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
-use super::super::{Outcome, apply};
+use super::super::{Outcome, apply_to as apply};
 use super::*;
 use proto::change::Change;
 use proto::reported::Reported;
@@ -53,8 +53,8 @@ fn held(at: u64, by: &str, layer: proto::StoredLayerName) -> proto::Segment {
 /// Two workers; w1 holds places of a half-saved memory layer, of a half-saved
 /// point's state, and of a volume's disk layer; w2 holds one of the same
 /// memory layer.
-fn state() -> proto::State {
-    let mut state = proto::State::default();
+fn state() -> State {
+    let mut state = State::default();
     for (name, at) in [("w1", "10.0.0.1"), ("w2", "10.0.0.2")] {
         let joined = apply(
             &mut state,
@@ -85,7 +85,7 @@ fn state() -> proto::State {
     state
 }
 
-fn holders(state: &proto::State) -> Vec<u64> {
+fn holders(state: &State) -> Vec<u64> {
     state
         .segments
         .iter()
@@ -94,7 +94,7 @@ fn holders(state: &proto::State) -> Vec<u64> {
         .collect()
 }
 
-fn local(state: &mut proto::State, kept: &[proto::StoredLayerName]) -> Outcome {
+fn local(state: &mut State, kept: &[proto::StoredLayerName]) -> Outcome {
     apply(
         state,
         report(
@@ -165,7 +165,7 @@ fn a_layer_its_worker_still_keeps_stays_held() {
 #[test]
 fn a_layer_a_taken_entry_a_region_or_a_point_names_is_never_let_go() {
     let mut taken = state();
-    taken.taken.push(proto::PointTaken {
+    let Ok(_) = taken.put::<Taken>(proto::PointTaken {
         point: String::from("p-other"),
         taken: Some(proto::Taken {
             memory: vec![proto::MemoryRegion {
@@ -184,7 +184,7 @@ fn a_layer_a_taken_entry_a_region_or_a_point_names_is_never_let_go() {
         ..Default::default()
     });
     let mut point = state();
-    point.points.push(virtax_machine::proto::Point {
+    let Ok(_) = point.put::<Points>(virtax_machine::proto::Point {
         id: String::from("p-half"),
         ready: true,
         ..Default::default()

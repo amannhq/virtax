@@ -18,8 +18,9 @@
 use std::path::PathBuf;
 
 use prost::Message;
-use virtax_cluster::apply::{Outcome, apply};
+use virtax_cluster::apply::{Outcome, apply_to};
 use virtax_cluster::proto::{self, Change, change::Change as C, reported::Reported};
+use virtax_cluster::state::{Points, State};
 use virtax_machine::proto as model;
 
 struct Dice(u64);
@@ -369,14 +370,14 @@ fn encoded(changes: &[Change]) -> Vec<u8> {
         .collect()
 }
 
-fn applied(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>) {
-    let mut state = proto::State {
+fn applied(rules: u32, changes: &[Change]) -> (State, Vec<String>) {
+    let mut state = State::from(proto::State {
         rules,
         ..Default::default()
-    };
+    });
     let outcomes = changes
         .iter()
-        .map(|change| match apply(&mut state, change.clone()) {
+        .map(|change| match apply_to(&mut state, change.clone()) {
             Outcome::Done(_) => String::from("done"),
             Outcome::Refused(refusal) => refusal.detail_type,
         })
@@ -410,7 +411,7 @@ fn under_the_third_rules_the_log_ends_where_the_build_before_the_fourth_ended() 
 /// What each change of `changes` came to at `rules`, with whether it was a
 /// copy or a capture that went through for a disk not let go or not whole
 /// in the state it landed on.
-fn marked_unready(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>, usize) {
+fn marked_unready(rules: u32, changes: &[Change]) -> (State, Vec<String>, usize) {
     let mut state = virtax_cluster::state::State::from(proto::State {
         rules,
         ..Default::default()
@@ -434,7 +435,7 @@ fn marked_unready(rules: u32, changes: &[Change]) -> (proto::State, Vec<String>,
         }
         outcomes.push(outcome);
     }
-    (state.into_rest(), outcomes, marked)
+    (state, outcomes, marked)
 }
 
 #[test]
@@ -450,15 +451,15 @@ fn under_the_fourth_rules_the_same_log_marks_no_disk_not_let_go_or_whole_readies
     assert_eq!(fourth_marked, 0);
     assert!(
         third
-            .points
-            .iter()
+            .table::<Points>()
+            .in_order()
             .any(|point| point.failed.is_some() && point.ready),
         "the log exercises a failed point marked ready under the third rules"
     );
     assert!(
         fourth
-            .points
-            .iter()
+            .table::<Points>()
+            .in_order()
             .all(|point| point.failed.is_none() || !point.ready)
     );
     let free = |state: &proto::State| {

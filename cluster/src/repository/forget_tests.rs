@@ -7,7 +7,7 @@ use super::{Change, Repository, of_the_pool};
 use crate::apply;
 use crate::proto;
 use crate::raft::Shared;
-use crate::state::{Accounts, State};
+use crate::state::{Accounts, Points, State, Taken};
 
 fn account(issuer: &str, credential: u8) -> Change {
     Change {
@@ -120,9 +120,15 @@ fn differs(view: &State, want: &State, what: &str) {
     if view.table::<Accounts>() != want.table::<Accounts>() {
         println!("rv: {what}: differs in accounts");
     }
+    if view.table::<Points>() != want.table::<Points>() {
+        println!("rv: {what}: differs in points");
+    }
+    if view.table::<Taken>() != want.table::<Taken>() {
+        println!("rv: {what}: differs in taken");
+    }
     part!(
-        members, machines, networks, disks, points, volumes, segments, layers, taken, regions,
-        reported, carried, point_on, pools, pool_sizes
+        members, machines, networks, disks, volumes, segments, layers, regions, reported, carried,
+        point_on, pools, pool_sizes
     );
     let mut have_sorted = have.segments.clone();
     let mut must_sorted = must.segments.clone();

@@ -1,5 +1,9 @@
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 use super::*;
+
+fn apply(state: &mut State, change: proto::Change) -> Outcome {
+    apply_to(state, change)
+}
 use prost::Message;
 
 fn change(change: Change) -> proto::Change {
@@ -15,7 +19,7 @@ fn done<M: Message + Default>(outcome: Outcome) -> M {
     }
 }
 
-fn report(state: &mut proto::State, reported: Reported) -> Outcome {
+fn report(state: &mut State, reported: Reported) -> Outcome {
     apply(
         state,
         change(Change::Reported(proto::Reported {
@@ -25,7 +29,7 @@ fn report(state: &mut proto::State, reported: Reported) -> Outcome {
     )
 }
 
-fn transition(state: &mut proto::State, machine: &str, to: Phase) {
+fn transition(state: &mut State, machine: &str, to: Phase) {
     done::<proto::Placed>(report(
         state,
         Reported::Transition(proto::Transition {
@@ -36,8 +40,8 @@ fn transition(state: &mut proto::State, machine: &str, to: Phase) {
     ));
 }
 
-fn cluster() -> proto::State {
-    let mut state = proto::State::default();
+fn cluster() -> State {
+    let mut state = State::default();
     done::<proto::Member>(apply(
         &mut state,
         change(Change::Join(proto::JoinNode {
@@ -88,7 +92,7 @@ fn efi_machine(id: &str, disk: &str, address: &str) -> proto::Change {
     }))
 }
 
-fn disk(state: &mut proto::State, id: &str) {
+fn disk(state: &mut State, id: &str) {
     done::<model::Disk>(apply(
         state,
         change(Change::CreateDisk(proto::CreateDisk {
@@ -120,14 +124,14 @@ fn stamped(sequence: u64, reported: Reported) -> proto::Reported {
     }
 }
 
-fn batch(state: &mut proto::State, reports: Vec<proto::Reported>) -> proto::ReportOutcomes {
+fn batch(state: &mut State, reports: Vec<proto::Reported>) -> proto::ReportOutcomes {
     done(apply(
         state,
         change(Change::ReportedMany(proto::ReportedMany { reports })),
     ))
 }
 
-fn hibernating() -> proto::State {
+fn hibernating() -> State {
     let mut state = cluster();
     disk(&mut state, "d1");
     done::<proto::Placed>(apply(&mut state, efi_machine("m1", "d1", "10.1.0.2")));
@@ -204,8 +208,8 @@ fn a_worker_s_reports_in_one_change_are_applied_in_their_order_each_as_if_alone(
     assert_eq!(refused(&told.outcomes[3]), None);
     assert!(
         state
-            .taken
-            .iter()
+            .table::<Taken>()
+            .in_order()
             .any(|taken| taken.point == "m1.h1" && taken.kept)
     );
     assert_eq!(
