@@ -481,11 +481,13 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// and wherever the read is: the compiler is the check, and no search of
 /// the sources by a field's name is (those names are common words, fields
 /// of other messages and of the nodes' own types). That holds while it is
-/// the only type generated for the agreed state: every build that compiles
-/// the protocol's files to Rust names the protocol crate's types for its
-/// package (`extern_path(".virtax.cluster", "::virtax_cluster_proto")`), so
-/// no type of the package is generated twice, and no source includes code
-/// generated for it.
+/// the only type generated for the agreed state: every configuration in a
+/// build script (`build.rs`, or the file a `Cargo.toml` names) that
+/// compiles the protocol's files to Rust names the protocol crate's types
+/// for its package (`extern_path(".virtax.cluster", "::virtax_cluster_proto")`),
+/// so no type of the package is generated twice; and no source includes
+/// code generated for the package, by `include_proto!`, by its file's name,
+/// or by naming the package to a macro.
 ///
 /// Neither the compiler nor this test refuses: reading a state's bytes by a
 /// field's name through reflection (`prost_reflect`, as the same_state
@@ -493,6 +495,86 @@ fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
 /// purpose); code generated for the package and kept in the sources
 /// without naming it; and code behind a `cfg` or a feature that `./check`
 /// never builds.
+/// Why `text` would generate the protocol's package again, if it would:
+/// `build_script` when it is a crate's build script (`build.rs`, or the
+/// file its `Cargo.toml` names as `build`).
+fn generates_the_package(text: &str, build_script: bool) -> Vec<&'static str> {
+    let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut why = Vec::new();
+    if squeezed.contains("include_proto!(\"virtax.cluster\")")
+        || squeezed.contains("/virtax.cluster.rs")
+    {
+        why.push("includes the package's generated code");
+    } else if squeezed.contains("\"virtax.cluster\"") {
+        why.push("names the package where generated code is included");
+    }
+    if build_script
+        && (squeezed.contains("prost_build") || squeezed.contains("tonic_prost_build"))
+        && text.contains("cluster/proto")
+    {
+        let configs =
+            squeezed.matches("configure()").count() + squeezed.matches("Config::new()").count();
+        let named = squeezed
+            .matches("extern_path(\".virtax.cluster\",\"::virtax_cluster_proto\")")
+            .count();
+        if named < configs.max(1) {
+            why.push(
+                "compiles the cluster's protocol with a configuration that does not name the protocol crate's types",
+            );
+        }
+    }
+    why
+}
+
+#[test]
+fn the_package_s_generation_is_found_however_it_is_spelled() {
+    let found = [
+        ("tonic::include_proto!(\"virtax.cluster\");", false),
+        (
+            "include!(concat!(env!(\"OUT_DIR\"), \"/virtax.cluster.rs\"));",
+            false,
+        ),
+        ("services! { cluster => \"virtax.cluster\" }", false),
+        (
+            "tonic_prost_build::configure().compile_protos(&[\"x.proto\"], &[\"../cluster/proto\"])?;",
+            true,
+        ),
+        (
+            "tonic_prost_build::configure()\n    .extern_path(\".virtax.cluster\", \"::virtax_cluster_proto\")\n    .compile_protos(&[\"a.proto\"], &[\"../cluster/proto\"])?;\ntonic_prost_build::configure()\n    .include_file(\"all.rs\")\n    .compile_protos(&[\"b.proto\"], &[\"../cluster/proto\"])?;",
+            true,
+        ),
+        (
+            "let mut config = prost_build::Config::new();\nconfig.compile_protos(&[\"a.proto\"], &[\"../../cluster/proto\"])?;",
+            true,
+        ),
+    ];
+    for (spelling, build_script) in found {
+        assert!(
+            !generates_the_package(spelling, build_script).is_empty(),
+            "not found: {spelling}"
+        );
+    }
+    let fine = [
+        (
+            "tonic_prost_build::configure()\n    .extern_path(\".virtax.machine\", \"::virtax_machine::proto\")\n    .extern_path(\".virtax.cluster\", \"::virtax_cluster_proto\")\n    .compile_fds(files)?;\nlet roots = [\"../../cluster/proto\"];",
+            true,
+        ),
+        (
+            "let files = protox::compile(&found, [\"../cluster/proto\"])?;\nfs::write(out, files.encode_to_vec())?;",
+            true,
+        ),
+        ("tonic::include_proto!(\"virtax.control\");", false),
+        ("pub use virtax_cluster_proto as cluster;", false),
+    ];
+    for (spelling, build_script) in fine {
+        assert_eq!(
+            generates_the_package(spelling, build_script),
+            Vec::<&str>::new(),
+            "{spelling}"
+        );
+    }
+}
+
 #[test]
 fn only_the_protocol_crate_generates_the_agreed_state() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -500,8 +582,21 @@ fn only_the_protocol_crate_generates_the_agreed_state() {
         .expect("the workspace");
     let mut files = Vec::new();
     sources(workspace, &mut files);
-    let extern_cluster = "extern_path(\".virtax.cluster\", \"::virtax_cluster_proto\")";
+    let mut scripts: Vec<PathBuf> = Vec::new();
+    for manifest in walked(workspace, "Cargo.toml") {
+        let text = std::fs::read_to_string(&manifest).expect("read");
+        let dir = manifest.parent().expect("a crate's directory");
+        let named = text.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "build").then(|| value.trim().trim_matches('"').to_owned())
+        });
+        match named {
+            Some(script) if script != "false" => scripts.push(dir.join(script)),
+            _ => scripts.push(dir.join("build.rs")),
+        }
+    }
     let mut generating = Vec::new();
+    let mut scanned = 0;
     for file in files {
         let relative = file.strip_prefix(workspace).expect("under it");
         if relative.starts_with("cluster/protocol")
@@ -510,38 +605,56 @@ fn only_the_protocol_crate_generates_the_agreed_state() {
             continue;
         }
         let text = std::fs::read_to_string(&file).expect("read");
-        let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        if squeezed.contains("include_proto!(\"virtax.cluster\")")
-            || squeezed.contains("/virtax.cluster.rs")
-        {
-            generating.push(format!(
-                "{}: includes the package's generated code",
-                relative.display()
-            ));
-        }
-        let builds_rust =
-            squeezed.contains("prost_build") || squeezed.contains("tonic_prost_build");
-        if relative.ends_with("build.rs")
-            && builds_rust
-            && text.contains("cluster/proto")
-            && !squeezed.contains(&extern_cluster.replace(' ', ""))
-        {
-            generating.push(format!(
-                "{}: compiles the cluster's protocol without {extern_cluster}",
-                relative.display()
-            ));
+        let build_script = scripts.contains(&file);
+        scanned += usize::from(build_script);
+        for why in generates_the_package(&text, build_script) {
+            generating.push(format!("{}: {why}", relative.display()));
         }
     }
+    assert!(
+        scanned >= 3 && scripts.contains(&workspace.join("control/api/build.rs")),
+        "the build scripts were scanned: {scanned}"
+    );
     assert!(
         generating.is_empty(),
         "the protocol's package would be generated again, its agreed state with the kinds held as tables in it: {generating:#?}"
     );
 }
 
+/// The files named `name` under `dir`, as [`sources`] walks it.
+fn walked(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(&dir).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            let file = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            if path.is_dir() {
+                if !matches!(file.as_str(), "target" | ".git" | "node_modules") {
+                    left.push(path);
+                }
+            } else if file == name {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
 /// Whether `text`, the source at `relative`, reaches the rest-only
 /// [`crate::apply::apply`]: by its path, an import of it, or a call of it
 /// in the apply module's own tree, which has it in scope.
 fn reaches_the_rest_only_apply(relative: &Path, text: &str) -> bool {
+    let code: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect();
+    let text = code.join("\n");
+    let text = text.as_str();
     let bare_calls = |text: &str| {
         text.match_indices("apply(").any(|(at, _)| {
             let before = text[..at].chars().next_back();
@@ -549,24 +662,62 @@ fn reaches_the_rest_only_apply(relative: &Path, text: &str) -> bool {
                 && !text[..at].ends_with("fn ")
         })
     };
-    if ["apply::apply(", "apply::apply;", "apply::apply as"]
-        .iter()
-        .any(|path| text.contains(path))
-    {
+    let by_path = text.match_indices("apply::apply").any(|(at, found)| {
+        !text[at + found.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    });
+    if by_path {
         return true;
     }
     let imported = text.match_indices("apply::{").any(|(at, _)| {
         let group = &text[at + "apply::{".len()..];
         let group = &group[..group.find('}').unwrap_or(group.len())];
-        group.split(',').any(|name| name.trim() == "apply")
+        group
+            .split(',')
+            .any(|name| name.trim() == "apply" || name.trim().starts_with("apply as "))
     });
-    if imported {
+    if imported || (text.contains("apply::*") && bare_calls(text)) {
         return true;
     }
     if relative == Path::new("cluster/src/apply.rs") {
         return bare_calls(&text.replace("pub fn apply<", ""));
     }
     relative.starts_with("cluster/src/apply") && bare_calls(text)
+}
+
+#[test]
+fn a_reach_of_the_rest_only_apply_is_found_however_it_is_spelled() {
+    let elsewhere = Path::new("control/bin/src/elsewhere.rs");
+    let reaching = [
+        "let _ = virtax_cluster::apply::apply(&mut *state, change);",
+        "use virtax_cluster::apply::{Outcome, apply};\nfn run(s: &mut proto::State) { apply(s, c); }",
+        "virtax_cluster::apply::apply::<proto::State>(&mut state, change);",
+        "use virtax_cluster::apply::apply as rest;\nrest(&mut state, c);",
+        "use virtax_cluster::apply::{apply as rest, Outcome};",
+        "use virtax_cluster::apply;\napply::apply(state.deref_mut(), c);",
+        "use virtax_cluster::apply::*;\napply(DerefMut::deref_mut(&mut state), c);",
+    ];
+    for spelling in reaching {
+        assert!(
+            reaches_the_rest_only_apply(elsewhere, spelling),
+            "not found: {spelling}"
+        );
+    }
+    let fine = [
+        "/// Applies `change` as [`crate::apply::apply`] does.",
+        "let _ = virtax_cluster::apply::apply_to(&mut state, change);",
+        "use virtax_cluster::apply::{Outcome, apply_to};",
+        "fn apply(x: u8) {}\nlet y = apply(1);",
+        "changes.apply(&mut state);",
+    ];
+    for spelling in fine {
+        assert!(
+            !reaches_the_rest_only_apply(elsewhere, spelling),
+            "{spelling}"
+        );
+    }
 }
 
 /// The rest-only apply takes the generated agreed state alone, but a

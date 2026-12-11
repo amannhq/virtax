@@ -408,10 +408,14 @@ impl Rest for proto::State {
 /// ```
 ///
 /// A [`State`] handed as `&mut state` is refused where it is written, not
-/// applied to with its tables read as empty. An explicit dereference
-/// (`&mut *state`) still reaches the rest, so the files that call this are
-/// listed (the state's test `the_rest_only_apply_is_called_only_where_it_was`)
-/// until the rest is no longer reached through a [`State`]:
+/// applied to with its tables read as empty. Other spellings still reach
+/// the rest of a [`State`]: an explicit dereference (`&mut *state`,
+/// `state.deref_mut()`), a turbofish (`apply::<proto::State>(&mut state,
+/// ..)`, which brings the coercion back with nothing written), and a helper
+/// that takes the generated state and is handed a [`State`]. So the files
+/// that call this are listed (the state's test
+/// `the_rest_only_apply_is_called_only_where_it_was`) until the rest is no
+/// longer reached through a [`State`]:
 ///
 /// ```compile_fail
 /// use virtax_cluster::{apply::apply, proto, state::State};
