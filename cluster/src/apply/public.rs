@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::state::{
-    GatewayByKey, GatewayByMachine, Gateways, Listeners, PortByMachine, Ports, Ranges,
+    GatewayByAddress, GatewayByKey, GatewayByMachine, Gateways, ListenerByAddress, ListenerByName,
+    Listeners, PortByAddress, PortByMachine, Ports, RangeByAddress, RangeByUse, Ranges, Table,
 };
 
 use super::{
@@ -229,57 +230,66 @@ fn nth_port(spans: &[Span], mut index: u64) -> Option<u32> {
 const DNS_PORT: u32 = 53;
 const HOST_PORTS: [u32; 2] = [80, 443];
 
-struct Shared {
+struct Shared<'s> {
     hosts: Vec<Block>,
-    dns: Vec<IpAddr>,
-    gateways: HashSet<(IpAddr, u32)>,
+    dns: &'s Table<Listeners>,
+    gateways: Option<&'s Table<Gateways>>,
 }
 
-impl Shared {
-    fn of(state: &State, protocol: proto::Protocol) -> Self {
+impl<'s> Shared<'s> {
+    fn of(state: &'s State, protocol: proto::Protocol) -> Self {
         Self {
             hosts: state
                 .table::<Ranges>()
-                .in_order()
-                .filter(|range| range.r#use() == proto::RangeUse::Hosts)
+                .on::<RangeByUse>(&(proto::RangeUse::Hosts as i32))
                 .flat_map(|range| range.blocks.iter())
                 .filter_map(|block| Block::parse(block))
                 .collect(),
-            dns: state
-                .table::<Listeners>()
-                .in_order()
-                .filter_map(|listener| listener.dns.as_ref())
-                .filter_map(|dns| dns.address.parse().ok())
-                .collect(),
-            gateways: gateways(state, protocol).collect(),
+            dns: state.table::<Listeners>(),
+            gateways: gateways(state, protocol),
         }
     }
 
     fn keeps(&self, address: IpAddr, port: u32) -> bool {
         let hosts = self.hosts.iter().any(|block| block.contains(address));
-        let dns = self.dns.contains(&address);
+        let dns = self.dns.count::<ListenerByAddress>(&address) > 0;
         (hosts && HOST_PORTS.contains(&port))
             || (dns && port == DNS_PORT)
-            || ((hosts || dns) && self.gateways.contains(&(address, port)))
+            || ((hosts || dns) && gateway_on(self.gateways, address, port))
     }
 }
 
-fn gateways(state: &State, protocol: proto::Protocol) -> impl Iterator<Item = (IpAddr, u32)> + '_ {
-    state
-        .table::<Gateways>()
-        .in_order()
-        .filter(move |_| protocol == proto::Protocol::Tcp)
-        .filter_map(|kept| kept.gateway.as_ref())
-        .filter_map(|gateway| Some((gateway.address.parse().ok()?, gateway.port)))
+fn gateways(state: &State, protocol: proto::Protocol) -> Option<&Table<Gateways>> {
+    (protocol == proto::Protocol::Tcp).then(|| state.table::<Gateways>())
 }
 
-fn taken(state: &State, protocol: proto::Protocol) -> HashSet<(IpAddr, u32)> {
-    let ports = state
-        .table::<Ports>()
-        .in_order()
-        .filter(|port| port.protocol() == protocol)
-        .filter_map(|port| Some((port.address.parse().ok()?, port.port)));
-    ports.chain(gateways(state, protocol)).collect()
+fn gateway_on(gateways: Option<&Table<Gateways>>, address: IpAddr, port: u32) -> bool {
+    gateways.is_some_and(|gateways| gateways.count::<GatewayByAddress>(&(address, port)) > 0)
+}
+
+/// Whether a port or a gateway of `protocol` already has `port` on
+/// `address`.
+struct InUse<'s> {
+    ports: &'s Table<Ports>,
+    gateways: Option<&'s Table<Gateways>>,
+    protocol: i32,
+}
+
+impl<'s> InUse<'s> {
+    fn of(state: &'s State, protocol: proto::Protocol) -> Self {
+        Self {
+            ports: state.table::<Ports>(),
+            gateways: gateways(state, protocol),
+            protocol: protocol as i32,
+        }
+    }
+
+    fn contains(&self, &(address, port): &(IpAddr, u32)) -> bool {
+        self.ports
+            .count::<PortByAddress>(&(address, port, self.protocol))
+            > 0
+            || gateway_on(self.gateways, address, port)
+    }
 }
 
 fn allocated(state: &State, ask: &proto::Allocation) -> Result<(String, u32), Refusal> {
@@ -299,7 +309,7 @@ fn allocated(state: &State, ask: &proto::Allocation) -> Result<(String, u32), Re
         .map(|text| Block::parse(text).ok_or_else(|| malformed("the range's address blocks")))
         .collect::<Result<Vec<_>, _>>()?;
     let wanted = Wanted::of(ask.port.as_ref(), range)?;
-    let taken = taken(state, ask.protocol());
+    let taken = InUse::of(state, ask.protocol());
     let shared = Shared::of(state, ask.protocol());
     let open = |address: IpAddr| {
         let (taken, shared) = (&taken, &shared);
@@ -356,9 +366,10 @@ fn nth(blocks: &[Block], mut index: u128) -> IpAddr {
 }
 
 fn holder(state: &State, address: &str) -> String {
+    let address = String::from(address);
     state
         .table::<Ranges>()
-        .in_order()
+        .by_in_order::<RangeByAddress>(&address..=&address)
         .flat_map(|range| range.held.iter())
         .find(|held| held.address == address)
         .map(|held| held.by.clone())
@@ -366,10 +377,10 @@ fn holder(state: &State, address: &str) -> String {
 }
 
 fn host_addresses(state: &State) -> Vec<IpAddr> {
+    let hosts = proto::RangeUse::Hosts as i32;
     state
         .table::<Ranges>()
-        .in_order()
-        .filter(|range| range.r#use() == proto::RangeUse::Hosts)
+        .by_in_order::<RangeByUse>(&hosts..=&hosts)
         .flat_map(|range| range.held.iter())
         .filter_map(|held| held.address.parse().ok())
         .collect()
@@ -913,9 +924,8 @@ pub(super) fn refresh_name_servers(state: &mut State, before: &[proto::Listener]
     for name in &names {
         let addresses: Vec<IpAddr> = state
             .table::<Listeners>()
-            .in_order()
+            .by_in_order::<ListenerByName>(name..=name)
             .filter_map(|listener| listener.dns.as_ref())
-            .filter(|dns| dns_name(&dns.name) == *name)
             .filter_map(|dns| dns.address.parse().ok())
             .collect();
         let Some(zone) = zone_of(state, name).map(|zone| zone.id.clone()) else {

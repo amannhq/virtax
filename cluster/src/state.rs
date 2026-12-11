@@ -167,8 +167,10 @@ pub use maps::{
 };
 pub use members::{MemberByMembership, MemberIndexes, Members, is_worker, member_name};
 pub use networks::{
-    GatewayByKey, GatewayByMachine, GatewayIndexes, Gateways, Listeners, Networks, PortByMachine,
-    PortIndexes, Ports, Ranges,
+    GatewayByAddress, GatewayByKey, GatewayByMachine, GatewayByRange, GatewayIndexes, Gateways,
+    ListenerByAddress, ListenerByName, ListenerIndexes, Listeners, Networks, PortByAddress,
+    PortByMachine, PortByRange, PortIndexes, Ports, RangeByAddress, RangeByHolder, RangeByUse,
+    RangeIndexes, Ranges,
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
 pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
