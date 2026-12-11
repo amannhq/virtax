@@ -410,8 +410,19 @@ fn answered(outcome: Outcome) -> proto::Member {
 
 #[test]
 fn a_member_written_in_place_is_answered_as_the_write_left_it() {
-    let mut state = State::default();
-    done(&applied(&mut state, join("w1", proto::NodeKind::Worker)));
+    let mut state = State::from(proto::State {
+        rules: 4,
+        ..Default::default()
+    });
+    done(&applied(
+        &mut state,
+        Change::Join(proto::JoinNode {
+            name: node("w1"),
+            at: String::from("10.0.0.9"),
+            kind: proto::NodeKind::Worker as i32,
+            applies: Some(proto::Applies { from: 1, to: 4 }),
+        }),
+    ));
     let dead = answered(applied(
         &mut state,
         Change::Health(proto::FoundHealth {
@@ -435,14 +446,32 @@ fn a_member_written_in_place_is_answered_as_the_write_left_it() {
         }),
     ));
     assert_eq!(sized.cpus, Some(12));
+    let held = answered(applied(
+        &mut state,
+        Change::NodeHeld(proto::NodeHeld {
+            node: node("w1"),
+            held: Some(String::from("a newer change")),
+        }),
+    ));
+    assert_eq!(held.held.as_deref(), Some("a newer change"));
+    let included = answered(applied(
+        &mut state,
+        Change::Include(proto::IncludeNode { node: node("w1") }),
+    ));
+    assert_eq!(included.placement(), proto::Placement::Included);
     let drained = answered(applied(
         &mut state,
         Change::Drain(proto::DrainNode { node: node("w1") }),
     ));
     assert_eq!(drained.membership(), proto::Membership::Drained);
+    let serving = answered(applied(
+        &mut state,
+        Change::Undrain(proto::UndrainNode { node: node("w1") }),
+    ));
+    assert_eq!(serving.membership(), proto::Membership::Serving);
     assert_eq!(
         state.table::<Members>().get(&node("w1")),
-        Some(&drained),
+        Some(&serving),
         "the answer is the row the state holds"
     );
 }
