@@ -67,13 +67,11 @@ fn collected_at_f18a98c6(held: &mut State, members: &HashSet<String>) -> Vec<Lay
         held.table::<Points>().clone(),
         held.table::<Taken>().clone(),
     );
-    let volumes = held.table::<Volumes>().clone();
+    let derived = held.derived().clone();
     let layers = held.table::<Layers>().clone();
-    let images = held.table::<crate::state::Images>().clone();
     let regions = held.table::<crate::state::Regions>().clone();
     let referenced = Referenced::of(Referrers {
-        volumes: &volumes,
-        images: &images,
+        derived: &derived,
         taken: &taken,
         regions: &regions,
         points: &points,
@@ -227,10 +225,8 @@ fn step(state: &mut State, change: Change, seen: &mut Seen, case: &str) {
         .in_order()
         .map(|row| row.hidden.clone())
         .collect();
-    let volumes = start.table::<Volumes>().clone();
     let referenced = Referenced::of(Referrers {
-        volumes: &volumes,
-        images: start.table::<crate::state::Images>(),
+        derived: start.derived(),
         taken: start.table::<Taken>(),
         regions: start.table::<crate::state::Regions>(),
         points: start.table::<Points>(),

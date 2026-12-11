@@ -13,9 +13,10 @@ use crate::proto::change::Change;
 use crate::proto::reported::Reported;
 use crate::state::table::{Has, Index};
 use crate::state::{
-    Derived, Held, ImageByLayer, Images, Kind, LayerRef, MakingByDigest, Makings, ReportedUpTo,
-    Rows, State, Table, Touched, UnmadeImage,
+    Derived, Held, ImageByLayer, Images, Kind, LayerKey, LayerRef, Layers, MakingByDigest, Makings,
+    ReportedUpTo, Rows, State, Table, Touched, UnmadeImage, Volumes,
 };
+use std::collections::BTreeSet;
 
 fn scanned<K: Kind, I: Index<K>>(table: &Table<K>) -> Vec<(I::Value, Vec<K::Key>)> {
     let mut by: BTreeMap<I::Value, Vec<K::Key>> = BTreeMap::new();
@@ -81,6 +82,36 @@ pub(super) fn follows<K: Held>(before: &State, after: &State, touched: &Touched,
     );
 }
 
+/// The disk layers the pool's collection counts as referred to are the ones
+/// a volume's chain or an image names, asked of every layer named or stored.
+fn disk_layers_counted(state: &State, what: &str) {
+    let mut named: BTreeSet<String> = state
+        .table::<Volumes>()
+        .in_order()
+        .flat_map(|volume| volume.chain.iter().map(|layer| layer.layer.clone()))
+        .collect();
+    named.extend(
+        state
+            .table::<Images>()
+            .in_order()
+            .map(|image| image.layer.clone()),
+    );
+    let stored = state.table::<Layers>().in_order().filter_map(|stored| {
+        match LayerKey::of(stored.layer.as_ref()) {
+            LayerKey::Disk(name) => Some(name),
+            _ => None,
+        }
+    });
+    let asked: BTreeSet<String> = named.iter().cloned().chain(stored).collect();
+    for layer in asked {
+        assert_eq!(
+            state.derived().refers_to_disk(&layer),
+            named.contains(&layer),
+            "{what}: the disk layer {layer} is counted as named exactly when a chain or an image names it"
+        );
+    }
+}
+
 fn applied(state: &mut State, change: Change, what: &str) -> Outcome {
     let _ = state.take_touched();
     let before = state.clone();
@@ -97,6 +128,7 @@ fn applied(state: &mut State, change: Change, what: &str) -> Outcome {
     follows::<Images>(&before, state, &noted.touched, what);
     follows::<Makings>(&before, state, &noted.touched, what);
     follows::<ReportedUpTo>(&before, state, &noted.touched, what);
+    disk_layers_counted(state, what);
     assert_eq!(
         before.encode(),
         kept,
@@ -487,4 +519,26 @@ fn looking_for_images_nothing_makes_reads_the_images_not_made_alone_however_many
         "the same reads with a hundred times the images made"
     );
     assert!(few.fits(4, 0), "{few:?}: no walk of the images");
+}
+
+#[test]
+fn settling_after_a_change_reads_the_images_it_touched_alone_however_many_there_are() {
+    let cost = |settled: u64| {
+        let mut state = State::default();
+        for at in 0..settled {
+            let Ok(_) = state.put::<Images>(image(&format!("sha256:{at:064x}"), &format!("l{at}")));
+        }
+        let _ = state.take_touched();
+        let Ok(_) = state.put::<Images>(proto::ImageLayer {
+            made: true,
+            ..image(&digest(15), "idle")
+        });
+        crate::state::cost_of(|| crate::apply::images::settle(&mut state))
+    };
+    let (few, many) = (cost(1_000), cost(100_000));
+    assert_eq!(
+        few, many,
+        "the same reads with a hundred times the images settled"
+    );
+    assert!(few.fits(8, 0), "{few:?}: no walk of the images");
 }

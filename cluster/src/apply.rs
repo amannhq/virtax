@@ -402,6 +402,8 @@ pub struct Noted {
 
 /// Applies `change` as [`apply_to`] does, and says what it came to: see [`Noted`].
 pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
+    #[cfg(debug_assertions)]
+    images::SETTLED_BEFORE.set(images::settled(state));
     let applied = match change.change {
         Some(change) => applied(state, change),
         None => Err(malformed("the change is empty")),
@@ -410,6 +412,8 @@ pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
         Ok(answer) => (Outcome::Done(answer), settle(state)),
         Err(refusal) => (Outcome::Refused(refusal), Collected::Nothing),
     };
+    #[cfg(debug_assertions)]
+    images::SETTLED_BEFORE.set(false);
     Noted {
         outcome,
         collected,

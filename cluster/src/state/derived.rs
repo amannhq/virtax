@@ -211,6 +211,16 @@ impl Derived {
     }
 }
 
+/// Every kind that refers to a disk layer feeds `layers` (volumes' chains
+/// and images), so a disk layer's count is whole and the pool's collection
+/// asks it.
+impl Derived {
+    /// Whether some volume's chain or some image names the disk layer `name`.
+    pub(crate) fn refers_to_disk(&self, name: &str) -> bool {
+        self.layers.holds(&LayerRef::Disk(String::from(name)))
+    }
+}
+
 /// Asked only by the state's own tests until every kind that refers to a
 /// stored layer feeds `layers`: before that a layer counted as referred to
 /// by no row may still be referred to by a kind not yet a table. The pull
