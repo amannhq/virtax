@@ -14,10 +14,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
     )?;
     no_state_field(&files)?;
+    let files = without_the_agreed_state(files);
     tonic_prost_build::configure()
         .generate_default_stubs(true)
         .compile_fds(files)?;
     Ok(())
+}
+
+/// The protocol's files without the agreed state, which hosted.proto's
+/// import of the cluster's protocol would otherwise generate here again,
+/// whole: only the protocol crate's type of it lacks the kinds held as
+/// tables, so it stays the only one (`virtax-cluster`'s source test).
+fn without_the_agreed_state(
+    mut files: protox::prost_reflect::prost_types::FileDescriptorSet,
+) -> protox::prost_reflect::prost_types::FileDescriptorSet {
+    for file in &mut files.file {
+        if file.package() == "virtax.cluster" {
+            file.message_type
+                .retain(|message| message.name() != "State");
+            file.source_code_info = None;
+        }
+    }
+    files
 }
 
 /// Refuses a field of type virtax.cluster.State in any message, and a

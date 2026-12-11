@@ -377,15 +377,51 @@ fn inherited(
 
 type Applied = Result<Answer, Refusal>;
 
+/// What [`apply`] takes: the generated agreed state alone, the rest of a
+/// state. Only that type is one. A [`State`] is not, though it reaches the
+/// rest through `Deref`: handed to `apply` it would be applied to as its
+/// rest with empty tables, every table read as empty.
+pub trait Rest: rest::Sealed {
+    fn rest(&mut self) -> &mut proto::State;
+}
+
+mod rest {
+    pub trait Sealed {}
+
+    impl Sealed for crate::proto::State {}
+}
+
+impl Rest for proto::State {
+    fn rest(&mut self) -> &mut proto::State {
+        self
+    }
+}
+
 /// Applies `change` to the rest of a state, the part outside every table,
 /// for tests and tools that hold only that. A node applies to the [`State`]
 /// it keeps, with [`apply_to`].
+///
+/// ```
+/// use virtax_cluster::{apply::apply, proto};
+/// let mut rest = proto::State::default();
+/// apply(&mut rest, proto::Change::default());
+/// ```
+///
+/// A [`State`] is refused where it is written, not applied to with its
+/// tables read as empty:
+///
+/// ```compile_fail
+/// use virtax_cluster::{apply::apply, proto, state::State};
+/// let mut state = State::from(proto::State::default());
+/// apply(&mut state, proto::Change::default());
+/// ```
 ///
 /// # Panics
 ///
 /// When the change writes a table: the rest has nowhere to keep it, so the
 /// caller has to hold a [`State`].
-pub fn apply(state: &mut proto::State, change: proto::Change) -> Outcome {
+pub fn apply<R: Rest>(state: &mut R, change: proto::Change) -> Outcome {
+    let state = state.rest();
     let mut held = State::from(std::mem::take(state));
     let _ = held.take_touched();
     let noted = apply_noting(&mut held, change);

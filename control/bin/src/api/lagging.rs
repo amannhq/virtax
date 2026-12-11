@@ -47,7 +47,7 @@ impl Agrees for Lagging {
         let mut leader = self.leader.lock().expect("leader");
         (self.crossing.lock().expect("crossing"))(&mut leader);
         let outcome = apply(
-            &mut leader,
+            &mut *leader,
             proto::Change {
                 change: Some(change),
             },
