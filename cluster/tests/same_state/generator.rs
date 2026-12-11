@@ -3057,6 +3057,8 @@ impl Log {
                 hostnames,
                 expires: self.later(90 * 86_400),
                 described: None,
+                certificate_read: Vec::new(),
+                key_read: Vec::new(),
             }));
         }
         for which in [issued.clone(), given.clone(), String::from("nocert")] {

@@ -1668,6 +1668,23 @@ pub(super) fn given_certificate(state: &mut State, change: proto::GivenCertifica
         .ok_or_else(|| malformed("the secret with the key"))?;
     secret_exists(state, &certificate)?;
     secret_exists(state, &key)?;
+    let holds = |secret: &model::SecretRef, read: &[u8]| {
+        read.is_empty()
+            || state
+                .table::<crate::state::Stores>()
+                .get(&secret.store)
+                .and_then(|kept| kept.sealed.get(&secret.name))
+                .is_some_and(|sealed| sealed.as_slice() == read)
+    };
+    if crate::rules::fifth(state)
+        && !(holds(&certificate, &change.certificate_read) && holds(&key, &change.key_read))
+    {
+        return Err(proto::NotACertificate {
+            certificate: Some(certificate),
+            key: Some(key),
+        }
+        .into());
+    }
     let hostnames = change
         .hostnames
         .iter()
