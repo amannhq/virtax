@@ -1115,3 +1115,64 @@ async fn a_disk_of_a_machine_that_ran_here_is_dropped_at_once_after_a_new_link()
     );
     coming.end().await;
 }
+
+/// The disk taken over for a machine switched here takes the machine's
+/// writes before anything of its held-still window is synced here.
+#[tokio::test]
+async fn the_disk_taken_over_takes_the_machine_s_writes_before_its_window_is_synced() {
+    let mut coming = coming_built(Some(built())).await;
+    let here = coming.here.clone();
+    coming.steps.watching(move || {
+        let resumed = here
+            .lock()
+            .unwrap()
+            .disks
+            .contains(&("resume", String::from("m.root")));
+        match resumed {
+            true => String::from("resumed"),
+            false => String::from("held"),
+        }
+    });
+    coming.sent().await;
+    prepared(&coming.processes).await;
+    coming
+        .client
+        .pushed(crate::proto::PushedRequest {
+            machine: "m".into(),
+            volume: "m.root".into(),
+            through: 0,
+            at: 0,
+            left: Some(crate::proto::DiskLeft {
+                live: "m.root.live".into(),
+                sequence: 0,
+                newest_slot: None,
+                newest_at: None,
+                ..Default::default()
+            }),
+            held: Vec::new(),
+        })
+        .await
+        .expect("the disk is read up to where it was let go");
+    coming.switched(Phase::Running);
+    coming.told_to_run().await;
+    until_steps(&coming, "the window ends", |steps| {
+        steps.contains(&durable::recording::Step::HeldStill(durable::Edge::Ends))
+    })
+    .await;
+    coming.windows();
+    assert!(
+        coming
+            .here
+            .lock()
+            .unwrap()
+            .disks
+            .contains(&("take over", String::from("m.root")))
+    );
+    assert_eq!(
+        coming.steps.first_sync_after_the_window().as_deref(),
+        Some("resumed"),
+        "{:?}",
+        coming.steps.watched()
+    );
+    coming.end().await;
+}

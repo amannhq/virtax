@@ -7,7 +7,7 @@ use super::State;
 use super::members::worker;
 use crate::proto;
 use crate::rules::fifth::raised;
-use crate::state::{Counters, Kind, Members, Taken};
+use crate::state::{Counters, Kind, Members, TakenOf as Taken};
 
 fn at(rules: u32) -> State {
     State::from(proto::State {

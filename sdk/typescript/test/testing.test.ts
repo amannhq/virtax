@@ -67,3 +67,20 @@ test("the fake answers an https:// endpoint too, so a test uses the endpoint a p
   expect((await client.network.create({ name: "over https" })).name).toBe("over https");
   expect(cluster.server.calls.map((call) => [call.method, call.authorization])).toEqual([["Network.Create", "Bearer key-1"]]);
 });
+
+test("a console asked of a machine that is gone is refused as missing, as control refuses it, and the fake goes on", async () => {
+  cluster = await control();
+  client = await connect({ endpoint: "api.virtax.example", apiKey: "key-1" });
+  const machine = await machineOn(client);
+  await client.machine.stop(machine, { force: true });
+  await client.machine.remove(machine);
+  const refused = await (async () => {
+    const serial = await client!.machine.console(machine);
+    for await (const _ of serial.output) break;
+  })().then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  expect(refused).toMatchObject({ failure: { class: "missing", code: "no-such-machine", machine: machine.id } });
+  expect(await client.machine.list()).toEqual([]);
+});

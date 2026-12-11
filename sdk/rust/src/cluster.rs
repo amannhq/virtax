@@ -4,6 +4,8 @@ use virtax_client::api::cluster as api;
 
 use crate::Error;
 use crate::client::Client;
+use crate::ids::NodeName;
+use crate::units::Bytes;
 
 /// The rules a build can apply changes by: every one from `from`, the oldest it still knows, to `to`, the newest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +15,21 @@ pub struct Applies {
     pub from: u32,
     /// The newest rules it knows.
     pub to: u32,
+}
+
+impl Applies {
+    /// Every rule from `from` to `to`.
+    #[must_use]
+    pub const fn new(from: u32, to: u32) -> Self {
+        Self { from, to }
+    }
+
+    pub(crate) fn wire(self) -> virtax_cluster_proto::Applies {
+        virtax_cluster_proto::Applies {
+            from: self.from,
+            to: self.to,
+        }
+    }
 }
 
 /// A node that holds a raise of the rules back.
@@ -52,7 +69,7 @@ pub struct Version {
     pub raise: Option<Raise>,
 }
 
-fn applies(wire: virtax_cluster_proto::Applies) -> Applies {
+pub(crate) fn applies(wire: virtax_cluster_proto::Applies) -> Applies {
     Applies {
         from: wire.from,
         to: wire.to,
@@ -81,7 +98,127 @@ impl Version {
     }
 }
 
+/// One volume of the pool, such as an NVMe over TCP volume, as the cluster's state has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PoolVolumeSeen {
+    /// The volume's name, as the configuration names it.
+    pub volume: String,
+    /// How large it is, as the workers see it.
+    pub size: Bytes,
+    /// How much of it layers hold: the disks' and the memory that is kept in it.
+    pub used: Bytes,
+    /// How much of it is handed to workers to write in, used or not.
+    pub handed: Bytes,
+    /// The same, for each worker that has been handed some of it.
+    pub by: Vec<SeenBy>,
+}
+
+/// How much of a pool volume one worker has been handed, and how much of that layers hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SeenBy {
+    /// The worker.
+    pub node: NodeName,
+    /// How much it has been handed.
+    pub handed: Bytes,
+    /// How much of that layers hold.
+    pub used: Bytes,
+}
+
+/// The pool: every volume of it, and how much of it is kept for what is new: [`Client::pool`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Pool {
+    /// Every volume, in the order of their names.
+    pub volumes: Vec<PoolVolumeSeen>,
+    /// How much of the pool is kept for what is new.
+    pub reserve: Bytes,
+}
+
+/// What the cluster as a whole has and uses, added up from its nodes and its pool: [`Client::totals`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Totals {
+    /// The workers that are members.
+    pub workers: u32,
+    /// The machines there are, in any phase.
+    pub machines: u32,
+    /// The processors of all workers, as far as they have said.
+    pub cpus: u64,
+    /// The memory of all workers.
+    pub memory: Bytes,
+    /// The memory in use on all workers, as they last said.
+    pub memory_used: Bytes,
+    /// The size of every volume of the pool.
+    pub pool: Bytes,
+    /// How much of the pool layers hold.
+    pub pool_used: Bytes,
+}
+
 impl Client {
+    /// How much of the pool is kept for what is new, and every volume of it with how much is used and handed out,
+    /// and to which worker.
+    ///
+    /// # Errors
+    ///
+    /// When the control API cannot answer.
+    pub async fn pool(&self) -> Result<Pool, Error> {
+        let answer = self
+            .services
+            .cluster
+            .clone()
+            .pool(api::PoolRequest {})
+            .await?
+            .into_inner();
+        Ok(Pool {
+            volumes: answer
+                .volumes
+                .into_iter()
+                .map(|volume| PoolVolumeSeen {
+                    volume: volume.volume,
+                    size: Bytes::new(volume.size),
+                    used: Bytes::new(volume.used),
+                    handed: Bytes::new(volume.handed),
+                    by: volume
+                        .by
+                        .into_iter()
+                        .map(|by| SeenBy {
+                            node: by.node.into(),
+                            handed: Bytes::new(by.handed),
+                            used: Bytes::new(by.used),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            reserve: Bytes::new(answer.reserve),
+        })
+    }
+
+    /// What the cluster as a whole has and uses.
+    ///
+    /// # Errors
+    ///
+    /// When the control API cannot answer.
+    pub async fn totals(&self) -> Result<Totals, Error> {
+        let totals = self
+            .services
+            .cluster
+            .clone()
+            .totals(api::TotalsRequest {})
+            .await?
+            .into_inner();
+        Ok(Totals {
+            workers: totals.workers,
+            machines: totals.machines,
+            cpus: totals.cpus,
+            memory: Bytes::new(totals.memory),
+            memory_used: Bytes::new(totals.memory_used),
+            pool: Bytes::new(totals.pool),
+            pool_used: Bytes::new(totals.pool_used),
+        })
+    }
+
     /// Which build the cluster runs, and which rules it applies changes by, with what holds a raise back.
     pub async fn version(&self) -> Result<Version, Error> {
         let answer = self

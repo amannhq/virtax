@@ -17,6 +17,7 @@
 
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 
+#[allow(dead_code, reason = "the harness's adapter, of which this uses a part")]
 #[path = "same_state/adapter.rs"]
 mod adapter;
 #[path = "same_state/canonical.rs"]
@@ -436,7 +437,7 @@ fn a_log_raised_to_the_fifth_rules_at_any_step_gives_what_it_gives_at_the_fourth
             .iter()
             .map(|seed| {
                 scope.spawn(move || {
-                    let changes: Vec<proto::Change> = generator::generated(*seed, steps(*seed))
+                    let changes: Vec<proto::Change> = generator::generated(*seed, steps(*seed), 4)
                         .iter()
                         .map(|change| lifted::lifted(&compared.pool, change, BELOW))
                         .collect();
@@ -510,7 +511,7 @@ fn a_log_raised_to_the_fifth_rules_at_any_step_gives_what_it_gives_at_the_fourth
 fn the_two_runs_part_where_the_raised_one_differs() {
     let compared = Compared::new();
     let seed = 1;
-    let changes: Vec<proto::Change> = generator::generated(seed, 40)
+    let changes: Vec<proto::Change> = generator::generated(seed, 40, BELOW)
         .iter()
         .map(|change| lifted::lifted(&compared.pool, change, BELOW))
         .collect();

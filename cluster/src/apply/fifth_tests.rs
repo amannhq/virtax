@@ -18,11 +18,14 @@ fn volume(name: &str, open: Option<&str>, held: Option<&str>) -> proto::Volume {
 }
 
 fn at(rules: u32, volumes: Vec<proto::Volume>) -> State {
-    State::from(proto::State {
-        rules,
+    crate::apply::state_of(
+        State::from(proto::State {
+            rules,
+            ..Default::default()
+        }),
         volumes,
-        ..Default::default()
-    })
+        Vec::new(),
+    )
 }
 
 /// A machine whose boot disk d-b is open on w2 and whose other disk d-a is
@@ -101,14 +104,16 @@ fn a_range_taken_by_several_networks_names_the_first_by_key_from_the_fifth_rules
         ..Default::default()
     };
     let named = |rules: u32| -> Option<String> {
-        let state = State::from(proto::State {
+        let mut state = State::from(proto::State {
             rules,
-            networks: vec![
-                network("net_z", "10.0.0.0/16"),
-                network("net_a", "10.0.0.0/24"),
-            ],
             ..Default::default()
         });
+        for made in [
+            network("net_z", "10.0.0.0/16"),
+            network("net_a", "10.0.0.0/24"),
+        ] {
+            let Ok(_) = state.put::<crate::state::Networks>(made);
+        }
         range_free(&state, "10.0.0.0/20")
             .err()
             .and_then(|refusal| refusal.decode::<model::RangeTaken>().ok())

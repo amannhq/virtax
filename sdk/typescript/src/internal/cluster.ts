@@ -2,7 +2,7 @@ import type { Cancel, Described, KeyId, Matching, NodeName, Ref, ServiceName } f
 import type { Machine } from "../machine.js";
 import type { Applies, Cluster, Health, Membership, Node, NodeKind, Nodes, Pool, Totals, Version } from "../node.js";
 import type { ClusterEvent, Events } from "../events.js";
-import type { Access, ApiKey, Person } from "../access.js";
+import type { Access, ApiKey, Person, Session } from "../access.js";
 import type { GuestService, GuestServices, Hook, HostService, HostServices } from "../services.js";
 import { VirtaxError } from "../errors.js";
 import { describing, described, matching, present, ref, time, timestamp, word } from "./convert.js";
@@ -291,6 +291,29 @@ function keyOut(wire: W): ApiKey {
 
 export class Access$ implements Access {
   constructor(private readonly wire: Wire) {}
+
+  async provider(): Promise<string> {
+    return (await this.wire.unary("Access", "Provider", {}))["issuer"];
+  }
+
+  async begin(): Promise<{ attempt: string; at: string }> {
+    const begun = await this.wire.unary("Access", "Begin", {});
+    return { attempt: begun["attempt"], at: begun["at"] };
+  }
+
+  async finish(attempt: string, answer: string): Promise<Session> {
+    const session = await this.wire.unary("Access", "Finish", { attempt, answer });
+    return { token: session["token"], person: personOut(session["person"]), until: time(session["until"]) };
+  }
+
+  async pairing(code: string): Promise<{ what?: string; since: Date }> {
+    const waiting = await this.wire.unary("Access", "Pairing", { code });
+    return { ...(waiting["what"] ? { what: waiting["what"] } : {}), since: time(waiting["since"]) };
+  }
+
+  async getKey(key: Ref<ApiKey>): Promise<ApiKey> {
+    return keyOut(await this.wire.unary("Access", "GetKey", { key: inward("key", ref(key)) }));
+  }
 
   async me(): Promise<{ person: Person; with: "session" | KeyId }> {
     const answer = await this.wire.unary("Access", "Me", {});

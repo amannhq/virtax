@@ -36,10 +36,14 @@ fn cluster(rules: u32, applies: proto::Applies) -> State {
         },
         [worker("w1", applies), worker("w2", applies)],
     );
-    state
-        .control_builds
-        .insert(String::from("ctl-0"), String::from("b"));
-    state.control_applies.insert(String::from("ctl-0"), applies);
+    let _ = state.put::<crate::state::ControlBuilds>(crate::state::ControlBuild::new(
+        String::from("ctl-0"),
+        String::from("b"),
+    ));
+    let _ = state.put::<crate::state::ControlApplies>(crate::state::ControlApplied::new(
+        String::from("ctl-0"),
+        applies,
+    ));
     state
 }
 

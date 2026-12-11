@@ -22,7 +22,10 @@ impl Service for Api {
     ) -> Result<Response<PublicPort>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        crate::limits::asked(request.port.as_ref())?;
+        crate::limits::pointed(request.to.as_ref().map(|to| to.port))?;
         crate::limits::from(request.from.as_ref())?;
+        crate::limits::blocks(request.from.as_ref())?;
         let range = config(self.range(&request.range)?);
         self.propose(Change::AllocatePort(AllocatePort {
             id: new_id(Kind::Port)?,
@@ -46,9 +49,8 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         self.state()
-            .ports
-            .iter()
-            .find(|port| port.id == request.port)
+            .table::<virtax_cluster::state::Ports>()
+            .get(&request.port)
             .cloned()
             .map(Response::new)
             .ok_or_else(|| refused(&NoSuchPort { port: request.port }))
@@ -58,24 +60,7 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         Ok(Response::new(ListAnswer {
-            ports: self
-                .state()
-                .ports
-                .iter()
-                .filter(|&port| {
-                    request
-                        .range
-                        .as_ref()
-                        .is_none_or(|range| *range == port.range)
-                })
-                .filter(|&port| {
-                    request.machine.as_ref().is_none_or(|machine| {
-                        port.to.as_ref().is_some_and(|to| to.machine == *machine)
-                    })
-                })
-                .filter(|port| matches(*port, request.matching.as_ref()))
-                .cloned()
-                .collect(),
+            ports: listed(&self.state(), &request),
         }))
     }
 
@@ -96,6 +81,7 @@ impl Service for Api {
     async fn point(&self, request: Request<PointRequest>) -> Result<Response<PublicPort>, Status> {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
+        crate::limits::pointed(request.to.as_ref().map(|to| to.port))?;
         self.propose(Change::PointPort(PointPort {
             port: request.port,
             to: request.to,
@@ -108,6 +94,7 @@ impl Service for Api {
         let request = request.into_inner();
         crate::given::Given::given(&request)?;
         crate::limits::from(request.from.as_ref())?;
+        crate::limits::blocks(request.from.as_ref())?;
         self.propose(Change::AllowPort(AllowPort {
             port: request.port,
             from: request.from,
@@ -131,3 +118,33 @@ impl Service for Api {
             })
     }
 }
+
+/// The ports a list answers, in the order they were allocated.
+fn listed(state: &virtax_cluster::state::State, request: &ListRequest) -> Vec<PublicPort> {
+    use virtax_cluster::state::{PortByMachine, PortByRange, Ports};
+    let ports = state.table::<Ports>();
+    let found: Box<dyn Iterator<Item = &PublicPort>> = match (&request.machine, &request.range) {
+        (Some(machine), _) => Box::new(ports.by_in_order::<PortByMachine>(machine..=machine)),
+        (None, Some(range)) => Box::new(ports.by_in_order::<PortByRange>(range..=range)),
+        (None, None) => Box::new(ports.in_order()),
+    };
+    found
+        .filter(|&port| {
+            request
+                .range
+                .as_ref()
+                .is_none_or(|range| *range == port.range)
+        })
+        .filter(|&port| {
+            request
+                .machine
+                .as_ref()
+                .is_none_or(|machine| port.to.as_ref().is_some_and(|to| to.machine == *machine))
+        })
+        .filter(|port| matches(*port, request.matching.as_ref()))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod listed_tests;
