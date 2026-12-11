@@ -362,6 +362,13 @@ pub fn exec_start(start: Option<&inside::ExecStart>) -> Result<(), Status> {
     some_filled(exec.user.as_ref(), &at.then("user"))
 }
 
+pub fn join_start(start: Option<&inside::JoinStart>) -> Result<(), Status> {
+    let start = given(start, &of("start"))?;
+    let at = of("start");
+    filled(&start.machine, &at.then("machine"))?;
+    filled(&start.exec, &at.then("exec"))
+}
+
 /// What is typed into an exec after its opening: a message that says
 /// nothing, or an end that is not one, ends the call.
 pub fn typed(typed: &inside::Typed) -> Result<&inside::typed::Typed, Status> {
