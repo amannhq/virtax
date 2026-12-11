@@ -114,37 +114,95 @@ function limited(described: W | null | undefined): void {
   }
 }
 
-function pem(bytes: Uint8Array): { label: string; der: Buffer } | undefined {
+function pems(bytes: Uint8Array): { label: string; der: Buffer }[] | undefined {
   const lines = new TextDecoder().decode(bytes).split(/\r?\n/);
-  const begin = lines.findIndex((line) => line.startsWith("-----BEGIN "));
-  if (begin < 0) return undefined;
-  const end = lines.findIndex((line, at) => at > begin && line.startsWith("-----END "));
-  if (end < 0) return undefined;
-  const body = lines.slice(begin + 1, end).join("").trim();
-  if (body.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(body)) return undefined;
-  return { label: lines[begin]!.slice("-----BEGIN ".length).replace(/-+$/, ""), der: Buffer.from(body, "base64") };
+  const found: { label: string; der: Buffer }[] = [];
+  for (let at = 0; at < lines.length; at += 1) {
+    if (!lines[at]!.startsWith("-----BEGIN ")) continue;
+    const label = lines[at]!.slice("-----BEGIN ".length).replace(/-+\s*$/, "");
+    const end = lines.findIndex((line, after) => after > at && line.startsWith(`-----END ${label}-----`));
+    if (end < 0) return undefined;
+    const body = lines.slice(at + 1, end).join("").trim();
+    if (body.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(body)) return undefined;
+    found.push({ label, der: Buffer.from(body, "base64") });
+    at = end;
+  }
+  return found;
 }
 
-/** A private key as the ingress loads it (rustls on ring): RSA of 2048 to 8192 bits, ECDSA on P-256 or P-384, or Ed25519. */
+type Tlv = { tag: number; body: number; end: number };
+
+function tlv(der: Buffer, at: number): Tlv | undefined {
+  if (at + 2 > der.length) return undefined;
+  let length = der[at + 1]!;
+  let body = at + 2;
+  if (length & 0x80) {
+    const count = length & 0x7f;
+    if (count < 1 || count > 4 || body + count > der.length) return undefined;
+    length = 0;
+    for (let byte = 0; byte < count; byte += 1) length = length * 256 + der[body + byte]!;
+    body += count;
+  }
+  return body + length > der.length ? undefined : { tag: der[at]!, body, end: body + length };
+}
+
+function inside(der: Buffer, of: Tlv): Tlv[] {
+  const parts: Tlv[] = [];
+  for (let at = of.body; at < of.end; ) {
+    const part = tlv(der, at);
+    if (part === undefined) return [];
+    parts.push(part);
+    at = part.end;
+  }
+  return parts;
+}
+
+/** An EC private key (SEC1) that names its curve, when it says one, and holds its public key. */
+function ecHeld(der: Buffer, of: Tlv | undefined): boolean {
+  if (of?.tag !== 0x30) return false;
+  const parts = inside(der, of);
+  const curve = parts.find((part) => part.tag === 0xa0);
+  if (curve !== undefined && inside(der, curve)[0]?.tag !== 0x06) return false;
+  return parts.some((part) => part.tag === 0xa1);
+}
+
+/** Whether an EC key names its curve and holds its public key, in PKCS#8 or SEC1. */
+function ecNamedAndHeld(der: Buffer, pkcs8: boolean): boolean {
+  if (!pkcs8) return ecHeld(der, tlv(der, 0));
+  const top = tlv(der, 0);
+  if (top?.tag !== 0x30) return false;
+  const [, algorithm, key] = inside(der, top);
+  if (algorithm?.tag !== 0x30 || key?.tag !== 0x04) return false;
+  if (inside(der, algorithm)[1]?.tag !== 0x06) return false;
+  return ecHeld(der, tlv(der, key.body));
+}
+
+const keyTypes: Record<string, "pkcs8" | "pkcs1" | "sec1"> = { "PRIVATE KEY": "pkcs8", "RSA PRIVATE KEY": "pkcs1", "EC PRIVATE KEY": "sec1" };
+
+/** The key of a given pair, as the spec's "a certificate made elsewhere is taken only as every ingress node can serve it" (ingress/certificates.ts) says: the first key block, of a kind it names. */
 function servedKey(key: Uint8Array): KeyObject | undefined {
+  const block = pems(key)?.find((one) => keyTypes[one.label] !== undefined);
+  if (block === undefined) return undefined;
+  const type = keyTypes[block.label]!;
   let loaded: KeyObject;
   try {
-    loaded = createPrivateKey({ key: Buffer.from(key), format: "pem" });
+    loaded = createPrivateKey({ key: block.der, format: "der", type });
   } catch {
     return undefined;
   }
   const details = loaded.asymmetricKeyDetails ?? {};
   const served =
-    (loaded.asymmetricKeyType === "rsa" && (details.modulusLength ?? 0) >= 2048 && (details.modulusLength ?? 0) <= 8192) ||
-    (loaded.asymmetricKeyType === "ec" && ["prime256v1", "secp384r1"].includes(details.namedCurve ?? "")) ||
-    loaded.asymmetricKeyType === "ed25519";
+    (loaded.asymmetricKeyType === "rsa" && type !== "sec1" && (details.modulusLength ?? 0) >= 2048 && (details.modulusLength ?? 0) <= 4096) ||
+    (loaded.asymmetricKeyType === "ec" && type !== "pkcs1" && ["prime256v1", "secp384r1"].includes(details.namedCurve ?? "") && ecNamedAndHeld(block.der, type === "pkcs8")) ||
+    (loaded.asymmetricKeyType === "ed25519" && type === "pkcs8");
   return served ? loaded : undefined;
 }
 
+/** A given pair as the spec says the ingress serves it: the certificate is the first block labelled CERTIFICATE, any other block passed over; its key is the certificate's own. */
 function readCertificate(certificate: Uint8Array, key: Uint8Array): { hostnames: string[]; expires: number } | undefined {
   const own = servedKey(key);
   if (own === undefined) return undefined;
-  const der = pem(certificate)?.der;
+  const der = pems(certificate)?.find((one) => one.label === "CERTIFICATE")?.der;
   if (der === undefined) return undefined;
   let parsed: X509Certificate;
   try {
