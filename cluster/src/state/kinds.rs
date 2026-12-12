@@ -6,7 +6,7 @@ use prost::Message;
 use prost::encoding::{WireType, decode_key, encoded_len_varint, key_len};
 
 use super::State;
-use super::access::{Attempts, Challenges, OwnNames, Pairings, Sessions};
+use super::access::{Attempts, Challenges, OwnNames, Pairings, People, Sessions};
 use super::derived::{Derived, LayerRef};
 use super::disks::Disks;
 use super::hosts_secrets_regions::{
@@ -252,6 +252,7 @@ held!(
     taken: Table<Taken>,
     regions: Table<Regions>,
     sessions: Table<Sessions>,
+    people: Table<People>,
     attempts: Table<Attempts>,
     pairings: Table<Pairings>,
     making: Table<Makings>,

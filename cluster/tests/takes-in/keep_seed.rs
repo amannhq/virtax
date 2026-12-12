@@ -1,14 +1,15 @@
 //! Written into the tree of the build before by cluster/tests/takes-in/make
 //! as an example of its own: that build's node keeps the run of a
 //! same_state seed, through its own `Log` and `Machine`. The seed's start is
-//! installed as a snapshot at index 1, the first APPLIED changes are applied
+//! installed as a snapshot at index 1 with a membership of three voters, the
+//! log purged to it, as raft does after a snapshot, the first APPLIED changes are applied
 //! and the state kept there (as a node keeps before a snapshot of it), and
 //! every change is in the log and committed, so a start after it replays the
 //! rest. MODE then: `plain`, nothing more; `aside`, a snapshot at rules 5,
 //! which no build applies, is sent to the node at the kept index, and the
 //! node sets it aside; `worker`, the keep of a worker, a learner: the leader
 //! (a node of its own, beside it) applies a membership of three voters with
-//! worker-0 a learner and the first half of the APPLIED changes, and sends
+//! worker-0 a learner and the first SENT of the APPLIED changes, and sends
 //! its snapshot; worker-0 installs it, its log begins after it with a second
 //! membership, and it applies and keeps up to APPLIED.
 //!
@@ -48,7 +49,7 @@ async fn main() -> std::io::Result<()> {
     let mode = args[3].as_str();
     let out = std::path::PathBuf::from(&args[4]);
     std::fs::create_dir_all(&out)?;
-    let changes = generator::generated(seed, 1_500);
+    let changes = generator::generated(seed, 1_500, rules);
     let entries = || {
         changes.iter().enumerate().map(|(at, change)| {
             EntryOf::<Types>::new_normal(
@@ -63,6 +64,7 @@ async fn main() -> std::io::Result<()> {
     };
     if mode == "worker" {
         worker(seed, rules, applied, &changes, &out).await?;
+        ended(&out).await?;
         println!(
             "kept seed {seed} rules {rules} mode {mode}: {} changes in the log, {applied} applied",
             changes.len()
@@ -73,11 +75,12 @@ async fn main() -> std::io::Result<()> {
     let mut machine = Machine::open(&out.join("state.sqlite"), &mut log).await?;
     let meta = SnapshotMetaOf::<Types> {
         last_log_id: Some(id(1)),
-        last_membership: Default::default(),
+        last_membership: openraft::StoredMembership::new(Some(id(1)), membership(&[])),
     };
     machine
         .install_snapshot(&meta, generator::start(rules, seed))
         .await?;
+    log.purge(id(1)).await?;
     let all: Vec<_> = entries().collect();
     let last = all.last().map(|entry| entry.log_id).expect("entries");
     log.append(all, IOFlushed::noop()).await?;
@@ -95,16 +98,20 @@ async fn main() -> std::io::Result<()> {
         "aside" => {
             let meta = SnapshotMetaOf::<Types> {
                 last_log_id: Some(id(applied as u64 + 1)),
-                last_membership: Default::default(),
+                last_membership: openraft::StoredMembership::new(Some(id(1)), membership(&[])),
             };
             machine
                 .install_snapshot(&meta, generator::start(5, seed))
                 .await?;
+            log.purge(id(applied as u64 + 1)).await?;
         }
         other => panic!("no mode {other}"),
     }
     drop(machine);
     drop(log);
+    if mode == "plain" {
+        ended(&out).await?;
+    }
     println!(
         "kept seed {seed} rules {rules} mode {mode}: {} changes in the log, {applied} applied",
         changes.len()
@@ -134,6 +141,10 @@ fn membership(learners: &[&str]) -> openraft::type_config::alias::MembershipOf<T
     openraft::Membership::new(vec![voters], nodes).expect("a membership")
 }
 
+/// The changes in the leader's snapshot that a worker joins by: early, so
+/// that the worker's own replay from its base covers nearly all of the run.
+const SENT: usize = 100;
+
 async fn worker(
     seed: u64,
     rules: u32,
@@ -141,7 +152,7 @@ async fn worker(
     changes: &[proto::Change],
     out: &std::path::Path,
 ) -> std::io::Result<()> {
-    let half = applied / 2;
+    let half = SENT.min(applied);
     let normal = |index: u64, change: &proto::Change| {
         EntryOf::<Types>::new_normal(
             id(index),
@@ -221,4 +232,36 @@ async fn worker(
     }
     machine.get_current_snapshot().await?;
     Ok(())
+}
+
+fn copied(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let path = entry?.path();
+        let target = to.join(path.file_name().expect("a name"));
+        if path.is_dir() {
+            copied(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Beside the keep, `end.state`: the state this build's node comes to when
+/// it starts on the keep and replays its whole log, as the snapshot it sends.
+async fn ended(out: &std::path::Path) -> std::io::Result<()> {
+    let end = out.with_extension("end");
+    copied(out, &end)?;
+    let state = {
+        let mut log = Log::open(&end.join("log"))?;
+        let mut machine = Machine::open(&end.join("state.sqlite"), &mut log).await?;
+        machine
+            .get_current_snapshot()
+            .await?
+            .expect("a state")
+            .snapshot
+    };
+    std::fs::remove_dir_all(&end)?;
+    std::fs::write(out.parent().expect("a parent").join("end.state"), state)
 }

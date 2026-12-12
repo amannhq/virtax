@@ -262,7 +262,7 @@ async fn a_snapshot_a_held_node_cannot_follow_is_set_aside_told_as_applied_and_i
             .expect("applied");
         let (meta, bytes) = snapshot_at(10, 2);
         machine
-            .install_snapshot(&meta, bytes)
+            .install_snapshot(&meta, bytes.into())
             .await
             .expect("a snapshot it cannot follow is taken, set aside");
         assert!(
@@ -393,7 +393,7 @@ async fn a_raft_node_whose_snapshot_was_set_aside_and_its_log_purged_starts_agai
             .expect("applied up to 5: the snapshot at 10 comes from ahead of it");
         let (meta, bytes) = snapshot_at(10, 2);
         machine
-            .install_snapshot(&meta, bytes)
+            .install_snapshot(&meta, bytes.into())
             .await
             .expect("set aside");
         log.purge(id(10))
@@ -513,7 +513,7 @@ async fn a_replay_of_a_copy_with_a_snapshot_set_aside_says_it_starts_from_that_s
         machine.keep().expect("kept at 1, the replay base");
         let (meta, bytes) = snapshot_at(10, 2);
         machine
-            .install_snapshot(&meta, bytes)
+            .install_snapshot(&meta, bytes.into())
             .await
             .expect("set aside by a build that cannot follow it");
         assert!(machine.set_aside.is_some());

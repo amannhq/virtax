@@ -320,3 +320,155 @@ fn a_dns_port_is_given_where_no_listener_is() {
     ));
     assert_eq!(port.port, 53);
 }
+
+struct Draws(u64);
+
+impl Draws {
+    fn below(&mut self, below: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % below as u64) as usize
+    }
+}
+
+fn drawn_hold(draws: &mut Draws) -> proto::HoldAddresses {
+    const NODES: [&str; 3] = ["ctl-0", "ctl-1", "ingress-0"];
+    const RANGES: [&str; 4] = ["public", "web", "edge", "spare"];
+    const USES: [proto::RangeUse; 2] = [proto::RangeUse::Hosts, proto::RangeUse::Ports];
+    let node = NODES[draws.below(NODES.len())];
+    let held = (0..draws.below(9))
+        .map(|_| proto::RangeHeld {
+            range: String::from(RANGES[draws.below(RANGES.len())]),
+            address: format!("198.51.100.{}", draws.below(6)),
+            r#use: USES[draws.below(USES.len())] as i32,
+            blocks: vec![format!("198.51.100.0/{}", 24 + draws.below(2))],
+            only: match draws.below(2) {
+                0 => Vec::new(),
+                _ => vec![span(20_000, 20_000 + draws.below(100) as u32)],
+            },
+        })
+        .collect();
+    let dns = (draws.below(3) == 0).then(|| proto::Dns {
+        address: format!("198.51.100.{}", draws.below(6)),
+        name: format!("ns.{node}.example.com"),
+    });
+    proto::HoldAddresses {
+        node: String::from(node),
+        held,
+        dns,
+    }
+}
+
+#[test]
+fn a_holding_leaves_the_state_a_write_per_address_left() {
+    for seed in [7_u64, 29, 141, 2_026] {
+        let mut draws = Draws(seed);
+        let mut gathered = State::default();
+        let mut per_address = State::default();
+        for step in 0..300 {
+            let hold = drawn_hold(&mut draws);
+            let one = hold_addresses(&mut gathered, hold.clone());
+            let other = held_per_address(&mut per_address, hold);
+            assert_eq!(one, other, "seed {seed}, step {step}");
+            assert_eq!(
+                gathered.encode(),
+                per_address.encode(),
+                "seed {seed}, step {step}"
+            );
+        }
+        let ranges = gathered.table::<Ranges>().in_order().count();
+        let holders = gathered
+            .table::<Ranges>()
+            .in_order()
+            .map(|range| range.held.len())
+            .sum::<usize>();
+        assert!(ranges == 4 && holders > 0, "seed {seed}: {ranges} ranges");
+    }
+}
+
+#[test]
+fn a_holding_writes_each_range_it_changes_once() {
+    let mut state = shared(false);
+    let held = (0..40)
+        .map(|at| proto::RangeHeld {
+            range: String::from(["public", "web"][at % 2]),
+            address: format!("198.51.100.{at}"),
+            r#use: proto::RangeUse::Hosts as i32,
+            blocks: vec![String::from("198.51.100.0/24")],
+            only: Vec::new(),
+        })
+        .collect();
+    let hold = proto::HoldAddresses {
+        node: String::from("ingress-0"),
+        held,
+        dns: None,
+    };
+    let nothing = proto::HoldAddresses {
+        node: String::from("ingress-1"),
+        held: Vec::new(),
+        dns: None,
+    };
+    let listener = crate::state::cost_of(|| {
+        let held = hold_addresses(&mut state.clone(), nothing);
+        assert!(held.is_ok(), "{held:?}");
+    });
+    let cost = crate::state::cost_of(|| {
+        let held = hold_addresses(&mut state, hold.clone());
+        assert!(held.is_ok(), "{held:?}");
+    });
+    assert_eq!(cost.written, listener.written + 2, "{cost:?}");
+    let again = crate::state::cost_of(|| {
+        let held = hold_addresses(&mut state, hold);
+        assert!(held.is_ok(), "{held:?}");
+    });
+    assert_eq!(again.written, listener.written, "{again:?}");
+}
+
+fn held_per_address(state: &mut State, hold: proto::HoldAddresses) -> Applied {
+    given(&hold.node, "the node that holds the addresses")?;
+    let before = listeners(state);
+    state.delete::<Listeners>(&hold.node);
+    if let Some(dns) = hold.dns {
+        let Ok(_) = state.put::<Listeners>(proto::Listener {
+            node: hold.node.clone(),
+            dns: Some(dns),
+        });
+    }
+    public::refresh_name_servers(state, &before);
+    let letting_go: Vec<String> = state
+        .table::<Ranges>()
+        .in_order()
+        .filter(|range| range.held.iter().any(|held| held.by == hold.node))
+        .map(|range| range.name.clone())
+        .collect();
+    for name in &letting_go {
+        let _ = state.update::<Ranges, ()>(name, |range| {
+            range.held.retain(|held| held.by != hold.node);
+        });
+    }
+    for held in hold.held {
+        let entry = proto::range::Held {
+            address: held.address,
+            by: hold.node.clone(),
+        };
+        if state.table::<Ranges>().get(&held.range).is_some() {
+            let _ = state.update::<Ranges, ()>(&held.range, |range| {
+                range.r#use = held.r#use;
+                range.blocks = held.blocks;
+                range.only = held.only;
+                range.held.push(entry);
+            });
+        } else {
+            let Ok(_) = state.put::<Ranges>(proto::Range {
+                name: held.range,
+                r#use: held.r#use,
+                blocks: held.blocks,
+                held: vec![entry],
+                only: held.only,
+            });
+        }
+    }
+    public::refresh_hosts(state);
+    noted()
+}

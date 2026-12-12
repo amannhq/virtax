@@ -4,20 +4,37 @@ use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
 use serde::Serialize;
 use tonic::{Request, Response, Status};
 
+use crate::proto::restore_piece::Piece;
 use crate::proto::{
-    LearnAnswer, LearnRequest, RestoreAnswer, RestoreRequest, VoteAnswer, VoteRequest as Asked,
-    replica_server,
+    LearnAnswer, LearnRequest, RestoreAnswer, RestorePiece, RestoreRequest, VoteAnswer,
+    VoteRequest as Asked, replica_server,
 };
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::heard::Heard;
 use crate::raft::{Raft, Types};
 
-pub struct Replica(Option<Raft>, Arc<Heard>);
+pub struct Replica(Option<Raft>, Arc<Heard>, Option<Receiving>);
+
+/// Where a state sent row by row is written, one at a time.
+pub(crate) struct Receiving {
+    at: PathBuf,
+    one: tokio::sync::Mutex<()>,
+}
+
+impl Receiving {
+    pub(crate) fn at(at: PathBuf) -> Self {
+        Self {
+            at,
+            one: tokio::sync::Mutex::new(()),
+        }
+    }
+}
 
 impl Replica {
-    pub(crate) fn new(raft: Option<Raft>, heard: Arc<Heard>) -> Self {
-        Self(raft, heard)
+    pub(crate) fn new(raft: Option<Raft>, heard: Arc<Heard>, receiving: Option<Receiving>) -> Self {
+        Self(raft, heard, receiving)
     }
 
     fn raft(&self) -> Result<&Raft, Status> {
@@ -78,13 +95,86 @@ impl replica_server::Replica for Replica {
         let request = request.into_inner();
         let (vote, meta): (VoteOf<Types>, SnapshotMetaOf<Types>) = read(&request.raft)?;
         let at = request.at;
-        let snapshot = SnapshotOf::<Types, Vec<u8>> {
+        let snapshot = SnapshotOf::<Types, crate::raft::Snapshot> {
             meta,
-            snapshot: request.state,
+            snapshot: crate::raft::Snapshot::Whole(request.state),
         };
         let result = raft.install_full_snapshot(vote, snapshot).await;
         Ok(Response::new(RestoreAnswer {
             at,
+            raft: answer(result)?,
+        }))
+    }
+
+    async fn restore_rows(
+        &self,
+        request: Request<tonic::Streaming<RestorePiece>>,
+    ) -> Result<Response<RestoreAnswer>, Status> {
+        let raft = self.raft()?;
+        let receiving = self
+            .2
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("this node takes no state row by row"))?;
+        let mut pieces = request.into_inner();
+        let Some(Piece::Header(header)) = pieces.message().await?.and_then(|first| first.piece)
+        else {
+            return Err(Status::invalid_argument(
+                "a state sent row by row starts with its header",
+            ));
+        };
+        if header.rules < crate::state::KEY_ORDER {
+            return Err(Status::invalid_argument(format!(
+                "a state at rules {} is sent whole, not row by row",
+                header.rules
+            )));
+        }
+        let (vote, meta): (VoteOf<Types>, SnapshotMetaOf<Types>) = read(&header.raft)?;
+        let _one = receiving.one.lock().await;
+        let failed = |error: std::io::Error| Status::internal(error.to_string());
+        let mut store = crate::state::Keeper::receive(&receiving.at).map_err(failed)?;
+        loop {
+            match pieces.message().await?.and_then(|piece| piece.piece) {
+                Some(Piece::Rows(rows)) => store
+                    .rows(
+                        rows.rows
+                            .into_iter()
+                            .map(|row| (row.kind, row.key, row.record)),
+                    )
+                    .map_err(failed)?,
+                Some(Piece::Trailer(trailer)) => {
+                    let counts = trailer
+                        .counts
+                        .into_iter()
+                        .map(|count| (count.kind, count.rows))
+                        .collect();
+                    let at = crate::state::KeptAt {
+                        applied: meta.last_log_id,
+                        membership: meta.last_membership.clone(),
+                    };
+                    store
+                        .finish(&at, &counts, &trailer.sha256)
+                        .map_err(failed)?;
+                    break;
+                }
+                Some(Piece::Header(_)) => {
+                    return Err(Status::invalid_argument(
+                        "a state sent row by row has one header",
+                    ));
+                }
+                None => {
+                    return Err(Status::invalid_argument(
+                        "a state sent row by row ended before its trailer",
+                    ));
+                }
+            }
+        }
+        let snapshot = SnapshotOf::<Types, crate::raft::Snapshot> {
+            meta,
+            snapshot: crate::raft::Snapshot::Received(receiving.at.clone()),
+        };
+        let result = raft.install_full_snapshot(vote, snapshot).await;
+        Ok(Response::new(RestoreAnswer {
+            at: header.at,
             raft: answer(result)?,
         }))
     }

@@ -2,11 +2,11 @@
 //! what the writes touched, private to this module, so that a kind's own
 //! module beside it reads and writes only through [`State`]'s calls.
 
-use std::ops::RangeBounds;
+use std::ops::{Deref, DerefMut, RangeBounds};
 
-use super::table::{length_of, tally_bytes, tally_handed};
 #[cfg(any(test, feature = "from-rest"))]
 use super::kinds;
+use super::table::{length_of, tally_bytes, tally_handed};
 use super::{
     ClashOf, Derived, Feeds, Held, Holding, Placed, PoolPlaces, Registered, Table, Tables, Taking,
     Touched, Unreadable,
@@ -87,13 +87,11 @@ impl State {
     /// The agreed state but its kinds held as tables, which its Rust type
     /// has no field for: never the whole state ([`State::encode`] is). For
     /// tests and tools alone: readers ask the state's own calls.
-    #[cfg(any(test, feature = "from-rest"))]
     pub fn into_rest(self) -> proto::State {
         self.agreed
     }
 
     /// [`State::into_rest`], copied.
-    #[cfg(any(test, feature = "from-rest"))]
     pub fn rest(&self) -> proto::State {
         self.agreed.clone()
     }
@@ -638,6 +636,20 @@ impl PartialEq for State {
 impl PartialEq<proto::State> for State {
     fn eq(&self, other: &proto::State) -> bool {
         self.tables == Tables::default() && self.agreed == *other
+    }
+}
+
+impl Deref for State {
+    type Target = proto::State;
+
+    fn deref(&self) -> &proto::State {
+        &self.agreed
+    }
+}
+
+impl DerefMut for State {
+    fn deref_mut(&mut self) -> &mut proto::State {
+        &mut self.agreed
     }
 }
 
