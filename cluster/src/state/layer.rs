@@ -4,7 +4,6 @@
 
 use std::ops::RangeBounds;
 
-#[cfg(any(test, feature = "from-rest"))]
 use super::kinds;
 use super::table::{length_of, tally_bytes, tally_handed, untallied};
 use super::{
@@ -119,7 +118,18 @@ impl State {
     /// kind held as a table at its place by field number, byte for byte as
     /// prost writes the agreed state with every field.
     pub fn encode(&self) -> Vec<u8> {
-        self.tables.encoded(&self.agreed)
+        self.encode_but(&[])
+    }
+
+    /// The pool's places written as their runs make them (each place once,
+    /// in the order of their keys, no free place), whatever the list in
+    /// memory holds: from the fifth rules, where the runs are what the places
+    /// are, so that every node writes the same bytes, restarted from its
+    /// store or not.
+    fn places_written(&self, but: &[&str]) -> Option<(u32, Vec<u8>)> {
+        let field = <PoolPlaces as super::Field>::FIELD;
+        (self.places_as_runs() && !but.contains(&field))
+            .then(|| kinds::written_places(self.runs.places()))
     }
 
     /// [`State::encode`], under prost's name, so that a call that would
@@ -192,7 +202,10 @@ impl State {
 
     /// How long [`State::encode`] is, without writing it.
     pub fn encoded_len(&self) -> usize {
-        prost::Message::encoded_len(&self.agreed) + self.tables.encoded_len()
+        match self.places_as_runs() {
+            true => self.encode().len(),
+            false => prost::Message::encoded_len(&self.agreed) + self.tables.encoded_len(),
+        }
     }
 
     /// A kind held as a table.
@@ -208,7 +221,18 @@ impl State {
     /// The fields of the kinds held as tables whose rows, or their order,
     /// differ from `other`'s: for tools that say where two states part.
     pub fn differing_tables(&self, other: &Self) -> Vec<&'static str> {
-        self.tables.differing(&other.tables)
+        let as_runs = self.places_as_runs() && other.places_as_runs();
+        let mut differing = self.tables.differing(&other.tables);
+        differing.retain(|field| {
+            !(as_runs && *field == <PoolPlaces as super::Field>::FIELD && self.runs == other.runs)
+        });
+        differing
+    }
+
+    /// Whether the pool's places are known by their runs: from the fifth
+    /// rules.
+    pub fn places_as_runs(&self) -> bool {
+        crate::rules::fifth(self)
     }
 
     /// How many rows the kind held under `field` has; `None` when the field
@@ -464,7 +488,8 @@ impl State {
     /// [`State::encode`] without the rows of the kinds held under the
     /// fields in `but`.
     pub(super) fn encode_but(&self, but: &[&str]) -> Vec<u8> {
-        self.tables.encoded_but(&self.agreed, but)
+        self.tables
+            .encoded_with(&self.agreed, but, self.places_written(but))
     }
 
     /// The holding of kind `K`.
@@ -481,6 +506,9 @@ impl State {
         fill: impl FnOnce(&mut Tables) -> Result<(), E>,
     ) -> Result<Self, E> {
         fill(&mut self.tables)?;
+        if at_the_fifth(&self.agreed) {
+            self.tables.stand_by_key(crate::rules::fifth::waits);
+        }
         self.derived = self.tables.derived();
         self.runs = runs_of(&self.tables);
         Ok(self)
@@ -499,7 +527,11 @@ impl State {
 
     /// The pool's places as the state lists them, in the state's order.
     pub fn segments(&self) -> crate::apply::Segments<'_> {
-        crate::apply::Segments::of(PoolPlaces::holding(&self.tables), &self.derived)
+        crate::apply::Segments::of(
+            PoolPlaces::holding(&self.tables),
+            &self.derived,
+            self.places_as_runs(),
+        )
     }
 
     /// Every table in the order of its keys from now on, but the kinds
@@ -721,9 +753,13 @@ impl From<proto::State> for State {
         }
     }
 }
+/// The same agreed state: the rest and every kind's rows the same, the
+/// pool's places compared as runs from the fifth rules, where their runs are
+/// what they are and where each is listed says nothing (a node that read its
+/// places back from its store lists them otherwise than one that did not).
 impl PartialEq for State {
     fn eq(&self, other: &Self) -> bool {
-        self.agreed == other.agreed && self.tables == other.tables
+        self.agreed == other.agreed && self.differing_tables(other).is_empty()
     }
 }
 

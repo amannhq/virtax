@@ -2411,6 +2411,8 @@ fn a_whole_encode_or_decode_of_the_agreed_state_is_found_however_it_is_spelled()
 }
 
 #[test]
+/// The keep and the snapshot are in raft/machine.rs; the snapshot sent whole,
+/// in one request, to a peer whose build takes no rows is in raft/network.rs.
 fn nothing_but_the_layer_and_the_keep_below_the_fifth_rules_writes_or_reads_the_state_whole() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -2419,6 +2421,7 @@ fn nothing_but_the_layer_and_the_keep_below_the_fifth_rules_writes_or_reads_the_
         relative == Path::new("cluster/src/state.rs")
             || relative.starts_with("cluster/src/state")
             || relative == Path::new("cluster/src/raft/machine.rs")
+            || relative == Path::new("cluster/src/raft/network.rs")
     };
     let a_tool = |relative: &Path| {
         relative.components().any(|part| {

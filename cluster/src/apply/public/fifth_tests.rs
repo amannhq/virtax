@@ -259,3 +259,50 @@ fn a_host_made_again_stands_last_in_the_order_taken_from_the_fifth_rules() {
         .collect();
     assert_eq!(order, ["h-2", "h-3", "h-1"]);
 }
+
+/// The raise settles every host: a host left unsettled before it (ready
+/// though its certificate is not issued, or not ready though it passes
+/// through) stands settled right after it, and stays so when the change
+/// after the raise, which settles only what it touched, does not touch it.
+#[test]
+fn the_raise_settles_a_host_left_unsettled_before_it() {
+    let mut state = at(false);
+    state
+        .put::<Hosts>(proto::Host {
+            id: String::from("h-pass"),
+            hostname: String::from("pass.example.test"),
+            mode: proto::Mode::Pass as i32,
+            resolves: true,
+            ready: false,
+            ..Default::default()
+        })
+        .expect("a fresh hostname");
+    state
+        .put::<Hosts>(proto::Host {
+            id: String::from("h-shown"),
+            hostname: String::from("shown.example.test"),
+            mode: proto::Mode::Http as i32,
+            certificate: Some(String::from("c-none")),
+            resolves: true,
+            ready: true,
+            ..Default::default()
+        })
+        .expect("a fresh hostname");
+    let ready = |state: &State, id: &str| {
+        state
+            .table::<Hosts>()
+            .get(&String::from(id))
+            .map(|host| host.ready)
+    };
+    raised(&mut state);
+    assert!(crate::rules::fifth(&state));
+    assert_eq!(ready(&state, "h-pass"), Some(true), "settled at the raise");
+    assert_eq!(
+        ready(&state, "h-shown"),
+        Some(false),
+        "settled at the raise"
+    );
+    assert!(done(&apply(&mut state, key("k-1", &[1]))));
+    assert_eq!(ready(&state, "h-pass"), Some(true), "and after a change");
+    assert_eq!(ready(&state, "h-shown"), Some(false), "and after a change");
+}

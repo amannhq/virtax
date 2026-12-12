@@ -44,7 +44,14 @@ fn image(digest: &str, layer: &str, made: bool) -> proto::ImageLayer {
     }
 }
 
+/// `state` after a change that changes nothing, taken in whole first as a
+/// node takes a state in: a collection after a change looks only at what the
+/// change touched, and every state a node holds was collected after the last
+/// one, but these states are built without a change, so the collection is
+/// made to look at every layer.
 fn collected(mut state: State) -> State {
+    let places: Vec<proto::Segment> = state.segments().iter().cloned().collect();
+    state.list_places_anew(places);
     let noop = proto::Change {
         change: Some(Change::LeaderElected(Default::default())),
     };

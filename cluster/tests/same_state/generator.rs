@@ -33,6 +33,8 @@ impl Dice {
     }
 }
 
+/// The fifth rules, which [`generated_raising`] raises a log to.
+const FIFTH: u32 = 5;
 const WORKERS: [&str; 3] = ["w1", "w2", "w3"];
 const POOLS: [&str; 2] = ["storage-1", "storage-2"];
 /// Places are drawn from few, so that they are granted again, freed and
@@ -87,6 +89,14 @@ struct Log {
     from_image: Vec<(String, u64)>,
     /// Every point a capture was asked for, with the worker it was taken on.
     captured: Vec<(String, String)>,
+    /// The step before which the log raises the rules to the fifth, if it
+    /// does ([`generated_raising`]).
+    raise_at: Option<usize>,
+    /// The place in `changes` of that raise, once made.
+    raised: Option<usize>,
+    /// Every node the log has asked to join, as first asked, in that order:
+    /// those a raise joins again and whose build it says again.
+    joined: Vec<proto::JoinNode>,
 }
 
 impl Log {
@@ -97,6 +107,12 @@ impl Log {
     }
 
     fn push(&mut self, change: C) {
+        if let C::Join(join) = &change
+            && !join.name.is_empty()
+            && !self.joined.iter().any(|known| known.name == join.name)
+        {
+            self.joined.push(join.clone());
+        }
         self.changes.push(Change {
             change: Some(change),
         });
@@ -809,7 +825,7 @@ impl Log {
 
 /// The log of `seed`: workers joined, a network, then `steps` things done.
 pub fn generated(seed: u64, steps: usize, rules: u32) -> Vec<Change> {
-    logged(seed, steps, rules, false, 1).0
+    logged(seed, steps, rules, false, 1, None).0
 }
 
 /// [`generated`] with `scale` hosts made where it makes one, in the same
@@ -819,7 +835,7 @@ pub fn generated(seed: u64, steps: usize, rules: u32) -> Vec<Change> {
 /// no dice; they name other things only where they pick one of the hosts.
 #[allow(dead_code, reason = "only the written test uses it")]
 pub fn generated_scaled(seed: u64, steps: usize, rules: u32, scale: u64) -> Vec<(Change, bool)> {
-    let (changes, extras) = logged(seed, steps, rules, false, scale.max(1));
+    let (changes, extras, _) = logged(seed, steps, rules, false, scale.max(1), None);
     changes
         .into_iter()
         .enumerate()
@@ -835,7 +851,27 @@ pub fn generated_scaled(seed: u64, steps: usize, rules: u32, scale: u64) -> Vec<
 /// state. The same_state logs never use it.
 #[allow(dead_code, reason = "only the snapshot test in agreeing.rs uses it")]
 pub fn generated_holding_every_kind(seed: u64, steps: usize) -> Vec<Change> {
-    logged(seed, steps, 4, true, 1).0
+    logged(seed, steps, 4, true, 1, None).0
+}
+
+/// The log of `seed` at the fourth rules, as [`generated`] makes it, raised
+/// to the fifth halfway through its steps (before its coverage when it has
+/// none): every node it asked to join is joined again, found alive and
+/// says again its build, now one that applies the fifth rules, and the
+/// rules are raised, so that
+/// every step a part takes at the raise
+/// ([`virtax_cluster::rules::fifth::AT_THE_RAISE`]) is taken in a state
+/// that holds rows. The log goes on as one made for the
+/// fifth rules, its dice rolled as in the log at the fourth, so that up to
+/// the raise it is that log change for change. With the place of the raise
+/// in the log.
+#[allow(dead_code, reason = "only the same_state test uses it")]
+pub fn generated_raising(seed: u64, steps: usize) -> (Vec<Change>, usize) {
+    let (changes, _, raised) = logged(seed, steps, 4, false, 1, Some(steps / 2));
+    (
+        changes,
+        raised.expect("the log raises the rules to the fifth"),
+    )
 }
 
 fn logged(
@@ -844,7 +880,8 @@ fn logged(
     rules: u32,
     every_kind: bool,
     scale: u64,
-) -> (Vec<Change>, Vec<usize>) {
+    raise_at: Option<usize>,
+) -> (Vec<Change>, Vec<usize>, Option<usize>) {
     let mut log = Log {
         rules,
         changes: Vec::new(),
@@ -861,6 +898,9 @@ fn logged(
         every_kind,
         scale,
         extras: Vec::new(),
+        raise_at,
+        raised: None,
+        joined: Vec::new(),
     };
     for (at, worker) in WORKERS.iter().enumerate() {
         log.join(worker);
@@ -907,11 +947,17 @@ fn logged(
     log.leaving_with_places();
     log.room_over_free_places();
     log.gateway_on_held_addresses();
-    for _ in 0..steps {
+    for at in 0..steps {
+        if log.raise_at == Some(at) {
+            log.raised_to_fifth();
+        }
         log.step();
     }
+    if log.raise_at == Some(steps) {
+        log.raised_to_fifth();
+    }
     log.coverage();
-    (log.changes, log.extras)
+    (log.changes, log.extras, log.raised)
 }
 
 const NETWORKS: usize = 0;
@@ -2132,6 +2178,40 @@ impl Log {
         }
     }
 
+    /// Every node the log asked to join is joined again (a member stays as
+    /// it is, one that left comes back), found alive and says its build
+    /// again, one that applies the fifth rules, since a member that has not
+    /// said it or is down holds a raise back; and the rules are raised to
+    /// them. From here on the log is one made for the fifth rules. Rolls no
+    /// dice.
+    fn raised_to_fifth(&mut self) {
+        self.rules = FIFTH;
+        for join in self.joined.clone() {
+            let node = join.name.clone();
+            self.push(C::Join(proto::JoinNode {
+                applies: Some(proto::Applies {
+                    from: 1,
+                    to: self.newest(),
+                }),
+                ..join
+            }));
+            self.push(C::Health(proto::FoundHealth {
+                node: node.clone(),
+                found: proto::Found::Alive as i32,
+            }));
+            self.push(C::Built(proto::Built {
+                node,
+                build: String::from("build0"),
+                applies: Some(proto::Applies {
+                    from: 1,
+                    to: self.newest(),
+                }),
+            }));
+        }
+        self.raised = Some(self.changes.len());
+        self.push(C::RaiseRules(proto::RaiseRules { to: self.newest() }));
+    }
+
     fn raise(&mut self) {
         self.push(C::RaiseRules(proto::RaiseRules {
             to: 2 + self.dice.roll(3) as u32,
@@ -2524,6 +2604,8 @@ impl Log {
                 self.covered_captures(round);
                 self.covered_hibernations(round);
                 self.covered_freed_layer(round);
+                self.covered_disk_ready_again_under_a_point_ready_before();
+                self.covered_hidden_point_tied_on_its_second_report();
             }
         }
     }
@@ -2608,6 +2690,108 @@ impl Log {
                 places: places.iter().map(Log::at).collect(),
             }),
         );
+    }
+
+    /// A point made ready, its disk then told failed, and a second point of
+    /// the same machine made ready: the settle that makes the second ready
+    /// makes the first point's disk ready again, for the point ready before
+    /// (apply.rs `settle_points`).
+    fn covered_disk_ready_again_under_a_point_ready_before(&mut self) {
+        let on = WORKERS[0];
+        let disk = format!("d{}", self.disks);
+        let i = self.whole_disk(&disk, on);
+        let machine = self.running_from(&disk, on);
+        let mut frozen = format!("{disk}-live");
+        let mut first = None;
+        for (n, point) in ["readyagain-a", "readyagain-b"].into_iter().enumerate() {
+            let at = 9 + 4 * n as u64;
+            let live = disk_layer(&frozen);
+            let written = self.own_places(i, at, 1);
+            self.grant_these(live.clone(), on, written.clone());
+            self.push(C::CaptureMachine(proto::CaptureMachine {
+                machine: machine.clone(),
+                point: String::from(point),
+                disks: vec![proto::CapturedDisk {
+                    name: String::from("boot"),
+                    disk: format!("{point}-boot"),
+                    live: format!("{point}-live"),
+                }],
+                ..Default::default()
+            }));
+            let memory = format!("{point}-mem");
+            let in_memory = self.own_places(i, at + 1, 1);
+            self.grant_these(memory_layer(&memory), on, in_memory.clone());
+            self.report(Reported::Taken(proto::TakenHere {
+                point: String::from(point),
+                of: Some(proto::Taken {
+                    memory: vec![proto::MemoryRegion {
+                        at: 0,
+                        size: 1 << 30,
+                        layers: vec![memory.clone()],
+                    }],
+                    disks: Vec::new(),
+                }),
+                machine: String::new(),
+            }));
+            for (layer, places) in [(memory_layer(&memory), in_memory), (live, written)] {
+                self.stamped(
+                    on,
+                    Reported::Whole(layer),
+                    Some(proto::Places {
+                        places: places.iter().map(Log::at).collect(),
+                    }),
+                );
+            }
+            if let Some(first) = first.take() {
+                self.report(Reported::Failed(proto::reported::Failed {
+                    failed: format!("{first}-boot"),
+                    why: String::from("lost after its point was ready"),
+                }));
+            }
+            let places = self.own_places(i, at + 2, 1);
+            self.grant_these(state_layer(point), on, places.clone());
+            self.stamped(
+                on,
+                Reported::Kept(String::from(point)),
+                Some(proto::Places {
+                    places: places.iter().map(Log::at).collect(),
+                }),
+            );
+            first = Some(point);
+            frozen = format!("{point}-live");
+        }
+    }
+
+    /// What a hibernation took, told first while its machine still runs
+    /// (held tied to no machine) and told again once the machine is
+    /// hibernating: the second report ties it to the machine (apply.rs, the
+    /// taken report of a hidden point already held).
+    fn covered_hidden_point_tied_on_its_second_report(&mut self) {
+        let on = WORKERS[0];
+        self.room_on(on);
+        let disk = format!("d{}", self.disks);
+        self.whole_disk(&disk, on);
+        let machine = self.running_from(&disk, on);
+        let point = format!("{machine}.hibernate.tied");
+        let taken = |log: &mut Log| {
+            log.report(Reported::Taken(proto::TakenHere {
+                point: point.clone(),
+                of: Some(proto::Taken {
+                    memory: vec![proto::MemoryRegion {
+                        at: 0,
+                        size: 1 << 30,
+                        layers: vec![format!("{machine}.mem.tied")],
+                    }],
+                    disks: Vec::new(),
+                }),
+                machine: machine.clone(),
+            }));
+        };
+        taken(self);
+        self.push(C::HibernateMachine(proto::HibernateMachine {
+            machine: machine.clone(),
+        }));
+        taken(self);
     }
 
     /// `on` alive, a member that takes machines, with room for any.

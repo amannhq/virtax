@@ -113,11 +113,16 @@ say "G1: make BASE0"
     cd "$clone" &&
         SAME_STATE_TARGET="$root/target-base0" timeout $T cluster/tests/same-state/make "$BASE0"
 ) >"$logs/g1-make.log" 2>&1 || fail G1 "make $BASE0 failed (see g1-make.log)"
-# BASE0 applies rules 1 to 4: what it writes at higher rules says nothing of
-# it, so the tree's own fixtures there are put back, as they were written.
-for fixture in "$clone"/cluster/tests/same-state/seed-*.rules-*; do
+# BASE0 applies rules 1 to 4: what it writes at higher rules, or raised to
+# them, says nothing of it, so the tree's own fixtures there are put back, as
+# they were written.
+for fixture in "$clone"/cluster/tests/same-state/seed-*.rules-* "$clone"/cluster/tests/same-state/seed-*.raise-*; do
+    [ -e "$fixture" ] || continue
     name=$(basename "$fixture")
-    rules=${name##*.rules-}
+    case $name in
+        *.raise-*) rules=${name##*.raise-} ;;
+        *) rules=${name##*.rules-} ;;
+    esac
     rules=${rules%.last}
     if [ "$rules" -gt "$BASE0_RULES" ]; then
         git -C "$clone" checkout -q "$head_sha" -- "cluster/tests/same-state/$name" 2>/dev/null || rm -f "$fixture"
@@ -211,7 +216,10 @@ if [ -x "$B" ] && [ -x "$H" ]; then
             for f in "r$maps.h" "r$maps.hb" "r$maps.b" "r$maps.bh" "r$maps.run.b" "r$maps.run.h"; do
                 timeout 600 "$H" canon "$f" "$f.canon" || exit 1
             done
-            "$H" rows "rich$maps" >"rich$maps.rows"
+            # BASE0 writes the rich state, so it holds BASE0's kinds; the
+            # kinds HEAD added since are listed apart, not compared.
+            "$B" rows "rich$maps" >"rich$maps.rows"
+            "$H" rows "rich$maps" >"rich$maps.head-rows"
         done
     ) >"$logs/g3-run.log" 2>&1 || fail G3 "the example failed (see g3-run.log)"
     : >"$logs/g3.txt"
@@ -230,6 +238,7 @@ if [ -x "$B" ] && [ -x "$H" ]; then
     info "(b) rich2 BASE0->HEAD" "$g3/r2.b" "$g3/r2.bh"
     awk '$2=="0"||$2=="1"||$2=="-"{print "rich2 has fewer than two of: "$0}' "$g3/rich2.rows" >>"$logs/g3.txt"
     grep -q 'fewer than two' "$logs/g3.txt" && fail G3 "the rich state lacks a kind"
+    echo "kinds HEAD added since BASE0 (not in a state BASE0 writes): $(awk 'NR==FNR{known[$1]=1; next} !($1 in known){printf "%s ", $1}' "$g3/rich2.rows" "$g3/rich2.head-rows")" >>"$logs/g3.txt"
     cat "$logs/g3.txt" >>"$logs/gate.log"
 fi
 fi
@@ -335,18 +344,43 @@ for name in base0 main head; do
     wait "${order_pid[$name]}"
     grep -q '^exit 0$' "$logs/order-$name.err" || fail G2 "the order run at $name failed (see order-$name.err)"
 done
-# Each tree runs the order example with its own generator, and the
-# generator grew on stage-1 (#1091): the "tried" column (4th) counts the
-# changes tried and differs by construction. The raw diffs are kept for the
-# lead; the gate judges every other column.
-untried() { cut -d'|' -f1-3,5- "$1"; }
+# Each tree runs the order example with its own generator and its own form
+# of output: how many changes came out otherwise, the seeds and the first
+# such change move with the generator, and a tree may print a "tried"
+# column or not. So the gate judges, by the header's column names, which
+# kinds of change have an OUTCOME decided by the order of which list: that
+# set must be the same at HEAD as at BASE0 and at MAIN. The rows where only
+# the state came out otherwise are counted for the lead, and the raw diffs
+# are kept.
+decided() { # the order example's output: "kind | list" with an outcome decided by order
+    awk -F' [|] ' 'NR==1 { for (i = 1; i <= NF; i++) if ($i == "outcome otherwise") o = i; next }
+        o && $o + 0 > 0 { print $1 " | " $2 }' "$1" | sort -u
+}
+state_only() {
+    awk -F' [|] ' 'NR==1 { for (i = 1; i <= NF; i++) { if ($i == "outcome otherwise") o = i; if ($i == "state otherwise") t = i }; next }
+        o && t && $o + 0 == 0 && $t + 0 > 0' "$1" | wc -l
+}
 diff "$logs/order-base0.out" "$logs/order-head.out" >"$logs/g2-base0-head.raw.diff"
 diff "$logs/order-main.out" "$logs/order-head.out" >"$logs/g2-main-head.raw.diff"
-diff <(untried "$logs/order-base0.out") <(untried "$logs/order-head.out") >"$logs/g2-base0-head.diff" \
-    || fail G2 "order BASE0 vs HEAD differs beyond the tried column (g2-base0-head.diff)"
-diff <(untried "$logs/order-main.out") <(untried "$logs/order-head.out") >"$logs/g2-main-head.diff" \
-    || fail G2 "order MAIN vs HEAD differs beyond the tried column (g2-main-head.diff)"
-echo "G2: raw diff lines BASE0/HEAD $(grep -c '^[<>]' "$logs/g2-base0-head.raw.diff"), MAIN/HEAD $(grep -c '^[<>]' "$logs/g2-main-head.raw.diff") (tried column only if G2 ok)" | tee -a "$logs/gate.log"
+# A pair HEAD shows that its tree's same-state/expected-differences lists
+# as an "order:" line is known, with its reason: it is taken out of HEAD's
+# set before the compare, and a listed pair HEAD does not show is a fault
+# of the list, as G1's fixtures are.
+listed_orders() {
+    sed -n 's/^order: *//p' "$clone/cluster/tests/same-state/expected-differences" |
+        awk -F' *[|] *' '{ print $1 " | " $2 }' | sort -u
+}
+decided_head() { comm -23 <(decided "$logs/order-head.out") <(listed_orders); }
+comm -13 <(decided "$logs/order-head.out") <(listed_orders) >"$logs/g2-listed-not-seen.txt"
+[ -s "$logs/g2-listed-not-seen.txt" ] &&
+    fail G2 "an order: line of expected-differences is not decided by order at HEAD (g2-listed-not-seen.txt)"
+echo "G2: known (listed in expected-differences): $(comm -12 <(decided "$logs/order-head.out") <(listed_orders) | paste -sd';')" | tee -a "$logs/gate.log"
+diff <(decided "$logs/order-base0.out") <(decided_head) >"$logs/g2-base0-head.diff" \
+    || fail G2 "the outcomes decided by a list's order are not BASE0's (g2-base0-head.diff)"
+diff <(decided "$logs/order-main.out") <(decided_head) >"$logs/g2-main-head.diff" \
+    || fail G2 "the outcomes decided by a list's order are not MAIN's (g2-main-head.diff)"
+echo "G2: outcomes decided by order: BASE0 $(decided "$logs/order-base0.out" | wc -l), MAIN $(decided "$logs/order-main.out" | wc -l), HEAD $(decided "$logs/order-head.out" | wc -l); rows where only the state came out otherwise: BASE0 $(state_only "$logs/order-base0.out"), MAIN $(state_only "$logs/order-main.out"), HEAD $(state_only "$logs/order-head.out")" | tee -a "$logs/gate.log"
+cat "$logs/g2-base0-head.diff" | tee -a "$logs/gate.log"
 fi
 
 # ------------------------------------------------------------------ the end
