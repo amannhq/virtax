@@ -38,6 +38,7 @@ use super::{Registered, Rows, State, Touched, Unreadable};
 use crate::raft::Types;
 
 mod check;
+mod places;
 
 /// The keyspace of what is not a kind's row.
 pub(crate) const META: &str = "#meta";
@@ -143,6 +144,14 @@ pub(crate) enum StoreUnreadable {
     },
     #[error("{field}: {error}")]
     Rows { field: &'static str, error: NotHeld },
+    #[error("the pool's places: the run kept under key {key} cannot be read: {why}")]
+    Run { key: String, why: &'static str },
+}
+
+/// What the rest written whole leaves out: every kind kept row by row, and
+/// the pool's places, kept as runs.
+fn apart() -> Vec<&'static str> {
+    KEPT.iter().copied().chain([places::PLACES]).collect()
 }
 
 impl From<StoreUnreadable> for io::Error {
@@ -217,6 +226,13 @@ impl Keeper {
             made: 0,
         };
         each_kept(&mut opening).map_err(io)?;
+        if !database.keyspace_exists(places::PLACES) {
+            opening.made += 1;
+        }
+        let runs = database
+            .keyspace(places::PLACES, KeyspaceCreateOptions::default)
+            .map_err(io)?;
+        opening.kinds.insert(places::PLACES, runs);
         let (kinds, made) = (opening.kinds, opening.made);
         if made > 0 {
             database.persist(PersistMode::SyncAll).map_err(io)?;
@@ -256,8 +272,9 @@ impl Keeper {
                 rows: 0,
             };
             each_kept(&mut filling).map_err(io)?;
+            filling.places(&keeper.kinds[places::PLACES]).map_err(io)?;
             let mut last = filling.batch;
-            let rest = state.encode_but(KEPT);
+            let rest = state.encode_but(&apart());
             last.insert(&keeper.meta, REST, formed(REST_FORM, &rest));
             let position = serde_json::to_vec(at).map_err(io::Error::other)?;
             last.insert(&keeper.meta, POSITION, formed(POSITION_FORM, &position));
@@ -401,8 +418,11 @@ impl Keeper {
             wrote: Wrote::default(),
         };
         each_kept(&mut writing).map_err(io)?;
+        writing
+            .places(&self.kinds[places::PLACES])
+            .map_err(io::Error::other)?;
         let mut wrote = writing.wrote;
-        let rest = state.encode_but(KEPT);
+        let rest = state.encode_but(&apart());
         wrote.rest = rest.len() as u64;
         batch.insert(&self.meta, REST, formed(REST_FORM, &rest));
         let position = serde_json::to_vec(at).map_err(io::Error::other)?;
@@ -498,7 +518,7 @@ impl Keeper {
             #[cfg(any(test, feature = "keeper-rig"))]
             Taking::InKeyOrder => {}
         }
-        for field in KEPT {
+        for field in apart() {
             if rest.rows_of(field).is_some_and(|rows| rows > 0) {
                 return Err(StoreUnreadable::WholeAndRows { field });
             }
@@ -508,7 +528,11 @@ impl Keeper {
                 kinds: &self.kinds,
                 snapshot: &snapshot,
                 tables,
-            })
+            })?;
+            let runs = places::read(&snapshot, &self.kinds[places::PLACES])?;
+            *<crate::state::PoolPlaces as super::Registered>::holding_mut(tables) =
+                runs.places().collect();
+            Ok::<(), StoreUnreadable>(())
         })?;
         Ok(Some((at, state)))
     }

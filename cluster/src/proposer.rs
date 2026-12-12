@@ -436,6 +436,22 @@ impl Nodes {
         held(&self.ranges, addresses)
     }
 
+    /// `held` but the addresses another node holds, from the fifth rules:
+    /// the first holder keeps an address, so a node never asks for one.
+    fn not_held_by_others(
+        &self,
+        node: &str,
+        held: Vec<crate::proto::RangeHeld>,
+    ) -> Vec<crate::proto::RangeHeld> {
+        let (_, state) = self.repository.agreed();
+        if !crate::rules::fifth(&state) {
+            return held;
+        }
+        held.into_iter()
+            .filter(|held| !crate::apply::held_by_another(&state, &held.address, node))
+            .collect()
+    }
+
     fn holds(&self, node: &str) -> Vec<crate::proto::RangeHeld> {
         let holder = String::from(node);
         let mut held: Vec<crate::proto::RangeHeld> = self
@@ -1086,7 +1102,7 @@ impl nodes_server::Nodes for Nodes {
             .await;
         let leading = self.proposer.raft.as_ref().is_some_and(Raft::is_leader);
         let config = request.config.unwrap_or_default();
-        let held = self.held(&config.addresses);
+        let held = self.not_held_by_others(&request.from, self.held(&config.addresses));
         let listens = self
             .repository
             .agreed()

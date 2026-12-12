@@ -9,9 +9,9 @@ use crate::state::{
     AskOn, AskedOn, ByDisk, ByHidden, ByMachine, CallOff, CallsOff, Carried, CarriedPoint,
     Certificates, ControlApplied, ControlApplies, ControlBuild, ControlBuilds, Credentials, Disks,
     KeyByHash, Keys, LayerKey, Layers, Listeners, MachineAddress, MachineDisk, MachineFrom,
-    MachineOn, Machines, Members, Networks, PointOn, Points, PointsOn, Pools, RangeByHolder,
-    Ranges, Region, Regions, State, Stores, Taken, Unready, VolumeByHolder, VolumeByLayer, Volumes,
-    is_worker, member_name,
+    MachineOn, Machines, Members, Networks, PointOn, Points, PointsOn, Pools, RangeByAddress,
+    RangeByHolder, Ranges, Region, Regions, State, Stores, Taken, Unready, VolumeByHolder,
+    VolumeByLayer, Volumes, is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -221,6 +221,7 @@ failures! {
     proto::KeyTwice => "virtax.cluster.KeyTwice", Conflict, "the gateway has this key already";
     proto::NoSuchHost => "virtax.cluster.NoSuchHost", Missing, "no such host";
     proto::NotHibernated => "virtax.cluster.NotHibernated", Conflict, "the machine is not hibernated, or it is waking already";
+    proto::DiskInDoubt => "virtax.cluster.DiskInDoubt", Conflict, "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds";
     proto::HostDoesNotWake => "virtax.cluster.HostDoesNotWake", Forbidden, "the host does not wake that machine";
     proto::HostNameTaken => "virtax.cluster.HostNameTaken", Conflict, "another host has this name in DNS";
     proto::Unneeded => "virtax.cluster.Unneeded", Invalid, "a host that passes TLS through has no certificate";
@@ -933,6 +934,11 @@ fn applied(state: &mut State, change: Change) -> Applied {
 /// [`malformed`], for the tests that hold a refusal to its words.
 #[cfg(test)]
 pub(crate) fn malformed_for_tests(what: &str) -> Refusal {
+    malformed(what)
+}
+
+/// [`malformed`], for the places named by runs.
+pub(crate) fn malformed_for_runs(what: &str) -> Refusal {
     malformed(what)
 }
 
@@ -1716,8 +1722,9 @@ pub fn not_let_go(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
 /// before it proposes a copy, and from the fourth rules on the copy's own
 /// change asks it again of the state it lands on.
 pub fn copy_refused(state: &State, disk: &str) -> Option<Refusal> {
-    not_let_go(state, disk)
+    in_doubt(state, [disk])
         .map(Refusal::from)
+        .or_else(|| not_let_go(state, disk).map(Refusal::from))
         .or_else(|| not_whole(state, disk).map(Refusal::from))
 }
 
@@ -2045,6 +2052,44 @@ mod second_tests;
 #[cfg(test)]
 mod built_tests;
 
+/// Whether `address` is held, in any range, by a node other than `node`:
+/// from the fifth rules an address has one holder, the node that held it
+/// first, and a hold of it by another node takes in nothing for it.
+pub(crate) fn held_by_another(state: &State, address: &str, node: &str) -> bool {
+    let address = String::from(address);
+    state
+        .table::<Ranges>()
+        .on::<RangeByAddress>(&address)
+        .flat_map(|range| range.held.iter())
+        .any(|held| held.address == address && held.by != node)
+}
+
+/// The raise's step for the ranges: an address held by more than one node
+/// keeps only its first holder, the one the walk of the ranges in the order
+/// they stand found first below the fifth rules, so that from the raise
+/// the ranges may stand in the order of their keys and no address names
+/// another holder.
+pub(crate) fn addresses_held_once(state: &mut State) {
+    let mut first: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut rows: Vec<proto::Range> = Vec::new();
+    for range in state.table::<Ranges>().in_order() {
+        let mut row = range.clone();
+        row.held.retain(|held| match first.get(&held.address) {
+            Some(by) => *by == held.by,
+            None => {
+                first.insert(held.address.clone(), held.by.clone());
+                true
+            }
+        });
+        if row != *range {
+            rows.push(row);
+        }
+    }
+    for row in rows {
+        let Ok(_) = state.put::<Ranges>(row);
+    }
+}
+
 fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
     given(&hold.node, "the node that holds the addresses")?;
     let before = listeners(state);
@@ -2065,7 +2110,11 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
             range
         })
         .collect();
+    let once = crate::rules::fifth(state);
     for held in hold.held {
+        if once && held_by_another(state, &held.address, &hold.node) {
+            continue;
+        }
         let entry = proto::range::Held {
             address: held.address,
             by: hold.node.clone(),
@@ -3067,6 +3116,9 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
     if machine.wanted() != Phase::Stopped {
         return Err(wrong_phase(machine.wanted()));
     }
+    if let Some(doubted) = in_doubt(state, disks_of(machine).iter().map(String::as_str)) {
+        return Err(doubted.into());
+    }
     let need = place::Need::of(machine.shape.as_ref());
     let placing = match (&machine.on, change.on.is_empty()) {
         (Some(on), true) => place::Placing::On(on.clone()),
@@ -4003,21 +4055,23 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 return Err(malformed("the segment and the layer it is granted to"));
             };
             given(&granted.by, "the worker the segment is granted to")?;
-            let places: Vec<proto::Segment> =
-                std::iter::once(segment).chain(granted.also).collect();
-            for (at, segment) in places.iter().enumerate() {
-                if let Some((_, known)) = state.segments().at(&segment.on, segment.at)
+            let runs = pool::places_of_runs(state, &granted.runs)?;
+            let places: Vec<(String, u64)> = std::iter::once(segment)
+                .chain(granted.also)
+                .map(|segment| (segment.on, segment.at))
+                .chain(runs)
+                .collect();
+            let mut named: HashSet<(&str, u64)> = HashSet::new();
+            for (on, at) in &places {
+                if let Some((_, known)) = state.segments().at(on, *at)
                     && !matches!(known.r#use, None | Some(proto::segment::Use::Free(_)))
                 {
                     return Err(segment_taken(known));
                 }
-                if places[..at]
-                    .iter()
-                    .any(|before| before.on == segment.on && before.at == segment.at)
-                {
+                if !named.insert((on.as_str(), *at)) {
                     return Err(proto::SegmentTaken {
-                        on: segment.on.clone(),
-                        at: segment.at,
+                        on: on.clone(),
+                        at: *at,
                     }
                     .into());
                 }
@@ -4043,9 +4097,7 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
             if point_state(&layer).is_none() {
                 known_layer(state, layer);
             }
-            for segment in places {
-                state.hold(&segment.on, segment.at, &held);
-            }
+            state.hold_all(places.iter().map(|(on, at)| (on.as_str(), *at)), &held);
             noted()
         }
         Some(Reported::Whole(layer)) => {
@@ -4066,10 +4118,14 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 return Err(malformed("a layer that has segments granted to it"));
             }
             let sealing = whole::sealing(state, &layer, &by, made_of.as_ref());
+            let doubted = whole::names_another_layer(state, &layer, made_of.as_ref());
             if point_state(&layer).is_none() {
                 stored_whole(state, layer.clone());
             }
             whole::seal(state, &layer, sealing);
+            if doubted {
+                doubt(state, &layer);
+            }
             match point_state(&layer) {
                 Some(point) => kept_sealed(state, String::from(point)),
                 None => {
@@ -4323,8 +4379,72 @@ fn kept(state: &mut State, point: String, by: &str, of: Option<&proto::Places>) 
         return Err(malformed("a point whose state has segments granted to it"));
     }
     let sealing = whole::sealing(state, &layer, by, of);
+    let doubted = whole::names_another_layer(state, &layer, of);
     whole::seal(state, &layer, sealing);
+    if doubted {
+        doubt(state, &layer);
+    }
     kept_sealed(state, point)
+}
+
+/// From the fifth rules: `layer` was told whole naming a place in the pool
+/// that another layer holds, so every disk and point that shares it says
+/// that what it holds cannot be vouched for; a disk or point that says so
+/// already keeps its first reason.
+fn doubt(state: &mut State, layer: &proto::StoredLayerName) {
+    let why = format!(
+        "{} was told whole naming a place in the pool that another layer holds",
+        whole::layer_shown(Some(layer))
+    );
+    let disks: BTreeSet<String> = match layer.name.as_ref() {
+        Some(proto::stored_layer_name::Name::Disk(name)) => volumes_with(state, name)
+            .map(|volume| volume.name.clone())
+            .collect(),
+        _ => BTreeSet::new(),
+    };
+    for disk in &disks {
+        let says = state
+            .table::<Disks>()
+            .get(disk)
+            .is_some_and(|known| known.doubtful.is_some());
+        if !says {
+            state.update::<Disks, _>(disk, |known| known.doubtful = Some(why.clone()));
+        }
+    }
+    let points: Vec<String> = state
+        .table::<Points>()
+        .in_order()
+        .filter(|point| point.doubtful.is_none())
+        .filter(|point| {
+            point_state(layer) == Some(point.id.as_str())
+                || point.disks.iter().any(|known| disks.contains(&known.disk))
+        })
+        .map(|point| point.id.clone())
+        .collect();
+    for point in points {
+        state.update::<Points, _>(&point, |known| known.doubtful = Some(why.clone()));
+    }
+}
+
+/// From the fifth rules, the first of `disks` that cannot be vouched for.
+fn in_doubt<'d>(
+    state: &State,
+    disks: impl IntoIterator<Item = &'d str>,
+) -> Option<proto::DiskInDoubt> {
+    if !crate::rules::fifth(state) {
+        return None;
+    }
+    disks
+        .into_iter()
+        .find(|disk| {
+            state
+                .table::<Disks>()
+                .get(&String::from(*disk))
+                .is_some_and(|known| known.doubtful.is_some())
+        })
+        .map(|disk| proto::DiskInDoubt {
+            disk: String::from(disk),
+        })
 }
 
 /// A known point's state kept, its places sealed already.
@@ -4814,6 +4934,30 @@ pub fn segment_of(state: &State, pool: &proto::WorkerPool) -> u64 {
         .unwrap_or(SEGMENT)
 }
 
+/// How many places held or sealed lie in `stretches` (on `pool` alone when
+/// given), each place listed counted once however many of the stretches it
+/// lies in: the places in them read, no other.
+pub fn taken_in(places: Segments<'_>, stretches: &[proto::PoolStretch], pool: Option<&str>) -> u64 {
+    let mut spans: Vec<(&str, u64, u64)> = stretches
+        .iter()
+        .filter(|stretch| pool.is_none_or(|pool| stretch.pool == pool))
+        .filter(|stretch| stretch.from < stretch.to)
+        .map(|stretch| (stretch.pool.as_str(), stretch.from, stretch.to))
+        .collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(&str, u64, u64)> = Vec::with_capacity(spans.len());
+    for (on, from, to) in spans {
+        match merged.last_mut() {
+            Some(last) if last.0 == on && from <= last.2 => last.2 = last.2.max(to),
+            _ => merged.push((on, from, to)),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(on, from, to)| u64::try_from(places.used_in(on, from, to)).unwrap_or(u64::MAX))
+        .fold(0, u64::saturating_add)
+}
+
 pub fn pool_of(state: &State, worker: &str) -> Option<(u64, u64)> {
     let pool = state.table::<Pools>().get(&String::from(worker))?.pool();
     let total: u64 = pool
@@ -4821,16 +4965,8 @@ pub fn pool_of(state: &State, worker: &str) -> Option<(u64, u64)> {
         .iter()
         .map(|stretch| stretch.to.saturating_sub(stretch.from))
         .fold(0, u64::saturating_add);
-    let held = state
-        .segments()
-        .taken()
-        .filter(|(on, at)| {
-            pool.stretches
-                .iter()
-                .any(|stretch| stretch.pool == *on && (stretch.from..stretch.to).contains(at))
-        })
-        .count();
-    let used = (held as u64).saturating_mul(segment_of(state, pool));
+    let held = taken_in(state.segments(), &pool.stretches, None);
+    let used = held.saturating_mul(segment_of(state, pool));
     Some((total, total.saturating_sub(used)))
 }
 
@@ -5340,6 +5476,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Granted(proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(proto::Segment {
                         on: String::from("pool-a"),
                         at: 0,
@@ -5392,6 +5529,7 @@ mod tests {
             &mut state,
             change(Change::Reported(proto::Reported {
                 reported: Some(Reported::Granted(proto::reported::Granted {
+                    runs: Vec::new(),
                     granted: Some(proto::Segment {
                         on: String::from("pool-a"),
                         at: 1,
@@ -5419,6 +5557,7 @@ mod tests {
         done::<proto::Noted>(report(
             state,
             Reported::Granted(proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(segment(at)),
                 to: Some(to.clone()),
                 by: String::from("w1"),
@@ -6660,6 +6799,7 @@ mod tests {
         let mut state = cluster();
         let grant = |by: &str| {
             Reported::Granted(proto::reported::Granted {
+                runs: Vec::new(),
                 granted: Some(proto::Segment {
                     on: String::from("pool-0"),
                     at: 7,

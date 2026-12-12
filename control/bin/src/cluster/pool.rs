@@ -10,6 +10,23 @@ fn length(stretch: &PoolStretch) -> u64 {
     stretch.to.saturating_sub(stretch.from)
 }
 
+/// The parts of `stretch` (from, to) that none of `earlier` covers: a place
+/// in stretches handed to two workers is counted to the first by name.
+fn outside(stretch: (u64, u64), earlier: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut parts = vec![stretch];
+    for (from, to) in earlier {
+        parts = parts
+            .into_iter()
+            .flat_map(|(start, end)| {
+                [(start, end.min(*from)), (start.max(*to), end)]
+                    .into_iter()
+                    .filter(|(start, end)| start < end)
+            })
+            .collect();
+    }
+    parts
+}
+
 /// The pool as the state the handler answers from has it: [`seen`] of
 /// [`Agrees::state`](crate::api::Agrees::state).
 pub fn answer(agrees: &impl crate::api::Agrees) -> PoolAnswer {
@@ -25,26 +42,6 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
         .highest::<virtax_cluster::state::BySegment>()
         .copied()
         .unwrap_or(virtax_cluster::apply::SEGMENT);
-    let mut stretches: BTreeMap<&str, BTreeMap<u64, (u64, &str, u64)>> = BTreeMap::new();
-    for row in state.table::<Pools>().in_order() {
-        let (node, pool) = (row.node.as_str(), row.pool());
-        let size = virtax_cluster::apply::segment_of(state, pool);
-        for stretch in &pool.stretches {
-            stretches
-                .entry(stretch.pool.as_str())
-                .or_default()
-                .entry(stretch.from)
-                .or_insert((stretch.to, node, size));
-        }
-    }
-    let holder = |on: &str, at: u64| {
-        stretches
-            .get(on)?
-            .range(..=at)
-            .rev()
-            .find(|(_, (to, _, _))| at < *to)
-            .map(|(_, (_, node, size))| (*node, *size))
-    };
     let names: BTreeSet<&str> = state
         .table::<PoolSizes>()
         .in_order()
@@ -55,7 +52,7 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
                 .iter()
                 .map(|stretch| stretch.pool.as_str())
         }))
-        .chain(state.place_volumes())
+        .chain(state.segments().volumes())
         .collect();
     let mut volumes = Vec::new();
     for name in names {
@@ -79,17 +76,40 @@ pub fn seen(state: &virtax_cluster::state::State) -> PoolAnswer {
                 );
             }
         }
+        let places = state.segments();
         let mut used = 0;
-        for at in state.segments().taken_on(name) {
-            let (node, size) = match holder(name, at) {
-                Some((node, size)) => (Some(node), size),
-                None => (None, common),
-            };
+        let mut in_stretches = 0;
+        let mut earlier: Vec<(u64, u64)> = Vec::new();
+        for row in state.table::<Pools>().in_order() {
+            let (node, pool) = (&row.node, row.pool());
+            let own: Vec<(u64, u64)> = pool
+                .stretches
+                .iter()
+                .filter(|stretch| stretch.pool == name)
+                .map(|stretch| (stretch.from, stretch.to))
+                .collect();
+            let first: Vec<PoolStretch> = own
+                .iter()
+                .flat_map(|stretch| outside(*stretch, &earlier))
+                .map(|(from, to)| PoolStretch {
+                    pool: name.to_owned(),
+                    from,
+                    to,
+                })
+                .collect();
+            earlier.extend(own);
+            let taken = virtax_cluster::apply::taken_in(places, &first, Some(name));
+            let size = taken.saturating_mul(virtax_cluster::apply::segment_of(state, pool));
             used += size;
-            if let Some(handed) = node.and_then(|node| by.get_mut(node)) {
+            in_stretches += taken;
+            if let Some(handed) = by.get_mut(node.as_str()) {
                 handed.used += size;
             }
         }
+        used += places
+            .used_on(name)
+            .saturating_sub(in_stretches)
+            .saturating_mul(common);
         volumes.push(PoolVolumeSeen {
             volume: name.to_owned(),
             size: state

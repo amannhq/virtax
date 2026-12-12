@@ -9,11 +9,12 @@
 //! they stand, or as a set where its order decides nothing; what is still
 //! in the rest is compared as it stands.
 //!
-//! The log is sent as builds of the fifth rules send it: every node that
-//! says it applies up to the fourth rules says up to the fifth
-//! ([`lifted::lifted`]), so that a node that can follow the cluster at the fourth
-//! can follow it at the fifth too; and what names the agreed rules (the
-//! rules field, a CannotFollow's agreed rules) is not compared.
+//! The log is the one the generator makes for the fifth rules, the same in
+//! both runs: its nodes say they apply up to the fifth, so a node that can
+//! follow the cluster at the fourth can follow it at the fifth too, but the
+//! one its coverage makes of a build of the fourth, which only run A lets
+//! in ([`DIFFERING`]); and what names the agreed rules (the rules field, a
+//! CannotFollow's agreed rules) is not compared.
 
 #![allow(deprecated, reason = "tests build and read agreed states whole")]
 
@@ -24,8 +25,6 @@ mod adapter;
 mod canonical;
 #[path = "same_state/generator.rs"]
 mod generator;
-#[path = "same_state/lifted.rs"]
-mod lifted;
 
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -37,6 +36,9 @@ use virtax_machine::proto as model;
 const SEEDS: [u64; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 const STEPS: usize = 1_500;
 const BELOW: u32 = 4;
+
+/// The rules the log is made for: the fifth.
+const ABOVE: u32 = BELOW + 1;
 /// The agreed state's field that names its rules, which the raise changes.
 const AGREED_FIELD: u32 = 39;
 
@@ -68,7 +70,7 @@ const ORDERS: &[(&str, Order)] = &[
     ("members", Order::Free),
     ("machines", Order::Free),
     ("networks", Order::Free),
-    ("ranges", Order::Standing),
+    ("ranges", Order::Free),
     ("ports", Order::Free),
     ("gateways", Order::Free),
     ("accounts", Order::Free),
@@ -118,6 +120,14 @@ struct Differing {
 
 const DIFFERING: &[Differing] = &[
     Differing {
+        change: "Join",
+        what: "a node whose build applies rules no newer than the fourth is not let in once the cluster is at rules 5: it is refused as one that cannot follow, and held",
+        by: "raise-five-frame",
+        shown_by: Some(
+            "rules::fifth::tests::a_node_of_the_fourth_rules_cannot_join_a_cluster_at_the_fifth",
+        ),
+    },
+    Differing {
         change: "RemoveDisk",
         what: "which of several disks waiting for one image makes it once its maker goes: the first by key",
         by: "raise-key-order",
@@ -152,15 +162,23 @@ const DIFFERING: &[Differing] = &[
     Differing {
         change: "CreateNetwork",
         what: "which network a refusal names when a range overlaps several: the first of them by key",
-        by: "raise-key-order",
+        by: "p3-all",
         shown_by: Some(
             "apply::public::networks_tests::a_range_taken_by_two_networks_names_the_first_by_key_from_the_fifth_rules",
         ),
     },
     Differing {
         change: "HoldAddresses",
+        what: "what there may be only one of: an address that another node holds is not taken in for a second",
+        by: "p3-all",
+        shown_by: Some(
+            "apply::ranges_tests::an_address_held_by_one_node_is_taken_in_by_no_other_from_the_fifth_rules",
+        ),
+    },
+    Differing {
+        change: "HoldAddresses",
         what: "the order of the records of one name in a zone's answer: the name servers' addresses by the nodes' keys",
-        by: "raise-key-order",
+        by: "p3-all",
         shown_by: Some(
             "apply::public::networks_tests::name_servers_answer_in_the_order_of_the_nodes_keys_from_the_fifth_rules",
         ),
@@ -470,10 +488,8 @@ fn a_log_raised_to_the_fifth_rules_at_any_step_gives_what_it_gives_at_the_fourth
             .iter()
             .map(|seed| {
                 scope.spawn(move || {
-                    let changes: Vec<proto::Change> = generator::generated(*seed, steps(*seed), 4)
-                        .iter()
-                        .map(|change| lifted::lifted(&compared.pool, change, BELOW))
-                        .collect();
+                    let changes: Vec<proto::Change> =
+                        generator::generated(*seed, steps(*seed), ABOVE);
                     two_runs(
                         compared,
                         *seed,
@@ -544,10 +560,7 @@ fn a_log_raised_to_the_fifth_rules_at_any_step_gives_what_it_gives_at_the_fourth
 fn the_two_runs_part_where_the_raised_one_differs() {
     let compared = Compared::new();
     let seed = 1;
-    let changes: Vec<proto::Change> = generator::generated(seed, 40, BELOW)
-        .iter()
-        .map(|change| lifted::lifted(&compared.pool, change, BELOW))
-        .collect();
+    let changes: Vec<proto::Change> = generator::generated(seed, 40, ABOVE);
     let at = [0, 20, changes.len()];
     let differing = two_runs(&compared, seed, &changes, &at, |state| {
         let Ok(_) = state.put::<virtax_cluster::state::Accounts>(proto::AcmeAccount {

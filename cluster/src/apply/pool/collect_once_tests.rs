@@ -257,6 +257,7 @@ fn disk_layer(name: String) -> proto::StoredLayerName {
 
 fn granted(at: u64, to: proto::StoredLayerName) -> Change {
     reported(Reported::Granted(proto::reported::Granted {
+        runs: Vec::new(),
         granted: Some(proto::Segment {
             on: String::from("pool-a"),
             at,
