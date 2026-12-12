@@ -792,3 +792,94 @@ fn gateways_changed_together_are_told_in_the_order_of_their_ids() {
         ]
     );
 }
+
+/// What `change` makes of `before`, told twice: from both states walked
+/// whole, and from what the change touched alone.
+fn said_both_ways(before: &State, change: impl FnOnce(&mut State)) -> (Vec<What>, Vec<What>) {
+    let mut before = before.clone();
+    drop(before.take_touched());
+    let mut after = before.clone();
+    change(&mut after);
+    let since = virtax_cluster::state::Since::of([std::sync::Arc::new(after.take_touched())]);
+    (
+        differences(&before, &after),
+        differences_since(&before, &after, Some(&since)),
+    )
+}
+
+#[test]
+fn a_change_told_from_what_it_touched_is_told_as_from_both_states_walked() {
+    use virtax_cluster::proto::{CalledOff, Doing};
+    let before = everything();
+    let changes: Vec<Box<dyn FnOnce(&mut State)>> = vec![
+        Box::new(|state| disk(state, |disk| disk.ready = true)),
+        Box::new(|state| {
+            first_member(state, |member| {
+                member.membership = virtax_cluster::proto::Membership::Draining as i32;
+            });
+        }),
+        Box::new(|state| {
+            for key in state
+                .table::<Disks>()
+                .in_order()
+                .map(|disk| disk.id.clone())
+                .collect::<Vec<_>>()
+            {
+                let _ = state.delete::<Disks>(&key);
+            }
+        }),
+        Box::new(|state| {
+            for machine in ["mch_c", "mch_a", "mch_b"] {
+                let _ = state.put::<CallsOff>(CallOff::new(
+                    String::from(machine),
+                    CalledOff {
+                        doing: Doing::Move.into(),
+                        why: String::from("the other worker is full"),
+                        times: 1,
+                        at: None,
+                    },
+                ));
+            }
+        }),
+        Box::new(|state| {
+            for node in ["ctl-2", "ctl-0", "ctl-1"] {
+                let _ = state
+                    .put::<ControlBuilds>(ControlBuild::new(String::from(node), String::from("c")));
+            }
+        }),
+    ];
+    for change in changes {
+        let (walked, touched) = said_both_ways(&before, change);
+        assert!(!walked.is_empty(), "each change says something");
+        assert_eq!(touched, walked, "the same events, in the same order");
+    }
+}
+
+#[test]
+fn rows_no_change_touched_are_not_read() {
+    let before = everything();
+    let mut after = before.clone();
+    disk(&mut after, |disk| disk.ready = true);
+    drop(after.take_touched());
+    let since = virtax_cluster::state::Since::default();
+    assert!(
+        differences_since(&before, &after, Some(&since)).is_empty(),
+        "told by what the changes touched, a row they did not touch is not looked at"
+    );
+    assert!(!differences(&before, &after).is_empty());
+}
+
+#[test]
+fn a_kind_taken_in_whole_on_the_way_is_walked_whole() {
+    let before = everything();
+    let mut after = before.clone();
+    disk(&mut after, |disk| disk.ready = true);
+    drop(after.take_touched());
+    let since = virtax_cluster::state::Since::of([std::sync::Arc::new(
+        virtax_cluster::state::Touched::every_kind(),
+    )]);
+    assert_eq!(
+        differences_since(&before, &after, Some(&since)),
+        differences(&before, &after)
+    );
+}
