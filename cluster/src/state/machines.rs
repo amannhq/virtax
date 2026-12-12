@@ -29,7 +29,7 @@ impl Kind for Machines {
 
 /// The workers a machine is given memory on and how much: the one it is on
 /// while wanted running or paused, and the one it moves to.
-fn given(machine: &proto::Placed) -> impl Iterator<Item = (String, u64)> {
+pub(super) fn given(machine: &proto::Placed) -> impl Iterator<Item = (String, u64)> {
     let memory = machine.shape.as_ref().map_or(0, |shape| shape.memory);
     let on = machine
         .on

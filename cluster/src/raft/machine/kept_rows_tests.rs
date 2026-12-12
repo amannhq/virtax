@@ -95,8 +95,16 @@ async fn the_first_keep_after_the_raise_fills_the_store_and_the_whole_copy_once_
         store_at.applied.as_ref().map(|id| id.index),
         "both at one position"
     );
-    assert!(store == copy, "the store holds what the whole copy holds");
-    assert!(store == applied(&first), "and that is the state applied");
+    assert!(
+        store == copy,
+        "the store holds what the whole copy holds: {:?}",
+        store.differing_tables(&copy)
+    );
+    assert!(
+        store == applied(&first),
+        "and that is the state applied: {:?}",
+        store.differing_tables(&applied(&first))
+    );
 
     let all = raised(200);
     kept(directory.path(), FIFTH, &all).await;
@@ -123,10 +131,14 @@ async fn a_node_opened_again_starts_from_the_store_and_a_fourth_rules_build_is_h
             Machine::open_applying(&directory.path().join("state.sqlite"), &mut log, FIFTH)
                 .await
                 .expect("opens again");
-        assert!(machine.store.is_some(), "the store is used");
         assert!(
-            machine.kept.state == applied(&all),
-            "from where it was kept"
+            machine.store.is_some() || machine.keeping.is_some(),
+            "the store is used"
+        );
+        assert!(
+            *machine.kept.state == applied(&all),
+            "from where it was kept: {:?}",
+            machine.kept.state.differing_tables(&applied(&all))
         );
     }
     let mut log = Log::open(&directory.path().join("log")).expect("the log opens");

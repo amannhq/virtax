@@ -215,6 +215,16 @@ fn the_order_kept_beside_is_a_list_in_arrival_order_whatever_the_writes() {
 /// spec's rules-5 passage says, and are not read here.
 const ORDER_FREE: &[(&str, &str, &str)] = &[
     (
+        "control/bin/src/machines_held.rs",
+        "change",
+        "the tests' helper that changes the machine a test names by its place",
+    ),
+    (
+        "control/bin/src/machines_held.rs",
+        "change_each",
+        "the tests' helper that changes every machine, each on its own",
+    ),
+    (
         "control/bin/src/cluster.rs",
         "totals",
         "sums the workers' processors and memory",
@@ -230,14 +240,19 @@ const ORDER_FREE: &[(&str, &str, &str)] = &[
         "each member's health on its own",
     ),
     (
-        "control/bin/src/drain.rs",
-        "draining",
-        "the moves a drain proposes, each judged at its change",
-    ),
-    (
         "control/bin/src/world.rs",
         "watch",
         "the leader's look-ups of hosts and zones, each due on its own",
+    ),
+    (
+        "control/bin/src/machines_held.rs",
+        "change",
+        "the tests' change of the machine at a place, which names its place",
+    ),
+    (
+        "control/bin/src/machines_held.rs",
+        "change_each",
+        "the tests' change of every machine, each on its own",
     ),
     (
         "control/bin/src/issue.rs",

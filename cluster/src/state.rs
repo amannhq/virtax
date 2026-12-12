@@ -158,7 +158,7 @@ pub use images::{
     ImageByLayer, ImageIndexes, Images, MakingByDigest, MakingIndexes, Makings, ReportedUpTo,
     UnmadeImage,
 };
-pub(crate) use keeper::{KEY_ORDER, Keeper, KeptAt};
+pub(crate) use keeper::{Keeper, KeptAt};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
 pub use layer::{PlaceWrite, Refused, State};
 pub use listed::{Beside, Listed, Listing};
@@ -183,7 +183,7 @@ pub use networks::{
     RangeIndexes, Ranges,
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
-pub use points::{ByDisk, ByMachine, ByMemory, ByOf, Points, Taken, Unready};
+pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
 pub(crate) use streamed::{PIECE_BYTES, Summed, each_row};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;

@@ -207,26 +207,25 @@ impl<K: Field, I: Index<K>> Entries<K, I> {
         #[cfg(test)]
         ENTRY_WRITES.set(ENTRY_WRITES.get() + 1);
         for value in only_in(&gone, &made) {
-            if let Some(keys) = self.by.get(value) {
-                let mut keys = keys.clone();
+            let emptied = self.by.get_mut(value).is_some_and(|keys| {
                 keys.remove_mut(key);
-                match keys.is_empty() {
-                    true => self.by.remove_mut(value),
-                    false => {
-                        self.by.insert_mut(value.clone(), keys);
-                        true
-                    }
-                };
+                keys.is_empty()
+            });
+            if emptied {
+                self.by.remove_mut(value);
             }
         }
         for value in only_in(&made, &gone) {
-            let mut keys = self
-                .by
-                .get(value)
-                .cloned()
-                .unwrap_or_else(RedBlackTreeSetSync::new_sync);
-            keys.insert_mut(key.clone());
-            self.by.insert_mut(value.clone(), keys);
+            match self.by.get_mut(value) {
+                Some(keys) => {
+                    keys.insert_mut(key.clone());
+                }
+                None => {
+                    let mut keys = RedBlackTreeSetSync::new_sync();
+                    keys.insert_mut(key.clone());
+                    self.by.insert_mut(value.clone(), keys);
+                }
+            }
         }
     }
 

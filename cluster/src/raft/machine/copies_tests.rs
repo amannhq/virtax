@@ -82,7 +82,7 @@ impl Reference {
         Self(Kept {
             applied: None,
             membership: StoredMembershipOf::<Types>::default(),
-            state: State::default(),
+            state: Box::default(),
             touched: Default::default(),
         })
     }
@@ -128,7 +128,7 @@ fn same(machine: &Machine, reference: &Reference, case: &str) {
         "{case}: the position"
     );
     assert!(
-        *current.state == reference.0.state,
+        *current.state == *reference.0.state,
         "{case}: what readers have is the state as applied"
     );
     assert!(
