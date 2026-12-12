@@ -242,13 +242,26 @@ pub fn opened(key: &FlowKey) {
 }
 
 const FIN: u8 = 0x01;
+const SYN: u8 = 0x02;
 const RST: u8 = 0x04;
 const ACK: u8 = 0x10;
-/// What a record knows of its flow's end: the node sent its FIN, the
-/// machine sent its FIN.
+/// What a record knows of its flow's end, in the low bits of its value: the
+/// node sent its FIN, the machine sent its FIN, the connection ended. Once
+/// it ended, the rest of the value is the time it ended at.
 const NODE_CLOSED: u64 = 1;
 const MACHINE_CLOSED: u64 = 2;
 const BOTH_CLOSED: u64 = NODE_CLOSED | MACHINE_CLOSED;
+const ENDED: u64 = 4;
+const STATE: u64 = 7;
+/// How long what a machine sends on a connection that ended still passes, in
+/// nanoseconds: its segments still in flight and a FIN or a last ACK sent
+/// again, for as long as a TCP stack keeps a closed connection waiting.
+const TAIL: u64 = 120_000_000_000;
+
+fn ended_now() -> u64 {
+    // SAFETY: bpf_ktime_get_ns has no preconditions.
+    (unsafe { bpf_ktime_get_ns() } & !STATE) | ENDED
+}
 
 /// Records that this node opened `key` (its machine the destination) to a
 /// machine, as `state`, unless it is recorded already. A record made into a
@@ -278,47 +291,68 @@ pub fn node_opened(key: &FlowKey, state: u64) {
 
 /// Keeps the record of `key` (its machine the destination) as this node's
 /// TCP segment with `flags` goes to the machine: a reset ends it; the node's
-/// acknowledgement after both sides closed ends it; anything else records
-/// it again if it was put out, and a FIN notes that the node closed.
+/// acknowledgement after both sides closed ends it; a new connection asked
+/// for on the same addresses and ports starts it afresh; anything else
+/// records it again if it was put out, and a FIN notes that the node closed.
 pub fn node_sent(key: &FlowKey, flags: u8) {
-    if flags & RST != 0 {
-        let _ = BY_NODES.remove(key);
-        return;
-    }
     let closing = if flags & FIN != 0 { NODE_CLOSED } else { 0 };
     let Some(state) = BY_NODES.get_ptr_mut(key) else {
-        node_opened(key, closing);
+        if flags & RST == 0 {
+            node_opened(key, closing);
+        }
         return;
     };
     // SAFETY: the pointer is the map's value for this key, valid for the program's run; an 8-byte value read and written whole.
     let now = unsafe { state.read_volatile() };
-    if closing == 0 && flags & ACK != 0 && now & BOTH_CLOSED == BOTH_CLOSED {
-        let _ = BY_NODES.remove(key);
-    } else if now & closing == 0 && closing != 0 {
+    let next = if flags & (SYN | ACK) == SYN {
+        0
+    } else if now & ENDED != 0 {
+        return;
+    } else if flags & RST != 0
+        || (closing == 0 && flags & ACK != 0 && now & BOTH_CLOSED == BOTH_CLOSED)
+    {
+        ended_now()
+    } else {
+        now | closing
+    };
+    if next != now {
         // SAFETY: as above.
-        unsafe { state.write_volatile(now | closing) };
+        unsafe { state.write_volatile(next) };
     }
 }
 
 /// Whether this node opened `key` (its machine the source) to the machine
 /// that sends `flags` on it (0 for anything but TCP). Looking refreshes the
-/// record; a reset ends it, and so does the machine's acknowledgement once
-/// both sides closed, while a FIN notes that the machine closed.
+/// record. A reset ends it, and so does the machine's acknowledgement once
+/// both sides closed, while a FIN notes that the machine closed. What comes
+/// on a connection that ended still passes for [`TAIL`] after its end; past
+/// it the record goes, and nothing passes.
 pub fn answered(key: &FlowKey, flags: u8) -> bool {
     let Some(state) = BY_NODES.get_ptr_mut(key) else {
         return false;
     };
     // SAFETY: the pointer is the map's value for this key, valid for the program's run; an 8-byte value read and written whole.
     let now = unsafe { state.read_volatile() };
-    if flags & RST != 0 {
-        let _ = BY_NODES.remove(key);
-    } else if flags & FIN != 0 {
-        if now & MACHINE_CLOSED == 0 {
-            // SAFETY: as above.
-            unsafe { state.write_volatile(now | MACHINE_CLOSED) };
+    if now & ENDED != 0 {
+        // SAFETY: bpf_ktime_get_ns has no preconditions.
+        let at = unsafe { bpf_ktime_get_ns() };
+        if at.saturating_sub(now & !STATE) < TAIL {
+            return true;
         }
-    } else if flags & ACK != 0 && now & BOTH_CLOSED == BOTH_CLOSED {
         let _ = BY_NODES.remove(key);
+        return false;
+    }
+    let next =
+        if flags & RST != 0 || (flags & (FIN | ACK) == ACK && now & BOTH_CLOSED == BOTH_CLOSED) {
+            ended_now()
+        } else if flags & FIN != 0 {
+            now | MACHINE_CLOSED
+        } else {
+            now
+        };
+    if next != now {
+        // SAFETY: as above.
+        unsafe { state.write_volatile(next) };
     }
     true
 }
