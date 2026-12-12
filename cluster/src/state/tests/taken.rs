@@ -209,7 +209,10 @@ fn the_order_kept_beside_is_a_list_in_arrival_order_whatever_the_writes() {
 
 /// Walks of an ordered kind whose order decides nothing, by file and the
 /// function they are in, each with why: every other walk of an ordered kind
-/// in control's handlers or in the apply goes through `State::taken_order`.
+/// in control, and placement's tie-break, goes through
+/// `State::taken_order` or `State::in_taken_order`. The apply's other
+/// choices among equals of these kinds go by key from rules 5, as the
+/// spec's rules-5 passage says, and are not read here.
 const ORDER_FREE: &[(&str, &str, &str)] = &[
     (
         "control/bin/src/cluster.rs",
@@ -230,6 +233,16 @@ const ORDER_FREE: &[(&str, &str, &str)] = &[
         "control/bin/src/drain.rs",
         "draining",
         "the moves a drain proposes, each judged at its change",
+    ),
+    (
+        "control/bin/src/world.rs",
+        "watch",
+        "the leader's look-ups of hosts and zones, each due on its own",
+    ),
+    (
+        "control/bin/src/issue.rs",
+        "obtain",
+        "the leader's renewals of certificates, each on its own",
     ),
 ];
 
@@ -266,7 +279,7 @@ fn only_taken_order_walks_an_ordered_kind_for_an_answer_or_a_choice() {
     for file in super::sources(workspace) {
         let relative = file.strip_prefix(workspace).expect("under it");
         let shown = relative.display().to_string();
-        let read = shown.starts_with("control/bin/src/") || shown.starts_with("cluster/src/apply");
+        let read = shown.starts_with("control/bin/src/") || shown == "cluster/src/apply/place.rs";
         if !read || shown.ends_with("_tests.rs") || shown.contains("/tests/") {
             continue;
         }
@@ -288,6 +301,10 @@ fn only_taken_order_walks_an_ordered_kind_for_an_answer_or_a_choice() {
             }
             let statement: String = lines[at..lines.len().min(at + 3)].concat();
             if !(statement.contains(".in_order()") || statement.contains(".by_in_order")) {
+                continue;
+            }
+            let around = lines[at.saturating_sub(3)..lines.len().min(at + 8)].concat();
+            if around.contains("in_taken_order") {
                 continue;
             }
             match ORDER_FREE
@@ -313,4 +330,43 @@ fn only_taken_order_walks_an_ordered_kind_for_an_answer_or_a_choice() {
         gone.is_empty(),
         "these no longer walk an ordered kind: {gone:?}"
     );
+}
+
+/// What the order kept beside costs at the shape of a large cluster:
+/// 25,000 things of an ordered kind (members stand in for any), the bytes
+/// the state grows by at the raise, and the time of one put of a new thing
+/// and one delete, below the raise and above it. Prints its figures; run by
+/// hand: `cargo test -p virtax-cluster --lib taken_beside_costs -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn taken_beside_costs_at_the_shape_of_a_large_cluster() {
+    const THINGS: usize = 25_000;
+    const TRIES: u32 = 2_000;
+    let mut below = at(4);
+    for at in 0..THINGS {
+        joined(&mut below, &format!("w{at:05}"));
+    }
+    let mut above = below.clone();
+    raised(&mut above);
+    let bytes = |state: &State| state.encode().len();
+    println!(
+        "bytes: {} below, {} above, {} more ({} a thing)",
+        bytes(&below),
+        bytes(&above),
+        bytes(&above) - bytes(&below),
+        (bytes(&above) - bytes(&below)) / THINGS
+    );
+    for (name, state) in [("below", &mut below), ("above", &mut above)] {
+        let started = std::time::Instant::now();
+        for at in 0..TRIES {
+            joined(state, &format!("n{at:05}"));
+        }
+        let put = started.elapsed() / TRIES;
+        let started = std::time::Instant::now();
+        for at in 0..TRIES {
+            left(state, &format!("n{at:05}"));
+        }
+        let delete = started.elapsed() / TRIES;
+        println!("{name}: one put {put:?}, one delete {delete:?}");
+    }
 }
