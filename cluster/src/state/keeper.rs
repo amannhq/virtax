@@ -290,6 +290,31 @@ impl Keeper {
         Self::open(place)
     }
 
+    /// Puts the store at `received` (a state sent row by row, written whole
+    /// and checked) at `place` in place of the one there, as
+    /// [`Keeper::replaced`] puts a store it filled: the one there is moved to
+    /// `<place>.old` and removed, so that a stop between the two moves is
+    /// put right by [`Keeper::recovered`].
+    pub(crate) fn installed_from(place: &Path, received: &Path) -> io::Result<Self> {
+        let old = beside(place, ".old");
+        if old.try_exists()? {
+            std::fs::remove_dir_all(&old)?;
+        }
+        if place.try_exists()? {
+            std::fs::rename(place, &old)?;
+        }
+        std::fs::rename(received, place)?;
+        if let Some(parent) = place.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        if old.try_exists()?
+            && let Err(error) = std::fs::remove_dir_all(&old)
+        {
+            tracing::warn!(at = %old.display(), %error, "a store replaced could not be removed");
+        }
+        Self::open(place)
+    }
+
     /// Puts back a store a replacement moved aside and was stopped before
     /// it put the new one at its place, and removes a replacement filled
     /// part way: what a stop in [`Keeper::replaced`] leaves.
