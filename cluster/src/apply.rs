@@ -220,6 +220,7 @@ failures! {
     proto::KeyTwice => "virtax.cluster.KeyTwice", Conflict, "the gateway has this key already";
     proto::NoSuchHost => "virtax.cluster.NoSuchHost", Missing, "no such host";
     proto::NotHibernated => "virtax.cluster.NotHibernated", Conflict, "the machine is not hibernated, or it is waking already";
+    proto::DiskInDoubt => "virtax.cluster.DiskInDoubt", Conflict, "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds";
     proto::HostDoesNotWake => "virtax.cluster.HostDoesNotWake", Forbidden, "the host does not wake that machine";
     proto::HostNameTaken => "virtax.cluster.HostNameTaken", Conflict, "another host has this name in DNS";
     proto::Unneeded => "virtax.cluster.Unneeded", Invalid, "a host that passes TLS through has no certificate";
@@ -1655,8 +1656,9 @@ pub fn not_let_go(state: &State, disk: &str) -> Option<model::DiskNotLetGo> {
 /// before it proposes a copy, and from the fourth rules on the copy's own
 /// change asks it again of the state it lands on.
 pub fn copy_refused(state: &State, disk: &str) -> Option<Refusal> {
-    not_let_go(state, disk)
+    in_doubt(state, [disk])
         .map(Refusal::from)
+        .or_else(|| not_let_go(state, disk).map(Refusal::from))
         .or_else(|| not_whole(state, disk).map(Refusal::from))
 }
 
@@ -2970,6 +2972,9 @@ fn start(state: &mut State, change: proto::StartMachine) -> Applied {
     if machine.wanted() != Phase::Stopped {
         return Err(wrong_phase(machine.wanted()));
     }
+    if let Some(doubted) = in_doubt(state, disks_of(machine).iter().map(String::as_str)) {
+        return Err(doubted.into());
+    }
     let need = place::Need::of(machine.shape.as_ref());
     let placing = match (&machine.on, change.on.is_empty()) {
         (Some(on), true) => place::Placing::On(on.clone()),
@@ -3968,10 +3973,14 @@ fn reported(state: &mut State, reported: proto::Reported) -> Applied {
                 return Err(malformed("a layer that has segments granted to it"));
             }
             let sealing = whole::sealing(state, &layer, &by, made_of.as_ref());
+            let doubted = whole::names_another_layer(state, &layer, made_of.as_ref());
             if point_state(&layer).is_none() {
                 stored_whole(state, layer.clone());
             }
             whole::seal(state, &layer, sealing);
+            if doubted {
+                doubt(state, &layer);
+            }
             match point_state(&layer) {
                 Some(point) => kept_sealed(state, String::from(point)),
                 None => {
@@ -4173,8 +4182,72 @@ fn kept(state: &mut State, point: String, by: &str, of: Option<&proto::Places>) 
         return Err(malformed("a point whose state has segments granted to it"));
     }
     let sealing = whole::sealing(state, &layer, by, of);
+    let doubted = whole::names_another_layer(state, &layer, of);
     whole::seal(state, &layer, sealing);
+    if doubted {
+        doubt(state, &layer);
+    }
     kept_sealed(state, point)
+}
+
+/// From the fifth rules: `layer` was told whole naming a place in the pool
+/// that another layer holds, so every disk and point that shares it says
+/// that what it holds cannot be vouched for; a disk or point that says so
+/// already keeps its first reason.
+fn doubt(state: &mut State, layer: &proto::StoredLayerName) {
+    let why = format!(
+        "{} was told whole naming a place in the pool that another layer holds",
+        whole::layer_shown(Some(layer))
+    );
+    let disks: BTreeSet<String> = match layer.name.as_ref() {
+        Some(proto::stored_layer_name::Name::Disk(name)) => volumes_with(state, name)
+            .map(|volume| volume.name.clone())
+            .collect(),
+        _ => BTreeSet::new(),
+    };
+    for disk in &disks {
+        let says = state
+            .table::<Disks>()
+            .get(disk)
+            .is_some_and(|known| known.doubtful.is_some());
+        if !says {
+            state.update::<Disks, _>(disk, |known| known.doubtful = Some(why.clone()));
+        }
+    }
+    let points: Vec<String> = state
+        .table::<Points>()
+        .in_order()
+        .filter(|point| point.doubtful.is_none())
+        .filter(|point| {
+            point_state(layer) == Some(point.id.as_str())
+                || point.disks.iter().any(|known| disks.contains(&known.disk))
+        })
+        .map(|point| point.id.clone())
+        .collect();
+    for point in points {
+        state.update::<Points, _>(&point, |known| known.doubtful = Some(why.clone()));
+    }
+}
+
+/// From the fifth rules, the first of `disks` that cannot be vouched for.
+fn in_doubt<'d>(
+    state: &State,
+    disks: impl IntoIterator<Item = &'d str>,
+) -> Option<proto::DiskInDoubt> {
+    if !crate::rules::fifth(state) {
+        return None;
+    }
+    disks
+        .into_iter()
+        .find(|disk| {
+            state
+                .table::<Disks>()
+                .get(&String::from(*disk))
+                .is_some_and(|known| known.doubtful.is_some())
+        })
+        .map(|disk| proto::DiskInDoubt {
+            disk: String::from(disk),
+        })
 }
 
 /// A known point's state kept, its places sealed already.

@@ -30,13 +30,38 @@ pub(super) enum Sealing {
     },
 }
 
-fn layer_shown(layer: Option<&proto::StoredLayerName>) -> String {
+pub(super) fn layer_shown(layer: Option<&proto::StoredLayerName>) -> String {
     match layer.and_then(|layer| layer.name.as_ref()) {
         Some(proto::stored_layer_name::Name::Disk(name)) => format!("disk layer {name}"),
         Some(proto::stored_layer_name::Name::Memory(name)) => format!("memory layer {name}"),
         Some(proto::stored_layer_name::Name::State(point)) => format!("the state of {point}"),
         None => String::from("no layer"),
     }
+}
+
+/// From the fifth rules: whether a whole of `layer` naming `of` names a
+/// place the cluster has held or sealed for another layer.
+pub(super) fn names_another_layer(
+    state: &State,
+    layer: &proto::StoredLayerName,
+    of: Option<&proto::Places>,
+) -> bool {
+    if !crate::rules::fifth(state) {
+        return false;
+    }
+    let places = state.segments();
+    of.into_iter().flat_map(|of| of.places.iter()).any(|place| {
+        match places
+            .at(&place.on, place.at)
+            .and_then(|(_, segment)| segment.r#use.as_ref())
+        {
+            Some(Use::Held(held)) => held.layer.as_ref().is_some_and(|held| held != layer),
+            Some(Use::Sealed(sealed)) => {
+                sealed.layer.as_ref().is_some_and(|sealed| sealed != layer)
+            }
+            Some(Use::Free(_)) | None => false,
+        }
+    })
 }
 
 /// How the whole of `layer` that `by` reported, naming `of`, is sealed in
