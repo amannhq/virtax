@@ -150,6 +150,7 @@ fn a_worker_whose_record_does_not_say_its_segment_size_is_counted_in_the_engine_
 
 #[test]
 fn the_pool_s_answer_reads_the_places_used_in_handed_stretches_and_walks_no_place() {
+    let mut walks = Vec::new();
     for many in [100_u64, 10_000] {
         let mut held = State::default();
         let _ = held.put::<PoolSizes>(PoolSize::new(String::from("storage-1"), 1 << 50));
@@ -179,11 +180,19 @@ fn the_pool_s_answer_reads_the_places_used_in_handed_stretches_and_walks_no_plac
         assert_eq!(answer.volumes[0].by[0].used, used_in_stretch * SEGMENT);
         assert_eq!(answer.volumes[0].used, many.div_ceil(4) * SEGMENT);
         assert!(
-            cost.fits(used_in_stretch + 10, 1),
-            "{many} places: the answer reads the used places of the handed stretch, and walks only the volumes' count: {cost:?}"
+            cost.fits(used_in_stretch + 10, WALKED.len() as u64),
+            "{many} places: the answer reads the used places of the handed stretch, and walks only {WALKED:?}: {cost:?}"
         );
+        walks.push(cost.walks);
     }
+    assert_eq!(
+        walks[0], walks[1],
+        "no place is walked: as many walks at 100 places as at 10,000"
+    );
 }
+
+/// What the pool's answer walks whole, each once: none of them a place.
+const WALKED: [&str; 3] = ["the pool sizes", "the pools", "the volumes"];
 
 #[test]
 fn the_pool_is_answered_from_the_tables_of_the_state_the_handler_is_given() {

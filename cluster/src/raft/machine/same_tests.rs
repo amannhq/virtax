@@ -143,7 +143,7 @@ async fn through_a_node(shape: &canonical::Shape, seed: u64, rules: u32) -> Vec<
 
     let directory = tempfile::tempdir().expect("a directory");
     let (mut log, mut machine) = open(directory.path()).await;
-    machine.kept.state = crate::state::State::decode(&generator::start(rules, seed))
+    *machine.kept.state = crate::state::State::decode(&generator::start(rules, seed))
         .expect("a start the harness wrote reads");
     machine.publish();
     machine.keep().expect("kept");
