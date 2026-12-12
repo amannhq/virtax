@@ -811,7 +811,8 @@ fn said_both_ways(before: &State, change: impl FnOnce(&mut State)) -> (Vec<What>
 fn a_change_told_from_what_it_touched_is_told_as_from_both_states_walked() {
     use virtax_cluster::proto::{CalledOff, Doing};
     let before = everything();
-    let changes: Vec<Box<dyn FnOnce(&mut State)>> = vec![
+    type Change<'a> = Box<dyn FnOnce(&mut State) + 'a>;
+    let changes: Vec<Change<'_>> = vec![
         Box::new(|state| disk(state, |disk| disk.ready = true)),
         Box::new(|state| {
             first_member(state, |member| {

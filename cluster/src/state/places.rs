@@ -32,15 +32,25 @@ impl Field for PoolPlaces {
 /// once.
 impl Feeds for PoolPlaces {
     fn feed(derived: &mut super::Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
-        let volume = |place: &proto::Segment| place.on.clone();
+        let same_place =
+            matches!((before, after), (Some(before), Some(after)) if before.on == after.on);
+        if !same_place {
+            let volume = |place: &proto::Segment| place.on.clone();
+            derived
+                .pool_volumes
+                .moved(before.map(volume), after.map(volume));
+        }
         let taken = |place: &proto::Segment| match place.r#use {
             Some(Use::Held(_)) => Some(PlaceTaken::Held),
             Some(Use::Sealed(_)) => Some(PlaceTaken::Sealed),
             Some(Use::Free(_)) | None => None,
         };
-        derived
-            .pool_volumes
-            .moved(before.map(volume), after.map(volume));
+        let taken_at = |place: Option<&proto::Segment>| {
+            place.and_then(|place| taken(place).map(|taken| (place.at, taken)))
+        };
+        if same_place && taken_at(before) == taken_at(after) {
+            return;
+        }
         let used = |place: Option<&proto::Segment>| {
             place.and_then(|place| taken(place).map(|taken| (place.on.clone(), place.at, taken)))
         };
@@ -565,6 +575,22 @@ impl Listed<PoolPlaces> {
     /// position the map of first places names is checked against its row:
     /// one that names another row is a fault of the map, said, and the place
     /// is then looked for in every row, so that no wrong row is ever given.
+    /// [`Listed::first`], checked against its row the same way, but saying
+    /// and counting no miss: for what a write keeps beside the places after
+    /// the write's own lookup has said any miss of the map.
+    pub(crate) fn first_quietly(&self, on: &str, at: u64) -> Option<(u64, &proto::Segment)> {
+        let position = self.beside().first(on, at)?;
+        match self.get(position) {
+            Some(row) if row.on == on && row.at == at => Some(
+                self.listed_before(on, at, position)
+                    .unwrap_or((position, row)),
+            ),
+            _ => self
+                .positioned()
+                .find(|(_, row)| row.on == on && row.at == at),
+        }
+    }
+
     pub fn first(&self, on: &str, at: u64) -> Option<(u64, &proto::Segment)> {
         let Some(position) = self.beside().first(on, at) else {
             debug_assert!(
