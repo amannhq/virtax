@@ -1184,7 +1184,7 @@ fn leave(state: &mut State, change: proto::LeaveNode) -> Applied {
     if state.table::<Listeners>().get(&change.node).is_some() {
         let before = listeners(state);
         state.delete::<Listeners>(&change.node);
-        public::refresh_name_servers(state, &before);
+        public::refresh_name_servers(state, &before, None);
     }
     Ok(Answer::of(&proto::Left { left: change.node }))
 }
@@ -2098,7 +2098,7 @@ fn hold_addresses(state: &mut State, hold: proto::HoldAddresses) -> Applied {
             dns: Some(dns),
         });
     }
-    public::refresh_name_servers(state, &before);
+    public::refresh_name_servers(state, &before, None);
     let mut rows: Vec<proto::Range> = state
         .table::<Ranges>()
         .by_in_order::<RangeByHolder>(&hold.node..=&hold.node)

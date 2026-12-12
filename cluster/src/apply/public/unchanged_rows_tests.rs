@@ -189,8 +189,10 @@ fn listener(name: &str, address: &str) -> proto::Listener {
 }
 
 /// A state with zones of records of any names, kinds and makers in any
-/// order (some already as a refresh leaves them), name servers or not,
-/// listeners and own names, and hosts in any state of settling.
+/// order (some already as a refresh leaves them), each zone with the
+/// listeners' names as its name servers (as every change that alters them
+/// or makes a zone leaves it), listeners and own names, and hosts in any
+/// state of settling.
 fn rolled(dice: &mut Rolls) -> State {
     let held = |address: &str| proto::range::Held {
         address: String::from(address),
@@ -231,15 +233,11 @@ fn rolled(dice: &mut Rolls) -> State {
     };
     if dice.yes() {
         refresh_hosts(&mut state);
-        refresh_name_servers(&mut state, &[]);
+        refresh_name_servers(&mut state, &[], None);
     }
     for zone in ["a", "b"] {
         let records = (0..dice.roll(8)).map(|_| rolled_record(dice)).collect();
-        let name_servers = if dice.yes() {
-            listener_names(&state)
-        } else {
-            vec![String::from("ns9.test")]
-        };
+        let name_servers = listener_names(&state);
         assert!(
             state
                 .put::<Zones>(proto::Zone {
@@ -255,7 +253,7 @@ fn rolled(dice: &mut Rolls) -> State {
     }
     if dice.yes() {
         refresh_hosts(&mut state);
-        refresh_name_servers(&mut state, &[]);
+        refresh_name_servers(&mut state, &[], None);
     }
     for at in 0..dice.roll(4) {
         let id = format!("c-{at}");
@@ -365,7 +363,7 @@ fn each_pass_that_looks_first_leaves_what_updating_every_row_left() {
     );
     alike(
         "refresh_name_servers",
-        |state, dice| refresh_name_servers(state, &rolled_listeners(dice)),
+        |state, dice| refresh_name_servers(state, &rolled_listeners(dice), None),
         |state, dice| name_servers_every_zone(state, &rolled_listeners(dice)),
     );
     let before = |dice: &mut Rolls| -> Vec<proto::OwnName> {
@@ -455,7 +453,7 @@ fn settled(zones: usize) -> State {
             .expect("a fresh hostname");
     }
     refresh_hosts(&mut state);
-    refresh_name_servers(&mut state, &[]);
+    refresh_name_servers(&mut state, &[], None);
     settle_hosts(&mut state);
     drop(state.take_touched());
     state
@@ -478,7 +476,7 @@ fn a_pass_with_nothing_to_change_costs_the_same_for_any_number_of_rows() {
         ("settle_hosts", |state, _, _, _| settle_hosts(state), 0),
         (
             "refresh_name_servers",
-            |state, gone, _, _| refresh_name_servers(state, gone),
+            |state, gone, _, _| refresh_name_servers(state, gone, None),
             2,
         ),
         (
