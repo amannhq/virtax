@@ -54,6 +54,15 @@ fn is_free(r#use: Option<&Use>) -> bool {
 }
 
 impl Runs {
+    /// Runs as a store kept them, each under its key.
+    pub fn from_rows(rows: Vec<(RunKey, Run)>) -> Self {
+        let mut held = RedBlackTreeMapSync::new_sync();
+        for (key, run) in rows {
+            held.insert_mut(key, run);
+        }
+        Self { rows: held }
+    }
+
     /// The runs of `places`, each place by its volume and where it lies, the
     /// first given for a place counting, as the list's first listing does.
     pub fn of<'a>(places: impl IntoIterator<Item = &'a proto::Segment>) -> Self {
@@ -295,5 +304,7 @@ fn settled(wrote: Vec<Wrote>) -> Vec<Wrote> {
     last.into_values().collect()
 }
 
+#[cfg(test)]
+mod model_tests;
 #[cfg(test)]
 mod tests;

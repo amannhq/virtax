@@ -24,6 +24,11 @@ pub struct Step {
 /// [`State::delete`], so the raise is the same on every node.
 pub const AT_THE_RAISE: &[Step] = &[
     Step {
+        name: "the pool's places listed anew in the order of their keys, each place once as its first listing has it and a free place left out, as the store keeps them by runs",
+        owner: "the pool's places",
+        run: crate::state::State::list_places_by_key,
+    },
+    Step {
         name: "every zone's records in the order of their keys, which from then on decides the order of one name's records in an answer",
         owner: "hosts, zones, certificates, stores, keys, credentials, regions",
         run: crate::apply::public::zones_in_key_order,
@@ -124,11 +129,7 @@ pub struct Waiting {
 /// none is left, and only once no list of the agreed state stands in the
 /// rest (`proto::LISTS_IN_THE_REST`): a build whose `APPLIES` says 5 before
 /// both are empty does not compile.
-pub const WAITING: &[Waiting] = &[Waiting {
-    kind: "segments",
-    carrier: "the pool's places as runs: which place listed twice counts",
-    owner: "the pool's places",
-}];
+pub const WAITING: &[Waiting] = &[];
 
 const _: () = assert!(
     crate::APPLIES.to < RULES || WAITING.is_empty(),
