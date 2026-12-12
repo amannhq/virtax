@@ -78,6 +78,13 @@ fn of_the_pool(change: &Change) -> bool {
 /// what it was made from.
 struct Merged {
     agreed: Arc<State>,
+    /// The version of `agreed`.
+    agreed_version: crate::lineage::Version,
+    /// What this node's own changes touched as they were applied on
+    /// `agreed`, one change's each, in their order.
+    own: Vec<Arc<crate::state::Touched>>,
+    /// The lineage of the views made, this one last.
+    following: crate::lineage::Following,
     /// How many changes had been forgotten when it was made.
     forgotten: u64,
     /// How many of this node's own changes, in their order, it holds.
@@ -125,15 +132,22 @@ fn making(
     }
 }
 
-/// Applies `changes` to `from`, as this node's own.
-fn applied(from: &State, changes: Vec<Change>, node: &str) -> State {
+/// Applies `changes` to `from`, as this node's own, and says what each
+/// touched.
+fn applied(
+    from: &State,
+    changes: Vec<Change>,
+    node: &str,
+) -> (State, Vec<Arc<crate::state::Touched>>) {
     let mut state = State::clone(from);
+    let mut touched = Vec::with_capacity(changes.len());
     tracing::dispatcher::with_default(&crate::quiet::QUIET, || {
         for change in changes {
-            let _ = apply::apply_own(&mut state, change, node);
+            let (_, wrote) = apply::apply_own_noting(&mut state, change, node);
+            touched.push(Arc::new(wrote));
         }
     });
-    state
+    (state, touched)
 }
 
 impl Repository {
@@ -215,11 +229,24 @@ impl Repository {
     }
 
     pub fn agreed(&self) -> (Position, Arc<State>) {
+        let (at, state, _) = self.agreed_followed();
+        (at, state)
+    }
+
+    /// The agreed state as [`Repository::agreed`] gives it, with its
+    /// lineage: what the changes since the copies handed before touched.
+    pub fn agreed_followed(&self) -> (Position, Arc<State>, crate::lineage::Lineage) {
         self.shared.as_ref().map_or_else(
-            || (Position(0), Arc::new(State::default())),
+            || {
+                (
+                    Position(0),
+                    Arc::new(State::default()),
+                    crate::lineage::Lineage::alone(),
+                )
+            },
             |shared| {
                 let current = shared.current();
-                (current.at, current.state)
+                (current.at, current.state, current.lineage)
             },
         )
     }
@@ -241,6 +268,11 @@ impl Repository {
     /// forgotten, makes it anew. The changes and the agreed state are read
     /// together under the changes' lock, changes first.
     pub fn merged(&self) -> Arc<State> {
+        self.merged_followed().0
+    }
+
+    /// The view [`Repository::merged`] gives, with its lineage.
+    pub fn merged_followed(&self) -> (Arc<State>, crate::lineage::Lineage) {
         let mut merged = self
             .merged
             .lock()
@@ -250,9 +282,14 @@ impl Repository {
                 .overrides
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (_, agreed) = self.agreed();
+            let (_, agreed, lineage) = self.agreed_followed();
             let making = making(&merged, &agreed, overrides.forgotten, &overrides.changes);
-            (overrides.forgotten, overrides.changes.len(), making, agreed)
+            (
+                overrides.forgotten,
+                overrides.changes.len(),
+                making,
+                (agreed, lineage),
+            )
         };
         self.made(&mut merged, agreed, forgotten, count, making)
     }
@@ -260,11 +297,11 @@ impl Repository {
     fn made(
         &self,
         merged: &mut Option<Merged>,
-        agreed: Arc<State>,
+        (agreed, agreed_lineage): (Arc<State>, crate::lineage::Lineage),
         forgotten: u64,
         applied: usize,
         making: Making,
-    ) -> Arc<State> {
+    ) -> (Arc<State>, crate::lineage::Lineage) {
         #[cfg(test)]
         self.looked.fetch_add(
             match &making {
@@ -273,19 +310,48 @@ impl Repository {
             },
             std::sync::atomic::Ordering::Relaxed,
         );
-        let state = match making {
-            Making::Made(state) => state,
-            Making::Appended(from, changes) => Arc::new(self::applied(&from, changes, &self.node)),
-            Making::Anew(changes) if changes.is_empty() => Arc::clone(&agreed),
-            Making::Anew(changes) => Arc::new(self::applied(&agreed, changes, &self.node)),
+        let before = merged.take();
+        let (mut following, before_own, before_agreed) = match before {
+            Some(before) => (before.following, before.own, Some(before.agreed_version)),
+            None => (crate::lineage::Following::default(), Vec::new(), None),
+        };
+        let (state, own, lineage) = match making {
+            Making::Made(state) => (state, before_own, following.lineage()),
+            Making::Appended(from, changes) => {
+                let (state, touched) = self::applied(&from, changes, &self.node);
+                let lineage = following.step(crate::state::Since::of(touched.iter().cloned()));
+                let own = before_own.into_iter().chain(touched).collect();
+                (Arc::new(state), own, lineage)
+            }
+            Making::Anew(changes) => {
+                let (state, touched) = match changes.is_empty() {
+                    true => (Arc::clone(&agreed), Vec::new()),
+                    false => {
+                        let (state, touched) = self::applied(&agreed, changes, &self.node);
+                        (Arc::new(state), touched)
+                    }
+                };
+                let lineage = match before_agreed.and_then(|from| agreed_lineage.since(from)) {
+                    Some(agreed_since) => following.step(
+                        crate::state::Since::of(before_own)
+                            .then(agreed_since)
+                            .then(crate::state::Since::of(touched.iter().cloned())),
+                    ),
+                    None => following.anew(),
+                };
+                (state, touched, lineage)
+            }
         };
         *merged = Some(Merged {
             agreed,
+            agreed_version: agreed_lineage.version,
+            own,
+            following,
             forgotten,
             applied,
             state: Arc::clone(&state),
         });
-        state
+        (state, lineage)
     }
 
     /// The agreed state and this node's own changes still on their way, read
@@ -308,6 +374,11 @@ impl Repository {
     /// back, however many, neither make it again nor are replayed into it.
     /// What reads it sees those only once they are agreed.
     pub fn merged_light(&self) -> Arc<State> {
+        self.merged_light_followed().0
+    }
+
+    /// The view [`Repository::merged_light`] gives, with its lineage.
+    pub fn merged_light_followed(&self) -> (Arc<State>, crate::lineage::Lineage) {
         let mut light = self
             .light
             .lock()
@@ -317,10 +388,10 @@ impl Repository {
                 .overrides
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (_, agreed) = self.agreed();
+            let (_, agreed, lineage) = self.agreed_followed();
             let count = overrides.light.len();
             let making = making(&light, &agreed, overrides.light_forgotten, &overrides.light);
-            (overrides.light_forgotten, count, making, agreed)
+            (overrides.light_forgotten, count, making, (agreed, lineage))
         };
         self.made(&mut light, agreed, forgotten, count, making)
     }

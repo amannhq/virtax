@@ -54,7 +54,7 @@ macro_rules! held {
         }
 
         /// What each kind's rows came to since the last take, by kind.
-        #[derive(Default)]
+        #[derive(Default, Clone)]
         pub(super) struct Slots {
             $($field: Option<Rows<$kind>>,)+
             $($(#[cfg(test)] $test: Option<Rows<$test_kind>>,)+)?

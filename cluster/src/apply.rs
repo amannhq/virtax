@@ -426,6 +426,12 @@ pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
     }
 }
 
+/// Applies one of `node`'s own changes as [`apply_own_noting`] does.
+#[cfg(test)]
+pub(crate) fn apply_own(state: &mut State, change: proto::Change, node: &str) -> Outcome {
+    apply_own_noting(state, change, node).0
+}
+
 /// Applies one of `node`'s own changes, still on its way to agreement, to a
 /// copy of the agreed state, as the agreed change will be applied. A report
 /// that a layer is whole or a point's state kept, naming its places, is
@@ -434,7 +440,12 @@ pub fn apply_noting(state: &mut State, change: proto::Change) -> Noted {
 /// Neither its sequence nor whether `node` may report it is judged here: a
 /// report the cluster will answer as one it applied before is in the view
 /// until it leaves it. Every other change is applied as it is.
-pub(crate) fn apply_own(state: &mut State, change: proto::Change, node: &str) -> Outcome {
+/// Says what it wrote to the state's tables beside its outcome.
+pub(crate) fn apply_own_noting(
+    state: &mut State,
+    change: proto::Change,
+    node: &str,
+) -> (Outcome, crate::state::Touched) {
     let own = match &change.change {
         Some(Change::Reported(reported))
             if reported.by.is_empty()
@@ -449,7 +460,10 @@ pub(crate) fn apply_own(state: &mut State, change: proto::Change, node: &str) ->
                 ..reported.clone()
             }
         }
-        _ => return apply_to(state, change),
+        _ => {
+            let noted = apply_noting(state, change);
+            return (noted.outcome, noted.touched);
+        }
     };
     let outcome = match self::reported(state, own) {
         Ok(answer) => {
@@ -458,8 +472,7 @@ pub(crate) fn apply_own(state: &mut State, change: proto::Change, node: &str) ->
         }
         Err(refusal) => Outcome::Refused(refusal),
     };
-    drop(state.take_touched());
-    outcome
+    (outcome, state.take_touched())
 }
 
 /// Applies `change` again to a copy that is where the state was when the
@@ -3009,14 +3022,50 @@ fn placed(machine: &mut proto::Placed, placing: place::Placing) {
 
 fn dropped(state: &mut State, report: &proto::reported::Dropped) -> Applied {
     given(&report.node, "the worker that let the volumes go")?;
+    let mut let_go = Vec::new();
     for name in &report.volumes {
         let held_by_it = volume(state, name)
             .is_some_and(|volume| volume.held.as_deref() == Some(report.node.as_str()));
         if held_by_it {
             state.update::<Volumes, _>(&String::from(name), |volume| volume.held = None);
+            let_go.push(name.as_str());
         }
     }
+    if crate::rules::fifth(state) {
+        record_never_written(state, &let_go);
+    }
     noted()
+}
+
+/// From the fifth rules, each frozen layer of the volumes `let_go` that
+/// nothing was ever written to, and that no volume standing on it still has
+/// open or held, is recorded empty and whole, as a worker's report of it
+/// empty would record it: the disk let go, nobody is left to say so.
+fn record_never_written(state: &mut State, let_go: &[&str]) {
+    let frozen: BTreeSet<String> = let_go
+        .iter()
+        .filter_map(|name| volume(state, name))
+        .flat_map(|volume| volume.chain.iter())
+        .filter(|known| known.is() == Is::Frozen)
+        .map(|known| known.layer.clone())
+        .collect();
+    let mut recorded = false;
+    for layer in frozen {
+        let name = disk_layer(&layer);
+        let unwritten = !whole_layer(state, &name)
+            && !pool::has_segments(state, &name)
+            && state
+                .table::<Volumes>()
+                .by::<VolumeByLayer>(layer.clone()..=layer.clone())
+                .all(|volume| !written_by_a_worker(volume));
+        if unwritten {
+            stored_whole(state, name);
+            recorded = true;
+        }
+    }
+    if recorded {
+        settle_points(state);
+    }
 }
 
 #[cfg(test)]

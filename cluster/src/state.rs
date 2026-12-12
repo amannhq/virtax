@@ -191,7 +191,7 @@ pub use taken::{
     Beside as KeptBeside, Counters, KEPT_BESIDE, ORDERED, Ordered, Taken as TakenOf, TakenIndexes,
     TakenThing, Taking,
 };
-pub use touched::{Placed, Rows, Touched, Written, Wrote};
+pub use touched::{Placed, Rows, Since, Touched, TouchedKeys, Written, Wrote};
 pub use volumes::{LayerKey, Layers, VolumeByHolder, VolumeByLayer, Volumes};
 
 #[cfg(test)]
