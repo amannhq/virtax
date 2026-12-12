@@ -224,6 +224,9 @@ export function machineArea(ctx: Ctx): Api["machine"] {
       }),
     start: (request) =>
       write(ctx, (world) => {
+        const found = world.machines.find((each) => each.id === request.machine);
+        const doubted = found && world.disks.find((disk) => disk.doubtful !== undefined && found.shape.devices.some((device) => device.kind === "block" && device.disk === disk.id));
+        if (doubted) return { failure: "conflict" as const, reason: "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds" as const, disk: doubted.id };
         const machine = phased(world, request.machine, ["stopped"]);
         if ("failure" in machine) return machine;
         if (!place(world) && !machine.on) return noRoom;

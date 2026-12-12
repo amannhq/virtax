@@ -550,6 +550,10 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
   };
 
   const machine = (id: string) => get("machine", state.machines, id);
+  const inDoubt = (disks: string[]) => {
+    const doubted = disks.find((id) => state.disks.get(id)?.["doubtful"]);
+    if (doubted !== undefined) throw new Failed("conflict", "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds", { disk: doubted }, "virtax.cluster.DiskInDoubt");
+  };
   const disk = (id: string) => get("disk", state.disks, id);
 
   const pointSettles = 20;
@@ -1031,6 +1035,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
       if (never !== undefined) throw new Failed("conflict", "the disk could not be made, and never becomes ready", { disk: request["disk"], why: never });
       if (disk(request["disk"])["ready"] === false) throw new Failed("conflict", "it is still being made", { disk: request["disk"] });
       const source = disk(request["disk"]);
+      inDoubt([source["id"]]);
       return newDisk(request, { size: source["size"], says: source["says"], ...inherit(request, source) });
     },
     "Disk.Grow": ({ request }) => {
@@ -1146,6 +1151,7 @@ export async function control(options: ControlOptions = {}): Promise<Control> {
     },
     "Machine.Start": ({ request }) => {
       const m = machine(request["machine"]);
+      inDoubt((m["shape"]["devices"] as W[]).filter((device) => device["block"]).map((device) => device["block"]["disk"]));
       running(m, "PHASE_STOPPED");
       return setPhase(m, "PHASE_RUNNING");
     },

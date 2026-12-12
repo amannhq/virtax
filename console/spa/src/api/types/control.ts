@@ -6,6 +6,7 @@ import type { DiskId, NetworkId, PointId } from "./model";
 export type NoSuchNode = Missing<"no such node", { node: NodeName }>;
 export type NotDrained = Conflict<"the worker still has machines on it", { node: NodeName }>;
 export type NotWorker = Invalid<"the node is not a worker", { node: NodeName }>;
+export type DiskInDoubt = Conflict<"what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds", { disk: DiskId }>;
 
 export type Event = { at: Position; time: Rfc3339 } & (
   | { what: "machine-created" | "machine-removed"; machine: MachineId }

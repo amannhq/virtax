@@ -10,6 +10,7 @@ export const renamed: Record<string, string> = {
 };
 
 export const byReason: Record<string, string> = {
+  "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds": "disk-in-doubt",
   "this is not the name of a signal": "not-a-signal",
   "a running machine's memory changes in steps of 128 MiB from what it started with": "not-a-step",
   "the disk was let go by a move that did not finish, and its newest writes were never made whole in the pool": "disk-not-whole",
@@ -257,6 +258,7 @@ export const known = new Set([
   "needs-person",
   "not-admitted",
   "no-leader",
+  "disk-in-doubt",
   "not-a-signal",
   "not-a-step",
   "disk-not-whole",

@@ -67,6 +67,7 @@ export function diskOut(wire: W): Disk {
     ready: Boolean(wire["ready"]),
     frozen: Boolean(wire["frozen"]),
     ...(present(wire, "waiting") && wire["waiting"] !== "" ? { waiting: wire["waiting"] } : {}),
+    ...(present(wire, "doubtful") && wire["doubtful"] !== "" ? { doubtful: wire["doubtful"] } : {}),
   };
 }
 

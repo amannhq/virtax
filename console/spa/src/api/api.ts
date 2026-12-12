@@ -16,7 +16,7 @@ import type {
   OutsideZones,
 } from "./types/certificates";
 import type { Control, Draining, Learner, Member, NodeName, Placed, PoolVolumeSeen, Position, Seconds, Serving, Wanted } from "./types/cluster";
-import type { Event, NoSuchNode, NotDrained, NotWorker } from "./types/control";
+import type { DiskInDoubt, Event, NoSuchNode, NotDrained, NotWorker } from "./types/control";
 import type { Busy, CrossDevice, Denied, Entry, Exists, IsDirectory, Loop, NoSpace, NotEmpty, NotRegular, BadPath, Path, Read, ReadOnly, SizeMismatch, TooLong, Walk } from "./types/files";
 import type { Gateway, GatewayId, KeyTwice, NoSuchGateway, NoSuchKey as NoSuchSshKey, NotAKey, PublicKey, SshKey, SshKeyId } from "./types/gateways";
 import type { ImageName } from "./types/images";
@@ -156,7 +156,7 @@ export type Api = {
       request: { image: ImageName; credentials?: CredentialId | { username: string; password: string | SecretRef } } & Described,
     ): Answer<Disk | NoSuchSecret | NoSuchCredential | OtherRegistry | NoLeader>;
     fromUrl(request: { url: string } & Described): Answer<Disk | NoLeader>;
-    copy(request: { disk: DiskId } & Described): Answer<Disk | NoSuchDisk | NotReady | DiskNotLetGo | DiskNotWhole | NoLeader>;
+    copy(request: { disk: DiskId } & Described): Answer<Disk | NoSuchDisk | NotReady | DiskInDoubt | DiskNotLetGo | DiskNotWhole | NoLeader>;
     grow(request: { disk: DiskId; size: Bytes }): Answer<Disk | NoSuchDisk | NotSmaller | DiskFrozen | NoLeader>;
     get(request: { disk: DiskId }): Answer<Disk | NoSuchDisk>;
     list(request: { frozen?: boolean; unused?: boolean } & Matching): Answer<{ disks: Disk[] }>;
@@ -193,7 +193,7 @@ export type Api = {
     list(request: { on?: NodeName; phase?: Phase; kind?: Kind; network?: NetworkId; disk?: DiskId } & Matching): Answer<{ machines: Placed[] }>;
     update(request: { machine: MachineId } & Described): Answer<Placed | NoSuchMachine | NoLeader>;
     remove(request: { machine: MachineId }): Answer<{ removed: MachineId } | NoSuchMachine | WrongPhase | NoLeader>;
-    start(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoRoom | NoLeader>;
+    start(request: { machine: MachineId }): Answer<Wanted | DiskInDoubt | NoSuchMachine | WrongPhase | NoRoom | NoLeader>;
     stop(request: { machine: MachineId; force?: boolean; grace?: Seconds }): Answer<Wanted | NoSuchMachine | WrongPhase | NoLeader>;
     pause(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoLeader>;
     resume(request: { machine: MachineId }): Answer<Wanted | NoSuchMachine | WrongPhase | NoLeader>;

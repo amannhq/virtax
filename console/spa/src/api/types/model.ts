@@ -44,6 +44,7 @@ export type Disk = {
   frozen: boolean;
   says?: ImageSays;
   failed?: string;
+  doubtful?: string;
 } & Described & Made;
 
 export type Kind = "oci" | "efi";

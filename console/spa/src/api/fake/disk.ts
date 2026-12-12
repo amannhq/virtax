@@ -76,6 +76,7 @@ export function diskArea(ctx: Ctx): Api["disk"] {
         const source = world.disks.find((each) => each.id === request.disk);
         if (!source) return noSuchDisk(request.disk);
         if (!source.ready) return { failure: "conflict" as const, reason: "it is still being made" as const, disk: source.id };
+        if (source.doubtful !== undefined) return { failure: "conflict" as const, reason: "what the disk holds cannot be vouched for: a layer it shares names a place in the pool that another layer holds" as const, disk: source.id };
         const disk: Disk = { id: id("dsk"), size: source.size, ready: true, frozen: false, ...described(request, source), made: now() };
         if (source.says) disk.says = structuredClone(source.says);
         world.disks.push(disk);
