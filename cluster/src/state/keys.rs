@@ -293,6 +293,13 @@ pub(crate) enum NotHeld {
     #[error("the row kept under key {key} has no key")]
     NoKey { key: String },
     #[error("no row is kept at place {at}, and the places of a list follow one another from 0")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no kind kept by the list is listed by position but the test kinds"
+        )
+    )]
     Hole { at: u64 },
     #[error("{0}")]
     Unreadable(#[from] super::Unreadable),
@@ -468,28 +475,6 @@ impl KeyBytes for super::LayerKey {
             4 => Ok(Self::State(String::read_key(from)?)),
             tag => Err(KeyUnread::Shape { tag: *tag }),
         }
-    }
-}
-
-/// A list's rows are kept under their positions, which follow one another
-/// from 0: read back, a hole is refused, never closed up.
-impl<L: super::Listing> KeptRows for super::Listed<L> {
-    fn keyed(&self) -> impl Iterator<Item = (u64, &L::Row)> {
-        self.positioned()
-    }
-
-    fn keyed_after(&self, after: Option<&u64>) -> impl Iterator<Item = (u64, &L::Row)> {
-        let from = after.map_or(0, |after| after.saturating_add(1));
-        (from..self.listed()).map_while(move |at| self.get(at).map(|row| (at, row)))
-    }
-
-    fn from_keyed(rows: Vec<(u64, L::Row)>) -> Result<Self, NotHeld> {
-        for (at, (key, _)) in (0..).zip(&rows) {
-            if *key != at {
-                return Err(NotHeld::Hole { at });
-            }
-        }
-        Ok(rows.into_iter().map(|(_, row)| row).collect())
     }
 }
 
