@@ -3973,6 +3973,7 @@ impl Log {
             self.report(Reported::Regions(proto::Regions {
                 machine: machine.clone(),
                 are,
+                ..Default::default()
             }));
         }
     }
