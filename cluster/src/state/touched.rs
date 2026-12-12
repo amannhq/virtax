@@ -2,8 +2,9 @@
 //! by kind: what a store that keeps each row at its place has to write to
 //! follow a change, and nothing more.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::kinds::{Registered, Slots};
 use super::table::Field;
@@ -73,7 +74,7 @@ impl<K: Field> std::fmt::Debug for Rows<K> {
 /// so it holds one change; it never holds more keys than there were rows
 /// before and after, as a key whose row and place came back to what they
 /// were is dropped.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Touched {
     pub(super) slots: Slots,
 }
@@ -140,6 +141,77 @@ impl Touched {
 impl std::fmt::Debug for Touched {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.kinds()).finish()
+    }
+}
+
+/// What the changes from one copy of a state to a later one touched, change
+/// by change, in their order: what a reader that made something of the
+/// earlier copy reads again, row by row, to make the same of the later one.
+#[derive(Debug, Clone, Default)]
+pub struct Since {
+    pieces: Vec<Arc<Touched>>,
+}
+
+/// The keys of one kind that the changes of a [`Since`] touched.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TouchedKeys<K: Field> {
+    /// The kind was taken in whole on the way: every row may differ.
+    Whole,
+    /// These keys' rows may differ, and no other's: none when untouched.
+    Some(BTreeSet<K::Key>),
+}
+
+impl<K: Field> TouchedKeys<K> {
+    pub fn is_whole(&self) -> bool {
+        matches!(self, Self::Whole)
+    }
+
+    /// Whether no row of the kind was touched.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Some(keys) if keys.is_empty())
+    }
+}
+
+impl Since {
+    /// What `pieces` touched, one change's each, in their order.
+    pub fn of(pieces: impl IntoIterator<Item = Arc<Touched>>) -> Self {
+        Self {
+            pieces: pieces
+                .into_iter()
+                .filter(|piece| !piece.is_empty())
+                .collect(),
+        }
+    }
+
+    /// What `self` touched and then what `later` did.
+    #[must_use]
+    pub fn then(mut self, later: Self) -> Self {
+        self.pieces.extend(later.pieces);
+        self
+    }
+
+    /// Whether no change on the way touched anything.
+    pub fn is_empty(&self) -> bool {
+        self.pieces.is_empty()
+    }
+
+    /// The pieces, one change's each, in their order.
+    pub fn pieces(&self) -> &[Arc<Touched>] {
+        &self.pieces
+    }
+
+    /// The keys of `K` any change on the way touched; whole when one took
+    /// the kind in whole.
+    pub fn keys<K: Registered>(&self) -> TouchedKeys<K> {
+        let mut keys = BTreeSet::new();
+        for piece in &self.pieces {
+            match piece.of::<K>() {
+                None => {}
+                Some(Rows::Whole) => return TouchedKeys::Whole,
+                Some(Rows::Changed(changed)) => keys.extend(changed.keys().cloned()),
+            }
+        }
+        TouchedKeys::Some(keys)
     }
 }
 
