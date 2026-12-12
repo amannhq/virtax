@@ -882,6 +882,9 @@ fn what_the_places_feed_is_what_their_rows_make_after_every_write() {
         |state| {
             let mut wanted = crate::state::Derived::default();
             for place in state.segments().iter() {
+                wanted
+                    .places
+                    .add((place.on.clone(), super::PlaceUse::of(place)));
                 wanted.pool_volumes.add(place.on.clone());
                 let taken = match place.r#use {
                     Some(Use::Held(_)) => Some(PlaceTaken::Held),

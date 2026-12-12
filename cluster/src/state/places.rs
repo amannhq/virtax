@@ -50,22 +50,35 @@ impl PlaceUse {
 /// once: what a volume has listed, held and sealed is read off the counts.
 impl Feeds for PoolPlaces {
     fn feed(derived: &mut super::Derived, before: Option<&Self::Row>, after: Option<&Self::Row>) {
-        let counted = |place: Option<&proto::Segment>| {
-            place
-                .map(|place| (place.on.clone(), PlaceUse::of(place)))
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
-        derived.places.moved(counted(before), counted(after));
-        let volume = |place: &proto::Segment| place.on.clone();
+        let same_place =
+            matches!((before, after), (Some(before), Some(after)) if before.on == after.on);
+        let place_use = |place: Option<&proto::Segment>| place.map(PlaceUse::of);
+        if !(same_place && place_use(before) == place_use(after)) {
+            let counted = |place: Option<&proto::Segment>| {
+                place
+                    .map(|place| (place.on.clone(), PlaceUse::of(place)))
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            };
+            derived.places.moved(counted(before), counted(after));
+        }
+        if !same_place {
+            let volume = |place: &proto::Segment| place.on.clone();
+            derived
+                .pool_volumes
+                .moved(before.map(volume), after.map(volume));
+        }
         let taken = |place: &proto::Segment| match place.r#use {
             Some(Use::Held(_)) => Some(PlaceTaken::Held),
             Some(Use::Sealed(_)) => Some(PlaceTaken::Sealed),
             Some(Use::Free(_)) | None => None,
         };
-        derived
-            .pool_volumes
-            .moved(before.map(volume), after.map(volume));
+        let taken_at = |place: Option<&proto::Segment>| {
+            place.and_then(|place| taken(place).map(|taken| (place.at, taken)))
+        };
+        if same_place && taken_at(before) == taken_at(after) {
+            return;
+        }
         let used = |place: Option<&proto::Segment>| {
             place.and_then(|place| taken(place).map(|taken| (place.on.clone(), place.at, taken)))
         };

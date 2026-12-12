@@ -551,10 +551,11 @@ impl State {
     /// The run of the place at `at` of `on` made again from its first
     /// listing, once a write of the places changed a listing of it.
     fn rerun(&mut self, on: &str, at: u64) {
-        let r#use = PoolPlaces::holding(&self.tables)
-            .listed_at(on, at)
-            .next()
-            .and_then(|(_, place)| place.r#use.clone());
+        let r#use = untallied(|| {
+            PoolPlaces::holding(&self.tables)
+                .first(on, at)
+                .and_then(|(_, place)| place.r#use.clone())
+        });
         let wrote = self.runs.set(on, at, r#use);
         self.ran.extend(wrote);
     }
@@ -594,17 +595,18 @@ impl State {
         let mut derived = self.derived.clone().gather();
         let mut wrote = Vec::new();
         let mut listed = false;
-        let mut placed: Vec<(String, u64)> = Vec::new();
         for write in writes {
             match write {
                 PlaceWrite::Use(position, r#use) => {
-                    let Some(before) = places.held(&position).cloned() else {
+                    let Some(before) = places.held(&position) else {
                         continue;
                     };
-                    let mut row = before.clone();
-                    row.r#use = r#use;
-                    PoolPlaces::feed(&mut derived, Some(&before), Some(&row));
-                    placed.push((row.on.clone(), row.at));
+                    let row = proto::Segment {
+                        on: before.on.clone(),
+                        at: before.at,
+                        r#use,
+                    };
+                    PoolPlaces::feed(&mut derived, Some(before), Some(&row));
                     let Some(replaced) = places.set(position, row.clone()) else {
                         continue;
                     };
@@ -619,7 +621,6 @@ impl State {
                 }
                 PlaceWrite::List(row) => {
                     listed = true;
-                    placed.push((row.on.clone(), row.at));
                     PoolPlaces::feed(&mut derived, None, Some(&row));
                     let position = places.push(row.clone());
                     wrote.push((position, None, Some(Placed { at: position, row })));
@@ -636,11 +637,16 @@ impl State {
         }
         *PoolPlaces::holding_mut(&mut self.tables) = places;
         self.derived = derived.gathered();
+        let placed: Vec<(&str, u64)> = wrote
+            .iter()
+            .filter_map(|(_, _, after)| after.as_ref())
+            .map(|placed| (placed.row.on.as_str(), placed.row.at))
+            .collect();
+        let (runs, holding) = (&mut self.runs, PoolPlaces::holding(&self.tables));
+        let ran = untallied(|| rerun_all(runs, holding, placed));
+        self.ran.extend(ran);
         for (position, before, after) in wrote {
             self.touched.wrote::<PoolPlaces>(position, before, after);
-        }
-        for (on, at) in placed {
-            self.rerun(&on, at);
         }
     }
 
@@ -745,4 +751,45 @@ impl State {
 /// has it: worked out whole when a state is taken in, as what is derived is.
 fn runs_of(tables: &Tables) -> super::runs::Runs {
     untallied(|| super::runs::Runs::of(PoolPlaces::holding(tables).rows()))
+}
+
+/// The runs of the places `placed` made again from their first listings in
+/// `holding`, once a write of many places changed them: places side by side
+/// with one use are given it as one stretch, so that the runs about the
+/// stretch are written, not each place. Answers the runs written.
+fn rerun_all(
+    runs: &mut super::runs::Runs,
+    holding: &super::Places,
+    mut placed: Vec<(&str, u64)>,
+) -> Vec<super::runs::Wrote> {
+    placed.sort_unstable();
+    placed.dedup();
+    let uses: Vec<(&str, u64, Option<&proto::segment::Use>)> = placed
+        .into_iter()
+        .map(|(on, at)| {
+            let r#use = holding
+                .first(on, at)
+                .and_then(|(_, place)| place.r#use.as_ref());
+            (on, at, r#use)
+        })
+        .collect();
+    let mut ran = Vec::new();
+    let mut first = 0;
+    while let Some((on, from, r#use)) = uses.get(first) {
+        let mut last = first;
+        while let Some((next_on, next_at, next_use)) = uses.get(last + 1)
+            && next_on == on
+            && uses[last].1.checked_add(super::runs::PLACE) == Some(*next_at)
+            && next_use == r#use
+        {
+            last += 1;
+        }
+        let count = (last - first + 1) as u64;
+        ran.extend(match count {
+            1 => runs.set(on, *from, r#use.cloned()),
+            _ => runs.set_range(on, *from, count, r#use.cloned()),
+        });
+        first = last + 1;
+    }
+    ran
 }
