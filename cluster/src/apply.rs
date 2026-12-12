@@ -7,11 +7,11 @@ use virtax_machine::proto as model;
 use crate::proto;
 use crate::state::{
     AskOn, AskedOn, ByDisk, ByHidden, ByMachine, CallOff, CallsOff, Carried, CarriedPoint,
-    Certificates, ControlApplied, ControlApplies, ControlBuild, ControlBuilds, Credentials, Disks,
-    KeyByHash, Keys, LayerKey, Layers, Listeners, MachineAddress, MachineDisk, MachineFrom,
-    MachineOn, Machines, Members, Networks, PointOn, Points, PointsOn, Pools, RangeByAddress,
-    RangeByHolder, Ranges, Region, Regions, State, Stores, Taken, Unready, VolumeByHolder,
-    VolumeByLayer, Volumes, is_worker, member_name,
+    Certificates, ControlApplied, ControlApplies, ControlBuild, ControlBuilds, Credentials,
+    DiskByState, DiskSettling, DiskState, Disks, KeyByHash, Keys, LayerKey, Layers, Listeners,
+    MachineAddress, MachineDisk, MachineFrom, MachineOn, Machines, Members, Networks, PointOn,
+    Points, PointsOn, Pools, RangeByAddress, RangeByHolder, Ranges, Region, Regions, State, Stores,
+    Taken, Unready, VolumeByHolder, VolumeByLayer, Volumes, is_worker, member_name,
 };
 use model::{Kind, Phase};
 use proto::chain_layer::Is;
@@ -4666,10 +4666,15 @@ fn settle_points(state: &mut State) {
             point.ready && !(fourth && point.failed.is_some()) && taken.get(&point.id).is_some()
         })
     };
-    let ready_disks: Vec<String> = state
-        .table::<Disks>()
-        .in_order()
-        .filter(|disk| !disk.ready && held_ready(&disk.id))
+    let disks = state.table::<Disks>();
+    let ready_disks: Vec<String> = disks
+        .by::<DiskSettling>(..)
+        .chain(
+            disks
+                .by::<DiskByState>(DiskState::Failed..=DiskState::Failed)
+                .filter(|disk| !disk.ready),
+        )
+        .filter(|disk| held_ready(&disk.id))
         .map(|disk| disk.id.clone())
         .collect();
     for id in ready_disks {
