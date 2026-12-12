@@ -319,6 +319,13 @@ impl<K: Kind + Feeds> KeptRows for Table<K> {
     }
 
     fn from_keyed(rows: Vec<(K::Key, K::Row)>) -> Result<Self, NotHeld> {
+        let rows: Vec<(K::Key, K::Row)> = rows
+            .into_iter()
+            .map(|(key, row)| {
+                let row = K::kept_under(&key, row);
+                (key, row)
+            })
+            .collect();
         for (key, row) in &rows {
             if !K::keyed(row) {
                 return Err(NotHeld::NoKey {
