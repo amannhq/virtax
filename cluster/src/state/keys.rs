@@ -401,7 +401,6 @@ kept!(
     super::Challenges,
     super::Accounts,
     super::Volumes,
-    super::PoolPlaces,
     super::Layers,
     super::Taken,
     super::Regions,
