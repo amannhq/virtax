@@ -332,10 +332,14 @@ fn of_two_disks_open_on_two_workers_the_first_listed_says_where_the_machine_goes
 
 /// A change that would leave a volume or a stored layer as it is writes
 /// nothing and touches nothing: each looks at the row before it writes. The
-/// states are taken as settled, as every change leaves them.
+/// states are at the fifth rules and taken as settled, as every change
+/// leaves them: below them the collection walks whole, as the builds before
+/// did, and finds a stored layer told whole with no place.
 #[test]
 fn changes_that_would_leave_volumes_and_layers_as_they_are_touch_nothing() {
     let mut state = two_holders();
+    crate::rules::fifth::raised(&mut state);
+    let _ = state.take_touched();
     let unchanged = state.clone();
     let dropped = Reported::Dropped(proto::reported::Dropped {
         node: String::from("w9"),
@@ -350,6 +354,8 @@ fn changes_that_would_leave_volumes_and_layers_as_they_are_touch_nothing() {
             here: vec![String::from("w1")],
         }],
     );
+    crate::rules::fifth::raised(&mut stored);
+    let _ = stored.take_touched();
     let layers = stored.clone();
     for (state, unchanged, reported) in [
         (&mut state, &unchanged, dropped),
