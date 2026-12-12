@@ -754,28 +754,16 @@ fn take_records(state: &mut State, gone: impl Fn(&proto::DnsRecord) -> bool) {
     }
 }
 
-/// Puts `records` last in the zone of `id` in place of the records `ours`
-/// picks, writing the zone only when that changes it: not when the records
-/// it picks are already `records`, last.
-fn replace_records(
-    state: &mut State,
-    id: &str,
+/// Whether the records of `zone` that `ours` picks are already `records`,
+/// last: putting `records` last in their place would change nothing.
+fn records_last(
+    zone: &proto::Zone,
     ours: impl Fn(&proto::DnsRecord) -> bool,
-    records: Vec<proto::DnsRecord>,
-) {
-    let Some(zone) = state.table::<Zones>().get(&id.to_owned()) else {
-        return;
-    };
-    let already = records.iter().all(&ours)
-        && zone.records.ends_with(&records)
-        && zone.records.iter().filter(|record| ours(record)).count() == records.len();
-    if already {
-        return;
-    }
-    change_zone(state, id, |zone| {
-        zone.records.retain(|record| !ours(record));
-        zone.records.extend(records);
-    });
+    records: &[proto::DnsRecord],
+) -> bool {
+    records.iter().all(&ours)
+        && zone.records.ends_with(records)
+        && zone.records.iter().filter(|record| ours(record)).count() == records.len()
 }
 
 /// Changes the zone of `id` where it stands; `None` when there is none.
@@ -935,18 +923,21 @@ pub(super) fn refresh_name_servers(state: &mut State, before: &[proto::Listener]
             .filter_map(|listener| listener.dns.as_ref())
             .filter_map(|dns| dns.address.parse().ok())
             .collect();
-        let Some(zone) = zone_of(state, name).map(|zone| zone.id.clone()) else {
+        let Some(zone) = zone_of(state, name) else {
             continue;
         };
         if addresses.is_empty() {
             continue;
         }
-        replace_records(
-            state,
-            &zone,
-            |record| listener_record(record, name),
-            address_records(name, &addresses),
-        );
+        let records = address_records(name, &addresses);
+        if records_last(zone, |record| listener_record(record, name), &records) {
+            continue;
+        }
+        let id = zone.id.clone();
+        change_zone(state, &id, |zone| {
+            zone.records.retain(|record| !listener_record(record, name));
+            zone.records.extend(records);
+        });
     }
     let ids: Vec<String> = state
         .table::<Zones>()
@@ -974,6 +965,11 @@ pub(super) fn zone_delegated(state: &mut State, change: proto::ZoneDelegated) ->
 /// records come out different is written once.
 fn refresh_own_names(state: &mut State, before: &[proto::OwnName]) {
     let addresses = host_addresses(state);
+    own_names_at(state, before, &addresses);
+}
+
+/// [`refresh_own_names`] with the addresses for hosts already read.
+fn own_names_at(state: &mut State, before: &[proto::OwnName], addresses: &[IpAddr]) {
     let old = |record: &proto::DnsRecord| {
         record.by() == By::Cluster
             && matches!(
@@ -989,34 +985,38 @@ fn refresh_own_names(state: &mut State, before: &[proto::OwnName]) {
             .cloned()
             .collect()
     };
-    let mut worked: BTreeMap<String, Vec<proto::DnsRecord>> = BTreeMap::new();
-    for zone in state
-        .table::<Zones>()
-        .in_order()
-        .filter(|zone| zone.records.iter().any(&old))
-    {
-        worked.insert(zone.id.clone(), kept(zone));
+    let mut worked: BTreeMap<String, (Vec<proto::DnsRecord>, &Vec<proto::DnsRecord>)> =
+        BTreeMap::new();
+    if !before.is_empty() {
+        for zone in state
+            .table::<Zones>()
+            .in_order()
+            .filter(|zone| zone.records.iter().any(&old))
+        {
+            worked.insert(zone.id.clone(), (kept(zone), &zone.records));
+        }
     }
     for own in state.table::<crate::state::OwnNames>().in_order() {
         let name = &own.hostname;
         let Some(zone) = zone_of(state, name) else {
             continue;
         };
-        let records = worked.entry(zone.id.clone()).or_insert_with(|| kept(zone));
-        let ours = address_records(name, &addresses);
+        let (records, _) = worked
+            .entry(zone.id.clone())
+            .or_insert_with(|| (kept(zone), &zone.records));
+        let ours = address_records(name, addresses);
         records.retain(|record| {
             record.name != *name || !ours.iter().any(|mine| mine.kind == record.kind)
         });
         records.extend(ours);
     }
-    for (id, records) in worked {
-        let same = state
-            .table::<Zones>()
-            .get(&id)
-            .is_some_and(|zone| zone.records == records);
-        if !same {
-            change_zone(state, &id, |zone| zone.records = records);
-        }
+    let changed: Vec<(String, Vec<proto::DnsRecord>)> = worked
+        .into_iter()
+        .filter(|(_, (records, held))| records != *held)
+        .map(|(id, (records, _))| (id, records))
+        .collect();
+    for (id, records) in changed {
+        change_zone(state, &id, |zone| zone.records = records);
     }
 }
 
@@ -1668,8 +1668,8 @@ fn address_records(name: &str, addresses: &[IpAddr]) -> Vec<proto::DnsRecord> {
 /// hosts' order, which is what taking out and putting them host by host
 /// leaves, hostnames being unique.
 pub(super) fn refresh_hosts(state: &mut State) {
-    refresh_own_names(state, &[]);
     let addresses = host_addresses(state);
+    own_names_at(state, &[], &addresses);
     let mut zones: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut owned: Vec<String> = Vec::new();
     for host in state.table::<Hosts>().in_order() {
@@ -1681,18 +1681,29 @@ pub(super) fn refresh_hosts(state: &mut State) {
             _ => owned.push(host.id.clone()),
         }
     }
+    let fifth = crate::rules::fifth(state);
     for (zone, hostnames) in zones {
         let names: HashSet<&str> = hostnames.iter().map(String::as_str).collect();
-        change_zone(state, &zone, |zone| {
-            zone.records.retain(|record| {
-                !names.contains(record.name.as_str()) || record.by() != By::Cluster
-            });
-            zone.records.extend(
-                hostnames
-                    .iter()
-                    .flat_map(|hostname| address_records(hostname, &addresses)),
-            );
-        });
+        let Some(held) = state.table::<Zones>().get(&zone) else {
+            continue;
+        };
+        let mut records: Vec<proto::DnsRecord> = held
+            .records
+            .iter()
+            .filter(|record| !names.contains(record.name.as_str()) || record.by() != By::Cluster)
+            .cloned()
+            .collect();
+        records.extend(
+            hostnames
+                .iter()
+                .flat_map(|hostname| address_records(hostname, &addresses)),
+        );
+        if fifth {
+            in_key_order(&mut records);
+        }
+        if records != held.records {
+            change_zone(state, &zone, |zone| zone.records = records);
+        }
     }
     for id in owned {
         change_host(state, &id, |host| {
