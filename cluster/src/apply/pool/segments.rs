@@ -20,6 +20,9 @@ use proto::segment::{Held, Use};
 pub struct Segments<'a> {
     places: &'a Places,
     counted: &'a Derived,
+    /// Whether the places are known by their runs (the fifth rules): a free
+    /// place is then no place, so no read answers by one.
+    as_runs: bool,
 }
 
 /// How many places of a pool volume are held and sealed.
@@ -30,8 +33,23 @@ pub struct Counts {
 }
 
 impl<'a> Segments<'a> {
-    pub(crate) fn of(places: &'a Places, counted: &'a Derived) -> Self {
-        Self { places, counted }
+    pub(crate) fn of(places: &'a Places, counted: &'a Derived, as_runs: bool) -> Self {
+        Self {
+            places,
+            counted,
+            as_runs,
+        }
+    }
+
+    /// The pool volumes the figures name: every volume a place is listed on,
+    /// and from the fifth rules only those where somebody has a place, as a
+    /// node restarted from its store, which lists no free place, has them.
+    fn named_volumes(self) -> impl Iterator<Item = &'a str> {
+        let counted = self.counted;
+        let as_runs = self.as_runs;
+        counted
+            .pool_volumes()
+            .filter(move |on| !as_runs || counted.pool_taken_on(on) > 0)
     }
 
     /// How many places are listed.
@@ -289,14 +307,13 @@ impl<'a> Segments<'a> {
 
     /// The pool volumes some place is listed on, by name.
     pub fn volumes(self) -> BTreeSet<&'a str> {
-        self.counted.pool_volumes().collect()
+        self.named_volumes().collect()
     }
 
     /// For each pool volume a place is listed on, by name, how many of its
     /// places are held and sealed.
     pub fn counts(self) -> BTreeMap<&'a str, Counts> {
-        self.counted
-            .pool_volumes()
+        self.named_volumes()
             .map(|on| {
                 (
                     on,
