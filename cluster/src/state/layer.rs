@@ -219,7 +219,7 @@ impl State {
     /// Whether the pool's places are known by their runs: from the fifth
     /// rules.
     pub fn places_as_runs(&self) -> bool {
-        crate::rules_of(self) >= crate::rules::fifth::RULES
+        crate::rules::fifth(self)
     }
 
     /// How many rows the kind held under `field` has; `None` when the field

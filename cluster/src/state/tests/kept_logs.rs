@@ -325,19 +325,18 @@ fn told(shape: &canonical::Shape, outcome: &crate::apply::Outcome) -> Vec<u8> {
 
 #[test]
 fn a_node_restarted_from_its_store_at_the_fifth_rules_answers_as_one_that_was_not() {
-    const FIFTH: u32 = crate::rules::fifth::RULES;
     let shape = canonical::Shape::of(&canonical::descriptors());
     let mut listed_otherwise = 0;
     for seed in SEEDS {
         let dir = tempfile::tempdir().expect("a directory");
         let place = dir.path().join("state");
         let start =
-            State::decode(&generator::start(FIFTH, seed)).expect("a start the harness wrote reads");
+            State::decode(&generator::start(5, seed)).expect("a start the harness wrote reads");
         let mut steady = start.clone();
         let mut restarted = start;
         let mut keeper = Keeper::open(&place).expect("a store");
         let mut pending = restarted.take_touched();
-        let changes = generator::generated(seed, steps(seed), FIFTH);
+        let changes = generator::generated(seed, steps(seed), 5);
         let half = changes.len() / 2;
         for (index, change) in (1..).zip(changes) {
             let answered = apply_noting(&mut steady, change.clone());
