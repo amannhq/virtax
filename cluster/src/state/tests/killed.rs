@@ -37,6 +37,11 @@ const FILLED: usize = 25_000;
 /// read of every row.
 const FILL_KILLS: usize = 6;
 
+/// How many times one fill kill is made again with a new child when it
+/// found the fill finished: each time within the shorter span that child's
+/// own fill took (to its "filled", or to the kill that found it finished).
+const LATE_AGAIN: usize = 4;
+
 /// How long a child may run, or be waited for, at most: past it the child is
 /// killed and the test fails, so that it never stands still.
 const CHILD_RUNS: Duration = Duration::from_secs(120);
@@ -235,15 +240,37 @@ fn filling_until_killed() {
     println!("filled");
 }
 
+/// Waits up to `wait` for the child to say it filled; how long after
+/// `filling` it did, when it did.
+fn filled_within(
+    said: &mpsc::Receiver<String>,
+    filling: Instant,
+    wait: Duration,
+) -> Option<Duration> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match said.recv_timeout(left) {
+            Ok(line) if line.ends_with("filled") => return Some(filling.elapsed()),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Point 5's proof for the store: the raise's first fill killed at any
 /// instant leaves either no store at its place, and a fill made again over
 /// what it left reads whole, or the whole store: never a store holding a
-/// part of the state. Each kill lands inside the fill: after the child says
-/// it starts, at a drawn instant of the time a whole fill takes.
+/// part of the state. Each kill lands inside the fill: after its child says
+/// it starts, at a drawn instant of the shortest fill seen yet. A kill that
+/// finds the fill finished gives that child's own, shorter, time, and is
+/// made again with a new child ([`LATE_AGAIN`] times at most), so a slow
+/// first fill on a loaded machine cannot put every kill after its fill.
+/// Every child's store, late or not, is read whole.
 #[test]
 fn a_fill_killed_at_any_instant_leaves_no_store_or_the_whole_one() {
     let state = filled();
-    let whole = {
+    let mut span = {
         let dir = tempfile::tempdir().expect("a directory");
         let place = dir.path().join("state");
         let mut running = child("state::tests::killed::filling_until_killed", &place);
@@ -256,32 +283,45 @@ fn a_fill_killed_at_any_instant_leaves_no_store_or_the_whole_one() {
         took
     };
     let mut seeded = Seeded(43);
-    let span = u64::try_from(whole.as_millis()).unwrap_or(u64::MAX).max(1);
     let mut cut_off = 0;
+    let mut late = 0;
     for kill in 0..FILL_KILLS {
-        let dir = tempfile::tempdir().expect("a directory");
-        let place = dir.path().join("state");
-        let mut running = child("state::tests::killed::filling_until_killed", &place);
-        let said = lines(running.stdout.take().expect("its output"));
-        until(&said, &mut running, |line| line.ends_with("filling"));
-        std::thread::sleep(Duration::from_millis(seeded.below(span)));
-        running.kill().expect("killed");
-        ended(&mut running);
-        let keeper = if crate::raft::made::finished(&place).expect("looked") {
-            Keeper::open(&place).expect("a store at its place opens")
-        } else {
-            cut_off += 1;
-            Keeper::fill(&place, &at(7), &state).expect("a fill again over what was left")
-        };
-        let (kept_at, kept) = keeper
-            .read()
-            .expect("reads")
-            .unwrap_or_else(|| panic!("kill {kill}: a store at its place holds a position"));
-        assert_eq!(kept_at, at(7), "kill {kill}");
-        assert!(kept == state, "kill {kill}: the whole state");
+        for again in 0..=LATE_AGAIN {
+            let dir = tempfile::tempdir().expect("a directory");
+            let place = dir.path().join("state");
+            let mut running = child("state::tests::killed::filling_until_killed", &place);
+            let said = lines(running.stdout.take().expect("its output"));
+            until(&said, &mut running, |line| line.ends_with("filling"));
+            let filling = Instant::now();
+            let millis = u64::try_from(span.as_millis()).unwrap_or(u64::MAX).max(1);
+            let wait = Duration::from_millis(seeded.below(millis));
+            let finished = filled_within(&said, filling, wait);
+            let killed_after = filling.elapsed();
+            running.kill().expect("killed");
+            ended(&mut running);
+            let unfinished = !crate::raft::made::finished(&place).expect("looked");
+            let keeper = if unfinished {
+                cut_off += 1;
+                Keeper::fill(&place, &at(7), &state).expect("a fill again over what was left")
+            } else {
+                Keeper::open(&place).expect("a store at its place opens")
+            };
+            let (kept_at, kept) = keeper
+                .read()
+                .expect("reads")
+                .unwrap_or_else(|| panic!("kill {kill}: a store at its place holds a position"));
+            assert_eq!(kept_at, at(7), "kill {kill}");
+            assert!(kept == state, "kill {kill}: the whole state");
+            if unfinished || again == LATE_AGAIN {
+                break;
+            }
+            late += 1;
+            span = span.min(finished.unwrap_or(killed_after));
+        }
     }
+    eprintln!("fill kills: {cut_off} of {FILL_KILLS} left it unfinished, {late} made again");
     assert!(
-        cut_off > 0,
-        "the kills reach into the fill: {cut_off} of {FILL_KILLS} left it unfinished"
+        cut_off * 2 >= FILL_KILLS,
+        "the kills reach into the fill: {cut_off} of {FILL_KILLS} left it unfinished ({late} landed after their fill and were made again)"
     );
 }
