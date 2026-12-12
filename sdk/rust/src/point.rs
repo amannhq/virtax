@@ -61,6 +61,9 @@ pub struct Point {
     pub inside: Option<Inside>,
     /// Whether it can start machines on any worker yet.
     pub state: PointState,
+    /// Why what the point holds cannot be vouched for: a layer it shares was told whole naming a place in the pool
+    /// that another layer holds. No machine is started from it.
+    pub doubtful: Option<String>,
 }
 
 impl Point {
@@ -74,6 +77,7 @@ impl Point {
     }
 
     pub(crate) fn from_wire(point: model::Point) -> Result<Self, Error> {
+        let doubtful = point.doubtful.clone().and_then(wire::some);
         let state = match (point.ready, point.failed.and_then(wire::some)) {
             (_, Some(why)) => PointState::Failed { why },
             (true, None) => PointState::Ready,
@@ -97,6 +101,7 @@ impl Point {
                 .collect(),
             inside: point.inside.map(Inside::from_wire),
             state,
+            doubtful,
         })
     }
 }
