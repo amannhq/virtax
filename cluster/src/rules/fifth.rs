@@ -39,6 +39,11 @@ pub const AT_THE_RAISE: &[Step] = &[
         run: crate::state::taken::numbered::<crate::state::Members>,
     },
     Step {
+        name: "every address held by one node only, the first that held it, which from then on is refused to any other",
+        owner: "networks, gateways, listeners, ports, ranges",
+        run: crate::apply::addresses_held_once,
+    },
+    Step {
         name: "the machines numbered in the order they were made in",
         owner: "machines",
         run: crate::state::taken::numbered::<crate::state::Machines>,
@@ -119,18 +124,11 @@ pub struct Waiting {
 /// none is left, and only once no list of the agreed state stands in the
 /// rest (`proto::LISTS_IN_THE_REST`): a build whose `APPLIES` says 5 before
 /// both are empty does not compile.
-pub const WAITING: &[Waiting] = &[
-    Waiting {
-        kind: "segments",
-        carrier: "the pool's places as runs: which place listed twice counts",
-        owner: "the pool's places",
-    },
-    Waiting {
-        kind: "ranges",
-        carrier: "one holder of an address, refused at the change: which holder a gateway names",
-        owner: "only one, at the change",
-    },
-];
+pub const WAITING: &[Waiting] = &[Waiting {
+    kind: "segments",
+    carrier: "the pool's places as runs: which place listed twice counts",
+    owner: "the pool's places",
+}];
 
 const _: () = assert!(
     crate::APPLIES.to < RULES || WAITING.is_empty(),

@@ -472,3 +472,109 @@ fn held_per_address(state: &mut State, hold: proto::HoldAddresses) -> Applied {
     public::refresh_hosts(state);
     noted()
 }
+
+fn holding(node: &str, range: &str, addresses: &[&str]) -> proto::HoldAddresses {
+    proto::HoldAddresses {
+        node: String::from(node),
+        held: addresses
+            .iter()
+            .map(|address| proto::RangeHeld {
+                range: String::from(range),
+                address: String::from(*address),
+                r#use: proto::RangeUse::Hosts as i32,
+                blocks: vec![String::from("198.51.100.0/24")],
+                only: Vec::new(),
+            })
+            .collect(),
+        dns: None,
+    }
+}
+
+fn holders(state: &State, address: &str) -> Vec<(String, String)> {
+    state
+        .table::<Ranges>()
+        .in_order()
+        .flat_map(|range| {
+            range
+                .held
+                .iter()
+                .filter(|held| held.address == address)
+                .map(|held| (range.name.clone(), held.by.clone()))
+        })
+        .collect()
+}
+
+/// From the fifth rules an address has one holder: the node that held it
+/// first keeps it, and another node's hold takes in nothing for it but
+/// takes in the rest. Below them both hold it.
+#[test]
+fn an_address_held_by_one_node_is_taken_in_by_no_other_from_the_fifth_rules() {
+    for fifth in [false, true] {
+        let mut state = State::default();
+        if fifth {
+            crate::rules::fifth::raised(&mut state);
+        }
+        let first = hold_addresses(&mut state, holding("ingress-0", "web", &["198.51.100.1"]));
+        assert!(first.is_ok(), "{first:?}");
+        let second = hold_addresses(
+            &mut state,
+            holding("ingress-1", "web", &["198.51.100.1", "198.51.100.2"]),
+        );
+        assert!(second.is_ok(), "{second:?}");
+        let web = |by: &str| (String::from("web"), String::from(by));
+        match fifth {
+            true => assert_eq!(holders(&state, "198.51.100.1"), [web("ingress-0")]),
+            false => assert_eq!(
+                holders(&state, "198.51.100.1"),
+                [web("ingress-0"), web("ingress-1")]
+            ),
+        }
+        assert_eq!(holders(&state, "198.51.100.2"), [web("ingress-1")]);
+        assert!(held_by_another(&state, "198.51.100.1", "ingress-1"));
+        assert_eq!(
+            held_by_another(&state, "198.51.100.1", "ingress-0"),
+            !fifth,
+            "below the fifth rules the second node holds it too"
+        );
+    }
+}
+
+/// At the raise an address held by several nodes keeps the holder a walk
+/// of the ranges in the order they stand found first, and only it, so the
+/// ranges can then stand in the order of their keys with no address naming
+/// another holder.
+#[test]
+fn the_raise_keeps_the_first_holder_of_an_address_held_twice() {
+    let mut state = State::default();
+    let one = hold_addresses(&mut state, holding("node-z", "web-z", &["198.51.100.1"]));
+    assert!(one.is_ok(), "{one:?}");
+    let two = hold_addresses(
+        &mut state,
+        holding("node-a", "web-a", &["198.51.100.1", "198.51.100.2"]),
+    );
+    assert!(two.is_ok(), "{two:?}");
+    assert_eq!(
+        holders(&state, "198.51.100.1"),
+        [
+            (String::from("web-z"), String::from("node-z")),
+            (String::from("web-a"), String::from("node-a")),
+        ]
+    );
+    crate::rules::fifth::raised(&mut state);
+    assert_eq!(
+        state
+            .table::<Ranges>()
+            .in_order()
+            .map(|range| range.name.clone())
+            .collect::<Vec<_>>(),
+        ["web-a", "web-z"]
+    );
+    assert_eq!(
+        holders(&state, "198.51.100.1"),
+        [(String::from("web-z"), String::from("node-z"))]
+    );
+    assert_eq!(
+        holders(&state, "198.51.100.2"),
+        [(String::from("web-a"), String::from("node-a"))]
+    );
+}
