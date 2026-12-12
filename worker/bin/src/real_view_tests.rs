@@ -151,7 +151,7 @@ fn a_view_does_not_follow_a_kind_taken_in_whole() {
         &fitted,
         &finish,
     );
-    let mut whole = Agreed::default();
+    let mut whole = Agreed::decode(&[]).expect("a state read in whole");
     let since = Since::of([Arc::new(whole.take_touched())]);
     assert!(
         !follower.follow(
