@@ -133,6 +133,7 @@ pub mod places;
 pub mod points;
 #[cfg(feature = "keeper-rig")]
 pub mod rig;
+pub mod runs;
 mod streamed;
 pub mod table;
 pub mod taken;
@@ -145,7 +146,7 @@ pub use access::{
     OwnNameByCertificate, OwnNameIndexes, OwnNames, PairingByCode, PairingByUntil, PairingIndexes,
     Pairings, People, SessionByPerson, SessionByUntil, SessionIndexes, Sessions, Until,
 };
-pub use derived::{Counted, Derived, LayerRef, Unpointed};
+pub use derived::{Counted, Derived, LayerRef, PlaceTaken, Unpointed};
 pub use disks::{DiskByState, DiskSettling, DiskState, DiskWaiting, Disks};
 pub use hosts_secrets_regions::{
     CertificateByAlone, CertificateBySecret, CertificateByState, CertificateIndexes,
@@ -159,7 +160,7 @@ pub use images::{
 };
 pub(crate) use keeper::{KEY_ORDER, Keeper, KeptAt};
 pub use kinds::{Accounts, Feeds, Held, Holding, Registered, Tables, Unreadable};
-pub use layer::{Refused, State};
+pub use layer::{PlaceWrite, Refused, State};
 pub use listed::{Beside, Listed, Listing};
 pub use machines::{
     MachineAddress, MachineDisk, MachineEnvFrom, MachineFrom, MachineHibernatedToStop,
@@ -182,7 +183,7 @@ pub use networks::{
     RangeIndexes, Ranges,
 };
 pub use places::{Places, PoolPlaces, first_places_missed};
-pub use points::{ByDisk, ByMachine, ByOf, Points, Taken, Unready};
+pub use points::{ByDisk, ByMachine, ByMemory, ByOf, Points, Taken, Unready};
 pub(crate) use streamed::{PIECE_BYTES, Summed, each_row};
 #[cfg(any(test, feature = "counted"))]
 pub use table::cost_of;

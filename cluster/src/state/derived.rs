@@ -124,6 +124,15 @@ impl<V: Ord + Clone> Counted<V> {
         self.counts.is_empty()
     }
 
+    /// The values in `values` some row stands for, with their counts, in
+    /// value order: each value read.
+    pub fn within(&self, values: impl std::ops::RangeBounds<V>) -> impl Iterator<Item = (&V, u64)> {
+        self.counts.range(values).map(|(value, count)| {
+            super::table::tally(1, 0, 0);
+            (value, *count)
+        })
+    }
+
     /// Every value some row stands for, with its count, in value order: a
     /// walk of the whole count.
     pub fn values(&self) -> impl Iterator<Item = (&V, u64)> {
@@ -445,6 +454,57 @@ pub struct Derived {
     /// proof until a real feeder is converted.
     #[cfg(test)]
     pub(super) directories: Counted<String>,
+    /// The pool's places by pool volume, every place listed counted, free
+    /// ones too: fed by the places.
+    pub(super) pool_volumes: Counted<String>,
+    /// The pool's places held and sealed, by pool volume and use, each place
+    /// listed counted: fed by the places.
+    pub(super) pool_uses: Counted<(String, PlaceTaken)>,
+    /// The pool's places held and sealed, by pool volume and the chunk of
+    /// the grid they lie in, each place listed counted: fed by the places.
+    pub(super) pool_chunks: Counted<(String, u64)>,
+}
+
+/// How a place of the pool that is not free is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PlaceTaken {
+    Held,
+    Sealed,
+}
+
+/// What is counted of the pool's places, for the pool's figures and for
+/// the room a stretch of it has.
+impl Derived {
+    /// The pool volumes some place is listed on, by name.
+    pub fn pool_volumes(&self) -> impl Iterator<Item = &str> {
+        self.pool_volumes
+            .values()
+            .map(|(volume, _)| volume.as_str())
+    }
+
+    /// How many places of pool volume `on` are used as `taken`.
+    pub fn pool_used(&self, on: &str, taken: PlaceTaken) -> u64 {
+        self.pool_uses.count(&(String::from(on), taken))
+    }
+
+    /// How many places of pool volume `on` in the chunks `from` up to `to`
+    /// of its grid are held or sealed, each place listed counted: the
+    /// chunks' counts read.
+    pub fn pool_taken_chunks(&self, on: &str, from: u64, to: u64) -> u64 {
+        if from >= to {
+            return 0;
+        }
+        self.pool_chunks
+            .within((String::from(on), from)..(String::from(on), to))
+            .map(|(_, count)| count)
+            .sum()
+    }
+
+    /// How many places of pool volume `on` are held or sealed, each place
+    /// listed counted.
+    pub fn pool_taken_on(&self, on: &str) -> u64 {
+        self.pool_used(on, PlaceTaken::Held) + self.pool_used(on, PlaceTaken::Sealed)
+    }
 }
 
 impl Derived {
@@ -458,6 +518,9 @@ impl Derived {
             given: Summed::gathering(),
             #[cfg(test)]
             directories: Counted::gathering(),
+            pool_volumes: Counted::gathering(),
+            pool_uses: Counted::gathering(),
+            pool_chunks: Counted::gathering(),
         }
     }
 
@@ -467,6 +530,9 @@ impl Derived {
         self.layers.gather();
         #[cfg(test)]
         self.directories.gather();
+        self.pool_volumes.gather();
+        self.pool_uses.gather();
+        self.pool_chunks.gather();
         self
     }
 
@@ -479,6 +545,9 @@ impl Derived {
             given: self.given.gathered(),
             #[cfg(test)]
             directories: self.directories.gathered(),
+            pool_volumes: self.pool_volumes.gathered(),
+            pool_uses: self.pool_uses.gathered(),
+            pool_chunks: self.pool_chunks.gathered(),
         }
     }
 }
