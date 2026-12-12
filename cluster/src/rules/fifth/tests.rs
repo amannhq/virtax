@@ -287,11 +287,15 @@ fn no_code_but_the_predicate_compares_rules_with_the_fifth() {
         Path::new("cluster/src/rules/fifth.rs"),
         Path::new("cluster/src/rules/fifth/tests.rs"),
     ];
+    let allowed: [(&Path, &str); 1] = [(
+        Path::new("cluster/src/raft/machine/held_tests.rs"),
+        "a node started on rules one past what its build applies is held: it names those rules, not the fifth",
+    )];
     let found: Vec<String> = crate::state::tests::sources(workspace)
         .iter()
         .filter_map(|file| {
             let relative = file.strip_prefix(workspace).expect("under it");
-            if own.contains(&relative) {
+            if own.contains(&relative) || allowed.iter().any(|(path, _)| *path == relative) {
                 return None;
             }
             let text = std::fs::read_to_string(file).expect("read");
