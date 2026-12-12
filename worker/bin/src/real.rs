@@ -202,7 +202,7 @@ pub(crate) fn with_rows(
     agreed
 }
 
-type Views = Mutex<Option<(Arc<Agreed>, Arc<State>)>>;
+type Views = Mutex<Option<view::Follower>>;
 
 /// What a grant needs of one agreed state, made once for it and only from
 /// it: the worker's view of it, the places the agreed state holds, and those
@@ -302,22 +302,6 @@ fn held_places(agreed: &Agreed) -> Places {
         held.insert(PoolVolumeName::from(on), at);
     }
     held
-}
-
-/// The view of `of`: made by `build` the first time this state of the cluster
-/// is looked at, and shared by every later look until the state moves on.
-fn shared_view(made: &Views, of: Arc<Agreed>, build: impl FnOnce(&Agreed) -> State) -> Arc<State> {
-    let mut made = made
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((from, view)) = made.as_ref()
-        && Arc::ptr_eq(from, &of)
-    {
-        return Arc::clone(view);
-    }
-    let view = Arc::new(build(&of));
-    *made = Some((of, Arc::clone(&view)));
-    view
 }
 
 /// What a worker tells the control nodes of itself: its usage, its size, how
@@ -516,9 +500,42 @@ impl Real {
     }
 
     /// The worker's view of `of`, made once for each state of the cluster and
-    /// shared by every caller until the state moves on.
-    fn view_of(&self, made: &Views, of: Arc<Agreed>) -> Arc<State> {
-        shared_view(made, of, |state| self.view(state))
+    /// shared by every caller until the state moves on: followed from the
+    /// view made before by what the changes since touched, when `lineage`
+    /// leads from it, and made whole otherwise.
+    fn view_of(
+        &self,
+        made: &Views,
+        of: Arc<Agreed>,
+        lineage: &virtax_cluster::lineage::Lineage,
+    ) -> Arc<State> {
+        let mut made = made
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let finish =
+            |agreed: &Agreed, state: &mut State, making: &BTreeMap<VolumeName, state::Making>| {
+                self.finish(agreed, state, making);
+            };
+        if let Some(follower) = made.as_mut() {
+            if Arc::ptr_eq(follower.of(), &of) {
+                return follower.view();
+            }
+            if let Some(since) = lineage.since(follower.version())
+                && follower.follow(
+                    Arc::clone(&of),
+                    lineage.version,
+                    &since,
+                    &self.fitted,
+                    &finish,
+                )
+            {
+                return follower.view();
+            }
+        }
+        let follower = view::Follower::whole(of, lineage.version, &self.fitted, &finish);
+        let view = follower.view();
+        *made = Some(follower);
+        view
     }
 
     /// For tests: the next grant's first proposal is made and its answer lost.
@@ -578,7 +595,7 @@ impl Real {
     /// What a grant needs of the agreed state as it is now, made once for
     /// each agreed state however many grants read it.
     fn free(&self) -> Arc<Free> {
-        let (_, agreed) = self.cluster.repository().agreed();
+        let (_, agreed, lineage) = self.cluster.repository().agreed_followed();
         let mut free = self
             .free
             .lock()
@@ -588,7 +605,7 @@ impl Real {
         {
             return Arc::clone(made);
         }
-        let view = self.view_of(&self.agreed_views, Arc::clone(&agreed));
+        let view = self.view_of(&self.agreed_views, Arc::clone(&agreed), &lineage);
         let held = held_places(&agreed);
         let mut taken = view.places_used();
         for (on, ats) in &held.0 {
@@ -608,10 +625,16 @@ impl Real {
         made
     }
 
-    /// The worker's view of `agreed`, a state of the cluster.
-    fn view(&self, agreed: &Agreed) -> State {
-        let mut state = from_cluster(agreed, &self.fitted);
-        state.pools = started_with(&self.stretches, &state, &self.node);
+    /// What the worker's view takes from this worker beside `agreed`: the
+    /// stretches it was started with, and the disks being made, `making`,
+    /// when it is the one that makes them.
+    fn finish(
+        &self,
+        agreed: &Agreed,
+        state: &mut State,
+        making: &BTreeMap<VolumeName, state::Making>,
+    ) {
+        state.pools = started_with(&self.stretches, state, &self.node);
         if state.handed.contains_key(&self.node)
             && !self.stretches.is_empty()
             && !self
@@ -622,16 +645,23 @@ impl Real {
                 "the cluster records this worker's pieces of the pool; the stretches it was started with are not used"
             );
         }
-        match maker(agreed.table::<virtax_cluster::state::Members>().in_order())
+        state.making = match maker(agreed.table::<virtax_cluster::state::Members>().in_order())
             == Some(self.node.0.as_str())
         {
-            true => state
-                .making
-                .values_mut()
-                .for_each(|making| making.on = self.node.clone()),
-            false => state.making.clear(),
-        }
-        state
+            true => making
+                .iter()
+                .map(|(volume, making)| {
+                    (
+                        volume.clone(),
+                        state::Making {
+                            on: self.node.clone(),
+                            step: making.step.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            false => BTreeMap::new(),
+        };
     }
 
     fn propose(&self, reported: cluster::Reported) {
@@ -1951,8 +1981,8 @@ impl Cluster for Real {
     }
 
     fn state(&self) -> Arc<State> {
-        let light = self.cluster.repository().merged_light();
-        self.view_of(&self.views, light)
+        let (light, lineage) = self.cluster.repository().merged_light_followed();
+        self.view_of(&self.views, light, &lineage)
     }
 
     fn memory_layer(&self, layer: &MemoryLayerName) -> Option<crate::cluster::MemoryFacts> {
@@ -2027,8 +2057,8 @@ impl Cluster for Real {
     }
 
     fn agreed(&self) -> Arc<State> {
-        let (_, agreed) = self.cluster.repository().agreed();
-        self.view_of(&self.agreed_views, agreed)
+        let (_, agreed, lineage) = self.cluster.repository().agreed_followed();
+        self.view_of(&self.agreed_views, agreed, &lineage)
     }
 
     async fn caught_up(&self) {
@@ -2714,25 +2744,270 @@ fn placed_at(state: &Agreed, node: &NodeName, address: &str) -> Option<cluster::
         .cloned()
 }
 
+fn volume_of(volume: &cluster::Volume) -> Volume {
+    let (frozen, live) = chain(&volume.chain);
+    Volume {
+        size: volume.size,
+        frozen,
+        live,
+        open: volume.open.as_deref().map(NodeName::from),
+        held: volume.held.as_deref().map(NodeName::from),
+        left: volume.left.as_ref().map(|left| crate::state::LiveLeft {
+            layer: LayerName::from(left.layer.as_str()),
+            end: left.end,
+            sequence: left.sequence,
+        }),
+    }
+}
+
+/// The regions of memory a taken point and a region row name, each layer
+/// with the size of the region it is in.
+fn region_sizes(region: Region) -> impl Iterator<Item = (MemoryLayerName, u64)> {
+    let size = region.size;
+    region.layers.into_iter().map(move |layer| (layer, size))
+}
+
+fn memory_region(found: &cluster::MachineRegion) -> Region {
+    Region {
+        at: found.at,
+        size: found.size,
+        layers: found
+            .layers
+            .iter()
+            .map(|layer| layer.as_str().into())
+            .collect(),
+    }
+}
+
+/// The place a listing gives, with the layer it is held or sealed for;
+/// none for a free place.
+fn taken_place(segment: &cluster::Segment) -> Option<(Placed, Option<AnyLayer>)> {
+    let (by, layer) = match &segment.r#use {
+        Some(segment::Use::Held(held)) => (held.by.as_str(), held.layer.as_ref()),
+        Some(segment::Use::Sealed(sealed)) => ("", sealed.layer.as_ref()),
+        Some(segment::Use::Free(_)) | None => return None,
+    };
+    Some((
+        Placed {
+            on: segment.on.as_str().into(),
+            at: segment.at,
+            by: by.into(),
+        },
+        layer_name(layer),
+    ))
+}
+
+fn machine_of(
+    agreed: &Agreed,
+    placed: &cluster::Placed,
+    fitted: &Fitted,
+    secrets: &Stores<'_>,
+) -> Machine {
+    let (shape, disks) = shape(placed.shape.as_ref());
+    Machine {
+        shape,
+        most: placed
+            .shape
+            .as_ref()
+            .and_then(|shape| shape.most.as_ref())
+            .map(|most| Most {
+                cpus: most.cpus,
+                memory: most.memory,
+            }),
+        boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
+        disks,
+        on: placed.on.as_deref().map(NodeName::from),
+        phase: phase(placed.phase),
+        wanted: phase(placed.wanted),
+        from: placed.from.as_deref().map(PointId::from),
+        moving: placed.moving.as_deref().map(NodeName::from),
+        gently: placed.gently.map(Duration::from_secs),
+        held_still_at_most: placed.held_still_at_most.map(Duration::from_millis),
+        arriving: placed
+            .arriving
+            .as_ref()
+            .map(|arriving| NodeName::from(arriving.from.as_str())),
+        begin: begin(placed, secrets),
+        regions: agreed
+            .table::<virtax_cluster::state::Regions>()
+            .of_machine(&placed.id)
+            .map(memory_region)
+            .collect(),
+    }
+}
+
+fn made_of(found: &cluster::Taken) -> Taken {
+    Taken {
+        on: NodeName::from(""),
+        state: state::Saved(Vec::new()),
+        memory: found.memory.iter().map(region).collect(),
+        disks: found
+            .disks
+            .iter()
+            .map(|disk| Disk {
+                name: disk.name.as_str().into(),
+                volume: disk.volume.as_str().into(),
+            })
+            .collect(),
+    }
+}
+
+/// The point whose taking carries `point`'s, or `point` itself.
+fn carrier_of(agreed: &Agreed, point: &str) -> String {
+    agreed
+        .table::<Carried>()
+        .get(&point.to_owned())
+        .map_or_else(|| point.to_owned(), |row| row.hidden.clone())
+}
+
+/// A point the cluster lists, without its places.
+fn listed_point(agreed: &Agreed, point: &model::Point, fitted: &Fitted) -> Point {
+    let found = agreed
+        .table::<PointsTaken>()
+        .get(&carrier_of(agreed, &point.id));
+    let (shape, _) = shape(point.shape.as_ref());
+    Point {
+        of: point.of.as_str().into(),
+        kept: Kept::ForCallers,
+        shape,
+        boot: fitted.boot(point.shape.as_ref().map_or(0, |shape| shape.kind)),
+        taken: found.and_then(|found| found.taken.as_ref()).map(made_of),
+        kept_in_pool: found.is_some_and(|found| found.kept),
+        segments: Vec::new(),
+        ready: point.ready,
+        failed: point.failed.is_some(),
+        disks: point
+            .disks
+            .iter()
+            .map(|disk| Disk {
+                name: disk.name.as_str().into(),
+                volume: disk.disk.as_str().into(),
+            })
+            .collect(),
+    }
+}
+
+/// The machine a taken point the cluster does not list was taken of, by its
+/// name or else by the point's.
+fn taken_of(found: &cluster::PointTaken) -> &str {
+    match found.machine.as_str() {
+        "" => found
+            .point
+            .split_once('.')
+            .map_or("", |(machine, _)| machine),
+        machine => machine,
+    }
+}
+
+/// A taken point the cluster does not list, of the machine `tied` started
+/// from it, or else of the machine it was taken of; none when neither is
+/// there. Without its places.
+fn taken_point(
+    agreed: &Agreed,
+    found: &cluster::PointTaken,
+    tied: Option<&cluster::Placed>,
+    fitted: &Fitted,
+) -> Option<Point> {
+    let (placed, kept) = match tied {
+        Some(placed) => (placed, Kept::ForTheMachineAlone),
+        None => (
+            agreed
+                .table::<virtax_cluster::state::Machines>()
+                .get(&String::from(taken_of(found)))?,
+            Kept::WhileMoving,
+        ),
+    };
+    let (shape, _) = shape(placed.shape.as_ref());
+    Some(Point {
+        of: placed.id.as_str().into(),
+        kept,
+        shape,
+        boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
+        taken: found.taken.as_ref().map(made_of),
+        kept_in_pool: found.kept,
+        segments: Vec::new(),
+        ready: found.kept,
+        failed: false,
+        disks: Vec::new(),
+    })
+}
+
+/// The disks being made, as the cluster's makings and `state`'s volumes and
+/// layers say, for no worker yet.
+fn makings_of(
+    agreed: &Agreed,
+    state: &State,
+    secrets: &Stores<'_>,
+) -> BTreeMap<VolumeName, state::Making> {
+    let mut makings = BTreeMap::new();
+    for making in agreed.table::<Makings>().in_order() {
+        let Some(from) = &making.from else {
+            continue;
+        };
+        let volume = VolumeName::from(making.disk.as_str());
+        let made_of = |source: Source| {
+            let layer = state
+                .volumes
+                .get(&volume)
+                .and_then(|found| found.frozen.first().or(found.live.as_ref()))?
+                .clone();
+            Some(Step::Make {
+                before: before(state, &layer, None),
+                source,
+                layer,
+            })
+        };
+        let step = match from {
+            cluster::making::From::Image(image) => Some(image_step(
+                agreed,
+                state,
+                making,
+                state::Image {
+                    image: image.clone(),
+                    size: agreed
+                        .table::<virtax_cluster::state::Disks>()
+                        .get(&making.disk)
+                        .map_or(0, |disk| disk.size),
+                    credentials: making
+                        .credentials
+                        .as_ref()
+                        .and_then(|credentials| credentials_of(credentials, secrets)),
+                },
+            )),
+            cluster::making::From::Url(url) => made_of(Source::Url { url: url.clone() }),
+            cluster::making::From::Empty(size) => made_of(Source::Empty { size: *size }),
+        };
+        if let Some(step) = step {
+            makings.insert(
+                volume,
+                state::Making {
+                    on: NodeName::from(""),
+                    step,
+                },
+            );
+        }
+    }
+    makings
+}
+
+fn stretches_of(row: &virtax_cluster::state::Pool) -> Vec<Stretch> {
+    row.pool()
+        .stretches
+        .iter()
+        .map(|stretch| Stretch {
+            on: PoolVolumeName::from(stretch.pool.as_str()),
+            from: stretch.from,
+            to: stretch.to,
+        })
+        .collect()
+}
+
 pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
     let mut state = State::new(virtax_storage::engine::SEGMENT, Vec::new());
     state.handed = agreed
         .table::<Pools>()
         .in_order()
-        .map(|row| {
-            (
-                NodeName::from(row.node.as_str()),
-                row.pool()
-                    .stretches
-                    .iter()
-                    .map(|stretch| Stretch {
-                        on: PoolVolumeName::from(stretch.pool.as_str()),
-                        from: stretch.from,
-                        to: stretch.to,
-                    })
-                    .collect(),
-            )
-        })
+        .map(|row| (NodeName::from(row.node.as_str()), stretches_of(row)))
         .collect();
     state.sizes = agreed
         .table::<PoolSizes>()
@@ -2744,8 +3019,8 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         stores: agreed.table::<virtax_cluster::state::Stores>(),
     };
     for volume in agreed.table::<virtax_cluster::state::Volumes>().in_order() {
-        let (frozen, live) = chain(&volume.chain);
-        for layer in &frozen {
+        let found = volume_of(volume);
+        for layer in &found.frozen {
             state.layers.insert(
                 layer.clone(),
                 Layer {
@@ -2754,7 +3029,7 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
                 },
             );
         }
-        if let Some(layer) = &live {
+        if let Some(layer) = &found.live {
             state.layers.insert(
                 layer.clone(),
                 Layer {
@@ -2763,21 +3038,7 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
                 },
             );
         }
-        state.volumes.insert(
-            volume.name.as_str().into(),
-            Volume {
-                size: volume.size,
-                frozen,
-                live,
-                open: volume.open.as_deref().map(NodeName::from),
-                held: volume.held.as_deref().map(NodeName::from),
-                left: volume.left.as_ref().map(|left| crate::state::LiveLeft {
-                    layer: LayerName::from(left.layer.as_str()),
-                    end: left.end,
-                    sequence: left.sequence,
-                }),
-            },
-        );
+        state.volumes.insert(volume.name.as_str().into(), found);
     }
     let sizes: BTreeMap<MemoryLayerName, u64> = agreed
         .table::<PointsTaken>()
@@ -2788,21 +3049,9 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             agreed
                 .table::<virtax_cluster::state::Regions>()
                 .in_order()
-                .map(|row| &row.region)
-                .map(|found| Region {
-                    at: found.at,
-                    size: found.size,
-                    layers: found
-                        .layers
-                        .iter()
-                        .map(|layer| layer.as_str().into())
-                        .collect(),
-                }),
+                .map(|row| memory_region(&row.region)),
         )
-        .flat_map(|region| {
-            let size = region.size;
-            region.layers.into_iter().map(move |layer| (layer, size))
-        })
+        .flat_map(region_sizes)
         .collect();
     for stored in agreed.table::<virtax_cluster::state::Layers>().in_order() {
         match layer_name(stored.layer.as_ref()) {
@@ -2840,18 +3089,11 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         if !seen.insert((segment.on.as_str(), segment.at)) {
             continue;
         }
-        let (by, layer) = match &segment.r#use {
-            Some(segment::Use::Held(held)) => (held.by.as_str(), held.layer.as_ref()),
-            Some(segment::Use::Sealed(sealed)) => ("", sealed.layer.as_ref()),
-            Some(segment::Use::Free(_)) | None => continue,
-        };
-        let placed = Placed {
-            on: segment.on.as_str().into(),
-            at: segment.at,
-            by: by.into(),
+        let Some((placed, layer)) = taken_place(segment) else {
+            continue;
         };
         state.occupied.insert((placed.on.clone(), placed.at));
-        match layer_name(layer) {
+        match layer {
             Some(AnyLayer::Disk(name)) => {
                 state
                     .layers
@@ -2874,92 +3116,15 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         }
     }
     for placed in agreed.table::<virtax_cluster::state::Machines>().in_order() {
-        let (shape, disks) = shape(placed.shape.as_ref());
         state.machines.insert(
             placed.id.as_str().into(),
-            Machine {
-                shape,
-                most: placed
-                    .shape
-                    .as_ref()
-                    .and_then(|shape| shape.most.as_ref())
-                    .map(|most| Most {
-                        cpus: most.cpus,
-                        memory: most.memory,
-                    }),
-                boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
-                disks,
-                on: placed.on.as_deref().map(NodeName::from),
-                phase: phase(placed.phase),
-                wanted: phase(placed.wanted),
-                from: placed.from.as_deref().map(PointId::from),
-                moving: placed.moving.as_deref().map(NodeName::from),
-                gently: placed.gently.map(Duration::from_secs),
-                held_still_at_most: placed.held_still_at_most.map(Duration::from_millis),
-                arriving: placed
-                    .arriving
-                    .as_ref()
-                    .map(|arriving| NodeName::from(arriving.from.as_str())),
-                begin: begin(placed, &secrets),
-                regions: agreed
-                    .table::<virtax_cluster::state::Regions>()
-                    .of_machine(&placed.id)
-                    .map(|found| Region {
-                        at: found.at,
-                        size: found.size,
-                        layers: found
-                            .layers
-                            .iter()
-                            .map(|layer| layer.as_str().into())
-                            .collect(),
-                    })
-                    .collect(),
-            },
+            machine_of(agreed, placed, fitted, &secrets),
         );
     }
-    let made_of = |found: &cluster::Taken| Taken {
-        on: NodeName::from(""),
-        state: state::Saved(Vec::new()),
-        memory: found.memory.iter().map(region).collect(),
-        disks: found
-            .disks
-            .iter()
-            .map(|disk| Disk {
-                name: disk.name.as_str().into(),
-                volume: disk.volume.as_str().into(),
-            })
-            .collect(),
-    };
-    let carrier = |point: &str| -> String {
-        agreed
-            .table::<Carried>()
-            .get(&point.to_owned())
-            .map_or_else(|| point.to_owned(), |row| row.hidden.clone())
-    };
     for point in agreed.table::<Points>().in_order() {
-        let found = agreed.table::<PointsTaken>().get(&carrier(&point.id));
-        let (shape, _) = shape(point.shape.as_ref());
         state.points.insert(
             point.id.as_str().into(),
-            Point {
-                of: point.of.as_str().into(),
-                kept: Kept::ForCallers,
-                shape,
-                boot: fitted.boot(point.shape.as_ref().map_or(0, |shape| shape.kind)),
-                taken: found.and_then(|found| found.taken.as_ref()).map(made_of),
-                kept_in_pool: found.is_some_and(|found| found.kept),
-                segments: Vec::new(),
-                ready: point.ready,
-                failed: point.failed.is_some(),
-                disks: point
-                    .disks
-                    .iter()
-                    .map(|disk| Disk {
-                        name: disk.name.as_str().into(),
-                        volume: disk.disk.as_str().into(),
-                    })
-                    .collect(),
-            },
+            listed_point(agreed, point, fitted),
         );
     }
     for found in agreed.table::<PointsTaken>().in_order() {
@@ -2973,39 +3138,9 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
             .table::<virtax_cluster::state::Machines>()
             .in_order()
             .find(|placed| placed.from.as_deref() == Some(found.point.as_str()));
-        let taken_of = match found.machine.as_str() {
-            "" => found
-                .point
-                .split_once('.')
-                .map_or("", |(machine, _)| machine),
-            machine => machine,
-        };
-        let (placed, kept) = match tied {
-            Some(placed) => (placed, Kept::ForTheMachineAlone),
-            None => match agreed
-                .table::<virtax_cluster::state::Machines>()
-                .get(&String::from(taken_of))
-            {
-                Some(placed) => (placed, Kept::WhileMoving),
-                None => continue,
-            },
-        };
-        let (shape, _) = shape(placed.shape.as_ref());
-        state.points.insert(
-            found.point.as_str().into(),
-            Point {
-                of: placed.id.as_str().into(),
-                kept,
-                shape,
-                boot: fitted.boot(placed.shape.as_ref().map_or(0, |shape| shape.kind)),
-                taken: found.taken.as_ref().map(made_of),
-                kept_in_pool: found.kept,
-                segments: Vec::new(),
-                ready: found.kept,
-                failed: false,
-                disks: Vec::new(),
-            },
-        );
+        if let Some(point) = taken_point(agreed, found, tied, fitted) {
+            state.points.insert(found.point.as_str().into(), point);
+        }
     }
     for (point, placed) in states {
         state.stated.insert(point.clone());
@@ -3025,55 +3160,12 @@ pub fn from_cluster(agreed: &Agreed, fitted: &Fitted) -> State {
         .in_order()
         .map(|image| image.layer.as_str().into())
         .collect();
-    for making in agreed.table::<Makings>().in_order() {
-        let Some(from) = &making.from else {
-            continue;
-        };
-        let volume = VolumeName::from(making.disk.as_str());
-        let made_of = |source: Source| {
-            let layer = state
-                .volumes
-                .get(&volume)
-                .and_then(|found| found.frozen.first().or(found.live.as_ref()))?
-                .clone();
-            Some(Step::Make {
-                before: before(&state, &layer, None),
-                source,
-                layer,
-            })
-        };
-        let step = match from {
-            cluster::making::From::Image(image) => Some(image_step(
-                agreed,
-                &state,
-                making,
-                state::Image {
-                    image: image.clone(),
-                    size: agreed
-                        .table::<virtax_cluster::state::Disks>()
-                        .get(&making.disk)
-                        .map_or(0, |disk| disk.size),
-                    credentials: making
-                        .credentials
-                        .as_ref()
-                        .and_then(|credentials| credentials_of(credentials, &secrets)),
-                },
-            )),
-            cluster::making::From::Url(url) => made_of(Source::Url { url: url.clone() }),
-            cluster::making::From::Empty(size) => made_of(Source::Empty { size: *size }),
-        };
-        if let Some(step) = step {
-            state.making.insert(
-                volume,
-                state::Making {
-                    on: NodeName::from(""),
-                    step,
-                },
-            );
-        }
-    }
+    state.making = makings_of(agreed, &state, &secrets);
     state
 }
+
+#[path = "real_view.rs"]
+mod view;
 
 #[cfg(test)]
 mod batch_tests;
@@ -3348,10 +3440,20 @@ mod tests {
             agreed.list_places_anew(places);
             let state = Arc::new(agreed.clone());
             for _ in 0..MACHINES {
-                let view = shared_view(&made, Arc::clone(&state), |state| {
+                let mut made = made.lock().unwrap();
+                if !made
+                    .as_ref()
+                    .is_some_and(|follower: &view::Follower| Arc::ptr_eq(follower.of(), &state))
+                {
                     builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    from_cluster(state, &fitted)
-                });
+                    *made = Some(view::Follower::whole(
+                        Arc::clone(&state),
+                        virtax_cluster::lineage::Lineage::alone().version,
+                        &fitted,
+                        &|_, _, _| {},
+                    ));
+                }
+                let view = made.as_ref().unwrap().view();
                 assert_eq!(view.machines.len(), MACHINES);
             }
             assert_eq!(
