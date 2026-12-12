@@ -165,3 +165,20 @@ fn a_view_does_not_follow_a_kind_taken_in_whole() {
         "a state taken in whole is made whole"
     );
 }
+
+#[test]
+fn from_the_fifth_rules_a_view_follows_the_volumes_of_a_layer_in_the_order_of_their_keys() {
+    let mut start = Agreed::default();
+    virtax_cluster::rules::fifth::raised(&mut start);
+    let _ = start.take_touched();
+    let mut states = vec![(start.clone(), Touched::default())];
+    let (next, touched) = written(&start, |state| {
+        let Ok(_) = state.put::<virtax_cluster::state::Volumes>(volume("d-b", &[], "x"));
+    });
+    states.push((next.clone(), touched));
+    let (last, touched) = written(&next, |state| {
+        let Ok(_) = state.put::<virtax_cluster::state::Volumes>(volume("d-a", &["x"], "y"));
+    });
+    states.push((last, touched));
+    follows_as_made_whole(states);
+}

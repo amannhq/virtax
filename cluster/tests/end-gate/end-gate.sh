@@ -10,12 +10,12 @@
 # Makes a fresh clone under /var/tmp/end-gate, and judges HEAD_SHA against
 # BASE0 (the last commit of main before any kind was held as a table) and
 # MAIN (main when stage-1 was cut). Every part runs whatever came before;
-# logs land in /var/tmp/end-gate/logs/. Beside this script it needs:
-#   base0-adapter.patch       make's hook + the fit of BASE0 to today's test
-#   bytes-both-ways.patch     cluster/examples/bytes.rs (G3), for both trees
-#   expected-differences.txt  "seed-file step pull-request" per line: the
-#                             only differences of BASE0's fixtures accepted
-#   seeds.py                  G7: every fault list's line seeds and builds
+# logs land in /var/tmp/end-gate/logs/ (END_GATE_ROOT moves them). BASE0 is
+# fitted to the gated tree's harness by its own cluster/tests/same-state/fit
+# (through make for G1, directly for G3); a fixture of BASE0 that differs
+# from HEAD's must be listed in that tree's same-state/expected-differences
+# as "fixture: SEED-FILE STEP | pull request | test". Beside this script:
+# seeds.py (G7: every fault list's line seeds and builds).
 # Exit 0 only when every part is ok.
 set -u
 
@@ -106,14 +106,6 @@ done
 fi
 
 # ---------------------------------------------------------------------- G1
-# make's hook and BASE0's fit: G1 makes with them, G3 takes the fit.
-if wanted G1 || wanted G3; then
-if ! git -C "$clone" apply "$here/base0-adapter.patch" >"$logs/g1-apply.log" 2>&1; then
-    wanted G1 && fail G1 "base0-adapter.patch does not apply"
-    wanted G3 && fail G3 "base0-adapter.patch does not apply"
-fi
-fi
-
 if wanted G1; then
 say "G1: make BASE0"
 (
@@ -123,17 +115,17 @@ say "G1: make BASE0"
 git -C "$clone" status --short -- cluster/tests/same-state >"$logs/g1-status.txt"
 git -C "$clone" diff --stat -- cluster/tests/same-state >>"$logs/g1-status.txt"
 # Every fixture BASE0 wrote that differs from HEAD's, with its first
-# differing step, must be listed in expected-differences.txt; and every
-# listed one must differ there.
-python3 -I - "$clone" "$head_sha" "$here/expected-differences.txt" >"$logs/g1-differences.txt" 2>&1 <<'PY' || fail G1 "fixtures of BASE0 differ (see g1-differences.txt)"
+# differing step, must be listed in expected-differences as a fixture line;
+# and every listed one must differ there.
+python3 -I - "$clone" "$head_sha" "$clone/cluster/tests/same-state/expected-differences" >"$logs/g1-differences.txt" 2>&1 <<'PY' || fail G1 "fixtures of BASE0 differ (see g1-differences.txt)"
 import subprocess, sys, os
 clone, head, expected_file = sys.argv[1:4]
 d = os.path.join(clone, "cluster/tests/same-state")
 expected = set()
 if os.path.exists(expected_file):
     for line in open(expected_file):
-        parts = line.split()
-        if parts and not parts[0].startswith("#"):
+        if line.startswith("fixture:"):
+            parts = line[len("fixture:"):].split("|")[0].split()
             expected.add((parts[0], int(parts[1])))
 names = subprocess.run(["git", "-C", clone, "ls-tree", "--name-only", head, "cluster/tests/same-state/"],
                        capture_output=True, text=True, check=True).stdout.split()
@@ -172,17 +164,8 @@ say "G3: bytes both ways"
 b0=$root/wt-g3-base0
 g3=$root/g3
 mkdir -p "$g3"
-{
-    git -C "$clone" worktree add -q --detach "$b0" "$BASE0" &&
-        cp "$clone/cluster/tests/same_state.rs" "$b0/cluster/tests/" &&
-        for f in "$clone"/cluster/tests/same_state/*.rs; do
-            [ "$(basename "$f")" = adapter.rs ] && [ -f "$b0/cluster/tests/same_state/adapter.rs" ] && continue
-            cp "$f" "$b0/cluster/tests/same_state/"
-        done &&
-        git -C "$b0" apply "$clone/cluster/tests/same-state/before/$BASE0.patch" &&
-        git -C "$b0" apply "$here/bytes-both-ways.patch" &&
-        git -C "$clone" apply "$here/bytes-both-ways.patch"
-} >"$logs/g3-setup.log" 2>&1 || fail G3 "the example does not go in (see g3-setup.log)"
+(cd "$clone" && cluster/tests/same-state/fit "$BASE0" "$b0") >"$logs/g3-setup.log" 2>&1 ||
+    fail G3 "BASE0 is not fitted with the harness and the bytes example (see g3-setup.log)"
 (cd "$b0" && timeout $T cargo build -q -p virtax-cluster --example bytes --target-dir "$root/target-base0") \
     >"$logs/g3-build-base0.log" 2>&1 || fail G3 "bytes does not build at BASE0"
 (cd "$clone" && timeout $T cargo build -q -p virtax-cluster --example bytes --target-dir "$root/target-head") \

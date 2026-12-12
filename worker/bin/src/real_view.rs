@@ -20,7 +20,14 @@ type PoolPlaces = virtax_cluster::state::PoolPlaces;
 type SecretStores = virtax_cluster::state::Stores;
 
 /// Memory layers named, each with its place in the order a whole view takes them.
-type NamedMemory = Vec<(MemoryLayerName, (u8, u64, usize))>;
+type NamedMemory = Vec<MemoryLayerName>;
+
+/// The rows that name a memory layer: taken points' and regions'.
+#[derive(Default)]
+struct Naming {
+    taken: BTreeSet<String>,
+    regions: BTreeSet<(String, u64)>,
+}
 
 /// What is made of the kinds' rows besides the view, so that a touched row's
 /// part of the view is taken out and made again without a walk.
@@ -30,23 +37,21 @@ struct Index {
     pools: BTreeMap<String, NodeName>,
     /// For each pool size's key, the pool volume it sizes.
     sizes: BTreeMap<String, PoolVolumeName>,
-    /// For each volume, its place in blob order.
-    volumes: BTreeMap<VolumeName, u64>,
-    /// For each disk layer, the volumes whose chains name it, by their
-    /// places, and whether as their live layer.
-    named: BTreeMap<LayerName, BTreeMap<u64, bool>>,
-    /// For each memory layer, the sizes of the regions that name it, in the
-    /// order a whole view takes them: taken points' first, then the regions'
-    /// rows, each by its place in blob order and its place in the row.
-    memory_sizes: BTreeMap<MemoryLayerName, BTreeMap<(u8, u64, usize), u64>>,
+    /// For each disk layer, the volumes whose chains name it; their table
+    /// gives their order.
+    named: BTreeMap<LayerName, BTreeSet<String>>,
+    /// For each memory layer, the rows whose regions name it; their tables
+    /// give their order.
+    memory_named: BTreeMap<MemoryLayerName, Naming>,
     /// For each taken point, the memory layers its regions name, as indexed.
     taken_memory: BTreeMap<String, NamedMemory>,
     /// For each region's row, the memory layers it names, as indexed.
     region_memory: BTreeMap<(String, u64), NamedMemory>,
-    /// For each machine, its place and the point it starts from.
-    machines: BTreeMap<String, (u64, Option<String>)>,
-    /// For each point, the machines that start from it, by their places.
-    started_from: BTreeMap<String, BTreeSet<(u64, String)>>,
+    /// For each machine, the point it starts from.
+    machines: BTreeMap<String, Option<String>>,
+    /// For each point, the machines that start from it; the cluster's
+    /// order of them gives the one it is tied to.
+    started_from: BTreeMap<String, BTreeSet<String>>,
     /// For each taken point, the machine it was taken of.
     taken: BTreeMap<String, String>,
     /// For each machine, the taken points taken of it.
@@ -152,17 +157,17 @@ impl Index {
                 .sizes
                 .insert(key.clone(), PoolVolumeName::from(row.volume.as_str()));
         }
-        for (_, place, row) in agreed.table::<Volumes>().keyed_placed() {
-            index.index_volume(row, place, &mut Dirty::default());
+        for (key, _, row) in agreed.table::<Volumes>().keyed_placed() {
+            index.index_volume(key, row, &mut Dirty::default());
         }
-        for (key, place, row) in agreed.table::<PointsTaken>().keyed_placed() {
-            index.index_taken(key, place, row, &mut Dirty::default());
+        for (key, _, row) in agreed.table::<PointsTaken>().keyed_placed() {
+            index.index_taken(key, row, &mut Dirty::default());
         }
-        for (key, place, row) in agreed.table::<Regions>().keyed_placed() {
-            index.index_region(key, place, &row.region, &mut Dirty::default());
+        for (key, _, row) in agreed.table::<Regions>().keyed_placed() {
+            index.index_region(key, &row.region, &mut Dirty::default());
         }
-        for (key, place, row) in agreed.table::<Machines>().keyed_placed() {
-            index.index_machine(key, place, row, &mut Dirty::default());
+        for (key, _, row) in agreed.table::<Machines>().keyed_placed() {
+            index.index_machine(key, row, &mut Dirty::default());
         }
         for (position, segment) in agreed.segments().positioned() {
             index.listed.insert(
@@ -176,36 +181,24 @@ impl Index {
         index
     }
 
-    fn index_volume(&mut self, row: &cluster::Volume, place: u64, dirty: &mut Dirty) {
+    fn index_volume(&mut self, key: &str, row: &cluster::Volume, dirty: &mut Dirty) {
         let (frozen, live) = chain(&row.chain);
-        for layer in &frozen {
+        for layer in frozen.into_iter().chain(live) {
             self.named
                 .entry(layer.clone())
                 .or_default()
-                .insert(place, false);
-            dirty.disk_layers.insert(layer.clone());
-        }
-        if let Some(layer) = live {
-            self.named
-                .entry(layer.clone())
-                .or_default()
-                .insert(place, true);
+                .insert(key.to_owned());
             dirty.disk_layers.insert(layer);
         }
-        self.volumes
-            .insert(VolumeName::from(row.name.as_str()), place);
     }
 
-    fn unindex_volume(&mut self, name: &VolumeName, old: Option<&Volume>, dirty: &mut Dirty) {
-        let Some(place) = self.volumes.remove(name) else {
-            return;
-        };
+    fn unindex_volume(&mut self, key: &str, old: Option<&Volume>, dirty: &mut Dirty) {
         let Some(old) = old else {
             return;
         };
         for layer in old.frozen.iter().chain(old.live.iter()) {
             if let Some(named) = self.named.get_mut(layer) {
-                named.remove(&place);
+                named.remove(key);
                 if named.is_empty() {
                     self.named.remove(layer);
                 }
@@ -214,45 +207,51 @@ impl Index {
         }
     }
 
-    fn index_sizes(
-        sizes: &mut BTreeMap<MemoryLayerName, BTreeMap<(u8, u64, usize), u64>>,
+    fn index_names(
+        named: &mut BTreeMap<MemoryLayerName, Naming>,
         regions: impl Iterator<Item = Region>,
-        source: u8,
-        place: u64,
+        by: impl Fn(&mut Naming),
         dirty: &mut Dirty,
     ) -> NamedMemory {
         let mut indexed = Vec::new();
-        for (at, (layer, size)) in regions.flat_map(region_sizes).enumerate() {
-            let order = (source, place, at);
-            sizes.entry(layer.clone()).or_default().insert(order, size);
+        for (layer, _) in regions.flat_map(region_sizes) {
+            by(named.entry(layer.clone()).or_default());
             dirty.memory_layers.insert(layer.clone());
-            indexed.push((layer, order));
+            indexed.push(layer);
         }
         indexed
     }
 
-    fn unindex_sizes(
-        sizes: &mut BTreeMap<MemoryLayerName, BTreeMap<(u8, u64, usize), u64>>,
+    fn unindex_names(
+        named: &mut BTreeMap<MemoryLayerName, Naming>,
         indexed: NamedMemory,
+        by: impl Fn(&mut Naming),
         dirty: &mut Dirty,
     ) {
-        for (layer, order) in indexed {
-            if let Some(found) = sizes.get_mut(&layer) {
-                found.remove(&order);
-                if found.is_empty() {
-                    sizes.remove(&layer);
+        for layer in indexed {
+            if let Some(found) = named.get_mut(&layer) {
+                by(found);
+                if found.taken.is_empty() && found.regions.is_empty() {
+                    named.remove(&layer);
                 }
             }
             dirty.memory_layers.insert(layer);
         }
     }
 
-    fn index_taken(&mut self, key: &str, place: u64, row: &cluster::PointTaken, dirty: &mut Dirty) {
+    fn index_taken(&mut self, key: &str, row: &cluster::PointTaken, dirty: &mut Dirty) {
         let regions = row
             .taken
             .iter()
             .flat_map(|taken| taken.memory.iter().map(region));
-        let indexed = Self::index_sizes(&mut self.memory_sizes, regions, 0, place, dirty);
+        let indexed = Self::index_names(
+            &mut self.memory_named,
+            regions,
+            |naming| {
+                naming.taken.insert(key.to_owned());
+            },
+            dirty,
+        );
         self.taken_memory.insert(key.to_owned(), indexed);
         let machine = String::from(taken_of(row));
         self.taken_of
@@ -264,7 +263,14 @@ impl Index {
 
     fn unindex_taken(&mut self, key: &String, dirty: &mut Dirty) {
         if let Some(indexed) = self.taken_memory.remove(key) {
-            Self::unindex_sizes(&mut self.memory_sizes, indexed, dirty);
+            Self::unindex_names(
+                &mut self.memory_named,
+                indexed,
+                |naming| {
+                    naming.taken.remove(key);
+                },
+                dirty,
+            );
         }
         if let Some(machine) = self.taken.remove(key)
             && let Some(points) = self.taken_of.get_mut(&machine)
@@ -279,15 +285,15 @@ impl Index {
     fn index_region(
         &mut self,
         key: &(String, u64),
-        place: u64,
         row: &cluster::MachineRegion,
         dirty: &mut Dirty,
     ) {
-        let indexed = Self::index_sizes(
-            &mut self.memory_sizes,
+        let indexed = Self::index_names(
+            &mut self.memory_named,
             std::iter::once(memory_region(row)),
-            1,
-            place,
+            |naming| {
+                naming.regions.insert(key.clone());
+            },
             dirty,
         );
         self.region_memory.insert(key.clone(), indexed);
@@ -295,29 +301,35 @@ impl Index {
 
     fn unindex_region(&mut self, key: &(String, u64), dirty: &mut Dirty) {
         if let Some(indexed) = self.region_memory.remove(key) {
-            Self::unindex_sizes(&mut self.memory_sizes, indexed, dirty);
+            Self::unindex_names(
+                &mut self.memory_named,
+                indexed,
+                |naming| {
+                    naming.regions.remove(key);
+                },
+                dirty,
+            );
         }
     }
 
-    fn index_machine(&mut self, key: &str, place: u64, row: &cluster::Placed, dirty: &mut Dirty) {
+    fn index_machine(&mut self, key: &str, row: &cluster::Placed, dirty: &mut Dirty) {
         if let Some(from) = &row.from {
             self.started_from
                 .entry(from.clone())
                 .or_default()
-                .insert((place, key.to_owned()));
+                .insert(key.to_owned());
             dirty.points.insert(from.clone());
         }
-        self.machines
-            .insert(key.to_owned(), (place, row.from.clone()));
+        self.machines.insert(key.to_owned(), row.from.clone());
     }
 
     fn unindex_machine(&mut self, key: &String, dirty: &mut Dirty) {
-        let Some((place, from)) = self.machines.remove(key) else {
+        let Some(from) = self.machines.remove(key) else {
             return;
         };
         if let Some(from) = from {
             if let Some(machines) = self.started_from.get_mut(&from) {
-                machines.remove(&(place, key.clone()));
+                machines.remove(key);
                 if machines.is_empty() {
                     self.started_from.remove(&from);
                 }
@@ -409,9 +421,9 @@ impl Index {
         for key in &volumes {
             let name = VolumeName::from(key.as_str());
             let old = state.volumes.remove(&name);
-            self.unindex_volume(&name, old.as_ref(), &mut dirty);
+            self.unindex_volume(key, old.as_ref(), &mut dirty);
             if let Some(row) = table.get(key) {
-                self.index_volume(row, table.place_of(key).unwrap_or_default(), &mut dirty);
+                self.index_volume(key, row, &mut dirty);
                 state
                     .volumes
                     .insert(VolumeName::from(row.name.as_str()), volume_of(row));
@@ -434,12 +446,7 @@ impl Index {
         for key in &taken {
             self.unindex_taken(key, &mut dirty);
             if let Some(row) = table.get(key) {
-                self.index_taken(
-                    key,
-                    table.place_of(key).unwrap_or_default(),
-                    row,
-                    &mut dirty,
-                );
+                self.index_taken(key, row, &mut dirty);
             }
             dirty.carried_by(agreed, key);
         }
@@ -447,12 +454,7 @@ impl Index {
         for key in &regions {
             self.unindex_region(key, &mut dirty);
             if let Some(row) = table.get(key) {
-                self.index_region(
-                    key,
-                    table.place_of(key).unwrap_or_default(),
-                    &row.region,
-                    &mut dirty,
-                );
+                self.index_region(key, &row.region, &mut dirty);
             }
             dirty.machines.insert(key.0.clone());
         }
@@ -460,12 +462,7 @@ impl Index {
         for key in &machines {
             self.unindex_machine(key, &mut dirty);
             if let Some(row) = table.get(key) {
-                self.index_machine(
-                    key,
-                    table.place_of(key).unwrap_or_default(),
-                    row,
-                    &mut dirty,
-                );
+                self.index_machine(key, row, &mut dirty);
             }
             dirty.machines.insert(key.clone());
             dirty
@@ -569,8 +566,8 @@ impl Index {
         let last = self
             .named
             .get(layer)
-            .and_then(|named| named.last_key_value())
-            .map(|(_, live)| *live);
+            .and_then(|named| agreed.table::<Volumes>().in_order_of(named).next_back())
+            .map(|row| chain(&row.chain).1.as_ref() == Some(layer));
         if stored.is_none() && last.is_none() && segments.is_empty() {
             state.layers.remove(layer);
             return;
@@ -600,10 +597,10 @@ impl Index {
             return;
         };
         let size = self
-            .memory_sizes
+            .memory_named
             .get(layer)
-            .and_then(|sizes| sizes.last_key_value())
-            .map_or(0, |(_, size)| *size);
+            .and_then(|naming| Self::last_size(agreed, naming, layer))
+            .unwrap_or(0);
         state.memory.insert(
             layer.clone(),
             MemoryLayer {
@@ -619,16 +616,49 @@ impl Index {
         );
     }
 
+    /// The size the last region naming `layer` gives it, the regions' rows
+    /// after the taken points', each in its table's order, as a whole view
+    /// takes them.
+    fn last_size(agreed: &Agreed, naming: &Naming, layer: &MemoryLayerName) -> Option<u64> {
+        let named = |region: Region| {
+            region_sizes(region)
+                .filter(|(named, _)| named == layer)
+                .map(|(_, size)| size)
+                .last()
+        };
+        let by_region = agreed
+            .table::<Regions>()
+            .in_order_of(&naming.regions)
+            .next_back()
+            .and_then(|row| named(memory_region(&row.region)));
+        by_region.or_else(|| {
+            agreed
+                .table::<PointsTaken>()
+                .in_order_of(&naming.taken)
+                .next_back()
+                .and_then(|row| {
+                    row.taken
+                        .iter()
+                        .flat_map(|taken| taken.memory.iter().map(region))
+                        .filter_map(named)
+                        .next_back()
+                })
+        })
+    }
+
     fn point(&self, agreed: &Agreed, point: &String, fitted: &Fitted, state: &mut State) {
         let id = PointId::from(point.as_str());
         let made = match agreed.table::<Points>().get(point) {
             Some(listed) => Some(listed_point(agreed, listed, fitted)),
             None => agreed.table::<PointsTaken>().get(point).and_then(|found| {
-                let tied = self
-                    .started_from
-                    .get(point)
-                    .and_then(|machines| machines.first())
-                    .and_then(|(_, machine)| agreed.table::<Machines>().get(machine));
+                let tied = self.started_from.get(point).and_then(|machines| {
+                    agreed
+                        .in_taken_order::<Machines>(
+                            agreed.table::<Machines>().in_order_of(machines),
+                        )
+                        .into_iter()
+                        .next()
+                });
                 taken_point(agreed, found, tied, fitted)
             }),
         };
