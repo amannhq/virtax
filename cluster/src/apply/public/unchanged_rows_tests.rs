@@ -509,8 +509,8 @@ fn a_pass_with_nothing_to_change_costs_the_same_for_any_number_of_rows() {
 }
 
 /// From the fifth rules settling looks only at the hosts of what the
-/// change touched (here a zone's records rewritten), and writes none of
-/// them whose resolves and ready still stand.
+/// change touched (here a zone's records rewritten), and neither writes
+/// nor hands to an update any of them whose resolves and ready still stand.
 #[test]
 fn from_the_fifth_rules_settling_writes_no_host_that_stands() {
     let mut state = settled(3);
@@ -520,4 +520,5 @@ fn from_the_fifth_rules_settling_writes_no_host_that_stands() {
     let cost = cost_of(|| settle_hosts(&mut state));
     assert!(state.encode() == before, "nothing changed");
     assert_eq!(cost.written, 0, "the host of the zone touched still stands");
+    assert_eq!(cost.handed, 0, "so it is not handed to an update either");
 }
