@@ -129,11 +129,7 @@ pub struct Waiting {
 /// none is left, and only once no list of the agreed state stands in the
 /// rest (`proto::LISTS_IN_THE_REST`): a build whose `APPLIES` says 5 before
 /// both are empty does not compile.
-pub const WAITING: &[Waiting] = &[Waiting {
-    kind: "segments",
-    carrier: "the pool's places as runs: which place listed twice counts",
-    owner: "the pool's places",
-}];
+pub const WAITING: &[Waiting] = &[];
 
 const _: () = assert!(
     crate::APPLIES.to < RULES || WAITING.is_empty(),

@@ -305,4 +305,6 @@ fn settled(wrote: Vec<Wrote>) -> Vec<Wrote> {
 }
 
 #[cfg(test)]
+mod model_tests;
+#[cfg(test)]
 mod tests;

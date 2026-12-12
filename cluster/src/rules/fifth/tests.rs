@@ -76,10 +76,6 @@ fn this_build_never_raises_to_the_fifth_rules() {
             crate::APPLIES.to < RULES,
             "this build offers the fifth rules"
         );
-        assert!(
-            !WAITING.is_empty(),
-            "no order is left without a carrier: the fifth rules can be offered"
-        );
     }
     let controls = [String::from("ctl-0")];
     for rules in 1..RULES {
