@@ -482,6 +482,7 @@ impl State {
     ) -> Result<Self, E> {
         fill(&mut self.tables)?;
         self.derived = self.tables.derived();
+        self.runs = runs_of(&self.tables);
         Ok(self)
     }
 
@@ -506,6 +507,19 @@ impl State {
     /// the raise to the fifth rules.
     pub(crate) fn stand_by_key(&mut self) {
         self.tables.stand_by_key(crate::rules::fifth::waits);
+    }
+
+    /// The pool's places listed anew in the order of their keys, each place
+    /// once with its first listing's use and a place nobody has left out, as
+    /// a store of the fifth rules keeps them and reads them back: the raise's
+    /// step for the places, the same on every node, so that a node that reads
+    /// its places back from its store holds what every other node holds.
+    pub(crate) fn list_places_by_key(&mut self) {
+        let places: super::Places = self.runs.places().collect();
+        *PoolPlaces::holding_mut(&mut self.tables) = places;
+        self.touched.whole::<PoolPlaces>();
+        self.derived = self.tables.derived();
+        self.runs = runs_of(&self.tables);
     }
 
     /// Lists `segment` last and answers its position.
