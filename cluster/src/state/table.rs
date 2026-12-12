@@ -1351,6 +1351,7 @@ impl<K: Kind> Table<K> {
 }
 
 /// The most rows [`Table::alike_but_at`] walks.
+#[cfg(debug_assertions)]
 const WALKED_UP_TO: usize = 4_096;
 
 #[cfg(test)]
