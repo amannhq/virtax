@@ -240,7 +240,7 @@ fn written(shape: &Shape, message: &str, bytes: &[u8], out: &mut Vec<u8>) {
     while at < bytes.len() {
         let tag = varint(bytes, &mut at);
         let number = (tag >> 3) as u32;
-        let field = fields.get(&number).cloned().unwrap_or(Field::Other);
+        let field = fields.get(&number).unwrap_or(&Field::Other);
         if entries_of.is_some_and(|of| of != tag) {
             flush(&mut entries, &mut entries_of, out);
         }
@@ -272,13 +272,13 @@ fn written(shape: &Shape, message: &str, bytes: &[u8], out: &mut Vec<u8>) {
                     }
                     Field::Sorted(of) => {
                         let mut done = Vec::new();
-                        written(shape, &of, inner, &mut done);
+                        written(shape, of, inner, &mut done);
                         entries_of = Some(tag);
                         entries.push(done);
                     }
                     Field::Message(of) | Field::List(of) => {
                         let mut done = Vec::new();
-                        written(shape, &of, inner, &mut done);
+                        written(shape, of, inner, &mut done);
                         put_varint(tag, out);
                         put_varint(done.len() as u64, out);
                         out.extend_from_slice(&done);
