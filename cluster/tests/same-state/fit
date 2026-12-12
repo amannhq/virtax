@@ -7,7 +7,8 @@
 # directory) is given adapter-before-tables.rs in its place; a commit with
 # tables whose adapter cannot take a start in as bytes, or cannot say why
 # it refuses one, is given the hold_whole and taken_in every commit since
-# #1048 can have, as it has State::decode.
+# #1048 can have, as it has State::decode; and a commit before
+# rules::fifth_number is given it.
 #
 #   cluster/tests/same-state/fit BASE TREE
 set -euo pipefail
@@ -56,6 +57,19 @@ pub fn taken_in(whole: &[u8]) -> Result<Held, String> {
 }
 RUST
     fi
+fi
+# The generator asks whether a log's rules are the fifth through the one
+# predicate every part asks it through; a commit before the predicate is
+# given it, as it stands since.
+rules="$tree/cluster/src/rules.rs"
+if [ -f "$rules" ] && ! grep -q 'pub fn fifth_number' "$rules"; then
+    cat >> "$rules" <<'RUST'
+
+/// Whether `rules` are the fifth or newer.
+pub fn fifth_number(rules: u32) -> bool {
+    rules.max(1) >= 5
+}
+RUST
 fi
 for crate in prost-reflect protox sha2; do
     if ! grep -q "^$crate" "$tree/cluster/Cargo.toml"; then

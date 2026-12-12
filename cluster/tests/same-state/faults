@@ -90,8 +90,9 @@ if ! (cd "$tree" && cargo --version) >/dev/null 2>&1; then
     exit 2
 fi
 missed=0
-# The runs the fixtures hold: a seed at each of the rules, its last state apart.
-all=$(find "$root/cluster/tests/same-state" -maxdepth 1 -name 'seed-*.rules-*' ! -name '*.last' | wc -l)
+# The runs the fixtures hold: a seed at each of the rules and raised to the
+# fifth, its last states apart.
+all=$(find "$root/cluster/tests/same-state" -maxdepth 1 -name 'seed-*' ! -name '*.last' | wc -l)
 hung=0
 toolchain=0
 asked_lines=0
