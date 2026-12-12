@@ -368,6 +368,9 @@ message State {
   // From rules 5, the number each of the credentials was taken in under, kept
   // beside them and never in them.
   repeated TakenIn credentials_taken = 65;
+  // From rules 5, the number each of the disks was taken in under, kept
+  // beside them and never in them.
+  repeated TakenIn disks_taken = 49;
 }
 
 // A thing of an ordered kind and the number it was taken in under, counted

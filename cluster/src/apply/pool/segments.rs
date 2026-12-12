@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{layer_of, proto};
-use crate::state::places::{ByHolder, ByLayer, LayerKey};
+use crate::state::places::{ByHolder, ByLayer, LayerKey, PlaceUse};
 use crate::state::{Places, State};
 use proto::segment::{Held, Use};
 
@@ -195,8 +195,15 @@ impl<'a> Segments<'a> {
     }
 
     /// How many of the places of pool volume `on` from `from` up to `to` are
-    /// held or sealed, each place listed counted.
+    /// held or sealed, each place listed counted: the places of that
+    /// stretch alone are read, unless a place is listed twice.
     pub fn used_in(self, on: &str, from: u64, to: u64) -> usize {
+        if let Some(stretch) = self.places.stretch(on, from, to) {
+            return stretch
+                .into_iter()
+                .filter(|(_, segment)| matches!(segment.r#use, Some(Use::Held(_) | Use::Sealed(_))))
+                .count();
+        }
         self.places
             .rows()
             .filter(|segment| {
@@ -215,7 +222,33 @@ impl<'a> Segments<'a> {
             .map(|segment| (segment.on.as_str(), segment.at))
     }
 
-    /// The pool volumes some place is listed on, by name.
+    /// Every place of pool volume `on` held or sealed, by where it lies, in
+    /// that order: the volume's places alone are read, unless a place is
+    /// listed twice, when every place is read and each listing counts.
+    pub fn taken_on(self, on: &str) -> Vec<u64> {
+        let taken =
+            |segment: &proto::Segment| matches!(segment.r#use, Some(Use::Held(_) | Use::Sealed(_)));
+        match self.places.stretch(on, 0, u64::MAX) {
+            Some(stretch) => stretch
+                .into_iter()
+                .filter(|(_, segment)| taken(segment))
+                .map(|(_, segment)| segment.at)
+                .collect(),
+            None => {
+                let mut ats: Vec<u64> = self
+                    .places
+                    .rows()
+                    .filter(|segment| segment.on == on && taken(segment))
+                    .map(|segment| segment.at)
+                    .collect();
+                ats.sort_unstable();
+                ats
+            }
+        }
+    }
+
+    /// The pool volumes some place is listed on, by name: a walk of every
+    /// place; [`State::place_volumes`] reads them off the counts.
     pub fn volumes(self) -> BTreeSet<&'a str> {
         self.places
             .rows()
@@ -236,6 +269,30 @@ impl<'a> Segments<'a> {
             }
         }
         counts
+    }
+}
+
+/// What is counted of the pool's places as they are written: read without
+/// a walk of the places.
+impl State {
+    /// For each pool volume a place is listed on, by name, how many of its
+    /// places are held and sealed, each listing counted.
+    pub fn place_counts(&self) -> BTreeMap<&str, Counts> {
+        let mut counts: BTreeMap<&str, Counts> = BTreeMap::new();
+        for (on, used, count) in self.derived().places() {
+            let counted = counts.entry(on).or_default();
+            match used {
+                PlaceUse::Held => counted.held += count,
+                PlaceUse::Sealed => counted.sealed += count,
+                PlaceUse::Free => {}
+            }
+        }
+        counts
+    }
+
+    /// The pool volumes some place is listed on, by name.
+    pub fn place_volumes(&self) -> BTreeSet<&str> {
+        self.derived().places().map(|(on, _, _)| on).collect()
     }
 }
 

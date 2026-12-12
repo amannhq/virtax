@@ -847,6 +847,14 @@ impl<K: Kind> Table<K> {
         self.rows.size()
     }
 
+    /// The number of `key`'s place in blob order, which orders its row
+    /// among the others as [`Table::in_order`] gives them: for a reader that
+    /// follows the table by what its writes touched and needs that order.
+    pub fn place_of(&self, key: &K::Key) -> Option<u64> {
+        self.tallied(1, 0, 0);
+        self.place(key)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
@@ -993,6 +1001,16 @@ impl<K: Kind> Table<K> {
     {
         let holder = self.indexes.entries().holder(key, row)?;
         self.get(holder)
+    }
+
+    /// Every row with its key and the number of its place in blob order, in
+    /// key order: a walk of the whole kind, for a reader that makes what it
+    /// follows by keys and places anew.
+    pub fn keyed_placed(&self) -> impl Iterator<Item = (&K::Key, u64, &K::Row)> {
+        self.tallied(0, 0, 1);
+        self.rows
+            .iter()
+            .map(|(key, (number, row))| (key, *number, &**row))
     }
 
     /// Every row in blob order, from either end: a walk of the whole kind,
