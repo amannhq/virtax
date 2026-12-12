@@ -223,9 +223,13 @@ pub(crate) async fn start_applying(
 ) -> Result<(Raft, Arc<Shared>), Unstarted> {
     std::fs::create_dir_all(keep).map_err(Unstarted::Log)?;
     let mut log = Log::open(&keep.join("log")).map_err(Unstarted::Log)?;
-    let machine = Machine::open_applying(&keep.join("state.sqlite"), &mut log, applies)
-        .await
-        .map_err(Unstarted::State)?;
+    let machine = Box::pin(Machine::open_applying(
+        &keep.join("state.sqlite"),
+        &mut log,
+        applies,
+    ))
+    .await
+    .map_err(Unstarted::State)?;
     let shared = machine.shared();
     let config = openraft::Config {
         cluster_name: "virtax".to_owned(),
@@ -239,7 +243,7 @@ pub(crate) async fn start_applying(
     .validate()
     .map_err(|error| Unstarted::Raft(error.into()))?;
     let network = network.following(log.rules());
-    let raft = Raft::new(id(name), Arc::new(config), network, log, machine)
+    let raft = Box::pin(Raft::new(id(name), Arc::new(config), network, log, machine))
         .await
         .map_err(|error| Unstarted::Raft(error.into()))?;
     Ok((raft, shared))
