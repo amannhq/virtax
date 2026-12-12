@@ -1875,9 +1875,7 @@ fn empty(state: &mut State, layer: &str) -> Applied {
         .table::<Volumes>()
         .by_in_order::<VolumeByLayer>(String::from(layer)..=String::from(layer))
         .collect();
-    if crate::rules::fifth(state) {
-        named.sort_by(|one, other| one.name.cmp(&other.name));
-    }
+    named.sort_by(|one, other| one.name.cmp(&other.name));
     let mut frozen = false;
     for volume in named {
         if volume.open.is_some() {
